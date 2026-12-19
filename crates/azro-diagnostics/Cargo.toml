@@ -1,0 +1,10 @@
+[package]
+name = "azro-diagnostics"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Diagnostic and runtime error types for the Azro scripting language."
+[dependencies]
+thiserror.workspace = true

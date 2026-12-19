@@ -1,0 +1,10 @@
+[package]
+name = "azro-syntax"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Syntax profiles and parsing support for the Azro scripting language."
+
+[dependencies]

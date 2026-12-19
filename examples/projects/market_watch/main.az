@@ -1,0 +1,270 @@
+# Azro Market Watch
+# Personal US stock dashboard powered by Finnhub.
+#
+# First run: paste a Finnhub token when prompted.
+# The token is stored in market_watch.token beside this script.
+# The free Finnhub plan is personal-use only and allows 60 API calls/minute.
+
+import api
+import env
+import json
+import io
+import list
+import math
+import os
+import string
+import terminal
+import time
+
+WATCHLIST = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META"]
+REFRESH_SECONDS = 30
+SCRIPT_DIR = __script_dir__ ?? os.getcwd()
+TOKEN_FILE = os.path_join(SCRIPT_DIR, "market_watch.token")
+OPERATING_SYSTEM = os.name()
+COLOR_ENABLED = terminal.supports_color()
+
+fn terminal_name()
+    if OPERATING_SYSTEM == "windows"
+        "Windows Terminal / PowerShell"
+    elif OPERATING_SYSTEM == "linux"
+        "Linux terminal"
+    elif OPERATING_SYSTEM == "macos"
+        "macOS terminal"
+    else
+        OPERATING_SYSTEM
+
+fn get_finnhub_token()
+    # Environment variable overrides the locally saved token.
+    environment_token = string.strip(env.get("FINNHUB_TOKEN") ?? "")
+    if environment_token != ""
+        return environment_token
+
+    # Load the saved token from the exact directory containing this script.
+    if io.file_exists(TOKEN_FILE)
+        try
+            saved_token = string.strip(io.read_file(TOKEN_FILE))
+            if saved_token != ""
+                return saved_token
+        catch error
+            ? terminal.color("yellow", "  Could not read the saved token file.")
+
+    # First-run setup: ask the user to paste a token.
+    ? ""
+    ? terminal.bold(terminal.color("cyan", "  FIRST-TIME SETUP"))
+    ? "  Get a free personal-use token: https://finnhub.io/register"
+    ? "  Paste your Finnhub token below and press Enter."
+    ? terminal.dim("  Input may be visible while you paste.")
+    try
+        pasted_token = string.strip(input("  Finnhub API token: "))
+        if pasted_token == ""
+            ? terminal.color("red", "  Empty token. No token was saved.")
+            return null
+
+        try
+            io.write_private_file(TOKEN_FILE, pasted_token)
+            ? terminal.color("green", "  Token saved beside main.az.")
+        catch save_error
+            ? terminal.color("yellow", "  Could not save the token file.")
+            ? "  The token will be used for this session only."
+
+        return pasted_token
+    catch input_error
+        ? terminal.color("yellow", "  No token was entered.")
+        ? "  Run again in an interactive terminal and paste your token."
+        return null
+
+fn two_digits(value)
+    if value < 10
+        "0" + str(value)
+    else
+        str(value)
+
+fn utc_clock(timestamp)
+    seconds = int(timestamp)
+    hours = (seconds // 3600) % 24
+    minutes = (seconds // 60) % 60
+    remainder = seconds % 60
+    two_digits(hours) + ":" + two_digits(minutes) + ":" + two_digits(remainder)
+
+fn money(value)
+    cents = abs(math.round(value * 100))
+    prefix = "$"
+    if value < 0
+        prefix = "-$"
+    prefix + str(cents // 100) + "." + two_digits(cents % 100)
+
+fn signed_number(value)
+    cents = math.round(value * 100)
+    magnitude = abs(cents)
+    formatted = str(magnitude // 100) + "." + two_digits(magnitude % 100)
+    if cents > 0
+        "+" + formatted
+    elif cents < 0
+        "-" + formatted
+    else
+        "0.00"
+
+fn signed_percent(value)
+    tenths = math.round(value * 10)
+    magnitude = abs(tenths)
+    formatted = str(magnitude // 10) + "." + str(magnitude % 10) + "%"
+    if tenths > 0
+        "+" + formatted
+    elif tenths < 0
+        "-" + formatted
+    else
+        "0.0%"
+
+fn pad_right(value, width)
+    result = str(value)
+    while len(result) < width
+        result += " "
+    result
+
+fn pad_left(value, width)
+    result = str(value)
+    while len(result) < width
+        result = " " + result
+    result
+
+fn day_range_bar(price, low, high)
+    if high <= low
+        "--------------------"
+    else
+        marker = int(((price - low) / (high - low)) * 19)
+        if marker < 0
+            marker = 0
+        if marker > 19
+            marker = 19
+
+        bar = ""
+        for index in range(20)
+            if index < marker
+                bar += "="
+            elif index == marker
+                bar += ">"
+            else
+                bar += "-"
+        bar
+
+fn fetch_quote(symbol, token)
+    url = "https://finnhub.io/api/v1/quote?symbol=" + symbol + "&token=" + token
+
+    try
+        response = api.get(url)
+
+        if response["status"] != 200
+            return {
+                "symbol": symbol,
+                "ok": false,
+                "error": "HTTP " + str(response["status"])
+            }
+
+        data = json.loads(response["body"])
+
+        if data["c"] <= 0 or data["t"] <= 0
+            return {
+                "symbol": symbol,
+                "ok": false,
+                "error": "No recent quote"
+            }
+
+        return {
+            "symbol": symbol,
+            "ok": true,
+            "price": data["c"],
+            "change": data["d"],
+            "percent": data["dp"],
+            "high": data["h"],
+            "low": data["l"],
+            "open": data["o"],
+            "previous_close": data["pc"],
+            "timestamp": data["t"]
+        }
+    catch error
+        return {
+            "symbol": symbol,
+            "ok": false,
+            "error": "Network, API, or response error"
+        }
+
+fn draw_quote(quote)
+    symbol = quote["symbol"]
+
+    if quote["ok"]
+        price = money(quote["price"])
+        change = signed_number(quote["change"])
+        percent = signed_percent(quote["percent"])
+
+        line = " " + pad_right(symbol, 8)
+        line += pad_left(price, 12) + "   "
+        line += pad_left(change, 10) + "   "
+        line += pad_left(percent, 9)
+
+        if quote["percent"] >= 0
+            ? terminal.color("green", line)
+        else
+            ? terminal.color("red", line)
+
+        detail = "      LOW " + pad_left(money(quote["low"]), 10)
+        detail += "  " + day_range_bar(quote["price"], quote["low"], quote["high"])
+        detail += "  HIGH " + money(quote["high"])
+        detail += "  " + utc_clock(quote["timestamp"]) + " UTC"
+        ? terminal.dim(detail)
+    else
+        ? terminal.color("yellow", " " + pad_right(symbol, 8) + "  " + quote["error"])
+
+fn draw_dashboard(quotes)
+    terminal.clear()
+
+    ? terminal.bold(terminal.color("cyan", "  AZRO  /  MARKET WATCH"))
+    ? terminal.dim("  LIVE US EQUITIES  |  FINNHUB DATA FEED")
+    ? terminal.dim("  " + terminal_name() + "  |  ANSI colors: " + str(COLOR_ENABLED))
+    ? ""
+    ? terminal.bold("  SYMBOL       LAST USD       CHANGE      CHANGE %")
+    ? "  --------------------------------------------------------------"
+
+    gainers = 0
+    losers = 0
+    available = 0
+    average_change = 0.0
+    for quote in quotes
+        draw_quote(quote)
+        if quote["ok"]
+            available += 1
+            average_change += quote["percent"]
+            if quote["percent"] >= 0
+                gainers += 1
+            else
+                losers += 1
+    ? "  --------------------------------------------------------------"
+
+    if available > 0
+        average_change = average_change / available
+        summary = "  " + terminal.color("green", "GAINERS " + str(gainers))
+        summary += "  |  " + terminal.color("red", "LOSERS " + str(losers))
+        ? summary
+        ? "  " + terminal.color("cyan", "AVERAGE CHANGE  " + signed_percent(average_change))
+    else
+        ? terminal.color("yellow", "  No quotes available. Check the API key or connection.")
+
+    ? ""
+    ? terminal.dim("  Updated " + utc_clock(time.now_int()) + " UTC")
+    ? terminal.dim("  Refresh: " + str(REFRESH_SECONDS) + "s  |  " + str(available) + "/" + str(len(WATCHLIST)) + " quotes  |  Ctrl+C to exit")
+    ? terminal.dim("  Latest available quotes; the market may be closed. Personal use only.")
+
+FINNHUB_TOKEN = get_finnhub_token()
+
+if FINNHUB_TOKEN is null or FINNHUB_TOKEN == ""
+    terminal.clear()
+    ? terminal.bold(terminal.color("yellow", "  AZRO MARKET WATCH"))
+    ? ""
+    ? terminal.color("red", "  A Finnhub token is required to load stock prices.")
+else
+    while true
+        quotes = []
+        for symbol in WATCHLIST
+            list.append(quotes, fetch_quote(symbol, FINNHUB_TOKEN))
+
+        draw_dashboard(quotes)
+        time.sleep(REFRESH_SECONDS)

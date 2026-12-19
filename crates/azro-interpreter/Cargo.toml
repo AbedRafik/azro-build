@@ -1,0 +1,13 @@
+[package]
+name = "azro-interpreter"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Interpreter and runtime engine for the Azro scripting language."
+[dependencies]
+azro-ast = { path = "../azro-ast" }
+azro-diagnostics = { path = "../azro-diagnostics" }
+azro-parser = { path = "../azro-parser" }
+unicode-ident.workspace = true

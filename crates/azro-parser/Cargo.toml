@@ -1,0 +1,12 @@
+[package]
+name = "azro-parser"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Parser for the Azro scripting language."
+[dependencies]
+azro-ast = { path = "../azro-ast" }
+azro-lexer = { path = "../azro-lexer" }
+azro-diagnostics = { path = "../azro-diagnostics" }

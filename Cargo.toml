@@ -1,0 +1,29 @@
+[workspace]
+members = [
+    "crates/azro-ast",
+    "crates/azro-lexer",
+    "crates/azro-parser",
+    "crates/azro-diagnostics",
+    "crates/azro-interpreter",
+    "crates/azro-std",
+    "crates/azro-pkg",
+    "crates/azro-syntax",
+    "crates/azro-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Abed Rafik"]
+license = "Apache-2.0"
+repository = "https://github.com/AbedRafik/azro-lang"
+
+[workspace.dependencies]
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+rustyline = "19"
+colored = "3"
+libloading = "0.9"
+unicode-ident = "1"
+libc = "0.2"

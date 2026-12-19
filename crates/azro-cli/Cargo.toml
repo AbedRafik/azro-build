@@ -1,0 +1,29 @@
+[package]
+name = "azroc"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command-line tools, REPL, runner, and package manager for Azro."
+
+[[bin]]
+name = "azroc"
+path = "src/main.rs"
+
+[[bin]]
+name = "azro"
+path = "src/pkg.rs"
+
+[dependencies]
+azro-ast = { path = "../azro-ast" }
+azro-lexer = { path = "../azro-lexer" }
+azro-parser = { path = "../azro-parser" }
+azro-diagnostics = { path = "../azro-diagnostics" }
+azro-interpreter = { path = "../azro-interpreter" }
+azro-std = { path = "../azro-std" }
+azro-pkg = { path = "../azro-pkg" }
+azro-syntax = { path = "../azro-syntax" }
+clap.workspace = true
+rustyline.workspace = true
+colored.workspace = true

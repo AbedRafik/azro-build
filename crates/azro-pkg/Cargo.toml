@@ -1,0 +1,15 @@
+[package]
+name = "azro-pkg"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Package management and native module loading for Azro."
+
+[dependencies]
+azro-ast = { path = "../azro-ast" }
+azro-diagnostics = { path = "../azro-diagnostics" }
+azro-parser = { path = "../azro-parser" }
+azro-interpreter = { path = "../azro-interpreter" }
+libloading.workspace = true

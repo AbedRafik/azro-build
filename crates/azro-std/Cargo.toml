@@ -1,0 +1,19 @@
+[package]
+name = "azro-std"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standard library for the Azro scripting language."
+[dependencies]
+azro-ast = { path = "../azro-ast" }
+azro-diagnostics = { path = "../azro-diagnostics" }
+azro-interpreter = { path = "../azro-interpreter" }
+ureq = "3.6.0"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console"] }

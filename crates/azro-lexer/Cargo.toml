@@ -1,0 +1,12 @@
+[package]
+name = "azro-lexer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lexer and tokenization for the Azro scripting language."
+[dependencies]
+azro-ast = { path = "../azro-ast" }
+azro-diagnostics = { path = "../azro-diagnostics" }
+unicode-ident.workspace = true

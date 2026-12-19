@@ -1,0 +1,954 @@
+// azro-lexer — simpler than Python
+use azro_ast::Span;
+use azro_diagnostics::{offset_to_location, LexError, Location};
+
+const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TOKENS: usize = 1_000_000;
+const MAX_DELIMITER_NESTING: usize = 512;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    None,
+    /// $"Hello $name" — interpolated string. Parts alternate lit/var.
+    InterpStr(Vec<String>), // even index = literal, odd index = var name
+    Ident(String),
+    Let,
+    Def,
+    Return,
+    If,
+    Elif,
+    Else,
+    While,
+    For,
+    In,
+    Break,
+    Continue,
+    Class,
+    Pass,
+    And,
+    Or,
+    Not,
+    Is,
+    Lambda,
+    Async,
+    Await,
+    Try,
+    Catch,
+    Finally,
+    Raise,
+    Import,
+    From,
+    As,
+    // New keywords — simpler than Python
+    Unless,
+    Until,
+    Repeat,
+    Match,
+    Colon,
+    Comma,
+    Dot,
+    Arrow,
+    Semicolon,
+    At,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Plus,
+    Minus,
+    Star,
+    StarStar,
+    Slash,
+    SlashSlash,
+    Percent,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Assign,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    LtLt,
+    GtGt,
+    Question,
+    /// => arrow (for simple lambdas: x => x * 2)
+    FatArrow,
+    /// |> pipeline operator: `x |> f` calls f(x)
+    Pipeline,
+    /// ?? null-coalescing operator: `a ?? b` returns b if a is null
+    NullCoalesce,
+    /// `export` keyword for marking module exports
+    Export,
+    Newline,
+    Indent,
+    Dedent,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+impl Token {
+    pub fn new(k: TokenKind, s: usize, e: usize) -> Self {
+        Self {
+            kind: k,
+            span: Span::new(s, e),
+        }
+    }
+}
+
+pub struct Lexer<'s> {
+    src: &'s str,
+    chars: std::iter::Peekable<std::str::CharIndices<'s>>,
+    pos: usize,
+    indent_stack: Vec<usize>,
+    pending: std::collections::VecDeque<Token>,
+    at_line_start: bool,
+    nesting: usize,
+}
+impl<'s> Lexer<'s> {
+    pub fn new(src: &'s str) -> Self {
+        Self {
+            src,
+            chars: src.char_indices().peekable(),
+            pos: 0,
+            indent_stack: vec![0],
+            pending: Default::default(),
+            at_line_start: true,
+            nesting: 0,
+        }
+    }
+    fn peek_char(&mut self) -> Option<char> {
+        self.chars.peek().map(|&(_, c)| c)
+    }
+    fn next_char(&mut self) -> Option<char> {
+        if let Some((i, c)) = self.chars.next() {
+            self.pos = i + c.len_utf8();
+            Some(c)
+        } else {
+            None
+        }
+    }
+    fn cur_pos(&mut self) -> usize {
+        self.chars.peek().map(|&(i, _)| i).unwrap_or(self.src.len())
+    }
+    fn loc(&self) -> Location {
+        offset_to_location(self.src, self.pos)
+    }
+
+    fn lex_string(&mut self, q: char, start: usize) -> Result<Token, LexError> {
+        let mut s = String::new();
+        loop {
+            match self.next_char() {
+                None => {
+                    return Err(LexError::UnterminatedString {
+                        loc: offset_to_location(self.src, start),
+                    })
+                }
+                Some('\\') => match self.next_char() {
+                    Some('n') => s.push('\n'),
+                    Some('t') => s.push('\t'),
+                    Some('r') => s.push('\r'),
+                    Some('\\') => s.push('\\'),
+                    Some('"') => s.push('"'),
+                    Some('\'') => s.push('\''),
+                    Some('0') => s.push('\0'),
+                    Some(c) => {
+                        return Err(LexError::InvalidEscape {
+                            loc: self.loc(),
+                            ch: c,
+                        })
+                    }
+                    None => return Err(LexError::UnterminatedString { loc: self.loc() }),
+                },
+                Some(c) if c == q => break,
+                Some(c) => s.push(c),
+            }
+        }
+        Ok(Token::new(TokenKind::Str(s), start, self.cur_pos()))
+    }
+
+    /// Lex $"Hello $name" — interpolated string.
+    /// Supports simple variables and balanced ${...} expressions.
+    fn lex_interp_string(&mut self, start: usize) -> Result<Token, LexError> {
+        let quote = match self.peek_char() {
+            Some('"') => '"',
+            Some('\'') => '\'',
+            Some(ch) => {
+                return Err(LexError::UnexpectedChar {
+                    loc: self.loc(),
+                    ch,
+                });
+            }
+            None => {
+                return Err(LexError::UnterminatedString {
+                    loc: offset_to_location(self.src, start),
+                });
+            }
+        };
+        self.next_char();
+
+        let mut parts = Vec::new();
+        let mut literal = String::new();
+
+        loop {
+            match self.next_char() {
+                None => {
+                    return Err(LexError::UnterminatedString {
+                        loc: offset_to_location(self.src, start),
+                    });
+                }
+                Some(character) if character == quote => break,
+                Some('\\') => match self.next_char() {
+                    Some('n') => literal.push('\n'),
+                    Some('r') => literal.push('\r'),
+                    Some('t') => literal.push('\t'),
+                    Some('\\') => literal.push('\\'),
+                    Some('"') => literal.push('"'),
+                    Some('\'') => literal.push('\''),
+                    Some('0') => literal.push('\0'),
+                    Some('$') => literal.push('$'),
+                    Some(character) => {
+                        return Err(LexError::InvalidEscape {
+                            loc: self.loc(),
+                            ch: character,
+                        });
+                    }
+                    None => {
+                        return Err(LexError::UnterminatedString {
+                            loc: offset_to_location(self.src, start),
+                        });
+                    }
+                },
+                Some('$') if self.peek_char() == Some('{') => {
+                    self.next_char();
+                    // Track every delimiter, not just braces. Otherwise deeply
+                    // nested parentheses/brackets inside ${...} bypass the
+                    // lexer nesting limit and reach the recursive parser.
+                    let mut delimiters = vec!['}'];
+                    let mut quote_in_expression = None;
+                    let mut escaped = false;
+                    let mut expression = String::new();
+
+                    while let Some(character) = self.next_char() {
+                        if let Some(active_quote) = quote_in_expression {
+                            expression.push(character);
+                            if escaped {
+                                escaped = false;
+                            } else if character == '\\' {
+                                escaped = true;
+                            } else if character == active_quote {
+                                quote_in_expression = None;
+                            }
+                            continue;
+                        }
+
+                        match character {
+                            '"' | '\'' => {
+                                quote_in_expression = Some(character);
+                                expression.push(character);
+                            }
+                            '(' | '[' | '{' => {
+                                if delimiters.len() >= MAX_DELIMITER_NESTING {
+                                    return Err(LexError::NestingLimitExceeded {
+                                        loc: self.loc(),
+                                        limit: MAX_DELIMITER_NESTING,
+                                    });
+                                }
+                                delimiters.push(match character {
+                                    '(' => ')',
+                                    '[' => ']',
+                                    _ => '}',
+                                });
+                                expression.push(character);
+                            }
+                            ')' | ']' | '}' => {
+                                if delimiters.last() != Some(&character) {
+                                    return Err(LexError::UnexpectedChar {
+                                        loc: self.loc(),
+                                        ch: character,
+                                    });
+                                }
+                                delimiters.pop();
+                                if delimiters.is_empty() {
+                                    break;
+                                }
+                                expression.push(character);
+                            }
+                            other => expression.push(other),
+                        }
+                    }
+
+                    if !delimiters.is_empty() || quote_in_expression.is_some() {
+                        return Err(LexError::UnterminatedString {
+                            loc: offset_to_location(self.src, start),
+                        });
+                    }
+                    if expression.trim().is_empty() {
+                        return Err(LexError::UnexpectedChar {
+                            loc: self.loc(),
+                            ch: '}',
+                        });
+                    }
+                    if parts.len() >= MAX_TOKENS {
+                        return Err(LexError::TokenLimitExceeded {
+                            loc: self.loc(),
+                            limit: MAX_TOKENS,
+                        });
+                    }
+                    parts.push(std::mem::take(&mut literal));
+                    parts.push(expression);
+                }
+                Some('$') => {
+                    let first = self.peek_char();
+                    if first.is_some_and(|ch| unicode_ident::is_xid_start(ch) || ch == '_') {
+                        let mut name = String::new();
+                        name.push(first.unwrap_or('_'));
+                        self.next_char();
+
+                        loop {
+                            match self.peek_char() {
+                                Some(ch) if unicode_ident::is_xid_continue(ch) || ch == '_' => {
+                                    name.push(ch);
+                                    self.next_char();
+                                }
+                                Some('.') => {
+                                    let mut lookahead = self.chars.clone();
+                                    lookahead.next();
+                                    if lookahead.peek().is_some_and(|(_, ch)| {
+                                        unicode_ident::is_xid_start(*ch) || *ch == '_'
+                                    }) {
+                                        name.push('.');
+                                        self.next_char();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+
+                        if parts.len() >= MAX_TOKENS {
+                            return Err(LexError::TokenLimitExceeded {
+                                loc: self.loc(),
+                                limit: MAX_TOKENS,
+                            });
+                        }
+                        parts.push(std::mem::take(&mut literal));
+                        parts.push(name);
+                    } else {
+                        literal.push('$');
+                    }
+                }
+                Some(character) => literal.push(character),
+            }
+
+            if literal.len() > MAX_SOURCE_BYTES {
+                return Err(LexError::SourceTooLarge {
+                    loc: self.loc(),
+                    limit: MAX_SOURCE_BYTES,
+                });
+            }
+        }
+
+        parts.push(literal);
+        Ok(Token::new(
+            TokenKind::InterpStr(parts),
+            start,
+            self.cur_pos(),
+        ))
+    }
+
+    fn invalid_number(&self, start: usize, literal: &str) -> LexError {
+        LexError::InvalidNumber {
+            loc: offset_to_location(self.src, start),
+            literal: literal.to_string(),
+        }
+    }
+
+    fn lex_number(&mut self, first: char, start: usize) -> Result<Token, LexError> {
+        let mut literal = String::from(first);
+        let mut is_float = first == '.';
+        let mut previous_was_digit = first.is_ascii_digit();
+
+        while let Some(character) = self.peek_char() {
+            if character.is_ascii_digit() {
+                literal.push(character);
+                self.next_char();
+                previous_was_digit = true;
+            } else if character == '_' {
+                let mut lookahead = self.chars.clone();
+                lookahead.next();
+                if !previous_was_digit
+                    || !lookahead
+                        .peek()
+                        .is_some_and(|(_, next)| next.is_ascii_digit())
+                {
+                    return Err(self.invalid_number(start, &literal));
+                }
+                literal.push(character);
+                self.next_char();
+                previous_was_digit = false;
+            } else if character == '.' {
+                let mut lookahead = self.chars.clone();
+                lookahead.next();
+                let followed_by_digit = lookahead
+                    .peek()
+                    .is_some_and(|(_, next)| next.is_ascii_digit());
+                if !followed_by_digit {
+                    break;
+                }
+                if is_float {
+                    return Err(self.invalid_number(start, &literal));
+                }
+                is_float = true;
+                literal.push(character);
+                self.next_char();
+                previous_was_digit = false;
+            } else if character == 'e' || character == 'E' {
+                if literal.contains('e') || literal.contains('E') {
+                    return Err(self.invalid_number(start, &literal));
+                }
+                if !previous_was_digit {
+                    return Err(self.invalid_number(start, &literal));
+                }
+                is_float = true;
+                literal.push(character);
+                self.next_char();
+                if matches!(self.peek_char(), Some('+' | '-')) {
+                    literal.push(self.next_char().unwrap_or('+'));
+                }
+                if !self.peek_char().is_some_and(|next| next.is_ascii_digit()) {
+                    return Err(self.invalid_number(start, &literal));
+                }
+                previous_was_digit = false;
+            } else {
+                break;
+            }
+        }
+
+        if !previous_was_digit {
+            return Err(self.invalid_number(start, &literal));
+        }
+
+        let end = self.cur_pos();
+        let clean = literal.replace('_', "");
+        if is_float {
+            let value = clean
+                .parse::<f64>()
+                .map_err(|_| self.invalid_number(start, &literal))?;
+            if !value.is_finite() {
+                return Err(self.invalid_number(start, &literal));
+            }
+            Ok(Token::new(TokenKind::Float(value), start, end))
+        } else {
+            let value = clean
+                .parse::<i64>()
+                .map_err(|_| self.invalid_number(start, &literal))?;
+            Ok(Token::new(TokenKind::Int(value), start, end))
+        }
+    }
+
+    fn lex_ident(&mut self, first: char, start: usize) -> Token {
+        let mut id = String::from(first);
+        while let Some(&(_, c)) = self.chars.peek() {
+            // Accept alphanumeric, underscore, and Unicode combining marks
+            // (e.g. Devanagari virama ्, Arabic diacritics, etc.) so that
+            // non-Latin scripts like Hindi and Arabic form complete tokens.
+            if unicode_ident::is_xid_continue(c) || c == '_' {
+                id.push(c);
+                self.next_char();
+            } else {
+                break;
+            }
+        }
+        let end = self.cur_pos();
+        Token::new(kw_or_ident(id), start, end)
+    }
+    fn process_indent(&mut self, indent: usize, ls: usize) -> Result<(), LexError> {
+        let cur = *self.indent_stack.last().unwrap();
+        if indent > cur {
+            self.indent_stack.push(indent);
+            self.pending
+                .push_back(Token::new(TokenKind::Indent, ls, ls + indent));
+        } else if indent < cur {
+            while *self.indent_stack.last().unwrap() > indent {
+                self.indent_stack.pop();
+                self.pending
+                    .push_back(Token::new(TokenKind::Dedent, ls, ls));
+            }
+            if *self.indent_stack.last().unwrap() != indent {
+                return Err(LexError::IndentError {
+                    loc: offset_to_location(self.src, ls),
+                });
+            }
+        }
+        Ok(())
+    }
+    pub fn tokenize(mut self) -> Result<Vec<Token>, LexError> {
+        if self.src.len() > MAX_SOURCE_BYTES {
+            return Err(LexError::SourceTooLarge {
+                loc: offset_to_location(self.src, MAX_SOURCE_BYTES),
+                limit: MAX_SOURCE_BYTES,
+            });
+        }
+        let mut tokens = Vec::new();
+        loop {
+            while let Some(t) = self.pending.pop_front() {
+                if tokens.len() >= MAX_TOKENS {
+                    return Err(LexError::TokenLimitExceeded {
+                        loc: offset_to_location(self.src, self.cur_pos()),
+                        limit: MAX_TOKENS,
+                    });
+                }
+                tokens.push(t);
+            }
+            if tokens.len() >= MAX_TOKENS {
+                return Err(LexError::TokenLimitExceeded {
+                    loc: offset_to_location(self.src, self.cur_pos()),
+                    limit: MAX_TOKENS,
+                });
+            }
+            if self.at_line_start && self.nesting == 0 {
+                let ls = self.cur_pos();
+                let mut sp = 0usize;
+                loop {
+                    match self.peek_char() {
+                        Some(' ') => {
+                            sp += 1;
+                            self.next_char();
+                        }
+                        Some('\t') => {
+                            sp += 4;
+                            self.next_char();
+                        }
+                        _ => break,
+                    }
+                }
+                match self.peek_char() {
+                    Some('\n') | Some('\r') => {
+                        self.next_char();
+                        continue;
+                    }
+                    Some('#') => {
+                        while let Some(c) = self.peek_char() {
+                            if c == '\n' {
+                                break;
+                            }
+                            self.next_char();
+                        }
+                        self.next_char();
+                        continue;
+                    }
+                    None => {
+                        while self.indent_stack.len() > 1 {
+                            self.indent_stack.pop();
+                            tokens.push(Token::new(
+                                TokenKind::Dedent,
+                                self.src.len(),
+                                self.src.len(),
+                            ));
+                        }
+                        tokens.push(Token::new(TokenKind::Eof, self.src.len(), self.src.len()));
+                        return Ok(tokens);
+                    }
+                    _ => {}
+                }
+                self.process_indent(sp, ls)?;
+                self.at_line_start = false;
+                while let Some(t) = self.pending.pop_front() {
+                    tokens.push(t);
+                }
+            }
+            let start = self.cur_pos();
+            let ch = match self.next_char() {
+                Some(c) => c,
+                None => {
+                    while self.indent_stack.len() > 1 {
+                        self.indent_stack.pop();
+                        tokens.push(Token::new(
+                            TokenKind::Dedent,
+                            self.src.len(),
+                            self.src.len(),
+                        ));
+                    }
+                    tokens.push(Token::new(TokenKind::Eof, self.src.len(), self.src.len()));
+                    return Ok(tokens);
+                }
+            };
+            match ch {
+                ' ' | '\t' => continue,
+                '#' => {
+                    while let Some(c) = self.peek_char() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.next_char();
+                    }
+                    continue;
+                }
+                '\n' | '\r' => {
+                    if self.nesting == 0 {
+                        tokens.push(Token::new(TokenKind::Newline, start, self.cur_pos()));
+                        self.at_line_start = true;
+                    }
+                    continue;
+                }
+                // Interpolated string: $"
+                '$' if self.peek_char() == Some('"') || self.peek_char() == Some('\'') => {
+                    tokens.push(self.lex_interp_string(start)?);
+                }
+                // Bare $ outside string context — treat as unexpected (could be used for shell-like syntax later)
+                '$' => {
+                    return Err(LexError::UnexpectedChar {
+                        loc: offset_to_location(self.src, start),
+                        ch: '$',
+                    })
+                }
+                '"' | '\'' => tokens.push(self.lex_string(ch, start)?),
+                '0'..='9' => tokens.push(self.lex_number(ch, start)?),
+                '.' if self.peek_char().is_some_and(|next| next.is_ascii_digit()) => {
+                    tokens.push(self.lex_number(ch, start)?);
+                }
+                c if unicode_ident::is_xid_start(c) || c == '_' => {
+                    tokens.push(self.lex_ident(ch, start))
+                }
+                '+' => {
+                    if self.peek_char() == Some('=') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::PlusEq, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Plus, start, self.cur_pos()));
+                    }
+                }
+                '-' => {
+                    if self.peek_char() == Some('>') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::Arrow, start, self.cur_pos()));
+                    } else if self.peek_char() == Some('=') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::MinusEq, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Minus, start, self.cur_pos()));
+                    }
+                }
+                '*' => {
+                    if self.peek_char() == Some('*') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::StarStar, start, self.cur_pos()));
+                    } else if self.peek_char() == Some('=') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::StarEq, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Star, start, self.cur_pos()));
+                    }
+                }
+                '/' => {
+                    if self.peek_char() == Some('/') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::SlashSlash, start, self.cur_pos()));
+                    } else if self.peek_char() == Some('=') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::SlashEq, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Slash, start, self.cur_pos()));
+                    }
+                }
+                '%' => {
+                    if self.peek_char() == Some('=') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::PercentEq, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Percent, start, self.cur_pos()));
+                    }
+                }
+                '=' => {
+                    if self.peek_char() == Some('=') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::Eq, start, self.cur_pos()));
+                    } else if self.peek_char() == Some('>') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::FatArrow, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Assign, start, self.cur_pos()));
+                    }
+                }
+                '!' => {
+                    if self.peek_char() == Some('=') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::Ne, start, self.cur_pos()));
+                    } else {
+                        return Err(LexError::UnexpectedChar {
+                            loc: self.loc(),
+                            ch: '!',
+                        });
+                    }
+                }
+                '<' => {
+                    if self.peek_char() == Some('=') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::Le, start, self.cur_pos()));
+                    } else if self.peek_char() == Some('<') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::LtLt, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Lt, start, self.cur_pos()));
+                    }
+                }
+                '>' => {
+                    if self.peek_char() == Some('=') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::Ge, start, self.cur_pos()));
+                    } else if self.peek_char() == Some('>') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::GtGt, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Gt, start, self.cur_pos()));
+                    }
+                }
+                '&' => tokens.push(Token::new(TokenKind::Amp, start, self.cur_pos())),
+                '|' => {
+                    if self.peek_char() == Some('>') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::Pipeline, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Pipe, start, self.cur_pos()));
+                    }
+                }
+                '^' => tokens.push(Token::new(TokenKind::Caret, start, self.cur_pos())),
+                '~' => tokens.push(Token::new(TokenKind::Tilde, start, self.cur_pos())),
+                ':' => tokens.push(Token::new(TokenKind::Colon, start, self.cur_pos())),
+                ',' => tokens.push(Token::new(TokenKind::Comma, start, self.cur_pos())),
+                '.' => tokens.push(Token::new(TokenKind::Dot, start, self.cur_pos())),
+                ';' => tokens.push(Token::new(TokenKind::Semicolon, start, self.cur_pos())),
+                '@' => tokens.push(Token::new(TokenKind::At, start, self.cur_pos())),
+                '?' => {
+                    if self.peek_char() == Some('?') {
+                        self.next_char();
+                        tokens.push(Token::new(TokenKind::NullCoalesce, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::Question, start, self.cur_pos()));
+                    }
+                }
+                '(' => {
+                    if self.nesting >= MAX_DELIMITER_NESTING {
+                        return Err(LexError::NestingLimitExceeded {
+                            loc: offset_to_location(self.src, start),
+                            limit: MAX_DELIMITER_NESTING,
+                        });
+                    }
+                    self.nesting += 1;
+                    tokens.push(Token::new(TokenKind::LParen, start, self.cur_pos()));
+                }
+                ')' => {
+                    self.nesting = self.nesting.saturating_sub(1);
+                    tokens.push(Token::new(TokenKind::RParen, start, self.cur_pos()));
+                }
+                '[' => {
+                    if self.nesting >= MAX_DELIMITER_NESTING {
+                        return Err(LexError::NestingLimitExceeded {
+                            loc: offset_to_location(self.src, start),
+                            limit: MAX_DELIMITER_NESTING,
+                        });
+                    }
+                    self.nesting += 1;
+                    tokens.push(Token::new(TokenKind::LBracket, start, self.cur_pos()));
+                }
+                ']' => {
+                    self.nesting = self.nesting.saturating_sub(1);
+                    tokens.push(Token::new(TokenKind::RBracket, start, self.cur_pos()));
+                }
+                '{' => {
+                    if self.nesting >= MAX_DELIMITER_NESTING {
+                        return Err(LexError::NestingLimitExceeded {
+                            loc: offset_to_location(self.src, start),
+                            limit: MAX_DELIMITER_NESTING,
+                        });
+                    }
+                    self.nesting += 1;
+                    tokens.push(Token::new(TokenKind::LBrace, start, self.cur_pos()));
+                }
+                '}' => {
+                    self.nesting = self.nesting.saturating_sub(1);
+                    tokens.push(Token::new(TokenKind::RBrace, start, self.cur_pos()));
+                }
+                other => {
+                    return Err(LexError::UnexpectedChar {
+                        loc: offset_to_location(self.src, start),
+                        ch: other,
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn kw_or_ident(s: String) -> TokenKind {
+    match s.as_str() {
+        "let" => TokenKind::Let,
+        "def" => TokenKind::Def,
+        "fn" => TokenKind::Def,
+        "return" => TokenKind::Return,
+        "if" => TokenKind::If,
+        "elif" => TokenKind::Elif,
+        "else" => TokenKind::Else,
+        "while" => TokenKind::While,
+        "until" => TokenKind::Until,
+        "for" => TokenKind::For,
+        "in" => TokenKind::In,
+        "repeat" => TokenKind::Repeat,
+        "match" => TokenKind::Match,
+        "unless" => TokenKind::Unless,
+        "break" => TokenKind::Break,
+        "continue" => TokenKind::Continue,
+        "class" => TokenKind::Class,
+        "pass" => TokenKind::Pass,
+        "and" => TokenKind::And,
+        "or" => TokenKind::Or,
+        "not" => TokenKind::Not,
+        "is" => TokenKind::Is,
+        "lambda" => TokenKind::Lambda,
+        "async" => TokenKind::Async,
+        "await" => TokenKind::Await,
+        "try" => TokenKind::Try,
+        "catch" => TokenKind::Catch,
+        "finally" => TokenKind::Finally,
+        "raise" => TokenKind::Raise,
+        "import" => TokenKind::Import,
+        "from" => TokenKind::From,
+        "as" => TokenKind::As,
+        "True" => TokenKind::Bool(true),
+        "False" => TokenKind::Bool(false),
+        "true" => TokenKind::Bool(true),
+        "false" => TokenKind::Bool(false),
+        "None" => TokenKind::None,
+        "none" => TokenKind::None,
+        "null" => TokenKind::None,
+        "export" => TokenKind::Export,
+        _ => TokenKind::Ident(s),
+    }
+}
+
+pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
+    Lexer::new(src).tokenize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lex, TokenKind};
+    use azro_diagnostics::LexError;
+
+    #[test]
+    fn rejects_malformed_and_out_of_range_numeric_literals() {
+        for source in [
+            "1__2",
+            "1_",
+            "1e",
+            "1e+",
+            "1.2.3",
+            "1e2e3",
+            "9223372036854775808",
+            "1e999",
+        ] {
+            assert!(
+                matches!(lex(source), Err(LexError::InvalidNumber { .. })),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn identifiers_follow_unicode_xid_rules() {
+        let tokens = lex("سَلام").unwrap();
+        assert!(matches!(&tokens[0].kind, TokenKind::Ident(name) if name == "سَلام"));
+        assert!(matches!(
+            lex("name\\u{0964}"),
+            Err(LexError::UnexpectedChar { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_valid_decimal_and_scientific_literals() {
+        let tokens = lex("12 1_000 1.25 .5 2e3 4.5E-2").unwrap();
+        let values = tokens
+            .into_iter()
+            .map(|token| token.kind)
+            .collect::<Vec<_>>();
+        assert!(matches!(values[0], TokenKind::Int(12)));
+        assert!(matches!(values[1], TokenKind::Int(1000)));
+        assert!(matches!(values[2], TokenKind::Float(value) if value == 1.25));
+        assert!(matches!(values[3], TokenKind::Float(value) if value == 0.5));
+        assert!(matches!(values[4], TokenKind::Float(value) if value == 2000.0));
+        assert!(matches!(values[5], TokenKind::Float(value) if (value - 0.045).abs() < 1e-12));
+    }
+
+    #[test]
+    fn rejects_source_and_delimiter_depth_above_limits() {
+        let too_deep = format!("{}0{}", "(".repeat(513), ")".repeat(513));
+        assert!(matches!(
+            lex(&too_deep),
+            Err(LexError::NestingLimitExceeded { .. })
+        ));
+        let too_deep_interpolation = format!("$\"${{ {}1{} }}\"", "(".repeat(513), ")".repeat(513));
+        assert!(matches!(
+            lex(&too_deep_interpolation),
+            Err(LexError::NestingLimitExceeded { .. })
+        ));
+        let too_large = " ".repeat(8 * 1024 * 1024 + 1);
+        assert!(matches!(
+            lex(&too_large),
+            Err(LexError::SourceTooLarge { .. })
+        ));
+    }
+}
+
+#[cfg(test)]
+mod interpolation_regression_tests {
+    use super::{lex, TokenKind};
+    use azro_diagnostics::LexError;
+
+    #[test]
+    fn braced_interpolation_tracks_nested_braces_and_quoted_braces() {
+        let tokens = lex("$\"value: ${{\"x\": \"}\"}[\"x\"]}\"").unwrap();
+        assert!(
+            matches!(&tokens[0].kind, TokenKind::InterpStr(parts) if parts.len() == 3 && parts[1].contains("\"x\""))
+        );
+    }
+
+    #[test]
+    fn rejects_empty_and_unterminated_braced_interpolation() {
+        assert!(matches!(
+            lex("$\"${}\""),
+            Err(LexError::UnexpectedChar { .. })
+        ));
+        assert!(matches!(
+            lex("$\"${value\""),
+            Err(LexError::UnterminatedString { .. })
+        ));
+    }
+
+    #[test]
+    fn lone_dollar_is_literal_and_escaped_dollar_stays_literal() {
+        let tokens = lex("$\"price: $5 and \\$name\"").unwrap();
+        assert!(
+            matches!(&tokens[0].kind, TokenKind::InterpStr(parts) if parts.len() == 1 && parts[0] == "price: $5 and $name")
+        );
+    }
+}
