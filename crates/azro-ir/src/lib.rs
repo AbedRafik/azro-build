@@ -7,7 +7,9 @@
 //! type, an LLVM instruction name or an Inkwell name.
 //!
 //! The textual form of section 6.1 is printed by [`printer`]. A [`Block`] is
-//! a list of [`Instruction`]s followed by exactly one [`Terminator`].
+//! a list of [`Instruction`]s followed by exactly one [`Terminator`]. The
+//! invariants V1 to V10 of section 7 are checked by
+//! [`verify::verify_module`].
 
 use std::fmt;
 
@@ -629,3 +631,4 @@ pub struct Module {
 }
 
 pub mod printer;
+pub mod verify;
