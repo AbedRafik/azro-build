@@ -1,0 +1,3 @@
+# Freezes that indexing a list with a float stops the program with a type error.
+nums = [1, 2, 3]
+? nums[0.5]

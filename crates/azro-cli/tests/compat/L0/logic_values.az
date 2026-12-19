@@ -1,0 +1,8 @@
+# Freezes the values that and, or and not produce for integer operands:
+# 0 is false and every other integer is true, and or return one of their operands.
+? 1 and 2
+? 0 and 2
+? 0 or 3
+? 5 or 3
+? not 0
+? not 5

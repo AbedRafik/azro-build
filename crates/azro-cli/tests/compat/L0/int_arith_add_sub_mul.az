@@ -1,0 +1,12 @@
+# Freezes integer addition, subtraction and multiplication with precedence.
+? 7 + 5
+? 7 - 5
+? 7 * 5
+? -3 + 10
+? 3 - 10
+? -3 * -4
+? -3 * 4
+? 2 + 3 * 4
+? (2 + 3) * 4
+? 100 - 20 - 5
+? 2 * 3 * 4

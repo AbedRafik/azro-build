@@ -1,0 +1,6 @@
+# Freezes that definitions take effect in source order:
+# calling a function above its definition stops the program with an error.
+? caller(3)
+
+fn caller(x)
+    x * 2

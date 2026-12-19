@@ -1,0 +1,3 @@
+# Freezes that a for loop over an integer stops the program with a type error.
+for x in 5
+    ? x

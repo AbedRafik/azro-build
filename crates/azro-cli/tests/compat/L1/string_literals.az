@@ -1,0 +1,8 @@
+# Freezes string literals: double and single quotes, an empty string and escape sequences.
+? "hello"
+? ""
+? "tab\tend"
+? "line\nbreak"
+? "quote\"q"
+? "back\\slash"
+? 'single'

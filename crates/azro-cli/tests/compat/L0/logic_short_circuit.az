@@ -1,0 +1,4 @@
+# Freezes short-circuit evaluation: the right operand is not evaluated when the result is already known,
+# so the division by zero in it is never reached.
+? false and (1 // 0)
+? true or (1 // 0)

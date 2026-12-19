@@ -1,0 +1,10 @@
+# Freezes try and catch: a runtime error inside the try block jumps to the catch block,
+# the caught error text is bound to the catch variable, and the program continues afterwards.
+try
+    ? "before"
+    ? 1 // 0
+    ? "not reached"
+catch e
+    ? "caught"
+    ? e
+? "after"

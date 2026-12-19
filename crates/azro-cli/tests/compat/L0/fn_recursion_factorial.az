@@ -1,0 +1,12 @@
+# Freezes a recursive function whose results stay inside the integer range.
+fn factorial(n)
+    if n <= 1
+        1
+    else
+        n * factorial(n - 1)
+
+? factorial(0)
+? factorial(1)
+? factorial(5)
+? factorial(10)
+? factorial(20)

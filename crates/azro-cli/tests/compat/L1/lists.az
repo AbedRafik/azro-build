@@ -1,0 +1,15 @@
+# Freezes lists: the literal, indexing from the start and the end, the length,
+# assignment to an index, mixed elements, nesting and element-wise equality.
+nums = [1, 2, 3]
+? nums
+? nums[0]
+? nums[2]
+? nums[-1]
+? len(nums)
+nums[1] = 20
+? nums
+? []
+? [1, "a", true, null]
+nested = [[1, 2], [3]]
+? nested[1][0]
+? [1, 2] == [1, 2]

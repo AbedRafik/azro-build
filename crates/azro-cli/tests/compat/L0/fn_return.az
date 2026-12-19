@@ -1,0 +1,23 @@
+# Freezes the return statement: an early return leaves the function at once,
+# and a return without a value yields null.
+fn early(n)
+    if n > 0
+        return "positive"
+    "not positive"
+
+fn first_over(limit)
+    i = 0
+    while true
+        i += 1
+        if i > limit
+            return i
+    0
+
+fn nothing()
+    return
+    1
+
+? early(1)
+? early(-1)
+? first_over(10)
+? nothing()

@@ -1,0 +1,11 @@
+# Freezes tuples: the literal, indexing from the start and the end, the length,
+# empty and single-element tuples, and nested tuples.
+t = (1, 2, 3)
+? t
+? t[0]
+? t[-1]
+? len(t)
+? (1, "a", true, null)
+? ()
+? (5,)
+? ((1, 2), (3, 4))[1][0]

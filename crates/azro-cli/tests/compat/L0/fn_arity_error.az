@@ -1,0 +1,7 @@
+# Freezes that calling a function with the wrong number of arguments stops the program with an error;
+# output produced before the call is kept.
+fn add(a, b)
+    a + b
+
+? add(2, 3)
+? add(2)

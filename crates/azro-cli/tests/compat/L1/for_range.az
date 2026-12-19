@@ -1,0 +1,8 @@
+# Freezes the for loop over range(n): the loop variable takes the values 0 to n - 1.
+for i in range(3)
+    ? i
+
+s = 0
+for i in range(5)
+    s += i
+? s

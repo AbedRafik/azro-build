@@ -1,0 +1,6 @@
+# Freezes the for loop over a list: the body runs once per element in order.
+total = 0
+for n in [1, 2, 3, 4]
+    ? n
+    total += n
+? total

@@ -1,0 +1,3 @@
+# Freezes that looking up a missing key stops the program with an error.
+d = {"a": 1}
+? d["z"]

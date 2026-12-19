@@ -1,0 +1,14 @@
+# Freezes float arithmetic: + - * / // % on floats and on mixed float and integer operands,
+# floor division and modulo with negative values, and the printing of rounding error.
+? 7.5 + 2.5
+? 7.5 - 2.5
+? 7.5 * 2
+? 7.5 / 2.5
+? 7.5 // 2
+? -7.5 // 2
+? 7.5 % 2
+? -7.5 % 2
+? 1 + 2.5
+? 10 / 4
+? 0.1 + 0.2
+? 1.0 / 3

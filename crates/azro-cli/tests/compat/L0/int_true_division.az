@@ -1,0 +1,6 @@
+# Freezes that / on two integers produces a float.
+? 10 / 4
+? 10 / 2
+? 7 / 2
+? -7 / 2
+? 0 / 3

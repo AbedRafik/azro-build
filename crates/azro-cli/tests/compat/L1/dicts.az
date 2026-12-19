@@ -1,0 +1,19 @@
+# Freezes dictionaries with one key: the literal, lookup by key, the length,
+# replacing a value, adding a key, membership of keys, integer keys and nested lookup.
+# Only single-key dictionaries are printed, because the order of several keys is not stable.
+person = {"name": "Ada"}
+? person
+? person["name"]
+? len(person)
+person["name"] = "Bob"
+? person["name"]
+person["age"] = 36
+? len(person)
+? person["age"]
+? "name" in person
+? "city" in person
+? {}
+? {1: "one"}
+? {1: "one"}[1]
+nested = {"x": {"y": 7}}
+? nested["x"]["y"]

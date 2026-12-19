@@ -1,0 +1,7 @@
+# Freezes that a try block without an error skips its catch block,
+# and that an error raised after the try statement is not caught and stops the program.
+try
+    ? "in try"
+catch e
+    ? "caught"
+? 1 // 0

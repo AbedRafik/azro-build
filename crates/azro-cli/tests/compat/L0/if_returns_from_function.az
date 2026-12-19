@@ -1,0 +1,12 @@
+# Freezes that the last expression of the taken branch is the value of a function.
+fn sign(n)
+    if n > 0
+        1
+    elif n < 0
+        -1
+    else
+        0
+
+? sign(5)
+? sign(-5)
+? sign(0)

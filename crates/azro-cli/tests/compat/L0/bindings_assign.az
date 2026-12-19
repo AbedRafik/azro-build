@@ -1,0 +1,18 @@
+# Freezes local bindings: a binding keeps its value when another binding is assigned from it,
+# assignment replaces the value, and augmented assignment updates it in place.
+x = 1
+y = x
+x = x + 1
+? x
+? y
+
+total = 10
+total += 5
+total -= 3
+total *= 4
+? total
+
+a = 2
+b = 3
+c = a * b + a
+? c

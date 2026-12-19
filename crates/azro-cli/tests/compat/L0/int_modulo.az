@@ -1,0 +1,7 @@
+# Freezes integer modulo: the remainder takes the sign of the divisor.
+? 10 % 3
+? 9 % 3
+? -7 % 2
+? 7 % -2
+? -7 % -2
+? 0 % 5

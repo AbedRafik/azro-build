@@ -1,0 +1,8 @@
+# Freezes wrap-around of integer multiplication at the limits (two's complement, 64 bit).
+big = 9223372036854775807
+small = -9223372036854775807 - 1
+? big * 2
+? big * big
+? small * -1
+? small * 2
+? 4611686018427387904 * 2

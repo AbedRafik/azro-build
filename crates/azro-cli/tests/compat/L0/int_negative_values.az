@@ -1,0 +1,10 @@
+# Freezes unary minus on integer literals and on parenthesised expressions.
+? -1
+? -42
+? -0
+? --3
+? - -3
+? -(2 + 3)
+? -2 * 3
+? 2 - -3
+? 2--3

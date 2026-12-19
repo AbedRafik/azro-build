@@ -1,0 +1,6 @@
+# Freezes string concatenation with + and repetition with *.
+? "a" + "b"
+? "a" + "b" + "c"
+? "ab" * 3
+? "" + "x"
+? "x" + ""

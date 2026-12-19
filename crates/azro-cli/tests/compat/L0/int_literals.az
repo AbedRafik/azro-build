@@ -1,0 +1,10 @@
+# Freezes decimal integer literals: leading zeros, digit separators and the largest literal.
+? 0
+? 1
+? 7
+? 42
+? 1000000
+? 007
+? 1_000
+? 1_000_000
+? 9223372036854775807

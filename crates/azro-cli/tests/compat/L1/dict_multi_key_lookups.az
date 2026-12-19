@@ -1,0 +1,13 @@
+# Freezes a dictionary with several keys without depending on the order of the keys:
+# lookup by key, membership of keys, the length, replacing a value and a sum of lookups.
+scores = {"a": 1, "b": 2, "c": 3}
+? len(scores)
+? scores["a"]
+? scores["b"]
+? scores["c"]
+? "a" in scores
+? "z" in scores
+? scores["a"] + scores["b"] + scores["c"]
+scores["b"] = 20
+? scores["b"]
+? len(scores)

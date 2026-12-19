@@ -1,0 +1,2 @@
+# Freezes that dividing a float by zero stops the program with an error instead of producing infinity.
+? 1.0 / 0.0

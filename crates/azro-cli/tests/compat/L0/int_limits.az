@@ -1,0 +1,12 @@
+# Freezes the integer limits and comparisons on them:
+# the largest value is a literal, the smallest value is computed.
+big = 9223372036854775807
+small = -9223372036854775807 - 1
+? big
+? small
+? small < big
+? small == small
+? big >= big
+? small != big
+? big > 0
+? small < 0

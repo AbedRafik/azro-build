@@ -1,0 +1,10 @@
+# Freezes break and continue inside a while loop.
+i = 0
+while true
+    i += 1
+    if i == 3
+        continue
+    if i > 5
+        break
+    ? i
+? i

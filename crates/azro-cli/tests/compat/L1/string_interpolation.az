@@ -1,0 +1,11 @@
+# Freezes string interpolation: a name after $, an expression in ${ }, text that keeps its dollar sign,
+# and braces that are plain text when no $ comes before them.
+name = "world"
+answer = 42
+? $"Hello, $name!"
+? $"1 + 2 = ${1 + 2}"
+? $"cost: $5"
+? $"a $"
+? $"100%"
+? $"{name}"
+? $"${name}-${answer}"

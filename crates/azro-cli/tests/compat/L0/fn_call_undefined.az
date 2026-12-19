@@ -1,0 +1,2 @@
+# Freezes that calling a name that was never defined stops the program with an error.
+? nope(1)

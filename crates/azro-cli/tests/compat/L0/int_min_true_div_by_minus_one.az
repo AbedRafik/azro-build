@@ -1,0 +1,3 @@
+# Freezes that / of the smallest integer by -1 succeeds and produces a float above the integer range.
+small = -9223372036854775807 - 1
+? small / -1

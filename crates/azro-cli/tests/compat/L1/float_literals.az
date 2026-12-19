@@ -1,0 +1,13 @@
+# Freezes float literals and how their values are printed: a fraction, a leading dot,
+# an exponent, digit separators, a negative value and whole values with a trailing .0.
+? 3.14
+? 0.5
+? .5
+? 2.0
+? 1e3
+? 1.5e-2
+? 2E3
+? 1_000.5
+? -2.5
+? 1e21
+? 1e20

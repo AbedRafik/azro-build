@@ -1,0 +1,2 @@
+# Freezes that an integer literal above the largest 64-bit integer is rejected before the program runs.
+? 9223372036854775808

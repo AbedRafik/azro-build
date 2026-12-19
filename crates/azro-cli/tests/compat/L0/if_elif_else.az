@@ -1,0 +1,28 @@
+# Freezes if, elif and else: exactly one branch runs, chosen by the first true condition,
+# and an if without else prints nothing when its condition is false.
+x = 10
+if x > 100
+    ? "big"
+elif x > 5
+    ? "medium"
+else
+    ? "small"
+
+x = 500
+if x > 100
+    ? "big"
+elif x > 5
+    ? "medium"
+else
+    ? "small"
+
+x = 1
+if x > 100
+    ? "big"
+elif x > 5
+    ? "medium"
+else
+    ? "small"
+
+if x > 100
+    ? "not printed"

@@ -1,0 +1,3 @@
+# Freezes that the smallest integer cannot be written as one literal:
+# the lexer reads 9223372036854775808 after the minus sign and rejects it.
+? -9223372036854775808

@@ -1,0 +1,3 @@
+# Freezes the for loop over a tuple: the body runs once per element in order.
+for v in (10, 20, 30)
+    ? v

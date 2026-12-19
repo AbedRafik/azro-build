@@ -1,0 +1,10 @@
+# Freezes string comparisons: equality and lexicographic order by code point.
+? "ab" == "ab"
+? "ab" == "cd"
+? "ab" != "cd"
+? "apple" < "banana"
+? "banana" < "apple"
+? "Z" < "a"
+? "abc" <= "abc"
+? "b" > "a"
+? "a" >= "b"

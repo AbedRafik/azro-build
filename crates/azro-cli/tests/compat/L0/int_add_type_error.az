@@ -1,0 +1,2 @@
+# Freezes that adding an integer and a string stops the program with a type error.
+? 1 + "1"

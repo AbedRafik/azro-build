@@ -1,0 +1,14 @@
+# Freezes the boolean literals, and / or / not on them, their equality, and how they print alone and in a list.
+? true
+? false
+? true and true
+? true and false
+? false or true
+? false or false
+? not true
+? not false
+? true == true
+? true != false
+? 1 < 2
+? (1 < 2) == true
+? [true, false]

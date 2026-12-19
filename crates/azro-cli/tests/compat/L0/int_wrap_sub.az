@@ -1,0 +1,7 @@
+# Freezes wrap-around of integer subtraction at the limits (two's complement, 64 bit).
+big = 9223372036854775807
+small = -9223372036854775807 - 1
+? small - 1
+? small - big
+? big - -1
+? 0 - small

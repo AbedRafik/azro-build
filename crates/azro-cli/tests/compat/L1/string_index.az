@@ -1,0 +1,6 @@
+# Freezes string indexing from the start and from the end, and the length of a string.
+s = "abc"
+? s[0]
+? s[2]
+? s[-1]
+? len(s)

@@ -1,0 +1,12 @@
+# Freezes the null value: it is written null or None, it prints as null,
+# and it is tested with `is null` and `is not null`.
+? null
+? None
+x = None
+? x
+? x is null
+? x is not null
+y = 5
+? y is null
+? y is not null
+? [null]

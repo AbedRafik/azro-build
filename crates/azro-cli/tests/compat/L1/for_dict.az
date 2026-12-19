@@ -1,0 +1,16 @@
+# Freezes the for loop over a dictionary: the loop variable is a key.
+# A single-key dictionary is printed; for several keys only the count and the sum of the values are printed,
+# because the order of the keys is not stable.
+d = {"key": 1}
+for k in d
+    ? k
+    ? d[k]
+
+scores = {"a": 1, "b": 2, "c": 3}
+count = 0
+total = 0
+for k in scores
+    count += 1
+    total += scores[k]
+? count
+? total

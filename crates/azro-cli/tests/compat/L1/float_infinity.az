@@ -1,0 +1,8 @@
+# Freezes infinity produced by overflow in multiplication: it compares equal to itself,
+# it is larger than every finite float, and infinity minus infinity is NaN.
+big = 1e308 * 10
+? big
+? big > 1e308
+? big == big
+? big - big
+? big + 1

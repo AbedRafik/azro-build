@@ -1,0 +1,11 @@
+# Freezes function definitions, calls and the implicit return of the last expression.
+fn add(a, b)
+    a + b
+
+fn square(n)
+    n * n
+
+? add(2, 3)
+? square(7)
+? add(square(2), square(3))
+? add(1, 2) * add(3, 4)

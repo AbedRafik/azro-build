@@ -1,0 +1,3 @@
+# Freezes that the lexer has no base prefixes: 0xFF reads as the integer 0 followed by the name xFF.
+? 0
+? 0xFF + 1

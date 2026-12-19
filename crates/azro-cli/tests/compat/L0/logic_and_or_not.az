@@ -1,0 +1,12 @@
+# Freezes and, or and not on booleans, with `and` binding tighter than `or` and `not` tighter still.
+? true and false
+? true and true
+? false or true
+? false or false
+? not true
+? not false
+? 1 < 2 and 2 < 3
+? 1 > 2 or 3 > 2
+? not 1 > 2
+? true or false and false
+? not true or true

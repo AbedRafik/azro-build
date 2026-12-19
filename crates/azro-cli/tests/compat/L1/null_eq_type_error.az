@@ -1,0 +1,2 @@
+# Freezes that comparing null with == stops the program with a type error, even for two null values.
+? null == null

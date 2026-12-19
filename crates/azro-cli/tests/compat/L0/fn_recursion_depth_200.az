@@ -1,0 +1,22 @@
+# Freezes direct and mutual recursion at depth 200, far below the call depth limit of 1000.
+fn count_down(n)
+    if n == 0
+        0
+    else
+        1 + count_down(n - 1)
+
+fn is_even(n)
+    if n == 0
+        true
+    else
+        is_odd(n - 1)
+
+fn is_odd(n)
+    if n == 0
+        false
+    else
+        is_even(n - 1)
+
+? count_down(200)
+? is_even(200)
+? is_odd(199)

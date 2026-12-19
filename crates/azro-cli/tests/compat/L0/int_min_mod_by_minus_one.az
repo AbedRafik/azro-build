@@ -1,0 +1,3 @@
+# Freezes that the smallest integer modulo -1 overflows and stops the program with an error.
+small = -9223372036854775807 - 1
+? small % -1

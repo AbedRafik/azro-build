@@ -1,0 +1,2 @@
+# Freezes that comparing two tuples with == stops the program with a type error.
+? (1, 2) == (1, 2)

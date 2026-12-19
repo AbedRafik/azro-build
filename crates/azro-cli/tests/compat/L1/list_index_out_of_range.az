@@ -1,0 +1,3 @@
+# Freezes that indexing a list past its end stops the program with an error.
+nums = [1, 2, 3]
+? nums[3]
