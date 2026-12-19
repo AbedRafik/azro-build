@@ -4,6 +4,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn azroc_binary() -> PathBuf {
+    // Cargo sets `CARGO_BIN_EXE_<name>` to the absolute path of the binary it
+    // built for this test, in debug and release builds and on every platform,
+    // so the lookup does not depend on the target directory layout.
+    if let Ok(path) = std::env::var("CARGO_BIN_EXE_azroc") {
+        return PathBuf::from(path);
+    }
     let paths = [
         PathBuf::from("target/release/azroc"),
         PathBuf::from("../target/release/azroc"),
