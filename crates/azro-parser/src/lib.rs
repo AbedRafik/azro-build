@@ -8,17 +8,6 @@ pub type CallArgs = (Vec<Expr>, Vec<(String, Expr)>);
 
 const MAX_PARSE_BLOCK_DEPTH: usize = 256;
 const MAX_PARSE_RECURSION_DEPTH: usize = 256;
-/// Stack the parser may use below its entry point on the caller's thread.
-/// A program that needs more is parsed again on a thread whose stack size
-/// is known (see `Parser::parse_module`).
-const CALLER_STACK_BUDGET: usize = 192 * 1024;
-/// Stack reserved for that thread. A debug build needs about 43 KiB per
-/// expression level and about 9 KiB per block level, so 256 levels of each
-/// stay below 13 MiB.
-const PARSER_STACK_SIZE: usize = 32 * 1024 * 1024;
-/// The part of it the parser may use before it reports the recursion limit;
-/// the rest is a margin for frames that run between two nesting checks.
-const PARSER_STACK_BUDGET: usize = PARSER_STACK_SIZE - 1024 * 1024;
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -28,10 +17,6 @@ pub struct Parser {
     fn_depth: usize,
     block_depth: usize,
     recursion_depth: usize,
-    /// Lowest stack address the parser may use; below it the recursion limit
-    /// is reported. Zero disables the check.
-    stack_floor: usize,
-    stack_budget_hit: bool,
 }
 impl Parser {
     pub fn new(mut tokens: Vec<Token>, src: &str) -> Self {
@@ -46,8 +31,6 @@ impl Parser {
             fn_depth: 0,
             block_depth: 0,
             recursion_depth: 0,
-            stack_floor: 0,
-            stack_budget_hit: false,
         }
     }
     fn peek(&self) -> &TokenKind {
@@ -75,45 +58,20 @@ impl Parser {
 
     /// Bound recursive expression productions so hostile source cannot
     /// exhaust the Rust call stack before the parser can report an error.
-    /// The stack check also covers the frames that do not pass through here
-    /// (binary operator levels, statement functions) by measuring the real
-    /// stack use instead of counting frames.
     fn parse_nested<T>(
         &mut self,
         parser: fn(&mut Self) -> Result<T, ParseError>,
     ) -> Result<T, ParseError> {
-        if self.recursion_depth >= MAX_PARSE_RECURSION_DEPTH || self.out_of_stack() {
-            return Err(self.recursion_limit_exceeded());
+        if self.recursion_depth >= MAX_PARSE_RECURSION_DEPTH {
+            return Err(ParseError::ParserRecursionLimitExceeded {
+                loc: self.loc(),
+                limit: MAX_PARSE_RECURSION_DEPTH,
+            });
         }
         self.recursion_depth += 1;
         let result = parser(self);
         self.recursion_depth -= 1;
         result
-    }
-    fn recursion_limit_exceeded(&self) -> ParseError {
-        ParseError::ParserRecursionLimitExceeded {
-            loc: self.loc(),
-            limit: MAX_PARSE_RECURSION_DEPTH,
-        }
-    }
-    /// True once the parser has used more stack than its budget allows.
-    fn out_of_stack(&mut self) -> bool {
-        if stack_pointer() < self.stack_floor {
-            self.stack_budget_hit = true;
-            true
-        } else {
-            false
-        }
-    }
-    /// Depth of a tree that folds one chain step over a value of depth
-    /// `left`. Chains are built by loops, so `parse_nested` does not see
-    /// them; their depth is bounded here with the same limit.
-    fn chain_depth(&self, left: usize, right: usize) -> Result<usize, ParseError> {
-        let depth = 1 + left.max(right);
-        if depth > MAX_PARSE_RECURSION_DEPTH {
-            return Err(self.recursion_limit_exceeded());
-        }
-        Ok(depth)
     }
     fn eat(&mut self, k: &TokenKind) -> bool {
         if std::mem::discriminant(self.peek()) == std::mem::discriminant(k) {
@@ -144,15 +102,6 @@ impl Parser {
     }
 
     pub fn parse_module(&mut self) -> Result<Module, ParseError> {
-        self.stack_floor = stack_pointer().saturating_sub(CALLER_STACK_BUDGET);
-        let result = self.parse_statements();
-        if !self.stack_budget_hit {
-            return result;
-        }
-        self.parse_module_on_parser_stack()
-    }
-
-    fn parse_statements(&mut self) -> Result<Module, ParseError> {
         let mut stmts = Vec::new();
         self.skip_nl();
         while !matches!(self.peek(), TokenKind::Eof) {
@@ -160,32 +109,6 @@ impl Parser {
             self.skip_nl();
         }
         Ok(Module { stmts })
-    }
-
-    /// Parses the module again on a thread whose stack size is known. The
-    /// first attempt stopped because the caller's stack budget ran out, so
-    /// the parser state is reset before the second pass.
-    fn parse_module_on_parser_stack(&mut self) -> Result<Module, ParseError> {
-        let limit_error = self.recursion_limit_exceeded();
-        self.pos = 0;
-        self.loop_depth = 0;
-        self.fn_depth = 0;
-        self.block_depth = 0;
-        self.recursion_depth = 0;
-        self.stack_budget_hit = false;
-        std::thread::scope(|scope| -> Result<Module, ParseError> {
-            let handle = std::thread::Builder::new()
-                .stack_size(PARSER_STACK_SIZE)
-                .spawn_scoped(scope, || {
-                    self.stack_floor = stack_pointer().saturating_sub(PARSER_STACK_BUDGET);
-                    self.parse_statements()
-                })
-                .map_err(|_| limit_error)?;
-            match handle.join() {
-                Ok(result) => result,
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        })
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
@@ -852,9 +775,6 @@ impl Parser {
                 limit: MAX_PARSE_BLOCK_DEPTH,
             });
         }
-        if self.out_of_stack() {
-            return Err(self.recursion_limit_exceeded());
-        }
         self.block_depth += 1;
         let result = self.parse_block_inner();
         self.block_depth -= 1;
@@ -905,7 +825,6 @@ impl Parser {
     /// Both are left-associative.
     fn parse_pipeline(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_null_coalesce()?;
-        let mut left_depth = expr_depth(&left);
         loop {
             if matches!(self.peek(), TokenKind::Pipeline) {
                 let start = left.span;
@@ -929,9 +848,6 @@ impl Parser {
                     }
                     node => (Spanned::new(node, end), Vec::new()),
                 };
-                let target_depth =
-                    expr_depth(&callee).max(extra_args.iter().map(expr_depth).max().unwrap_or(0));
-                left_depth = self.chain_depth(left_depth, target_depth)?;
                 left = Spanned::new(
                     ExprKind::Pipeline {
                         input: Box::new(left),
@@ -949,14 +865,12 @@ impl Parser {
 
     fn parse_null_coalesce(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_or()?;
-        let mut left_depth = expr_depth(&left);
         loop {
             if matches!(self.peek(), TokenKind::NullCoalesce) {
                 let s = left.span;
                 self.advance(); // consume ??
                 let right = self.parse_or()?;
                 let end = right.span;
-                left_depth = self.chain_depth(left_depth, expr_depth(&right))?;
                 left = Spanned::new(
                     ExprKind::NullCoalesce {
                         left: Box::new(left),
@@ -996,7 +910,6 @@ impl Parser {
     }
     fn parse_cmp(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_bitor()?;
-        let mut left_depth = expr_depth(&left);
         loop {
             let op = match self.peek() {
                 TokenKind::Eq => BinOp::Eq,
@@ -1013,7 +926,6 @@ impl Parser {
                         self.advance();
                         let r = self.parse_bitor()?;
                         let e = r.span;
-                        left_depth = self.chain_depth(left_depth, expr_depth(&r))?;
                         left = Spanned::new(
                             ExprKind::BinOp {
                                 left: Box::new(left),
@@ -1025,7 +937,6 @@ impl Parser {
                     } else {
                         let r = self.parse_bitor()?;
                         let e = r.span;
-                        left_depth = self.chain_depth(left_depth, expr_depth(&r))?;
                         left = Spanned::new(
                             ExprKind::BinOp {
                                 left: Box::new(left),
@@ -1043,7 +954,6 @@ impl Parser {
                     self.expect(TokenKind::In, "`in`")?;
                     let r = self.parse_bitor()?;
                     let e = r.span;
-                    left_depth = self.chain_depth(left_depth, expr_depth(&r))?;
                     left = Spanned::new(
                         ExprKind::BinOp {
                             left: Box::new(left),
@@ -1060,7 +970,6 @@ impl Parser {
             self.advance();
             let r = self.parse_bitor()?;
             let e = r.span;
-            left_depth = self.chain_depth(left_depth, expr_depth(&r))?;
             left = Spanned::new(
                 ExprKind::BinOp {
                     left: Box::new(left),
@@ -1149,7 +1058,6 @@ impl Parser {
     }
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
         let mut e = self.parse_primary()?;
-        let mut e_depth = expr_depth(&e);
         loop {
             let s = e.span;
             match self.peek() {
@@ -1165,7 +1073,6 @@ impl Parser {
                         self.expect_ident()?
                     };
                     let end = self.span();
-                    e_depth = self.chain_depth(e_depth, 0)?;
                     e = Spanned::new(
                         ExprKind::Attr {
                             object: Box::new(e),
@@ -1179,7 +1086,6 @@ impl Parser {
                     let i = self.parse_expr()?;
                     self.expect(TokenKind::RBracket, "`]`")?;
                     let end = self.span();
-                    e_depth = self.chain_depth(e_depth, expr_depth(&i))?;
                     e = Spanned::new(
                         ExprKind::Index {
                             object: Box::new(e),
@@ -1193,13 +1099,6 @@ impl Parser {
                     let (args, kwargs) = self.parse_call_args()?;
                     self.expect(TokenKind::RParen, "`)`")?;
                     let end = self.span();
-                    let arg_depth = args
-                        .iter()
-                        .map(expr_depth)
-                        .chain(kwargs.iter().map(|(_, value)| expr_depth(value)))
-                        .max()
-                        .unwrap_or(0);
-                    e_depth = self.chain_depth(e_depth, arg_depth)?;
                     e = Spanned::new(
                         ExprKind::Call {
                             callee: Box::new(e),
@@ -1523,88 +1422,11 @@ impl Parser {
 macro_rules! bin {
     ($self:expr, $next:ident, $($tok:ident => $op:expr),+) => {{
         let mut left = $self.$next()?;
-        let mut left_depth = expr_depth(&left);
-        loop { let op = match $self.peek() { $(TokenKind::$tok => $op,)+ _ => break, }; let s = left.span; $self.advance(); let r = $self.$next()?; let e = r.span; left_depth = $self.chain_depth(left_depth, expr_depth(&r))?; left = Spanned::new(ExprKind::BinOp { left: Box::new(left), op, right: Box::new(r) }, s.merge(e)); }
+        loop { let op = match $self.peek() { $(TokenKind::$tok => $op,)+ _ => break, }; let s = left.span; $self.advance(); let r = $self.$next()?; let e = r.span; left = Spanned::new(ExprKind::BinOp { left: Box::new(left), op, right: Box::new(r) }, s.merge(e)); }
         Ok(left)
     }};
 }
 use bin;
-
-/// Approximate address of the current stack frame. Stacks grow downwards on
-/// every supported target, so a smaller value means more stack in use.
-#[inline(never)]
-fn stack_pointer() -> usize {
-    let marker = 0u8;
-    std::hint::black_box(&marker) as *const u8 as usize
-}
-
-/// Number of nodes on the deepest path of an expression tree (a leaf is 1),
-/// computed with an explicit stack so that a chain of any length can be
-/// measured before the parser rejects it. Parameter defaults are separate
-/// roots for the interpreter and are bounded by `parse_nested` instead.
-fn expr_depth(expr: &Expr) -> usize {
-    let mut deepest = 0;
-    let mut pending = vec![(expr, 1usize)];
-    while let Some((expr, depth)) = pending.pop() {
-        deepest = deepest.max(depth);
-        let child = depth + 1;
-        match &expr.node {
-            ExprKind::BinOp { left, right, .. } | ExprKind::NullCoalesce { left, right } => {
-                pending.push((&**left, child));
-                pending.push((&**right, child));
-            }
-            ExprKind::UnaryOp { operand, .. } | ExprKind::Await(operand) => {
-                pending.push((&**operand, child));
-            }
-            ExprKind::Attr { object, .. } | ExprKind::Lambda { body: object, .. } => {
-                pending.push((&**object, child));
-            }
-            ExprKind::Call {
-                callee,
-                args,
-                kwargs,
-            } => {
-                pending.push((&**callee, child));
-                pending.extend(args.iter().map(|arg| (arg, child)));
-                pending.extend(kwargs.iter().map(|(_, value)| (value, child)));
-            }
-            ExprKind::Index { object, index } => {
-                pending.push((&**object, child));
-                pending.push((&**index, child));
-            }
-            ExprKind::List(items) | ExprKind::Tuple(items) => {
-                pending.extend(items.iter().map(|item| (item, child)));
-            }
-            ExprKind::Dict(pairs) => {
-                pending.extend(
-                    pairs
-                        .iter()
-                        .flat_map(|(key, value)| [(key, child), (value, child)]),
-                );
-            }
-            ExprKind::IfExpr {
-                condition,
-                then_expr,
-                else_expr,
-            } => {
-                pending.push((&**condition, child));
-                pending.push((&**then_expr, child));
-                pending.push((&**else_expr, child));
-            }
-            ExprKind::Pipeline {
-                input,
-                callee,
-                extra_args,
-            } => {
-                pending.push((&**input, child));
-                pending.push((&**callee, child));
-                pending.extend(extra_args.iter().map(|arg| (arg, child)));
-            }
-            _ => {}
-        }
-    }
-    deepest
-}
 
 fn expr_to_target(e: Expr) -> Option<AssignTarget> {
     match e.node {
@@ -1858,116 +1680,5 @@ mod recursion_depth_tests {
                 ParseError::ParserRecursionLimitExceeded { limit: 256, .. }
             ))
         ));
-    }
-
-    fn expect_recursion_limit(source: &str) {
-        let outcome = parse(source)
-            .map(|_| "ok".to_string())
-            .unwrap_or_else(|e| e.to_string());
-        assert!(
-            matches!(
-                parse(source),
-                Err(azro_diagnostics::AzroError::Parse(
-                    ParseError::ParserRecursionLimitExceeded { limit: 256, .. }
-                ))
-            ),
-            "expected the recursion limit, got: {outcome}"
-        );
-    }
-
-    fn nested_blocks(depth: usize) -> String {
-        let mut source = String::new();
-        for level in 0..depth {
-            source.push_str(&" ".repeat(level * 4));
-            source.push_str("if true:\n");
-        }
-        source.push_str(&" ".repeat(depth * 4));
-        source.push_str("pass\n");
-        source
-    }
-
-    /// Sources that sit at the recursion limit and must still parse.
-    fn nesting_at_the_limit() -> Vec<String> {
-        vec![
-            format!("value = {}1{}", "(".repeat(255), ")".repeat(255)),
-            format!("value = {}1", "-".repeat(255)),
-            format!("value = 1{}", " ** 1".repeat(255)),
-            format!("value = {}1{}", "[".repeat(255), "]".repeat(255)),
-            format!("value = {}1{}", "{k: ".repeat(255), "}".repeat(255)),
-            nested_blocks(255),
-        ]
-    }
-
-    fn run_on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        std::thread::Builder::new()
-            .stack_size(1024 * 1024)
-            .spawn(f)
-            .expect("could not spawn the test thread")
-            .join()
-            .expect("the test thread panicked")
-    }
-
-    #[test]
-    fn rejects_operator_and_postfix_chains_longer_than_the_limit() {
-        expect_recursion_limit(&format!("value = 1{}", " + 1".repeat(256)));
-        expect_recursion_limit(&format!("value = 1{}", " ** 1".repeat(256)));
-        expect_recursion_limit(&format!("value = 1{}", " |> f".repeat(256)));
-        expect_recursion_limit(&format!("value = 1{}", " ?? 1".repeat(256)));
-        expect_recursion_limit(&format!("value = 1{}", " < 1".repeat(256)));
-        expect_recursion_limit(&format!("value = a{}", ".b".repeat(256)));
-        expect_recursion_limit(&format!("value = a{}", "(1)".repeat(256)));
-        expect_recursion_limit(&format!("value = a{}", "[b]".repeat(256)));
-        for source in [
-            format!("value = 1{}", " + 1".repeat(255)),
-            format!("value = a{}", ".b".repeat(255)),
-            format!("value = a{}", "(1)".repeat(255)),
-            format!("value = a{}", "[b]".repeat(255)),
-        ] {
-            assert!(parse(&source).is_ok(), "rejected: {}", &source[..20]);
-        }
-    }
-
-    #[test]
-    fn rejects_very_long_chains_without_building_a_deep_tree() {
-        for chain in [" + 1", " |> f", " ?? 1"] {
-            expect_recursion_limit(&format!("value = 1{}", chain.repeat(20000)));
-        }
-        for chain in [".b", "(1)", "[b]"] {
-            expect_recursion_limit(&format!("value = a{}", chain.repeat(20000)));
-        }
-    }
-
-    #[test]
-    fn nesting_at_the_limit_parses_and_drops_on_a_one_mebibyte_stack() {
-        run_on_small_stack(|| {
-            for source in nesting_at_the_limit() {
-                drop(parse(&source).unwrap_or_else(|e| panic!("rejected: {e}")));
-            }
-        });
-    }
-
-    #[test]
-    fn nesting_past_the_limit_is_rejected_on_a_one_mebibyte_stack() {
-        run_on_small_stack(|| {
-            expect_recursion_limit(&format!("value = {}1{}", "(".repeat(300), ")".repeat(300)));
-            expect_recursion_limit(&format!("value = {}1", "-".repeat(300)));
-            expect_recursion_limit(&format!("value = {}1{}", "[".repeat(300), "]".repeat(300)));
-            expect_recursion_limit(&format!(
-                "value = {}1{}",
-                "{k: ".repeat(300),
-                "}".repeat(300)
-            ));
-            expect_recursion_limit(&format!("value = a{}", ".b".repeat(20000)));
-            expect_recursion_limit(&format!("value = 1{}", " + 1".repeat(20000)));
-            assert!(matches!(
-                parse(&nested_blocks(300)),
-                Err(azro_diagnostics::AzroError::Parse(
-                    ParseError::NestingLimitExceeded { limit: 256, .. }
-                ))
-            ));
-            for source in nesting_at_the_limit() {
-                assert!(parse(&source).is_ok(), "rejected: {}", &source[..20]);
-            }
-        });
     }
 }
