@@ -24,13 +24,13 @@ use std::io::{IsTerminal, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use azro_diagnostics::RuntimeError;
-use azro_interpreter::{current_runtime_limits, NativeFn, OrdKey, Value};
+use azro_interpreter::{NativeFn, OrdKey, Value, current_runtime_limits};
 
 type AzResult<T> = Result<T, RuntimeError>;
 
@@ -656,11 +656,7 @@ fn unary_float(name: &str, f: fn(f64) -> f64) -> Value {
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
-    if b == 0 {
-        a
-    } else {
-        gcd(b, a % b)
-    }
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 // =========================================================================
@@ -1160,7 +1156,7 @@ fn list_module() -> HashMap<String, Value> {
                         _ => {
                             return Err(RuntimeError::TypeError {
                                 msg: "list elements must be numbers".into(),
-                            })
+                            });
                         }
                     };
                 }
@@ -1197,7 +1193,7 @@ fn list_module() -> HashMap<String, Value> {
                         _ => {
                             return Err(RuntimeError::TypeError {
                                 msg: "list elements must be numbers".into(),
-                            })
+                            });
                         }
                     };
                 }
@@ -3294,7 +3290,7 @@ fn crypto_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fnv1a requires a string or number".into(),
-                    })
+                    });
                 }
             };
             let mut hash: u32 = 2166136261;
@@ -3324,7 +3320,7 @@ fn crypto_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fnv1a64 requires a string or number".into(),
-                    })
+                    });
                 }
             };
             let mut hash: u64 = 14695981039346656037;
@@ -3351,7 +3347,7 @@ fn crypto_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "hex_encode requires a string".into(),
-                    })
+                    });
                 }
             };
             let limit = current_runtime_limits().max_string_length;
@@ -3390,7 +3386,7 @@ fn crypto_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "hex_decode requires a string".into(),
-                    })
+                    });
                 }
             };
             if hex.len() % 2 != 0 {
@@ -3426,7 +3422,7 @@ fn crypto_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "xor: first arg must be a string".into(),
-                    })
+                    });
                 }
             };
             let key = match &args[1] {
@@ -3434,7 +3430,7 @@ fn crypto_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "xor: second arg must be a string".into(),
-                    })
+                    });
                 }
             };
             if key.is_empty() {
@@ -3467,7 +3463,7 @@ fn crypto_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "base64_encode requires a string".into(),
-                    })
+                    });
                 }
             };
             Ok(Value::Str(base64_encode(s.as_bytes())?))
@@ -3489,7 +3485,7 @@ fn crypto_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "base64_decode requires a string".into(),
-                    })
+                    });
                 }
             };
             let bytes = base64_decode(&s)?;
@@ -3517,7 +3513,7 @@ fn crypto_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "random_hex requires an integer".into(),
-                    })
+                    });
                 }
             };
             let limits = current_runtime_limits();
@@ -3657,11 +3653,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, RuntimeError> {
     for (index, chunk) in filtered.as_chunks::<4>().0.iter().enumerate() {
         let final_chunk = index + 1 == filtered.len() / 4;
         let padding = if chunk[3] == b'=' {
-            if chunk[2] == b'=' {
-                2
-            } else {
-                1
-            }
+            if chunk[2] == b'=' { 2 } else { 1 }
         } else {
             0
         };
@@ -3725,7 +3717,7 @@ fn fs_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fs.walk requires a string path".into(),
-                    })
+                    });
                 }
             };
             let limits = current_runtime_limits();
@@ -3787,7 +3779,7 @@ fn fs_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fs.copy: src must be a string".into(),
-                    })
+                    });
                 }
             };
             let dst = match &args[1] {
@@ -3795,7 +3787,7 @@ fn fs_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fs.copy: dst must be a string".into(),
-                    })
+                    });
                 }
             };
             std::fs::copy(&src, &dst).map_err(|e| RuntimeError::OperationFailed {
@@ -3820,7 +3812,7 @@ fn fs_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fs.move: src must be a string".into(),
-                    })
+                    });
                 }
             };
             let dst = match &args[1] {
@@ -3828,7 +3820,7 @@ fn fs_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fs.move: dst must be a string".into(),
-                    })
+                    });
                 }
             };
             std::fs::rename(&src, &dst).map_err(|e| RuntimeError::OperationFailed {
@@ -3853,7 +3845,7 @@ fn fs_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fs.delete: path must be a string".into(),
-                    })
+                    });
                 }
             };
             std::fs::remove_file(&path).map_err(|e| RuntimeError::OperationFailed {
@@ -3878,7 +3870,7 @@ fn fs_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fs.stat: path must be a string".into(),
-                    })
+                    });
                 }
             };
             let meta = std::fs::metadata(&path).map_err(|e| RuntimeError::OperationFailed {
@@ -3914,7 +3906,7 @@ fn fs_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fs.mkdir: path must be a string".into(),
-                    })
+                    });
                 }
             };
             std::fs::create_dir_all(&path).map_err(|e| RuntimeError::OperationFailed {
@@ -3974,7 +3966,7 @@ fn fs_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "fs.rmtree: path must be a string".into(),
-                    })
+                    });
                 }
             };
             std::fs::remove_dir_all(&path).map_err(|e| RuntimeError::OperationFailed {
@@ -4008,7 +4000,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.contains: pattern must be a string".into(),
-                    })
+                    });
                 }
             };
             let text = match &args[1] {
@@ -4016,7 +4008,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.contains: text must be a string".into(),
-                    })
+                    });
                 }
             };
             Ok(Value::Bool(text.contains(&pattern)))
@@ -4038,7 +4030,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.find: pattern must be a string".into(),
-                    })
+                    });
                 }
             };
             let text = match &args[1] {
@@ -4046,7 +4038,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.find: text must be a string".into(),
-                    })
+                    });
                 }
             };
             let position = text
@@ -4072,7 +4064,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.replace: pattern must be a string".into(),
-                    })
+                    });
                 }
             };
             let replacement = match &args[1] {
@@ -4080,7 +4072,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.replace: replacement must be a string".into(),
-                    })
+                    });
                 }
             };
             let text = match &args[2] {
@@ -4088,7 +4080,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.replace: text must be a string".into(),
-                    })
+                    });
                 }
             };
             Ok(Value::Str(bounded_replace(&text, &pattern, &replacement)?))
@@ -4110,7 +4102,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.split: pattern must be a string".into(),
-                    })
+                    });
                 }
             };
             let text = match &args[1] {
@@ -4118,7 +4110,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.split: text must be a string".into(),
-                    })
+                    });
                 }
             };
             let limit = current_runtime_limits().max_collection_size;
@@ -4151,7 +4143,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.count: pattern must be a string".into(),
-                    })
+                    });
                 }
             };
             let text = match &args[1] {
@@ -4159,7 +4151,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.count: text must be a string".into(),
-                    })
+                    });
                 }
             };
             Ok(Value::Int(text.matches(&pattern).count() as i64))
@@ -4181,7 +4173,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.starts_with: pattern must be a string".into(),
-                    })
+                    });
                 }
             };
             let text = match &args[1] {
@@ -4189,7 +4181,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.starts_with: text must be a string".into(),
-                    })
+                    });
                 }
             };
             Ok(Value::Bool(text.starts_with(&pattern)))
@@ -4211,7 +4203,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.ends_with: pattern must be a string".into(),
-                    })
+                    });
                 }
             };
             let text = match &args[1] {
@@ -4219,7 +4211,7 @@ fn regex_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "regex.ends_with: text must be a string".into(),
-                    })
+                    });
                 }
             };
             Ok(Value::Bool(text.ends_with(&pattern)))
@@ -4235,8 +4227,8 @@ fn regex_module() -> HashMap<String, Value> {
 #[cfg(windows)]
 fn enable_windows_virtual_terminal() -> bool {
     use windows_sys::Win32::System::Console::{
-        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_PROCESSED_OUTPUT,
-        ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+        ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
+        STD_OUTPUT_HANDLE, SetConsoleMode,
     };
 
     unsafe {
@@ -4310,7 +4302,7 @@ fn terminal_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "terminal.color: color must be a string".into(),
-                    })
+                    });
                 }
             };
             let text = match &args[1] {
@@ -4318,7 +4310,7 @@ fn terminal_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "terminal.color: text must be a string".into(),
-                    })
+                    });
                 }
             };
             if !terminal_supports_color() {
@@ -4409,7 +4401,7 @@ fn terminal_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "terminal.bold: text must be a string".into(),
-                    })
+                    });
                 }
             };
             if terminal_supports_color() {
@@ -4435,7 +4427,7 @@ fn terminal_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "terminal.dim: text must be a string".into(),
-                    })
+                    });
                 }
             };
             if terminal_supports_color() {
@@ -4831,7 +4823,7 @@ fn process_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "process.run: command must be a string".into(),
-                    })
+                    });
                 }
             };
             run_command_bounded(command)
@@ -4882,7 +4874,7 @@ fn process_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "process.env: key must be a string".into(),
-                    })
+                    });
                 }
             };
             match std::env::var(&key) {
@@ -4964,7 +4956,7 @@ fn env_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "env.get: key must be a string".into(),
-                    })
+                    });
                 }
             };
             match std::env::var(&key) {
@@ -4989,7 +4981,7 @@ fn env_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "env.set: key must be a string".into(),
-                    })
+                    });
                 }
             };
             let val = match &args[1] {
@@ -4997,11 +4989,16 @@ fn env_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "env.set: value must be a string".into(),
-                    })
+                    });
                 }
             };
             validate_env_entry(&key, &val)?;
-            std::env::set_var(&key, &val);
+            // SAFETY: the key and the value were validated above, so they form a
+            // valid pair. Nothing else reads or writes the environment while Azro
+            // code runs: the main thread waits for the evaluation result, package
+            // commands never overlap with evaluation, and the pipe readers of
+            // process.run only read their pipes.
+            unsafe { std::env::set_var(&key, &val) };
             Ok(Value::None)
         }),
     );
@@ -5029,7 +5026,7 @@ fn env_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "env.has: key must be a string".into(),
-                    })
+                    });
                 }
             };
             Ok(Value::Bool(std::env::var(&key).is_ok()))
@@ -5109,7 +5106,7 @@ fn set_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "set.add: first arg must be a list".into(),
-                    })
+                    });
                 }
             };
             let item = args[1].clone();
@@ -5141,7 +5138,7 @@ fn set_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "set.remove: first arg must be a list".into(),
-                    })
+                    });
                 }
             };
             let key = format!("{}", args[1]);
@@ -5164,7 +5161,7 @@ fn set_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "set.has: first arg must be a list".into(),
-                    })
+                    });
                 }
             };
             let key = format!("{}", args[1]);
@@ -5188,7 +5185,7 @@ fn set_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "set.union: first arg must be a list".into(),
-                    })
+                    });
                 }
             };
             let b = match &args[1] {
@@ -5196,7 +5193,7 @@ fn set_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "set.union: second arg must be a list".into(),
-                    })
+                    });
                 }
             };
             let limit = current_runtime_limits().max_collection_size;
@@ -5241,7 +5238,7 @@ fn set_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "set.intersect: first arg must be a list".into(),
-                    })
+                    });
                 }
             };
             let b = match &args[1] {
@@ -5249,7 +5246,7 @@ fn set_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "set.intersect: second arg must be a list".into(),
-                    })
+                    });
                 }
             };
             let limit = current_runtime_limits().max_collection_size;
@@ -5323,7 +5320,7 @@ fn base64_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "base64.encode: input must be a string".into(),
-                    })
+                    });
                 }
             };
             Ok(Value::Str(base64_encode(s.as_bytes())?))
@@ -5345,7 +5342,7 @@ fn base64_module() -> HashMap<String, Value> {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: "base64.decode: input must be a string".into(),
-                    })
+                    });
                 }
             };
             let bytes = base64_decode(&s)?;
@@ -5446,7 +5443,7 @@ fn uuid_module() -> HashMap<String, Value> {
 
 #[cfg(test)]
 mod json_hardening_regression_tests {
-    use super::{json_loads, Value};
+    use super::{Value, json_loads};
 
     #[test]
     fn rejects_trailing_data_commas_and_invalid_json_numbers() {
@@ -5577,7 +5574,7 @@ mod string_resource_regression_tests {
 
 #[cfg(test)]
 mod stdlib_numeric_bounds_tests {
-    use super::{finite_float_to_i64, gcd, RuntimeError};
+    use super::{RuntimeError, finite_float_to_i64, gcd};
 
     #[test]
     fn float_to_integer_rejects_nan_infinity_and_overflow() {
@@ -5638,7 +5635,7 @@ mod base64_hex_regression_tests {
 
 #[cfg(test)]
 mod process_and_regex_regression_tests {
-    use super::{run_command_bounded, RuntimeError, Value};
+    use super::{RuntimeError, Value, run_command_bounded};
 
     #[cfg(unix)]
     #[test]
@@ -5697,7 +5694,7 @@ mod process_and_regex_regression_tests {
 
 #[cfg(test)]
 mod json_dumps_hardening_tests {
-    use super::{json_dumps, RuntimeError, Value};
+    use super::{RuntimeError, Value, json_dumps};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -5802,7 +5799,7 @@ mod private_file_security_tests {
     #[cfg(unix)]
     #[test]
     fn refuses_to_follow_symlinks_and_preserves_the_target() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let root = test_dir();
         let target = root.join("outside.txt");
         let link = root.join("private.txt");
@@ -5811,10 +5808,12 @@ mod private_file_security_tests {
 
         write_private_file_safely(&link, b"attacker data").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"do not modify");
-        assert!(!std::fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            !std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         let hard_link = root.join("private-hard-link.txt");
         std::fs::hard_link(&target, &hard_link).unwrap();
@@ -5835,7 +5834,7 @@ mod private_file_security_tests {
 
 #[cfg(test)]
 mod environment_unicode_regression_tests {
-    use super::{unicode_environment_from, OrdKey, Value};
+    use super::{OrdKey, Value, unicode_environment_from};
     use std::ffi::OsString;
 
     #[test]
@@ -5893,7 +5892,7 @@ mod test_support {
 #[cfg(test)]
 mod env_set_validation_regression_tests {
     use super::test_support::call_builtin;
-    use super::{env_module, RuntimeError, Value};
+    use super::{RuntimeError, Value, env_module};
 
     #[test]
     fn env_set_rejects_an_empty_key_with_an_azro_error() {
@@ -5967,7 +5966,7 @@ mod env_set_validation_regression_tests {
 
 #[cfg(test)]
 mod process_output_collection_regression_tests {
-    use super::{run_command_bounded, OrdKey, RuntimeError, Value};
+    use super::{OrdKey, RuntimeError, Value, run_command_bounded};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -6050,7 +6049,9 @@ mod process_output_collection_regression_tests {
         let started = Instant::now();
         let Some(report) = run_bounded("setsid sleep 30 & sleep 16", Duration::from_secs(20))
         else {
-            panic!("process.run did not return after its timeout while a descendant kept the pipes open");
+            panic!(
+                "process.run did not return after its timeout while a descendant kept the pipes open"
+            );
         };
         let Report::Failed { operation_failed } = report else {
             panic!("the command exceeds the 15 second limit");
@@ -6066,7 +6067,7 @@ mod process_output_collection_regression_tests {
 
 #[cfg(test)]
 mod api_authority_validation_regression_tests {
-    use super::{http_request, RuntimeError, Value};
+    use super::{RuntimeError, Value, http_request};
 
     #[test]
     fn https_urls_with_an_invalid_port_are_rejected_before_any_connection() {
@@ -6091,7 +6092,7 @@ mod api_authority_validation_regression_tests {
 #[cfg(test)]
 mod fs_directory_removal_regression_tests {
     use super::test_support::call_builtin;
-    use super::{fs_module, RuntimeError, Value};
+    use super::{RuntimeError, Value, fs_module};
     use std::path::{Path, PathBuf};
 
     /// Create `<temp>/azro-fs-rmdir-<pid>-<name>/tree/inner/file.txt` and return the root.
@@ -6186,7 +6187,7 @@ mod fs_directory_removal_regression_tests {
 #[cfg(test)]
 mod entropy_source_regression_tests {
     use super::test_support::call_builtin;
-    use super::{crypto_module, random_module, uuid_module, Value};
+    use super::{Value, crypto_module, random_module, uuid_module};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Bound for the offline search below; a call normally takes microseconds.
@@ -6438,12 +6439,12 @@ mod stdlib_hardening_helper_tests {
     use super::set_pipe_nonblocking;
     use super::test_support::call_builtin;
     use super::{
-        forward_pipe_output, os_entropy_u64, os_random_bytes, parse_authority, random_module,
-        validate_env_entry, PipeEvent, PipeOutput, RuntimeError, Value,
+        PipeEvent, PipeOutput, RuntimeError, Value, forward_pipe_output, os_entropy_u64,
+        os_random_bytes, parse_authority, random_module, validate_env_entry,
     };
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
-    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]

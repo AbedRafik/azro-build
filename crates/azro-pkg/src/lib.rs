@@ -605,16 +605,16 @@ pub fn installed_package_source(name: &str) -> Result<Option<String>, String> {
     let package_dir = installed_package_dir(name)?;
     let source_path = package_dir.join(".azro-source");
 
-    if let Ok(metadata) = fs::symlink_metadata(&source_path) {
-        if metadata.file_type().is_file() && metadata.len() <= 4096 {
-            if let Ok(file) = fs::File::open(&source_path) {
-                let mut source = String::new();
-                if file.take(4097).read_to_string(&mut source).is_ok() && source.len() <= 4096 {
-                    let source = source.trim().to_owned();
-                    if !source.is_empty() {
-                        return Ok(Some(source));
-                    }
-                }
+    if let Ok(metadata) = fs::symlink_metadata(&source_path)
+        && metadata.file_type().is_file()
+        && metadata.len() <= 4096
+        && let Ok(file) = fs::File::open(&source_path)
+    {
+        let mut source = String::new();
+        if file.take(4097).read_to_string(&mut source).is_ok() && source.len() <= 4096 {
+            let source = source.trim().to_owned();
+            if !source.is_empty() {
+                return Ok(Some(source));
             }
         }
     }
@@ -683,10 +683,10 @@ pub fn parse_registry_all(content: &str) -> Vec<RegistryEntry> {
         }
         if line == "[[package]]" {
             // Start a new package block — push the previous one if any
-            if let Some(e) = current.take() {
-                if !e.name.is_empty() {
-                    entries.push(e);
-                }
+            if let Some(e) = current.take()
+                && !e.name.is_empty()
+            {
+                entries.push(e);
             }
             current = Some(RegistryEntry {
                 name: String::new(),
@@ -698,28 +698,28 @@ pub fn parse_registry_all(content: &str) -> Vec<RegistryEntry> {
             });
             continue;
         }
-        if let Some(entry) = current.as_mut() {
-            if let Some(eq_pos) = line.find('=') {
-                let key = line[..eq_pos].trim();
-                let val = line[eq_pos + 1..].trim();
-                let val = parse_string_val(val);
-                match key {
-                    "name" => entry.name = val,
-                    "version" => entry.version = val,
-                    "description" => entry.description = val,
-                    "repository" => entry.repository = val,
-                    "license" => entry.license = val,
-                    "author" => entry.author = val,
-                    _ => {}
-                }
+        if let Some(entry) = current.as_mut()
+            && let Some(eq_pos) = line.find('=')
+        {
+            let key = line[..eq_pos].trim();
+            let val = line[eq_pos + 1..].trim();
+            let val = parse_string_val(val);
+            match key {
+                "name" => entry.name = val,
+                "version" => entry.version = val,
+                "description" => entry.description = val,
+                "repository" => entry.repository = val,
+                "license" => entry.license = val,
+                "author" => entry.author = val,
+                _ => {}
             }
         }
     }
     // Push the last entry
-    if let Some(e) = current {
-        if !e.name.is_empty() {
-            entries.push(e);
-        }
+    if let Some(e) = current
+        && !e.name.is_empty()
+    {
+        entries.push(e);
     }
     entries
 }
@@ -805,10 +805,10 @@ pub fn sanitize_package_source_url(source: &str) -> String {
     let Some((scheme, rest)) = source.split_once("://") else {
         // Also redact SCP-style SSH user-info such as
         // `token@host:path/to/repo.git` when metadata came from a manifest.
-        if let Some((_, host_path)) = source.rsplit_once('@') {
-            if host_path.contains(':') {
-                return host_path.to_owned();
-            }
+        if let Some((_, host_path)) = source.rsplit_once('@')
+            && host_path.contains(':')
+        {
+            return host_path.to_owned();
         }
         return source.to_owned();
     };
@@ -830,11 +830,13 @@ mod package_git_url_validation_tests {
 
     #[test]
     fn rejects_query_and_fragment_before_creating_package_state() {
-        assert!(install_from_git(
-            "https://github.com/owner/repo.git?token=secret",
-            "safe_package"
-        )
-        .is_err());
+        assert!(
+            install_from_git(
+                "https://github.com/owner/repo.git?token=secret",
+                "safe_package"
+            )
+            .is_err()
+        );
         assert!(
             install_from_git("https://github.com/owner/repo.git#fragment", "safe_package").is_err()
         );
@@ -1131,10 +1133,10 @@ pub fn resolve_import(name: &str, script_dir: Option<&Path>) -> Option<PathBuf> 
     }
 
     // 2. Script's directory
-    if let Some(dir) = script_dir {
-        if let Some(p) = try_resolve_path(dir, name) {
-            return Some(p);
-        }
+    if let Some(dir) = script_dir
+        && let Some(p) = try_resolve_path(dir, name)
+    {
+        return Some(p);
     }
 
     // 3. Global packages directory. Only resolve canonical, real package
@@ -2317,7 +2319,7 @@ mod azro_interpreter_compat {
 
 #[cfg(test)]
 mod package_kind_entry_tests {
-    use super::{parse_package_toml, read_package_meta, PackageKind};
+    use super::{PackageKind, parse_package_toml, read_package_meta};
     use std::fs;
 
     #[test]
@@ -2659,9 +2661,15 @@ mod native_ffi_conversion_tests {
         static RELEASE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
         unsafe extern "C" fn release(module: *mut AzroNativeModule) {
-            if !module.is_null() {
-                drop(Box::from_raw(module));
-                RELEASE_COUNT.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: the pointer is the descriptor this test created with
+            // `Box::into_raw`. It is handed to exactly one guard, so it stays
+            // valid, aligned and unaliased until the guard drops and releases
+            // it once.
+            unsafe {
+                if !module.is_null() {
+                    drop(Box::from_raw(module));
+                    RELEASE_COUNT.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }
 
@@ -2681,23 +2689,27 @@ mod native_ffi_conversion_tests {
     #[test]
     fn rejects_unterminated_native_module_name_within_limit() {
         let bytes = [b'a'; 129];
-        assert!(unsafe {
-            read_native_module_name(bytes.as_ptr() as *const std::os::raw::c_char, "demo")
-        }
-        .is_err());
+        assert!(
+            unsafe {
+                read_native_module_name(bytes.as_ptr() as *const std::os::raw::c_char, "demo")
+            }
+            .is_err()
+        );
     }
 
     #[test]
     fn rejects_unterminated_native_function_name_within_limit() {
         let bytes = [b'a'; 129];
-        assert!(unsafe {
-            read_native_c_string(
-                bytes.as_ptr() as *const std::os::raw::c_char,
-                128,
-                "function name",
-            )
-        }
-        .is_err());
+        assert!(
+            unsafe {
+                read_native_c_string(
+                    bytes.as_ptr() as *const std::os::raw::c_char,
+                    128,
+                    "function name",
+                )
+            }
+            .is_err()
+        );
     }
 
     #[test]
@@ -2708,10 +2720,12 @@ mod native_ffi_conversion_tests {
     #[test]
     fn requires_native_module_name_to_match_package() {
         let name = b"other_module\0";
-        assert!(unsafe {
-            read_native_module_name(name.as_ptr() as *const std::os::raw::c_char, "demo")
-        }
-        .is_err());
+        assert!(
+            unsafe {
+                read_native_module_name(name.as_ptr() as *const std::os::raw::c_char, "demo")
+            }
+            .is_err()
+        );
     }
 
     #[test]
@@ -2728,27 +2742,31 @@ mod native_ffi_conversion_tests {
 
     #[test]
     fn rejects_misaligned_native_module_descriptor_pointer() {
-        assert!(NativeModuleDescriptorGuard::new(
-            std::ptr::dangling_mut::<AzroNativeModule>()
-                .cast::<u8>()
-                .wrapping_add(1)
-                .cast(),
-            None
-        )
-        .is_err());
+        assert!(
+            NativeModuleDescriptorGuard::new(
+                std::ptr::dangling_mut::<AzroNativeModule>()
+                    .cast::<u8>()
+                    .wrapping_add(1)
+                    .cast(),
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn rejects_misaligned_native_function_table_pointer() {
-        assert!(validate_native_function_table(
-            "demo",
-            std::ptr::dangling::<AzroNativeFn>()
-                .cast::<u8>()
-                .wrapping_add(1)
-                .cast(),
-            1
-        )
-        .is_err());
+        assert!(
+            validate_native_function_table(
+                "demo",
+                std::ptr::dangling::<AzroNativeFn>()
+                    .cast::<u8>()
+                    .wrapping_add(1)
+                    .cast(),
+                1
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2925,15 +2943,17 @@ mod native_ffi_conversion_tests {
             ..Default::default()
         };
 
-        assert!(native_value_to_value_inner(
-            &root,
-            &limits,
-            0,
-            &mut active_lists,
-            &mut total_elements,
-            &mut total_string_bytes,
-        )
-        .is_err());
+        assert!(
+            native_value_to_value_inner(
+                &root,
+                &limits,
+                0,
+                &mut active_lists,
+                &mut total_elements,
+                &mut total_string_bytes,
+            )
+            .is_err()
+        );
     }
 
     #[test]

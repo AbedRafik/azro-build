@@ -1,6 +1,6 @@
 // azro-lexer — simpler than Python
 use azro_ast::Span;
-use azro_diagnostics::{offset_to_location, LexError, Location};
+use azro_diagnostics::{LexError, Location, offset_to_location};
 
 const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOKENS: usize = 1_000_000;
@@ -160,7 +160,7 @@ impl<'s> Lexer<'s> {
                 None => {
                     return Err(LexError::UnterminatedString {
                         loc: offset_to_location(self.src, start),
-                    })
+                    });
                 }
                 Some('\\') => match self.next_char() {
                     Some('n') => s.push('\n'),
@@ -174,7 +174,7 @@ impl<'s> Lexer<'s> {
                         return Err(LexError::InvalidEscape {
                             loc: self.loc(),
                             ch: c,
-                        })
+                        });
                     }
                     None => return Err(LexError::UnterminatedString { loc: self.loc() }),
                 },
@@ -620,7 +620,7 @@ impl<'s> Lexer<'s> {
                     return Err(LexError::UnexpectedChar {
                         loc: offset_to_location(self.src, start),
                         ch: '$',
-                    })
+                    });
                 }
                 '"' | '\'' => tokens.push(self.lex_string(ch, start)?),
                 '0'..='9' => tokens.push(self.lex_number(ch, start)?),
@@ -793,7 +793,7 @@ impl<'s> Lexer<'s> {
                     return Err(LexError::UnexpectedChar {
                         loc: offset_to_location(self.src, start),
                         ch: other,
-                    })
+                    });
                 }
             }
         }
@@ -852,7 +852,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lex, TokenKind};
+    use super::{TokenKind, lex};
     use azro_diagnostics::LexError;
 
     #[test]
@@ -921,7 +921,7 @@ mod tests {
 
 #[cfg(test)]
 mod interpolation_regression_tests {
-    use super::{lex, TokenKind};
+    use super::{TokenKind, lex};
     use azro_diagnostics::LexError;
 
     #[test]

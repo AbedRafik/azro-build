@@ -376,18 +376,18 @@ fn cmd_update() -> Result<(), String> {
             }
             Err(error) => {
                 let new_install = azro_pkg::install_path(name);
-                if std::fs::symlink_metadata(&new_install).is_ok() {
-                    if let Err(cleanup_error) = azro_pkg::remove_package(name) {
-                        println!(
-                            "{} update failed: {}; cannot safely clean partial install: {}; old package retained at {}",
-                            "failed".red(),
-                            error,
-                            cleanup_error,
-                            backup.display()
-                        );
-                        failed += 1;
-                        continue;
-                    }
+                if std::fs::symlink_metadata(&new_install).is_ok()
+                    && let Err(cleanup_error) = azro_pkg::remove_package(name)
+                {
+                    println!(
+                        "{} update failed: {}; cannot safely clean partial install: {}; old package retained at {}",
+                        "failed".red(),
+                        error,
+                        cleanup_error,
+                        backup.display()
+                    );
+                    failed += 1;
+                    continue;
                 }
                 match std::fs::rename(&backup, &new_install) {
                     Ok(()) => println!(
@@ -2353,7 +2353,7 @@ fn cmd_syntax_init(template: &str, output: Option<String>) -> Result<(), String>
             return Err(format!(
                 "unknown template '{}': use hindi, python, or blank",
                 other
-            ))
+            ));
         }
     };
 
@@ -2480,10 +2480,10 @@ fn cmd_syntax_apply(target: &str) -> Result<(), String> {
             .map_err(|e| format!("cannot read directory '{}': {}", cwd.display(), e))?;
         for entry in entries.flatten() {
             let path = entry.path();
-            if let Some(ext) = path.extension() {
-                if ext == "az" {
-                    collected.push(path);
-                }
+            if let Some(ext) = path.extension()
+                && ext == "az"
+            {
+                collected.push(path);
             }
         }
         collected.sort();
@@ -2681,13 +2681,13 @@ fn cmd_run(path: &Path) -> Result<(), String> {
         table.to_canonical(&raw)
     };
 
-    if let Ok(module) = azro_parser::parse(&src) {
-        if azro_ast::uses_async_await(&module) {
-            eprintln!(
-                "{} async/await is currently sequential — no concurrency.",
-                "warning:".yellow().bold()
-            );
-        }
+    if let Ok(module) = azro_parser::parse(&src)
+        && azro_ast::uses_async_await(&module)
+    {
+        eprintln!(
+            "{} async/await is currently sequential — no concurrency.",
+            "warning:".yellow().bold()
+        );
     }
 
     let script_dir = path

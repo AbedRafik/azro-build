@@ -125,13 +125,13 @@ fn read_source_with_profile(path: &Path) -> Result<String, String> {
 
 fn cmd_run(path: &Path) -> Result<(), String> {
     let src = read_source_with_profile(path)?;
-    if let Ok(module) = azro_parser::parse(&src) {
-        if azro_ast::uses_async_await(&module) {
-            eprintln!(
-                "{} async/await is currently sequential — no concurrency.",
-                "warning:".yellow().bold()
-            );
-        }
+    if let Ok(module) = azro_parser::parse(&src)
+        && azro_ast::uses_async_await(&module)
+    {
+        eprintln!(
+            "{} async/await is currently sequential — no concurrency.",
+            "warning:".yellow().bold()
+        );
     }
     // Get the script's directory for local import resolution
     let script_dir = path
@@ -215,7 +215,9 @@ fn cmd_info() -> Result<(), String> {
     println!("────────────────────────────────");
     println!("Standard library (21 modules):");
     println!("  math, string, list, dict, io, time");
-    println!("  random, json, os, api, keyboard, mouse, crypto, fs, regex, terminal, process, env, set, base64, uuid");
+    println!(
+        "  random, json, os, api, keyboard, mouse, crypto, fs, regex, terminal, process, env, set, base64, uuid"
+    );
     println!("────────────────────────────────");
     println!("Toolchain:");
     println!("  azroc run/check/lex/ast/repl/info");

@@ -1045,8 +1045,8 @@ fn values_equal_inner(
 }
 
 pub fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
     use Value::*;
+    use std::cmp::Ordering;
     match (a, b) {
         (Int(x), Int(y)) => x.cmp(y),
         (Float(x), Float(y)) => x.total_cmp(y),
@@ -1242,10 +1242,8 @@ impl Interpreter {
                             break;
                         }
                     }
-                    if !done {
-                        if let Some(eb) = else_body {
-                            self.exec_block(eb, scope)?;
-                        }
+                    if !done && let Some(eb) = else_body {
+                        self.exec_block(eb, scope)?;
                     }
                 }
             }
@@ -1292,7 +1290,7 @@ impl Interpreter {
                     _ => {
                         return Err(RuntimeError::TypeError {
                             msg: "repeat count must be int".into(),
-                        })
+                        });
                     }
                 };
                 for _ in 0..n {
@@ -1319,10 +1317,8 @@ impl Interpreter {
                         break;
                     }
                 }
-                if !matched {
-                    if let Some(eb) = else_body {
-                        self.exec_block(eb, scope)?;
-                    }
+                if !matched && let Some(eb) = else_body {
+                    self.exec_block(eb, scope)?;
                 }
             }
             StmtKind::For { name, iter, body } => {
@@ -1499,7 +1495,7 @@ impl Interpreter {
                     _ => {
                         return Err(RuntimeError::TypeError {
                             msg: format!("{} does not support item assignment", type_name(&obj)),
-                        })
+                        });
                     }
                 }
             }
@@ -1537,7 +1533,7 @@ impl Interpreter {
                     _ => {
                         return Err(RuntimeError::TypeError {
                             msg: format!("cannot destructure {} as a list", type_name(&val)),
-                        })
+                        });
                     }
                 };
                 if list.len() < names.len() || (rest.is_none() && list.len() != names.len()) {
@@ -1572,7 +1568,7 @@ impl Interpreter {
                     _ => {
                         return Err(RuntimeError::TypeError {
                             msg: format!("cannot destructure {} as a dict", type_name(&val)),
-                        })
+                        });
                     }
                 };
                 let mut consumed: std::collections::HashSet<OrdKey> =
@@ -1953,7 +1949,7 @@ impl Interpreter {
             Some(_) => {
                 return Err(RuntimeError::TypeError {
                     msg: "input rule 'trim' must be a boolean".into(),
-                })
+                });
             }
             None => false,
         };
@@ -1962,7 +1958,7 @@ impl Interpreter {
             Some(_) => {
                 return Err(RuntimeError::TypeError {
                     msg: "input rule 'required' must be a boolean".into(),
-                })
+                });
             }
             None => false,
         };
@@ -1971,12 +1967,12 @@ impl Interpreter {
             Some(Value::Int(_)) => {
                 return Err(RuntimeError::ValueError {
                     msg: "input rule 'attempts' must be between 0 and 100000".into(),
-                })
+                });
             }
             Some(_) => {
                 return Err(RuntimeError::TypeError {
                     msg: "input rule 'attempts' must be an integer".into(),
-                })
+                });
             }
             None => 1,
         };
@@ -1991,15 +1987,15 @@ impl Interpreter {
             ("convert", convert.as_ref()),
             ("validate", validate.as_ref()),
         ] {
-            if let Some(callback) = callback {
-                if !matches!(
+            if let Some(callback) = callback
+                && !matches!(
                     callback,
                     Value::Function(_) | Value::NativeFunction { .. } | Value::Class(_)
-                ) {
-                    return Err(RuntimeError::TypeError {
-                        msg: format!("input rule '{}' must be callable", name),
-                    });
-                }
+                )
+            {
+                return Err(RuntimeError::TypeError {
+                    msg: format!("input rule '{}' must be callable", name),
+                });
             }
         }
 
@@ -2059,11 +2055,11 @@ impl Interpreter {
                         Value::Bool(false) => {
                             return Err(RuntimeError::ValueError {
                                 msg: "value rejected by input validator".into(),
-                            })
+                            });
                         }
                         Value::Str(message) if message.is_empty() => {}
                         Value::Str(message) => {
-                            return Err(RuntimeError::ValueError { msg: message })
+                            return Err(RuntimeError::ValueError { msg: message });
                         }
                         other => {
                             return Err(RuntimeError::OperationFailed {
@@ -2071,7 +2067,7 @@ impl Interpreter {
                                     "input: validator must return null, bool, or an error message; got {}",
                                     type_name(&other)
                                 ),
-                            })
+                            });
                         }
                     }
                 }
@@ -2261,7 +2257,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("cannot use 'in' on {}", type_name(r)),
-                    })
+                    });
                 }
             };
             return Ok(Bool(if matches!(op, BinOp::In) {
@@ -2355,7 +2351,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on int: {:?}", op),
-                    })
+                    });
                 }
             }),
             (Float(a), Float(b)) => Ok(match op {
@@ -2396,7 +2392,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on float: {:?}", op),
-                    })
+                    });
                 }
             }),
             (Int(a), Float(b)) => Ok(match op {
@@ -2437,7 +2433,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on int/float: {:?}", op),
-                    })
+                    });
                 }
             }),
             (Float(a), Int(b)) => Ok(match op {
@@ -2478,7 +2474,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on float/int: {:?}", op),
-                    })
+                    });
                 }
             }),
             (Bool(a), Bool(b)) => Ok(match op {
@@ -2530,7 +2526,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on str: {:?}", op),
-                    })
+                    });
                 }
             }),
             // String repetition: "abc" * 3 → "abcabcabc"
@@ -2575,7 +2571,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on str and int: {:?}", op),
-                    })
+                    });
                 }
             }),
             // String repetition (commutative): 3 * "abc" → "abcabcabc"
@@ -2620,7 +2616,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on int and str: {:?}", op),
-                    })
+                    });
                 }
             }),
             (List(a), List(b)) => Ok(match op {
@@ -2657,7 +2653,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on list: {:?}", op),
-                    })
+                    });
                 }
             }),
             // List repetition: [1,2] * 3 → [1,2,1,2,1,2]
@@ -2699,7 +2695,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on list and int: {:?}", op),
-                    })
+                    });
                 }
             }),
             // List repetition (commutative): 3 * [1,2] → [1,2,1,2,1,2]
@@ -2741,7 +2737,7 @@ impl Interpreter {
                 _ => {
                     return Err(RuntimeError::TypeError {
                         msg: format!("unsupported operator on int and list: {:?}", op),
-                    })
+                    });
                 }
             }),
             _ => Err(RuntimeError::TypeError {
@@ -2969,20 +2965,20 @@ impl Interpreter {
                 }
             };
 
-            if let Some(metadata) = meta.as_ref() {
-                if metadata.name.is_empty() || metadata.name != name {
-                    return Err(RuntimeError::TypeError {
-                        msg: format!(
-                            "installed package identity mismatch: requested '{}', manifest declares '{}'",
-                            name,
-                            if metadata.name.is_empty() {
-                                "<missing name>"
-                            } else {
-                                metadata.name.as_str()
-                            }
-                        ),
-                    });
-                }
+            if let Some(metadata) = meta.as_ref()
+                && (metadata.name.is_empty() || metadata.name != name)
+            {
+                return Err(RuntimeError::TypeError {
+                    msg: format!(
+                        "installed package identity mismatch: requested '{}', manifest declares '{}'",
+                        name,
+                        if metadata.name.is_empty() {
+                            "<missing name>"
+                        } else {
+                            metadata.name.as_str()
+                        }
+                    ),
+                });
             }
 
             if let Some(meta) = meta.as_ref().filter(|meta| meta.is_native) {
@@ -3148,7 +3144,7 @@ impl Interpreter {
                         _ => {
                             return Err(RuntimeError::TypeError {
                                 msg: "replace arg 1 must be str".into(),
-                            })
+                            });
                         }
                     };
                     let to = match &args[1] {
@@ -3156,7 +3152,7 @@ impl Interpreter {
                         _ => {
                             return Err(RuntimeError::TypeError {
                                 msg: "replace arg 2 must be str".into(),
-                            })
+                            });
                         }
                     };
                     let limit = current_runtime_limits().max_string_length;
@@ -3319,7 +3315,7 @@ impl Interpreter {
                 return Err(RuntimeError::AttributeNotFound {
                     attr: field.to_string(),
                     ty: "str".into(),
-                })
+                });
             }
         })
     }
@@ -3546,7 +3542,7 @@ impl Interpreter {
                 return Err(RuntimeError::AttributeNotFound {
                     attr: field.to_string(),
                     ty: "list".into(),
-                })
+                });
             }
         })
     }
@@ -3615,7 +3611,7 @@ impl Interpreter {
                     _ => {
                         return Err(RuntimeError::TypeError {
                             msg: format!("object of type {} has no len", type_name(&args[0])),
-                        })
+                        });
                     }
                 };
                 Ok(Value::Int(n as i64))
@@ -3633,7 +3629,7 @@ impl Interpreter {
                         return Err(RuntimeError::WrongArgCount {
                             expected: 3,
                             got: n,
-                        })
+                        });
                     }
                 };
                 if step == 0 {
@@ -3855,7 +3851,7 @@ impl Interpreter {
                     _ => {
                         return Err(RuntimeError::TypeError {
                             msg: format!("bad operand for abs: {}", type_name(&args[0])),
-                        })
+                        });
                     }
                 })
             }),
@@ -3889,7 +3885,7 @@ impl Interpreter {
                                     type_name(&acc),
                                     type_name(&v)
                                 ),
-                            })
+                            });
                         }
                     };
                 }
@@ -4944,7 +4940,7 @@ mod runtime_limits_regression_tests {
 
 #[cfg(test)]
 mod core_semantics_regression_tests {
-    use super::{compare_values, run, values_equal, Value};
+    use super::{Value, compare_values, run, values_equal};
     use std::cmp::Ordering;
 
     #[test]
@@ -5091,7 +5087,7 @@ mod destructuring_regression_tests {
 
 #[cfg(test)]
 mod import_and_unicode_regression_tests {
-    use super::{load_module_file, RuntimeError};
+    use super::{RuntimeError, load_module_file};
     use std::fs;
 
     #[test]
@@ -5136,7 +5132,7 @@ mod import_and_unicode_regression_tests {
 
 #[cfg(test)]
 mod cyclic_value_regression_tests {
-    use super::{repr, values_equal, OrdKey, Value};
+    use super::{OrdKey, Value, repr, values_equal};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -5202,7 +5198,7 @@ mod interpolation_expression_regression_tests {
 
 #[cfg(test)]
 mod input_line_regression_tests {
-    use super::{read_input_line_from, RuntimeError};
+    use super::{RuntimeError, read_input_line_from};
     use std::io::Cursor;
 
     #[test]
@@ -5259,7 +5255,7 @@ mod input_line_regression_tests {
 
 #[cfg(test)]
 mod call_scope_retention_regression_tests {
-    use super::{live_frame_environments, native_function, Interpreter, RuntimeError, Value};
+    use super::{Interpreter, RuntimeError, Value, live_frame_environments, native_function};
     use std::cell::Cell;
     use std::rc::Rc;
 

@@ -1,7 +1,7 @@
 // azro-parser — simpler than Python syntax: fn, optional let, None/True/False
 use azro_ast::*;
-use azro_diagnostics::{offset_to_location, Location, ParseError};
-use azro_lexer::{lex, Token, TokenKind};
+use azro_diagnostics::{Location, ParseError, offset_to_location};
+use azro_lexer::{Token, TokenKind, lex};
 
 /// Type alias for the (args, kwargs) tuple returned by `parse_call_args`.
 pub type CallArgs = (Vec<Expr>, Vec<(String, Expr)>);
@@ -1275,22 +1275,22 @@ impl Parser {
                 self.advance();
                 // Check for (params) => body arrow lambda
                 let saved = self.pos;
-                if let Ok(params) = self.parse_params() {
-                    if matches!(self.peek(), TokenKind::RParen) {
+                if let Ok(params) = self.parse_params()
+                    && matches!(self.peek(), TokenKind::RParen)
+                {
+                    self.advance();
+                    if matches!(self.peek(), TokenKind::FatArrow) {
                         self.advance();
-                        if matches!(self.peek(), TokenKind::FatArrow) {
-                            self.advance();
-                            self.validate_params(&params)?;
-                            let body = self.parse_expr()?;
-                            let end = body.span;
-                            return Ok(Spanned::new(
-                                ExprKind::Lambda {
-                                    params,
-                                    body: Box::new(body),
-                                },
-                                start.merge(end),
-                            ));
-                        }
+                        self.validate_params(&params)?;
+                        let body = self.parse_expr()?;
+                        let end = body.span;
+                        return Ok(Spanned::new(
+                            ExprKind::Lambda {
+                                params,
+                                body: Box::new(body),
+                            },
+                            start.merge(end),
+                        ));
                     }
                 }
                 self.pos = saved;
@@ -1718,7 +1718,7 @@ mod regression_tests {
     use super::Parser;
     use crate::parse;
     use azro_ast::{ExprKind, StmtKind};
-    use azro_lexer::{lex, TokenKind};
+    use azro_lexer::{TokenKind, lex};
 
     #[test]
     fn empty_or_unterminated_token_streams_terminate_safely() {

@@ -773,18 +773,19 @@ pub fn parse_syntax_toml(content: &str) -> Result<SyntaxProfile, String> {
                 .ok_or_else(|| format!("line {}: invalid value '{}'", line_no + 1, val_str))?;
 
             // If it's an array that didn't close on this line, set pending_array
-            if let TomlValue::Array(items) = &val {
-                if val_str.trim_start().starts_with('[') && !val_str.trim_end().ends_with(']') {
-                    if items.len() > MAX_SYNTAX_PROFILE_ITEMS {
-                        return Err(format!(
-                            "line {}: syntax array exceeds the {}-item limit",
-                            line_no + 1,
-                            MAX_SYNTAX_PROFILE_ITEMS
-                        ));
-                    }
-                    pending_array = Some((key.clone(), items.clone()));
-                    continue;
+            if let TomlValue::Array(items) = &val
+                && val_str.trim_start().starts_with('[')
+                && !val_str.trim_end().ends_with(']')
+            {
+                if items.len() > MAX_SYNTAX_PROFILE_ITEMS {
+                    return Err(format!(
+                        "line {}: syntax array exceeds the {}-item limit",
+                        line_no + 1,
+                        MAX_SYNTAX_PROFILE_ITEMS
+                    ));
                 }
+                pending_array = Some((key.clone(), items.clone()));
+                continue;
             }
 
             apply_value(&mut profile, &section, &key, val, line_no)?;
@@ -1026,7 +1027,7 @@ fn apply_value(
                         "line {}: unknown top-level key '{}'",
                         line_no + 1,
                         key
-                    ))
+                    ));
                 }
             }
         }
@@ -1044,7 +1045,7 @@ fn apply_value(
                         "line {}: value in [{}] must be a string or array of strings",
                         line_no + 1,
                         section
-                    ))
+                    ));
                 }
             }
         }

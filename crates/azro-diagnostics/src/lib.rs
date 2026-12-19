@@ -131,7 +131,7 @@ pub enum AzroError {
 
 #[cfg(test)]
 mod location_tests {
-    use super::{offset_to_location, Location};
+    use super::{Location, offset_to_location};
 
     #[test]
     fn offsets_count_unicode_characters_not_utf8_bytes() {
