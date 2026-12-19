@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use azro_interpreter::{Interpreter, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 static NATIVE_LOAD_ASSUME_YES: AtomicBool = AtomicBool::new(false);
 
@@ -241,6 +242,78 @@ fn cmd_info() -> Result<(), String> {
     Ok(())
 }
 
+/// Stack of the thread that evaluates REPL input, in bytes. The interpreter
+/// allows 1000 nested calls and needs far more stack than the main thread
+/// has; with less, deep recursion aborts the process instead of reporting the
+/// language's recursion error.
+const REPL_STACK_SIZE: usize = 256 * 1024 * 1024;
+
+/// What the interpreter thread reports for one REPL input.
+enum ReplReply {
+    /// The input ran. `Some` holds the value of a trailing expression, ready
+    /// to print; `None` means there is nothing to print.
+    Evaluated(Option<String>),
+    /// The input does not parse.
+    ParseError(String),
+    /// The input failed at run time.
+    RuntimeError(String),
+    /// The program asked to exit the process with this code.
+    Exit(i32),
+}
+
+/// Own the interpreter and evaluate every input received on `requests`,
+/// reporting each outcome on `replies`. The interpreter is created here and
+/// never leaves: its scopes use `Rc`, which cannot move between threads, and
+/// this thread's stack is large enough for the interpreter's recursion limit.
+fn repl_interpreter_thread(requests: Receiver<String>, replies: Sender<ReplReply>) {
+    azro_std::register_all();
+    let mut interp = Interpreter::new();
+    while let Ok(src) = requests.recv() {
+        let reply = match azro_parser::parse(&src) {
+            Err(e) => ReplReply::ParseError(e.to_string()),
+            Ok(mut module) => match eval_repl_input(&mut interp, &mut module) {
+                Ok(value) => ReplReply::Evaluated(value),
+                Err(azro_interpreter::RuntimeError::ProcessExit { code }) => ReplReply::Exit(code),
+                Err(e) => ReplReply::RuntimeError(e.to_string()),
+            },
+        };
+        if replies.send(reply).is_err() {
+            break;
+        }
+    }
+}
+
+/// Run one parsed REPL input exactly once. Every statement but a trailing
+/// expression goes through the module executor. A trailing expression is
+/// taken out of the module and evaluated by the expression evaluator, which
+/// returns its value, so it is not run once as a statement and a second time
+/// for its value.
+fn eval_repl_input(
+    interp: &mut Interpreter,
+    module: &mut azro_ast::Module,
+) -> Result<Option<String>, azro_interpreter::RuntimeError> {
+    let trailing = match module.stmts.pop() {
+        Some(azro_ast::Stmt {
+            node: azro_ast::StmtKind::Expr(expr),
+            ..
+        }) => Some(expr),
+        Some(stmt) => {
+            module.stmts.push(stmt);
+            None
+        }
+        None => None,
+    };
+    interp.exec_module(module)?;
+    let value = match trailing {
+        Some(expr) => interp.eval_expr(&expr, &interp.globals.clone())?,
+        None => return Ok(None),
+    };
+    Ok(match value {
+        Value::None => None,
+        value => Some(value.to_string()),
+    })
+}
+
 fn cmd_repl() -> Result<(), String> {
     println!(
         "{}",
@@ -251,7 +324,14 @@ fn cmd_repl() -> Result<(), String> {
     println!("{}", "Type 'exit' or Ctrl-D to quit.".dimmed());
     println!();
     let mut rl = rustyline::DefaultEditor::new().map_err(|e| e.to_string())?;
-    let mut interp = Interpreter::new();
+    // This thread keeps the line editor. The interpreter lives on a thread
+    // with a large stack and receives each input over a channel.
+    let (request_tx, request_rx) = mpsc::channel::<String>();
+    let (reply_tx, reply_rx) = mpsc::channel::<ReplReply>();
+    std::thread::Builder::new()
+        .stack_size(REPL_STACK_SIZE)
+        .spawn(move || repl_interpreter_thread(request_rx, reply_tx))
+        .map_err(|e| format!("spawn: {e}"))?;
     let mut buf = String::new();
     loop {
         let prompt = if buf.is_empty() {
@@ -282,26 +362,16 @@ fn cmd_repl() -> Result<(), String> {
         }
         let src = buf.clone();
         buf.clear();
-        match azro_parser::parse(&src) {
-            Err(e) => eprintln!("{} {e}", "parse error:".red().bold()),
-            Ok(m) => match interp.exec_module(&m) {
-                Ok(()) => {
-                    if let Some(s) = m.stmts.last() {
-                        if let azro_ast::StmtKind::Expr(e) = &s.node {
-                            match interp.eval_expr(e, &interp.globals.clone()) {
-                                Ok(v) if !matches!(v, azro_interpreter::Value::None) => {
-                                    println!("{}", format!("{v}").blue())
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Err(azro_interpreter::RuntimeError::ProcessExit { code }) => {
-                    std::process::exit(code)
-                }
-                Err(e) => eprintln!("{} {e}", "runtime error:".red().bold()),
-            },
+        request_tx
+            .send(src)
+            .map_err(|_| "REPL interpreter thread panicked".to_string())?;
+        match reply_rx.recv() {
+            Ok(ReplReply::Evaluated(Some(value))) => println!("{}", value.blue()),
+            Ok(ReplReply::Evaluated(None)) => {}
+            Ok(ReplReply::ParseError(e)) => eprintln!("{} {e}", "parse error:".red().bold()),
+            Ok(ReplReply::RuntimeError(e)) => eprintln!("{} {e}", "runtime error:".red().bold()),
+            Ok(ReplReply::Exit(code)) => std::process::exit(code),
+            Err(_) => return Err("REPL interpreter thread panicked".to_string()),
         }
     }
     println!("{}", "Goodbye!".dimmed());
