@@ -1,0 +1,16 @@
+[package]
+name = "azro-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "LLVM backend boundary of the Azro compiler: Inkwell 0.11.0 with LLVM 23.1 behind the llvm23-1 feature."
+
+[features]
+# Off by default: the build needs an LLVM 23.1 installation only when it is on.
+llvm23-1 = ["dep:inkwell"]
+
+[dependencies]
+inkwell = { version = "=0.11.0", features = ["llvm23-1"], optional = true }

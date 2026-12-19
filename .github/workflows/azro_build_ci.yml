@@ -1,5 +1,7 @@
 # Destination-owned build workflow of the azro-build mirror. It builds only the
 # code in this checkout with a pinned toolchain on standard GitHub-hosted runners.
+# The llvm-feature job installs LLVM 23 from the LLVM apt repository and runs the
+# feature build of azro-codegen (Inkwell 0.11.0, llvm-sys 231) on Linux only.
 name: build
 on:
   push:
@@ -75,3 +77,43 @@ jobs:
       - name: Release tests
         if: always()
         run: cargo test --workspace --release --locked
+  llvm-feature:
+    name: Linux LLVM 23.1 feature build of azro-codegen
+    # The apt suite below is the one for Ubuntu 24.04 (noble), so the image is pinned.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # llvm-sys 231 looks for llvm-config only in <prefix>/bin when this is set.
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    steps:
+      - name: Check out the snapshot
+        shell: bash
+        run: git clone --no-tags --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_WORKSPACE"
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustc --version
+          cargo --version
+      - name: Cache the cargo registry
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-1.100.1-
+      - name: Install LLVM 23 from the LLVM apt repository
+        # Signed by the LLVM apt key (fingerprint 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421).
+        # llvm-23-dev brings libllvm23, libffi-dev, libncurses-dev, libxml2-dev and
+        # libz3-dev; the two zlib packages serve the static system libraries.
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          test "$(gpg --show-keys --with-colons /etc/apt/trusted.gpg.d/apt.llvm.org.asc | awk -F: '$1 == "fpr" { print $10; exit }')" = "6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-23-dev zlib1g-dev libzstd-dev
+          "$LLVM_SYS_231_PREFIX/bin/llvm-config" --version
+      - name: Feature tests
+        run: cargo test -p azro-codegen --features llvm23-1 --locked -- --nocapture
+      - name: Feature clippy
+        if: always()
+        run: cargo clippy -p azro-codegen --all-targets --features llvm23-1 --locked -- -D warnings

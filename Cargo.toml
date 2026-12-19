@@ -9,6 +9,7 @@ members = [
     "crates/azro-pkg",
     "crates/azro-syntax",
     "crates/azro-cli",
+    "crates/azro-codegen",
 ]
 resolver = "3"
 
