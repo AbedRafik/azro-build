@@ -1,0 +1,10 @@
+# Freezes arrow lambdas with zero, one or two parameters, a default value and a direct call.
+double = x => x * 2
+add = (a, b) => a + b
+zero = () => 0
+f = (a, b = 10) => a + b
+? double(21)
+? add(1, 2)
+? zero()
+? f(1)
+? (() => 42)()

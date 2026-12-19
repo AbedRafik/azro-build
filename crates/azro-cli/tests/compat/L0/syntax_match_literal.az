@@ -1,0 +1,12 @@
+# Freezes match: the first arm whose pattern equals the subject runs; else runs when none does.
+fn name(n)
+    match n
+        1
+            return "one"
+        2
+            return "two"
+        else
+            return "many"
+? name(1)
+? name(2)
+? name(9)

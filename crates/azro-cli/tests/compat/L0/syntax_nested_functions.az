@@ -1,0 +1,7 @@
+# Freezes a function defined inside another function: it reads the enclosing variables.
+fn outer()
+    base = 10
+    fn inner()
+        return base + 1
+    return inner()
+? outer()

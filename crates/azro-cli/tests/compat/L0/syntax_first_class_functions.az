@@ -1,0 +1,9 @@
+# Freezes functions as values: bound to a variable and passed as an argument.
+fn double(x)
+    return x * 2
+fn apply(f, x)
+    return f(x)
+let f = double
+? f(2)
+? apply(double, 3)
+? apply(x => x + 1, 1)

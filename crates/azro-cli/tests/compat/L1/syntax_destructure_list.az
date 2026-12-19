@@ -1,0 +1,9 @@
+# Freezes list destructuring of a list and of a tuple, and the bracket assignment that swaps.
+let [a, b] = [10, 20]
+? a + b
+let [x, y] = (1, 2)
+? x + y
+m = 1
+n = 2
+[m, n] = [n, m]
+? m

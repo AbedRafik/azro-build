@@ -1,0 +1,5 @@
+# Freezes the pipeline: the left value becomes the first argument of the right call.
+import list
+double = x => x * 2
+? [1, 2, 3] |> list.sum |> double
+? 5 |> double

@@ -1,0 +1,6 @@
+# Freezes the built-ins int, float, str and type.
+? int("12")
+? float("1.5")
+? str(12)
+? type(1)
+? type("a")

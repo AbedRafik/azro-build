@@ -1,0 +1,275 @@
+//! The textual form of the Typed IR: the grammar of section 6.1 of
+//! `docs/architecture/TYPED_IR.md` and its two listings.
+//!
+//! Every function prints one instruction per line, its blocks in order and the
+//! location of every instruction. The printer reads the structures only, so
+//! it is deterministic: equal structures print the same text.
+
+use crate::{
+    Block, Function, Instruction, Label, Module, Op, Param, SlotDecl, Terminator, ValueId,
+};
+
+/// The column (from 0) at which the comment of a slot declaration starts, as
+/// in listing 6.2.
+const COMMENT_COLUMN: usize = 48;
+
+/// Prints a module: the header comment with its name, its slot declarations
+/// on the lines that follow, then its functions, each preceded by an empty
+/// line.
+pub fn print_module(module: &Module) -> String {
+    let mut text = format!("; Azro Typed IR, slice 0, module {}\n", module.name);
+    for slot in &module.slots {
+        text.push_str(&slot_decl(slot, "mod "));
+        text.push('\n');
+    }
+    for function in &module.functions {
+        text.push('\n');
+        text.push_str(&print_function(function));
+    }
+    text
+}
+
+/// Prints a function: its header, its local slots and its blocks.
+pub fn print_function(function: &Function) -> String {
+    let mut text = format!(
+        "fn {}({}) -> {}",
+        function.name,
+        params(&function.params),
+        function.result
+    );
+    if let Some(loc) = &function.loc {
+        text.push_str(&format!(" {loc}"));
+    }
+    text.push_str(" {\n");
+    for slot in &function.slots {
+        text.push_str(&slot_decl(slot, ""));
+        text.push('\n');
+    }
+    for (index, block) in function.blocks.iter().enumerate() {
+        let block_params = if index == 0 {
+            &function.params
+        } else {
+            &block.params
+        };
+        text.push_str(&block_text(&block.label, block_params, block));
+    }
+    text.push_str("}\n");
+    text
+}
+
+/// Prints one block: its label line, its instructions and its terminator.
+/// The label line carries the parameters of the block itself.
+pub fn print_block(block: &Block) -> String {
+    block_text(&block.label, &block.params, block)
+}
+
+/// Prints one instruction: one line, indented by two spaces and ended by a
+/// newline, as it appears inside a block.
+pub fn print_instruction(instruction: &Instruction) -> String {
+    instruction_line(instruction)
+}
+
+/// Prints one terminator: one line, indented by two spaces and ended by a
+/// newline, as it appears at the end of a block.
+pub fn print_terminator(terminator: &Terminator) -> String {
+    terminator_line(terminator)
+}
+
+fn block_text(label: &Label, block_params: &[Param], block: &Block) -> String {
+    let mut text = format!("{}({}):\n", label, params(block_params));
+    for instruction in &block.instrs {
+        text.push_str(&instruction_line(instruction));
+    }
+    text.push_str(&terminator_line(&block.term));
+    text
+}
+
+fn params(params: &[Param]) -> String {
+    params
+        .iter()
+        .map(|param| format!("{}: {}", param.name, param.ty))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn slot_decl(slot: &SlotDecl, prefix: &str) -> String {
+    let mut text = format!("{prefix}{} = slot dynamic", slot.name);
+    if let Some(comment) = &slot.comment {
+        let padding = COMMENT_COLUMN.saturating_sub(text.len()).max(1);
+        text.push_str(&" ".repeat(padding));
+        text.push_str("; ");
+        text.push_str(comment);
+    }
+    text
+}
+
+fn instruction_line(instruction: &Instruction) -> String {
+    let mut line = String::from("  ");
+    if let Some(result) = &instruction.result {
+        line.push_str(&format!("{result} = "));
+    }
+    line.push_str(&op_text(&instruction.op));
+    if let Some(ty) = &instruction.ty {
+        line.push_str(&format!(" -> {ty}"));
+    }
+    line.push_str(&format!(" {}\n", instruction.loc));
+    line
+}
+
+fn op_text(op: &Op) -> String {
+    match op {
+        Op::ConstInt(value) => format!("const.int {value}"),
+        Op::ConstFloat(value) => format!("const.float {}", float_literal(*value)),
+        Op::ConstBool(value) => format!("const.bool {value}"),
+        Op::ConstStr(value) => format!("const.str {}", string_literal(value)),
+        Op::ConstNone => "const.none".to_owned(),
+        Op::Box { operand } => format!("box {operand}"),
+        Op::Unbox { operand } => format!("unbox {operand}"),
+        Op::KindTest { operand, kind } => format!("kind.test {operand}, {kind}"),
+        Op::StoreBox { slot, operand } => format!("store.box {slot}, {operand}"),
+        Op::LoadGlobal { slot } => format!("load.global {slot}"),
+        Op::LoadLocal {
+            slot,
+            name,
+            module_slot,
+        } => match module_slot {
+            Some(module_slot) => format!(
+                "load.local {slot}, {}, [{module_slot}]",
+                string_literal(name)
+            ),
+            None => format!("load.local {slot}, {}", string_literal(name)),
+        },
+        Op::Truthy { operand } => format!("truthy {operand}"),
+        Op::DynTruthy { operand } => format!("dyn.truthy {operand}"),
+        Op::Unary { op, operand } => format!("{op} {operand}"),
+        Op::Binary { op, lhs, rhs } => format!("{op} {lhs}, {rhs}"),
+        Op::Call { callee, args } => format!("call {callee}({})", values(args)),
+        Op::DynCall {
+            callee,
+            args,
+            kwargs,
+        } => {
+            let mut text = format!("dyn.call {callee}, [{}]", values(args));
+            if !kwargs.is_empty() {
+                let kwargs = kwargs
+                    .iter()
+                    .map(|kwarg| format!("{} = {}", kwarg.name, kwarg.value))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                text.push_str(&format!(", [{kwargs}]"));
+            }
+            text
+        }
+        Op::Print { operand } => format!("print {operand}"),
+        Op::DynBinop { op, lhs, rhs } => format!("dyn.binop {op} {lhs}, {rhs}"),
+        Op::DynUnop { op, operand } => format!("dyn.unop {op} {operand}"),
+    }
+}
+
+fn terminator_line(terminator: &Terminator) -> String {
+    let mut line = String::from("  ");
+    let loc = match terminator {
+        Terminator::Jump { target, args, loc } => {
+            line.push_str("jump ");
+            line.push_str(&edge(target, args));
+            loc
+        }
+        Terminator::Br {
+            cond,
+            then_edge,
+            else_edge,
+            loc,
+        } => {
+            line.push_str(&format!(
+                "br {cond}, {}, {}",
+                edge(&then_edge.target, &then_edge.args),
+                edge(&else_edge.target, &else_edge.args)
+            ));
+            loc
+        }
+        Terminator::Ret { value, loc } => {
+            match value {
+                Some(value) => line.push_str(&format!("ret {value}")),
+                None => line.push_str("ret"),
+            }
+            loc
+        }
+        Terminator::Raise { code, loc } => {
+            line.push_str(&format!("raise {code} => err()"));
+            loc
+        }
+        Terminator::RaiseType { op, lhs, rhs, loc } => {
+            match rhs {
+                Some(rhs) => line.push_str(&format!("raise.type {op} {lhs}, {rhs} => err()")),
+                None => line.push_str(&format!("raise.type {op} {lhs} => err()")),
+            }
+            loc
+        }
+        Terminator::RaiseUndefined { name, loc } => {
+            line.push_str(&format!(
+                "raise.undefined {} => err()",
+                string_literal(name)
+            ));
+            loc
+        }
+        Terminator::RetErr => {
+            line.push_str("ret_err\n");
+            return line;
+        }
+    };
+    line.push_str(&format!(" {loc}\n"));
+    line
+}
+
+fn edge(label: &Label, args: &[ValueId]) -> String {
+    format!("{label}({})", values(args))
+}
+
+fn values(values: &[ValueId]) -> String {
+    values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The text of a float constant: `nan`, `inf` or `-inf`; otherwise the
+/// shortest decimal that reads back as the same value, with a fraction digit
+/// when the value is whole (`1.0`, `2.5`, `1e300`).
+fn float_literal(value: f64) -> String {
+    if value.is_nan() {
+        "nan".to_owned()
+    } else if value.is_infinite() {
+        if value.is_sign_negative() {
+            "-inf".to_owned()
+        } else {
+            "inf".to_owned()
+        }
+    } else {
+        format!("{value:?}")
+    }
+}
+
+/// The text of a string constant between double quotes. `"` and `\` are
+/// written `\"` and `\\`, the line and tabulation breaks `\n`, `\r` and `\t`,
+/// and every other control character `\u{..}`, so that a constant never
+/// breaks its line.
+fn string_literal(value: &str) -> String {
+    let mut text = String::with_capacity(value.len() + 2);
+    text.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            '\n' => text.push_str("\\n"),
+            '\r' => text.push_str("\\r"),
+            '\t' => text.push_str("\\t"),
+            character if character.is_control() => {
+                text.push_str(&format!("\\u{{{:x}}}", u32::from(character)))
+            }
+            character => text.push(character),
+        }
+    }
+    text.push('"');
+    text
+}

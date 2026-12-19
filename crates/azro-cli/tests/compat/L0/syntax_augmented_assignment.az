@@ -1,0 +1,15 @@
+# Freezes the augmented assignment operators on a number and on a string.
+x = 1
+x += 2
+? x
+x -= 1
+? x
+x *= 6
+? x
+x /= 4
+? x
+x %= 2
+? x
+s = "ab"
+s += "cd"
+? s

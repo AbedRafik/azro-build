@@ -1,0 +1,4 @@
+# Freezes *rest in a list destructuring: the remaining elements form a list.
+let [first, second, *rest] = [1, 2, 3, 4]
+? first + second
+? rest

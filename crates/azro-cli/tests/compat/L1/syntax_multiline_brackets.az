@@ -1,0 +1,9 @@
+# Freezes line breaks and a trailing comma inside brackets and a parameter list.
+let xs = [
+    1,
+    2,
+]
+fn add(a, b,)
+    return a + b
+? xs
+? add(1, 2,)

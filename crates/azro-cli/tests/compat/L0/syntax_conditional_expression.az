@@ -1,0 +1,6 @@
+# Freezes the conditional expression: a value if the condition is true, else another value.
+n = 7
+? "big" if n > 5 else "small"
+? "even" if n % 2 == 0 else "odd"
+let label = "big" if n > 5 else "small"
+? label

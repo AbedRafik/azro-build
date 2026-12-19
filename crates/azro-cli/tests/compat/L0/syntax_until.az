@@ -1,0 +1,5 @@
+# Freezes until: the body repeats as long as the condition is false.
+i = 0
+until i >= 3
+    ? i
+    i += 1

@@ -1,0 +1,6 @@
+# Freezes appending to a list with append, and the sum of the list module.
+import list
+xs = [1, 2]
+xs.append(3)
+? xs
+? list.sum(xs)

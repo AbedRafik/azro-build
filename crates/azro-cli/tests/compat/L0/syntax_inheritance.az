@@ -1,0 +1,12 @@
+# Freezes inheritance: a class with a base class keeps the methods of the base and can redefine one.
+class Animal
+    fn __init__(self, name)
+        self.name = name
+    fn speak(self)
+        return $"${self.name} makes a sound"
+class Dog(Animal)
+    fn speak(self)
+        return $"${self.name} barks"
+let d = Dog("Rex")
+? d.name
+? d.speak()

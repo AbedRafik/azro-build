@@ -1,0 +1,5 @@
+# Freezes and, or and not as value operators: and and or return one of their operands.
+? 0 or "x"
+? 1 and 2
+? null or "d"
+? not ""

@@ -1,0 +1,4 @@
+# Freezes the escape sequences \t and \n and a string literal that spans two lines.
+? "a\tb"
+? "line one
+line two"

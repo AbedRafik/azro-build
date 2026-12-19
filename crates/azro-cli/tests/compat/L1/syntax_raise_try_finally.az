@@ -1,0 +1,13 @@
+# Freezes raise inside a function called from try: catch receives the error and finally runs.
+fn check(n)
+    if n < 0
+        raise "negative"
+    return n
+try
+    ? check(5)
+    ? check(-1)
+    ? "not printed"
+catch e
+    ? "caught"
+finally
+    ? "done"

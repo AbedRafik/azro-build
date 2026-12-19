@@ -1,0 +1,3 @@
+# Freezes range with a start, a stop and a negative step.
+for i in range(4, 0, -2)
+    ? i

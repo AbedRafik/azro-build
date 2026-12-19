@@ -1,0 +1,631 @@
+//! The Azro Typed IR, slice 0: the structures of sections 3 to 5 of
+//! `docs/architecture/TYPED_IR.md` (third version).
+//!
+//! The IR names Azro types (`int`, `float`) and never LLVM types. The
+//! "Lowering" column of the instruction tables of section 4 documents the
+//! backend and is not modelled: no structure of this crate carries an LLVM
+//! type, an LLVM instruction name or an Inkwell name.
+//!
+//! The textual form of section 6.1 is printed by [`printer`]. A [`Block`] is
+//! a list of [`Instruction`]s followed by exactly one [`Terminator`].
+
+use std::fmt;
+
+macro_rules! identifiers {
+    ($($(#[$doc:meta])* $name:ident, $sigil:literal;)*) => {
+        $(
+            $(#[$doc])*
+            #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+            pub struct $name(String);
+
+            impl $name {
+                /// Creates the identifier from its name, written without its sigil.
+                pub const fn new(name: String) -> Self {
+                    Self(name)
+                }
+
+                /// The name of the identifier, without its sigil.
+                pub fn as_str(&self) -> &str {
+                    &self.0
+                }
+            }
+
+            impl From<&str> for $name {
+                fn from(name: &str) -> Self {
+                    Self(name.to_owned())
+                }
+            }
+
+            impl From<String> for $name {
+                fn from(name: String) -> Self {
+                    Self(name)
+                }
+            }
+
+            impl fmt::Display for $name {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    write!(f, "{}{}", $sigil, self.0)
+                }
+            }
+        )*
+    };
+}
+
+identifiers! {
+    /// A value `%name`: defined by one instruction, or a parameter of a block.
+    ValueId, "%";
+    /// A slot `$name`: a storage slot that holds a box.
+    SlotId, "$";
+    /// A block label, written without a sigil.
+    Label, "";
+    /// A function name `@name`.
+    FnName, "@";
+}
+
+macro_rules! named_codes {
+    (
+        $(#[$doc:meta])*
+        pub enum $name:ident {
+            $($variant:ident => $text:literal),* $(,)?
+        }
+    ) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($variant),*
+        }
+
+        impl $name {
+            /// The ABI name of the code.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),*
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+named_codes! {
+    /// The kind of a box (section 3): the `AZVK_*` names of the kind table of
+    /// `RUNTIME_ABI.md`. Slice 0 produces `Int`, `Float`, `Bool`, `StrStatic`,
+    /// `None`, `Function` and `NativeFunction`. `Invalid` is what a slot holds
+    /// before its binding is defined. The other kinds are reserved and never
+    /// produced.
+    pub enum Kind {
+        Invalid => "AZVK_INVALID",
+        Int => "AZVK_INT",
+        Float => "AZVK_FLOAT",
+        Bool => "AZVK_BOOL",
+        StrStatic => "AZVK_STR_STATIC",
+        None => "AZVK_NONE",
+        List => "AZVK_LIST",
+        Dict => "AZVK_DICT",
+        Tuple => "AZVK_TUPLE",
+        Function => "AZVK_FUNCTION",
+        NativeFunction => "AZVK_NATIVE_FUNCTION",
+        Class => "AZVK_CLASS",
+        Instance => "AZVK_INSTANCE",
+        Ref => "AZVK_REF",
+        Str => "AZVK_STR",
+    }
+}
+
+named_codes! {
+    /// An operator code, the `AZOP_*` names of `RUNTIME_ABI.md`: the operand
+    /// `O` of `dyn.binop`, `dyn.unop` and `raise.type`.
+    pub enum OperatorCode {
+        Add => "AZOP_ADD",
+        Sub => "AZOP_SUB",
+        Mul => "AZOP_MUL",
+        Div => "AZOP_DIV",
+        FloorDiv => "AZOP_FLOORDIV",
+        Mod => "AZOP_MOD",
+        Pow => "AZOP_POW",
+        BitAnd => "AZOP_BITAND",
+        BitOr => "AZOP_BITOR",
+        BitXor => "AZOP_BITXOR",
+        Shl => "AZOP_SHL",
+        Shr => "AZOP_SHR",
+        Eq => "AZOP_EQ",
+        Ne => "AZOP_NE",
+        Lt => "AZOP_LT",
+        Le => "AZOP_LE",
+        Gt => "AZOP_GT",
+        Ge => "AZOP_GE",
+        In => "AZOP_IN",
+        NotIn => "AZOP_NOTIN",
+        Is => "AZOP_IS",
+        IsNot => "AZOP_ISNOT",
+        Neg => "AZOP_NEG",
+        BitNot => "AZOP_BITNOT",
+        Not => "AZOP_NOT",
+    }
+}
+
+named_codes! {
+    /// An error code, the `AZ_ERR_*` names of `RUNTIME_ABI.md`: the code `C`
+    /// of a `raise` terminator.
+    pub enum ErrorCode {
+        DivByZero => "AZ_ERR_DIV_BY_ZERO",
+        IntDivOverflow => "AZ_ERR_INT_DIV_OVERFLOW",
+        ModByZero => "AZ_ERR_MOD_BY_ZERO",
+        IntModOverflow => "AZ_ERR_INT_MOD_OVERFLOW",
+        StackOverflow => "AZ_ERR_STACK_OVERFLOW",
+        Output => "AZ_ERR_OUTPUT",
+        Internal => "AZ_ERR_INTERNAL",
+        Type => "AZ_ERR_TYPE",
+        Value => "AZ_ERR_VALUE",
+        UndefinedName => "AZ_ERR_UNDEFINED_NAME",
+        NotCallable => "AZ_ERR_NOT_CALLABLE",
+        WrongArgCount => "AZ_ERR_WRONG_ARG_COUNT",
+        SizeLimit => "AZ_ERR_SIZE_LIMIT",
+        Unsupported => "AZ_ERR_UNSUPPORTED",
+    }
+}
+
+/// A source location `@line:column`, with a 1-based line and column: the
+/// position of the one source token that section 4.13 assigns to the family of
+/// the instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceLoc {
+    /// The line, from 1.
+    pub line: u32,
+    /// The column, from 1.
+    pub column: u32,
+}
+
+impl SourceLoc {
+    /// Creates the location `@line:column`.
+    pub const fn new(line: u32, column: u32) -> Self {
+        Self { line, column }
+    }
+}
+
+impl fmt::Display for SourceLoc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "@{}:{}", self.line, self.column)
+    }
+}
+
+/// An IR type (section 3). `error` and `never` are analysis types, no
+/// instruction produces a value of either, so they are not IR types here.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Type {
+    /// `int`: the 64-bit signed integer.
+    Int,
+    /// `float`: the IEEE-754 binary64 number.
+    Float,
+    /// `bool`.
+    Bool,
+    /// `str`: static UTF-8 bytes.
+    Str,
+    /// `none`: the single null value.
+    None,
+    /// `function`.
+    Function,
+    /// `union(m1, m2, ...)`: one to four members, in the table order.
+    Union(Vec<Type>),
+    /// `dynamic`: a box of any kind.
+    Dynamic,
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int => f.write_str("int"),
+            Self::Float => f.write_str("float"),
+            Self::Bool => f.write_str("bool"),
+            Self::Str => f.write_str("str"),
+            Self::None => f.write_str("none"),
+            Self::Function => f.write_str("function"),
+            Self::Union(members) => write!(
+                f,
+                "union({})",
+                members
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Dynamic => f.write_str("dynamic"),
+        }
+    }
+}
+
+/// A parameter `%name: T` of a function or of a block.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Param {
+    /// The value the parameter defines.
+    pub name: ValueId,
+    /// The type of the parameter.
+    pub ty: Type,
+}
+
+/// A keyword argument `name = %value` of a `dyn.call`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KwArg {
+    /// The name of the parameter.
+    pub name: String,
+    /// The value passed.
+    pub value: ValueId,
+}
+
+/// A slot declaration `$name = slot dynamic`, in a function or in a module
+/// (table 4.3). A slot always holds a box, so it has no other type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotDecl {
+    /// The slot.
+    pub name: SlotId,
+    /// A comment written after the declaration, on the same line.
+    pub comment: Option<String>,
+}
+
+/// An edge to a block: its label and the arguments passed to the parameters
+/// of the block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edge {
+    /// The label of the target block.
+    pub target: Label,
+    /// One argument per parameter of the target block.
+    pub args: Vec<ValueId>,
+}
+
+/// One instruction of a block, `[ %r = ] opname { operand } [ -> T ] @l:c`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instruction {
+    /// The value the instruction defines, when its row has a result.
+    pub result: Option<ValueId>,
+    /// The result type written after `->`. The printer writes `-> T` exactly
+    /// when this is `Some`. A row whose table writes no `-> T` leaves it
+    /// `None`: its result type is the one fixed by the row.
+    pub ty: Option<Type>,
+    /// The operation and its operands.
+    pub op: Op,
+    /// The source location of the instruction.
+    pub loc: SourceLoc,
+}
+
+/// The operation of an [`Instruction`] and its operands: the rows of the
+/// tables 4.1 to 4.11.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    /// `const.int N` (4.1).
+    ConstInt(i64),
+    /// `const.float X` (4.1).
+    ConstFloat(f64),
+    /// `const.bool true` or `false` (4.1).
+    ConstBool(bool),
+    /// `const.str "bytes"` (4.1).
+    ConstStr(String),
+    /// `const.none` (4.1).
+    ConstNone,
+    /// `box %a -> T`, with `T` in [`Instruction::ty`] (4.2).
+    Box { operand: ValueId },
+    /// `unbox %a -> M`, with `M` in [`Instruction::ty`] (4.2).
+    Unbox { operand: ValueId },
+    /// `kind.test %a, K -> bool` (4.2).
+    KindTest { operand: ValueId, kind: Kind },
+    /// `store.box $s, %v` (4.3).
+    StoreBox { slot: SlotId, operand: ValueId },
+    /// `load.global $s -> dynamic` (4.3).
+    LoadGlobal { slot: SlotId },
+    /// `load.local $s, "x", [$m] -> dynamic`: `module_slot` is the optional
+    /// `$m` (4.3).
+    LoadLocal {
+        slot: SlotId,
+        name: String,
+        module_slot: Option<SlotId>,
+    },
+    /// `truthy %a -> bool` (4.4).
+    Truthy { operand: ValueId },
+    /// `dyn.truthy %a -> bool` (4.4).
+    DynTruthy { operand: ValueId },
+    /// A unary operation of 4.5, 4.6 or 4.7: `ineg`, `bnot`, `i2f`, `b2i`,
+    /// `fneg`.
+    Unary { op: UnaryOp, operand: ValueId },
+    /// A binary operation of 4.5 to 4.8.
+    Binary {
+        op: BinaryOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// `call @f(%a, ...) -> T`, with `T` in [`Instruction::ty`] (4.10).
+    Call { callee: FnName, args: Vec<ValueId> },
+    /// `dyn.call %f, [%a, ...], [k = %v, ...] -> dynamic` (4.10).
+    DynCall {
+        callee: ValueId,
+        args: Vec<ValueId>,
+        kwargs: Vec<KwArg>,
+    },
+    /// `print %v` (4.10).
+    Print { operand: ValueId },
+    /// `dyn.binop O %a, %b -> dynamic` (4.11).
+    DynBinop {
+        op: OperatorCode,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// `dyn.unop O %a -> dynamic` (4.11).
+    DynUnop { op: OperatorCode, operand: ValueId },
+}
+
+/// The opcodes with one operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    /// `ineg`: unary `-` on an `int`, wrapping.
+    INeg,
+    /// `bnot`: `~` on an `int`.
+    BNot,
+    /// `i2f`: an `int` converted to a `float`.
+    I2F,
+    /// `b2i`: a `bool` converted to an `int`.
+    B2I,
+    /// `fneg`: unary `-` on a `float`.
+    FNeg,
+}
+
+impl fmt::Display for UnaryOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::INeg => "ineg",
+            Self::BNot => "bnot",
+            Self::I2F => "i2f",
+            Self::B2I => "b2i",
+            Self::FNeg => "fneg",
+        };
+        f.write_str(name)
+    }
+}
+
+/// The opcodes with two operands. `BAnd`, `BOr` and `BXor` are the row of
+/// 4.5 on two `int` and the row of 4.6 on two `bool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinaryOp {
+    /// `iadd`.
+    IAdd,
+    /// `isub`.
+    ISub,
+    /// `imul`.
+    IMul,
+    /// `band`.
+    BAnd,
+    /// `bor`.
+    BOr,
+    /// `bxor`.
+    BXor,
+    /// `ishl`.
+    IShl,
+    /// `ishr`.
+    IShr,
+    /// `itrue_div`.
+    ITrueDiv,
+    /// `ifloor_div`.
+    IFloorDiv,
+    /// `imod`.
+    IMod,
+    /// `ipow`.
+    IPow,
+    /// `beq`.
+    BEq,
+    /// `bne`.
+    BNe,
+    /// `fadd`.
+    FAdd,
+    /// `fsub`.
+    FSub,
+    /// `fmul`.
+    FMul,
+    /// `fpow`.
+    FPow,
+    /// `fdiv`.
+    FDiv,
+    /// `ffloor_div`.
+    FFloorDiv,
+    /// `fmod`.
+    FMod,
+    /// `ieq`.
+    IEq,
+    /// `ine`.
+    INe,
+    /// `ilt`.
+    ILt,
+    /// `ile`.
+    ILe,
+    /// `igt`.
+    IGt,
+    /// `ige`.
+    IGe,
+    /// `feq`.
+    FEq,
+    /// `fne`.
+    FNe,
+    /// `flt`.
+    FLt,
+    /// `fle`.
+    FLe,
+    /// `fgt`.
+    FGt,
+    /// `fge`.
+    FGe,
+    /// `seq`.
+    SEq,
+    /// `sne`.
+    SNe,
+    /// `slt`.
+    SLt,
+    /// `sle`.
+    SLe,
+    /// `sgt`.
+    SGt,
+    /// `sge`.
+    SGe,
+}
+
+impl fmt::Display for BinaryOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::IAdd => "iadd",
+            Self::ISub => "isub",
+            Self::IMul => "imul",
+            Self::BAnd => "band",
+            Self::BOr => "bor",
+            Self::BXor => "bxor",
+            Self::IShl => "ishl",
+            Self::IShr => "ishr",
+            Self::ITrueDiv => "itrue_div",
+            Self::IFloorDiv => "ifloor_div",
+            Self::IMod => "imod",
+            Self::IPow => "ipow",
+            Self::BEq => "beq",
+            Self::BNe => "bne",
+            Self::FAdd => "fadd",
+            Self::FSub => "fsub",
+            Self::FMul => "fmul",
+            Self::FPow => "fpow",
+            Self::FDiv => "fdiv",
+            Self::FFloorDiv => "ffloor_div",
+            Self::FMod => "fmod",
+            Self::IEq => "ieq",
+            Self::INe => "ine",
+            Self::ILt => "ilt",
+            Self::ILe => "ile",
+            Self::IGt => "igt",
+            Self::IGe => "ige",
+            Self::FEq => "feq",
+            Self::FNe => "fne",
+            Self::FLt => "flt",
+            Self::FLe => "fle",
+            Self::FGt => "fgt",
+            Self::FGe => "fge",
+            Self::SEq => "seq",
+            Self::SNe => "sne",
+            Self::SLt => "slt",
+            Self::SLe => "sle",
+            Self::SGt => "sgt",
+            Self::SGe => "sge",
+        };
+        f.write_str(name)
+    }
+}
+
+/// The terminator of a block: the last line of the block (tables 4.9 and
+/// 4.12). Every terminator ends with its source location, except `ret_err`,
+/// which has none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Terminator {
+    /// `jump b(%a, ...)`: an unconditional edge.
+    Jump {
+        /// The target block.
+        target: Label,
+        /// One argument per parameter of the target block.
+        args: Vec<ValueId>,
+        /// The source location.
+        loc: SourceLoc,
+    },
+    /// `br %c, b1(...), b2(...)`: the first edge when the condition is true,
+    /// the second otherwise.
+    Br {
+        /// The condition, of type `bool`.
+        cond: ValueId,
+        /// The edge taken when the condition is true.
+        then_edge: Edge,
+        /// The edge taken otherwise.
+        else_edge: Edge,
+        /// The source location.
+        loc: SourceLoc,
+    },
+    /// `ret %v`, or `ret` alone when the result type of the function is
+    /// `none`.
+    Ret {
+        /// The value returned, when the function returns one.
+        value: Option<ValueId>,
+        /// The source location.
+        loc: SourceLoc,
+    },
+    /// `ret_err`: the error return, which has no source location.
+    RetErr,
+    /// `raise C => err()`.
+    Raise {
+        /// The error code.
+        code: ErrorCode,
+        /// The source location.
+        loc: SourceLoc,
+    },
+    /// `raise.type O %a, %b => err()`, or `raise.type O %a => err()` for a
+    /// unary operator (`rhs` is then `None`).
+    RaiseType {
+        /// The operator code.
+        op: OperatorCode,
+        /// The left operand, or the single operand of a unary operator.
+        lhs: ValueId,
+        /// The right operand, absent for a unary operator.
+        rhs: Option<ValueId>,
+        /// The source location.
+        loc: SourceLoc,
+    },
+    /// `raise.undefined "x" => err()`.
+    RaiseUndefined {
+        /// The undefined name.
+        name: String,
+        /// The source location.
+        loc: SourceLoc,
+    },
+}
+
+/// A block: its label, the parameters its predecessors pass on each edge,
+/// its instructions in execution order and its terminator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    /// The label, unique inside its function.
+    pub label: Label,
+    /// The parameters of the block.
+    ///
+    /// The parameters of the entry block of a function are the parameters of
+    /// the function ([`Function::params`]); the `params` of that block is
+    /// left empty and the printer does not read it.
+    pub params: Vec<Param>,
+    /// The instructions, in execution order.
+    pub instrs: Vec<Instruction>,
+    /// The last line of the block.
+    pub term: Terminator,
+}
+
+/// A function `fn @name(%p: T, ...) -> R @l:c { ... }` (section 5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    /// The name of the function.
+    pub name: FnName,
+    /// The parameters of the function. They are the parameters of its entry
+    /// block, the first of [`Function::blocks`], and are printed on the `fn`
+    /// line and on the label line of that block.
+    pub params: Vec<Param>,
+    /// The result type `R`.
+    pub result: Type,
+    /// The location of the `fn` keyword.
+    pub loc: Option<SourceLoc>,
+    /// The function-local slots, declared before the blocks.
+    pub slots: Vec<SlotDecl>,
+    /// The blocks. The first is the entry block; at most one is named `err`.
+    pub blocks: Vec<Block>,
+}
+
+/// A module: its slots, its functions and, through its name, the header
+/// comment of its textual form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Module {
+    /// The name written in the header comment of the textual form.
+    pub name: String,
+    /// The module-level slots.
+    pub slots: Vec<SlotDecl>,
+    /// The functions. The module body is the function `@module`.
+    pub functions: Vec<Function>,
+}
+
+pub mod printer;

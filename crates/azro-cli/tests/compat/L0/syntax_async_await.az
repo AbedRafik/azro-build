@@ -1,0 +1,7 @@
+# Freezes async fn and await: both are accepted and the call runs sequentially.
+async fn answer()
+    return 42
+async fn run()
+    let v = await answer()
+    return v
+? run()

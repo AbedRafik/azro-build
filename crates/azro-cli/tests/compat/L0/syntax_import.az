@@ -1,0 +1,9 @@
+# Freezes the import forms of the standard library: plain, aliased, from-import and renamed.
+import math
+? math.sqrt(16)
+import math as m
+? m.pi() > 3
+from math import sqrt
+? sqrt(25)
+from math import sqrt as root
+? root(9)

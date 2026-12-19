@@ -1,0 +1,10 @@
+# Freezes unless: the body runs when the condition is false, the else part when it is true.
+x = 5
+unless x > 10
+    ? "small"
+else
+    ? "big"
+unless x < 10
+    ? "small"
+else
+    ? "big"

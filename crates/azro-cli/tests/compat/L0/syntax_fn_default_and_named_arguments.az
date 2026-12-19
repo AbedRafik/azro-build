@@ -1,0 +1,6 @@
+# Freezes default parameter values and named arguments at the call.
+fn greet(name, greeting = "Hello")
+    return $"$greeting, $name"
+? greet("Bob")
+? greet(name = "Ann", greeting = "Hi")
+? greet("Cy", greeting = "Hey")

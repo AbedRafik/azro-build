@@ -1,0 +1,3 @@
+# Freezes reading a dict value through a name after a dot.
+let p = {"x": 1, "y": 2}
+? p.x + p.y

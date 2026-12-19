@@ -1,0 +1,6 @@
+# Freezes ??: the left value unless it is null, else the right value.
+a = null
+b = "set"
+? a ?? "default"
+? b ?? "default"
+? a ?? null ?? "last"

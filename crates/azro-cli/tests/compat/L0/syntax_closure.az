@@ -1,0 +1,7 @@
+# Freezes closures: a lambda keeps the variables of the function that created it.
+fn make_adder(n)
+    return x => x + n
+let add3 = make_adder(3)
+let add10 = make_adder(10)
+? add3(4)
+? add10(4)

@@ -1,0 +1,10 @@
+# Freezes type annotations on variables and on a function: the program runs with them.
+let n: int = 5
+let name: string = "Ada"
+let maybe: int? = null
+fn double(x: int) -> int
+    return x * 2
+? n + 1
+? name
+? maybe ?? 0
+? double(4)

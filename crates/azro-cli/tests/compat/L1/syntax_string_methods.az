@@ -1,0 +1,6 @@
+# Freezes the methods of a string value: upper, split, contains, find and repeat.
+? "abc".upper()
+? "a,b,c".split(",")
+? "abc".contains("b")
+? "abc".find("b")
+? "ab".repeat(3)

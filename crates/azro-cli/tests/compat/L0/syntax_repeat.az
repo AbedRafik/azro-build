@@ -1,0 +1,6 @@
+# Freezes repeat: the body runs the given number of times.
+n = 0
+repeat 3
+    ? "hi"
+    n += 1
+? n

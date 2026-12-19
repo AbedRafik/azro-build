@@ -1,0 +1,4 @@
+# Freezes dict destructuring: a key binds a variable of the same name; key: alias renames it.
+let {name, age: years} = {"name": "Ada", "age": 36}
+? name
+? years

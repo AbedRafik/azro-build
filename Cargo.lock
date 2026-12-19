@@ -115,6 +115,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azro-ir"
+version = "0.1.0"
+
+[[package]]
 name = "azro-lexer"
 version = "0.1.0"
 dependencies = [

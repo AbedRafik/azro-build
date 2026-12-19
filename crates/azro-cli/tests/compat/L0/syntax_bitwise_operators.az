@@ -1,0 +1,7 @@
+# Freezes the bitwise operators on integers.
+? 5 & 3
+? 5 | 3
+? 5 ^ 3
+? ~5
+? 1 << 4
+? -16 >> 2
