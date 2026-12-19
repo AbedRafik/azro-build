@@ -99,7 +99,22 @@ fn read_expectation(path: &Path) -> Result<Expectation, String> {
 }
 
 fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+    let bytes =
+        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    // A checkout on Windows can turn each line feed into a carriage return and a line feed,
+    // while the interpreter always prints a line feed. The expectation is compared without
+    // carriage returns, so the same corpus passes on every platform.
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+            index += 1;
+            continue;
+        }
+        normalized.push(bytes[index]);
+        index += 1;
+    }
+    Ok(normalized)
 }
 
 /// Starts `azroc run` for the program and waits for it to finish.
