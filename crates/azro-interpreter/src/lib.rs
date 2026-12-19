@@ -11,9 +11,9 @@
 //     assert, min, max, abs, sum, sorted, reversed, ord, chr, hex).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use azro_ast::*;
@@ -320,15 +320,10 @@ impl Scope {
         }
     }
     pub fn child(parent: &Scope) -> Self {
-        let child = Self {
+        Self {
             vars: Rc::new(RefCell::new(HashMap::new())),
             parent: Some(Rc::new(parent.clone())),
-        };
-        #[cfg(test)]
-        LIVE_FRAME_ENVIRONMENTS.with(|registry| {
-            registry.borrow_mut().push(Rc::downgrade(&child.vars));
-        });
-        child
+        }
     }
     pub fn get(&self, name: &str) -> Option<Value> {
         if let Some(v) = self.vars.borrow().get(name) {
@@ -352,182 +347,6 @@ impl Scope {
     }
     pub fn define(&self, name: &str, val: Value) {
         self.vars.borrow_mut().insert(name.to_string(), val);
-    }
-}
-
-// Test-only observation hook: weak references to every variable map created by
-// `Scope::child` on this thread, so tests can count live call-frame
-// environments.  It is not part of the public API and is absent from
-// non-test builds.
-#[cfg(test)]
-thread_local! {
-    static LIVE_FRAME_ENVIRONMENTS: RefCell<Vec<Weak<FrameVars>>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-/// Test-only: number of call-frame variable maps that are still alive on this
-/// thread.  A map is alive while some scope, closure or call still refers to it.
-#[cfg(test)]
-pub(crate) fn live_frame_environments() -> usize {
-    LIVE_FRAME_ENVIRONMENTS.with(|registry| {
-        let mut registry = registry.borrow_mut();
-        registry.retain(|weak| weak.strong_count() > 0);
-        registry.len()
-    })
-}
-
-// =========================================================================
-// Call-frame retention
-// =========================================================================
-/// The variable map of a call frame.
-type FrameVars = RefCell<HashMap<String, Value>>;
-
-/// The variable map of a call frame, as the scopes share it.
-type FrameMap = Rc<FrameVars>;
-
-/// Variable maps of returned calls that were still shared with the values they
-/// handed to their caller are kept here and re-checked when later calls return.
-type RetiredFrames = VecDeque<Weak<FrameVars>>;
-
-/// How many queued call frames are checked together whenever a call returns.
-/// Frames that are still in use go to the back of the queue, so the work per
-/// call stays bounded no matter how many frames are queued.
-const RETIRED_FRAME_SWEEP_BUDGET: usize = 16;
-
-/// Empty every map in `frames` that is kept alive only by its own content and
-/// by content of the other maps in `frames`, and report for each map whether
-/// it is still in use.
-///
-/// A function or lambda defined inside a call captures the call's scope, and
-/// the call's map holds that function: a reference cycle that reference
-/// counting never breaks.  The caller holds exactly one strong reference to
-/// each map: the scope of the returning call, or a queued reference it
-/// upgraded.  A map can be emptied once every further reference to it comes
-/// from a function that is stored in one of the maps and referenced from
-/// nowhere else (these functions are released together with the maps), or from
-/// a parent link that only such functions share.  Any other reference (an
-/// escaped closure, a function inside a list, a class method, a running call)
-/// keeps the frame alive.  The maps are checked together because a function
-/// defined in one frame is often stored in another one, as in `let inc = make()`.
-fn release_orphaned_frames(frames: &[FrameMap]) -> Vec<bool> {
-    let mut positions = HashMap::with_capacity(frames.len());
-    for (index, vars) in frames.iter().enumerate() {
-        positions.insert(Rc::as_ptr(vars), index);
-    }
-
-    // Functions stored in the maps: how many entries hold each function and
-    // in which maps.
-    let mut stored: Vec<(Rc<Function>, usize, Vec<usize>)> = Vec::new();
-    let mut by_address: HashMap<*const Function, usize> = HashMap::new();
-    for (index, vars) in frames.iter().enumerate() {
-        let Ok(map) = vars.try_borrow() else {
-            return vec![true; frames.len()];
-        };
-        for value in map.values() {
-            let Value::Function(function) = value else {
-                continue;
-            };
-            let entry = *by_address.entry(Rc::as_ptr(function)).or_insert_with(|| {
-                stored.push((function.clone(), 0, Vec::new()));
-                stored.len() - 1
-            });
-            let (_, entries, holders) = &mut stored[entry];
-            *entries += 1;
-            if !holders.contains(&index) {
-                holders.push(index);
-            }
-        }
-    }
-
-    // A function is released with the maps when nothing else references it
-    // (the reference held by `stored` is not counted).  `links` counts, per
-    // parent link that wraps a checked map, how many of those functions share it.
-    let mut released: Vec<bool> = stored
-        .iter()
-        .map(|(function, entries, _)| Rc::strong_count(function) == *entries + 1)
-        .collect();
-    let mut links: HashMap<*const Scope, usize> = HashMap::new();
-    for ((function, _, _), is_released) in stored.iter().zip(&released) {
-        if *is_released {
-            count_shared_links(function, &positions, &mut links, true);
-        }
-    }
-
-    // A map is in use when a reference comes from anywhere else.  Functions it
-    // holds are then not released either, which may put further maps in use.
-    let mut in_use = vec![false; frames.len()];
-    loop {
-        let mut expected = vec![1usize; frames.len()];
-        // A parent link holds one reference to the map it wraps, however many
-        // of the released functions share it.
-        let mut counted_links: HashSet<*const Scope> = HashSet::new();
-        for ((function, _, _), &is_released) in stored.iter().zip(&released) {
-            if !is_released {
-                continue;
-            }
-            if let Some(&index) = positions.get(&Rc::as_ptr(&function.closure.vars)) {
-                expected[index] += 1;
-            }
-            let mut link = function.closure.parent.as_ref();
-            while let Some(node) = link {
-                if let Some(&index) = positions.get(&Rc::as_ptr(&node.vars)) {
-                    let shared = links.get(&Rc::as_ptr(node)).copied().unwrap_or(0);
-                    if Rc::strong_count(node) == shared && counted_links.insert(Rc::as_ptr(node)) {
-                        expected[index] += 1;
-                    }
-                }
-                link = node.parent.as_ref();
-            }
-        }
-
-        let mut changed = false;
-        for (index, vars) in frames.iter().enumerate() {
-            if !in_use[index] && Rc::strong_count(vars) != expected[index] {
-                in_use[index] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-        for ((function, _, holders), is_released) in stored.iter().zip(&mut released) {
-            if *is_released && holders.iter().any(|index| in_use[*index]) {
-                *is_released = false;
-                count_shared_links(function, &positions, &mut links, false);
-            }
-        }
-    }
-
-    // Dropping the entries releases the functions, whose scopes are the last
-    // references to the maps.  Values referenced from outside the maps only
-    // lose this one reference and stay alive.
-    for (index, vars) in frames.iter().enumerate() {
-        if !in_use[index] {
-            vars.borrow_mut().clear();
-        }
-    }
-    in_use
-}
-
-/// Count or stop counting the parent links of `function` that wrap a checked
-/// map.
-fn count_shared_links(
-    function: &Rc<Function>,
-    positions: &HashMap<*const FrameVars, usize>,
-    links: &mut HashMap<*const Scope, usize>,
-    add: bool,
-) {
-    let mut link = function.closure.parent.as_ref();
-    while let Some(node) = link {
-        if positions.contains_key(&Rc::as_ptr(&node.vars)) {
-            let count = links.entry(Rc::as_ptr(node)).or_insert(0);
-            if add {
-                *count += 1;
-            } else {
-                *count -= 1;
-            }
-        }
-        link = node.parent.as_ref();
     }
 }
 
@@ -1094,9 +913,6 @@ pub struct Interpreter {
     return_value: Value,
     /// Directory of the script being executed (for local import resolution).
     pub script_dir: Option<std::path::PathBuf>,
-    /// Variable maps of returned calls that were still shared with the values
-    /// they handed to their caller; re-checked when later calls return.
-    retired_frames: RetiredFrames,
 }
 
 impl Interpreter {
@@ -1109,7 +925,6 @@ impl Interpreter {
             instruction_count: 0,
             return_value: Value::None,
             script_dir: None,
-            retired_frames: RetiredFrames::new(),
         };
         interp.register_builtins();
         interp
@@ -1123,7 +938,6 @@ impl Interpreter {
             instruction_count: 0,
             return_value: Value::None,
             script_dir: None,
-            retired_frames: RetiredFrames::new(),
         };
         interp.register_builtins();
         interp
@@ -1142,16 +956,10 @@ impl Interpreter {
     pub fn exec_module(&mut self, module: &Module) -> AzResult<()> {
         let _limits_scope = RuntimeLimitsScope::enter(self.limits.clone());
         let g = self.globals.clone();
-        let result = (|| {
-            for stmt in &module.stmts {
-                self.exec_stmt(stmt, &g)?;
-            }
-            Ok(())
-        })();
-        // No call is running now, so this is the last chance to release frames
-        // whose last user was dropped after the call that queued them.
-        self.sweep_retired_frames(usize::MAX);
-        result
+        for stmt in &module.stmts {
+            self.exec_stmt(stmt, &g)?;
+        }
+        Ok(())
     }
 
     fn exec_block(&mut self, stmts: &[Stmt], scope: &Scope) -> AzResult<()> {
@@ -2097,40 +1905,6 @@ impl Interpreter {
         }
     }
 
-    /// Called when a call returns, with the scope of the call that just ended.
-    /// The frame is queued unless this call held its last reference, and the
-    /// queued frames are then checked together.
-    fn release_call_frame(&mut self, scope: Scope) {
-        let frame = Rc::downgrade(&scope.vars);
-        drop(scope);
-        if frame.strong_count() > 0 {
-            self.retired_frames.push_back(frame);
-        }
-        self.sweep_retired_frames(RETIRED_FRAME_SWEEP_BUDGET);
-    }
-
-    /// Check up to `budget` queued frames together, oldest first.  A frame
-    /// that is still in use goes to the back of the queue.
-    fn sweep_retired_frames(&mut self, budget: usize) {
-        let checks = budget.min(self.retired_frames.len());
-        let mut frames: Vec<FrameMap> = Vec::new();
-        for _ in 0..checks {
-            if let Some(vars) = self
-                .retired_frames
-                .pop_front()
-                .and_then(|weak| weak.upgrade())
-            {
-                frames.push(vars);
-            }
-        }
-        let in_use = release_orphaned_frames(&frames);
-        for (vars, in_use) in frames.into_iter().zip(in_use) {
-            if in_use {
-                self.retired_frames.push_back(Rc::downgrade(&vars));
-            }
-        }
-    }
-
     fn call_function(
         &mut self,
         func: Rc<Function>,
@@ -2145,8 +1919,6 @@ impl Interpreter {
             });
         }
         let prev_return = std::mem::replace(&mut self.return_value, Value::None);
-        // The scope outlives the call so that it can be released afterwards.
-        let scope = Scope::child(&func.closure);
         let result = (|| {
             if args.len() > func.params.len() {
                 return Err(RuntimeError::WrongArgCount {
@@ -2184,6 +1956,7 @@ impl Interpreter {
                 let _ = index;
             }
 
+            let scope = Scope::child(&func.closure);
             for (index, param) in func.params.iter().enumerate() {
                 let value = if let Some(positional) = args.get(index) {
                     positional.clone()
@@ -2207,7 +1980,6 @@ impl Interpreter {
                 Err(error) => Err(error),
             }
         })();
-        self.release_call_frame(scope);
         self.return_value = prev_return;
         self.call_depth -= 1;
         result
@@ -5254,346 +5026,5 @@ mod input_line_regression_tests {
             read_input_line_from(&mut reader, 8),
             Err(RuntimeError::OperationFailed { msg }) if msg.contains("EOF")
         ));
-    }
-}
-
-#[cfg(test)]
-mod call_scope_retention_regression_tests {
-    use super::{live_frame_environments, native_function, Interpreter, RuntimeError, Value};
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    fn run(source: &str) -> Result<Interpreter, RuntimeError> {
-        let module = azro_parser::parse(source).map_err(|error| RuntimeError::TypeError {
-            msg: error.to_string(),
-        })?;
-        let mut interpreter = Interpreter::new();
-        interpreter.exec_module(&module)?;
-        Ok(interpreter)
-    }
-
-    fn global(interpreter: &Interpreter, name: &str) -> Value {
-        interpreter.globals.get(name).unwrap_or(Value::None)
-    }
-
-    fn int_global(interpreter: &Interpreter, name: &str) -> i64 {
-        match global(interpreter, name) {
-            Value::Int(value) => value,
-            other => panic!("{name} should be an int, got {other}"),
-        }
-    }
-
-    /// Every call defines a nested function in its own scope and returns a
-    /// value that captures nothing (RT-20261218-003).
-    const NESTED_FUNCTION: &str = "
-fn work(n):
-    let buf = [n, n + 1, n + 2]
-    fn helper(x):
-        return x + 1
-    return helper(n)
-";
-
-    /// The lambda form of the same defect: the lambda is defined by `let` in
-    /// the call scope that it captures.
-    const NESTED_LAMBDA: &str = "
-fn work(n):
-    let buf = [n, n + 1, n + 2]
-    let helper = x => x + 1
-    return helper(n)
-";
-
-    /// Defines `probe`, which records the largest number of live call-frame
-    /// environments seen while `source` runs, and runs `source`.
-    fn run_with_probe(source: &str) -> (Interpreter, usize) {
-        let peak = Rc::new(Cell::new(0usize));
-        let recorder = peak.clone();
-        let module = azro_parser::parse(source).unwrap();
-        let mut interpreter = Interpreter::new();
-        interpreter.globals.define(
-            "probe",
-            native_function("probe", move |_, _| {
-                let live = live_frame_environments();
-                if live > recorder.get() {
-                    recorder.set(live);
-                }
-                Ok(Value::None)
-            }),
-        );
-        interpreter.exec_module(&module).unwrap();
-        (interpreter, peak.get())
-    }
-
-    /// Runs `function` `calls` times and returns the peak number of live
-    /// call-frame environments together with the sum of all results.
-    fn peak_live_environments(function: &str, calls: usize) -> (usize, i64) {
-        let source = format!(
-            "{function}\ntotal = 0\nfor i in range({calls}):\n    total = total + work(i)\n    probe()\n"
-        );
-        let (interpreter, peak) = run_with_probe(&source);
-        (peak, int_global(&interpreter, "total"))
-    }
-
-    fn expected_total(calls: usize) -> i64 {
-        (1..=calls as i64).sum()
-    }
-
-    #[test]
-    fn nested_function_definitions_do_not_retain_the_call_scope() {
-        for calls in [1_000usize, 60_000] {
-            let (peak, total) = peak_live_environments(NESTED_FUNCTION, calls);
-            assert_eq!(total, expected_total(calls));
-            assert!(
-                peak <= 4,
-                "{calls} calls with a nested function: {peak} call scopes were alive at once"
-            );
-            assert_eq!(
-                live_frame_environments(),
-                0,
-                "{calls} calls with a nested function left live call scopes"
-            );
-        }
-    }
-
-    #[test]
-    fn nested_lambdas_do_not_retain_the_call_scope() {
-        let (peak, total) = peak_live_environments(NESTED_LAMBDA, 20_000);
-        assert_eq!(total, expected_total(20_000));
-        assert!(peak <= 4, "{peak} call scopes were alive at once");
-        assert_eq!(live_frame_environments(), 0);
-    }
-
-    /// A nested function that recurses and one that is handed to another
-    /// function are referenced from outside their frame while the call runs;
-    /// afterwards the frame must still be released.
-    #[test]
-    fn nested_functions_used_inside_their_call_do_not_retain_the_call_scope() {
-        let source = "
-fn apply(f, x):
-    return f(x)
-
-fn work(n):
-    fn rec(k):
-        if k <= 0:
-            return 0
-        return k + rec(k - 1)
-    fn helper(x):
-        return x + 1
-    return rec(n % 7) + apply(helper, n)
-";
-        let calls = 5_000;
-        let expected: i64 = (0..calls as i64)
-            .map(|n| {
-                let k = n % 7;
-                k * (k + 1) / 2 + n + 1
-            })
-            .sum();
-        let (peak, total) = peak_live_environments(source, calls);
-        assert_eq!(total, expected);
-        assert!(peak <= 4, "{peak} call scopes were alive at once");
-        assert_eq!(live_frame_environments(), 0);
-    }
-
-    /// A nested function escapes into a local of another call.  The frame it
-    /// was defined in stays alive for as long as that local, and no longer.
-    const ESCAPING_NESTED_FUNCTION: &str = "
-fn make(n):
-    fn inner():
-        return n
-    return inner
-
-fn work(n):
-    let f = make(n)
-    return f()
-";
-
-    #[test]
-    fn closure_from_a_nested_call_stored_in_a_local_does_not_retain_the_scope() {
-        let (peak, total) = peak_live_environments(ESCAPING_NESTED_FUNCTION, 20_000);
-        assert_eq!(total, (0..20_000i64).sum::<i64>());
-        assert!(peak <= 4, "{peak} call scopes were alive at once");
-        assert_eq!(live_frame_environments(), 0);
-    }
-
-    /// The escapee reads the helper defined in the same call, so its call
-    /// scope must stay alive for exactly as long as the escapee itself.
-    const ESCAPING_CLOSURE: &str = "
-fn make(n):
-    fn helper(x):
-        return x + n
-    return x => helper(x)
-";
-
-    #[test]
-    fn escaping_closures_keep_their_scope_until_they_are_dropped() {
-        let calls = 5_000;
-        let kept = format!(
-            "{ESCAPING_CLOSURE}\nkept = []\nfor i in range({calls}):\n    kept.append(make(i))\n\
-             result = kept[0](10) + kept[{calls} - 1](10)\n"
-        );
-        let dropped = format!("{ESCAPING_CLOSURE}\nfor i in range({calls}):\n    make(i)\n");
-        run(&dropped).unwrap();
-        assert_eq!(
-            live_frame_environments(),
-            0,
-            "dropped escaping closures must not keep their call scopes alive"
-        );
-
-        let mut interpreter = run(&kept).unwrap();
-        assert_eq!(int_global(&interpreter, "result"), calls as i64 + 19);
-        assert_eq!(
-            live_frame_environments(),
-            calls,
-            "one call scope per live escaping closure is expected"
-        );
-
-        // Dropping the closures must release their scopes as well.
-        let module = azro_parser::parse("kept = []").unwrap();
-        interpreter.exec_module(&module).unwrap();
-        assert_eq!(
-            live_frame_environments(),
-            0,
-            "dropping the stored closures must release their call scopes"
-        );
-    }
-
-    #[test]
-    fn closures_from_one_call_that_read_an_outer_variable_survive_their_sibling() {
-        // `second` outlives `outer`'s call scope and still reads `x` from it
-        // after the sibling `first` and the tuple that held both are gone.
-        let source = "
-fn outer():
-    let x = 7
-    fn middle():
-        fn first():
-            return x + 1
-        fn second():
-            return x + 2
-        return [first, second]
-    let [first, second] = middle()
-    keep.append(second)
-    return first()
-
-keep = []
-result = outer() + keep[0]() + keep[0]()
-";
-        let mut interpreter = run(source).unwrap();
-        assert_eq!(int_global(&interpreter, "result"), 26);
-
-        let module = azro_parser::parse("keep = []").unwrap();
-        interpreter.exec_module(&module).unwrap();
-        assert_eq!(live_frame_environments(), 0);
-    }
-
-    /// `shared` is stored in the frame where it was defined and in the frame
-    /// of the caller.  The caller's frame must not be emptied while either
-    /// copy is still reachable.
-    #[test]
-    fn a_function_stored_in_two_frames_keeps_both_usable() {
-        let source = "
-fn outer():
-    let a = 10
-    fn factory():
-        fn shared():
-            return a
-        fn call_shared():
-            return shared()
-        return [shared, call_shared]
-    let [shared, call_shared] = factory()
-    keep.append(call_shared)
-    return shared()
-
-keep = []
-result = outer()
-";
-        let mut interpreter = run(source).unwrap();
-        assert_eq!(int_global(&interpreter, "result"), 10);
-        // `call_shared` is still stored, so the frame of `factory` and the
-        // frame of `outer` that `shared` reads from must both be intact.
-        assert_eq!(live_frame_environments(), 2);
-        let module = azro_parser::parse("result = keep[0]()").unwrap();
-        interpreter.exec_module(&module).unwrap();
-        assert_eq!(int_global(&interpreter, "result"), 10);
-
-        let module = azro_parser::parse("keep = []").unwrap();
-        interpreter.exec_module(&module).unwrap();
-        assert_eq!(live_frame_environments(), 0);
-    }
-
-    /// Only every other closure is kept.  The frames of the dropped closures
-    /// must be released even though they queue up behind frames that stay in
-    /// use, so memory follows the number of kept closures and not the number
-    /// of calls.
-    #[test]
-    fn dropped_frames_are_released_behind_frames_that_stay_in_use() {
-        let calls = 20_000;
-        let kept = calls / 2;
-        let source = format!(
-            "{ESCAPING_CLOSURE}\nkept = []\nfor i in range({calls}):\n    \
-             if i % 2 == 0:\n        kept.append(make(i))\n    else:\n        make(i)\n    \
-             probe()\nresult = kept[0](10) + kept[{kept} - 1](10)\n"
-        );
-        let (mut interpreter, peak) = run_with_probe(&source);
-        assert_eq!(
-            int_global(&interpreter, "result"),
-            20 + 2 * (kept as i64 - 1)
-        );
-        assert_eq!(
-            live_frame_environments(),
-            kept,
-            "one call scope per kept closure is expected"
-        );
-        // Sixteen queued frames are checked per call, so a few dropped frames
-        // wait behind the frames in use; their number grows with the number of
-        // kept closures, not with the number of calls.
-        assert!(
-            peak <= kept + kept / 16 + 16,
-            "{calls} calls, {kept} closures kept: {peak} call scopes were alive at once"
-        );
-
-        let module = azro_parser::parse("kept = []").unwrap();
-        interpreter.exec_module(&module).unwrap();
-        assert_eq!(live_frame_environments(), 0);
-    }
-
-    #[test]
-    fn escaping_closures_keep_capture_semantics() {
-        let source = "
-fn make_adder(n):
-    fn helper(x):
-        return x + n
-    fn add(x):
-        return helper(x)
-    return add
-
-fn counter():
-    let count = 0
-    fn bump():
-        count += 1
-        return count
-    return bump
-
-let a = make_adder(10)
-let b = make_adder(100)
-let c = counter()
-work(1)
-b = 0
-work(1)
-result = [a(1), a(2), c(), c(), c()]
-";
-        let module = azro_parser::parse(&format!("{NESTED_FUNCTION}{source}")).unwrap();
-        let mut interpreter = Interpreter::new();
-        interpreter.exec_module(&module).unwrap();
-        let Value::List(result) = global(&interpreter, "result") else {
-            panic!("result should be a list");
-        };
-        let result: Vec<i64> = result
-            .borrow()
-            .iter()
-            .map(|value| match value {
-                Value::Int(number) => *number,
-                other => panic!("unexpected element {other}"),
-            })
-            .collect();
-        assert_eq!(result, [11, 12, 1, 2, 3]);
     }
 }

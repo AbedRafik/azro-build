@@ -24,7 +24,10 @@ use std::io::{IsTerminal, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use azro_diagnostics::RuntimeError;
 use azro_interpreter::{current_runtime_limits, NativeFn, OrdKey, Value};
@@ -1720,42 +1723,111 @@ fn time_module() -> HashMap<String, Value> {
 }
 
 // =========================================================================
-// random  (thread-local xorshift64* PRNG)
+// entropy  (bytes from the operating system)
 // =========================================================================
-thread_local! {
-    static RNG_STATE: Cell<u64> = Cell::new(seed_now());
+// `ProcessPrng` is declared here because the windows-sys features enabled by
+// this crate do not include it. bcryptprimitives.dll ships with Windows 8 and
+// later, the same source the Rust standard library uses.
+#[cfg(windows)]
+#[link(name = "bcryptprimitives")]
+unsafe extern "system" {
+    fn ProcessPrng(pbdata: *mut u8, cbdata: usize) -> i32;
 }
 
-fn seed_now() -> u64 {
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    (t.as_nanos() as u64) ^ 0x9E3779B97F4A7C15
+/// Fill `buffer` with unpredictable bytes from the operating system's entropy
+/// source: `/dev/urandom` on Unix and `ProcessPrng` on Windows.
+///
+/// There is deliberately no fallback. A predictable substitute such as the
+/// clock or the process id would let anyone who knows roughly when a value was
+/// created recompute it, so a failure is reported as an Azro error instead.
+#[cfg(unix)]
+fn os_random_bytes(buffer: &mut [u8]) -> AzResult<()> {
+    use std::io::Read;
+
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    let entropy_unavailable = |error: std::io::Error| RuntimeError::OperationFailed {
+        msg: format!("operating system entropy is unavailable: /dev/urandom: {error}"),
+    };
+    let mut source = std::fs::File::open("/dev/urandom").map_err(entropy_unavailable)?;
+    source.read_exact(buffer).map_err(entropy_unavailable)
 }
 
-fn rand_u64() -> u64 {
-    RNG_STATE.with(|cell| {
-        let mut s = cell.get();
-        if s == 0 {
-            s = 0x9E3779B97F4A7C15;
-        }
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        cell.set(s);
-        s
+#[cfg(windows)]
+fn os_random_bytes(buffer: &mut [u8]) -> AzResult<()> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes and the
+    // declaration above matches the BOOL ProcessPrng(PVOID, SIZE_T) export.
+    let produced = unsafe { ProcessPrng(buffer.as_mut_ptr(), buffer.len()) };
+    if produced == 0 {
+        return Err(RuntimeError::OperationFailed {
+            msg: "operating system entropy is unavailable: ProcessPrng failed".into(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_random_bytes(_buffer: &mut [u8]) -> AzResult<()> {
+    Err(RuntimeError::OperationFailed {
+        msg: "operating system entropy is unavailable on this platform".into(),
     })
 }
 
-fn rand_f64() -> f64 {
-    (rand_u64() >> 11) as f64 / (1u64 << 53) as f64
+/// One 64-bit word of operating-system entropy.
+fn os_entropy_u64() -> AzResult<u64> {
+    let mut bytes = [0u8; 8];
+    os_random_bytes(&mut bytes)?;
+    Ok(u64::from_ne_bytes(bytes))
+}
+
+// =========================================================================
+// random  (thread-local xorshift64 PRNG)
+// =========================================================================
+// The generator is not cryptographically secure, but its default state and its
+// `seed()` without an argument come from operating-system entropy, so a fresh
+// generator cannot be predicted from the clock. An explicit `seed(n)` keeps a
+// sequence reproducible, which is what the argument is for.
+thread_local! {
+    // `None` until the first draw on this thread. Seeding at first use rather
+    // than at thread creation lets a missing entropy source surface as an
+    // Azro error instead of forcing a fallback value.
+    static RNG_STATE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+fn rand_u64() -> AzResult<u64> {
+    RNG_STATE.with(|cell| {
+        let mut state = match cell.get() {
+            Some(state) => state,
+            None => {
+                let seed = os_entropy_u64()?;
+                cell.set(Some(seed));
+                seed
+            }
+        };
+        if state == 0 {
+            state = 0x9E3779B97F4A7C15;
+        }
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        cell.set(Some(state));
+        Ok(state)
+    })
+}
+
+fn rand_f64() -> AzResult<f64> {
+    Ok((rand_u64()? >> 11) as f64 / (1u64 << 53) as f64)
 }
 
 fn random_module() -> HashMap<String, Value> {
     let mut m = HashMap::new();
     m.insert(
         "random".into(),
-        native("random.random", |_, _| Ok(Value::Float(rand_f64()))),
+        native("random.random", |_, _| Ok(Value::Float(rand_f64()?))),
     );
     m.insert(
         "uniform".into(),
@@ -1768,7 +1840,7 @@ fn random_module() -> HashMap<String, Value> {
             }
             let a = as_f64(&args[0])?;
             let b = as_f64(&args[1])?;
-            Ok(Value::Float(a + (b - a) * rand_f64()))
+            Ok(Value::Float(a + (b - a) * rand_f64()?))
         }),
     );
     m.insert(
@@ -1802,7 +1874,8 @@ fn random_module() -> HashMap<String, Value> {
             if modulus == 0 {
                 return Ok(Value::Int(lo)); // single-element range
             }
-            Ok(Value::Int(lo.wrapping_add((rand_u64() % modulus) as i64)))
+            let draw = rand_u64()?;
+            Ok(Value::Int(lo.wrapping_add((draw % modulus) as i64)))
         }),
     );
     m.insert(
@@ -1820,19 +1893,21 @@ fn random_module() -> HashMap<String, Value> {
                     msg: "cannot choose from an empty sequence".into(),
                 });
             }
-            let idx = (rand_u64() as usize) % items.len();
+            let idx = (rand_u64()? as usize) % items.len();
             Ok(items[idx].clone())
         }),
     );
     m.insert(
         "seed".into(),
         native("random.seed", |args, _| {
+            // Without an argument the new state comes from the operating
+            // system, like the state of a generator that was never seeded.
             let s = if args.is_empty() {
-                seed_now()
+                os_entropy_u64()?
             } else {
                 as_int(&args[0])? as u64
             };
-            RNG_STATE.with(|cell| cell.set(s));
+            RNG_STATE.with(|cell| cell.set(Some(s)));
             Ok(Value::None)
         }),
     );
@@ -2739,15 +2814,9 @@ fn https_request(
             .content_type("application/json")
             .send(body),
         ("GET", None) => agent.get(url).call(),
-        ("POST", Some(body)) => agent
-            .post(url)
-            .content_type("application/json")
-            .send(body),
+        ("POST", Some(body)) => agent.post(url).content_type("application/json").send(body),
         ("POST", None) => agent.post(url).send_empty(),
-        ("PUT", Some(body)) => agent
-            .put(url)
-            .content_type("application/json")
-            .send(body),
+        ("PUT", Some(body)) => agent.put(url).content_type("application/json").send(body),
         ("PUT", None) => agent.put(url).send_empty(),
         ("DELETE", Some(body)) => agent
             .delete(url)
@@ -2781,9 +2850,7 @@ fn https_request(
     for (name, value) in response.headers().iter() {
         headers
             .entry(OrdKey::Str(name.as_str().to_ascii_lowercase()))
-            .or_insert_with(|| {
-                Value::Str(String::from_utf8_lossy(value.as_bytes()).into_owned())
-            });
+            .or_insert_with(|| Value::Str(String::from_utf8_lossy(value.as_bytes()).into_owned()));
     }
 
     let response_limit = limits.max_string_length.saturating_add(64 * 1024);
@@ -2813,6 +2880,52 @@ fn https_request(
     Ok(Value::Dict(Rc::new(RefCell::new(result))))
 }
 
+/// Validate the authority (host and optional port) of a URL and return the
+/// host and the port to connect to.
+///
+/// Both URL schemes use this one function. The HTTPS branch used to check only
+/// the host, so `https://host:99999/` passed validation and failed later inside
+/// the TLS client with an unrelated "transport failed" error.
+fn parse_authority(scheme: &str, authority: &str, default_port: u16) -> AzResult<(String, u16)> {
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return Err(RuntimeError::TypeError {
+            msg: format!("api: invalid or unsupported {scheme} authority"),
+        });
+    }
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port_text)) => {
+            if host.contains(':') {
+                return Err(RuntimeError::TypeError {
+                    msg: "api: IPv6 authorities are not supported by this client".into(),
+                });
+            }
+            let port = port_text
+                .parse::<u16>()
+                .map_err(|_| RuntimeError::TypeError {
+                    msg: "api: invalid port number".into(),
+                })?;
+            if port == 0 {
+                return Err(RuntimeError::TypeError {
+                    msg: "api: port must be between 1 and 65535".into(),
+                });
+            }
+            (host, port)
+        }
+        None => (authority, default_port),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return Err(RuntimeError::TypeError {
+            msg: format!("api: invalid {scheme} hostname"),
+        });
+    }
+    Ok((host.to_string(), port))
+}
+
 fn http_request(method: &str, args: &[Value]) -> AzResult<Value> {
     if args.is_empty() || args.len() > 2 {
         return Err(RuntimeError::WrongArgCount {
@@ -2839,19 +2952,9 @@ fn http_request(method: &str, args: &[Value]) -> AzResult<Value> {
     if let Some(raw_https) = url.strip_prefix("https://") {
         let authority_end = raw_https.find(['/', '?', '#']).unwrap_or(raw_https.len());
         let authority = &raw_https[..authority_end];
-        let host = authority.split(':').next().unwrap_or("");
-        if authority.is_empty()
-            || authority.contains('@')
-            || authority.starts_with('[')
-            || host.is_empty()
-            || !host
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-        {
-            return Err(RuntimeError::TypeError {
-                msg: "api: invalid or unsupported HTTPS authority".into(),
-            });
-        }
+        // The authority is validated even though the TLS client parses the URL
+        // again: an invalid port must be an Azro error, not a transport failure.
+        parse_authority("HTTPS", authority, 443)?;
         let body = args.get(1).map(as_str).transpose()?;
         return https_request(method, &url, body, &limits);
     }
@@ -2864,42 +2967,7 @@ fn http_request(method: &str, args: &[Value]) -> AzResult<Value> {
     let authority_end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
     let authority = &raw[..authority_end];
     let tail = &raw[authority_end..];
-    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
-        return Err(RuntimeError::TypeError {
-            msg: "api: invalid or unsupported HTTP authority".into(),
-        });
-    }
-
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port_text)) => {
-            if host.contains(':') {
-                return Err(RuntimeError::TypeError {
-                    msg: "api: IPv6 authorities are not supported by this client".into(),
-                });
-            }
-            let port = port_text
-                .parse::<u16>()
-                .map_err(|_| RuntimeError::TypeError {
-                    msg: "api: invalid port number".into(),
-                })?;
-            if port == 0 {
-                return Err(RuntimeError::TypeError {
-                    msg: "api: port must be between 1 and 65535".into(),
-                });
-            }
-            (host, port)
-        }
-        None => (authority, 80),
-    };
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-    {
-        return Err(RuntimeError::TypeError {
-            msg: "api: invalid HTTP hostname".into(),
-        });
-    }
+    let (host, port) = parse_authority("HTTP", authority, 80)?;
 
     let path = if tail.is_empty() || tail.starts_with('#') {
         "/".to_string()
@@ -2918,10 +2986,11 @@ fn http_request(method: &str, args: &[Value]) -> AzResult<Value> {
         });
     }
 
-    let mut stream =
-        TcpStream::connect((host, port)).map_err(|error| RuntimeError::OperationFailed {
+    let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|error| {
+        RuntimeError::OperationFailed {
             msg: format!("api: connection failed: {}", error),
-        })?;
+        }
+    })?;
     stream
         .set_read_timeout(Some(Duration::from_secs(15)))
         .map_err(|error| RuntimeError::OperationFailed {
@@ -3396,7 +3465,8 @@ fn crypto_module() -> HashMap<String, Value> {
     );
 
     // Generate a random hex string of given length (in bytes)
-    // Uses a simple PRNG seeded from system time — NOT cryptographically secure
+    // Every byte comes from operating-system entropy, never from a clock-seeded
+    // generator, so the result is suitable for tokens and salts.
     m.insert(
         "random_hex".into(),
         native("crypto.random_hex", |args, _| {
@@ -3437,17 +3507,8 @@ fn crypto_module() -> HashMap<String, Value> {
                 .map_err(|_| RuntimeError::SizeLimitExceeded {
                     limit: limits.max_string_length,
                 })?;
-            let mut state = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0xDEADBEEF);
-            for _ in 0..n {
-                // xorshift64
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                bytes.push((state & 0xFF) as u8);
-            }
+            bytes.resize(n, 0);
+            os_random_bytes(&mut bytes)?;
             let mut hex = String::new();
             hex.try_reserve_exact(output_len)
                 .map_err(|_| RuntimeError::SizeLimitExceeded {
@@ -3827,7 +3888,9 @@ fn fs_module() -> HashMap<String, Value> {
         }),
     );
 
-    // Remove a directory (and contents)
+    // Remove a directory that is empty. A directory with entries is left
+    // untouched and reported as an error, like `os.rmdir`; `fs.rmtree` is the
+    // explicit way to remove a directory together with its contents.
     m.insert(
         "rmdir".into(),
         native("fs.rmdir", |args, _| {
@@ -3845,8 +3908,41 @@ fn fs_module() -> HashMap<String, Value> {
                     })
                 }
             };
+            std::fs::remove_dir(&path).map_err(|e| {
+                let msg = if e.kind() == std::io::ErrorKind::DirectoryNotEmpty {
+                    format!(
+                        "fs.rmdir: directory '{}' is not empty; use fs.rmtree to remove it and its contents",
+                        path
+                    )
+                } else {
+                    format!("fs.rmdir: {}", e)
+                };
+                RuntimeError::OperationFailed { msg }
+            })?;
+            Ok(Value::None)
+        }),
+    );
+
+    // Remove a directory together with everything inside it
+    m.insert(
+        "rmtree".into(),
+        native("fs.rmtree", |args, _| {
+            if args.len() != 1 {
+                return Err(RuntimeError::WrongArgCount {
+                    expected: 1,
+                    got: args.len(),
+                });
+            }
+            let path = match &args[0] {
+                Value::Str(s) => s.clone(),
+                _ => {
+                    return Err(RuntimeError::TypeError {
+                        msg: "fs.rmtree: path must be a string".into(),
+                    })
+                }
+            };
             std::fs::remove_dir_all(&path).map_err(|e| RuntimeError::OperationFailed {
-                msg: format!("fs.rmdir: {}", e),
+                msg: format!("fs.rmtree: {}", e),
             })?;
             Ok(Value::None)
         }),
@@ -4335,10 +4431,168 @@ fn terminate_process_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Longest time output is still collected after the command has exited or
+/// was killed. A background descendant that inherited the output pipes can
+/// keep them open indefinitely; the command's own output is normally already
+/// in the pipes or the channel when the command exits.
+const OUTPUT_DRAIN_TIME: Duration = Duration::from_secs(1);
+
+/// Longest time a pipe reader may take to confirm that it has stopped.
+const READER_STOP_WAIT: Duration = Duration::from_millis(500);
+
+/// One chunk read from a pipe at a time.
+const PIPE_CHUNK_SIZE: usize = 8 * 1024;
+
+/// What a pipe reader reports to the thread that runs the command.
+#[derive(Debug)]
+enum PipeEvent {
+    /// Bytes read from the pipe.
+    Data(Vec<u8>),
+    /// The reader stopped: end of the pipe, the output limit, or a read error.
+    Finished(Result<(), String>),
+}
+
+/// Output collected from one pipe while the command runs.
+struct PipeOutput {
+    name: &'static str,
+    bytes: Vec<u8>,
+    limit: usize,
+    outcome: Option<Result<(), String>>,
+}
+
+impl PipeOutput {
+    fn new(name: &'static str, limit: usize) -> Self {
+        Self {
+            name,
+            bytes: Vec::new(),
+            limit,
+            outcome: None,
+        }
+    }
+
+    /// Take the events that arrive within `max_wait`. Returns early when the
+    /// reader reports that it has finished.
+    fn collect(&mut self, events: &mpsc::Receiver<PipeEvent>, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match events.recv_timeout(wait) {
+                Ok(PipeEvent::Data(data)) => self.bytes.extend_from_slice(&data),
+                Ok(PipeEvent::Finished(outcome)) => {
+                    self.outcome = Some(outcome);
+                    return;
+                }
+                Err(RecvTimeoutError::Timeout) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Every reader sends `Finished` before it returns, so a
+                    // closed channel without that event means it panicked.
+                    self.outcome
+                        .get_or_insert_with(|| Err("reader thread exited without a result".into()));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    /// Turn the collected output into the value the caller receives. Output of
+    /// a reader that was stopped before the end of the pipe is returned as it
+    /// was collected up to that point.
+    fn finish(self) -> AzResult<Vec<u8>> {
+        if let Some(Err(message)) = &self.outcome {
+            return Err(RuntimeError::OperationFailed {
+                msg: format!("process.run {}: {}", self.name, message),
+            });
+        }
+        if self.bytes.len() > self.limit {
+            return Err(RuntimeError::SizeLimitExceeded { limit: self.limit });
+        }
+        Ok(self.bytes)
+    }
+}
+
+/// Read `reader` until the pipe ends, the output limit is reached or `stop`
+/// is set, forwarding the bytes in chunks so the collecting thread never
+/// waits on the pipe itself.
+///
+/// On Unix the pipe is in non-blocking mode (see `set_pipe_nonblocking`), so
+/// this thread reaches the `stop` check at least every few milliseconds even
+/// while a descendant keeps the pipe open without writing.
+fn forward_pipe_output<R: Read + Send + 'static>(
+    reader: R,
+    limit: usize,
+    events: mpsc::Sender<PipeEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut stream = reader.take(limit.saturating_add(1) as u64);
+    let mut buffer = [0u8; PIPE_CHUNK_SIZE];
+    let outcome = loop {
+        if stop.load(Ordering::Acquire) {
+            break Ok(());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break Ok(()),
+            Ok(count) => {
+                // A send on this channel never blocks. A send error means the
+                // collecting side is gone, so there is nothing left to do.
+                if events
+                    .send(PipeEvent::Data(buffer[..count].to_vec()))
+                    .is_err()
+                {
+                    break Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    let _ = events.send(PipeEvent::Finished(outcome));
+}
+
+/// Put the read end of a child pipe into non-blocking mode.
+#[cfg(unix)]
+fn set_pipe_nonblocking(pipe: &impl std::os::unix::io::AsRawFd) -> std::io::Result<()> {
+    // SAFETY: `fcntl` is called only with a descriptor that is open, and the
+    // flags of the read end are changed for this process alone; the child's
+    // write end is a separate open file description and is not affected.
+    unsafe {
+        let descriptor = pipe.as_raw_fd();
+        let flags = libc::fcntl(descriptor, libc::F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Start a pipe reader. The thread ends on its own when the pipe closes; when
+/// the pipe stays open it ends after `stop` is set.
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    name: &'static str,
+    reader: R,
+    limit: usize,
+    events: mpsc::Sender<PipeEvent>,
+    stop: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, RuntimeError> {
+    std::thread::Builder::new()
+        .name(format!("azro-process-{name}"))
+        .spawn(move || forward_pipe_output(reader, limit, events, stop))
+        .map_err(|error| RuntimeError::OperationFailed {
+            msg: format!("process.run: cannot start the {name} reader: {}", error),
+        })
+}
+
 fn run_command_bounded(command: &str) -> AzResult<Value> {
-    use std::io::Read;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
 
     let limits = current_runtime_limits();
     if command.len() > limits.max_string_length {
@@ -4384,32 +4638,61 @@ fn run_command_bounded(command: &str) -> AzResult<Value> {
             msg: "process.run: stderr pipe was not created".into(),
         })?;
     let output_limit = limits.max_string_length;
-    let stdout_reader = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        let mut stream = stdout.take(output_limit.saturating_add(1) as u64);
-        stream
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() > output_limit {
-            return Err("stdout exceeded the configured output limit".into());
+
+    // The pipe readers must be able to stop on request, because the pipes can
+    // stay open after the command has exited.
+    #[cfg(unix)]
+    if let Err(error) = set_pipe_nonblocking(&stdout) {
+        terminate_process_group(&mut child);
+        return Err(RuntimeError::OperationFailed {
+            msg: format!("process.run: cannot prepare the stdout pipe: {}", error),
+        });
+    }
+    #[cfg(unix)]
+    if let Err(error) = set_pipe_nonblocking(&stderr) {
+        terminate_process_group(&mut child);
+        return Err(RuntimeError::OperationFailed {
+            msg: format!("process.run: cannot prepare the stderr pipe: {}", error),
+        });
+    }
+
+    let (stdout_events, stdout_receiver) = mpsc::channel();
+    let stdout_stop = Arc::new(AtomicBool::new(false));
+    let stdout_reader = spawn_pipe_reader(
+        "stdout",
+        stdout,
+        output_limit,
+        stdout_events,
+        stdout_stop.clone(),
+    )?;
+    let (stderr_events, stderr_receiver) = mpsc::channel();
+    let stderr_stop = Arc::new(AtomicBool::new(false));
+    let stderr_reader = match spawn_pipe_reader(
+        "stderr",
+        stderr,
+        output_limit,
+        stderr_events,
+        stderr_stop.clone(),
+    ) {
+        Ok(reader) => reader,
+        Err(error) => {
+            // The command is still running: stop it and the reader that
+            // was already started before reporting the failure.
+            terminate_process_group(&mut child);
+            stdout_stop.store(true, Ordering::Release);
+            return Err(error);
         }
-        Ok(bytes)
-    });
-    let stderr_reader = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        let mut stream = stderr.take(output_limit.saturating_add(1) as u64);
-        stream
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() > output_limit {
-            return Err("stderr exceeded the configured output limit".into());
-        }
-        Ok(bytes)
-    });
+    };
 
     let started = Instant::now();
     let timeout = Duration::from_secs(15);
+    let mut stdout_output = PipeOutput::new("stdout", output_limit);
+    let mut stderr_output = PipeOutput::new("stderr", output_limit);
     let status = loop {
+        // Output is collected here, in small chunks, instead of being read
+        // by threads whose completion would have to be awaited.
+        stdout_output.collect(&stdout_receiver, Duration::ZERO);
+        stderr_output.collect(&stderr_receiver, Duration::ZERO);
         match child.try_wait() {
             Ok(Some(status)) => {
                 // A shell may exit while background descendants still hold the
@@ -4426,6 +4709,8 @@ fn run_command_bounded(command: &str) -> AzResult<Value> {
             }
             Err(error) => {
                 terminate_process_group(&mut child);
+                stdout_stop.store(true, Ordering::Release);
+                stderr_stop.store(true, Ordering::Release);
                 return Err(RuntimeError::OperationFailed {
                     msg: format!("process.run: failed to wait for child: {}", error),
                 });
@@ -4433,38 +4718,45 @@ fn run_command_bounded(command: &str) -> AzResult<Value> {
         }
     };
 
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| RuntimeError::OperationFailed {
-            msg: "process.run: stdout reader panicked".into(),
-        })?
-        .map_err(|message| {
-            if message.contains("exceeded the configured output limit") {
-                RuntimeError::SizeLimitExceeded {
-                    limit: limits.max_string_length,
-                }
-            } else {
-                RuntimeError::OperationFailed {
-                    msg: format!("process.run stdout: {}", message),
-                }
-            }
-        })?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| RuntimeError::OperationFailed {
-            msg: "process.run: stderr reader panicked".into(),
-        })?
-        .map_err(|message| {
-            if message.contains("exceeded the configured output limit") {
-                RuntimeError::SizeLimitExceeded {
-                    limit: limits.max_string_length,
-                }
-            } else {
-                RuntimeError::OperationFailed {
-                    msg: format!("process.run stderr: {}", message),
-                }
-            }
-        })?;
+    // The command has exited or was killed. Output that is still in the pipes
+    // is collected for a short time only: a descendant outside the process
+    // group (for example one started with `setsid`) may hold the pipes open
+    // forever, and waiting for the end of the pipe would never return.
+    let drain_deadline = Instant::now() + OUTPUT_DRAIN_TIME;
+    while !stdout_output.is_finished() || !stderr_output.is_finished() {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // Short slices keep one stream from using up the time of the other.
+        let slice = remaining.min(Duration::from_millis(20));
+        if !stdout_output.is_finished() {
+            stdout_output.collect(&stdout_receiver, slice);
+        }
+        if !stderr_output.is_finished() {
+            stderr_output.collect(&stderr_receiver, slice);
+        }
+    }
+
+    // Tell the readers to stop. A reader that has really stopped reports back
+    // at once; one that does not is not waited for.
+    stdout_stop.store(true, Ordering::Release);
+    stderr_stop.store(true, Ordering::Release);
+    if !stdout_output.is_finished() {
+        stdout_output.collect(&stdout_receiver, READER_STOP_WAIT);
+    }
+    if !stderr_output.is_finished() {
+        stderr_output.collect(&stderr_receiver, READER_STOP_WAIT);
+    }
+    if stdout_output.is_finished() {
+        let _ = stdout_reader.join();
+    }
+    if stderr_output.is_finished() {
+        let _ = stderr_reader.join();
+    }
+
+    let stdout = stdout_output.finish()?;
+    let stderr = stderr_output.finish()?;
 
     let status = status.ok_or_else(|| RuntimeError::OperationFailed {
         msg: format!(
@@ -4591,6 +4883,33 @@ fn unicode_environment() -> HashMap<OrdKey, Value> {
     unicode_environment_from(std::env::vars_os())
 }
 
+/// Check a key/value pair before it is passed to `std::env::set_var`.
+///
+/// `std::env::set_var` panics on an empty key, on a key that contains `=` or
+/// NUL, and on a value that contains NUL. A panic is not an Azro error: it ends
+/// the script with a Rust message and `try/catch` cannot handle it. The same
+/// rules are applied here so the script receives a `ValueError` instead.
+fn validate_env_entry(key: &str, value: &str) -> AzResult<()> {
+    let invalid = |message: &str| {
+        Err(RuntimeError::ValueError {
+            msg: message.into(),
+        })
+    };
+    if key.is_empty() {
+        return invalid("env.set: key must not be empty");
+    }
+    if key.contains('=') {
+        return invalid("env.set: key must not contain '='");
+    }
+    if key.contains('\0') {
+        return invalid("env.set: key must not contain a NUL byte");
+    }
+    if value.contains('\0') {
+        return invalid("env.set: value must not contain a NUL byte");
+    }
+    Ok(())
+}
+
 fn env_module() -> HashMap<String, Value> {
     let mut m = HashMap::new();
 
@@ -4645,6 +4964,7 @@ fn env_module() -> HashMap<String, Value> {
                     })
                 }
             };
+            validate_env_entry(&key, &val)?;
             std::env::set_var(&key, &val);
             Ok(Value::None)
         }),
@@ -5004,29 +5324,20 @@ fn base64_module() -> HashMap<String, Value> {
 }
 
 // =========================================================================
-// uuid — generate unique identifiers (no external crate, uses xorshift + time)
+// uuid — generate unique identifiers (no external crate; random bits come from
+// operating-system entropy)
 // =========================================================================
 fn uuid_module() -> HashMap<String, Value> {
     let mut m = HashMap::new();
 
-    // Generate a v4-like UUID string (not cryptographically secure)
+    // Generate a v4 UUID string. All 122 random bits come from operating-system
+    // entropy, so an identifier cannot be derived from the time it was created.
     m.insert(
         "v4".into(),
         native("uuid.v4", |_, _| {
-            let mut state = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0xDEADBEEF);
-            state ^= std::process::id() as u64;
-            let mut next = || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state
-            };
-            let a = next();
-            let b = next();
-            let c = next();
+            let a = os_entropy_u64()?;
+            let b = os_entropy_u64()?;
+            let c = os_entropy_u64()?;
             Ok(Value::Str(format!(
                 "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
                 a as u32,
@@ -5040,6 +5351,9 @@ fn uuid_module() -> HashMap<String, Value> {
 
     // Generate a v7 UUID — time-ordered, embeds Unix timestamp in milliseconds
     // Format: {unix_ms (48 bits)}-{version 7 (4 bits)}-{rand_a (12 bits)}-{variant (2 bits)}-{rand_b (62 bits)}
+    // The random bits come from operating-system entropy. With 74 of them, two
+    // identifiers created in the same millisecond collide with negligible
+    // probability, so no counter is needed.
     m.insert(
         "v7".into(),
         native("uuid.v7", |_, _| {
@@ -5048,36 +5362,11 @@ fn uuid_module() -> HashMap<String, Value> {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
 
-            // Use a thread-local counter for uniqueness within the same millisecond
-            thread_local! {
-                static V7_COUNTER: Cell<u64> = const { Cell::new(0) };
-                static V7_LAST_MS: Cell<u64> = const { Cell::new(0) };
-            }
-            let counter_val = V7_COUNTER.with(|c| {
-                let last_ms = V7_LAST_MS.with(|ms| ms.get());
-                if last_ms != now_ms {
-                    V7_LAST_MS.with(|ms| ms.set(now_ms));
-                    c.set(0);
-                }
-                let n = c.get();
-                c.set(n.wrapping_add(1));
-                n
-            });
-
-            let mut state = now_ms
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(std::process::id() as u64)
-                .wrapping_add(counter_val.wrapping_mul(1442695040888963407));
-            let mut next = || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state
-            };
-
-            let rand_a = (next() >> 4) & 0x0FFF;
-            let rand_b_hi = (next() >> 2) & 0x3FFF;
-            let rand_b_lo = next() & 0xFFFFFFFFFFFF;
+            let first = os_entropy_u64()?;
+            let second = os_entropy_u64()?;
+            let rand_a = first & 0x0FFF;
+            let rand_b_hi = (second >> 48) & 0x3FFF;
+            let rand_b_lo = second & 0xFFFFFFFFFFFF;
 
             Ok(Value::Str(format!(
                 "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
@@ -5090,19 +5379,11 @@ fn uuid_module() -> HashMap<String, Value> {
         }),
     );
 
-    // Generate a short UUID (8 chars)
+    // Generate a short UUID (8 hex characters from operating-system entropy)
     m.insert(
         "short".into(),
         native("uuid.short", |_, _| {
-            let mut state = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0xDEADBEEF);
-            state ^= std::process::id() as u64;
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            Ok(Value::Str(format!("{:08x}", state as u32)))
+            Ok(Value::Str(format!("{:08x}", os_entropy_u64()? as u32)))
         }),
     );
 
@@ -5549,5 +5830,792 @@ mod environment_unicode_regression_tests {
     fn environment_conversion_handles_an_empty_environment() {
         let empty: Vec<(OsString, OsString)> = Vec::new();
         assert!(unicode_environment_from(empty).is_empty());
+    }
+}
+
+/// Shared helpers for the regression tests below.
+#[cfg(test)]
+mod test_support {
+    use super::{AzResult, HashMap, Value};
+
+    /// Call a registered stdlib member the way the interpreter calls it.
+    pub fn call_builtin(
+        module: &HashMap<String, Value>,
+        name: &str,
+        args: Vec<Value>,
+    ) -> AzResult<Value> {
+        match module
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} must be registered"))
+        {
+            Value::NativeFunction { func, .. } => func(args, Vec::new()),
+            other => panic!("{name} is not a native function: {other}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod env_set_validation_regression_tests {
+    use super::test_support::call_builtin;
+    use super::{env_module, RuntimeError, Value};
+
+    #[test]
+    fn env_set_rejects_an_empty_key_with_an_azro_error() {
+        let error = call_builtin(
+            &env_module(),
+            "set",
+            vec![Value::Str(String::new()), Value::Str("x".into())],
+        )
+        .err()
+        .expect("an empty key must be rejected");
+        assert!(matches!(error, RuntimeError::ValueError { .. }));
+    }
+
+    #[test]
+    fn env_set_rejects_a_key_containing_an_equals_sign() {
+        let error = call_builtin(
+            &env_module(),
+            "set",
+            vec![Value::Str("A=B".into()), Value::Str("x".into())],
+        )
+        .err()
+        .expect("a key containing '=' must be rejected");
+        assert!(matches!(error, RuntimeError::ValueError { .. }));
+    }
+
+    #[test]
+    fn env_set_rejects_a_key_containing_a_nul_byte() {
+        let error = call_builtin(
+            &env_module(),
+            "set",
+            vec![Value::Str("A\0B".into()), Value::Str("x".into())],
+        )
+        .err()
+        .expect("a key containing a NUL byte must be rejected");
+        assert!(matches!(error, RuntimeError::ValueError { .. }));
+    }
+
+    #[test]
+    fn env_set_rejects_a_value_containing_a_nul_byte() {
+        let error = call_builtin(
+            &env_module(),
+            "set",
+            vec![
+                Value::Str("AZRO_ENV_SET_NUL".into()),
+                Value::Str("a\0b".into()),
+            ],
+        )
+        .err()
+        .expect("a value containing a NUL byte must be rejected");
+        assert!(matches!(error, RuntimeError::ValueError { .. }));
+    }
+
+    #[test]
+    fn env_set_still_accepts_a_valid_key_and_value() {
+        let env = env_module();
+        // Only the key is checked for '='; a value may contain it.
+        let key = format!("AZRO_ENV_SET_VALID_{}", std::process::id());
+        let value = call_builtin(
+            &env,
+            "set",
+            vec![Value::Str(key.clone()), Value::Str("a=b".into())],
+        )
+        .unwrap();
+        assert!(matches!(value, Value::None));
+        assert!(matches!(
+            call_builtin(&env, "get", vec![Value::Str(key.clone())]).unwrap(),
+            Value::Str(stored) if stored == "a=b"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod process_output_collection_regression_tests {
+    use super::{run_command_bounded, OrdKey, RuntimeError, Value};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// `setsid` starts a child in a new session, so it survives the process-group
+    /// kill and keeps the inherited output pipes open.
+    fn setsid_available() -> bool {
+        std::process::Command::new("setsid")
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    /// What the helper thread reports back. `Value` is not `Send`, so only
+    /// plain data crosses the thread boundary.
+    enum Report {
+        Output { stdout: String, success: bool },
+        Failed { operation_failed: bool },
+    }
+
+    /// Run the command on a helper thread so that a hang fails this test
+    /// instead of blocking the whole test suite.
+    fn run_bounded(command: &str, limit: Duration) -> Option<Report> {
+        let (sender, receiver) = mpsc::channel();
+        let command = command.to_string();
+        std::thread::spawn(move || {
+            let report = match run_command_bounded(&command) {
+                Ok(Value::Dict(result)) => {
+                    let result = result.borrow();
+                    let stdout = match result.get(&OrdKey::Str("stdout".into())) {
+                        Some(Value::Str(value)) => value.clone(),
+                        _ => String::new(),
+                    };
+                    let success = matches!(
+                        result.get(&OrdKey::Str("success".into())),
+                        Some(Value::Bool(true))
+                    );
+                    Report::Output { stdout, success }
+                }
+                Ok(_) => panic!("expected result dictionary"),
+                Err(error) => Report::Failed {
+                    operation_failed: matches!(error, RuntimeError::OperationFailed { .. }),
+                },
+            };
+            let _ = sender.send(report);
+        });
+        receiver.recv_timeout(limit).ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_collection_stops_one_second_after_a_descendant_keeps_the_pipes_open() {
+        if !setsid_available() {
+            eprintln!("skipping: setsid is not installed");
+            return;
+        }
+        let started = Instant::now();
+        let Some(report) = run_bounded("setsid sleep 30 & printf started", Duration::from_secs(20))
+        else {
+            panic!("process.run did not return while a descendant kept the output pipes open");
+        };
+        let elapsed = started.elapsed();
+        let Report::Output { stdout, success } = report else {
+            panic!("the shell itself exits normally, so the command must succeed");
+        };
+        assert_eq!(stdout, "started");
+        assert!(success);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "process.run took {elapsed:?} after the shell exited"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_is_reported_while_a_descendant_keeps_the_pipes_open() {
+        if !setsid_available() {
+            eprintln!("skipping: setsid is not installed");
+            return;
+        }
+        let started = Instant::now();
+        let Some(report) = run_bounded("setsid sleep 30 & sleep 16", Duration::from_secs(20))
+        else {
+            panic!("process.run did not return after its timeout while a descendant kept the pipes open");
+        };
+        let Report::Failed { operation_failed } = report else {
+            panic!("the command exceeds the 15 second limit");
+        };
+        assert!(operation_failed);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the timeout took {:?} to be reported",
+            started.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod api_authority_validation_regression_tests {
+    use super::{http_request, RuntimeError, Value};
+
+    #[test]
+    fn https_urls_with_an_invalid_port_are_rejected_before_any_connection() {
+        for url in [
+            "https://127.0.0.1:99999/",
+            "https://127.0.0.1:0/",
+            "https://127.0.0.1:abc/",
+            "https://127.0.0.1:/",
+            "https://127.0.0.1:1:2/",
+        ] {
+            let error = http_request("GET", &[Value::Str(url.into())])
+                .err()
+                .unwrap_or_else(|| panic!("{url} must be rejected"));
+            assert!(
+                matches!(error, RuntimeError::TypeError { .. }),
+                "{url}: unexpected error {error}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fs_directory_removal_regression_tests {
+    use super::test_support::call_builtin;
+    use super::{fs_module, RuntimeError, Value};
+    use std::path::{Path, PathBuf};
+
+    /// Create `<temp>/azro-fs-rmdir-<pid>-<name>/tree/inner/file.txt` and return the root.
+    fn test_tree(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("azro-fs-rmdir-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tree/inner")).expect("create test tree");
+        std::fs::write(root.join("tree/inner/file.txt"), b"keep").expect("create test file");
+        root
+    }
+
+    fn path_value(path: &Path) -> Value {
+        Value::Str(path.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn rmdir_removes_an_empty_directory() {
+        let root = test_tree("empty");
+        let inner = root.join("tree/inner");
+        std::fs::remove_file(inner.join("file.txt")).unwrap();
+        let result = call_builtin(&fs_module(), "rmdir", vec![path_value(&inner)]).unwrap();
+        assert!(matches!(result, Value::None));
+        assert!(!inner.exists());
+        assert!(root.join("tree").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rmdir_leaves_a_non_empty_directory_untouched() {
+        let root = test_tree("non-empty");
+        let tree = root.join("tree");
+        let error = call_builtin(&fs_module(), "rmdir", vec![path_value(&tree)])
+            .err()
+            .expect("a non-empty directory must be reported as an error");
+        assert!(matches!(error, RuntimeError::OperationFailed { .. }));
+        assert_eq!(
+            std::fs::read(tree.join("inner/file.txt")).expect("file must still exist"),
+            b"keep"
+        );
+        assert!(tree.join("inner").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rmdir_reports_a_missing_directory() {
+        let root = test_tree("missing");
+        let error = call_builtin(
+            &fs_module(),
+            "rmdir",
+            vec![path_value(&root.join("absent"))],
+        )
+        .err()
+        .expect("a missing directory must be reported as an error");
+        assert!(matches!(error, RuntimeError::OperationFailed { .. }));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rmtree_removes_a_directory_tree() {
+        let root = test_tree("rmtree");
+        let tree = root.join("tree");
+        let result = call_builtin(&fs_module(), "rmtree", vec![path_value(&tree)]).unwrap();
+        assert!(matches!(result, Value::None));
+        assert!(!tree.exists());
+        assert!(root.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rmtree_does_not_follow_a_symlink_out_of_the_tree() {
+        use std::os::unix::fs::symlink;
+        let root = test_tree("symlink");
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let tree = root.join("tree");
+        symlink(&outside, tree.join("link")).unwrap();
+
+        call_builtin(&fs_module(), "rmtree", vec![path_value(&tree)]).unwrap();
+
+        assert!(!tree.exists());
+        assert_eq!(
+            std::fs::read(outside.join("keep.txt")).expect("symlink target must survive"),
+            b"keep"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod entropy_source_regression_tests {
+    use super::test_support::call_builtin;
+    use super::{crypto_module, random_module, uuid_module, Value};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Bound for the offline search below; a call normally takes microseconds.
+    const MAX_CLOCK_WINDOW_NS: u64 = 1 << 24;
+
+    /// The nanosecond readings that surround one generator call.
+    struct ClockWindow {
+        start_ns: u64,
+        end_ns: u64,
+    }
+
+    impl ClockWindow {
+        fn between(before: SystemTime, after: SystemTime) -> Self {
+            let nanos = |time: SystemTime| {
+                time.duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0)
+            };
+            let end_ns = nanos(after);
+            Self {
+                start_ns: nanos(before).max(end_ns.saturating_sub(MAX_CLOCK_WINDOW_NS)),
+                end_ns,
+            }
+        }
+
+        /// Whether any clock reading inside the window explains the output.
+        fn explains(&self, is_match: impl Fn(u64) -> bool) -> bool {
+            (self.start_ns..=self.end_ns).any(is_match)
+        }
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// The generators as they were before AZ-0007: seeded only by the clock
+    /// (and the process id), so anyone who knows roughly when a value was
+    /// created can recompute it.
+    fn legacy_random_hex(mut state: u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|_| (xorshift(&mut state) & 0xFF) as u8)
+            .collect()
+    }
+
+    fn legacy_uuid_v4(mut state: u64) -> String {
+        let a = xorshift(&mut state);
+        let b = xorshift(&mut state);
+        let c = xorshift(&mut state);
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            a as u32,
+            (b >> 48) as u16,
+            (b >> 32) as u16 & 0x0FFF | 0x4000,
+            (c >> 48) as u16 & 0x3FFF | 0x8000,
+            c & 0xFFFFFFFFFFFF
+        )
+    }
+
+    fn legacy_uuid_short(mut state: u64) -> String {
+        format!("{:08x}", xorshift(&mut state) as u32)
+    }
+
+    fn legacy_uuid_v7(now_ms: u64, counter: u64) -> String {
+        let mut state = now_ms
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(std::process::id() as u64)
+            .wrapping_add(counter.wrapping_mul(1442695040888963407));
+        let rand_a = (xorshift(&mut state) >> 4) & 0x0FFF;
+        let rand_b_hi = (xorshift(&mut state) >> 2) & 0x3FFF;
+        let rand_b_lo = xorshift(&mut state) & 0xFFFFFFFFFFFF;
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            (now_ms >> 16) as u32,
+            (now_ms & 0xFFFF) as u16,
+            0x7000 | (rand_a as u16),
+            0x8000 | (rand_b_hi as u16),
+            rand_b_lo
+        )
+    }
+
+    fn hex_to_bytes(hex: &str) -> Vec<u8> {
+        assert!(hex.len().is_multiple_of(2));
+        (0..hex.len() / 2)
+            .map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn generated(
+        module: &super::HashMap<String, Value>,
+        name: &str,
+        args: Vec<Value>,
+    ) -> (String, ClockWindow) {
+        let before = SystemTime::now();
+        let Value::Str(text) = call_builtin(module, name, args).unwrap() else {
+            panic!("{name} must return a string");
+        };
+        (text, ClockWindow::between(before, SystemTime::now()))
+    }
+
+    #[test]
+    fn random_hex_is_not_reproducible_from_the_clock() {
+        let crypto = crypto_module();
+        let (token, window) = generated(&crypto, "random_hex", vec![Value::Int(16)]);
+        let bytes = hex_to_bytes(&token);
+        let explained = window.explains(|seed| {
+            legacy_random_hex(seed, 1)[0] == bytes[0] && legacy_random_hex(seed, 16) == bytes
+        });
+        assert!(
+            !explained,
+            "crypto.random_hex(16) was recomputed from the clock alone"
+        );
+    }
+
+    #[test]
+    fn uuid_v4_is_not_reproducible_from_the_clock() {
+        let (id, window) = generated(&uuid_module(), "v4", Vec::new());
+        assert_eq!(id.len(), 36);
+        let pid = std::process::id() as u64;
+        let explained = window.explains(|seed| legacy_uuid_v4(seed ^ pid) == id);
+        assert!(!explained, "uuid.v4() was recomputed from the clock alone");
+    }
+
+    #[test]
+    fn uuid_short_is_not_reproducible_from_the_clock() {
+        // 32 bits per value: a single value can coincide with one clock reading
+        // by chance, so require that the clock explains at least one of several.
+        let uuid = uuid_module();
+        let before = SystemTime::now();
+        let values: Vec<String> = (0..8)
+            .map(
+                |_| match call_builtin(&uuid, "short", Vec::new()).unwrap() {
+                    Value::Str(value) => value,
+                    other => panic!("uuid.short must return a string: {other}"),
+                },
+            )
+            .collect();
+        let window = ClockWindow::between(before, SystemTime::now());
+        let pid = std::process::id() as u64;
+        let unexplained = values
+            .iter()
+            .filter(|value| !window.explains(|seed| legacy_uuid_short(seed ^ pid) == **value))
+            .count();
+        assert!(
+            unexplained >= 2,
+            "uuid.short() values were recomputed from the clock alone"
+        );
+    }
+
+    #[test]
+    fn uuid_v7_random_bits_are_not_reproducible_from_the_clock() {
+        let (id, window) = generated(&uuid_module(), "v7", Vec::new());
+        let explained = window.explains(|seed| {
+            let now_ms = seed / 1_000_000;
+            (0..=8).any(|counter| legacy_uuid_v7(now_ms, counter) == id)
+        });
+        assert!(!explained, "uuid.v7() was recomputed from the clock alone");
+    }
+
+    #[test]
+    fn random_seed_without_argument_does_not_use_the_clock() {
+        let random = random_module();
+        // The window must include the call to seed(), not only the later draws.
+        let before = SystemTime::now();
+        call_builtin(&random, "seed", Vec::new()).unwrap();
+        let first = match call_builtin(&random, "random", Vec::new()).unwrap() {
+            Value::Float(value) => value,
+            other => panic!("random.random must return a float: {other}"),
+        };
+        let second = match call_builtin(&random, "random", Vec::new()).unwrap() {
+            Value::Float(value) => value,
+            other => panic!("random.random must return a float: {other}"),
+        };
+        let window = ClockWindow::between(before, SystemTime::now());
+        let to_bits = |value: f64| (value * (1u64 << 53) as f64) as u64;
+        let (first, second) = (to_bits(first), to_bits(second));
+        let explained = window.explains(|seed| {
+            let mut state = seed ^ 0x9E3779B97F4A7C15;
+            (xorshift(&mut state) >> 11) == first && (xorshift(&mut state) >> 11) == second
+        });
+        assert!(
+            !explained,
+            "random.random() after random.seed() was recomputed from the clock alone"
+        );
+    }
+
+    #[test]
+    fn random_without_seed_does_not_use_the_clock() {
+        // The generator state is thread-local: a new thread starts unseeded.
+        let (first, second, window) = std::thread::spawn(|| {
+            let random = random_module();
+            let before = SystemTime::now();
+            let first = match call_builtin(&random, "random", Vec::new()).unwrap() {
+                Value::Float(value) => value,
+                other => panic!("random.random must return a float: {other}"),
+            };
+            let second = match call_builtin(&random, "random", Vec::new()).unwrap() {
+                Value::Float(value) => value,
+                other => panic!("random.random must return a float: {other}"),
+            };
+            (
+                first,
+                second,
+                ClockWindow::between(before, SystemTime::now()),
+            )
+        })
+        .join()
+        .expect("the helper thread must not panic");
+        let to_bits = |value: f64| (value * (1u64 << 53) as f64) as u64;
+        let (first, second) = (to_bits(first), to_bits(second));
+        let explained = window.explains(|seed| {
+            let mut state = seed ^ 0x9E3779B97F4A7C15;
+            (xorshift(&mut state) >> 11) == first && (xorshift(&mut state) >> 11) == second
+        });
+        assert!(
+            !explained,
+            "random.random() without a seed was recomputed from the clock alone"
+        );
+    }
+
+    #[test]
+    fn consecutive_values_differ_and_keep_their_format() {
+        let crypto = crypto_module();
+        let uuid = uuid_module();
+        let (first, _) = generated(&crypto, "random_hex", vec![Value::Int(16)]);
+        let (second, _) = generated(&crypto, "random_hex", vec![Value::Int(16)]);
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+        let (empty, _) = generated(&crypto, "random_hex", vec![Value::Int(0)]);
+        assert_eq!(empty, "");
+
+        let (v4, _) = generated(&uuid, "v4", Vec::new());
+        assert_eq!(&v4[14..15], "4");
+        assert!(matches!(&v4[19..20], "8" | "9" | "a" | "b"));
+        let (v7, _) = generated(&uuid, "v7", Vec::new());
+        assert_eq!(&v7[14..15], "7");
+        assert!(matches!(&v7[19..20], "8" | "9" | "a" | "b"));
+        let (short, _) = generated(&uuid, "short", Vec::new());
+        assert_eq!(short.len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod stdlib_hardening_helper_tests {
+    use super::test_support::call_builtin;
+    use super::{
+        forward_pipe_output, os_entropy_u64, os_random_bytes, parse_authority, random_module,
+        set_pipe_nonblocking, validate_env_entry, PipeEvent, PipeOutput, RuntimeError, Value,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn operating_system_entropy_differs_between_calls() {
+        let first = os_entropy_u64().expect("entropy must be available");
+        let second = os_entropy_u64().expect("entropy must be available");
+        let third = os_entropy_u64().expect("entropy must be available");
+        assert!(
+            first != second || second != third,
+            "three consecutive entropy draws must not all be equal"
+        );
+    }
+
+    #[test]
+    fn operating_system_entropy_fills_the_buffer_and_accepts_an_empty_one() {
+        let mut buffer = [0u8; 32];
+        os_random_bytes(&mut buffer).expect("entropy must be available");
+        assert!(buffer.iter().any(|byte| *byte != 0));
+        let mut empty: [u8; 0] = [];
+        assert!(os_random_bytes(&mut empty).is_ok());
+    }
+
+    #[test]
+    fn env_entry_validation_applies_the_rules_of_set_var() {
+        assert!(validate_env_entry("NAME", "value=1").is_ok());
+        for (key, value) in [("", "v"), ("A=B", "v"), ("A\0B", "v"), ("A", "v\0")] {
+            assert!(
+                matches!(
+                    validate_env_entry(key, value),
+                    Err(RuntimeError::ValueError { .. })
+                ),
+                "{key:?} = {value:?} must be rejected with a ValueError"
+            );
+        }
+    }
+
+    fn rejection(scheme: &str, authority: &str, default_port: u16) -> String {
+        match parse_authority(scheme, authority, default_port) {
+            Err(RuntimeError::TypeError { msg }) => msg,
+            other => panic!("{scheme} authority {authority:?} was not rejected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn authority_validation_applies_the_same_rules_to_http_and_https() {
+        for (scheme, default_port) in [("HTTP", 80), ("HTTPS", 443)] {
+            assert_eq!(
+                parse_authority(scheme, "example.com", default_port).unwrap(),
+                ("example.com".to_string(), default_port)
+            );
+            assert_eq!(
+                parse_authority(scheme, "example.com:8080", default_port).unwrap(),
+                ("example.com".to_string(), 8080)
+            );
+            assert_eq!(
+                parse_authority(scheme, "127.0.0.1:65535", default_port).unwrap(),
+                ("127.0.0.1".to_string(), 65535)
+            );
+            let unsupported = format!("api: invalid or unsupported {scheme} authority");
+            assert_eq!(rejection(scheme, "", default_port), unsupported);
+            assert_eq!(rejection(scheme, "user@host", default_port), unsupported);
+            assert_eq!(rejection(scheme, "[::1]", default_port), unsupported);
+            assert_eq!(rejection(scheme, "[::1]:443", default_port), unsupported);
+            assert_eq!(
+                rejection(scheme, "host:0", default_port),
+                "api: port must be between 1 and 65535"
+            );
+            assert_eq!(
+                rejection(scheme, "host:65536", default_port),
+                "api: invalid port number"
+            );
+            assert_eq!(
+                rejection(scheme, "host:abc", default_port),
+                "api: invalid port number"
+            );
+            assert_eq!(
+                rejection(scheme, "host:", default_port),
+                "api: invalid port number"
+            );
+            assert_eq!(
+                rejection(scheme, "host:1:2", default_port),
+                "api: IPv6 authorities are not supported by this client"
+            );
+            let hostname = format!("api: invalid {scheme} hostname");
+            assert_eq!(rejection(scheme, ":80", default_port), hostname);
+            assert_eq!(rejection(scheme, "bad_host", default_port), hostname);
+        }
+    }
+
+    #[test]
+    fn an_explicit_seed_keeps_the_sequence_reproducible() {
+        let random = random_module();
+        let draws = |seed: i64| -> Vec<f64> {
+            call_builtin(&random, "seed", vec![Value::Int(seed)]).unwrap();
+            (0..5)
+                .map(
+                    |_| match call_builtin(&random, "random", Vec::new()).unwrap() {
+                        Value::Float(value) => value,
+                        other => panic!("random.random must return a float: {other}"),
+                    },
+                )
+                .collect()
+        };
+        let first = draws(42);
+        assert_eq!(
+            first,
+            draws(42),
+            "the same seed must reproduce the sequence"
+        );
+        assert_ne!(first, draws(7), "a different seed must change the sequence");
+        // The documented algorithm is unchanged: xorshift64 steps from the
+        // seed, each value the top 53 bits divided by 2^53.
+        let mut state = 42u64;
+        let expected: Vec<f64> = (0..5)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as f64 / (1u64 << 53) as f64
+            })
+            .collect();
+        assert_eq!(first, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_reader_stops_when_asked_to_while_the_pipe_stays_open() {
+        use std::io::Write;
+
+        let (reader, mut writer) = std::io::pipe().expect("a pipe must be creatable");
+        set_pipe_nonblocking(&reader).expect("the pipe must accept non-blocking mode");
+        let (events, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_thread = {
+            let stop = stop.clone();
+            std::thread::spawn(move || forward_pipe_output(reader, 1024, events, stop))
+        };
+        writer.write_all(b"hello").unwrap();
+        match receiver.recv_timeout(Duration::from_secs(5)) {
+            Ok(PipeEvent::Data(data)) => assert_eq!(data, b"hello"),
+            other => panic!("the written bytes must arrive first: {other:?}"),
+        }
+
+        // The writer is still open, so the pipe has no end: the reader has
+        // nothing to report until it is asked to stop.
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        stop.store(true, Ordering::Release);
+        match receiver.recv_timeout(Duration::from_secs(5)) {
+            Ok(PipeEvent::Finished(Ok(()))) => {}
+            other => panic!("the reader must report that it stopped: {other:?}"),
+        }
+        reader_thread
+            .join()
+            .expect("the reader thread must end after the stop request");
+        drop(writer);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn collected_output_reports_the_limit_read_errors_and_a_lost_reader() {
+        let (events, receiver) = mpsc::channel();
+        events.send(PipeEvent::Data(vec![b'x'; 5])).unwrap();
+        events.send(PipeEvent::Finished(Ok(()))).unwrap();
+        let mut output = PipeOutput::new("stdout", 4);
+        output.collect(&receiver, Duration::from_secs(1));
+        assert!(output.is_finished());
+        assert!(matches!(
+            output.finish(),
+            Err(RuntimeError::SizeLimitExceeded { limit: 4 })
+        ));
+
+        let (events, receiver) = mpsc::channel();
+        events.send(PipeEvent::Data(b"partial".to_vec())).unwrap();
+        events
+            .send(PipeEvent::Finished(Err("read failed".into())))
+            .unwrap();
+        let mut output = PipeOutput::new("stderr", 1024);
+        output.collect(&receiver, Duration::from_secs(1));
+        match output.finish() {
+            Err(RuntimeError::OperationFailed { msg }) => {
+                assert_eq!(msg, "process.run stderr: read failed")
+            }
+            other => panic!("a read error must be reported: {other:?}"),
+        }
+
+        let (events, receiver) = mpsc::channel();
+        drop(events);
+        let mut output = PipeOutput::new("stdout", 1024);
+        output.collect(&receiver, Duration::from_secs(1));
+        match output.finish() {
+            Err(RuntimeError::OperationFailed { msg }) => {
+                assert_eq!(
+                    msg,
+                    "process.run stdout: reader thread exited without a result"
+                )
+            }
+            other => panic!("a lost reader must be reported: {other:?}"),
+        }
+
+        let (events, receiver) = mpsc::channel();
+        events.send(PipeEvent::Data(b"ok".to_vec())).unwrap();
+        events.send(PipeEvent::Finished(Ok(()))).unwrap();
+        let mut output = PipeOutput::new("stdout", 1024);
+        output.collect(&receiver, Duration::from_secs(1));
+        assert_eq!(output.finish().unwrap(), b"ok");
     }
 }
