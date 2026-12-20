@@ -38,7 +38,7 @@ pub fn locate_runtime_staticlib() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
     let profile_dir = exe
         .ancestors()
-        .nth(4)
+        .nth(5)
         .ok_or_else(|| format!("unexpected test executable location {}", exe.display()))?;
     let dir = profile_dir.join(RUNTIME_STATICLIB_DIR);
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
