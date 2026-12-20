@@ -6,7 +6,7 @@
 //! belong to AZ-0061; this is the small lowering and emission entry it can
 //! call.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use inkwell::OptimizationLevel;
 use inkwell::passes::PassBuilderOptions;

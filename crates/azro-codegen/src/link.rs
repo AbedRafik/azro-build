@@ -197,6 +197,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn a_missing_object_is_reported_before_the_compiler_runs() {
         let dir = std::env::temp_dir().join(format!("azro-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

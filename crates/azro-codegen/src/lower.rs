@@ -33,15 +33,16 @@ use azro_ir::{
     UnaryOp, ValueId,
 };
 use inkwell::IntPredicate;
-use inkwell::builder::Builder;
+use inkwell::basic_block::BasicBlock;
+use inkwell::builder::{Builder, BuilderError};
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::types::{
     BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, StructType, VoidType,
 };
 use inkwell::values::{
-    AggregateValueEnum, BasicBlock, BasicValue, BasicValueEnum, BuilderError, CallSiteValue,
-    FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue, StructValue, ValueKind,
+    AggregateValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, InstructionValue,
+    IntValue, PhiValue, PointerValue, StructValue, ValueKind,
 };
 
 use crate::LoweringError;
@@ -170,6 +171,9 @@ impl<'ctx> Abi<'ctx> {
             Some(BasicTypeEnum::ArrayType(array)) => array.fn_type(&params, false),
             Some(BasicTypeEnum::VectorType(vector)) => vector.fn_type(&params, false),
             Some(BasicTypeEnum::ScalableVectorType(vector)) => vector.fn_type(&params, false),
+            Some(BasicTypeEnum::FloatType(_)) => {
+                unreachable!("float results are outside the slice")
+            }
             None => void.fn_type(&params, false),
         }
     }
@@ -177,7 +181,7 @@ impl<'ctx> Abi<'ctx> {
     /// Declares in `module` the services this slice calls, with exactly the
     /// types of the ABI's listing.
     fn declare(context: &'ctx Context, module: &Module<'ctx>) -> Self {
-        let i1 = context.i1_type();
+        let i1 = context.bool_type();
         let i8 = context.i8_type();
         let i32 = context.i32_type();
         let i64 = context.i64_type();
@@ -340,7 +344,10 @@ fn block_name(label: &str) -> String {
 }
 
 /// Lowers one verified Typed IR module to an LLVM module of `context`.
-pub fn lower_module(context: &Context, ir: &IrModule) -> Result<Module<'_>, LoweringError> {
+pub fn lower_module<'ctx>(
+    context: &'ctx Context,
+    ir: &IrModule,
+) -> Result<Module<'ctx>, LoweringError> {
     if let Err(report) = azro_ir::verify::verify_module(ir) {
         return Err(LoweringError::TypedIr(report.to_string()));
     }
@@ -364,7 +371,9 @@ pub fn lower_module(context: &Context, ir: &IrModule) -> Result<Module<'_>, Lowe
             ));
         }
         let position = format!("@{}", function.name);
-        let mut params = vec![abi.thread.ptr_type(inkwell::AddressSpace::default())];
+        let mut params: Vec<BasicTypeEnum<'ctx>> = vec![BasicTypeEnum::PointerType(
+            context.ptr_type(inkwell::AddressSpace::default()),
+        )];
         for param in &function.params {
             let ty = abi
                 .boundary(&param.ty)
@@ -525,8 +534,8 @@ impl<'f, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// The IR type of a value identifier: the type of its definition.
-    fn ty(&self, id: &ValueId) -> Result<&'f Type, LoweringError> {
-        self.types.get(id.as_str()).ok_or_else(|| {
+    fn ty(&self, id: &ValueId) -> Result<Type, LoweringError> {
+        self.types.get(id.as_str()).cloned().ok_or_else(|| {
             self.internal(
                 format!("@{}", self.ir.name),
                 format!("the type of {id} is not recorded"),
@@ -534,7 +543,7 @@ impl<'f, 'ctx> FunctionLowerer<'f, 'ctx> {
         })
     }
 
-    fn define(&mut self, id: &ValueId, ty: Type, value: Val<'ctx>) {
+    fn define(&mut self, id: &'f ValueId, ty: Type, value: Val<'ctx>) {
         self.values.insert(id.as_str(), value);
         self.types.insert(id.as_str(), ty);
     }
