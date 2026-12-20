@@ -1,0 +1,72 @@
+# Future-ready cross-language performance benchmark CI.
+# This workflow is intentionally manual and disabled by default until the
+# benchmark harness, frozen legacy Azro baseline, and all runtime adapters exist.
+name: Azro cross-language benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_benchmarks:
+        description: "Run the full comparison (requires the benchmark harness and all pinned baselines)"
+        required: true
+        type: boolean
+        default: false
+      repetitions:
+        description: "Paired repetitions per workload"
+        required: true
+        type: choice
+        options:
+          - "5"
+          - "10"
+          - "20"
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azro-language-benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  readiness:
+    name: Benchmark readiness gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out this public mirror snapshot
+        shell: bash
+        run: |
+          git clone --no-tags --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_WORKSPACE"
+      - name: Report staged status
+        shell: bash
+        env:
+          RUN_BENCHMARKS: ${{ inputs.run_benchmarks }}
+        run: |
+          echo "Azro cross-language benchmark CI is installed."
+          echo "Targets: current Azro, frozen pre-architecture Azro, CPython, Ring, and Lua."
+          echo "Interpreter/VM and native AOT comparisons must remain separate."
+          if [[ "$RUN_BENCHMARKS" != "true" ]]; then
+            echo "Execution was not requested. No performance claims or measurements were produced."
+            exit 0
+          fi
+          test -f benchmarks/manifest.json || { echo "::error::Missing benchmarks/manifest.json; benchmark suite is not ready."; exit 1; }
+          test -f benchmarks/run.py || { echo "::error::Missing benchmarks/run.py; benchmark harness is not ready."; exit 1; }
+          test -d benchmarks/legacy-azro || { echo "::error::Missing frozen benchmarks/legacy-azro source snapshot."; exit 1; }
+          python3 --version
+      - name: Execute benchmark harness
+        if: inputs.run_benchmarks
+        shell: bash
+        run: |
+          python3 benchmarks/run.py \
+            --manifest benchmarks/manifest.json \
+            --repetitions "${{ inputs.repetitions }}" \
+            --output benchmark-results
+      - name: Upload raw results and report
+        if: inputs.run_benchmarks && always() && hashFiles('benchmark-results/**') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: azro-language-benchmarks-${{ github.sha }}
+          path: benchmark-results/
+          if-no-files-found: error
+          retention-days: 7
