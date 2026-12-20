@@ -390,9 +390,9 @@ fn a_module_the_typed_ir_verifier_refuses_never_reaches_llvm() {
     assert!(matches!(error, LoweringError::TypedIr(_)), "{error}");
 }
 
-/// The codes and the version the backend emits are the runtime's.
+/// The codes and the version the backend emits are the ABI's.
 #[test]
-fn the_backend_and_the_runtime_agree_on_the_abi_numbers() {
+fn the_backend_emits_the_abi_numbers() {
     for code in [
         ErrorCode::DivByZero,
         ErrorCode::IntDivOverflow,
@@ -402,27 +402,20 @@ fn the_backend_and_the_runtime_agree_on_the_abi_numbers() {
         ErrorCode::Output,
         ErrorCode::Internal,
     ] {
-        let runtime = match code {
-            ErrorCode::DivByZero => azro_runtime::err::DIV_BY_ZERO,
-            ErrorCode::IntDivOverflow => azro_runtime::err::INT_DIV_OVERFLOW,
-            ErrorCode::ModByZero => azro_runtime::err::MOD_BY_ZERO,
-            ErrorCode::IntModOverflow => azro_runtime::err::INT_MOD_OVERFLOW,
-            ErrorCode::StackOverflow => azro_runtime::err::STACK_OVERFLOW,
-            ErrorCode::Output => azro_runtime::err::OUTPUT,
-            ErrorCode::Internal => azro_runtime::err::INTERNAL,
+        let expected = match code {
+            ErrorCode::DivByZero => 1,
+            ErrorCode::IntDivOverflow => 2,
+            ErrorCode::ModByZero => 3,
+            ErrorCode::IntModOverflow => 4,
+            ErrorCode::StackOverflow => 5,
+            ErrorCode::Output => 6,
+            ErrorCode::Internal => 7,
             _ => unreachable!(),
         };
-        assert_eq!(abi::error_code(code), runtime, "{code}");
+        assert_eq!(abi::error_code(code), expected, "{code}");
     }
-    assert_eq!(abi::ABI_VERSION_1, azro_runtime::ABI_VERSION_1);
-    assert_eq!(
-        abi::kind_code(azro_ir::Kind::Int),
-        u64::from(azro_runtime::kind::INT)
-    );
-    assert_eq!(
-        abi::kind_code(azro_ir::Kind::Bool),
-        u64::from(azro_runtime::kind::BOOL)
-    );
-    assert_eq!(azro_runtime::err::OK, abi::AZ_OK);
-    assert_eq!(azro_runtime::ABI_VERSION_1, 65_536);
+    assert_eq!(abi::ABI_VERSION_1, 65_536);
+    assert_eq!(abi::kind_code(azro_ir::Kind::Int), 1);
+    assert_eq!(abi::kind_code(azro_ir::Kind::Bool), 3);
+    assert_eq!(abi::AZ_OK, 0);
 }

@@ -147,12 +147,12 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
                 if !stderr.contains(&line) {
                     mismatches.push(format!("stderr {stderr:?} does not contain {line:?}"));
                 }
-                if let Some(live) = live {
-                    if live != text {
-                        mismatches.push(format!(
-                            "the corpus records {text:?}, the live interpreter raises {live:?}"
-                        ));
-                    }
+                if let Some(live) = live
+                    && live != text
+                {
+                    mismatches.push(format!(
+                        "the corpus records {text:?}, the live interpreter raises {live:?}"
+                    ));
                 }
             }
         }

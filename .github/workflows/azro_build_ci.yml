@@ -113,6 +113,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev libedit-dev libcurl4-openssl-dev zlib1g-dev libzstd-dev
           "$LLVM_SYS_231_PREFIX/bin/llvm-config" --version
+      - name: Build the slice runtime
+        run: cargo build -p azro-runtime --locked
       - name: Feature tests
         run: cargo test -p azro-codegen --features llvm23-1 --locked -- --nocapture
       - name: Feature clippy
