@@ -427,7 +427,8 @@ pub unsafe extern "C" fn azro_rt_shutdown(ctx: *mut AzroThread) {
 pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const AzroValue) -> i32 {
     guarded(ctx, "azro_io_print_value", || {
         // SAFETY: `value` is borrowed, non-null and aligned for the call.
-        let Some(text) = (unsafe { value.as_ref() }).and_then(|box_| format_box(box_).ok()) else {
+        let Some(mut text) = (unsafe { value.as_ref() }).and_then(|box_| format_box(box_).ok())
+        else {
             let kind = unsafe { value.as_ref() }.map_or(0, AzroValue::kind);
             return set_error(
                 ctx,
@@ -437,6 +438,8 @@ pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const
                 )),
             );
         };
+        // PRN-3: print writes the value and a line, as the interpreter does.
+        text.push(b'\n');
         write_stdout(ctx, &text)
     })
 }
