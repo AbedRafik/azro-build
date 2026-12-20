@@ -19,7 +19,7 @@ use inkwell::context::Context;
 
 /// LLVM's target initialisation is not a per-context service: the tests of
 /// this binary take this lock so that they do not initialise it concurrently.
-static LLVM: Mutex<()> = ();
+static LLVM: Mutex<()> = Mutex::new(());
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     LLVM.lock().unwrap_or_else(|poisoned| poisoned.into_inner())

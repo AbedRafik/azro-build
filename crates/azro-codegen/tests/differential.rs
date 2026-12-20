@@ -135,14 +135,14 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
             ));
         }
         match (&expected_error, &live_error) {
-            (None, None) if status == 0 => {}
+            (None, None) if status == Some(0) => {}
             (None, live) => mismatches.push(format!(
-                "expected success (status 0), got status {status}, stderr {stderr:?}, interpreter error {live:?}"
+                "expected success (status 0), got status {status:?}, stderr {stderr:?}, interpreter error {live:?}"
             )),
             (Some(text), live) => {
                 let line = format!("error: {text}");
-                if status != 1 {
-                    mismatches.push(format!("expected exit status 1, got {status}"));
+                if status != Some(1) {
+                    mismatches.push(format!("expected exit status 1, got {status:?}"));
                 }
                 if !stderr.contains(&line) {
                     mismatches.push(format!("stderr {stderr:?} does not contain {line:?}"));
@@ -157,7 +157,7 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
             }
         }
         println!(
-            "case {name}: exit {status}, stdout {} bytes{}, stderr {stderr:?}, object {} bytes, {}",
+            "case {name}: exit {status:?}, stdout {} bytes{}, stderr {stderr:?}, object {} bytes, {}",
             stdout.len(),
             if mismatches.is_empty() {
                 " (match)"

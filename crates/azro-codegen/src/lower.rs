@@ -513,16 +513,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         })
     }
 
-    fn int_value(&self, id: &ValueId, position: &str) -> Result<IntValue<'ctx>, LoweringError> {
-        match self.value(id)? {
-            Val::Int(value) => Ok(value),
-            _ => Err(self.internal(
-                position,
-                format!("operand {id} is not an int where the verifier admitted int"),
-            )),
-        }
-    }
-
     fn bool_value(&self, id: &ValueId, position: &str) -> Result<IntValue<'ctx>, LoweringError> {
         match self.value(id)? {
             Val::Bool(value) => Ok(value),
