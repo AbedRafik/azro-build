@@ -1,0 +1,9 @@
+# A string literal may span lines: each line ending inside the literal is one line
+# feed, whatever the line endings of the source file.
+let text = "line one
+line two"
+? text
+? len(text)
+let name = "Ada"
+? $"hello $name,
+second line"

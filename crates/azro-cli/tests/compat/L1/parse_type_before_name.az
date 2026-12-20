@@ -1,0 +1,2 @@
+type Pair = 3
+? Pair

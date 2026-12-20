@@ -153,6 +153,15 @@ impl<'s> Lexer<'s> {
         offset_to_location(self.src, self.pos)
     }
 
+    /// Gives the character a line ending adds to the value of a string literal. The caller has
+    /// read the carriage return; the line feed of a `\r\n` ending is read here.
+    fn line_ending_in_literal(&mut self) -> char {
+        if self.peek_char() == Some('\n') {
+            self.next_char();
+        }
+        '\n'
+    }
+
     fn lex_string(&mut self, q: char, start: usize) -> Result<Token, LexError> {
         let mut s = String::new();
         loop {
@@ -179,6 +188,10 @@ impl<'s> Lexer<'s> {
                     None => return Err(LexError::UnterminatedString { loc: self.loc() }),
                 },
                 Some(c) if c == q => break,
+                // A line ending inside the literal is one line feed, whatever the line endings
+                // of the source: the value of a program must not depend on the platform where
+                // its file was checked out (the rule of Python 3, reference 2.1.2).
+                Some('\r') => s.push(self.line_ending_in_literal()),
                 Some(c) => s.push(c),
             }
         }
@@ -248,6 +261,12 @@ impl<'s> Lexer<'s> {
                     let mut expression = String::new();
 
                     while let Some(character) = self.next_char() {
+                        if character == '\r' {
+                            // A line ending is one line feed here too, inside and outside a
+                            // string literal nested in the expression.
+                            expression.push(self.line_ending_in_literal());
+                            continue;
+                        }
                         if let Some(active_quote) = quote_in_expression {
                             expression.push(character);
                             if escaped {
@@ -357,6 +376,7 @@ impl<'s> Lexer<'s> {
                         literal.push('$');
                     }
                 }
+                Some('\r') => literal.push(self.line_ending_in_literal()),
                 Some(character) => literal.push(character),
             }
 
@@ -916,6 +936,51 @@ mod tests {
             lex(&too_large),
             Err(LexError::SourceTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn a_line_ending_inside_a_string_literal_is_one_line_feed() {
+        let lf = concat!(
+            "? \"line one\nline two\"\n",
+            "let name = \"Ada\"\n",
+            "? $\"hello $name,\n",
+            "second ${name +\n\"!\"} line\"\n"
+        );
+        fn kinds(source: &str) -> Vec<TokenKind> {
+            lex(source)
+                .unwrap()
+                .into_iter()
+                .map(|token| token.kind)
+                .collect()
+        }
+        // A line ending outside a literal is not changed, and a CRLF ending takes one byte more
+        // than LF, so the spans differ between the two sources; the kinds of the tokens must not.
+        let expected = vec![
+            TokenKind::Question,
+            TokenKind::Str("line one\nline two".to_string()),
+            TokenKind::Newline,
+            TokenKind::Let,
+            TokenKind::Ident("name".to_string()),
+            TokenKind::Assign,
+            TokenKind::Str("Ada".to_string()),
+            TokenKind::Newline,
+            TokenKind::Question,
+            TokenKind::InterpStr(vec![
+                "hello ".to_string(),
+                "name".to_string(),
+                ",\nsecond ".to_string(),
+                "name +\n\"!\"".to_string(),
+                " line".to_string(),
+            ]),
+            TokenKind::Newline,
+            TokenKind::Eof,
+        ];
+        assert_eq!(kinds(lf), expected);
+        assert_eq!(kinds(&lf.replace('\n', "\r\n")), expected);
+        assert_eq!(kinds(&lf.replace('\n', "\r")), expected);
+        // The escape `\r` stays the only way to write a carriage return.
+        let escaped = lex("\"a\\rb\"").unwrap();
+        assert!(matches!(&escaped[0].kind, TokenKind::Str(s) if s.as_str() == "a\rb"));
     }
 }
 

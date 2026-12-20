@@ -73,6 +73,18 @@ pub enum ParseError {
     ContinueOutsideLoop { loc: Location },
     #[error("{loc}: `return` outside function")]
     ReturnOutsideFunction { loc: Location },
+    #[error(
+        "{loc}: chained comparison: a comparison takes two operands; write `a < b and b < c` instead of `a < b < c`"
+    )]
+    ChainedComparison { loc: Location },
+    #[error(
+        "{loc}: adjacent string literals: string literals written one after the other are not joined; to concatenate them, write `\"a\" + \"b\"`"
+    )]
+    AdjacentStringLiterals { loc: Location },
+    #[error(
+        "{loc}: `type` followed by a name: `type` is a function, and a declaration of a type is not part of the language; write `type(x)` to get the type of `x`"
+    )]
+    TypeBeforeName { loc: Location },
     #[error("lex error: {0}")]
     LexError(#[from] LexError),
 }

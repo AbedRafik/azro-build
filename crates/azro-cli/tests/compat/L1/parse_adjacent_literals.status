@@ -1,0 +1,1 @@
+error parse error: 1:7: adjacent string literals: string literals written one after the other are not joined; to concatenate them, write `"a" + "b"`

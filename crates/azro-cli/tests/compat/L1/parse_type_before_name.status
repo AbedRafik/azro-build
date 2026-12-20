@@ -1,0 +1,1 @@
+error parse error: 1:6: `type` followed by a name: `type` is a function, and a declaration of a type is not part of the language; write `type(x)` to get the type of `x`

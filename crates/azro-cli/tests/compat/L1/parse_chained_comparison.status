@@ -1,0 +1,1 @@
+error parse error: 1:9: chained comparison: a comparison takes two operands; write `a < b and b < c` instead of `a < b < c`

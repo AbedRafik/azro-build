@@ -997,7 +997,14 @@ impl Parser {
     fn parse_cmp(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_bitor()?;
         let mut left_depth = expr_depth(&left);
+        let mut compared = false;
         loop {
+            // A comparison takes two operands: `a < b < c` does not chain. Once
+            // a comparison is built, a second comparison operator is the error,
+            // at its own position; the replacement is `a < b and b < c`.
+            if compared && self.peek_starts_comparison() {
+                return Err(ParseError::ChainedComparison { loc: self.loc() });
+            }
             let op = match self.peek() {
                 TokenKind::Eq => BinOp::Eq,
                 TokenKind::Ne => BinOp::Ne,
@@ -1007,6 +1014,7 @@ impl Parser {
                 TokenKind::Ge => BinOp::Ge,
                 TokenKind::In => BinOp::In,
                 TokenKind::Is => {
+                    compared = true;
                     let s = left.span;
                     self.advance();
                     if matches!(self.peek(), TokenKind::Not) {
@@ -1038,6 +1046,7 @@ impl Parser {
                     continue;
                 }
                 TokenKind::Not => {
+                    compared = true;
                     let s = left.span;
                     self.advance();
                     self.expect(TokenKind::In, "`in`")?;
@@ -1056,6 +1065,7 @@ impl Parser {
                 }
                 _ => break,
             };
+            compared = true;
             let s = left.span;
             self.advance();
             let r = self.parse_bitor()?;
@@ -1071,6 +1081,26 @@ impl Parser {
             );
         }
         Ok(left)
+    }
+    /// True when the next tokens start a comparison: `==`, `!=`, `<`, `<=`, `>`,
+    /// `>=`, `in`, `is` (with or without `not`) or `not in`. A `not` of another
+    /// kind keeps the diagnostic of the comparison that expects `in` after it.
+    fn peek_starts_comparison(&self) -> bool {
+        match self.peek() {
+            TokenKind::Eq
+            | TokenKind::Ne
+            | TokenKind::Lt
+            | TokenKind::Le
+            | TokenKind::Gt
+            | TokenKind::Ge
+            | TokenKind::In
+            | TokenKind::Is => true,
+            TokenKind::Not => matches!(
+                self.tokens.get(self.pos + 1).map(|token| &token.kind),
+                Some(TokenKind::In)
+            ),
+            _ => false,
+        }
     }
     fn parse_bitor(&mut self) -> Result<Expr, ParseError> {
         bin!(self, parse_bitxor, Pipe => BinOp::BitOr)
@@ -1212,6 +1242,14 @@ impl Parser {
                 _ => break,
             }
         }
+        // Two string literals written one after the other are not joined (Azro
+        // takes no rule of Python for adjacent literals): the second one is the
+        // error, and `+` concatenates.
+        if matches!(e.node, ExprKind::Str(_) | ExprKind::InterpStr(_))
+            && matches!(self.peek(), TokenKind::Str(_) | TokenKind::InterpStr(_))
+        {
+            return Err(ParseError::AdjacentStringLiterals { loc: self.loc() });
+        }
         Ok(e)
     }
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
@@ -1251,6 +1289,12 @@ impl Parser {
             }
             TokenKind::Ident(n) => {
                 self.advance();
+                // `type Pair = 3` reads as a declaration of a type. `type` is a
+                // function and the language has no declaration of a type, so the
+                // name that follows the word is the error.
+                if n == "type" && matches!(self.peek(), TokenKind::Ident(_)) {
+                    return Err(ParseError::TypeBeforeName { loc: self.loc() });
+                }
                 // Check for => arrow lambda: x => x * 2
                 if matches!(self.peek(), TokenKind::FatArrow) {
                     self.advance(); // consume =>
@@ -1698,6 +1742,119 @@ pub fn parse(src: &str) -> Result<Module, azro_diagnostics::AzroError> {
     Ok(p.parse_module()?)
 }
 
+/// The three invalid forms that the parser rejects with a text of their own:
+/// a chained comparison, two string literals one after the other, and `type`
+/// followed by a name. Each error carries the position of the token at fault.
+#[cfg(test)]
+mod invalid_form_tests {
+    use crate::parse;
+    use azro_ast::{BinOp, ExprKind, StmtKind};
+    use azro_diagnostics::{AzroError, Location, ParseError};
+
+    /// The parse error of a source that must not parse.
+    fn parse_error(source: &str) -> ParseError {
+        match parse(source) {
+            Err(AzroError::Parse(error)) => error,
+            other => panic!("{source:?} must not parse, got {other:?}"),
+        }
+    }
+
+    /// The position carried by one of the three errors.
+    fn location_of(source: &str) -> Location {
+        match parse_error(source) {
+            ParseError::ChainedComparison { loc }
+            | ParseError::AdjacentStringLiterals { loc }
+            | ParseError::TypeBeforeName { loc } => loc,
+            other => panic!("{source:?} gives another parse error, {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chained_comparison_is_an_error_at_the_second_comparison_operator() {
+        assert_eq!(location_of("? 1 < 2 < 3"), Location { line: 1, column: 9 });
+        // Every comparison operator shares one level: a second one is the same
+        // error, at the line and the column of that operator.
+        for source in [
+            "? 1 == 2 == 3",
+            "? 1 != 2 < 3",
+            "? 1 <= 2 >= 3",
+            "? 1 > 2 in [3]",
+            "? 1 is 2 is 3",
+            "? 1 is 2 is not 3",
+            "? 1 not in [2] not in [3]",
+        ] {
+            assert!(
+                matches!(parse_error(source), ParseError::ChainedComparison { .. }),
+                "{source:?}"
+            );
+        }
+        assert_eq!(
+            location_of("let a = 1\n? a < 2 < 3\n"),
+            Location { line: 2, column: 9 }
+        );
+    }
+
+    #[test]
+    fn adjacent_string_literals_are_an_error_at_the_second_literal() {
+        assert_eq!(
+            location_of("? \"a\" \"b\""),
+            Location { line: 1, column: 7 }
+        );
+        for source in [
+            "? \"a\" $\"b\"",
+            "? $\"a\" \"b\"",
+            "let s = \"a\" \"b\"",
+            "? len(\"a\" \"b\")",
+            "? [\"a\" \"b\"]",
+        ] {
+            assert!(
+                matches!(
+                    parse_error(source),
+                    ParseError::AdjacentStringLiterals { .. }
+                ),
+                "{source:?}"
+            );
+        }
+        assert_eq!(
+            location_of("? \"a\"\n? \"b\" \"c\"\n"),
+            Location { line: 2, column: 7 }
+        );
+    }
+
+    #[test]
+    fn type_before_a_name_is_an_error_at_the_name() {
+        assert_eq!(
+            location_of("type Pair = 3"),
+            Location { line: 1, column: 6 }
+        );
+        for source in ["type Pair", "? type Pair", "let x = type Pair"] {
+            assert!(
+                matches!(parse_error(source), ParseError::TypeBeforeName { .. }),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_valid_neighbours_still_parse() {
+        for source in ["? 1 < 2 and 2 < 3", "? \"a\" + \"b\"", "? type(3)"] {
+            assert!(parse(source).is_ok(), "{source:?}");
+        }
+        // The neighbour of the chain stays one logical operator over two comparisons.
+        let module = parse("? 1 < 2 and 2 < 3").unwrap();
+        let StmtKind::Expr(expr) = &module.stmts[0].node else {
+            panic!("expected the expression statement of the print shorthand");
+        };
+        let ExprKind::Call { args, .. } = &expr.node else {
+            panic!("expected the call of `print`");
+        };
+        assert!(matches!(
+            &args[0].node,
+            ExprKind::BinOp { op: BinOp::And, .. }
+        ));
+    }
+}
+
 #[cfg(test)]
 mod attribute_keyword_tests {
     use super::parse;
@@ -1913,7 +2070,14 @@ mod recursion_depth_tests {
         expect_recursion_limit(&format!("value = 1{}", " ** 1".repeat(256)));
         expect_recursion_limit(&format!("value = 1{}", " |> f".repeat(256)));
         expect_recursion_limit(&format!("value = 1{}", " ?? 1".repeat(256)));
-        expect_recursion_limit(&format!("value = 1{}", " < 1".repeat(256)));
+        // A comparison does not chain: the long chain of `<` stops at the second
+        // operator with the error of the chained comparison, before any depth.
+        assert!(matches!(
+            parse(&format!("value = 1{}", " < 1".repeat(256))),
+            Err(azro_diagnostics::AzroError::Parse(
+                ParseError::ChainedComparison { .. }
+            ))
+        ));
         expect_recursion_limit(&format!("value = a{}", ".b".repeat(256)));
         expect_recursion_limit(&format!("value = a{}", "(1)".repeat(256)));
         expect_recursion_limit(&format!("value = a{}", "[b]".repeat(256)));
