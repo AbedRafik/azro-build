@@ -461,7 +461,7 @@ struct FunctionLowerer<'f, 'ctx> {
     fresh: u32,
 }
 
-impl<'f, 'ctx> FunctionLowerer<'f, 'ctx> {
+impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     fn position(&self, block: &str, index: usize) -> String {
         format!("@{}/{block}/{index}", self.ir.name)
     }
@@ -786,7 +786,7 @@ impl<'f, 'ctx> FunctionLowerer<'f, 'ctx> {
                 .value
                 .get_nth_param(index as u32 + 1)
                 .expect("a declared parameter");
-            let lowered = match (param.ty, value) {
+            let lowered = match (param.ty.clone(), value) {
                 (Type::Bool, BasicValueEnum::IntValue(byte)) => Val::Bool(
                     self.builder
                         .build_int_compare(IntPredicate::NE, byte, self.abi.i8.const_zero(), "")
@@ -845,12 +845,12 @@ impl<'f, 'ctx> FunctionLowerer<'f, 'ctx> {
     fn lower_block(&mut self, block: &'f Block) -> Result<(), LoweringError> {
         let label = block.label.as_str();
         self.builder.position_at_end(self.blocks[label]);
-        for (param, phi) in block
-            .params
-            .iter()
-            .zip(self.phis.get(label).into_iter().flatten())
-        {
-            let lowered = match (param.ty, phi.as_basic_value()) {
+        let phi_values: Vec<BasicValueEnum<'ctx>> =
+            self.phis.get(label).map_or_else(Vec::new, |phis| {
+                phis.iter().map(|phi| phi.as_basic_value()).collect()
+            });
+        for (param, value) in block.params.iter().zip(phi_values) {
+            let lowered = match (param.ty.clone(), value) {
                 (Type::Bool, BasicValueEnum::IntValue(int)) => Val::Bool(int),
                 (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
                 (Type::Dynamic | Type::Union(_), BasicValueEnum::StructValue(struct_)) => {
