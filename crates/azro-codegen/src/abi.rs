@@ -1,0 +1,144 @@
+//! The facts of the Runtime ABI v1 (`docs/architecture/RUNTIME_ABI.md`) the
+//! backend lowers against: symbol names, box kinds, error codes, the field
+//! indices of the thread state and the mangling of generated functions.
+//!
+//! No Inkwell type appears here: the numbers and names are the ABI's, and the
+//! `llvm23-1` feature decides whether anything is emitted for them.
+
+use azro_ir::{ErrorCode, Kind};
+
+/// The one export of the generated object (4.2, 6.5).
+pub const PROGRAM_ENTRY: &str = "azro_program_main";
+/// The version marker of Section 7, referenced by the link step.
+pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
+/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7).
+pub const ABI_VERSION_1: i32 = 65536;
+
+/// R3, `print` of one value.
+pub const R3_PRINT_VALUE: &str = "azro_io_print_value";
+/// R5, integer floor division.
+pub const R5_FLOOR_DIV_I64: &str = "azro_num_floor_div_i64";
+/// R6, integer remainder.
+pub const R6_REM_I64: &str = "azro_num_rem_i64";
+/// R7, raise an error the lowering detects itself.
+pub const R7_RAISE: &str = "azro_err_raise";
+
+/// `AZ_OK` (6.1).
+pub const AZ_OK: i32 = 0;
+/// `AZVK_INVALID`: the all-zero box returned on an error return (4.1).
+pub const AZVK_INVALID: u64 = 0;
+/// Field indices of `%azro.thread` (5.2): `pending_error` at offset 0,
+/// `call_depth` at 8, `max_call_depth` at 16.
+pub const THREAD_PENDING_ERROR: u32 = 0;
+pub const THREAD_CALL_DEPTH: u32 = 2;
+pub const THREAD_MAX_CALL_DEPTH: u32 = 3;
+
+/// The slice-0 subset this backend lowers, as a sentence for diagnostics.
+pub const SLICE_SUBSET: &str = "int and bool constants and bindings, boxing into a box, print, \
+     wrapping int + - * & | ^ ~, int // and % with their errors, int and bool comparisons, \
+     truthiness of int and bool, calls and returns of static int/bool/none functions, \
+     jump, br and the error return";
+
+/// The number of a kind of 3.3, in the ABI's numbering.
+#[must_use]
+pub const fn kind_code(kind: Kind) -> u64 {
+    match kind {
+        Kind::Invalid => 0,
+        Kind::Int => 1,
+        Kind::Float => 2,
+        Kind::Bool => 3,
+        Kind::StrStatic => 4,
+        Kind::None => 5,
+        Kind::List => 6,
+        Kind::Dict => 7,
+        Kind::Tuple => 8,
+        Kind::Function => 9,
+        Kind::NativeFunction => 10,
+        Kind::Class => 11,
+        Kind::Instance => 12,
+        Kind::Ref => 16,
+        Kind::Str => 17,
+    }
+}
+
+/// The number of an error code of 6.1, in the ABI's numbering.
+#[must_use]
+pub const fn error_code(code: ErrorCode) -> i32 {
+    match code {
+        ErrorCode::DivByZero => 1,
+        ErrorCode::IntDivOverflow => 2,
+        ErrorCode::ModByZero => 3,
+        ErrorCode::IntModOverflow => 4,
+        ErrorCode::StackOverflow => 5,
+        ErrorCode::Output => 6,
+        ErrorCode::Internal => 7,
+        ErrorCode::Type => 8,
+        ErrorCode::Value => 9,
+        ErrorCode::UndefinedName => 10,
+        ErrorCode::NotCallable => 11,
+        ErrorCode::WrongArgCount => 12,
+        ErrorCode::SizeLimit => 13,
+        ErrorCode::Unsupported => 14,
+    }
+}
+
+/// The bytes of a name that are not ASCII letters or digits, each written as
+/// `_` and two hex digits and `_`: `_` is `_5f_`, so no separator built from
+/// `_` can be confused with a byte of a name.
+#[must_use]
+pub fn escape_name(name: &str) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            escaped.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(escaped, "_{byte:02x}_");
+        }
+    }
+    escaped
+}
+
+/// `azro_fn_<mangled module and function>` (7): the module name and the
+/// function name, both escaped by [`escape_name`], each preceded by its
+/// length in bytes, so that no separator built from `_` can be confused with
+/// a byte of a name and the mangling is injective.
+#[must_use]
+pub fn mangle_function(module: &str, function: &str) -> String {
+    let module = escape_name(module);
+    let function = escape_name(function);
+    format!(
+        "azro_fn_{}_{}_{}_{}",
+        module.len(),
+        module,
+        function.len(),
+        function
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_and_codes_follow_the_tables() {
+        assert_eq!(kind_code(Kind::Invalid), 0);
+        assert_eq!(kind_code(Kind::Int), 1);
+        assert_eq!(kind_code(Kind::Bool), 3);
+        assert_eq!(kind_code(Kind::NativeFunction), 10);
+        assert_eq!(kind_code(Kind::Str), 17);
+        assert_eq!(error_code(ErrorCode::StackOverflow), 5);
+        assert_eq!(error_code(ErrorCode::Unsupported), 14);
+    }
+
+    #[test]
+    fn mangling_is_injective_and_ascii() {
+        assert_eq!(escape_name("a_"), "a_5f_");
+        assert_eq!(escape_name("main"), "main");
+        assert_eq!(escape_name("a.b"), "a_2e_b");
+        assert!(escape_name("é").starts_with("_c3_"));
+        assert_eq!(mangle_function("arith", "add"), "azro_fn_5_arith_3_add");
+        assert_ne!(mangle_function("a", "b_c"), mangle_function("a_b", "c"));
+        assert_ne!(mangle_function("a_5f", "b"), mangle_function("a", "5f_b"));
+    }
+}

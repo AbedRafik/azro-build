@@ -1,0 +1,1 @@
+error lex error: 3:4: escape `\u` takes exactly 4 hexadecimal digits, 3 found

@@ -1,0 +1,1 @@
+error lex error: 3:4: escape `\x` takes only hexadecimal digits, and `G` is not one

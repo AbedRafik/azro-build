@@ -1,0 +1,1 @@
+error parse error: 1:1: expected `fn` (`def` left the language), got `def`

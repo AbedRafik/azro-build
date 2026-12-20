@@ -1,0 +1,3 @@
+# Freezes that an escape with fewer hexadecimal digits than its form takes
+stops the program with a lex error at the line and the column of its backslash (card AZ-0059).
+? "\u041"

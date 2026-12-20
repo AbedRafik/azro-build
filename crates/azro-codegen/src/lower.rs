@@ -1,0 +1,1273 @@
+//! The lowering of the slice-0 subset from Azro Typed IR to LLVM IR through
+//! Inkwell (AZ-0023), behind the `llvm23-1` feature.
+//!
+//! What lowers is [`crate::abi::SLICE_SUBSET`]; every other instruction,
+//! type, parameter or slot is refused with a [`LoweringError::Unsupported`]
+//! that names its position, so nothing is silently miscompiled.
+//!
+//! The mapping follows `docs/architecture/TYPED_IR.md` section 4 and
+//! `docs/architecture/RUNTIME_ABI.md` 4.1, 5.2, 5.4 and 6.2:
+//!
+//! | Typed IR | LLVM |
+//! |---|---|
+//! | `int`, `bool` inside a function | `i64`, `i1` |
+//! | a box (`dynamic`, `union`) | `%azro.value = { i64, i64 }`, by value |
+//! | `bool` at a function boundary | one byte: `zext i1 to i8` out, `icmp ne i8 %p, 0` in |
+//! | `@f(%a: int, %b: bool) -> R` | `<R> azro_fn_<module>_<f>(ptr %ctx, i64, i8)`, internal linkage |
+//! | `@module` (result `none`) | `void azro_program_main(ptr %ctx)`, the only export, no depth bracket |
+//! | every other function entry | the call-depth bracket of 5.2 on `ctx`, exited on both returns |
+//! | `iadd isub imul`, `band bor bxor` | `add sub mul`, `and or xor` on `i64`, no `nsw`, no `nuw` |
+//! | `ineg`, `bnot` | `sub i64 0, %a`, `xor i64 %a, -1` |
+//! | `ifloor_div`, `imod` | R5 and R6; the status is tested before the result is read |
+//! | `ieq .. ige`, `beq bne`, `truthy` | `icmp` |
+//! | `call @f` | `call azro_fn_...`, then `load i32 pending_error` and `icmp ne 0` |
+//! | `print %v` | the box stored to an entry-block slot, then R3, the status tested |
+//! | `raise C` | R7, then the error return |
+//! | `jump b(..)`, `br` | `br`, and one `phi` per block parameter of the target |
+//! | `ret`, `ret_err`, an implicit error edge | the exit of the bracket, `ret` of the value or of its zero |
+
+use std::collections::{HashMap, HashSet};
+
+use azro_ir::{
+    BinaryOp, Block, Function, Instruction, Kind, Label, Module as IrModule, Op, Terminator, Type,
+    UnaryOp, ValueId,
+};
+use inkwell::IntPredicate;
+use inkwell::builder::Builder;
+use inkwell::context::Context;
+use inkwell::module::{Linkage, Module};
+use inkwell::types::{
+    BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, StructType, VoidType,
+};
+use inkwell::values::{
+    AggregateValueEnum, BasicBlock, BasicValue, BasicValueEnum, BuilderError, CallSiteValue,
+    FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue, StructValue, ValueKind,
+};
+
+use crate::LoweringError;
+use crate::abi;
+
+fn unsupported(
+    position: impl Into<String>,
+    instruction: impl Into<String>,
+    reason: &'static str,
+) -> LoweringError {
+    LoweringError::Unsupported {
+        position: position.into(),
+        instruction: instruction.into(),
+        reason,
+    }
+}
+
+/// The reason a type is outside the slice.
+fn type_reason(ty: &Type) -> Option<&'static str> {
+    match ty {
+        Type::Int | Type::Bool | Type::None | Type::Dynamic | Type::Union(_) => None,
+        Type::Float => Some("float values are outside the slice"),
+        Type::Str => Some("str values are outside the slice"),
+        Type::Function => Some("function values are outside the slice"),
+    }
+}
+
+/// The one-line textual form of an instruction, without its location, for
+/// diagnostics.
+fn instruction_text(instruction: &Instruction) -> String {
+    let line = azro_ir::printer::print_instruction(instruction);
+    line.trim()
+        .rsplit_once(" @")
+        .map_or_else(|| line.trim().to_owned(), |(text, _)| text.to_owned())
+}
+
+/// The textual name of a terminator, for diagnostics.
+fn terminator_text(terminator: &Terminator) -> String {
+    let line = azro_ir::printer::print_terminator(terminator);
+    line.trim()
+        .rsplit_once(" @")
+        .map_or_else(|| line.trim().to_owned(), |(text, _)| text.to_owned())
+}
+
+/// A lowered value: an `i64` int, an `i1` bool or a box.
+#[derive(Debug, Clone, Copy)]
+enum Val<'ctx> {
+    Int(IntValue<'ctx>),
+    Bool(IntValue<'ctx>),
+    Box(StructValue<'ctx>),
+}
+
+impl<'ctx> Val<'ctx> {
+    fn basic(self) -> BasicValueEnum<'ctx> {
+        match self {
+            Self::Int(value) | Self::Bool(value) => BasicValueEnum::IntValue(value),
+            Self::Box(value) => BasicValueEnum::StructValue(value),
+        }
+    }
+
+    /// The IR type of the lowered value when its definition says nothing.
+    fn own_type(self) -> Type {
+        match self {
+            Self::Int(_) => Type::Int,
+            Self::Bool(_) => Type::Bool,
+            Self::Box(_) => Type::Dynamic,
+        }
+    }
+
+    /// The value at a function boundary: a `bool` becomes one byte.
+    fn boundary(
+        self,
+        abi: &Abi<'ctx>,
+        builder: &Builder<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+        match self {
+            Self::Bool(value) => Ok(BasicValueEnum::IntValue(
+                builder.build_int_z_extend(value, abi.i8, "")?,
+            )),
+            other => Ok(other.basic()),
+        }
+    }
+}
+
+/// The ABI's LLVM types and the service declarations of one module. The
+/// Inkwell types stay in this crate.
+struct Abi<'ctx> {
+    i1: IntType<'ctx>,
+    i8: IntType<'ctx>,
+    i32: IntType<'ctx>,
+    i64: IntType<'ctx>,
+    void: VoidType<'ctx>,
+    value: StructType<'ctx>,
+    thread: StructType<'ctx>,
+    print_value: FunctionValue<'ctx>,
+    floor_div: FunctionValue<'ctx>,
+    rem: FunctionValue<'ctx>,
+    raise: FunctionValue<'ctx>,
+}
+
+impl<'ctx> Abi<'ctx> {
+    /// A named struct of the ABI listings, with its body.
+    fn struct_type(
+        context: &'ctx Context,
+        name: &str,
+        fields: &[BasicTypeEnum<'ctx>],
+    ) -> StructType<'ctx> {
+        let ty = context.opaque_struct_type(name);
+        assert!(ty.set_body(fields, false), "a named struct is set once");
+        ty
+    }
+
+    /// A function type from basic types: the form of the ABI's declarations
+    /// (6.2); `None` is `void`.
+    fn fn_type(
+        void: &VoidType<'ctx>,
+        params: &[BasicTypeEnum<'ctx>],
+        result: Option<BasicTypeEnum<'ctx>>,
+    ) -> FunctionType<'ctx> {
+        let params: Vec<BasicMetadataTypeEnum<'ctx>> =
+            params.iter().map(|ty| (*ty).into()).collect();
+        match result {
+            Some(BasicTypeEnum::IntType(int)) => int.fn_type(&params, false),
+            Some(BasicTypeEnum::StructType(struct_)) => struct_.fn_type(&params, false),
+            Some(BasicTypeEnum::PointerType(pointer)) => pointer.fn_type(&params, false),
+            Some(BasicTypeEnum::ArrayType(array)) => array.fn_type(&params, false),
+            Some(BasicTypeEnum::VectorType(vector)) => vector.fn_type(&params, false),
+            Some(BasicTypeEnum::ScalableVectorType(vector)) => vector.fn_type(&params, false),
+            None => void.fn_type(&params, false),
+        }
+    }
+
+    /// Declares in `module` the services this slice calls, with exactly the
+    /// types of the ABI's listing.
+    fn declare(context: &'ctx Context, module: &Module<'ctx>) -> Self {
+        let i1 = context.i1_type();
+        let i8 = context.i8_type();
+        let i32 = context.i32_type();
+        let i64 = context.i64_type();
+        let void = context.void_type();
+        let ptr = context.ptr_type(inkwell::AddressSpace::default());
+        let value = Self::struct_type(context, "azro.value", &[i64.into(), i64.into()]);
+        let thread = Self::struct_type(
+            context,
+            "azro.thread",
+            &[i32.into(), i32.into(), i64.into(), i64.into()],
+        );
+        let print_value = module.add_function(
+            abi::R3_PRINT_VALUE,
+            Self::fn_type(&void, &[ptr.into(), ptr.into()], Some(i32.into())),
+            None,
+        );
+        let floor_div = module.add_function(
+            abi::R5_FLOOR_DIV_I64,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), i64.into(), i64.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let rem = module.add_function(
+            abi::R6_REM_I64,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), i64.into(), i64.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let raise = module.add_function(
+            abi::R7_RAISE,
+            Self::fn_type(&void, &[ptr.into(), i32.into()], Some(i32.into())),
+            None,
+        );
+        Self {
+            i1,
+            i8,
+            i32,
+            i64,
+            void,
+            value,
+            thread,
+            print_value,
+            floor_div,
+            rem,
+            raise,
+        }
+    }
+
+    /// The LLVM type of a value inside a function, `None` for `none`.
+    fn scalar(&self, ty: &Type) -> Result<Option<BasicTypeEnum<'ctx>>, &'static str> {
+        match ty {
+            Type::Int => Ok(Some(self.i64.into())),
+            Type::Bool => Ok(Some(self.i1.into())),
+            Type::Dynamic | Type::Union(_) => Ok(Some(self.value.into())),
+            Type::None => Ok(None),
+            other => Err(type_reason(other).expect("a type outside the slice has a reason")),
+        }
+    }
+
+    /// The LLVM type of a value at a function boundary (ABI 4.1): a `bool`
+    /// is one byte.
+    fn boundary(&self, ty: &Type) -> Result<Option<BasicTypeEnum<'ctx>>, &'static str> {
+        match ty {
+            Type::Bool => Ok(Some(self.i8.into())),
+            other => self.scalar(other),
+        }
+    }
+}
+
+/// The instructions of 4.1 to 4.12 whose lowering has an error edge to the
+/// `err` block (the Raises column).
+fn raises(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Unbox { .. }
+            | Op::LoadGlobal { .. }
+            | Op::LoadLocal { .. }
+            | Op::DynTruthy { .. }
+            | Op::Binary {
+                op: BinaryOp::IShl
+                    | BinaryOp::IShr
+                    | BinaryOp::ITrueDiv
+                    | BinaryOp::IFloorDiv
+                    | BinaryOp::IMod
+                    | BinaryOp::FPow
+                    | BinaryOp::FDiv
+                    | BinaryOp::FFloorDiv
+                    | BinaryOp::FMod,
+                ..
+            }
+            | Op::Call { .. }
+            | Op::DynCall { .. }
+            | Op::Print { .. }
+            | Op::DynBinop { .. }
+            | Op::DynUnop { .. }
+    )
+}
+
+/// The blocks of a function that lower: those an edge from `entry` reaches,
+/// and the `err` block when a reachable block raises (V6 guarantees it then
+/// exists). An unreachable block generates no code and passes no edge.
+fn reachable_blocks(function: &Function) -> HashSet<&str> {
+    let by_label: HashMap<&str, &Block> = function
+        .blocks
+        .iter()
+        .map(|block| (block.label.as_str(), block))
+        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<&str> = vec!["entry"];
+    let mut raises_somewhere = false;
+    while let Some(label) = pending.pop() {
+        let Some(block) = by_label.get(label) else {
+            continue;
+        };
+        if !seen.insert(block.label.as_str()) {
+            continue;
+        }
+        raises_somewhere |= block
+            .instrs
+            .iter()
+            .any(|instruction| raises(&instruction.op));
+        match &block.term {
+            Terminator::Jump { target, .. } => pending.push(target.as_str()),
+            Terminator::Br {
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                pending.push(then_edge.target.as_str());
+                pending.push(else_edge.target.as_str());
+            }
+            Terminator::Ret { .. } | Terminator::RetErr => {}
+            Terminator::Raise { .. }
+            | Terminator::RaiseType { .. }
+            | Terminator::RaiseUndefined { .. } => {
+                raises_somewhere = true;
+                pending.push("err");
+            }
+        }
+    }
+    if raises_somewhere && by_label.contains_key("err") {
+        seen.insert("err");
+    }
+    seen
+}
+
+/// The LLVM name of a block of a function: the IR `entry` is `body`, after
+/// the prologue `entry`; every other label is escaped with a prefix.
+fn block_name(label: &str) -> String {
+    match label {
+        "entry" => "body".to_owned(),
+        other => format!("b_{}", abi::escape_name(other)),
+    }
+}
+
+/// Lowers one verified Typed IR module to an LLVM module of `context`.
+pub fn lower_module(context: &Context, ir: &IrModule) -> Result<Module<'_>, LoweringError> {
+    if let Err(report) = azro_ir::verify::verify_module(ir) {
+        return Err(LoweringError::TypedIr(report.to_string()));
+    }
+    if let Some(slot) = ir.slots.first() {
+        return Err(unsupported(
+            format!("@{}", slot.name),
+            "module-level slot",
+            "module-level slots are outside the slice",
+        ));
+    }
+    let module = context.create_module(&ir.name);
+    let abi = Abi::declare(context, &module);
+    let builder = context.create_builder();
+    let mut functions: HashMap<&str, FunctionValue<'_>> = HashMap::new();
+    for function in &ir.functions {
+        if let Some(slot) = function.slots.first() {
+            return Err(unsupported(
+                format!("@{}", function.name),
+                format!("slot {}", slot.name),
+                "function-local slots are outside the slice",
+            ));
+        }
+        let position = format!("@{}", function.name);
+        let mut params = vec![abi.thread.ptr_type(inkwell::AddressSpace::default())];
+        for param in &function.params {
+            let ty = abi
+                .boundary(&param.ty)
+                .map_err(|reason| {
+                    unsupported(
+                        position.clone(),
+                        format!("parameter {} of type {}", param.name, param.ty),
+                        reason,
+                    )
+                })?
+                .expect("int, bool or a box has a type");
+            params.push(ty);
+        }
+        let result = abi.boundary(&function.result).map_err(|reason| {
+            unsupported(position, format!("result type {}", function.result), reason)
+        })?;
+        let is_module_body = function.name.as_str() == "module";
+        let name = if is_module_body {
+            abi::PROGRAM_ENTRY.to_owned()
+        } else {
+            abi::mangle_function(&ir.name, function.name.as_str())
+        };
+        let linkage = if is_module_body {
+            Linkage::External
+        } else {
+            Linkage::Internal
+        };
+        let value = module.add_function(
+            &name,
+            Abi::fn_type(&abi.void, &params, result),
+            Some(linkage),
+        );
+        functions.insert(function.name.as_str(), value);
+    }
+    for function in &ir.functions {
+        FunctionLowerer {
+            context,
+            builder: &builder,
+            abi: &abi,
+            functions: &functions,
+            ir: function,
+            value: functions[function.name.as_str()],
+            prologue: None,
+            values: HashMap::new(),
+            types: HashMap::new(),
+            blocks: HashMap::new(),
+            phis: HashMap::new(),
+            reachable: reachable_blocks(function),
+            err_block: None,
+            old_depth: None,
+            entry_term: None,
+            fresh: 0,
+        }
+        .lower()?;
+    }
+    Ok(module)
+}
+
+struct FunctionLowerer<'f, 'ctx> {
+    context: &'f Context,
+    builder: &'f Builder<'ctx>,
+    abi: &'f Abi<'ctx>,
+    functions: &'f HashMap<&'f str, FunctionValue<'ctx>>,
+    ir: &'f Function,
+    value: FunctionValue<'ctx>,
+    /// The prologue block, the first of the function.
+    prologue: Option<BasicBlock<'ctx>>,
+    /// The lowered value of every value identifier the blocks define.
+    values: HashMap<&'f str, Val<'ctx>>,
+    /// The IR type of every value identifier.
+    types: HashMap<&'f str, Type>,
+    /// The LLVM block of every reachable IR block, by label.
+    blocks: HashMap<&'f str, BasicBlock<'ctx>>,
+    /// The `phi` nodes of every block with parameters, in parameter order.
+    phis: HashMap<&'f str, Vec<PhiValue<'ctx>>>,
+    reachable: HashSet<&'f str>,
+    /// The `err` block, when it lowers.
+    err_block: Option<BasicBlock<'ctx>>,
+    /// The `call_depth` read on entry, restored on every return; `None` for
+    /// the module body, which has no bracket (6.5).
+    old_depth: Option<IntValue<'ctx>>,
+    /// The last instruction of the prologue: allocas go before it.
+    entry_term: Option<InstructionValue<'ctx>>,
+    /// A counter for the names of generated blocks and values.
+    fresh: u32,
+}
+
+impl<'f, 'ctx> FunctionLowerer<'f, 'ctx> {
+    fn position(&self, block: &str, index: usize) -> String {
+        format!("@{}/{block}/{index}", self.ir.name)
+    }
+
+    fn llvm(&self, position: impl Into<String>, error: BuilderError) -> LoweringError {
+        LoweringError::Llvm {
+            position: position.into(),
+            message: error.to_string(),
+        }
+    }
+
+    fn internal(&self, position: impl Into<String>, message: impl Into<String>) -> LoweringError {
+        LoweringError::Llvm {
+            position: position.into(),
+            message: message.into(),
+        }
+    }
+
+    fn fresh_name(&mut self, prefix: &str) -> String {
+        self.fresh += 1;
+        format!("{prefix}{}", self.fresh)
+    }
+
+    fn ctx(&self) -> PointerValue<'ctx> {
+        self.value
+            .get_nth_param(0)
+            .expect("the ctx parameter")
+            .into_pointer_value()
+    }
+
+    /// `getelementptr` of a field of the thread state through `ctx`.
+    fn thread_field(
+        &self,
+        index: u32,
+        position: &str,
+    ) -> Result<PointerValue<'ctx>, LoweringError> {
+        self.builder
+            .build_struct_gep(self.abi.thread, self.ctx(), index, "")
+            .map_err(|error| self.llvm(position, error))
+    }
+
+    /// A value the verifier admitted; missing only if the lowering lost it.
+    fn value(&self, id: &ValueId) -> Result<Val<'ctx>, LoweringError> {
+        self.values.get(id.as_str()).copied().ok_or_else(|| {
+            self.internal(
+                format!("@{}", self.ir.name),
+                format!("operand {id} is not lowered where it is used"),
+            )
+        })
+    }
+
+    fn int_value(&self, id: &ValueId, position: &str) -> Result<IntValue<'ctx>, LoweringError> {
+        match self.value(id)? {
+            Val::Int(value) => Ok(value),
+            _ => Err(self.internal(
+                position,
+                format!("operand {id} is not an int where the verifier admitted int"),
+            )),
+        }
+    }
+
+    fn bool_value(&self, id: &ValueId, position: &str) -> Result<IntValue<'ctx>, LoweringError> {
+        match self.value(id)? {
+            Val::Bool(value) => Ok(value),
+            _ => Err(self.internal(
+                position,
+                format!("operand {id} is not a bool where the verifier admitted bool"),
+            )),
+        }
+    }
+
+    /// The IR type of a value identifier: the type of its definition.
+    fn ty(&self, id: &ValueId) -> Result<&'f Type, LoweringError> {
+        self.types.get(id.as_str()).ok_or_else(|| {
+            self.internal(
+                format!("@{}", self.ir.name),
+                format!("the type of {id} is not recorded"),
+            )
+        })
+    }
+
+    fn define(&mut self, id: &ValueId, ty: Type, value: Val<'ctx>) {
+        self.values.insert(id.as_str(), value);
+        self.types.insert(id.as_str(), ty);
+    }
+
+    /// An `alloca` in the prologue `entry`, before its last instruction, with
+    /// the builder restored to the block it was building.
+    fn entry_alloca(
+        &mut self,
+        ty: impl inkwell::types::BasicType<'ctx>,
+        prefix: &str,
+    ) -> Result<PointerValue<'ctx>, LoweringError> {
+        let current = self.builder.get_insert_block();
+        let term = self
+            .entry_term
+            .expect("the prologue is built before any instruction");
+        self.builder.position_before(&term);
+        let name = self.fresh_name(prefix);
+        let slot = self
+            .builder
+            .build_alloca(ty, &name)
+            .map_err(|error| self.llvm(format!("@{}", self.ir.name), error))?;
+        if let Some(current) = current {
+            self.builder.position_at_end(current);
+        }
+        Ok(slot)
+    }
+
+    /// The zero value of the result type (4.1): never `undef` or `poison`.
+    fn zero_result(&self) -> Option<BasicValueEnum<'ctx>> {
+        match self.ir.result {
+            Type::None => None,
+            Type::Int => Some(BasicValueEnum::IntValue(self.abi.i64.const_zero())),
+            Type::Bool => Some(BasicValueEnum::IntValue(self.abi.i8.const_zero())),
+            Type::Dynamic | Type::Union(_) => {
+                Some(BasicValueEnum::StructValue(self.abi.value.const_zero()))
+            }
+            _ => unreachable!("a function of another type was refused before"),
+        }
+    }
+
+    /// The exit half of the bracket, then `ret`: on both returns.
+    fn return_value(
+        &self,
+        value: Option<BasicValueEnum<'ctx>>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        if let Some(old_depth) = self.old_depth {
+            let depth = self.thread_field(abi::THREAD_CALL_DEPTH, position)?;
+            self.builder
+                .build_store(depth, old_depth)
+                .map_err(|error| self.llvm(position, error))?;
+        }
+        let returned: Option<&dyn BasicValue<'ctx>> =
+            value.as_ref().map(|value| value as &dyn BasicValue<'ctx>);
+        self.builder
+            .build_return(returned)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
+    }
+
+    /// The error return: the exit half of the bracket, then `ret` of the zero
+    /// value of the result type.
+    fn return_error(&self, position: &str) -> Result<(), LoweringError> {
+        self.return_value(self.zero_result(), position)
+    }
+
+    /// The status of a service call, an `i32` (6.1).
+    fn status(
+        &self,
+        call: CallSiteValue<'ctx>,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(status)) => Ok(status),
+            _ => Err(self.internal(position, "a service did not return its i32 status")),
+        }
+    }
+
+    /// The error edge after a service or a call (5.4): `br` to `err` when the
+    /// status is not `AZ_OK`, otherwise to a fresh continuation block where
+    /// the builder continues.
+    fn branch_on_error(
+        &mut self,
+        status: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let err = self
+            .err_block
+            .ok_or_else(|| self.internal(position, "a raising instruction has no err block"))?;
+        let failed = self
+            .builder
+            .build_int_compare(IntPredicate::NE, status, self.abi.i32.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        let continuation = self
+            .context
+            .append_basic_block(self.value, &self.fresh_name("ok"));
+        self.builder
+            .build_conditional_branch(failed, err, continuation)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(continuation);
+        Ok(())
+    }
+
+    /// The error edge after `pending_error` is read (4.10, 5.4).
+    fn branch_on_pending_error(&mut self, position: &str) -> Result<(), LoweringError> {
+        let pending_slot = self.thread_field(abi::THREAD_PENDING_ERROR, position)?;
+        let pending = self
+            .builder
+            .build_load(self.abi.i32, pending_slot, "pending_error")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        self.branch_on_error(pending, position)
+    }
+
+    fn lower(mut self) -> Result<(), LoweringError> {
+        let is_module_body = self.ir.name.as_str() == "module";
+        // The prologue first, so it is the entry block of the function.
+        self.prologue = Some(self.context.append_basic_block(self.value, "entry"));
+        for block in &self.ir.blocks {
+            if self.reachable.contains(block.label.as_str()) {
+                let basic_block = self
+                    .context
+                    .append_basic_block(self.value, &block_name(block.label.as_str()));
+                self.blocks.insert(block.label.as_str(), basic_block);
+                if block.label.as_str() == "err" {
+                    self.err_block = Some(basic_block);
+                }
+            }
+        }
+        // One `phi` per block parameter, first in its block (LangRef: the
+        // phi instructions come first); the incoming values come from the
+        // edges, once every predecessor block is lowered.
+        for block in &self.ir.blocks {
+            if block.params.is_empty() || !self.reachable.contains(block.label.as_str()) {
+                continue;
+            }
+            self.builder
+                .position_at_end(self.blocks[block.label.as_str()]);
+            let mut phis = Vec::with_capacity(block.params.len());
+            for param in &block.params {
+                let ty = self
+                    .abi
+                    .scalar(&param.ty)
+                    .map_err(|reason| {
+                        unsupported(
+                            format!("@{}/{}", self.ir.name, block.label),
+                            format!("parameter {} of type {}", param.name, param.ty),
+                            reason,
+                        )
+                    })?
+                    .expect("int, bool or a box has a type");
+                let name = format!("v{}", abi::escape_name(param.name.as_str()));
+                let phi = self.builder.build_phi(ty, &name).map_err(|error| {
+                    self.llvm(format!("@{}/{}", self.ir.name, block.label), error)
+                })?;
+                phis.push(phi);
+            }
+            self.phis.insert(block.label.as_str(), phis);
+        }
+        self.lower_prologue(is_module_body)?;
+        self.lower_parameters()?;
+        for block in &self.ir.blocks {
+            if self.reachable.contains(block.label.as_str()) {
+                self.lower_block(block)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The prologue `entry`: for a function the call-depth bracket of 5.2,
+    /// then `br body`; for the module body only `br body`.
+    fn lower_prologue(&mut self, is_module_body: bool) -> Result<(), LoweringError> {
+        let position = format!("@{}", self.ir.name);
+        self.builder
+            .position_at_end(self.prologue.expect("the prologue exists"));
+        let body = self.blocks["entry"];
+        if is_module_body {
+            self.entry_term = Some(
+                self.builder
+                    .build_unconditional_branch(body)
+                    .map_err(|error| self.llvm(position, error))?,
+            );
+            return Ok(());
+        }
+        let depth = self.thread_field(abi::THREAD_CALL_DEPTH, &position)?;
+        let old_depth = self
+            .builder
+            .build_load(self.abi.i64, depth, "old_depth")
+            .map_err(|error| self.llvm(position.clone(), error))?
+            .into_int_value();
+        self.old_depth = Some(old_depth);
+        let new_depth = self
+            .builder
+            .build_int_add(old_depth, self.abi.i64.const_int(1, false), "new_depth")
+            .map_err(|error| self.llvm(position.clone(), error))?;
+        let max_slot = self.thread_field(abi::THREAD_MAX_CALL_DEPTH, &position)?;
+        let max = self
+            .builder
+            .build_load(self.abi.i64, max_slot, "max_depth")
+            .map_err(|error| self.llvm(position.clone(), error))?
+            .into_int_value();
+        let over = self
+            .builder
+            .build_int_compare(IntPredicate::UGT, new_depth, max, "depth_over")
+            .map_err(|error| self.llvm(position.clone(), error))?;
+        let depth_fail = self.context.append_basic_block(self.value, "depth_fail");
+        let depth_ok = self.context.append_basic_block(self.value, "depth_ok");
+        self.entry_term = Some(
+            self.builder
+                .build_conditional_branch(over, depth_fail, depth_ok)
+                .map_err(|error| self.llvm(position.clone(), error))?,
+        );
+        // The failed call does not count: `call_depth` is unchanged, R7
+        // stores code 5 and the error return follows.
+        self.builder.position_at_end(depth_fail);
+        let code = self.abi.i32.const_int(
+            abi::error_code(azro_ir::ErrorCode::StackOverflow) as u64,
+            true,
+        );
+        self.builder
+            .build_call(self.abi.raise, &[self.ctx().into(), code.into()], "")
+            .map_err(|error| self.llvm(position.clone(), error))?;
+        self.return_error(&position)?;
+        self.builder.position_at_end(depth_ok);
+        self.builder
+            .build_store(depth, new_depth)
+            .map_err(|error| self.llvm(position.clone(), error))?;
+        self.builder
+            .build_unconditional_branch(body)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
+    }
+
+    /// The parameters of the function, bound in `body` before the first IR
+    /// instruction; a `bool` parameter arrives as one byte (4.1).
+    fn lower_parameters(&mut self) -> Result<(), LoweringError> {
+        self.builder.position_at_end(self.blocks["entry"]);
+        for (index, param) in self.ir.params.iter().enumerate() {
+            let value = self
+                .value
+                .get_nth_param(index as u32 + 1)
+                .expect("a declared parameter");
+            let lowered = match (param.ty, value) {
+                (Type::Bool, BasicValueEnum::IntValue(byte)) => Val::Bool(
+                    self.builder
+                        .build_int_compare(IntPredicate::NE, byte, self.abi.i8.const_zero(), "")
+                        .map_err(|error| self.llvm(format!("@{}", self.ir.name), error))?,
+                ),
+                (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
+                (Type::Dynamic | Type::Union(_), BasicValueEnum::StructValue(struct_)) => {
+                    Val::Box(struct_)
+                }
+                _ => unreachable!("a parameter has the type of its declaration"),
+            };
+            self.define(&param.name, param.ty.clone(), lowered);
+        }
+        Ok(())
+    }
+
+    /// Adds to the `phi` nodes of the target the arguments an edge passes;
+    /// `predecessor` is the LLVM block holding the edge's terminator.
+    fn add_incoming(
+        &self,
+        target: &Label,
+        args: &[ValueId],
+        predecessor: BasicBlock<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let Some(phis) = self.phis.get(target.as_str()) else {
+            return if args.is_empty() {
+                Ok(())
+            } else {
+                Err(self.internal(
+                    position,
+                    format!(
+                        "block {target} takes no parameter but the edge passes {}",
+                        args.len()
+                    ),
+                ))
+            };
+        };
+        if phis.len() != args.len() {
+            return Err(self.internal(
+                position,
+                format!(
+                    "block {target} takes {} parameters but the edge passes {}",
+                    phis.len(),
+                    args.len()
+                ),
+            ));
+        }
+        for (phi, arg) in phis.iter().zip(args) {
+            let value = self.value(arg)?;
+            phi.add_incoming(&[(&value.basic(), predecessor)]);
+        }
+        Ok(())
+    }
+
+    fn lower_block(&mut self, block: &'f Block) -> Result<(), LoweringError> {
+        let label = block.label.as_str();
+        self.builder.position_at_end(self.blocks[label]);
+        for (param, phi) in block
+            .params
+            .iter()
+            .zip(self.phis.get(label).into_iter().flatten())
+        {
+            let lowered = match (param.ty, phi.as_basic_value()) {
+                (Type::Bool, BasicValueEnum::IntValue(int)) => Val::Bool(int),
+                (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
+                (Type::Dynamic | Type::Union(_), BasicValueEnum::StructValue(struct_)) => {
+                    Val::Box(struct_)
+                }
+                _ => unreachable!("a phi has the type of its parameter"),
+            };
+            self.define(&param.name, param.ty.clone(), lowered);
+        }
+        for (index, instruction) in block.instrs.iter().enumerate() {
+            self.lower_instruction(instruction, &self.position(label, index))?;
+        }
+        self.lower_terminator(&block.term, &self.position(label, block.instrs.len()))
+    }
+
+    /// The boxed form of a scalar: the kind byte in `meta`, the payload in
+    /// the second field (3.3); built from the zero box, never from `undef`.
+    fn box_value(
+        &mut self,
+        operand: Val<'ctx>,
+        position: &str,
+    ) -> Result<StructValue<'ctx>, LoweringError> {
+        let (kind, payload): (u64, IntValue<'ctx>) = match operand {
+            Val::Int(value) => (abi::kind_code(Kind::Int), value),
+            Val::Bool(value) => (
+                abi::kind_code(Kind::Bool),
+                self.builder
+                    .build_int_z_extend(value, self.abi.i64, "")
+                    .map_err(|error| self.llvm(position, error))?,
+            ),
+            Val::Box(_) => {
+                return Err(self.internal(
+                    position,
+                    "a box is boxed again where the verifier admitted a scalar",
+                ));
+            }
+        };
+        let zero = self.abi.value.const_zero();
+        let with_kind = self
+            .builder
+            .build_insert_value(zero, self.abi.i64.const_int(kind, false), 0, "")
+            .map_err(|error| self.llvm(position, error))?;
+        let boxed = self
+            .builder
+            .build_insert_value(with_kind, payload, 1, "")
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(match boxed {
+            AggregateValueEnum::StructValue(struct_) => struct_,
+            _ => unreachable!("an insertvalue on a struct gives a struct"),
+        })
+    }
+
+    /// R5 or R6 on two ints, the result read only after the status is tested
+    /// (4.5).
+    fn integer_service(
+        &mut self,
+        service: FunctionValue<'ctx>,
+        lhs: IntValue<'ctx>,
+        rhs: IntValue<'ctx>,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let out = self.entry_alloca(self.abi.i64, "out.")?;
+        let call = self
+            .builder
+            .build_call(
+                service,
+                &[self.ctx().into(), lhs.into(), rhs.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let result = self
+            .builder
+            .build_load(self.abi.i64, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        Ok(Val::Int(result))
+    }
+
+    fn lower_instruction(
+        &mut self,
+        instruction: &'f Instruction,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let result = instruction.result.as_ref();
+        let name = result.map_or_else(String::new, |id| {
+            format!("v{}", abi::escape_name(id.as_str()))
+        });
+        let ty = instruction.ty.clone();
+        let define = |lowerer: &mut Self, value: Val<'ctx>| {
+            if let Some(id) = result {
+                lowerer.define(id, ty.clone().unwrap_or_else(|| value.own_type()), value);
+            }
+        };
+        match &instruction.op {
+            Op::ConstInt(number) => define(
+                self,
+                Val::Int(self.abi.i64.const_int(*number as u64, false)),
+            ),
+            Op::ConstBool(boolean) => define(
+                self,
+                Val::Bool(self.abi.i1.const_int(u64::from(*boolean), false)),
+            ),
+            Op::ConstFloat(_) | Op::ConstStr(_) | Op::ConstNone => {
+                return Err(unsupported(
+                    position,
+                    instruction_text(instruction),
+                    "this constant is outside the slice",
+                ));
+            }
+            Op::Box { operand } => {
+                let value = self.value(operand)?;
+                let boxed = self.box_value(value, position)?;
+                define(self, Val::Box(boxed));
+            }
+            Op::KindTest { .. }
+            | Op::Unbox { .. }
+            | Op::StoreBox { .. }
+            | Op::LoadGlobal { .. }
+            | Op::LoadLocal { .. }
+            | Op::DynTruthy { .. }
+            | Op::DynCall { .. }
+            | Op::DynBinop { .. }
+            | Op::DynUnop { .. } => {
+                return Err(unsupported(
+                    position,
+                    instruction_text(instruction),
+                    "slots, dynamic operations and box tests are outside the slice",
+                ));
+            }
+            Op::Truthy { operand } => {
+                let truth = match self.value(operand)? {
+                    truth @ Val::Bool(_) => truth,
+                    Val::Int(int) => Val::Bool(
+                        self.builder
+                            .build_int_compare(
+                                IntPredicate::NE,
+                                int,
+                                self.abi.i64.const_zero(),
+                                &name,
+                            )
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    Val::Box(_) => {
+                        return Err(unsupported(
+                            position,
+                            instruction_text(instruction),
+                            "truthiness of a box goes through dyn.truthy, outside the slice",
+                        ));
+                    }
+                };
+                define(self, truth);
+            }
+            Op::Unary { op, operand } => match (op, self.value(operand)?) {
+                (UnaryOp::INeg, Val::Int(int)) => define(
+                    self,
+                    Val::Int(
+                        self.builder
+                            .build_int_sub(self.abi.i64.const_zero(), int, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                ),
+                (UnaryOp::BNot, Val::Int(int)) => define(
+                    self,
+                    Val::Int(
+                        self.builder
+                            .build_xor(int, self.abi.i64.const_all_ones(), &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                ),
+                (op, _) => {
+                    return Err(unsupported(
+                        position,
+                        format!("{op} of {}", self.ty(operand)?),
+                        "this unary operation is outside the slice",
+                    ));
+                }
+            },
+            Op::Binary { op, lhs, rhs } => {
+                let l = self.value(lhs)?;
+                let r = self.value(rhs)?;
+                let value = match (op, l, r) {
+                    (BinaryOp::IAdd, Val::Int(l), Val::Int(r)) => Val::Int(
+                        self.builder
+                            .build_int_add(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::ISub, Val::Int(l), Val::Int(r)) => Val::Int(
+                        self.builder
+                            .build_int_sub(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::IMul, Val::Int(l), Val::Int(r)) => Val::Int(
+                        self.builder
+                            .build_int_mul(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::BAnd, Val::Int(l), Val::Int(r)) => Val::Int(
+                        self.builder
+                            .build_and(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::BOr, Val::Int(l), Val::Int(r)) => Val::Int(
+                        self.builder
+                            .build_or(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::BXor, Val::Int(l), Val::Int(r)) => Val::Int(
+                        self.builder
+                            .build_xor(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::BAnd, Val::Bool(l), Val::Bool(r)) => Val::Bool(
+                        self.builder
+                            .build_and(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::BOr, Val::Bool(l), Val::Bool(r)) => Val::Bool(
+                        self.builder
+                            .build_or(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::BXor, Val::Bool(l), Val::Bool(r)) => Val::Bool(
+                        self.builder
+                            .build_xor(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::BEq, Val::Bool(l), Val::Bool(r)) => {
+                        self.compare(IntPredicate::EQ, l, r, &name, position)?
+                    }
+                    (BinaryOp::BNe, Val::Bool(l), Val::Bool(r)) => {
+                        self.compare(IntPredicate::NE, l, r, &name, position)?
+                    }
+                    (BinaryOp::IEq, Val::Int(l), Val::Int(r)) => {
+                        self.compare(IntPredicate::EQ, l, r, &name, position)?
+                    }
+                    (BinaryOp::INe, Val::Int(l), Val::Int(r)) => {
+                        self.compare(IntPredicate::NE, l, r, &name, position)?
+                    }
+                    (BinaryOp::ILt, Val::Int(l), Val::Int(r)) => {
+                        self.compare(IntPredicate::SLT, l, r, &name, position)?
+                    }
+                    (BinaryOp::ILe, Val::Int(l), Val::Int(r)) => {
+                        self.compare(IntPredicate::SLE, l, r, &name, position)?
+                    }
+                    (BinaryOp::IGt, Val::Int(l), Val::Int(r)) => {
+                        self.compare(IntPredicate::SGT, l, r, &name, position)?
+                    }
+                    (BinaryOp::IGe, Val::Int(l), Val::Int(r)) => {
+                        self.compare(IntPredicate::SGE, l, r, &name, position)?
+                    }
+                    (BinaryOp::IFloorDiv, Val::Int(l), Val::Int(r)) => {
+                        self.integer_service(self.abi.floor_div, l, r, &name, position)?
+                    }
+                    (BinaryOp::IMod, Val::Int(l), Val::Int(r)) => {
+                        self.integer_service(self.abi.rem, l, r, &name, position)?
+                    }
+                    (op, _, _) => {
+                        return Err(unsupported(
+                            position,
+                            format!("{op} on {} and {}", self.ty(lhs)?, self.ty(rhs)?),
+                            "this binary operation is outside the slice",
+                        ));
+                    }
+                };
+                define(self, value);
+            }
+            Op::Call { callee, args } => {
+                let callee_value = self.functions.get(callee.as_str()).ok_or_else(|| {
+                    self.internal(
+                        position,
+                        format!("call names {callee}, which is not a function of the module"),
+                    )
+                })?;
+                let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                    vec![self.ctx().into()];
+                for arg in args {
+                    arguments.push(
+                        self.value(arg)?
+                            .boundary(self.abi, self.builder)
+                            .map_err(|error| self.llvm(position, error))?
+                            .into(),
+                    );
+                }
+                let call = self
+                    .builder
+                    .build_call(*callee_value, &arguments, &name)
+                    .map_err(|error| self.llvm(position, error))?;
+                // A call can always fail while recursion is possible (5.4).
+                self.branch_on_pending_error(position)?;
+                let callee_result = instruction
+                    .ty
+                    .clone()
+                    .expect("call writes its result type; R1");
+                let lowered = match (callee_result, call.try_as_basic_value()) {
+                    (Type::None, ValueKind::Instruction(_)) => None,
+                    (Type::Int, ValueKind::Basic(BasicValueEnum::IntValue(int))) => {
+                        Some(Val::Int(int))
+                    }
+                    (Type::Bool, ValueKind::Basic(BasicValueEnum::IntValue(byte))) => {
+                        Some(Val::Bool(
+                            self.builder
+                                .build_int_compare(
+                                    IntPredicate::NE,
+                                    byte,
+                                    self.abi.i8.const_zero(),
+                                    "",
+                                )
+                                .map_err(|error| self.llvm(position, error))?,
+                        ))
+                    }
+                    (
+                        Type::Dynamic | Type::Union(_),
+                        ValueKind::Basic(BasicValueEnum::StructValue(struct_)),
+                    ) => Some(Val::Box(struct_)),
+                    _ => unreachable!("a call returns the type of its declaration"),
+                };
+                if let Some(value) = lowered {
+                    define(self, value);
+                }
+            }
+            Op::Print { operand } => {
+                let boxed = match self.value(operand)? {
+                    Val::Box(struct_) => struct_,
+                    _ => {
+                        return Err(unsupported(
+                            position,
+                            instruction_text(instruction),
+                            "print takes a box; box the value first",
+                        ));
+                    }
+                };
+                // The box is stored to a stack slot of the entry block so that
+                // its address can be passed (4.3, 4.10).
+                let slot = self.entry_alloca(self.abi.value, "print.slot.")?;
+                self.builder
+                    .build_store(slot, boxed)
+                    .map_err(|error| self.llvm(position, error))?;
+                let call = self
+                    .builder
+                    .build_call(self.abi.print_value, &[self.ctx().into(), slot.into()], "")
+                    .map_err(|error| self.llvm(position, error))?;
+                // R3 returns AZ_ERR_OUTPUT on a failing standard output.
+                let status = self.status(call, position)?;
+                self.branch_on_error(status, position)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compare(
+        &mut self,
+        predicate: IntPredicate,
+        lhs: IntValue<'ctx>,
+        rhs: IntValue<'ctx>,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        Ok(Val::Bool(
+            self.builder
+                .build_int_compare(predicate, lhs, rhs, name)
+                .map_err(|error| self.llvm(position, error))?,
+        ))
+    }
+
+    fn lower_terminator(
+        &mut self,
+        terminator: &'f Terminator,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let predecessor = self
+            .builder
+            .get_insert_block()
+            .expect("a block is being lowered");
+        match terminator {
+            Terminator::Jump { target, args, .. } => {
+                self.add_incoming(target, args, predecessor, position)?;
+                self.builder
+                    .build_unconditional_branch(self.blocks[target.as_str()])
+                    .map_err(|error| self.llvm(position, error))?;
+            }
+            Terminator::Br {
+                cond,
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                let condition = self.bool_value(cond, position)?;
+                self.add_incoming(&then_edge.target, &then_edge.args, predecessor, position)?;
+                self.add_incoming(&else_edge.target, &else_edge.args, predecessor, position)?;
+                self.builder
+                    .build_conditional_branch(
+                        condition,
+                        self.blocks[then_edge.target.as_str()],
+                        self.blocks[else_edge.target.as_str()],
+                    )
+                    .map_err(|error| self.llvm(position, error))?;
+            }
+            Terminator::Ret {
+                value: Some(value), ..
+            } => {
+                let returned = self
+                    .value(value)?
+                    .boundary(self.abi, self.builder)
+                    .map_err(|error| self.llvm(position, error))?;
+                self.return_value(Some(returned), position)?;
+            }
+            Terminator::Ret { value: None, .. } => self.return_value(None, position)?,
+            Terminator::RetErr => self.return_error(position)?,
+            Terminator::Raise { code, .. } => {
+                let code_value = self.abi.i32.const_int(abi::error_code(*code) as u64, true);
+                self.builder
+                    .build_call(self.abi.raise, &[self.ctx().into(), code_value.into()], "")
+                    .map_err(|error| self.llvm(position, error))?;
+                self.return_error(position)?;
+            }
+            Terminator::RaiseType { .. } | Terminator::RaiseUndefined { .. } => {
+                return Err(unsupported(
+                    position,
+                    terminator_text(terminator),
+                    "R10 and R14 are not part of the minimal runtime of this slice",
+                ));
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "azro-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal Azro runtime of slice 0: the Runtime ABI v1 services of the first native executable."
+
+[lib]
+# `rlib` for Rust tests and hosts, `staticlib` for the link step of generated code
+# (RUNTIME_ABI.md 4.2: one static library whose `main` is the runtime's).
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+azro-diagnostics = { path = "../azro-diagnostics" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -1,10 +1,22 @@
-// azro-parser — simpler than Python syntax: fn, optional let, None/True/False
+// azro-parser — simpler than Python syntax: fn, optional let, null/true/false
 use azro_ast::*;
 use azro_diagnostics::{Location, ParseError, offset_to_location};
 use azro_lexer::{Token, TokenKind, lex};
 
 /// Type alias for the (args, kwargs) tuple returned by `parse_call_args`.
 pub type CallArgs = (Vec<Expr>, Vec<(String, Expr)>);
+
+/// The variables of an interpolated string whose name is a spelling that left
+/// the language (card AZ-0049): the parts at an odd index are the variables.
+fn interpolation_spelling(parts: &[String]) -> Option<&'static str> {
+    const SPELLINGS: [&str; 5] = ["def", "True", "False", "none", "None"];
+    parts.iter().skip(1).step_by(2).find_map(|part| {
+        SPELLINGS
+            .iter()
+            .find(|spelling| **spelling == part.as_str())
+            .copied()
+    })
+}
 
 const MAX_PARSE_BLOCK_DEPTH: usize = 256;
 const MAX_PARSE_RECURSION_DEPTH: usize = 256;
@@ -573,43 +585,23 @@ impl Parser {
         } else {
             false
         };
+        if let TokenKind::Removed(spelling) = self.peek().clone() {
+            return Err(self.removed_spelling_error(spelling));
+        }
         self.expect(TokenKind::Def, "`fn`")?;
         let name = self.expect_ident()?;
 
-        // Parameters: `fn name(a, b)` OR `fn name a, b` OR `fn name` (no params)
-        // Optional parens make zero-arg and single-arg functions terser.
-        let params = if self.eat(&TokenKind::LParen) {
-            let p = self.parse_params()?;
-            self.expect(TokenKind::RParen, "`)`")?;
-            p
-        } else if matches!(self.peek(), TokenKind::Ident(_)) {
-            // No parens: parse comma-separated identifiers
-            let mut p = Vec::new();
-            loop {
-                let name = self.expect_ident()?;
-                let ty = if self.eat(&TokenKind::Colon) {
-                    Some(self.parse_type()?)
-                } else {
-                    None
-                };
-                let def = if self.eat(&TokenKind::Assign) {
-                    Some(self.parse_expr()?)
-                } else {
-                    None
-                };
-                p.push(Param {
-                    name,
-                    ty,
-                    default: def,
-                });
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            p
-        } else {
-            Vec::new()
-        };
+        // The parameters are written between parentheses, also for a function
+        // without parameter (card AZ-0049): `fn name a, b` and `fn name` left
+        // the language.
+        if !matches!(self.peek(), TokenKind::LParen) {
+            let loc = self.loc();
+            let message = self.message_header_without_parens(&name);
+            return Err(ParseError::InvalidFunctionParameters { loc, message });
+        }
+        self.advance();
+        let params = self.parse_params()?;
+        self.expect(TokenKind::RParen, "`)`")?;
 
         self.validate_params(&params)?;
         let ret = if self.eat(&TokenKind::Arrow) {
@@ -1272,6 +1264,11 @@ impl Parser {
                 Ok(Spanned::new(ExprKind::Str(s), start))
             }
             TokenKind::InterpStr(parts) => {
+                // `$"x is $None"` names a variable with a spelling that left
+                // the language: it is rejected like the spelling.
+                if let Some(spelling) = interpolation_spelling(&parts) {
+                    return Err(self.removed_spelling_error(spelling));
+                }
                 self.advance();
                 let mut result: Vec<InterpPart> = Vec::new();
                 for (i, part) in parts.into_iter().enumerate() {
@@ -1287,6 +1284,7 @@ impl Parser {
                 self.advance();
                 Ok(Spanned::new(ExprKind::None, start))
             }
+            TokenKind::Removed(spelling) => Err(self.removed_spelling_error(spelling)),
             TokenKind::Ident(n) => {
                 self.advance();
                 // `type Pair = 3` reads as a declaration of a type. `type` is a
@@ -1418,12 +1416,60 @@ impl Parser {
                 self.advance();
                 Ok(s)
             }
+            // A spelling that left the language is never a name.
+            TokenKind::Removed(spelling) => Err(self.removed_spelling_error(spelling)),
             _ => Err(ParseError::Expected {
                 loc: self.loc(),
                 expected: "identifier".into(),
                 got: format!("{:?}", self.peek()),
             }),
         }
+    }
+    /// The error for a spelling that left the language (card AZ-0049), at the
+    /// token that carries it: the diagnostic names the spelling and the one
+    /// that stays.
+    fn removed_spelling_error(&self, spelling: &'static str) -> ParseError {
+        let kept = match spelling {
+            "def" => "`fn`",
+            "True" => "`true`",
+            "False" => "`false`",
+            "none" | "None" => "`null`",
+            other => unreachable!("a spelling that left the language has no kept form: {other}"),
+        };
+        ParseError::Expected {
+            loc: self.loc(),
+            expected: format!("{kept} (`{spelling}` left the language)"),
+            got: format!("`{spelling}`"),
+        }
+    }
+    /// The message for a function header written without its parentheses. The
+    /// names of the parameters are consumed, so that the message gives the kept
+    /// form exactly when every parameter is a plain name; a type or a default
+    /// makes it general.
+    fn message_header_without_parens(&mut self, name: &str) -> String {
+        let mut names = Vec::new();
+        while let TokenKind::Ident(n) = self.peek().clone() {
+            names.push(n);
+            self.advance();
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        if names.is_empty() {
+            return format!(
+                "the parentheses of a function are required, also for a function without parameter: write `fn {name}()`"
+            );
+        }
+        if !matches!(
+            self.peek(),
+            TokenKind::Newline | TokenKind::Eof | TokenKind::Arrow
+        ) {
+            return format!("the parameters of `fn {name}` are written between parentheses");
+        }
+        let list = names.join(", ");
+        format!(
+            "the parameters of a function are written between parentheses: `fn {name} {list}` left the language; write `fn {name}({list})`"
+        )
     }
     fn parse_params(&mut self) -> Result<Vec<Param>, ParseError> {
         let mut p = Vec::new();

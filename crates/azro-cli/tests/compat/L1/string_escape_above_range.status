@@ -1,0 +1,1 @@
+error lex error: 3:4: escape `\U00110000` is above U+10FFFF, the largest character

@@ -1,52 +1,153 @@
-//! azro-codegen — LLVM backend boundary of the Azro compiler.
+//! azro-codegen: the LLVM backend boundary of the Azro compiler.
 //!
 //! LLVM 23.1 is reached through Inkwell 0.11.0 and is the optional cargo
 //! feature `llvm23-1`, so the default build needs no LLVM installation.
-//! Inkwell types stay inside this crate: callers use [`emit_smoke_module`],
-//! [`SmokeModule`] and [`SmokeError`] in both configurations.
+//! Inkwell types stay inside this crate: callers use [`compile_slice`],
+//! [`link::link_executable`] and the smoke module in both configurations.
+//!
+//! The first vertical slice (AZ-0023) lowers a Typed IR module of the
+//! subset [`abi::SLICE_SUBSET`], verifies the LLVM IR before optimisation,
+//! runs the default LLVM pipeline, verifies it again and emits the object;
+//! [`link::link_executable`] links that object with the static library of
+//! `azro-runtime` into a native executable.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// Name of the LLVM module the smoke path emits.
-pub const SMOKE_MODULE_NAME: &str = "azro_smoke";
-/// Name of the one function of the smoke module.
-pub const SMOKE_FUNCTION_NAME: &str = "azro_smoke_answer";
-/// The integer constant the smoke function returns.
-pub const SMOKE_CONSTANT: i32 = 42;
-
-/// File extension of the textual LLVM IR file.
+pub mod abi;
 #[cfg(feature = "llvm23-1")]
-const IR_EXTENSION: &str = "ll";
+mod compile;
+pub mod link;
+#[cfg(feature = "llvm23-1")]
+pub mod lower;
+mod smoke;
+
+pub use smoke::{SmokeError, SmokeModule, emit_smoke_module};
+
+/// File extension of the textual LLVM IR files.
+pub const IR_EXTENSION: &str = "ll";
 /// File extension of the object file: `obj` on Windows, `o` elsewhere.
-#[cfg(feature = "llvm23-1")]
-const OBJECT_EXTENSION: &str = if cfg!(windows) { "obj" } else { "o" };
+pub const OBJECT_EXTENSION: &str = if cfg!(windows) { "obj" } else { "o" };
 
-/// Files written by [`emit_smoke_module`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SmokeModule {
-    /// The textual LLVM IR file `<out_dir>/azro_smoke.ll`.
-    pub ir_path: PathBuf,
-    /// The native object file `<out_dir>/azro_smoke.o` (`.obj` on Windows).
-    pub object_path: PathBuf,
+/// Which LLVM pipeline a compilation runs: the default pipeline of the new
+/// pass manager (`default<O2>`), or none. The mandatory verifications run in
+/// both cases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Optimization {
+    /// `default<O2>`.
+    #[default]
+    Default,
+    /// No pass runs between the two verifications.
+    None,
 }
 
-/// Failure of [`emit_smoke_module`].
+/// Where the LLVM verifier ran when it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// On the module as lowered.
+    BeforeOptimization,
+    /// On the module after the pipeline.
+    AfterOptimization,
+}
+
+/// A refusal of the lowering: deterministic, with the position of the cause.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SmokeError {
+pub enum LoweringError {
+    /// The structural verifier of the Typed IR refused the module; the string
+    /// is its report.
+    TypedIr(String),
+    /// An instruction, type, parameter or slot outside the slice.
+    Unsupported {
+        /// `@function/block/index` of an instruction, `@function` otherwise.
+        position: String,
+        /// What is outside the slice.
+        instruction: String,
+        /// Why.
+        reason: &'static str,
+    },
+    /// LLVM could not build an instruction or a block, or an operand the
+    /// verifier admitted is not available where it is used.
+    Llvm {
+        /// `@function/block/index`.
+        position: String,
+        /// The message.
+        message: String,
+    },
+}
+
+impl fmt::Display for LoweringError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TypedIr(report) => {
+                write!(f, "the Typed IR verifier refused the module: {report}")
+            }
+            Self::Unsupported {
+                position,
+                instruction,
+                reason,
+            } => write!(f, "cannot lower {instruction} at {position}: {reason}"),
+            Self::Llvm { position, message } => {
+                write!(f, "LLVM refused the IR built for {position}: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LoweringError {}
+
+/// What a compilation of the slice produces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// The pipeline to run.
+    pub optimization: Optimization,
+    /// Where the IR files and the object are written; created if missing.
+    pub out_dir: PathBuf,
+    /// The base name of the files, ASCII letters, digits, `_` and `-` only.
+    pub stem: String,
+}
+
+/// The artifacts of one compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledSlice {
+    /// The textual IR before the pipeline, `<out_dir>/<stem>.before.ll`.
+    pub ir_before_path: PathBuf,
+    /// The textual IR after the pipeline, `<out_dir>/<stem>.after.ll`.
+    pub ir_after_path: PathBuf,
+    /// The native object, `<out_dir>/<stem>.o` (`.obj` on Windows).
+    pub object_path: PathBuf,
+    /// The IR before the pipeline.
+    pub ir_before: String,
+    /// The IR after the pipeline.
+    pub ir_after: String,
+    /// The LLVM version the backend links, `major.minor.patch`.
+    pub llvm_version: String,
+}
+
+/// A failure of [`compile_slice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodegenError {
     /// LLVM support is not compiled in: the `llvm23-1` cargo feature is off.
     LlvmNotCompiledIn,
-    /// The output directory path is not valid UTF-8, or the directory
-    /// cannot be created.
-    OutputDirectory(PathBuf),
-    /// The LLVM verifier rejected the smoke module; the string is its message.
-    Verify(String),
+    /// The lowering refused the module.
+    Lowering(LoweringError),
+    /// The LLVM verifier rejected the module at that stage.
+    Verify {
+        /// Which verification failed.
+        stage: Stage,
+        /// The verifier's message.
+        message: String,
+    },
+    /// `run_passes` failed; the string is its message.
+    Optimize(String),
     /// LLVM could not prepare its target or write an output file; the string
     /// is its message.
     Emit(String),
+    /// The output directory path is not valid UTF-8, the stem is not a plain
+    /// name, or the directory cannot be created.
+    OutputDirectory(PathBuf),
 }
 
-impl fmt::Display for SmokeError {
+impl fmt::Display for CodegenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LlvmNotCompiledIn => write!(
@@ -54,183 +155,85 @@ impl fmt::Display for SmokeError {
                 "LLVM support is not compiled in: \
                  rebuild azro-codegen with the cargo feature `llvm23-1`"
             ),
+            Self::Lowering(error) => write!(f, "{error}"),
+            Self::Verify { stage, message } => match stage {
+                Stage::BeforeOptimization => {
+                    write!(
+                        f,
+                        "the LLVM verifier rejected the lowered module: {message}"
+                    )
+                }
+                Stage::AfterOptimization => write!(
+                    f,
+                    "the LLVM verifier rejected the module after the pipeline: {message}"
+                ),
+            },
+            Self::Optimize(message) => write!(f, "the LLVM pipeline failed: {message}"),
+            Self::Emit(message) => write!(f, "LLVM could not emit the module: {message}"),
             Self::OutputDirectory(path) => write!(
                 f,
-                "cannot write the smoke module into `{}`: \
-                 the path must be valid UTF-8 and the directory must be creatable",
+                "cannot write the compiled module into `{}`: \
+                 the path must be valid UTF-8, the stem a plain name, the directory creatable",
                 path.display()
             ),
-            Self::Verify(message) => {
-                write!(f, "the LLVM verifier rejected the smoke module: {message}")
-            }
-            Self::Emit(message) => write!(f, "LLVM could not emit the smoke module: {message}"),
         }
     }
 }
 
-impl std::error::Error for SmokeError {}
+impl std::error::Error for CodegenError {}
 
-/// Builds the smoke module, runs the LLVM verifier on it and writes it into
-/// `out_dir` (created if missing): the textual IR `<out_dir>/azro_smoke.ll`
-/// and the object file `<out_dir>/azro_smoke.o` (`.obj` on Windows).
-///
-/// The module has one external function, `i32 @azro_smoke_answer()`, whose
-/// only instruction returns [`SMOKE_CONSTANT`].
+/// The subset this backend lowers, as a sentence for diagnostics.
+#[must_use]
+pub fn supported_subset() -> &'static str {
+    abi::SLICE_SUBSET
+}
+
+/// Lowers the Typed IR `module` of the slice, verifies the LLVM IR, runs the
+/// pipeline of `options`, verifies it again and writes the object and the
+/// two textual IR files into `options.out_dir`.
 ///
 /// With the `llvm23-1` feature off nothing is written and the result is
-/// [`SmokeError::LlvmNotCompiledIn`].
-pub fn emit_smoke_module(out_dir: impl AsRef<Path>) -> Result<SmokeModule, SmokeError> {
+/// [`CodegenError::LlvmNotCompiledIn`].
+pub fn compile_slice(
+    module: &azro_ir::Module,
+    options: &CompileOptions,
+) -> Result<CompiledSlice, CodegenError> {
     #[cfg(feature = "llvm23-1")]
     {
-        emit_smoke_module_llvm(out_dir)
+        compile::compile_slice(module, options)
     }
     #[cfg(not(feature = "llvm23-1"))]
     {
-        let _ = out_dir;
-        Err(SmokeError::LlvmNotCompiledIn)
+        let _ = (module, options);
+        Err(CodegenError::LlvmNotCompiledIn)
     }
-}
-
-/// LLVM implementation of [`emit_smoke_module`].
-#[cfg(feature = "llvm23-1")]
-fn emit_smoke_module_llvm(out_dir: impl AsRef<Path>) -> Result<SmokeModule, SmokeError> {
-    use inkwell::OptimizationLevel;
-    use inkwell::context::Context;
-    use inkwell::targets::{
-        CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
-    };
-
-    let out_dir = out_dir.as_ref();
-    let ir_path = out_dir.join(format!("{SMOKE_MODULE_NAME}.{IR_EXTENSION}"));
-    let object_path = out_dir.join(format!("{SMOKE_MODULE_NAME}.{OBJECT_EXTENSION}"));
-    // LLVM opens output paths through UTF-8 C strings.
-    if ir_path.to_str().is_none() || object_path.to_str().is_none() {
-        return Err(SmokeError::OutputDirectory(out_dir.to_path_buf()));
-    }
-    std::fs::create_dir_all(out_dir)
-        .map_err(|_| SmokeError::OutputDirectory(out_dir.to_path_buf()))?;
-
-    let context = Context::create();
-    let module = context.create_module(SMOKE_MODULE_NAME);
-    let i32_type = context.i32_type();
-    let function = module.add_function(SMOKE_FUNCTION_NAME, i32_type.fn_type(&[], false), None);
-    let builder = context.create_builder();
-    builder.position_at_end(context.append_basic_block(function, "entry"));
-    let value = i32_type.const_int(SMOKE_CONSTANT as u64, false);
-    builder
-        .build_return(Some(&value))
-        .map_err(|error| SmokeError::Emit(error.to_string()))?;
-    // Structural verification of the module before anything is emitted.
-    module
-        .verify()
-        .map_err(|message| SmokeError::Verify(message.to_string()))?;
-
-    Target::initialize_native(&InitializationConfig::default()).map_err(SmokeError::Emit)?;
-    let triple = TargetMachine::get_default_triple();
-    let target =
-        Target::from_triple(&triple).map_err(|message| SmokeError::Emit(message.to_string()))?;
-    let target_machine = target
-        .create_target_machine(
-            &triple,
-            "generic",
-            "",
-            OptimizationLevel::None,
-            RelocMode::PIC,
-            CodeModel::Default,
-        )
-        .ok_or_else(|| {
-            SmokeError::Emit(format!(
-                "no target machine for {}",
-                triple.as_str().to_string_lossy()
-            ))
-        })?;
-    module.set_triple(&triple);
-    module.set_data_layout(&target_machine.get_target_data().get_data_layout());
-    module
-        .print_to_file(&ir_path)
-        .map_err(|message| SmokeError::Emit(message.to_string()))?;
-    target_machine
-        .write_to_file(&module, FileType::Object, &object_path)
-        .map_err(|message| SmokeError::Emit(message.to_string()))?;
-
-    Ok(SmokeModule {
-        ir_path,
-        object_path,
-    })
 }
 
 #[cfg(all(test, not(feature = "llvm23-1")))]
 mod stub_tests {
-    use super::{SmokeError, emit_smoke_module};
+    use super::{CodegenError, CompileOptions, Optimization, compile_slice, supported_subset};
+    use std::path::PathBuf;
 
     #[test]
-    fn stub_reports_that_llvm_is_not_compiled_in() {
-        let out_dir =
-            std::env::temp_dir().join(format!("azro-codegen-stub-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&out_dir);
-
-        let error = emit_smoke_module(&out_dir).expect_err("the stub must not emit a module");
-
-        assert_eq!(error, SmokeError::LlvmNotCompiledIn);
+    fn the_stub_refuses_to_compile_without_llvm() {
+        let module = azro_ir::Module {
+            name: "stub".to_owned(),
+            slots: Vec::new(),
+            functions: Vec::new(),
+        };
+        let options = CompileOptions {
+            optimization: Optimization::Default,
+            out_dir: PathBuf::from("/nonexistent/azro-stub"),
+            stem: "stub".to_owned(),
+        };
+        let error = compile_slice(&module, &options).expect_err("the stub must not compile");
+        assert_eq!(error, CodegenError::LlvmNotCompiledIn);
         assert!(
             error
                 .to_string()
                 .contains("LLVM support is not compiled in"),
             "{error}"
         );
-        assert!(
-            !out_dir.exists(),
-            "the stub must not create the output directory"
-        );
-    }
-}
-
-#[cfg(all(test, feature = "llvm23-1"))]
-mod llvm_tests {
-    use super::{SMOKE_CONSTANT, SMOKE_FUNCTION_NAME, emit_smoke_module};
-
-    #[test]
-    fn smoke_module_is_verified_and_written() {
-        let (major, minor, patch) = inkwell::support::get_llvm_version();
-        println!("LLVM {major}.{minor}.{patch}");
-        assert_eq!(
-            (major, minor),
-            (23, 1),
-            "the `llvm23-1` feature must link LLVM 23.1.x"
-        );
-
-        let out_dir =
-            std::env::temp_dir().join(format!("azro-codegen-smoke-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&out_dir);
-
-        let smoke = emit_smoke_module(&out_dir).expect("the smoke module to be emitted");
-
-        assert_eq!(smoke.ir_path, out_dir.join("azro_smoke.ll"));
-        let object_name = if cfg!(windows) {
-            "azro_smoke.obj"
-        } else {
-            "azro_smoke.o"
-        };
-        assert_eq!(smoke.object_path, out_dir.join(object_name));
-
-        let ir = std::fs::read_to_string(&smoke.ir_path).expect("the textual IR file");
-        assert!(
-            ir.contains(&format!("@{SMOKE_FUNCTION_NAME}()")),
-            "the function is defined: {ir}"
-        );
-        assert!(
-            ir.contains(&format!("ret i32 {SMOKE_CONSTANT}")),
-            "the function returns the constant: {ir}"
-        );
-
-        let object = std::fs::read(&smoke.object_path).expect("the object file");
-        assert!(
-            object
-                .windows(SMOKE_FUNCTION_NAME.len())
-                .any(|window| window == SMOKE_FUNCTION_NAME.as_bytes()),
-            "the object file must contain the function symbol"
-        );
-
-        let _ = std::fs::remove_dir_all(&out_dir);
+        assert!(supported_subset().contains("int"));
     }
 }

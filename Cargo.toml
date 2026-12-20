@@ -11,6 +11,7 @@ members = [
     "crates/azro-cli",
     "crates/azro-codegen",
     "crates/azro-ir",
+    "crates/azro-runtime",
 ]
 resolver = "3"
 

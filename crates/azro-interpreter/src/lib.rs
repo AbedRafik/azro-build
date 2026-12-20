@@ -1635,14 +1635,7 @@ impl Interpreter {
                                 value
                             } else {
                                 let source = format!("__interp_expr__ = {}", name);
-                                let module = azro_parser::parse(&source).map_err(|error| {
-                                    RuntimeError::TypeError {
-                                        msg: format!(
-                                            "invalid interpolation expression '{}': {}",
-                                            name, error
-                                        ),
-                                    }
-                                })?;
+                                let module = parse_interpolation(name, &source)?;
                                 let statement = module.stmts.first().ok_or_else(|| {
                                     RuntimeError::TypeError {
                                         msg: "interpolation expression is empty".into(),
@@ -2939,8 +2932,8 @@ impl Interpreter {
         // 2. Resolve local files before installed packages so a project-local
         // module intentionally shadows a globally installed package.
         if let Some(path) = resolve_local_import(name, self.script_dir.as_deref()) {
-            let exports =
-                load_module_file(&path).map_err(|error| RuntimeError::TypeError { msg: error })?;
+            // An error of the lexer or of the parser of the module keeps its kind.
+            let exports = load_module_file(&path).map_err(module_error)?;
             let mut map = HashMap::new();
             for (key, value) in exports {
                 map.insert(OrdKey::Str(key), value);
@@ -4054,19 +4047,45 @@ impl Default for Interpreter {
 // =========================================================================
 // Top-level entry point
 // =========================================================================
-pub fn run(src: &str) -> AzResult<Value> {
-    let module =
-        azro_parser::parse(src).map_err(|e| RuntimeError::TypeError { msg: e.to_string() })?;
+
+/// The failure of [`run`] or [`run_with`].
+///
+/// A diagnostic keeps the kind of the error that produced it: the text of this error is the
+/// text of the error it holds, so a program that the lexer or the parser rejects is reported
+/// as `lex error: ...` or `parse error: ...`, never as a type error, and a program that fails
+/// while it runs is reported with the kind of its run-time error.
+#[derive(Debug, Clone)]
+pub enum ProgramError {
+    /// The lexer or the parser rejected the program.
+    Syntax(azro_diagnostics::AzroError),
+    /// The program failed while it ran.
+    Runtime(RuntimeError),
+}
+
+impl fmt::Display for ProgramError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProgramError::Syntax(error) => write!(f, "{error}"),
+            ProgramError::Runtime(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ProgramError {}
+
+/// Runs a program given as text; see [`ProgramError`] for the errors it can fail with.
+pub fn run(src: &str) -> Result<Value, ProgramError> {
+    let module = azro_parser::parse(src).map_err(ProgramError::Syntax)?;
     let mut interp = Interpreter::new();
-    interp.exec_module(&module)?;
+    interp.exec_module(&module).map_err(ProgramError::Runtime)?;
     Ok(Value::None)
 }
 
-pub fn run_with(src: &str, limits: RuntimeLimits) -> AzResult<Value> {
-    let module =
-        azro_parser::parse(src).map_err(|e| RuntimeError::TypeError { msg: e.to_string() })?;
+/// Runs a program given as text under the given limits; see [`ProgramError`].
+pub fn run_with(src: &str, limits: RuntimeLimits) -> Result<Value, ProgramError> {
+    let module = azro_parser::parse(src).map_err(ProgramError::Syntax)?;
     let mut interp = Interpreter::with_runtime_limits(limits);
-    interp.exec_module(&module)?;
+    interp.exec_module(&module).map_err(ProgramError::Runtime)?;
     Ok(Value::None)
 }
 
@@ -4183,12 +4202,61 @@ fn read_module_source(path: &Path, max_bytes: usize) -> Result<String, String> {
     Ok(source)
 }
 
+/// Parses the synthesized source of the interpolation expression `name`. The error of the
+/// lexer or of the parser is the error the program fails with: its kind comes first and
+/// once, then the expression and the message. The location is left out: it is that of the
+/// synthesized source, not of the program.
+fn parse_interpolation(name: &str, source: &str) -> Result<Module, RuntimeError> {
+    use azro_diagnostics::AzroError;
+    let (kind, message) = match azro_parser::parse(source) {
+        Ok(module) => return Ok(module),
+        Err(AzroError::Lex(error)) => ("lex error", without_location(&error)),
+        Err(AzroError::Parse(error)) => ("parse error", without_location(&error)),
+        Err(AzroError::Runtime(error)) => ("runtime error", error.to_string()),
+    };
+    Err(RuntimeError::SyntaxError {
+        text: format!("{kind}: invalid interpolation expression '{name}': {message}"),
+    })
+}
+
+/// The message of an error of the lexer or of the parser, without the location that comes
+/// first in its text (`1:7: message`).
+fn without_location(error: &impl std::fmt::Display) -> String {
+    let text = error.to_string();
+    match text.split_once(": ") {
+        Some((_, message)) => message.to_owned(),
+        None => text,
+    }
+}
+
+/// The failure of loading a module as the error the program fails with. A message of
+/// `load_module_file` that is the diagnostic of an error of the lexer or of the parser
+/// (`syntax_error_in`) keeps its kind; every other message is a type error, as before.
+fn module_error(message: String) -> RuntimeError {
+    if message.starts_with("parse error in ") || message.starts_with("lex error in ") {
+        RuntimeError::SyntaxError { text: message }
+    } else {
+        RuntimeError::TypeError { msg: message }
+    }
+}
+
+/// The diagnostic of an error of the lexer or of the parser in the source of the module
+/// `path`: the kind comes first and once, then the module and the location in it
+/// (`parse error in ./m.az: 2:1: ...`). `module_error` tells these messages apart.
+fn syntax_error_in(path: &Path, error: azro_diagnostics::AzroError) -> String {
+    use azro_diagnostics::AzroError;
+    match error {
+        AzroError::Lex(error) => format!("lex error in {}: {error}", path.display()),
+        AzroError::Parse(error) => format!("parse error in {}: {error}", path.display()),
+        AzroError::Runtime(error) => format!("runtime error in {}: {error}", path.display()),
+    }
+}
+
 fn load_module_file(path: &Path) -> Result<HashMap<String, Value>, String> {
     let _load_guard = ModuleLoadGuard::enter(path)?;
     let limits = current_runtime_limits();
     let src = read_module_source(path, limits.max_string_length)?;
-    let module = azro_parser::parse(&src)
-        .map_err(|e| format!("parse error in {}: {}", path.display(), e))?;
+    let module = azro_parser::parse(&src).map_err(|error| syntax_error_in(path, error))?;
     let mut interp = Interpreter::with_runtime_limits(limits);
     // Set script_dir for nested imports
     interp.script_dir = path.parent().map(|p| p.to_path_buf());

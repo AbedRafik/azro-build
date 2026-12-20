@@ -13,6 +13,10 @@ pub enum TokenKind {
     Str(String),
     Bool(bool),
     None,
+    /// A spelling that left the language (card AZ-0049): `def`, `True`, `False`,
+    /// `none`, `None`. It is not a name; the parser rejects it with the form
+    /// that stays.
+    Removed(&'static str),
     /// $"Hello $name" — interpolated string. Parts alternate lit/var.
     InterpStr(Vec<String>), // even index = literal, odd index = var name
     Ident(String),
@@ -162,6 +166,91 @@ impl<'s> Lexer<'s> {
         '\n'
     }
 
+    /// Reads the escape whose backslash is read and gives its character. `quote` closes the
+    /// literal, `at` is the offset of the backslash. An escape that breaks a rule of a
+    /// hexadecimal form gives the diagnostic of that rule at the line and the column of the
+    /// backslash. A backslash that ends the source and an unknown escape keep the diagnostic
+    /// of the lexer of before card AZ-0059.
+    fn escape(&mut self, quote: char, at: usize) -> Result<char, LexError> {
+        let Some(introducer) = self.next_char() else {
+            return Err(LexError::UnterminatedString { loc: self.loc() });
+        };
+        match introducer {
+            'n' => Ok('\n'),
+            't' => Ok('\t'),
+            'r' => Ok('\r'),
+            'b' => Ok('\u{0008}'),
+            'f' => Ok('\u{000C}'),
+            'v' => Ok('\u{000B}'),
+            '\\' => Ok('\\'),
+            '"' => Ok('"'),
+            '\'' => Ok('\''),
+            '0' => Ok('\0'),
+            'x' | 'u' | 'U' => self.hex_escape(introducer, quote, at),
+            _ => Err(LexError::InvalidEscape {
+                loc: self.loc(),
+                ch: introducer,
+            }),
+        }
+    }
+
+    /// Reads the digits of `\x`, `\u` or `\U`: exactly two, four or eight hexadecimal digits
+    /// that name a character of Unicode. A surrogate or a value above U+10FFFF is not one.
+    fn hex_escape(&mut self, form: char, quote: char, at: usize) -> Result<char, LexError> {
+        let required = match form {
+            'x' => 2,
+            'u' => 4,
+            _ => 8,
+        };
+        let mut digits = String::with_capacity(required);
+        let mut value: u32 = 0;
+        while digits.len() < required {
+            match self.peek_char() {
+                Some(digit) if digit.is_ascii_hexdigit() => {
+                    digits.push(digit);
+                    value = 16 * value
+                        + match digit {
+                            '0'..='9' => digit as u32 - '0' as u32,
+                            'a'..='f' => digit as u32 - 'a' as u32 + 10,
+                            _ => digit as u32 - 'A' as u32 + 10,
+                        };
+                    self.next_char();
+                }
+                // Fewer digits than the form takes: the source, the literal or the digits end.
+                Some(c) if c == quote || c == '\\' || c == '\n' || c == '\r' => break,
+                Some(c) => {
+                    return Err(LexError::EscapeNonHexDigit {
+                        loc: offset_to_location(self.src, at),
+                        form,
+                        ch: c,
+                    });
+                }
+                None => break,
+            }
+        }
+        if digits.len() < required {
+            return Err(LexError::EscapeDigitCount {
+                loc: offset_to_location(self.src, at),
+                form,
+                required,
+                found: digits.len(),
+            });
+        }
+        match char::from_u32(value) {
+            Some(character) => Ok(character),
+            None if value > 0x10FFFF => Err(LexError::EscapeOutOfRange {
+                loc: offset_to_location(self.src, at),
+                form,
+                digits,
+            }),
+            None => Err(LexError::EscapeSurrogate {
+                loc: offset_to_location(self.src, at),
+                form,
+                digits,
+            }),
+        }
+    }
+
     fn lex_string(&mut self, q: char, start: usize) -> Result<Token, LexError> {
         let mut s = String::new();
         loop {
@@ -171,21 +260,10 @@ impl<'s> Lexer<'s> {
                         loc: offset_to_location(self.src, start),
                     });
                 }
-                Some('\\') => match self.next_char() {
-                    Some('n') => s.push('\n'),
-                    Some('t') => s.push('\t'),
-                    Some('r') => s.push('\r'),
-                    Some('\\') => s.push('\\'),
-                    Some('"') => s.push('"'),
-                    Some('\'') => s.push('\''),
-                    Some('0') => s.push('\0'),
-                    Some(c) => {
-                        return Err(LexError::InvalidEscape {
-                            loc: self.loc(),
-                            ch: c,
-                        });
-                    }
+                // The backslash is read: its offset is one byte back.
+                Some('\\') => match self.peek_char() {
                     None => return Err(LexError::UnterminatedString { loc: self.loc() }),
+                    Some(_) => s.push(self.escape(q, self.pos - 1)?),
                 },
                 Some(c) if c == q => break,
                 // A line ending inside the literal is one line feed, whatever the line endings
@@ -229,26 +307,17 @@ impl<'s> Lexer<'s> {
                     });
                 }
                 Some(character) if character == quote => break,
-                Some('\\') => match self.next_char() {
-                    Some('n') => literal.push('\n'),
-                    Some('r') => literal.push('\r'),
-                    Some('t') => literal.push('\t'),
-                    Some('\\') => literal.push('\\'),
-                    Some('"') => literal.push('"'),
-                    Some('\'') => literal.push('\''),
-                    Some('0') => literal.push('\0'),
-                    Some('$') => literal.push('$'),
-                    Some(character) => {
-                        return Err(LexError::InvalidEscape {
-                            loc: self.loc(),
-                            ch: character,
-                        });
-                    }
+                Some('\\') if self.peek_char() == Some('$') => {
+                    self.next_char();
+                    literal.push('$');
+                }
+                Some('\\') => match self.peek_char() {
                     None => {
                         return Err(LexError::UnterminatedString {
                             loc: offset_to_location(self.src, start),
                         });
                     }
+                    Some(_) => literal.push(self.escape(quote, self.pos - 1)?),
                 },
                 Some('$') if self.peek_char() == Some('{') => {
                     self.next_char();
@@ -823,8 +892,8 @@ impl<'s> Lexer<'s> {
 fn kw_or_ident(s: String) -> TokenKind {
     match s.as_str() {
         "let" => TokenKind::Let,
-        "def" => TokenKind::Def,
         "fn" => TokenKind::Def,
+        "def" => TokenKind::Removed("def"),
         "return" => TokenKind::Return,
         "if" => TokenKind::If,
         "elif" => TokenKind::Elif,
@@ -854,13 +923,13 @@ fn kw_or_ident(s: String) -> TokenKind {
         "import" => TokenKind::Import,
         "from" => TokenKind::From,
         "as" => TokenKind::As,
-        "True" => TokenKind::Bool(true),
-        "False" => TokenKind::Bool(false),
         "true" => TokenKind::Bool(true),
         "false" => TokenKind::Bool(false),
-        "None" => TokenKind::None,
-        "none" => TokenKind::None,
         "null" => TokenKind::None,
+        "True" => TokenKind::Removed("True"),
+        "False" => TokenKind::Removed("False"),
+        "none" => TokenKind::Removed("none"),
+        "None" => TokenKind::Removed("None"),
         "export" => TokenKind::Export,
         _ => TokenKind::Ident(s),
     }
@@ -892,6 +961,41 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn the_spellings_that_left_the_language_are_neither_keywords_nor_names() {
+        let kinds = |source: &str| {
+            lex(source)
+                .unwrap()
+                .into_iter()
+                .map(|token| token.kind)
+                .filter(|kind| !matches!(kind, TokenKind::Eof))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds("def True False none None"),
+            vec![
+                TokenKind::Removed("def"),
+                TokenKind::Removed("True"),
+                TokenKind::Removed("False"),
+                TokenKind::Removed("none"),
+                TokenKind::Removed("None"),
+            ]
+        );
+        // The spelling that stays is the keyword, and a name that contains the
+        // word is a name.
+        assert_eq!(
+            kinds("fn true false null defx None_type"),
+            vec![
+                TokenKind::Def,
+                TokenKind::Bool(true),
+                TokenKind::Bool(false),
+                TokenKind::None,
+                TokenKind::Ident("defx".to_string()),
+                TokenKind::Ident("None_type".to_string()),
+            ]
+        );
     }
 
     #[test]

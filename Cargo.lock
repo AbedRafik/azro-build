@@ -94,6 +94,9 @@ version = "0.1.0"
 name = "azro-codegen"
 version = "0.1.0"
 dependencies = [
+ "azro-interpreter",
+ "azro-ir",
+ "azro-runtime",
  "inkwell",
 ]
 
@@ -145,6 +148,14 @@ dependencies = [
  "azro-interpreter",
  "azro-parser",
  "libloading",
+]
+
+[[package]]
+name = "azro-runtime"
+version = "0.1.0"
+dependencies = [
+ "azro-diagnostics",
+ "libc",
 ]
 
 [[package]]

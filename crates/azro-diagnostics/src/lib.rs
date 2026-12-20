@@ -43,6 +43,29 @@ pub enum LexError {
     UnterminatedString { loc: Location },
     #[error("{loc}: invalid escape `\\{ch}`")]
     InvalidEscape { loc: Location, ch: char },
+    #[error("{loc}: escape `\\{form}` takes exactly {required} hexadecimal digits, {found} found")]
+    EscapeDigitCount {
+        loc: Location,
+        form: char,
+        required: usize,
+        found: usize,
+    },
+    #[error("{loc}: escape `\\{form}` takes only hexadecimal digits, and `{ch}` is not one")]
+    EscapeNonHexDigit { loc: Location, form: char, ch: char },
+    #[error(
+        "{loc}: escape `\\{form}{digits}` names a surrogate value (U+D800 to U+DFFF), not a character"
+    )]
+    EscapeSurrogate {
+        loc: Location,
+        form: char,
+        digits: String,
+    },
+    #[error("{loc}: escape `\\{form}{digits}` is above U+10FFFF, the largest character")]
+    EscapeOutOfRange {
+        loc: Location,
+        form: char,
+        digits: String,
+    },
     #[error("{loc}: inconsistent indentation")]
     IndentError { loc: Location },
 }
@@ -95,6 +118,11 @@ pub enum RuntimeError {
     UndefinedName { name: String },
     #[error("type error: {msg}")]
     TypeError { msg: String },
+    /// The lexer or the parser rejected a program while the running program needed it: an
+    /// interpolation expression or an imported module. The diagnostic is `text`: it starts
+    /// with the kind of that error (`lex error` or `parse error`) and shows that kind once.
+    #[error("{text}")]
+    SyntaxError { text: String },
     #[error("value error: {msg}")]
     ValueError { msg: String },
     #[error("arithmetic error: {msg}")]

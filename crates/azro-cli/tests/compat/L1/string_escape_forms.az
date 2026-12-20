@@ -1,0 +1,21 @@
+# Freezes the six escape forms of a string literal (card AZ-0059): the three control escapes,
+# the hexadecimal forms of two, four and eight digits, and the characters they name, by ord().
+? ord("\b")
+? ord("\f")
+? ord("\v")
+? "\x41\u0042\U00000043"
+? ord("\x00")
+? ord("\u0000")
+? ord("\U00000000")
+? ord("\x7F")
+? ord("\xFF")
+? ord("\uFFFF")
+? ord("\U0010FFFF")
+? "\xE9"
+? ord("\xE9")
+? "\x41\xE9\x62"
+? "\\n"
+? "\\"
+? "\u0041B"
+name = "Ada"
+? $"\x41 $name \u00E9"

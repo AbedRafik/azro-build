@@ -1,0 +1,4 @@
+fn zero
+    return 0
+
+print(zero())

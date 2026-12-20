@@ -269,3 +269,65 @@ fn compat_corpus_matches_interpreter() {
         );
     }
 }
+
+/// The cases of L1 whose program does not parse. Before card AZ-0033, `azroc run` printed
+/// `error: type error: parse error: ...` for them: the error of the parser was wrapped in a
+/// type error. Their `.status` file holds the text after `error: parse error: `, which the old
+/// diagnostic also contained, so the kind of the diagnostic is checked here.
+/// The spellings that left the language (card AZ-0049) are rejected by the parser:
+/// `def`, a header without its parentheses, `True`, `False`, `none` and `None`.
+const PARSE_ERROR_CASES: [&str; 10] = [
+    "parse_chained_comparison",
+    "parse_adjacent_literals",
+    "parse_type_before_name",
+    "removed_def",
+    "removed_params_without_parens",
+    "removed_fn_without_parens",
+    "removed_true",
+    "removed_false",
+    "removed_none",
+    "removed_none_capitalised",
+];
+
+#[test]
+fn a_parse_error_and_a_type_error_keep_their_kind() {
+    let l1 = corpus_dir().join("L1");
+    for name in PARSE_ERROR_CASES {
+        let program = l1.join(format!("{name}.{PROGRAM_EXTENSION}"));
+        let output = run_program(&program).expect("azroc starts for the program of the corpus");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: the program must exit with status 1"
+        );
+        assert!(
+            stderr.starts_with("error: parse error: "),
+            "{name}: standard error was:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("type error"),
+            "{name}: standard error was:\n{stderr}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{name}: the program printed its output"
+        );
+    }
+
+    // A type error at run time keeps its kind and its text: the case L0 `int_add_type_error`.
+    let program = corpus_dir()
+        .join("L0")
+        .join(format!("int_add_type_error.{PROGRAM_EXTENSION}"));
+    let output = run_program(&program).expect("azroc starts for the program of the corpus");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "standard error was:\n{stderr}"
+    );
+    assert!(
+        stderr.starts_with("error: type error: unsupported operator on int and str: Add"),
+        "standard error was:\n{stderr}"
+    );
+}

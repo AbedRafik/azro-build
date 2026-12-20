@@ -6,11 +6,19 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "LLVM backend boundary of the Azro compiler: Inkwell 0.11.0 with LLVM 23.1 behind the llvm23-1 feature."
+description = "LLVM backend boundary of the Azro compiler: Inkwell 0.11.0 with LLVM 23.1 behind the llvm23-1 feature; lowers the slice-0 Typed IR subset and links the first native executable."
 
 [features]
 # Off by default: the build needs an LLVM 23.1 installation only when it is on.
+# The feature also builds the LLVM tests; the dev-dependencies below (the
+# runtime and the interpreter) are always available to the test target, and the
+# tests that need them are gated by the feature.
 llvm23-1 = ["dep:inkwell"]
 
 [dependencies]
 inkwell = { version = "=0.11.0", features = ["llvm23-1"], optional = true }
+azro-ir = { path = "../azro-ir" }
+
+[dev-dependencies]
+azro-runtime = { path = "../azro-runtime" }
+azro-interpreter = { path = "../azro-interpreter" }

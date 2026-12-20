@@ -182,11 +182,15 @@ fn test_expr_interpolation() {
     assert_eq!(out.trim(), "sum: 6, len: 3");
 }
 
+/// The parameters of a function go between parentheses, also when there is
+/// none (card AZ-0049): the spellings `fn greet name` and `fn greet` left the
+/// language; their rejection is frozen by `removed_spellings.rs` and by the
+/// corpus. The function itself keeps its behaviour.
 #[test]
-fn test_optional_parens_fn() {
+fn test_parameters_between_parentheses() {
     let (out, _err, ok) = run_src(
         r#"
-        fn greet name
+        fn greet(name)
             $"Hello, $name!"
         ? greet("World")
     "#,

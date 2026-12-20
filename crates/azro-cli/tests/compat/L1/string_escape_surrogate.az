@@ -1,0 +1,3 @@
+# Freezes that a surrogate value (U+D800 to U+DFFF) is not a character: an escape that names one
+stops the program with a lex error at the line and the column of its backslash (card AZ-0059).
+? "\U0000D800"

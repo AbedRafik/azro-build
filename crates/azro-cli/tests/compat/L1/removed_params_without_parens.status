@@ -1,0 +1,1 @@
+error parse error: 1:8: invalid function parameters: the parameters of a function are written between parentheses: `fn add a, b` left the language; write `fn add(a, b)`

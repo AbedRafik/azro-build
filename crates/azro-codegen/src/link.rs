@@ -1,0 +1,207 @@
+//! The link step of the first slice (AZ-0023): one generated object and the
+//! static library of `azro-runtime` become a native executable with the C
+//! compiler of the host (RUNTIME_ABI.md 4.2: the runtime library owns `main`;
+//! the object exports `azro_program_main` and nothing else).
+//!
+//! Needs no LLVM and no Inkwell: it runs wherever a C compiler and the
+//! runtime's `libazro_runtime.a` exist.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The C compiler the link step uses, from `CC` or `cc`.
+#[must_use]
+pub fn c_compiler() -> std::ffi::OsString {
+    std::env::var_os("CC").unwrap_or_else(|| "cc".into())
+}
+
+/// The name of the static library cargo builds for `azro-runtime`.
+pub const RUNTIME_STATICLIB_DIR: &str = "build/azro-runtime";
+/// The stem of the static library cargo builds for `azro-runtime`.
+pub const RUNTIME_STATICLIB_STEM: &str = "libazro_runtime";
+
+/// Locates the static library cargo built for `azro-runtime` when the crate is
+/// a dev-dependency of the running test: `AZRO_RUNTIME_STATICLIB` when set,
+/// else the newest `libazro_runtime-<hash>.a` under the cargo build directory
+/// of the runtime, four levels above the running executable.
+pub fn locate_runtime_staticlib() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("AZRO_RUNTIME_STATICLIB") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "AZRO_RUNTIME_STATICLIB does not name a file: {}",
+            path.display()
+        ));
+    }
+    let exe = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
+    let profile_dir = exe
+        .ancestors()
+        .nth(4)
+        .ok_or_else(|| format!("unexpected test executable location {}", exe.display()))?;
+    let dir = profile_dir.join(RUNTIME_STATICLIB_DIR);
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let entries = std::fs::read_dir(&dir)
+        .map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read_dir: {error}"))?;
+        let out = entry.path().join("out");
+        let Ok(files) = std::fs::read_dir(&out) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            let is_lib = path.extension().is_some_and(|extension| extension == "a")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.strip_prefix(RUNTIME_STATICLIB_STEM))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+            if is_lib {
+                let modified = file.metadata().and_then(|meta| meta.modified());
+                candidates.push((modified.unwrap_or(std::time::UNIX_EPOCH), path));
+            }
+        }
+    }
+    candidates.sort();
+    candidates
+        .pop()
+        .map(|(_, path)| path)
+        .ok_or_else(|| format!("no {RUNTIME_STATICLIB_STEM}-*.a under {}", dir.display()))
+}
+
+/// A failure of [`link_executable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkError {
+    /// The object, the runtime library or the output path is not valid UTF-8
+    /// or the object or the library is missing.
+    Input(PathBuf),
+    /// The link step is implemented for Unix with a C compiler of the GNU or
+    /// LLVM family only in this slice.
+    UnsupportedPlatform,
+    /// The C compiler could not be started; the string is the error.
+    Start(String),
+    /// The C compiler failed: its command, its status and its output.
+    Failed {
+        /// The command that failed.
+        command: String,
+        /// The exit status when it exited.
+        status: Option<i32>,
+        /// What the compiler wrote to its standard error.
+        stderr: String,
+    },
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(path) => write!(
+                f,
+                "cannot link: {} is missing or not a valid UTF-8 path",
+                path.display()
+            ),
+            Self::UnsupportedPlatform => write!(
+                f,
+                "the link step of the first slice needs a Unix host with a GNU or LLVM linker"
+            ),
+            Self::Start(error) => write!(f, "cannot start the C compiler: {error}"),
+            Self::Failed {
+                command,
+                status,
+                stderr,
+            } => {
+                let status = status.map_or_else(|| String::from("no status"), |s| s.to_string());
+                write!(f, "the link step failed ({status}): {command}\n{stderr}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+/// Links `object` and the runtime static library into `output` with the C
+/// compiler of the host: `cc <object> <libazro_runtime.a> -o <output>
+/// -lpthread -ldl -lm`, plus `-Wl,--undefined=azro_abi_version_1` where the
+/// linker understands it (7: generated code cannot link against a runtime of
+/// another major version).
+pub fn link_executable(
+    object: impl AsRef<Path>,
+    runtime_staticlib: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<(), LinkError> {
+    #[cfg(unix)]
+    {
+        link_unix(object.as_ref(), runtime_staticlib.as_ref(), output.as_ref())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (object, runtime_staticlib, output);
+        Err(LinkError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(unix)]
+fn link_unix(object: &Path, runtime: &Path, output: &Path) -> Result<(), LinkError> {
+    for path in [object, runtime] {
+        if !path.is_file() {
+            return Err(LinkError::Input(path.to_path_buf()));
+        }
+    }
+    if output.to_str().is_none() {
+        return Err(LinkError::Input(output.to_path_buf()));
+    }
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|_| LinkError::Input(output.to_path_buf()))?;
+    }
+    let compiler = c_compiler();
+    let mut command = Command::new(&compiler);
+    command
+        .arg(object)
+        .arg(runtime)
+        .arg("-o")
+        .arg(output)
+        .arg("-lpthread")
+        .arg("-ldl")
+        .arg("-lm");
+    if cfg!(any(target_env = "gnu", target_env = "musl")) {
+        command.arg(format!(
+            "-Wl,--undefined={}",
+            crate::abi::ABI_VERSION_SYMBOL
+        ));
+    }
+    let result = command
+        .output()
+        .map_err(|error| LinkError::Start(format!("{}: {error}", compiler.to_string_lossy())))?;
+    if result.status.success() {
+        return Ok(());
+    }
+    Err(LinkError::Failed {
+        command: format!(
+            "{} {} {} -o {} -lpthread -ldl -lm",
+            compiler.to_string_lossy(),
+            object.display(),
+            runtime.display(),
+            output.display()
+        ),
+        status: result.status.code(),
+        stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_object_is_reported_before_the_compiler_runs() {
+        let dir = std::env::temp_dir().join(format!("azro-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = link_executable(dir.join("a.o"), dir.join("lib.a"), dir.join("prog"));
+        assert!(matches!(error, Err(LinkError::Input(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

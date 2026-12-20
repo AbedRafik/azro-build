@@ -1,8 +1,8 @@
-# Freezes the null value: it is written null or None, it prints as null,
+# Freezes the null value: it is written `null`, it prints as null,
 # and it is tested with `is null` and `is not null`.
 ? null
-? None
-x = None
+? null
+x = null
 ? x
 ? x is null
 ? x is not null

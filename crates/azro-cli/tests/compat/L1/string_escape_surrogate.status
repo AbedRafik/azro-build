@@ -1,0 +1,1 @@
+error lex error: 3:4: escape `\U0000D800` names a surrogate value (U+D800 to U+DFFF), not a character

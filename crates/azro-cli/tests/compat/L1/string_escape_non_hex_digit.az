@@ -1,0 +1,3 @@
+# Freezes that a character that is not a hexadecimal digit where a digit is required
+stops the program with a lex error at the line and the column of its backslash (card AZ-0059).
+? "\x4G"

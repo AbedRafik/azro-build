@@ -1,0 +1,907 @@
+//! azro-runtime: the minimal runtime of the first AOT slice (AZ-0023).
+//!
+//! It implements the Runtime ABI version 1 of `docs/architecture/RUNTIME_ABI.md`
+//! (AZ-0017) for the slice-0 subset the backend lowers: the thread state of
+//! 5.2, the box of 3.3, the lifecycle services R1 and R2, the output services
+//! R3 and R4, the integer services R5 and R6, the error path R7, R8 and R9,
+//! and the process entry of 6.5. R10 to R16 are not implemented: the lowering
+//! of this slice emits no call to them, and a generated object that references
+//! one fails to link with an undefined symbol.
+//!
+//! Nothing here creates a managed heap object: there is no GC and no heap.
+//! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
+//! Rust type crosses the boundary (7).
+
+use std::ffi::c_void;
+use std::io::Write;
+
+use azro_diagnostics::RuntimeError;
+
+/// Major number of the ABI (`azro_abi_version_1 >> 16`), section 7.
+pub const ABI_MAJOR_VERSION: i32 = 1;
+/// Minor number of the ABI (`azro_abi_version_1 & 0xffff`), section 7.
+pub const ABI_MINOR_VERSION: i32 = 0;
+/// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
+/// argument of R1.
+pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
+
+/// The version marker of section 7: `extern const int32_t azro_abi_version_1`.
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static azro_abi_version_1: i32 = ABI_VERSION_1;
+
+/// Box kinds of 3.3 that slice 0 produces or guards against.
+pub mod kind {
+    /// `AZVK_INVALID`: the all-zero box; never a value.
+    pub const INVALID: u8 = 0;
+    /// `AZVK_INT`.
+    pub const INT: u8 = 1;
+    /// `AZVK_FLOAT`.
+    pub const FLOAT: u8 = 2;
+    /// `AZVK_BOOL`.
+    pub const BOOL: u8 = 3;
+    /// `AZVK_STR_STATIC`.
+    pub const STR_STATIC: u8 = 4;
+    /// `AZVK_NONE`.
+    pub const NONE: u8 = 5;
+    /// `AZVK_FUNCTION`.
+    pub const FUNCTION: u8 = 9;
+    /// `AZVK_NATIVE_FUNCTION`.
+    pub const NATIVE_FUNCTION: u8 = 10;
+}
+
+/// Error codes of 6.1.
+pub mod err {
+    /// `AZ_OK`: the status of a successful service.
+    pub const OK: i32 = 0;
+    /// 1: `arithmetic error: division by zero`.
+    pub const DIV_BY_ZERO: i32 = 1;
+    /// 2: `arithmetic error: integer division overflow`.
+    pub const INT_DIV_OVERFLOW: i32 = 2;
+    /// 3: `arithmetic error: modulo by zero`.
+    pub const MOD_BY_ZERO: i32 = 3;
+    /// 4: `arithmetic error: integer modulo overflow`.
+    pub const INT_MOD_OVERFLOW: i32 = 4;
+    /// 5: `stack overflow: max depth <max>`.
+    pub const STACK_OVERFLOW: i32 = 5;
+    /// 6: `operation failed: failed writing to stdout: <message>`.
+    pub const OUTPUT: i32 = 6;
+    /// 7: `internal error: <detail>`.
+    pub const INTERNAL: i32 = 7;
+}
+
+/// The default `max_call_depth` (5.2): 1000 nested calls.
+pub const DEFAULT_MAX_CALL_DEPTH: u64 = 1000;
+/// The stack of the program thread (Q11): 64 MiB, as the CLI gives the
+/// interpreter thread.
+#[cfg(not(test))]
+const PROGRAM_STACK_BYTES: usize = 64 * 1024 * 1024;
+/// The text of R8 is cut at this many characters, as the CLI cuts its errors.
+const ERROR_TEXT_MAX_CHARS: usize = 4096;
+
+/// The 16-byte box of 3.3: the kind in bits 0 to 7 of `meta`, the kind's
+/// data in the rest of `meta` and in `payload`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AzroValue {
+    /// The kind byte and its kind-specific bits.
+    pub meta: u64,
+    /// The payload fixed by the kind.
+    pub payload: u64,
+}
+
+impl AzroValue {
+    /// The kind byte of the box.
+    pub const fn kind(&self) -> u8 {
+        self.meta as u8
+    }
+}
+
+/// `azro_kwarg_t` of 4.4, by its size and alignment only.
+#[repr(C)]
+pub struct AzroKwarg {
+    /// The name of the parameter, in static storage.
+    pub name: *const u8,
+    /// Its byte length.
+    pub name_len: u64,
+    /// The value passed.
+    pub value: AzroValue,
+}
+
+/// `azro_param_t` of 4.4, by its size and alignment only.
+#[repr(C)]
+pub struct AzroParam {
+    /// The name of the parameter, in static storage.
+    pub name: *const u8,
+    /// Its byte length.
+    pub name_len: u64,
+    /// 1 when the parameter has a default.
+    pub has_default: u8,
+    /// Zero.
+    pub reserved: [u8; 7],
+}
+
+/// The dynamic entry of 4.1, as a plain address.
+pub type AzroEntry = unsafe extern "C" fn(
+    *mut AzroThread,
+    u64,
+    *const AzroValue,
+    u64,
+    *const AzroKwarg,
+) -> AzroValue;
+
+/// `azro_fn_desc_t` of 4.4: a static function descriptor.
+#[repr(C)]
+pub struct AzroFnDesc {
+    /// The name of the function, in static storage.
+    pub name: *const u8,
+    /// Its byte length.
+    pub name_len: u64,
+    /// The number of declared parameters.
+    pub param_count: u64,
+    /// The parameters, in source order; null when there are none.
+    pub params: *const AzroParam,
+    /// The dynamic entry, or an entry of the runtime.
+    pub entry: Option<AzroEntry>,
+    /// Zero in version 1.
+    pub env: *mut c_void,
+}
+
+/// The thread state of 5.2, layout fixed for major version 1: the three
+/// fields generated code reads or writes at offsets 0, 8 and 16, then the
+/// detail of the pending error, which generated code never reads (M6).
+#[repr(C)]
+pub struct AzroThread {
+    /// Offset 0: an `AZ_ERR_*` code, or 0 when no error is pending.
+    pub pending_error: i32,
+    /// Offset 4: zero.
+    pub reserved: u32,
+    /// Offset 8: generated function bodies active on this thread.
+    pub call_depth: u64,
+    /// Offset 16: the limit, 1000 by default.
+    pub max_call_depth: u64,
+    /// Beyond offset 24: the text R8 prints for the pending error.
+    text: String,
+}
+
+impl AzroThread {
+    /// A thread state with `pending_error` 0, `call_depth` 0 and the default
+    /// limit: what R1 hands out.
+    #[must_use]
+    pub fn new(max_call_depth: u64) -> Self {
+        Self {
+            pending_error: 0,
+            reserved: 0,
+            call_depth: 0,
+            max_call_depth,
+            text: String::new(),
+        }
+    }
+}
+
+unsafe extern "C" {
+    /// The one export of the generated object (4.2, 6.5): `void azro_program_main(ptr)`.
+    fn azro_program_main(ctx: *mut c_void);
+}
+
+/// The text of an error detail (6.1): `internal error: <detail>`.
+fn internal(detail: std::fmt::Arguments<'_>) -> String {
+    format!("internal error: {detail}")
+}
+
+/// Stores the code and the text R8 prints, and returns the code (6.1: a
+/// failing service stores its code, then returns it).
+fn set_error(ctx: *mut AzroThread, code: i32, text: String) -> i32 {
+    unsafe {
+        (*ctx).pending_error = code;
+        (*ctx).text = text;
+    }
+    code
+}
+
+/// The arithmetic texts of codes 1 to 4, from the interpreter's messages.
+fn arithmetic(code: i32) -> String {
+    let msg = match code {
+        err::DIV_BY_ZERO => "division by zero",
+        err::INT_DIV_OVERFLOW => "integer division overflow",
+        err::MOD_BY_ZERO => "modulo by zero",
+        err::INT_MOD_OVERFLOW => "integer modulo overflow",
+        _ => "unknown arithmetic error",
+    };
+    RuntimeError::ArithmeticError { msg: msg.into() }.to_string()
+}
+
+/// The text R8 prints for a code R7 may raise (codes 1 to 7, 6.1), or `None`
+/// when the code is unknown to R7 (codes 8 to 14 and anything else: their
+/// detail is composed only by the service that raises them).
+fn raised_text(code: i32, max_call_depth: u64) -> Option<String> {
+    Some(match code {
+        err::DIV_BY_ZERO | err::INT_DIV_OVERFLOW | err::MOD_BY_ZERO | err::INT_MOD_OVERFLOW => {
+            arithmetic(code)
+        }
+        err::STACK_OVERFLOW => RuntimeError::StackOverflow {
+            max: max_call_depth as usize,
+        }
+        .to_string(),
+        err::OUTPUT => RuntimeError::OperationFailed {
+            msg: "failed writing to stdout: raised by generated code".into(),
+        }
+        .to_string(),
+        err::INTERNAL => internal(format_args!("raised by generated code")),
+        _ => return None,
+    })
+}
+
+/// The sanitising of the command line (cli:53-54, `sanitize_terminal_text`):
+/// control characters and the bidirectional marks are dropped.
+fn sanitize_terminal_text(value: &str, max_chars: usize) -> String {
+    value
+        .chars()
+        .filter(|character| {
+            !character.is_control()
+                && !matches!(
+                    *character,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'
+                        | '\u{202b}'
+                        | '\u{202c}'
+                        | '\u{202d}'
+                        | '\u{202e}'
+                        | '\u{2066}'
+                        | '\u{2067}'
+                        | '\u{2068}'
+                        | '\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max_chars)
+        .collect()
+}
+
+/// A line to stderr in plain text, as R8 and R1 write theirs: no printing
+/// macro, the result ignored.
+fn write_stderr_line(line: &str) {
+    let mut stderr = std::io::stderr();
+    let _ = stderr.write_all(line.as_bytes());
+    let _ = stderr.flush();
+}
+
+/// The exit path of a runtime failure: one line `error: azro runtime:
+/// <detail>`, status 1 (R1, 4.2).
+fn runtime_fatal(detail: std::fmt::Arguments<'_>) -> ! {
+    write_stderr_line(&format!("error: azro runtime: {detail}\n"));
+    let _ = std::io::stdout().flush();
+    std::process::exit(1);
+}
+
+/// The quotient and remainder of floor division, as the interpreter computes
+/// them (interp:938-946); `None` for a zero divisor or the smallest `i64`
+/// with -1.
+fn floor_div_rem_i64(dividend: i64, divisor: i64) -> Option<(i64, i64)> {
+    let quotient = dividend.checked_div(divisor)?;
+    let remainder = dividend.checked_rem(divisor)?;
+    if remainder != 0 && (remainder < 0) != (divisor < 0) {
+        Some((quotient.checked_sub(1)?, remainder.checked_add(divisor)?))
+    } else {
+        Some((quotient, remainder))
+    }
+}
+
+/// The text of a value, as the interpreter's `print` formats it (PRN-3,
+/// interp:174-193).
+fn format_box(value: &AzroValue) -> Result<Vec<u8>, String> {
+    let kind = value.kind();
+    if kind == kind::INT {
+        return Ok((value.payload as i64).to_string().into_bytes());
+    }
+    if kind == kind::FLOAT {
+        let number = f64::from_bits(value.payload);
+        let text = if number.is_nan() {
+            "nan".to_owned()
+        } else if number.is_infinite() {
+            format!("{}inf", if number < 0.0 { "-" } else { "" })
+        } else if number.fract() == 0.0 {
+            format!("{number:.1}")
+        } else {
+            format!("{number}")
+        };
+        return Ok(text.into_bytes());
+    }
+    if kind == kind::BOOL {
+        return match value.payload {
+            0 => Ok(b"false".to_vec()),
+            1 => Ok(b"true".to_vec()),
+            other => Err(format!("bool box with payload {other}")),
+        };
+    }
+    if kind == kind::NONE {
+        return Ok(b"null".to_vec());
+    }
+    if kind == kind::STR_STATIC {
+        let len = (value.meta >> 8) as usize;
+        // SAFETY: the bytes of a slice-0 string live in the executable's
+        // static storage for the whole process (3.2) and are borrowed here.
+        let bytes = unsafe { std::slice::from_raw_parts(value.payload as *const u8, len) };
+        return Ok(bytes.to_vec());
+    }
+    if kind == kind::FUNCTION || kind == kind::NATIVE_FUNCTION {
+        // SAFETY: the payload is the address of a static descriptor (4.4).
+        let (name, len) = unsafe {
+            let descriptor = &*(value.payload as *const AzroFnDesc);
+            (descriptor.name, descriptor.name_len as usize)
+        };
+        if name.is_null() {
+            return Err(format!("function box with kind {kind} has no name"));
+        }
+        // SAFETY: the name lives in static storage for the whole process (4.3).
+        let name = unsafe { std::slice::from_raw_parts(name, len) };
+        let prefix = if kind == kind::FUNCTION {
+            "<function "
+        } else {
+            "<builtin function "
+        };
+        return Ok(format!("{prefix}{}>", String::from_utf8_lossy(name)).into_bytes());
+    }
+    Err(format!("invalid box kind {kind}"))
+}
+
+/// Writes bytes to stdout and flushes; on a write error, the pending text of
+/// code 6 (decision 6).
+fn write_stdout(ctx: *mut AzroThread, bytes: &[u8]) -> i32 {
+    let mut stdout = std::io::stdout();
+    let result = stdout.write_all(bytes).and_then(|()| stdout.flush());
+    match result {
+        Ok(()) => err::OK,
+        Err(error) => set_error(
+            ctx,
+            err::OUTPUT,
+            RuntimeError::OperationFailed {
+                msg: format!("failed writing to stdout: {error}"),
+            }
+            .to_string(),
+        ),
+    }
+}
+
+/// Runs a service body so that a Rust panic does not cross the service (4.2):
+/// the panic is caught, recorded as `AZ_ERR_INTERNAL` and returned.
+fn guarded(ctx: *mut AzroThread, service: &str, body: impl FnOnce() -> i32) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(status) => status,
+        Err(_) => set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!("panic in {service}")),
+        ),
+    }
+}
+
+/// R1: `azro_thread_t* azro_rt_init(int32_t abi_version)`.
+///
+/// # Safety
+///
+/// Called once per host thread before any other service; the returned pointer
+/// stays valid until R2 on the same thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_rt_init(abi_version: i32) -> *mut AzroThread {
+    let major = abi_version >> 16;
+    let minor = abi_version & 0xffff;
+    if abi_version < 0 || major != ABI_MAJOR_VERSION || minor > ABI_MINOR_VERSION {
+        runtime_fatal(format_args!(
+            "unsupported ABI version {abi_version}; this runtime provides \
+             {ABI_MAJOR_VERSION}.{ABI_MINOR_VERSION}"
+        ));
+    }
+    #[cfg(unix)]
+    // SAFETY: `signal` is a plain libc call with documented arguments.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    Box::into_raw(Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH)))
+}
+
+/// R2: `void azro_rt_shutdown(azro_thread_t* ctx)`.
+///
+/// # Safety
+///
+/// `ctx` is a pointer R1 returned and is invalid after the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_rt_shutdown(ctx: *mut AzroThread) {
+    if ctx.is_null() {
+        return;
+    }
+    let _ = std::io::stdout().flush();
+    // SAFETY: `ctx` is the pointer R1 returned and is not used after this call.
+    drop(unsafe { Box::from_raw(ctx) });
+}
+
+/// R3: `azro_status_t azro_io_print_value(azro_thread_t* ctx, const azro_value_t* value)`.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `value` points to a box
+/// borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const AzroValue) -> i32 {
+    guarded(ctx, "azro_io_print_value", || {
+        // SAFETY: `value` is borrowed, non-null and aligned for the call.
+        let Some(text) = (unsafe { value.as_ref() }).and_then(|box_| format_box(box_).ok()) else {
+            let kind = unsafe { value.as_ref() }.map_or(0, AzroValue::kind);
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_io_print_value received an invalid box of kind {kind}"
+                )),
+            );
+        };
+        write_stdout(ctx, &text)
+    })
+}
+
+/// R4: `azro_status_t azro_io_write(azro_thread_t* ctx, const uint8_t* data, uint64_t len)`.
+///
+/// # Safety
+///
+/// `data` must stay valid for `len` bytes for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_io_write(ctx: *mut AzroThread, data: *const u8, len: u64) -> i32 {
+    guarded(ctx, "azro_io_write", || {
+        if data.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_io_write received a null pointer")),
+            );
+        }
+        // SAFETY: `data` is borrowed for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+        write_stdout(ctx, bytes)
+    })
+}
+
+/// R5: `azro_status_t azro_num_floor_div_i64(azro_thread_t* ctx, int64_t dividend, int64_t divisor, int64_t* out)`.
+///
+/// # Safety
+///
+/// `out` is a caller-owned 8-byte slot, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_num_floor_div_i64(
+    ctx: *mut AzroThread,
+    dividend: i64,
+    divisor: i64,
+    out: *mut i64,
+) -> i32 {
+    guarded(ctx, "azro_num_floor_div_i64", || {
+        match floor_div_rem_i64(dividend, divisor) {
+            Some((quotient, _)) => {
+                // SAFETY: `out` is the caller's 8-byte slot.
+                unsafe { *out = quotient };
+                err::OK
+            }
+            None => {
+                let code = if divisor == 0 {
+                    err::DIV_BY_ZERO
+                } else {
+                    err::INT_DIV_OVERFLOW
+                };
+                set_error(ctx, code, arithmetic(code))
+            }
+        }
+    })
+}
+
+/// R6: `azro_status_t azro_num_rem_i64(azro_thread_t* ctx, int64_t dividend, int64_t divisor, int64_t* out)`.
+///
+/// # Safety
+///
+/// `out` is a caller-owned 8-byte slot, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_num_rem_i64(
+    ctx: *mut AzroThread,
+    dividend: i64,
+    divisor: i64,
+    out: *mut i64,
+) -> i32 {
+    guarded(ctx, "azro_num_rem_i64", || {
+        match floor_div_rem_i64(dividend, divisor) {
+            Some((_, remainder)) => {
+                // SAFETY: `out` is the caller's 8-byte slot.
+                unsafe { *out = remainder };
+                err::OK
+            }
+            None => {
+                let code = if divisor == 0 {
+                    err::MOD_BY_ZERO
+                } else {
+                    err::INT_MOD_OVERFLOW
+                };
+                set_error(ctx, code, arithmetic(code))
+            }
+        }
+    })
+}
+
+/// R7: `azro_status_t azro_err_raise(azro_thread_t* ctx, int32_t code)`.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_raise(ctx: *mut AzroThread, code: i32) -> i32 {
+    guarded(ctx, "azro_err_raise", || {
+        let max_call_depth = unsafe { (*ctx).max_call_depth };
+        match raised_text(code, max_call_depth) {
+            Some(text) => set_error(ctx, code, text),
+            None => set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("unknown error code {code}")),
+            ),
+        }
+    })
+}
+
+/// R8: `void azro_rt_fail(azro_thread_t* ctx)`; never returns.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state; the process ends before it returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_rt_fail(ctx: *mut AzroThread) {
+    let pending = unsafe { (*ctx).pending_error };
+    let text = if pending == 0 {
+        internal(format_args!("azro_rt_fail called without a pending error"))
+    } else {
+        unsafe { (*ctx).text.clone() }
+    };
+    // This write lies outside the panic handling (4.2): no catch, no macro.
+    write_stderr_line(&format!(
+        "error: {}\n",
+        sanitize_terminal_text(&text, ERROR_TEXT_MAX_CHARS)
+    ));
+    let _ = std::io::stdout().flush();
+    std::process::exit(1);
+}
+
+/// R9: `void azro_rt_exit(azro_thread_t* ctx, int32_t code)`; never returns.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state; the process ends before it returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_rt_exit(ctx: *mut AzroThread, code: i32) {
+    let _ = std::io::stdout().flush();
+    // SAFETY: `ctx` is a live thread state; the process ends before it returns.
+    unsafe { azro_rt_shutdown(ctx) };
+    std::process::exit(code);
+}
+
+/// The body of the program thread (6.5): R1, the generated entry, R8 or R2.
+fn program_thread() -> i32 {
+    // SAFETY: R1 is called once on this thread and R2 ends it on the same
+    // thread.
+    let ctx = unsafe { azro_rt_init(ABI_VERSION_1) };
+    // Nothing unwinds through the generated frame (4.2); the catch is the
+    // guard of the Rust frames that surround the call.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `ctx` is live; the generated entry borrows it.
+        unsafe { azro_program_main(ctx.cast()) };
+    }));
+    // SAFETY: `ctx` stays valid until R2 below, on this thread.
+    unsafe {
+        if outcome.is_err() {
+            set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("panic around azro_program_main")),
+            );
+        }
+        if (*ctx).pending_error != 0 {
+            azro_rt_fail(ctx);
+        }
+        azro_rt_shutdown(ctx);
+    }
+    0
+}
+
+/// The process entry of 4.2 and 6.5: Rust code of the runtime library. The
+/// program runs on a thread with 64 MiB of stack; its status is the status of
+/// the process.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn main(
+    _argc: std::ffi::c_int,
+    _argv: *const *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    // The runtime prints nothing of a panic (4.2): stderr holds only the
+    // line of R8 or of R1.
+    std::panic::set_hook(Box::new(|_| {}));
+    let status = match std::thread::Builder::new()
+        .stack_size(PROGRAM_STACK_BYTES)
+        .spawn(program_thread)
+    {
+        Ok(handle) => match handle.join() {
+            Ok(status) => status,
+            Err(_) => {
+                runtime_fatal(format_args!("the program thread panicked"));
+            }
+        },
+        Err(error) => {
+            runtime_fatal(format_args!("cannot start the program thread: {error}"));
+        }
+    };
+    std::process::exit(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread state on the Rust stack, as the services receive it.
+    fn thread() -> Box<AzroThread> {
+        Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH))
+    }
+
+    #[test]
+    fn thread_layout_matches_section_5_2() {
+        assert_eq!(std::mem::offset_of!(AzroThread, pending_error), 0);
+        assert_eq!(std::mem::offset_of!(AzroThread, reserved), 4);
+        assert_eq!(std::mem::offset_of!(AzroThread, call_depth), 8);
+        assert_eq!(std::mem::offset_of!(AzroThread, max_call_depth), 16);
+        assert!(std::mem::size_of::<AzroThread>() >= 24);
+        assert_eq!(std::mem::align_of::<AzroThread>(), 8);
+    }
+
+    #[test]
+    fn value_kwarg_param_and_descriptor_sizes() {
+        assert_eq!(
+            (
+                std::mem::size_of::<AzroValue>(),
+                std::mem::align_of::<AzroValue>()
+            ),
+            (16, 8)
+        );
+        assert_eq!(std::mem::offset_of!(AzroValue, payload), 8);
+        assert_eq!(
+            (
+                std::mem::size_of::<AzroKwarg>(),
+                std::mem::align_of::<AzroKwarg>()
+            ),
+            (32, 8)
+        );
+        assert_eq!(
+            (
+                std::mem::size_of::<AzroParam>(),
+                std::mem::align_of::<AzroParam>()
+            ),
+            (24, 8)
+        );
+        assert_eq!(
+            (
+                std::mem::size_of::<AzroFnDesc>(),
+                std::mem::align_of::<AzroFnDesc>()
+            ),
+            (48, 8)
+        );
+        assert_eq!(std::mem::offset_of!(AzroFnDesc, entry), 32);
+        assert_eq!(std::mem::offset_of!(AzroFnDesc, env), 40);
+    }
+
+    #[test]
+    fn abi_version_is_1_0() {
+        assert_eq!(ABI_VERSION_1, 65536);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 0));
+        assert_eq!(azro_abi_version_1, 65536);
+        assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
+    }
+
+    #[test]
+    fn program_thread_runs_the_generated_entry_between_r1_and_r2() {
+        // SAFETY: a test-only stand-in for the generated entry: one R3 call.
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn azro_program_main(ctx: *mut c_void) {
+            let value = boxed(kind::INT, 0, 7);
+            // SAFETY: the ctx of 6.5 is live and the box is local.
+            unsafe { azro_io_print_value(ctx.cast(), &value) };
+        }
+        assert_eq!(program_thread(), 0);
+    }
+
+    #[test]
+    fn floor_div_rem_follows_the_interpreter() {
+        assert_eq!(floor_div_rem_i64(10, 3), Some((3, 1)));
+        assert_eq!(floor_div_rem_i64(9, 3), Some((3, 0)));
+        assert_eq!(floor_div_rem_i64(-7, 2), Some((-4, 1)));
+        assert_eq!(floor_div_rem_i64(7, -2), Some((-4, -1)));
+        assert_eq!(floor_div_rem_i64(-7, -2), Some((3, -1)));
+        assert_eq!(floor_div_rem_i64(0, 5), Some((0, 0)));
+        assert_eq!(floor_div_rem_i64(i64::MIN, 1), Some((i64::MIN, 0)));
+        assert_eq!(floor_div_rem_i64(i64::MIN, -1), None);
+        assert_eq!(floor_div_rem_i64(1, 0), None);
+        assert_eq!(floor_div_rem_i64(-1, -1), Some((1, 0)));
+    }
+
+    #[test]
+    fn floor_div_and_rem_services_write_on_ok_and_raise_otherwise() {
+        let mut ctx = thread();
+        let mut out = 0i64;
+        // SAFETY: `ctx` and `out` are live and owned by this test.
+        unsafe {
+            assert_eq!(azro_num_floor_div_i64(&mut *ctx, -7, 2, &mut out), err::OK);
+            assert_eq!(out, -4);
+            assert_eq!(ctx.pending_error, 0);
+            assert_eq!(azro_num_rem_i64(&mut *ctx, -7, 2, &mut out), err::OK);
+            assert_eq!(out, 1);
+
+            out = 0;
+            assert_eq!(
+                azro_num_floor_div_i64(&mut *ctx, 1, 0, &mut out),
+                err::DIV_BY_ZERO
+            );
+            assert_eq!(out, 0, "the slot is written only on AZ_OK");
+            assert_eq!(ctx.pending_error, err::DIV_BY_ZERO);
+            assert_eq!(ctx.text, "arithmetic error: division by zero");
+
+            assert_eq!(
+                azro_num_floor_div_i64(&mut *ctx, i64::MIN, -1, &mut out),
+                err::INT_DIV_OVERFLOW
+            );
+            assert_eq!(ctx.text, "arithmetic error: integer division overflow");
+
+            assert_eq!(
+                azro_num_rem_i64(&mut *ctx, 1, 0, &mut out),
+                err::MOD_BY_ZERO
+            );
+            assert_eq!(ctx.text, "arithmetic error: modulo by zero");
+
+            assert_eq!(
+                azro_num_rem_i64(&mut *ctx, i64::MIN, -1, &mut out),
+                err::INT_MOD_OVERFLOW
+            );
+            assert_eq!(ctx.text, "arithmetic error: integer modulo overflow");
+        }
+    }
+
+    #[test]
+    fn raise_stores_the_text_of_codes_1_to_7_and_refuses_the_others() {
+        let mut ctx = thread();
+        // SAFETY: `ctx` is live and owned by this test.
+        unsafe {
+            for (code, text) in [
+                (err::DIV_BY_ZERO, "arithmetic error: division by zero"),
+                (
+                    err::INT_DIV_OVERFLOW,
+                    "arithmetic error: integer division overflow",
+                ),
+                (err::MOD_BY_ZERO, "arithmetic error: modulo by zero"),
+                (
+                    err::INT_MOD_OVERFLOW,
+                    "arithmetic error: integer modulo overflow",
+                ),
+                (err::STACK_OVERFLOW, "stack overflow: max depth 1000"),
+                (err::INTERNAL, "internal error: raised by generated code"),
+            ] {
+                assert_eq!(azro_err_raise(&mut *ctx, code), code);
+                assert_eq!(ctx.pending_error, code);
+                assert_eq!(ctx.text, text);
+            }
+            for code in [8, 9, 10, 11, 12, 13, 14, 0, -1, 99] {
+                assert_eq!(azro_err_raise(&mut *ctx, code), err::INTERNAL);
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+                assert!(
+                    ctx.text.starts_with("internal error: unknown error code"),
+                    "{}",
+                    ctx.text
+                );
+            }
+        }
+    }
+
+    fn boxed(kind: u8, meta_high: u64, payload: u64) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind) | (meta_high << 8),
+            payload,
+        }
+    }
+
+    #[test]
+    fn print_value_formats_the_slice_0_kinds_like_the_interpreter() {
+        let mut ctx = thread();
+        let samples: [(AzroValue, &str); 12] = [
+            (boxed(kind::INT, 0, 42u64), "42"),
+            (boxed(kind::INT, 0, (-7i64) as u64), "-7"),
+            (boxed(kind::BOOL, 0, 1), "true"),
+            (boxed(kind::BOOL, 0, 0), "false"),
+            (boxed(kind::NONE, 0, 0), "null"),
+            (boxed(kind::FLOAT, 0, 3.0f64.to_bits()), "3.0"),
+            (boxed(kind::FLOAT, 0, (-0.0f64).to_bits()), "-0.0"),
+            (
+                boxed(kind::FLOAT, 0, (0.1f64 + 0.2).to_bits()),
+                "0.30000000000000004",
+            ),
+            (
+                boxed(kind::FLOAT, 0, 1e21f64.to_bits()),
+                "1000000000000000000000.0",
+            ),
+            (boxed(kind::FLOAT, 0, f64::NAN.to_bits()), "nan"),
+            (boxed(kind::FLOAT, 0, f64::NEG_INFINITY.to_bits()), "-inf"),
+            (boxed(kind::INVALID, 0, 0), ""),
+        ];
+        let static_text = b"hi";
+        let str_box = boxed(
+            kind::STR_STATIC,
+            static_text.len() as u64,
+            static_text.as_ptr() as u64,
+        );
+        // SAFETY: `ctx` is live and owned by this test; the boxes are local.
+        unsafe {
+            for (value, _) in &samples[..11] {
+                assert_eq!(azro_io_print_value(&mut *ctx, value), err::OK, "{value:?}");
+                assert_eq!(ctx.pending_error, 0);
+            }
+            assert_eq!(azro_io_print_value(&mut *ctx, &str_box), err::OK);
+            let invalid = samples[11].0;
+            assert_eq!(azro_io_print_value(&mut *ctx, &invalid), err::INTERNAL);
+            assert_eq!(ctx.pending_error, err::INTERNAL);
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_io_print_value received an invalid box of kind 0"
+            );
+            for kind in [6u8, 7, 8, 11, 12, 16, 17, 200] {
+                let reserved = boxed(kind, 0, 0);
+                assert_eq!(azro_io_print_value(&mut *ctx, &reserved), err::INTERNAL);
+            }
+        }
+        assert_eq!(
+            format_box(&boxed(kind::BOOL, 0, 2)),
+            Err("bool box with payload 2".to_owned())
+        );
+    }
+
+    #[test]
+    fn text_of_a_value_follows_prn_3() {
+        assert_eq!(
+            format_box(&boxed(kind::INT, 0, i64::MIN as u64)).ok(),
+            Some(i64::MIN.to_string().into_bytes())
+        );
+        assert_eq!(
+            format_box(&boxed(kind::FLOAT, 0, f64::INFINITY.to_bits())).ok(),
+            Some(b"inf".to_vec())
+        );
+        assert_eq!(
+            format_box(&boxed(kind::FLOAT, 0, 123456789.125f64.to_bits())).ok(),
+            Some(b"123456789.125".to_vec())
+        );
+    }
+
+    #[test]
+    fn write_bytes_reports_output_errors_and_writes_the_text() {
+        let mut ctx = thread();
+        // SAFETY: `ctx` is live; the bytes are static.
+        unsafe {
+            assert_eq!(azro_io_write(&mut *ctx, b"ab".as_ptr(), 2), err::OK);
+            assert_eq!(azro_io_write(&mut *ctx, b"ab".as_ptr(), 0), err::OK);
+            assert_eq!(azro_io_write(&mut *ctx, std::ptr::null(), 1), err::INTERNAL);
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_io_write received a null pointer"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitizer_drops_control_and_direction_marks() {
+        assert_eq!(
+            sanitize_terminal_text("a\u{1b}[31mb\u{202e}", 4096),
+            "a[31mb"
+        );
+        assert_eq!(sanitize_terminal_text("abcdef", 3), "abc");
+        assert_eq!(
+            sanitize_terminal_text("name `y` is not defined\n", 4096),
+            "name `y` is not defined"
+        );
+    }
+}

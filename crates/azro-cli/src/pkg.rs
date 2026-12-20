@@ -2681,9 +2681,10 @@ fn cmd_run(path: &Path) -> Result<(), String> {
         table.to_canonical(&raw)
     };
 
-    if let Ok(module) = azro_parser::parse(&src)
-        && azro_ast::uses_async_await(&module)
-    {
+    // The program is parsed once, here. The error of the lexer or of the parser keeps its own
+    // kind (`lex error` or `parse error`): it is not a run-time error.
+    let module = azro_parser::parse(&src).map_err(|error| error.to_string())?;
+    if azro_ast::uses_async_await(&module) {
         eprintln!(
             "{} async/await is currently sequential — no concurrency.",
             "warning:".yellow().bold()
@@ -2695,16 +2696,10 @@ fn cmd_run(path: &Path) -> Result<(), String> {
         .ok()
         .and_then(|resolved| resolved.parent().map(|parent| parent.to_path_buf()))
         .or_else(|| path.parent().map(|parent| parent.to_path_buf()));
-    let src2 = src.clone();
     let handle = std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || -> Result<(), azro_interpreter::RuntimeError> {
             azro_std::register_all();
-            let module = azro_parser::parse(&src2).map_err(|error| {
-                azro_interpreter::RuntimeError::TypeError {
-                    msg: error.to_string(),
-                }
-            })?;
             let mut interp = Interpreter::new();
             interp.script_dir = script_dir.clone();
             if let Some(directory) = script_dir {
