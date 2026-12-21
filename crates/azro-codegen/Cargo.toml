@@ -13,11 +13,12 @@ description = "LLVM backend boundary of the Azro compiler: Inkwell 0.11.0 with L
 # The feature also builds the LLVM tests; the dev-dependencies below (the
 # runtime and the interpreter) are always available to the test target, and the
 # tests that need them are gated by the feature.
-llvm23-1 = ["dep:inkwell"]
+llvm23-1 = ["dep:inkwell", "dep:azro-opt"]
 
 [dependencies]
 inkwell = { version = "=0.11.0", features = ["llvm23-1"], optional = true }
 azro-ir = { path = "../azro-ir" }
+azro-opt = { path = "../azro-opt", optional = true }
 
 [dev-dependencies]
 azro-interpreter = { path = "../azro-interpreter" }

@@ -16,7 +16,9 @@ use std::path::PathBuf;
 
 pub mod abi;
 #[cfg(feature = "llvm23-1")]
-mod compile;
+pub(crate) mod compile;
+#[cfg(feature = "llvm23-1")]
+pub mod driver;
 pub mod link;
 #[cfg(feature = "llvm23-1")]
 pub mod lower;

@@ -105,6 +105,7 @@ version = "0.1.0"
 dependencies = [
  "azro-interpreter",
  "azro-ir",
+ "azro-opt",
  "inkwell",
 ]
 
@@ -145,6 +146,13 @@ dependencies = [
 [[package]]
 name = "azro-loopnest"
 version = "0.1.0"
+
+[[package]]
+name = "azro-opt"
+version = "0.1.0"
+dependencies = [
+ "azro-ir",
+]
 
 [[package]]
 name = "azro-ownership"

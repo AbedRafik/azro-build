@@ -27,7 +27,7 @@ pub const DEFAULT_PIPELINE: &str = "default<O2>";
 /// Prepares the target: the native target, its triple, a portable target
 /// machine of the requested code-generation level, and the module carrying
 /// the triple and the data layout.
-fn target_machine(
+pub(crate) fn target_machine(
     module: &inkwell::module::Module<'_>,
     level: OptimizationLevel,
 ) -> Result<TargetMachine, CodegenError> {
@@ -60,10 +60,42 @@ fn verify(module: &inkwell::module::Module<'_>, stage: Stage) -> Result<(), Code
     })
 }
 
+/// The native target of the build: its triple and its data layout, read
+/// from a probe module the target machine of [`target_machine`] prepared.
+pub(crate) fn native_target() -> Result<(String, String), CodegenError> {
+    let context = inkwell::context::Context::create();
+    let probe = context.create_module("azro_target_probe");
+    let machine = target_machine(&probe, OptimizationLevel::None)?;
+    drop(machine);
+    let text = probe.print_to_string().to_string();
+    let member = |name: &str| -> Option<String> {
+        text.lines()
+            .find(|line| line.starts_with(name))
+            .map(|line| line[name.len()..].trim().trim_matches('"').to_owned())
+    };
+    let triple = member("target triple = ")
+        .ok_or_else(|| CodegenError::Emit("the target prints no triple".to_owned()))?;
+    let data_layout = member("target datalayout = ")
+        .ok_or_else(|| CodegenError::Emit("the target prints no data layout".to_owned()))?;
+    Ok((triple, data_layout))
+}
+
 /// The compiled slice of one module.
 pub fn compile_slice(
     ir: &azro_ir::Module,
     options: &CompileOptions,
+) -> Result<CompiledSlice, CodegenError> {
+    compile_slice_observed(ir, options, &mut |_, _| {})
+}
+
+/// [`compile_slice`] with an observer: the driver receives the LLVM IR of
+/// the module as lowered (`lowered`), as verified before the pipeline
+/// (`verified-before`), as optimised and verified again (`optimized`), and
+/// the path of the object (`object`).
+pub fn compile_slice_observed(
+    ir: &azro_ir::Module,
+    options: &CompileOptions,
+    observer: &mut dyn FnMut(&str, &str),
 ) -> Result<CompiledSlice, CodegenError> {
     let out_dir: &Path = &options.out_dir;
     if out_dir.to_str().is_none()
@@ -86,8 +118,10 @@ pub fn compile_slice(
         Optimization::None => OptimizationLevel::None,
     };
     let machine = target_machine(&module, level)?;
+    observer("lowered", &module.print_to_string().to_string());
     // Structural verification before anything is optimised or emitted.
     verify(&module, Stage::BeforeOptimization)?;
+    observer("verified-before", &module.print_to_string().to_string());
     // The output directory appears with the first file written: a module the
     // lowering or the LLVM verifier refuses leaves nothing behind.
     std::fs::create_dir_all(out_dir)
@@ -108,6 +142,7 @@ pub fn compile_slice(
         verify(&module, Stage::AfterOptimization)?;
     }
     let ir_after = module.print_to_string().to_string();
+    observer("optimized", &ir_after);
     module.print_to_file(&ir_after_path).map_err(|message| {
         CodegenError::Emit(format!(
             "{}: {}",
@@ -124,6 +159,7 @@ pub fn compile_slice(
                 message.to_string()
             ))
         })?;
+    observer("object", &object_path.display().to_string());
     let (major, minor, patch) = inkwell::support::get_llvm_version();
     Ok(CompiledSlice {
         ir_before_path,

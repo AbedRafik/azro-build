@@ -1,0 +1,12 @@
+[package]
+name = "azro-opt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Verified Optimization Layer of the Azro compiler: snapshots, the fail-closed gate, the independent checker and the evidence records of Typed IR transactions."
+
+[dependencies]
+azro-ir = { path = "../azro-ir" }
