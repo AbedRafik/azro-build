@@ -42,14 +42,29 @@ fn run(program: &Path) -> std::io::Result<std::process::Output> {
         .output()
 }
 
+/// The stack of the thread the live interpreter runs on: the 64 MiB that
+/// `azroc run` gives the interpreter thread (RET-8). A libtest thread has
+/// 2 MiB by default, and at recursion depth 200 the interpreter overflows
+/// 8 MiB and succeeds on 16 MiB, so `fn_recursion_depth_200` aborted the
+/// test thread while the same program passes through `azroc run`.
+const INTERPRETER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
 /// The live interpreter's error on `source`: the text `azroc run` prints
-/// after `error:`, or `None` when the program succeeds.
+/// after `error:`, or `None` when the program succeeds. The interpreter runs
+/// on a thread of the stack the CLI gives it; only the error text leaves the
+/// thread.
 fn interpreter_error(source: &str) -> Option<String> {
-    match azro_interpreter::run(source) {
-        Err(ProgramError::Runtime(error)) => Some(error.to_string()),
-        Err(ProgramError::Syntax(error)) => Some(format!("type error: {error}")),
-        Ok(_) => None,
-    }
+    let source = source.to_owned();
+    std::thread::Builder::new()
+        .stack_size(INTERPRETER_STACK_BYTES)
+        .spawn(move || match azro_interpreter::run(&source) {
+            Err(ProgramError::Runtime(error)) => Some(error.to_string()),
+            Err(ProgramError::Syntax(error)) => Some(format!("type error: {error}")),
+            Ok(_) => None,
+        })
+        .expect("the interpreter thread")
+        .join()
+        .expect("the interpreter does not panic")
 }
 
 #[test]
@@ -100,8 +115,9 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
 
         // The interpreter's expectation: the corpus files, or RET-6 for the
         // program without a corpus case. The live interpreter runs the same
-        // source in this process, except the stack overflow, which needs the
-        // 64 MiB thread `azroc run` gives the interpreter (RET-8).
+        // source in this process, on the 64 MiB thread `azroc run` gives it
+        // (RET-8); the stack overflow alone is not run live, since its
+        // expected error is the recorded RET-6 text.
         let (expected_stdout, expected_error, live_error) = if name == "stack_overflow" {
             (Vec::new(), Some(STACK_OVERFLOW_ERROR.to_owned()), None)
         } else {
@@ -140,19 +156,30 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
                 "expected success (status 0), got status {status:?}, stderr {stderr:?}, interpreter error {live:?}"
             )),
             (Some(text), live) => {
-                let line = format!("error: {text}");
                 if status != Some(1) {
                     mismatches.push(format!("expected exit status 1, got {status:?}"));
                 }
-                if !stderr.contains(&line) {
-                    mismatches.push(format!("stderr {stderr:?} does not contain {line:?}"));
+                // The rule of the corpus (`compat_corpus.rs` of `azro-cli`):
+                // the standard error contains the text of the `.status` file,
+                // which leaves out the kind of the diagnostic (`arithmetic
+                // error: integer division overflow`).
+                if !stderr.contains(text) {
+                    mismatches.push(format!("stderr {stderr:?} does not contain {text:?}"));
                 }
-                if let Some(live) = live
-                    && live != text
-                {
-                    mismatches.push(format!(
-                        "the corpus records {text:?}, the live interpreter raises {live:?}"
-                    ));
+                if let Some(live) = live {
+                    // `azroc run` prints `error: ` and the error of the
+                    // interpreter; the compiled program prints the same line.
+                    let line = format!("error: {live}");
+                    if !stderr.contains(&line) {
+                        mismatches.push(format!(
+                            "stderr {stderr:?} does not contain {line:?}"
+                        ));
+                    }
+                    if !live.contains(text) {
+                        mismatches.push(format!(
+                            "the corpus records {text:?}, the live interpreter raises {live:?}"
+                        ));
+                    }
                 }
             }
         }
