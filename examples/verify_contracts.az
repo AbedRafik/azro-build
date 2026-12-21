@@ -1,0 +1,38 @@
+# verify_contracts.az — the optional verification of a file
+
+# This file is a verified file: it carries the `@verify` directive. A file that
+# carries no directive is a verified file too when at least one of its
+# functions has a `requires` or an `ensures` clause. In both cases the
+# verification covers every function of this file, and no function of another
+# file.
+#
+# Status: the pipeline is wired. `azroc verify examples/verify_contracts.az`
+# checks this file under the profile `contracts` (here: the two clauses of
+# `clamp`), prints one line per finding, then PASS. `azroc check` refuses an
+# artifact of a verified file whose obligations are not all proved. The
+# directive and the clauses change nothing at run time: this program runs
+# exactly like a program without contracts.
+
+@verify contracts
+
+# `requires` states what every caller must hold; `ensures` states what holds
+# at every return. `result` is the return value of the function.
+fn clamp(x: int, lo: int, hi: int) -> int
+    requires lo <= hi
+    ensures lo <= result and result <= hi
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    x
+
+# `average` carries no clause. It is in the scope of the verification anyway,
+# because the scope is the whole file, not the function that carries a clause.
+# It uses `//`, the integer division: `/` is the true division (`7 / 2` is
+# `3.5`), outside the fragment that the verifier translates.
+fn average(a: int, b: int) -> int
+    (a + b) // 2
+
+? clamp(150, 0, 100)
+? clamp(-5, 0, 100)
+? average(3, 4)
