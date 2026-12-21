@@ -1,17 +1,21 @@
 # verify_contracts.az — the optional verification of a file
 
-# This file is a verified file: it carries the `@verify` directive. A file that
-# carries no directive is a verified file too when at least one of its
-# functions has a `requires` or an `ensures` clause. In both cases the
-# verification covers every function of this file, and no function of another
-# file.
+# This file is a verified file: it carries the `@verify` directive, which is
+# the first node of the file and lists the profiles in force (here, the
+# contracts). A `requires` or `ensures` clause requires the directive: without
+# it, `azroc run`, `check` and `verify` report the error E-VFY-DIRECTIVE. A
+# file is a verified file without the directive only when one of its functions
+# carries an `unsafe contract(...)` clause; it is then verified with the
+# profile `all`. In every case the verification covers every function of this
+# file, and no function of another file.
 #
 # Status: the pipeline is wired. `azroc verify examples/verify_contracts.az`
 # checks this file under the profile `contracts` (here: the two clauses of
-# `clamp`), prints one line per finding, then PASS. `azroc check` refuses an
-# artifact of a verified file whose obligations are not all proved. The
-# directive and the clauses change nothing at run time: this program runs
-# exactly like a program without contracts.
+# `clamp`), prints one line per finding, then PASS. `azroc run` verifies the
+# file the same way before it executes it, and refuses to execute it when an
+# obligation is not proved; `azroc check` refuses the artifact of such a file.
+# The directive and the clauses change nothing at run time: once verified,
+# this program runs exactly like a program without contracts.
 
 @verify contracts
 

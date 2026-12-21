@@ -23,7 +23,7 @@ use azro_verify_kernel::{Expr, Prop};
 use crate::contract::{self, Arg, Clause, Contract, Elaborated, Env};
 use crate::edition::Edition;
 use crate::ordinary::{self, DEFAULT_PATH_STEPS, DEFAULT_STEPS, OrdinaryOptions};
-use crate::paths::{self, BoolSym, CallSite, Path, Summary, Sym};
+use crate::paths::{self, AtReturn, BoolSym, CallSite, Path, Summary, Sym};
 use crate::synth::{Proof, Prover, Witness, witness};
 use crate::vocabulary::{Diagnostic, Evidence, Finding, Limit, Outcome, Property};
 
@@ -78,6 +78,21 @@ impl Profile {
     }
 }
 
+/// What the translation of a verified file states about the parameters of
+/// a function (decisions D0024 and D0025). A function given without these
+/// facts (hand-written Typed IR) has named parameters that keep the value
+/// they have at the entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParameterFacts {
+    /// The name of every parameter, in the order of the parameters.
+    pub names: Vec<String>,
+    /// The indexes of the parameters without annotation: they carry the
+    /// implicit precondition that the argument is an integer.
+    pub implicit: Vec<usize>,
+    /// The final values of the parameters at the returns of the body.
+    pub at_return: AtReturn,
+}
+
 /// A function of a verified file.
 pub struct FunctionInput<'a> {
     /// The function.
@@ -87,6 +102,8 @@ pub struct FunctionInput<'a> {
     /// Its body of ownership facts, when the profile needs the `memory` or
     /// the `init` property.
     pub ownership: Option<&'a Body>,
+    /// What the translation states about its parameters.
+    pub parameters: ParameterFacts,
 }
 
 impl<'a> FunctionInput<'a> {
@@ -96,7 +113,15 @@ impl<'a> FunctionInput<'a> {
             function,
             contract,
             ownership: None,
+            parameters: ParameterFacts::default(),
         }
+    }
+
+    /// The same function, with what the translation states about its
+    /// parameters ([`ParameterFacts`]).
+    pub fn with_parameters(mut self, facts: ParameterFacts) -> Self {
+        self.parameters = facts;
+        self
     }
 
     /// The same function, with its body of ownership facts.
@@ -301,13 +326,19 @@ fn verify_contracts(
                 .to_owned(),
         ));
     }
-    let summary = paths::summarize(function, &requires, prover, file.options.path_steps);
+    let summary = paths::summarize_with(
+        function,
+        &requires,
+        prover,
+        file.options.path_steps,
+        &input.parameters.at_return,
+    );
     for clause in &input.contract.ensures {
         findings.push(Finding::new(
             &name,
             Property::Contracts,
             Some(clause.position),
-            verify_ensures(clause, &types, &summary, prover),
+            verify_ensures(clause, &input.parameters.names, &types, &summary, prover),
         ));
     }
     for call in &summary.calls {
@@ -318,6 +349,7 @@ fn verify_contracts(
 /// Decides an `ensures` clause: PROVEN when it holds on every normal exit.
 fn verify_ensures(
     clause: &Clause,
+    names: &[String],
     types: &[IrType],
     summary: &Summary,
     prover: &mut Prover,
@@ -356,19 +388,27 @@ fn verify_ensures(
     }
     let mut evidence = Vec::new();
     for exit in &summary.exits {
-        let elaborated = match &exit.value {
-            Sym::Int(result) => contract::elaborate(&clause.expr, &Env::ensures(types, result)),
-            Sym::Bool(_) => contract::elaborate(
-                &clause.expr,
-                &Env::ensures_absent(
-                    types,
-                    "a boolean result: only an integer result is in the fragment",
-                ),
-            ),
-            Sym::Tainted(why) => {
-                contract::elaborate(&clause.expr, &Env::ensures_absent(types, why))
+        // A parameter names its final value at this exit (D0024).
+        let at_return: Vec<Arg> = exit.parameters.iter().map(argument).collect();
+        for (index, arg) in at_return.iter().enumerate() {
+            if let Arg::Unknown(why) = arg
+                && contract::mentions(&clause.expr, index)
+            {
+                return Outcome::Unknown {
+                    limit: parameter_limit(names, index, why),
+                };
             }
+        }
+        let env = match &exit.value {
+            Sym::Int(result) => Env::ensures(types, result).at_return(&at_return),
+            Sym::Bool(_) => Env::ensures_absent(
+                types,
+                "a boolean result: only an integer result is in the fragment",
+            )
+            .at_return(&at_return),
+            Sym::Tainted(why) => Env::ensures_absent(types, why).at_return(&at_return),
         };
+        let elaborated = contract::elaborate(&clause.expr, &env);
         let goal = match elaborated {
             Elaborated::Prop(goal) => goal,
             Elaborated::Unsupported(why) => {
@@ -440,6 +480,42 @@ fn verify_call_site(
             Sym::Bool(BoolSym::Tainted(why)) | Sym::Tainted(why) => Arg::Unknown(why.clone()),
         })
         .collect();
+    // A parameter without annotation carries the implicit precondition that
+    // its argument is an integer (D0025): it is checked here, at the call.
+    for &index in &callee.parameters.implicit {
+        let name = parameter_name(&callee.parameters.names, index);
+        let outcome = match args.get(index) {
+            Some(Arg::Int(_)) => Outcome::Proven {
+                evidence: Evidence::Analysis {
+                    analysis: "path summary (azro-analysis)",
+                    detail: format!(
+                        "the argument of the parameter {name} is translated as an integer value: its implicit precondition that it is an integer holds"
+                    ),
+                },
+            },
+            Some(Arg::Bool(_)) => Outcome::Unknown {
+                limit: Limit::Unsupported(format!(
+                    "the argument of the parameter {name} is a boolean, not an integer"
+                )),
+            },
+            Some(Arg::Unknown(why)) => Outcome::Unknown {
+                limit: Limit::Unsupported(format!(
+                    "the argument of the parameter {name} is not an integer value: {why}"
+                )),
+            },
+            None => Outcome::Unknown {
+                limit: Limit::IllFormed(format!(
+                    "the call passes no argument for the parameter {name}"
+                )),
+            },
+        };
+        findings.push(Finding::new(
+            caller,
+            Property::Contracts,
+            Some(call.position),
+            outcome,
+        ));
+    }
     for clause in &callee.contract.requires {
         let outcome = match contract::elaborate(&clause.expr, &Env::call_site(&types, &args)) {
             Elaborated::Prop(goal) => match decide(&goal, &call.path, &types, prover) {
@@ -464,6 +540,33 @@ fn verify_call_site(
             Some(call.position),
             outcome,
         ));
+    }
+}
+
+/// The symbolic value of a parameter at a return, as an argument.
+fn argument(value: &Sym) -> Arg {
+    match value {
+        Sym::Int(e) => Arg::Int(e.clone()),
+        Sym::Bool(_) => Arg::Unknown("a boolean value".to_owned()),
+        Sym::Tainted(why) => Arg::Unknown(why.clone()),
+    }
+}
+
+/// The name of the parameter of index `index`, as a message prints it.
+fn parameter_name(names: &[String], index: usize) -> String {
+    match names.get(index) {
+        Some(name) => format!("`{name}`"),
+        None => format!("of index {index}"),
+    }
+}
+
+/// The limit of a clause that speaks of a parameter whose final value is
+/// outside the fragment: it names the parameter and the construct.
+fn parameter_limit(names: &[String], index: usize, why: &str) -> Limit {
+    let name = parameter_name(names, index);
+    match paths::taint_limit(why) {
+        limit @ (Limit::AbsentInvariant(_) | Limit::Nonlinear) => limit,
+        _ => Limit::Unsupported(format!("the final value of the parameter {name}: {why}")),
     }
 }
 

@@ -74,30 +74,38 @@ pub struct MemExplicitBlock {
     pub span: Span,
 }
 
-/// The verification of a file (card AZ-0097): the answer of
-/// `Module::verification`.
+/// The verification of a file (card AZ-0097; the activation follows D0023):
+/// the answer of `Module::verification`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileVerification {
     /// True when the file is a verified file: it carries the `@verify`
-    /// directive, or at least one of its functions carries a `requires` or an
-    /// `ensures` clause.
+    /// directive, or at least one of its functions carries an `unsafe
+    /// contract(...)` clause. A `requires` or `ensures` clause does not make a
+    /// file a verified file: the clause requires the directive (D0023), and
+    /// `Module::clause_without_directive` reports the clause of a file that
+    /// carries none.
     pub is_verified: bool,
     /// The profiles in force, in the order written: those of the directive, or
-    /// the default `VerifyProfile::DEFAULT` when a clause activates the file.
-    /// Empty in a file that is not verified.
+    /// `VerifyProfile::DEFAULT` when an `unsafe contract` clause activates a
+    /// file that carries no directive. Empty in a file that is not verified.
     pub profiles: Vec<VerifyProfile>,
     /// What activates the file: the directive, or the first function of the
-    /// file that carries a `requires` or an `ensures` clause. `None` in a file
+    /// file that carries an `unsafe contract(...)` clause. `None` in a file
     /// that is not verified.
     pub cause: Option<VerificationCause>,
 }
 
-/// What makes a file a verified file (card AZ-0097).
+/// What makes a file a verified file (card AZ-0097), and what
+/// `Module::clause_without_directive` reports.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VerificationCause {
     /// The `@verify` directive of the file; the span is the directive's own.
     Directive(Span),
-    /// A function of the file carries a `requires` or an `ensures` clause.
+    /// A `requires` or `ensures` clause of a function of the file. Since
+    /// D0023 such a clause does not make the file a verified file: the
+    /// directive does, and the clause requires it. `Module::verification`
+    /// never returns this variant; `Module::clause_without_directive` returns
+    /// it for the first such clause of a file that carries no directive.
     Contract {
         /// The name of the first such function of the file, in source order.
         fn_name: String,
@@ -105,6 +113,17 @@ pub enum VerificationCause {
         fn_span: Span,
         /// The first such clause of that function: `Requires` or `Ensures`.
         clause: ContractKind,
+        /// The span of that clause.
+        clause_span: Span,
+    },
+    /// A function of the file carries an `unsafe contract(...)` clause, in a
+    /// file that carries no directive (D0023). The file is then a verified
+    /// file with the profile `VerifyProfile::DEFAULT`.
+    UnsafeContract {
+        /// The name of the first such function of the file, in source order.
+        fn_name: String,
+        /// The span of the definition of that function.
+        fn_span: Span,
         /// The span of that clause.
         clause_span: Span,
     },
@@ -119,20 +138,21 @@ pub struct ScopedFn<'a> {
 }
 
 impl VerifyProfile {
-    /// The profile in force in a file that a contract clause activates and
-    /// that carries no `@verify` directive (card AZ-0097). PROPOSED: the owner
-    /// decides whether the default profile is `all`.
+    /// The profile in force in a file that an `unsafe contract(...)` clause
+    /// activates and that carries no `@verify` directive (D0023).
     pub const DEFAULT: Self = Self::All;
 }
 
 impl Module {
     /// The verification of the file (card AZ-0097), computed from the file
-    /// alone. The file is verified when it carries the `@verify` directive or
-    /// when at least one of its functions carries a `requires` or an `ensures`
-    /// clause; the verification then covers every function of the file
-    /// (`Module::functions`) and no function of another file. `mem explicit`
-    /// never activates the file, and neither does an `unsafe contract(...)`
-    /// clause alone.
+    /// alone. The file is verified when it carries the `@verify` directive,
+    /// with the profiles of the directive, or when at least one of its
+    /// functions carries an `unsafe contract(...)` clause, with the profile
+    /// `VerifyProfile::DEFAULT` (D0023). A `requires` or `ensures` clause does
+    /// not activate the file: see `Module::clause_without_directive`. The
+    /// verification covers every function of the file (`Module::functions`)
+    /// and no function of another file. `mem explicit` never activates the
+    /// file.
     pub fn verification(&self) -> FileVerification {
         if let Some(directive) = &self.verify {
             return FileVerification {
@@ -147,17 +167,18 @@ impl Module {
             };
         }
         for function in self.functions() {
-            let clause = function.def.contracts.iter().find(|clause| {
-                matches!(clause.kind, ContractKind::Requires | ContractKind::Ensures)
-            });
+            let clause = function
+                .def
+                .contracts
+                .iter()
+                .find(|clause| clause.kind == ContractKind::UnsafeContract);
             if let Some(clause) = clause {
                 return FileVerification {
                     is_verified: true,
                     profiles: vec![VerifyProfile::DEFAULT],
-                    cause: Some(VerificationCause::Contract {
+                    cause: Some(VerificationCause::UnsafeContract {
                         fn_name: function.def.name.clone(),
                         fn_span: function.span,
-                        clause: clause.kind,
                         clause_span: clause.span,
                     }),
                 };
@@ -168,6 +189,33 @@ impl Module {
             profiles: Vec::new(),
             cause: None,
         }
+    }
+
+    /// The first `requires` or `ensures` clause of a file that carries no
+    /// `@verify` directive (D0023): such a clause is the error
+    /// `E-VFY-DIRECTIVE`, because the directive is what applies the
+    /// verification to the entire file. The functions are visited in source
+    /// order and, in a function, the clauses; the result names the function
+    /// and the clause. `None` in a file that carries the directive, whatever
+    /// clauses its functions carry, and in a file that carries no such clause.
+    pub fn clause_without_directive(&self) -> Option<VerificationCause> {
+        if self.verify.is_some() {
+            return None;
+        }
+        for function in self.functions() {
+            let clause = function.def.contracts.iter().find(|clause| {
+                matches!(clause.kind, ContractKind::Requires | ContractKind::Ensures)
+            });
+            if let Some(clause) = clause {
+                return Some(VerificationCause::Contract {
+                    fn_name: function.def.name.clone(),
+                    fn_span: function.span,
+                    clause: clause.kind,
+                    clause_span: clause.span,
+                });
+            }
+        }
+        None
     }
 
     /// Every function definition of the file in source order: the functions

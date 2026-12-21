@@ -125,11 +125,91 @@ fn read_source_with_profile(path: &Path) -> Result<String, String> {
     }
 }
 
+/// Parses a file for `run`, `check` and `verify`, and reports the error
+/// E-VFY-DIRECTIVE (decision D0023): a `requires` or `ensures` clause of a
+/// file that carries no `@verify` directive. The directive is what applies
+/// the verification to the entire file, so the clause requires it. `lex` and
+/// `ast` do not come here: they show such a file.
+fn parse_for_verification(src: &str, path: &Path) -> Result<azro_ast::Module, String> {
+    let module = azro_parser::parse(src).map_err(|error| error.to_string())?;
+    let Some(azro_ast::VerificationCause::Contract {
+        fn_name,
+        clause,
+        clause_span,
+        ..
+    }) = module.clause_without_directive()
+    else {
+        return Ok(module);
+    };
+    let (article, clause) = match clause {
+        azro_ast::ContractKind::Requires => ("a", "requires"),
+        azro_ast::ContractKind::Ensures => ("an", "ensures"),
+        // The query reports a `requires` or an `ensures` clause only.
+        azro_ast::ContractKind::UnsafeContract => ("an", "unsafe contract"),
+    };
+    Err(format!(
+        "{}:{}: E-VFY-DIRECTIVE: the function `{}` carries {} `{}` clause and the file carries no `@verify` directive: a contract clause requires the directive `@verify`, written as the first node of the file",
+        path.display(),
+        position(src, clause_span.start),
+        fn_name,
+        article,
+        clause
+    ))
+}
+
+/// The position of the byte `offset` of a source text, as the diagnostics of
+/// the verification print it: `line:column`, both numbered from 1, the column
+/// counted in characters.
+fn position(src: &str, offset: usize) -> String {
+    let offset = offset.min(src.len());
+    let before = &src[..offset];
+    let line = before.matches('\n').count() + 1;
+    let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+    format!("{line}:{column}")
+}
+
+/// Whether the verification refuses a verified file (decisions D0022 and
+/// D0026): a required obligation is not PROVEN, or the translation reports a
+/// construct outside the verified fragment. A translation diagnostic refuses
+/// the file by itself, even when every translated obligation is PROVEN.
+/// `run`, `check` and `verify` agree on this answer.
+fn refused(report: &azro_verify_pipeline::FileReport) -> bool {
+    report.is_verified() && (!report.artifact_permitted || !report.diagnostics.is_empty())
+}
+
+/// The error of `run` and `check` on a verified file that the verification
+/// refuses. `consequence` ends the message: what the command refuses. The
+/// report of the pipeline is printed before it.
+fn refusal(path: &Path, report: &azro_verify_pipeline::FileReport, consequence: &str) -> String {
+    let reason = if report.diagnostics.is_empty() {
+        "a required obligation is not proved"
+    } else {
+        "a required obligation is not proved or the translation reports a construct outside the verified fragment"
+    };
+    format!(
+        "{}: a verified file that the verification refuses ({}); {}",
+        path.display(),
+        reason,
+        consequence
+    )
+}
+
 fn cmd_run(path: &Path) -> Result<(), String> {
     let src = read_source_with_profile(path)?;
     // The program is parsed once, here. The error of the lexer or of the parser keeps its own
     // kind (`lex error` or `parse error`), as with `azroc check`: it is not a run-time error.
-    let module = azro_parser::parse(&src).map_err(|error| error.to_string())?;
+    let module = parse_for_verification(&src, path)?;
+    // A verified file is verified before it runs (decision D0022): `run` and
+    // `check` agree on it. An ordinary file receives no obligation and runs as
+    // before. The report goes to the error stream: the output stream is the
+    // program's.
+    let report = verify_parsed(&module, &src);
+    if refused(&report) {
+        for line in report.describe() {
+            eprintln!("{line}");
+        }
+        return Err(refusal(path, &report, "the file is not executed"));
+    }
     if azro_ast::uses_async_await(&module) {
         eprintln!(
             "{} async/await is currently sequential — no concurrency.",
@@ -178,18 +258,16 @@ fn verify_parsed(module: &azro_ast::Module, src: &str) -> azro_verify_pipeline::
 
 fn cmd_check(path: &Path) -> Result<(), String> {
     let src = read_source_with_profile(path)?;
-    let module = azro_parser::parse(&src).map_err(|e| format!("{e}"))?;
+    let module = parse_for_verification(&src, path)?;
     // An ordinary file is untouched. A verified file must permit an artifact:
-    // an obligation that fails or stays unknown fails its check.
+    // an obligation that fails or stays unknown, or a translation diagnostic
+    // (decision D0026), fails its check, as it refuses its execution by `run`.
     let report = verify_parsed(&module, &src);
-    if report.is_verified() && !report.artifact_permitted {
+    if refused(&report) {
         for line in report.describe() {
             println!("{line}");
         }
-        return Err(format!(
-            "{}: a verified file whose obligations are not all proved; no artifact is permitted",
-            path.display()
-        ));
+        return Err(refusal(path, &report, "no artifact is permitted"));
     }
     println!("{} {}", "OK".green().bold(), path.display());
     Ok(())
@@ -197,10 +275,12 @@ fn cmd_check(path: &Path) -> Result<(), String> {
 
 /// `azroc verify <file>`: the verdict of a file. An ordinary file carries no
 /// obligation (exit 0). A verified file prints one line per translation
-/// diagnostic and per finding, then `PASS` (exit 0) or `FAIL` (exit 1).
+/// diagnostic and per finding, then `PASS` (exit 0) or `FAIL` (exit 1). A file
+/// that carries a contract clause without the directive is the error
+/// E-VFY-DIRECTIVE (exit 1).
 fn cmd_verify(path: &Path) -> Result<(), String> {
     let src = read_source_with_profile(path)?;
-    let module = azro_parser::parse(&src).map_err(|e| format!("{e}"))?;
+    let module = parse_for_verification(&src, path)?;
     let report = verify_parsed(&module, &src);
     if !report.is_verified() {
         println!(
@@ -213,7 +293,7 @@ fn cmd_verify(path: &Path) -> Result<(), String> {
     for line in report.describe() {
         println!("{line}");
     }
-    if report.artifact_permitted {
+    if !refused(&report) {
         println!("{}", "PASS".green().bold());
         return Ok(());
     }

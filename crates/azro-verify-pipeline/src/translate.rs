@@ -1,8 +1,12 @@
 //! The translation of a function of a verified file into the Typed IR and
 //! the ownership facts of the fragment that `azro-analysis` decides.
 //!
-//! The fragment: parameters annotated `int`, without a default value and
-//! never assigned; `let` and the assignment of an integer to a local; `if`
+//! The fragment: parameters annotated `int`, or without annotation (decision
+//! D0025: the body then treats the parameter as an integer and every call of
+//! the file checks that the argument is one), without a default value; `let`
+//! and the assignment of an integer to a local or to a parameter (decision
+//! D0024: a parameter names its value at the exit in an `ensures` clause);
+//! `if`
 //! with and without `else`, and `elif`; `return` with a value in a function
 //! that has an `ensures` clause; a call of a function by its name, with one
 //! argument per parameter when the function is in the file; the integer
@@ -17,7 +21,7 @@
 //! implicit return.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use azro_ast::{
     AssignTarget, BinOp, ContractKind, Expr, ExprKind, FnDef, Span, Stmt, StmtKind, TypeExpr,
@@ -36,11 +40,16 @@ use crate::lines::Lines;
 pub struct Translated {
     pub function: Function,
     pub ownership: Body,
+    /// For every block that returns, by its index in `function.blocks`, the
+    /// IR value of every parameter at that return, in the order of the
+    /// parameters (decision D0024).
+    pub at_return: BTreeMap<usize, Vec<ValueId>>,
 }
 
 /// Checks the signature of `def` and returns its parameters of the IR: every
-/// parameter is annotated `int` and has no default value, and the return
-/// type is `int` or absent.
+/// parameter is annotated `int` or has no annotation (decision D0025), has
+/// no default value, and the return type is `int` or absent. A parameter
+/// annotated with another type takes the function out of the fragment.
 pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
     let returns_int = match &def.return_ty {
         None => true,
@@ -53,11 +62,15 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
     def.params
         .iter()
         .map(|param| {
-            let typed = matches!(&param.ty, Some(TypeExpr::Name(name)) if name == "int");
+            let typed = match &param.ty {
+                None => true,
+                Some(TypeExpr::Name(name)) => name == "int",
+                Some(_) => false,
+            };
             if !typed {
                 return Err(Outside::new(
                     &format!(
-                        "the parameter `{}`, which is not annotated `int`",
+                        "the parameter `{}`, which is annotated with a type other than `int`",
                         param.name
                     ),
                     span,
@@ -74,6 +87,18 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                 ty: Type::Int,
             })
         })
+        .collect()
+}
+
+/// The indexes of the parameters of `def` without annotation (decision
+/// D0025): they carry the implicit precondition that the argument is an
+/// integer.
+pub fn implicit_parameters(def: &FnDef) -> Vec<usize> {
+    def.params
+        .iter()
+        .enumerate()
+        .filter(|(_, param)| param.ty.is_none())
+        .map(|(index, _)| index)
         .collect()
 }
 
@@ -133,11 +158,13 @@ pub fn translate_function(
             ));
         }
         let loc = lines.loc(span.end);
+        builder.record_return();
         builder.terminate(Terminator::Ret { value: None, loc });
         script.return_(None, lines.position(span.end));
     }
     let returned_value = builder.returned_value;
     let returned_call = builder.returned_call;
+    let at_return = std::mem::take(&mut builder.at_return);
     let function = builder.finish(def, params);
     let result = match (&def.return_ty, returned_value, returned_call) {
         (Some(_), _, _) => Type::Int,
@@ -150,6 +177,7 @@ pub fn translate_function(
     Ok(Translated {
         function,
         ownership,
+        at_return,
     })
 }
 
@@ -265,8 +293,11 @@ struct Builder<'a> {
     returned_value: bool,
     returned_call: bool,
     dead: bool,
-    /// The names of the parameters: a parameter is never assigned.
+    /// The names of the parameters, in order: a `let` never shadows one.
     parameters: Vec<String>,
+    /// The final value of every parameter at each return (decision D0024),
+    /// by the index of the block that returns.
+    at_return: BTreeMap<usize, Vec<ValueId>>,
     /// Whether the function has an `ensures` clause: it must return a value
     /// on every path.
     result_required: bool,
@@ -303,6 +334,7 @@ impl<'a> Builder<'a> {
             returned_call: false,
             dead: false,
             parameters: def.params.iter().map(|param| param.name.clone()).collect(),
+            at_return: BTreeMap::new(),
             result_required: def
                 .contracts
                 .iter()
@@ -372,6 +404,19 @@ impl<'a> Builder<'a> {
             instrs: pending.instrs,
             term,
         });
+    }
+
+    /// Records the final value of every parameter at the return that ends
+    /// the open block (decision D0024). The value of a parameter is the
+    /// value its name has here, as for a local.
+    fn record_return(&mut self) {
+        let block = self.blocks.len();
+        let values = self
+            .parameters
+            .iter()
+            .map(|name| self.env[name].clone())
+            .collect();
+        self.at_return.insert(block, values);
     }
 
     /// Ends the open block with `term`; the next statements go to a block no
@@ -458,14 +503,8 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
-                // The value of a parameter named in `ensures` is its value at
-                // the entry only when nothing assigns it.
-                if self.is_parameter(name) {
-                    return Err(Outside::new(
-                        &format!("an assignment to the parameter `{name}`"),
-                        span,
-                    ));
-                }
+                // A parameter is assigned as a local is (decision D0024):
+                // its name then names the new value on the paths that follow.
                 if let ExprKind::Name(source) = &value.node {
                     let source_value = self.name(source, value.span, script)?;
                     self.env.insert(name.clone(), source_value);
@@ -486,12 +525,6 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 };
-                if self.is_parameter(target) {
-                    return Err(Outside::new(
-                        &format!("an augmented assignment to the parameter `{target}`"),
-                        span,
-                    ));
-                }
                 script.read(target, at);
                 let rhs = self.expr(value, script)?;
                 let result = self.binary(*op, current, rhs, span)?;
@@ -553,6 +586,7 @@ impl<'a> Builder<'a> {
                 ..
             })
         );
+        self.record_return();
         self.terminate(Terminator::Ret {
             value,
             loc: self.lines.loc(span.start),

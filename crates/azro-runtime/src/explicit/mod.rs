@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | `rooted<T>` handle registration and removal | [`rooted`] | the slot is a root the collector scans (M1); a write into it is a barrier; removal is deterministic |
 //! | explicit block allocation and release | [`block`] with [`layout`] | never the MMTk heap; a block is not a traced object |
-//! | arena creation and teardown | [`arena`] | the teardown with a live borrow is refused, by construction |
+//! | arena creation and teardown | [`arena`]: [`arena::Arena`] and [`arena::LocalArena`] | two arenas and one allocation (decision D0027); the teardown with a live borrow is refused, by construction |
 //! | error status | [`status`] | a failed service returns a status; nothing unwinds |
 //! | thread transfer and scoped sharing | [`thread`] | a transfer is a move; a scoped share ends before the scope returns |
 //! | handle categories | [`handles`] | owner, retain and release, borrow scope, transfer, sharing, pinning, thread affinity, shutdown |

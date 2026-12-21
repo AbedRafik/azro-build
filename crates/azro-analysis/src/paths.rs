@@ -29,7 +29,7 @@
 //!   taken: such a path is counted as undetermined
 //!   ([`Path::undetermined`]) and cannot establish a violation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use azro_ir::{
     BinaryOp, FnName, Function, Instruction, Op, SourceLoc, Terminator, Type as IrType, UnaryOp,
@@ -202,8 +202,27 @@ pub struct Exit {
     pub block: usize,
     /// The returned value.
     pub value: Sym,
+    /// The final value of every parameter of the function, in the order of
+    /// the parameters: the value a parameter names in an `ensures` clause
+    /// (decision D0024).
+    pub parameters: Vec<Sym>,
     /// The path that reaches the exit.
     pub path: Path,
+}
+
+/// The final values of the parameters at the returns of a function whose
+/// body was translated, as the translation records them (decision D0024).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AtReturn {
+    /// For every block that returns, by its index in `Function::blocks`, the
+    /// IR value of every parameter at that return, in the order of the
+    /// parameters. Empty for a function without such a record (hand-written
+    /// IR): a parameter then keeps its value at the entry.
+    pub values: BTreeMap<usize, Vec<ValueId>>,
+    /// The construct that took the body out of the fragment. The function is
+    /// then a stub and the final value of a parameter is unknown: a clause
+    /// that speaks of it is UNKNOWN, never PROVEN on the value at the entry.
+    pub outside: Option<String>,
 }
 
 /// The kind of a site that the automatic analysis inspects.
@@ -276,13 +295,28 @@ impl Summary {
 
 /// Runs the bounded symbolic execution of a function. `requires` are the
 /// propositions of the `requires` clauses of its contract; `max_steps` is
-/// the largest number of blocks the execution may enter.
-#[allow(clippy::too_many_lines)]
+/// the largest number of blocks the execution may enter. A parameter keeps
+/// its value at the entry at every exit; [`summarize_with`] records the
+/// values the translation gives at the returns.
 pub fn summarize(
     function: &Function,
     requires: &[Prop],
     prover: &mut Prover,
     max_steps: usize,
+) -> Summary {
+    summarize_with(function, requires, prover, max_steps, &AtReturn::default())
+}
+
+/// Runs the bounded symbolic execution of a function whose body was
+/// translated, with the final values of its parameters at its returns
+/// ([`AtReturn`], decision D0024).
+#[allow(clippy::too_many_lines)]
+pub fn summarize_with(
+    function: &Function,
+    requires: &[Prop],
+    prover: &mut Prover,
+    max_steps: usize,
+    at_return: &AtReturn,
 ) -> Summary {
     let cfg = Cfg::of(function);
     let param_types: Vec<IrType> = function.params.iter().map(|p| p.ty.clone()).collect();
@@ -409,9 +443,11 @@ pub fn summarize(
                     .as_ref()
                     .map(|v| path.sym(v))
                     .unwrap_or_else(|| Sym::Tainted("a return without a value".to_owned()));
+                let parameters = final_parameters(function, &path, b, at_return);
                 summary.exits.push(Exit {
                     block: b,
                     value: returned,
+                    parameters,
                     path,
                 });
             }
@@ -423,6 +459,34 @@ pub fn summarize(
     }
     summary
 }
+
+/// The final value of every parameter at the return of the block `block`:
+/// the value the translation recorded, the value at the entry when nothing
+/// was recorded, a tainted value when the body is outside the fragment or
+/// the return is missing from a record that has others.
+fn final_parameters(
+    function: &Function,
+    path: &Path,
+    block: usize,
+    at_return: &AtReturn,
+) -> Vec<Sym> {
+    let count = function.params.len();
+    if let Some(construct) = &at_return.outside {
+        let why = format!("the body of the function is outside the fragment: {construct}");
+        return vec![Sym::Tainted(why); count];
+    }
+    match at_return.values.get(&block) {
+        Some(values) if values.len() == count => values.iter().map(|v| path.sym(v)).collect(),
+        None if at_return.values.is_empty() => {
+            function.params.iter().map(|p| path.sym(&p.name)).collect()
+        }
+        None => vec![Sym::Tainted(UNRECORDED.to_owned()); count],
+        Some(_) => vec![Sym::Tainted(UNRECORDED.to_owned()); count],
+    }
+}
+
+/// The construct that taints a parameter whose final value was not recorded.
+const UNRECORDED: &str = "a return whose final values of the parameters are not recorded";
 
 /// Continues the execution on an edge: the parameters of the target receive
 /// the values of the arguments.

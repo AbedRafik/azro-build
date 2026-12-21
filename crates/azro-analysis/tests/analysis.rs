@@ -1,5 +1,6 @@
 //! The tests of item 9 of the brief.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -15,9 +16,9 @@ use azro_analysis::contract::{Clause, Contract, ContractExpr};
 use azro_analysis::corpus::{Corpus, EntryDraft, Rejection, digest_of, hex_bytes};
 use azro_analysis::edition::Edition;
 use azro_analysis::ordinary::{OrdinaryOptions, analyze_ordinary, analyze_ordinary_with};
-use azro_analysis::paths::LOOP;
+use azro_analysis::paths::{self, AtReturn, LOOP};
 use azro_analysis::synth::Prover;
-use azro_analysis::verified::{FunctionInput, Profile, VerifiedFile, verify_file};
+use azro_analysis::verified::{FunctionInput, ParameterFacts, Profile, VerifiedFile, verify_file};
 use azro_analysis::vocabulary::{Evidence, Finding, Limit, Outcome, Property};
 use azro_verify_kernel::{Expr, le};
 
@@ -1196,4 +1197,318 @@ fn all_excludes_int_and_profiles_combine() {
 #[test]
 fn profiles() {
     all_excludes_int_and_profiles_combine();
+}
+
+/// `f(x)`: `x < 5` gives `x + 1`, anything else `x - 1`; the block that
+/// returns receives that value as its parameter `%p`. With `at_return`, the
+/// final value of `x` at the return is `%p`.
+fn shifted() -> Function {
+    function(
+        "shifted",
+        vec![int_param("x")],
+        vec![
+            block(
+                "entry",
+                vec![],
+                vec![
+                    constant("five", 5, 1),
+                    constant("one", 1, 2),
+                    binary("t", BinaryOp::ILt, "x", "five", 3),
+                ],
+                branch("t", "below", "above", vec![], 4),
+            ),
+            block(
+                "below",
+                vec![],
+                vec![binary("y", BinaryOp::IAdd, "x", "one", 5)],
+                jump("merge", vec![v("y")], 6),
+            ),
+            block(
+                "above",
+                vec![],
+                vec![binary("z", BinaryOp::ISub, "x", "one", 7)],
+                jump("merge", vec![v("z")], 8),
+            ),
+            block("merge", vec![int_param("p")], vec![], ret(Some("p"), 9)),
+        ],
+    )
+}
+
+/// The final value of `x` at the return of `shifted` is the value of `%p`.
+fn shifted_facts(outside: Option<&str>) -> ParameterFacts {
+    ParameterFacts {
+        names: vec!["x".to_owned()],
+        implicit: Vec::new(),
+        at_return: AtReturn {
+            values: if outside.is_some() {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(3, vec![v("p")])])
+            },
+            outside: outside.map(str::to_owned),
+        },
+    }
+}
+
+fn shifted_file(facts: ParameterFacts, ensures: Vec<ContractExpr>) -> VerifiedFile<'static> {
+    let function: &'static Function = Box::leak(Box::new(shifted()));
+    contracts_file(
+        vec![
+            FunctionInput::new(
+                function,
+                contract(
+                    vec![ContractExpr::gt(
+                        ContractExpr::param(0),
+                        ContractExpr::int(2),
+                    )],
+                    ensures,
+                ),
+            )
+            .with_parameters(facts),
+        ],
+        &Edition::Core,
+    )
+}
+
+fn ensures_outcome(file: &VerifiedFile<'_>) -> Outcome {
+    let verdict = verify_file(file);
+    verdict
+        .findings()
+        .iter()
+        .find(|f| {
+            f.property == Property::Contracts
+                && f.position.is_some_and(|p| p.line == 200 && p.column == 1)
+        })
+        .map(|f| f.outcome.clone())
+        .unwrap_or_else(|| panic!("no finding of the ensures clause: {}", verdict.describe()))
+}
+
+fn an_ensures_clause_names_the_final_value_of_a_parameter() {
+    // Decision D0024: `x` is the value at the return. The returned value is
+    // that value: the clause holds on both exits.
+    let file = shifted_file(
+        shifted_facts(None),
+        vec![ContractExpr::eq(
+            ContractExpr::result(),
+            ContractExpr::param(0),
+        )],
+    );
+    match ensures_outcome(&file) {
+        Outcome::Proven {
+            evidence: Evidence::Set(parts),
+        } => assert_eq!(parts.len(), 2, "one certificate per normal exit"),
+        other => panic!("expected PROVEN by two certificates, got {other:?}"),
+    }
+
+    // `old(x)` keeps the value at the entry: the clause is false on every
+    // path, and an assignment of the parameters shows it.
+    let file = shifted_file(
+        shifted_facts(None),
+        vec![ContractExpr::eq(
+            ContractExpr::param(0),
+            ContractExpr::old(ContractExpr::param(0)),
+        )],
+    );
+    let Outcome::Violation { diagnostic } = ensures_outcome(&file) else {
+        panic!("expected a VIOLATION");
+    };
+    assert!(
+        diagnostic.message.contains("on the path with"),
+        "{diagnostic:?}"
+    );
+
+    // Without the facts of the translation, a parameter keeps its value at
+    // the entry: the clause on the final value is then false.
+    let file = shifted_file(
+        ParameterFacts::default(),
+        vec![ContractExpr::eq(
+            ContractExpr::result(),
+            ContractExpr::param(0),
+        )],
+    );
+    assert!(
+        matches!(ensures_outcome(&file), Outcome::Violation { .. }),
+        "the entry value is not the returned value"
+    );
+}
+
+fn a_parameter_of_a_body_outside_the_fragment_is_unknown() {
+    // The body is a stub: the final value of a parameter is unknown. A
+    // clause true on the value at the entry is not PROVEN on that value.
+    let file = shifted_file(
+        shifted_facts(Some("a `while` loop")),
+        vec![ContractExpr::eq(
+            ContractExpr::param(0),
+            ContractExpr::int(10),
+        )],
+    );
+    let outcome = ensures_outcome(&file);
+    assert!(
+        is_unknown(
+            &outcome,
+            "the final value of the parameter `x`: the body of the function is outside the fragment: a `while` loop"
+        ),
+        "{outcome:?}"
+    );
+
+    // A return missing from the record of the translation is never read as
+    // the value at the entry.
+    let mut facts = shifted_facts(None);
+    facts.at_return.values = BTreeMap::from([(99, vec![v("p")])]);
+    let file = shifted_file(
+        facts,
+        vec![ContractExpr::eq(
+            ContractExpr::result(),
+            ContractExpr::param(0),
+        )],
+    );
+    assert!(is_unknown(&ensures_outcome(&file), "not recorded"));
+}
+
+/// `callee(y)` has one parameter without annotation; `caller(x)` passes an
+/// integer, then a float, then the result of a call.
+fn implicit_argument_file() -> VerifiedFile<'static> {
+    let callee: &'static Function = Box::leak(Box::new(function(
+        "callee",
+        vec![int_param("y")],
+        vec![block("entry", vec![], vec![], ret(Some("y"), 1))],
+    )));
+    let caller: &'static Function = Box::leak(Box::new(function(
+        "caller",
+        vec![int_param("x")],
+        vec![block(
+            "entry",
+            vec![],
+            vec![
+                instr(
+                    Some("r1"),
+                    Op::Call {
+                        callee: FnName::new("callee".to_owned()),
+                        args: vec![v("x")],
+                    },
+                    10,
+                ),
+                instr(Some("f"), Op::ConstFloat(1.5), 11),
+                instr(
+                    Some("r2"),
+                    Op::Call {
+                        callee: FnName::new("callee".to_owned()),
+                        args: vec![v("f")],
+                    },
+                    12,
+                ),
+                instr(
+                    Some("r3"),
+                    Op::Call {
+                        callee: FnName::new("callee".to_owned()),
+                        args: vec![v("r1")],
+                    },
+                    13,
+                ),
+            ],
+            ret(Some("r3"), 14),
+        )],
+    )));
+    let callee_input =
+        FunctionInput::new(callee, contract(vec![], vec![])).with_parameters(ParameterFacts {
+            names: vec!["y".to_owned()],
+            implicit: vec![0],
+            at_return: AtReturn::default(),
+        });
+    contracts_file(
+        vec![
+            callee_input,
+            FunctionInput::new(caller, contract(vec![], vec![])),
+        ],
+        &Edition::Core,
+    )
+}
+
+fn an_unannotated_parameter_carries_an_implicit_precondition_at_each_call() {
+    // Decision D0025: the argument of `y` must be an integer value.
+    let file = implicit_argument_file();
+    let verdict = verify_file(&file);
+    let findings = verdict.findings();
+    match outcome_of(findings, Property::Contracts, 10) {
+        Some(Outcome::Proven {
+            evidence: Evidence::Analysis { detail, .. },
+        }) => assert!(detail.contains("`y`"), "{detail}"),
+        other => panic!("the integer argument proves the implicit precondition, got {other:?}"),
+    }
+    for line in [12, 13] {
+        let outcome = outcome_of(findings, Property::Contracts, line).expect("a finding");
+        assert!(
+            is_unknown(
+                outcome,
+                "the argument of the parameter `y` is not an integer value"
+            ),
+            "line {line}: {outcome:?}"
+        );
+    }
+    assert!(verdict.failed().len() == 2, "{}", verdict.describe());
+}
+
+#[test]
+fn incomplete_path_summary_is_unknown_never_proven() {
+    // Regression test of the correction 18b661a. `clamp` has two paths. A
+    // budget of two blocks reaches one exit only, on which `result <= 10`
+    // holds: that is no evidence for the exit that was not reached.
+    let edition = Edition::Core;
+    let clamp_function = clamp();
+    let mut prover = Prover::new(OrdinaryOptions::default().steps, edition.corpus());
+    let short = paths::summarize(&clamp_function, &[], &mut prover, 2);
+    assert_eq!(short.exits.len(), 1, "one exit is reached");
+    assert!(!short.complete, "the summary stopped at its budget");
+    let full = paths::summarize(&clamp_function, &[], &mut prover, 3);
+    assert_eq!(full.exits.len(), 2);
+    assert!(full.complete);
+
+    for (path_steps, complete) in [(2, false), (3, true)] {
+        let mut file = contracts_file(
+            vec![FunctionInput::new(
+                &clamp_function,
+                contract(
+                    vec![],
+                    vec![ContractExpr::le(
+                        ContractExpr::result(),
+                        ContractExpr::int(10),
+                    )],
+                ),
+            )],
+            &edition,
+        );
+        file.options.path_steps = path_steps;
+        let verdict = verify_file(&file);
+        let outcome =
+            outcome_of(verdict.findings(), Property::Contracts, 200).expect("the ensures");
+        if complete {
+            assert!(verdict.is_pass(), "{}", verdict.describe());
+            assert!(
+                matches!(outcome, Outcome::Proven { evidence: Evidence::Set(parts) } if parts.len() == 2),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(!verdict.is_pass(), "an incomplete summary never passes");
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Unknown {
+                        limit: Limit::Budget(_)
+                    }
+                ),
+                "{outcome:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ensures_names_the_final_value_of_a_parameter() {
+    an_ensures_clause_names_the_final_value_of_a_parameter();
+    a_parameter_of_a_body_outside_the_fragment_is_unknown();
+}
+
+#[test]
+fn unannotated_parameter_is_checked_at_each_call_site() {
+    an_unannotated_parameter_carries_an_implicit_precondition_at_each_call();
 }

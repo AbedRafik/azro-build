@@ -14,13 +14,17 @@ pub mod clauses;
 pub mod lines;
 pub mod translate;
 
+use std::collections::BTreeMap;
+
+use azro_analysis::paths::AtReturn;
 use azro_analysis::{
-    Edition, FileVerdict, Finding, FunctionInput, Profile, VerifiedFile, verify_file,
+    Edition, FileVerdict, Finding, FunctionInput, ParameterFacts, Profile, VerifiedFile,
+    verify_file,
 };
 use azro_ast::{BinOp, Module, Span, VerifyProfile};
 
 use lines::Lines;
-use translate::{check_signature, stub, translate_function};
+use translate::{check_signature, implicit_parameters, stub, translate_function};
 
 /// A construct outside the fragment that the translation decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +216,7 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
     let mut contracts = Vec::new();
     let mut bodies = Vec::new();
     let mut has_body = Vec::new();
+    let mut parameter_facts = Vec::new();
     let mut diagnostics = Vec::new();
     let mut unsafe_contracts = 0;
     let defs = module.functions();
@@ -235,6 +240,14 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
                 functions.push(translated.function);
                 bodies.push(translated.ownership);
                 has_body.push(true);
+                parameter_facts.push(ParameterFacts {
+                    names: def.params.iter().map(|param| param.name.clone()).collect(),
+                    implicit: implicit_parameters(def),
+                    at_return: AtReturn {
+                        values: translated.at_return,
+                        outside: None,
+                    },
+                });
             }
             Err(outside) => {
                 diagnostics.push(TranslationDiagnostic::new(
@@ -244,6 +257,16 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
                 ));
                 functions.push(stub(def, signature.unwrap_or_default(), &outside, &lines));
                 has_body.push(false);
+                // The body is a stub: the final value of a parameter is
+                // unknown, and the clause that speaks of it is UNKNOWN.
+                parameter_facts.push(ParameterFacts {
+                    names: def.params.iter().map(|param| param.name.clone()).collect(),
+                    implicit: implicit_parameters(def),
+                    at_return: AtReturn {
+                        values: BTreeMap::new(),
+                        outside: Some(outside.construct.clone()),
+                    },
+                });
             }
         }
     }
@@ -252,7 +275,8 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
         .into_iter()
         .enumerate()
         .map(|(index, contract)| {
-            let input = FunctionInput::new(&functions[index], contract);
+            let input = FunctionInput::new(&functions[index], contract)
+                .with_parameters(std::mem::take(&mut parameter_facts[index]));
             if has_body[index] {
                 let body_index = has_body[..index].iter().filter(|has| **has).count();
                 input.with_ownership(&bodies[body_index])

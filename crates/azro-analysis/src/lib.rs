@@ -40,5 +40,7 @@ pub mod vocabulary;
 pub use contract::{BinKind, Clause, Contract, ContractExpr};
 pub use edition::Edition;
 pub use ordinary::analyze_ordinary;
-pub use verified::{FileVerdict, FunctionInput, Profile, VerifiedFile, verify_file};
+pub use verified::{
+    FileVerdict, FunctionInput, ParameterFacts, Profile, VerifiedFile, verify_file,
+};
 pub use vocabulary::{Diagnostic, Evidence, Finding, Limit, Outcome, Property};

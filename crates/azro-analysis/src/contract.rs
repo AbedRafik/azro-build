@@ -278,6 +278,10 @@ pub struct Env<'a> {
     result: Result<&'a Expr, &'a str>,
     old: bool,
     args: Option<&'a [Arg]>,
+    /// The final values of the parameters at the return of an `ensures`
+    /// clause (decision D0024): a parameter then names that value, and its
+    /// value at the entry inside `old(...)` only.
+    at_return: Option<&'a [Arg]>,
 }
 
 impl<'a> Env<'a> {
@@ -288,6 +292,7 @@ impl<'a> Env<'a> {
             result: Err("result outside an ensures clause"),
             old: false,
             args: None,
+            at_return: None,
         }
     }
 
@@ -299,6 +304,7 @@ impl<'a> Env<'a> {
             result: Ok(result),
             old: false,
             args: None,
+            at_return: None,
         }
     }
 
@@ -310,6 +316,7 @@ impl<'a> Env<'a> {
             result: Err(why),
             old: false,
             args: None,
+            at_return: None,
         }
     }
 
@@ -321,7 +328,16 @@ impl<'a> Env<'a> {
             result: Err("result in a requires clause"),
             old: false,
             args: Some(args),
+            at_return: None,
         }
+    }
+
+    /// The same environment, where a parameter of an `ensures` clause names
+    /// its final value at the return: `values` gives that value of every
+    /// parameter, in the order of the parameters (decision D0024).
+    pub fn at_return(mut self, values: &'a [Arg]) -> Env<'a> {
+        self.at_return = Some(values);
+        self
     }
 }
 
@@ -369,6 +385,25 @@ fn value(expr: &ContractExpr, env: &Env<'_>) -> Result<Val, Elaborated> {
                     ))),
                 };
             }
+            // Outside `old(...)`, a parameter names its final value at the
+            // return when the environment knows it.
+            if !env.old
+                && let Some(values) = env.at_return
+            {
+                return match values.get(*i) {
+                    Some(Arg::Int(e)) => Ok(Val::Int(e.clone())),
+                    Some(Arg::Bool(_)) => Err(unsupported(format!(
+                        "the value of parameter {i} at the return is a boolean"
+                    ))),
+                    Some(Arg::Unknown(why)) => Err(unsupported(format!(
+                        "the value of parameter {i} at the return: {why}"
+                    ))),
+                    None => Err(ill(format!(
+                        "the value at the return of parameter {i} of a function with {} parameters",
+                        env.params.len()
+                    ))),
+                };
+            }
             match env.params.get(*i) {
                 None => Err(ill(format!(
                     "parameter {i} of a function with {} parameters",
@@ -394,6 +429,7 @@ fn value(expr: &ContractExpr, env: &Env<'_>) -> Result<Val, Elaborated> {
                 result: env.result,
                 old: true,
                 args: env.args,
+                at_return: env.at_return,
             };
             value(e, &inner)
         }
@@ -412,6 +448,19 @@ fn value(expr: &ContractExpr, env: &Env<'_>) -> Result<Val, Elaborated> {
             let b = value(rhs, env)?;
             binary(*kind, a, b)
         }
+    }
+}
+
+/// Whether the clause names the parameter of index `index` outside an
+/// `old(...)`: that is, whether it speaks of the final value of the
+/// parameter at the return.
+pub fn mentions(expr: &ContractExpr, index: usize) -> bool {
+    match expr {
+        ContractExpr::Param(i) => *i == index,
+        ContractExpr::Old(_) => false,
+        ContractExpr::Int(_) | ContractExpr::Bool(_) | ContractExpr::Result => false,
+        ContractExpr::Neg(e) | ContractExpr::Not(e) => mentions(e, index),
+        ContractExpr::Binary { lhs, rhs, .. } => mentions(lhs, index) || mentions(rhs, index),
     }
 }
 
