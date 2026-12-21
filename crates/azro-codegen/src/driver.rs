@@ -135,7 +135,6 @@ impl PipelineReport {
 }
 
 /// The options of the driver.
-#[derive(Debug)]
 pub struct DriverOptions {
     /// The LLVM pipeline: the default pipeline, or none.
     pub optimization: Optimization,
@@ -147,6 +146,27 @@ pub struct DriverOptions {
     pub runtime_staticlib: Option<PathBuf>,
     /// The transactions of the Verified Optimization Layer, in order.
     pub passes: Vec<Box<dyn Pass>>,
+}
+
+/// The options print the identifiers of their transactions, never the
+/// transactions themselves: a pass is a trait object without `Debug`.
+impl std::fmt::Debug for DriverOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriverOptions")
+            .field("optimization", &self.optimization)
+            .field("out_dir", &self.out_dir)
+            .field("stem", &self.stem)
+            .field("runtime_staticlib", &self.runtime_staticlib)
+            .field(
+                "passes",
+                &self
+                    .passes
+                    .iter()
+                    .map(|pass| pass.contract().id().to_owned())
+                    .collect::<Vec<String>>(),
+            )
+            .finish()
+    }
 }
 
 impl DriverOptions {
@@ -357,10 +377,16 @@ pub fn drive(
         let now = Instant::now();
         let duration = now.duration_since(last);
         last = now;
-        let input = observed
-            .last()
-            .and_then(|previous| previous.output_digest.clone())
-            .unwrap_or_else(|| optimized_digest.clone());
+        // The digest of the input of a stage: the output of the stage before
+        // it, or the digest of the accepted module for the first stage. It is
+        // always known here, and `record` takes an `Option` because a phase
+        // that fails before it runs has no output.
+        let input = Some(
+            observed
+                .last()
+                .and_then(|previous| previous.output_digest.clone())
+                .unwrap_or_else(|| optimized_digest.clone()),
+        );
         let text_digest = Some(sha256_hex(text.as_bytes()));
         match stage {
             "lowered" => observed.push(record(

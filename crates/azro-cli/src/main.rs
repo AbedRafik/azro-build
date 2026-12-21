@@ -3,6 +3,7 @@ mod native_consent;
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use azro_interpreter::{Interpreter, Value};
@@ -435,6 +436,51 @@ fn eval_repl_input(
     })
 }
 
+/// The prompt of a session: empty when the input is not a terminal. A REPL
+/// that reads a pipe prints neither a prompt nor the echo of its input: its
+/// output is the values of its inputs and nothing else. Without this rule the
+/// output of a piped session depended on `TERM` (rustyline prints the prompt
+/// when the terminal is `dumb` and nothing when it is unset), and a test of
+/// the output could pass or fail on the environment of the run.
+fn repl_prompt(buf: &str, interactive: bool) -> String {
+    if !interactive {
+        return String::new();
+    }
+    if buf.is_empty() {
+        ">>> ".green().bold().to_string()
+    } else {
+        "... ".yellow().bold().to_string()
+    }
+}
+
+/// One line of input: from the line editor of a terminal, or from the input
+/// stream of a pipe. `Ok(None)` is the end of the input.
+fn repl_read_line(
+    rl: &mut rustyline::DefaultEditor,
+    prompt: &str,
+    interactive: bool,
+) -> Result<Option<String>, String> {
+    if !interactive {
+        let mut line = String::new();
+        let read = std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|error| format!("read the input: {error}"))?;
+        if read == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(line.trim_end_matches(['\n', '\r']).to_owned()));
+    }
+    match rl.readline(prompt) {
+        Ok(line) => Ok(Some(line)),
+        Err(rustyline::error::ReadlineError::Eof) => {
+            println!();
+            Ok(None)
+        }
+        Err(rustyline::error::ReadlineError::Interrupted) => Ok(Some(String::new())),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn cmd_repl() -> Result<(), String> {
     println!(
         "{}",
@@ -444,6 +490,7 @@ fn cmd_repl() -> Result<(), String> {
     );
     println!("{}", "Type 'exit' or Ctrl-D to quit.".dimmed());
     println!();
+    let interactive = std::io::stdin().is_terminal();
     let mut rl = rustyline::DefaultEditor::new().map_err(|e| e.to_string())?;
     // This thread keeps the line editor. The interpreter lives on a thread
     // with a large stack and receives each input over a channel.
@@ -455,32 +502,27 @@ fn cmd_repl() -> Result<(), String> {
         .map_err(|e| format!("spawn: {e}"))?;
     let mut buf = String::new();
     loop {
-        let prompt = if buf.is_empty() {
-            ">>> ".green().bold().to_string()
-        } else {
-            "... ".yellow().bold().to_string()
-        };
-        let line = match rl.readline(&prompt) {
-            Ok(l) => l,
-            Err(rustyline::error::ReadlineError::Eof) => {
-                println!();
-                break;
-            }
-            Err(rustyline::error::ReadlineError::Interrupted) => {
-                buf.clear();
-                continue;
-            }
-            Err(e) => return Err(e.to_string()),
+        let prompt = repl_prompt(&buf, interactive);
+        let line = match repl_read_line(&mut rl, &prompt, interactive)? {
+            Some(line) => line,
+            None => break,
         };
         if line.trim() == "exit" || line.trim() == "quit" {
             break;
         }
-        let _ = rl.add_history_entry(&line);
-        buf.push_str(&line);
-        buf.push('\n');
         if line.trim_end().ends_with(':') {
+            if interactive {
+                let _ = rl.add_history_entry(&line);
+            }
+            buf.push_str(&line);
+            buf.push('\n');
             continue;
         }
+        if interactive {
+            let _ = rl.add_history_entry(&line);
+        }
+        buf.push_str(&line);
+        buf.push('\n');
         let src = buf.clone();
         buf.clear();
         request_tx

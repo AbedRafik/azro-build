@@ -791,13 +791,17 @@ mod tests {
         assert_eq!(steps.len(), 1);
         let text = std::fs::read_to_string(&transaction.record_path).expect("the record");
         assert!(text.contains("\"verdict\":\"PASS\""));
-        let path = transaction.record_path.to_string_lossy().into_owned();
-        let expected = format!(
-            "/verified-opt/validation/azro.const-fold@1.0.0/{before}/{}/{}/evidence.json",
-            context().digest(),
-            new.digest()
-        );
-        assert!(path.ends_with(&expected), "{path}");
+        let path = &transaction.record_path;
+        // The comparison is by path components, not by the text of the path:
+        // a separator is `/` on Linux and `\` on Windows (the mirror runs both).
+        let expected = std::path::PathBuf::from("verified-opt")
+            .join("validation")
+            .join("azro.const-fold@1.0.0")
+            .join(&before)
+            .join(context().digest())
+            .join(new.digest())
+            .join("evidence.json");
+        assert!(path.ends_with(&expected), "{}", path.display());
     }
 
     #[test]
@@ -894,8 +898,9 @@ mod tests {
         assert!(
             transaction
                 .record_path
-                .to_string_lossy()
-                .ends_with("no-candidate/evidence.json")
+                .ends_with(std::path::Path::new("no-candidate/evidence.json")),
+            "{}",
+            transaction.record_path.display()
         );
         assert!(matches!(
             accepted.module().functions[0].blocks[0].instrs[2].op,
@@ -1001,8 +1006,9 @@ mod tests {
         assert!(
             transaction
                 .record_path
-                .to_string_lossy()
-                .ends_with("no-candidate/evidence.json")
+                .ends_with(std::path::Path::new("no-candidate/evidence.json")),
+            "{}",
+            transaction.record_path.display()
         );
     }
 
