@@ -1,0 +1,959 @@
+//! The translation of a function of a verified file into the Typed IR and
+//! the ownership facts of the fragment that `azro-analysis` decides.
+//!
+//! The fragment: parameters annotated `int`, without a default value and
+//! never assigned; `let` and the assignment of an integer to a local; `if`
+//! with and without `else`, and `elif`; `return` with a value in a function
+//! that has an `ensures` clause; a call of a function by its name, with one
+//! argument per parameter when the function is in the file; the integer
+//! literals, `+`, `-`, `*`, `//`, `%`, the comparisons and the unary `-`.
+//! Every other construct stops the translation: the caller receives its name
+//! and its span, and the function receives a stub whose obligations stay
+//! UNKNOWN. `/` is outside the fragment: it is the true division, whose
+//! result is not an integer.
+//!
+//! The statements that follow a `return` in the same list are dead code and
+//! are not translated. The last expression of the body of a function is its
+//! implicit return.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use azro_ast::{
+    AssignTarget, BinOp, ContractKind, Expr, ExprKind, FnDef, Span, Stmt, StmtKind, TypeExpr,
+    UnaryOp,
+};
+use azro_ir::{
+    BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, Param, Terminator, Type,
+    UnaryOp as IrUnaryOp, ValueId,
+};
+use azro_ownership::{Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Position};
+
+use crate::Outside;
+use crate::lines::Lines;
+
+/// A function of the fragment: its Typed IR and its ownership facts.
+pub struct Translated {
+    pub function: Function,
+    pub ownership: Body,
+}
+
+/// Checks the signature of `def` and returns its parameters of the IR: every
+/// parameter is annotated `int` and has no default value, and the return
+/// type is `int` or absent.
+pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
+    let returns_int = match &def.return_ty {
+        None => true,
+        Some(TypeExpr::Name(name)) => name == "int",
+        Some(_) => false,
+    };
+    if !returns_int {
+        return Err(Outside::new("a return type other than `int`", span));
+    }
+    def.params
+        .iter()
+        .map(|param| {
+            let typed = matches!(&param.ty, Some(TypeExpr::Name(name)) if name == "int");
+            if !typed {
+                return Err(Outside::new(
+                    &format!(
+                        "the parameter `{}`, which is not annotated `int`",
+                        param.name
+                    ),
+                    span,
+                ));
+            }
+            if param.default.is_some() {
+                return Err(Outside::new(
+                    &format!("the parameter `{}`, which has a default value", param.name),
+                    span,
+                ));
+            }
+            Ok(Param {
+                name: ValueId::new(format!("{}.p", param.name)),
+                ty: Type::Int,
+            })
+        })
+        .collect()
+}
+
+/// The Typed IR of a function whose body (or signature) is outside the
+/// fragment: one call to a function that exists nowhere, so that every
+/// obligation that depends on the body stays UNKNOWN with the name of the
+/// construct. The parameters stay, so that the `requires` of the function is
+/// still checked at the call sites of the file.
+pub fn stub(def: &FnDef, params: Vec<Param>, outside: &Outside, lines: &Lines) -> Function {
+    let loc = lines.loc(outside.span.start);
+    let value = ValueId::new("unknown".to_owned());
+    Function {
+        name: FnName::new(def.name.clone()),
+        params,
+        result: Type::Int,
+        loc: None,
+        slots: Vec::new(),
+        blocks: vec![Block {
+            label: Label::new("entry".to_owned()),
+            params: Vec::new(),
+            instrs: vec![Instruction {
+                result: Some(value.clone()),
+                ty: None,
+                op: Op::Call {
+                    callee: FnName::new(format!("<{}>", outside.construct)),
+                    args: Vec::new(),
+                },
+                loc,
+            }],
+            term: Terminator::Ret {
+                value: Some(value),
+                loc,
+            },
+        }],
+    }
+}
+
+/// Translates `def`, whose definition spans `span`. `callees` lists the
+/// functions of the file with their number of parameters: a call of one of
+/// them passes one argument per parameter.
+pub fn translate_function(
+    def: &FnDef,
+    span: Span,
+    params: Vec<Param>,
+    callees: &[(String, usize)],
+    lines: &Lines,
+) -> Result<Translated, Outside> {
+    let mut script = Script::default();
+    let at = lines.position(span.start);
+    let mut builder = Builder::new(lines, def, &params, callees, &mut script, at);
+    builder.stmts(&def.body, &mut script)?;
+    if !builder.dead {
+        if builder.result_required {
+            return Err(Outside::new(
+                "a path that reaches the end of the function without returning a value, in a function that has an `ensures` clause",
+                span,
+            ));
+        }
+        let loc = lines.loc(span.end);
+        builder.terminate(Terminator::Ret { value: None, loc });
+        script.return_(None, lines.position(span.end));
+    }
+    let returned_value = builder.returned_value;
+    let returned_call = builder.returned_call;
+    let function = builder.finish(def, params);
+    let result = match (&def.return_ty, returned_value, returned_call) {
+        (Some(_), _, _) => Type::Int,
+        (None, _, true) => Type::Dynamic,
+        (None, true, _) => Type::Int,
+        (None, false, _) => Type::None,
+    };
+    let function = Function { result, ..function };
+    let ownership = ownership_body(&def.name, &script, lines.position(span.end));
+    Ok(Translated {
+        function,
+        ownership,
+    })
+}
+
+/// Names the construct of a statement outside the fragment.
+pub fn describe_stmt(stmt: &Stmt) -> String {
+    match &stmt.node {
+        StmtKind::While { .. } => "a `while` loop",
+        StmtKind::Until { .. } => "an `until` loop",
+        StmtKind::For { .. } => "a `for` loop",
+        StmtKind::Repeat { .. } => "a `repeat` loop",
+        StmtKind::Unless { .. } => "an `unless` statement",
+        StmtKind::Match { .. } => "a `match` statement",
+        StmtKind::Try { .. } => "a `try` statement",
+        StmtKind::Break => "a `break`",
+        StmtKind::Continue => "a `continue`",
+        StmtKind::Raise(_) => "a `raise` statement",
+        StmtKind::Import { .. } | StmtKind::FromImport { .. } | StmtKind::Export { .. } => {
+            "an import or an export inside a function"
+        }
+        StmtKind::ClassDef(_) => "a class definition inside a function",
+        StmtKind::FnDef(_) => "a nested function definition",
+        StmtKind::LetDestruct { .. } => "a destructuring `let`",
+        StmtKind::Let { .. }
+        | StmtKind::Assign { .. }
+        | StmtKind::AugAssign { .. }
+        | StmtKind::Return(_)
+        | StmtKind::Expr(_)
+        | StmtKind::If { .. }
+        | StmtKind::Pass => "a statement outside the fragment",
+    }
+    .to_owned()
+}
+
+/// Names the construct of an expression outside the fragment.
+pub fn describe_expr(expr: &Expr) -> String {
+    match &expr.node {
+        ExprKind::Float(_) => "a float literal",
+        ExprKind::Bool(_) => "a boolean literal",
+        ExprKind::Str(_) => "a string",
+        ExprKind::None => "the value `none`",
+        ExprKind::Name(_) => "a name that is neither a parameter nor a local of the function",
+        ExprKind::BinOp { op, .. } => return format!("the operator `{}`", crate::op_name(*op)),
+        ExprKind::UnaryOp { op, .. } => {
+            return match op {
+                UnaryOp::Not => "the operator `not`".to_owned(),
+                UnaryOp::BitNot => "the operator `~`".to_owned(),
+                UnaryOp::Neg => "the unary `-` of a boolean".to_owned(),
+            };
+        }
+        ExprKind::Call { callee, kwargs, .. } => {
+            return if !kwargs.is_empty() {
+                "a call with keyword arguments".to_owned()
+            } else if !matches!(callee.node, ExprKind::Name(_)) {
+                "a call whose callee is not a name".to_owned()
+            } else {
+                "a call".to_owned()
+            };
+        }
+        ExprKind::Attr { .. } => "a field access",
+        ExprKind::Index { .. } => "an index",
+        ExprKind::List(_) => "a list",
+        ExprKind::Dict(_) => "a dict",
+        ExprKind::Tuple(_) => "a tuple",
+        ExprKind::Lambda { .. } => "a lambda",
+        ExprKind::IfExpr { .. } => "a conditional expression",
+        ExprKind::Await(_) => "an `await`",
+        ExprKind::InterpStr(_) => "an interpolated string",
+        ExprKind::Pipeline { .. } => "a pipeline",
+        ExprKind::NullCoalesce { .. } => "a null-coalescing expression",
+        ExprKind::Int(_) => "an integer literal",
+    }
+    .to_owned()
+}
+
+fn binary_op(op: BinOp) -> Option<BinaryOp> {
+    match op {
+        BinOp::Add => Some(BinaryOp::IAdd),
+        BinOp::Sub => Some(BinaryOp::ISub),
+        BinOp::Mul => Some(BinaryOp::IMul),
+        BinOp::FloorDiv => Some(BinaryOp::IFloorDiv),
+        BinOp::Mod => Some(BinaryOp::IMod),
+        BinOp::Eq => Some(BinaryOp::IEq),
+        BinOp::Ne => Some(BinaryOp::INe),
+        BinOp::Lt => Some(BinaryOp::ILt),
+        BinOp::Le => Some(BinaryOp::ILe),
+        BinOp::Gt => Some(BinaryOp::IGt),
+        BinOp::Ge => Some(BinaryOp::IGe),
+        _ => None,
+    }
+}
+
+fn check_type(ty: &Option<TypeExpr>, span: Span) -> Result<(), Outside> {
+    match ty {
+        None => Ok(()),
+        Some(TypeExpr::Name(name)) if name == "int" => Ok(()),
+        Some(_) => Err(Outside::new("a type annotation other than `int`", span)),
+    }
+}
+
+struct Pending {
+    label: Label,
+    params: Vec<Param>,
+    instrs: Vec<Instruction>,
+}
+
+struct Builder<'a> {
+    lines: &'a Lines,
+    blocks: Vec<Block>,
+    current: Pending,
+    env: HashMap<String, ValueId>,
+    fresh: usize,
+    block_count: usize,
+    returned_value: bool,
+    returned_call: bool,
+    dead: bool,
+    /// The names of the parameters: a parameter is never assigned.
+    parameters: Vec<String>,
+    /// Whether the function has an `ensures` clause: it must return a value
+    /// on every path.
+    result_required: bool,
+    /// The functions of the file and their number of parameters.
+    callees: Vec<(String, usize)>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(
+        lines: &'a Lines,
+        def: &FnDef,
+        params: &[Param],
+        callees: &[(String, usize)],
+        script: &mut Script,
+        at: Position,
+    ) -> Self {
+        let mut env = HashMap::new();
+        for (source, param) in def.params.iter().zip(params) {
+            env.insert(source.name.clone(), param.name.clone());
+            script.parameter(&source.name, at);
+        }
+        Self {
+            lines,
+            blocks: Vec::new(),
+            current: Pending {
+                label: Label::new("entry".to_owned()),
+                params: Vec::new(),
+                instrs: Vec::new(),
+            },
+            env,
+            fresh: 0,
+            block_count: 0,
+            returned_value: false,
+            returned_call: false,
+            dead: false,
+            parameters: def.params.iter().map(|param| param.name.clone()).collect(),
+            result_required: def
+                .contracts
+                .iter()
+                .any(|clause| matches!(clause.kind, ContractKind::Ensures)),
+            callees: callees.to_vec(),
+        }
+    }
+
+    fn is_parameter(&self, name: &str) -> bool {
+        self.parameters.iter().any(|param| param == name)
+    }
+
+    fn fresh_name(&mut self, prefix: &str) -> String {
+        self.fresh += 1;
+        format!("{prefix}{}", self.fresh)
+    }
+
+    fn fresh_value(&mut self, prefix: &str) -> ValueId {
+        ValueId::new(self.fresh_name(prefix))
+    }
+
+    fn fresh_label(&mut self) -> Label {
+        self.block_count += 1;
+        Label::new(format!("b{}", self.block_count))
+    }
+
+    fn start(&mut self, label: Label) {
+        self.current = Pending {
+            label,
+            params: Vec::new(),
+            instrs: Vec::new(),
+        };
+        self.dead = false;
+    }
+
+    fn emit(&mut self, result: Option<ValueId>, op: Op, span: Span) {
+        self.current.instrs.push(Instruction {
+            result,
+            ty: None,
+            op,
+            loc: self.lines.loc(span.start),
+        });
+    }
+
+    fn compute(&mut self, prefix: &str, op: Op, span: Span) -> ValueId {
+        let value = self.fresh_value(prefix);
+        self.emit(Some(value.clone()), op, span);
+        value
+    }
+
+    /// Takes the open block; the next statements go to a new block.
+    fn take(&mut self, next: Label) -> Pending {
+        std::mem::replace(
+            &mut self.current,
+            Pending {
+                label: next,
+                params: Vec::new(),
+                instrs: Vec::new(),
+            },
+        )
+    }
+
+    fn close(&mut self, pending: Pending, term: Terminator) {
+        self.blocks.push(Block {
+            label: pending.label,
+            params: pending.params,
+            instrs: pending.instrs,
+            term,
+        });
+    }
+
+    /// Ends the open block with `term`; the next statements go to a block no
+    /// edge reaches.
+    fn terminate(&mut self, term: Terminator) {
+        let next = self.fresh_label();
+        let pending = self.take(next);
+        self.close(pending, term);
+    }
+
+    fn finish(mut self, def: &FnDef, params: Vec<Param>) -> Function {
+        let next = self.fresh_label();
+        let pending = self.take(next);
+        self.close(
+            pending,
+            Terminator::Ret {
+                value: None,
+                loc: self.lines.loc(0),
+            },
+        );
+        Function {
+            name: FnName::new(def.name.clone()),
+            params,
+            result: Type::Int,
+            loc: None,
+            slots: Vec::new(),
+            blocks: self.blocks,
+        }
+    }
+
+    fn name(&mut self, name: &str, span: Span, script: &mut Script) -> Result<ValueId, Outside> {
+        let value = self.env.get(name).cloned().ok_or_else(|| {
+            Outside::new(
+                &format!("`{name}`, which is neither a parameter nor a local of the function"),
+                span,
+            )
+        })?;
+        script.read(name, self.lines.position(span.start));
+        Ok(value)
+    }
+
+    fn stmts(&mut self, list: &[Stmt], script: &mut Script) -> Result<(), Outside> {
+        for stmt in list {
+            if self.dead {
+                return Ok(());
+            }
+            match &stmt.node {
+                StmtKind::Pass => {}
+                // The parser turns the implicit return into a `return`; a bare
+                // expression that remains is evaluated and its value dropped.
+                StmtKind::Expr(expr) => {
+                    self.expr(expr, script)?;
+                }
+                _ => self.stmt(stmt, script)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, script: &mut Script) -> Result<(), Outside> {
+        let span = stmt.span;
+        let at = self.lines.position(span.start);
+        match &stmt.node {
+            StmtKind::Let { name, ty, value } => {
+                if self.is_parameter(name) {
+                    return Err(Outside::new(
+                        &format!("a `let` that shadows the parameter `{name}`"),
+                        span,
+                    ));
+                }
+                check_type(ty, span)?;
+                let value = self.expr(value, script)?;
+                self.env.insert(name.clone(), value);
+                script.local(name, at);
+                Ok(())
+            }
+            StmtKind::Assign { target, value } => {
+                let AssignTarget::Name(name) = target else {
+                    return Err(Outside::new("an assignment to an index or a field", span));
+                };
+                if !self.env.contains_key(name) {
+                    return Err(Outside::new(
+                        &format!("an assignment to `{name}`, which is not a local of the function"),
+                        span,
+                    ));
+                }
+                // The value of a parameter named in `ensures` is its value at
+                // the entry only when nothing assigns it.
+                if self.is_parameter(name) {
+                    return Err(Outside::new(
+                        &format!("an assignment to the parameter `{name}`"),
+                        span,
+                    ));
+                }
+                if let ExprKind::Name(source) = &value.node {
+                    let source_value = self.name(source, value.span, script)?;
+                    self.env.insert(name.clone(), source_value);
+                    script.copy(name, source, at);
+                } else {
+                    let value = self.expr(value, script)?;
+                    self.env.insert(name.clone(), value);
+                    script.write(name, at);
+                }
+                Ok(())
+            }
+            StmtKind::AugAssign { target, op, value } => {
+                let Some(current) = self.env.get(target).cloned() else {
+                    return Err(Outside::new(
+                        &format!(
+                            "an augmented assignment to `{target}`, which is not a local of the function"
+                        ),
+                        span,
+                    ));
+                };
+                if self.is_parameter(target) {
+                    return Err(Outside::new(
+                        &format!("an augmented assignment to the parameter `{target}`"),
+                        span,
+                    ));
+                }
+                script.read(target, at);
+                let rhs = self.expr(value, script)?;
+                let result = self.binary(*op, current, rhs, span)?;
+                self.env.insert(target.clone(), result);
+                script.write(target, at);
+                Ok(())
+            }
+            StmtKind::Return(value) => self.return_value(value.as_ref(), script, span),
+            StmtKind::If {
+                condition,
+                then_body,
+                elif_clauses,
+                else_body,
+            } => self.if_chain(
+                condition,
+                then_body,
+                elif_clauses,
+                else_body.as_deref(),
+                span,
+                script,
+            ),
+            _ => Err(Outside::new(&describe_stmt(stmt), span)),
+        }
+    }
+
+    fn return_value(
+        &mut self,
+        expr: Option<&Expr>,
+        script: &mut Script,
+        span: Span,
+    ) -> Result<(), Outside> {
+        // A path that returns no value is not a path whose `result` an
+        // `ensures` clause could state.
+        if expr.is_none() && self.result_required {
+            return Err(Outside::new(
+                "a `return` without a value, in a function that has an `ensures` clause",
+                span,
+            ));
+        }
+        let value = match expr {
+            Some(expr) => Some(self.expr(expr, script)?),
+            None => None,
+        };
+        let at = self.lines.position(span.start);
+        match expr.map(|expr| &expr.node) {
+            Some(ExprKind::Name(name)) => script.return_(Some(name), at),
+            Some(_) => {
+                let temp = self.fresh_name(".ret");
+                script.local(&temp, at);
+                script.return_(Some(&temp), at);
+            }
+            None => script.return_(None, at),
+        }
+        self.returned_value |= value.is_some();
+        self.returned_call |= matches!(
+            expr,
+            Some(Expr {
+                node: ExprKind::Call { .. },
+                ..
+            })
+        );
+        self.terminate(Terminator::Ret {
+            value,
+            loc: self.lines.loc(span.start),
+        });
+        self.dead = true;
+        Ok(())
+    }
+
+    fn if_chain(
+        &mut self,
+        condition: &Expr,
+        then_body: &[Stmt],
+        elifs: &[(Expr, Vec<Stmt>)],
+        else_body: Option<&[Stmt]>,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let cond = self.expr(condition, script)?;
+        let at = self.lines.position(span.start);
+        let loc = self.lines.loc(span.start);
+        let cond_local = self.fresh_name(".cond");
+        script.local(&cond_local, at);
+        let then_label = self.fresh_label();
+        let else_label = self.fresh_label();
+        let merge = self.fresh_label();
+        self.terminate(Terminator::Br {
+            cond,
+            then_edge: Edge {
+                target: then_label.clone(),
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: else_label.clone(),
+                args: Vec::new(),
+            },
+            loc,
+        });
+        let before = self.env.clone();
+        let mark = script.mark();
+
+        self.start(then_label);
+        let then_result = self.stmts(then_body, script);
+        let env_then = std::mem::replace(&mut self.env, before.clone());
+        let next = self.fresh_label();
+        let then_tail = self.take(next);
+        let then_events = script.cut(mark);
+
+        self.start(else_label);
+        let else_result = match elifs.split_first() {
+            Some((first, rest)) => self.if_chain(&first.0, &first.1, rest, else_body, span, script),
+            None => match else_body {
+                Some(body) => self.stmts(body, script),
+                None => Ok(()),
+            },
+        };
+        let env_else = std::mem::replace(&mut self.env, before.clone());
+        let next = self.fresh_label();
+        let else_tail = self.take(next);
+        let else_events = script.cut(mark);
+
+        then_result?;
+        else_result?;
+
+        let mut names: Vec<String> = env_then.keys().chain(env_else.keys()).cloned().collect();
+        names.sort();
+        names.dedup();
+        let mut params = Vec::new();
+        let mut then_args = Vec::new();
+        let mut else_args = Vec::new();
+        let mut merged = Vec::new();
+        for name in names {
+            match (env_then.get(&name), env_else.get(&name)) {
+                (Some(then_value), Some(else_value)) if then_value == else_value => {}
+                (Some(then_value), Some(else_value)) => {
+                    let value = self.fresh_value(&format!("{name}."));
+                    params.push(Param {
+                        name: value.clone(),
+                        ty: Type::Int,
+                    });
+                    then_args.push(then_value.clone());
+                    else_args.push(else_value.clone());
+                    merged.push((name, value));
+                }
+                _ => {
+                    return Err(Outside::new(
+                        &format!("the local `{name}`, defined in one arm of an `if` only"),
+                        span,
+                    ));
+                }
+            }
+        }
+        let jump = |args| Terminator::Jump {
+            target: merge.clone(),
+            args,
+            loc,
+        };
+        self.close(then_tail, jump(then_args));
+        self.close(else_tail, jump(else_args));
+        self.start(merge);
+        self.current.params = params;
+        let merged_names: Vec<String> = merged.iter().map(|(name, _)| name.clone()).collect();
+        for (name, value) in merged {
+            self.env.insert(name, value);
+        }
+        script.branch(&cond_local, then_events, else_events, merged_names, at);
+        Ok(())
+    }
+
+    fn binary(
+        &mut self,
+        op: BinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        span: Span,
+    ) -> Result<ValueId, Outside> {
+        let op = binary_op(op)
+            .ok_or_else(|| Outside::new(&format!("the operator `{}`", crate::op_name(op)), span))?;
+        Ok(self.compute("t", Op::Binary { op, lhs, rhs }, span))
+    }
+
+    fn call(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        let ExprKind::Call {
+            callee,
+            args,
+            kwargs,
+        } = &expr.node
+        else {
+            return Err(Outside::new(&describe_expr(expr), expr.span));
+        };
+        let ExprKind::Name(name) = &callee.node else {
+            return Err(Outside::new("a call whose callee is not a name", expr.span));
+        };
+        if !kwargs.is_empty() {
+            return Err(Outside::new("a call with keyword arguments", expr.span));
+        }
+        if self.env.contains_key(name) {
+            return Err(Outside::new(
+                &format!("a call of `{name}`, which is a local of the function"),
+                expr.span,
+            ));
+        }
+        // A function of another file, or no function at all, stays in the
+        // model as a call to an unknown callee: the analysis answers UNKNOWN.
+        match self.callees.iter().find(|(callee, _)| callee == name) {
+            Some((_, arity)) if *arity == args.len() => {}
+            Some((_, arity)) => {
+                return Err(Outside::new(
+                    &format!(
+                        "a call of `{name}` with {} argument{}, which takes {arity}",
+                        args.len(),
+                        if args.len() == 1 { "" } else { "s" }
+                    ),
+                    expr.span,
+                ));
+            }
+            None => {}
+        }
+        let mut values = Vec::new();
+        for arg in args {
+            values.push(self.expr(arg, script)?);
+        }
+        Ok(self.compute(
+            "t",
+            Op::Call {
+                callee: FnName::new(name.clone()),
+                args: values,
+            },
+            expr.span,
+        ))
+    }
+
+    fn expr(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        let span = expr.span;
+        match &expr.node {
+            ExprKind::Int(value) => Ok(self.compute("k", Op::ConstInt(*value), span)),
+            ExprKind::Name(name) => self.name(name, span, script),
+            ExprKind::UnaryOp {
+                op: UnaryOp::Neg,
+                operand,
+            } => {
+                // The negation of a literal is a literal, when it fits.
+                let literal = match operand.node {
+                    ExprKind::Int(value) => value.checked_neg(),
+                    _ => None,
+                };
+                if let Some(value) = literal {
+                    return Ok(self.compute("k", Op::ConstInt(value), span));
+                }
+                let operand = self.expr(operand, script)?;
+                Ok(self.compute(
+                    "t",
+                    Op::Unary {
+                        op: IrUnaryOp::INeg,
+                        operand,
+                    },
+                    span,
+                ))
+            }
+            ExprKind::BinOp { left, op, right } => {
+                let lhs = self.expr(left, script)?;
+                let rhs = self.expr(right, script)?;
+                self.binary(*op, lhs, rhs, span)
+            }
+            ExprKind::Call { .. } => self.call(expr, script),
+            _ => Err(Outside::new(&describe_expr(expr), span)),
+        }
+    }
+}
+
+/// An ownership fact of the fragment, before its position in the body is
+/// known to the builder.
+#[derive(Debug)]
+enum Event {
+    Parameter {
+        name: String,
+        at: Position,
+    },
+    Local {
+        name: String,
+        at: Position,
+    },
+    Write {
+        name: String,
+        at: Position,
+    },
+    Copy {
+        target: String,
+        source: String,
+        at: Position,
+    },
+    Read {
+        name: String,
+        at: Position,
+    },
+    Branch {
+        condition: String,
+        then: Vec<Event>,
+        otherwise: Vec<Event>,
+        merged: Vec<String>,
+        at: Position,
+    },
+    Return {
+        value: Option<String>,
+        at: Position,
+    },
+}
+
+/// The ownership facts of a function, in the order of the walk of its body.
+#[derive(Debug, Default)]
+struct Script {
+    events: Vec<Event>,
+}
+
+impl Script {
+    fn mark(&self) -> usize {
+        self.events.len()
+    }
+
+    fn cut(&mut self, mark: usize) -> Vec<Event> {
+        self.events.split_off(mark)
+    }
+
+    fn parameter(&mut self, name: &str, at: Position) {
+        self.events.push(Event::Parameter {
+            name: name.to_owned(),
+            at,
+        });
+    }
+
+    fn local(&mut self, name: &str, at: Position) {
+        self.events.push(Event::Local {
+            name: name.to_owned(),
+            at,
+        });
+    }
+
+    fn write(&mut self, name: &str, at: Position) {
+        self.events.push(Event::Write {
+            name: name.to_owned(),
+            at,
+        });
+    }
+
+    fn copy(&mut self, target: &str, source: &str, at: Position) {
+        self.events.push(Event::Copy {
+            target: target.to_owned(),
+            source: source.to_owned(),
+            at,
+        });
+    }
+
+    fn read(&mut self, name: &str, at: Position) {
+        self.events.push(Event::Read {
+            name: name.to_owned(),
+            at,
+        });
+    }
+
+    fn return_(&mut self, value: Option<&str>, at: Position) {
+        self.events.push(Event::Return {
+            value: value.map(str::to_owned),
+            at,
+        });
+    }
+
+    fn branch(
+        &mut self,
+        condition: &str,
+        then: Vec<Event>,
+        otherwise: Vec<Event>,
+        merged: Vec<String>,
+        at: Position,
+    ) {
+        self.events.push(Event::Branch {
+            condition: condition.to_owned(),
+            then,
+            otherwise,
+            merged,
+            at,
+        });
+    }
+}
+
+fn place(local: LocalId) -> Place {
+    BodyBuilder::place(local)
+}
+
+fn local_id(locals: &RefCell<HashMap<String, LocalId>>, name: &str) -> LocalId {
+    *locals
+        .borrow()
+        .get(name)
+        .expect("a local the translation defined")
+}
+
+/// Builds the ownership facts of the integer fragment: every local is a
+/// `Copy` local of the automatic memory.
+fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>, events: &[Event]) {
+    for event in events {
+        match event {
+            Event::Parameter { name, at } => {
+                let id = builder.parameter(name, LocalKind::Copy, *at);
+                locals.borrow_mut().insert(name.clone(), id);
+            }
+            Event::Local { name, at } => {
+                let id = builder.local(name, LocalKind::Copy, *at);
+                builder.init(place(id), *at);
+                locals.borrow_mut().insert(name.clone(), id);
+            }
+            Event::Write { name, at } => {
+                let id = local_id(locals, name);
+                builder.write(place(id), *at);
+            }
+            Event::Copy { target, source, at } => {
+                let target = local_id(locals, target);
+                let source = local_id(locals, source);
+                builder.copy(place(target), place(source), *at);
+            }
+            Event::Read { name, at } => {
+                let id = local_id(locals, name);
+                builder.read(place(id), *at);
+            }
+            Event::Return { value, at } => {
+                let operand = value.as_ref().map_or(Operand::None, |name| {
+                    Operand::Place(place(local_id(locals, name)))
+                });
+                builder.return_(operand, *at);
+            }
+            Event::Branch {
+                condition,
+                then,
+                otherwise,
+                merged,
+                at,
+            } => {
+                let condition = local_id(locals, condition);
+                let saved = locals.borrow().clone();
+                builder.if_else(
+                    condition,
+                    *at,
+                    |builder| replay(builder, locals, then),
+                    |builder| replay(builder, locals, otherwise),
+                );
+                *locals.borrow_mut() = saved;
+                for name in merged {
+                    match locals.borrow().get(name).copied() {
+                        Some(id) => builder.write(place(id), *at),
+                        None => {
+                            let id = builder.local(name, LocalKind::Copy, *at);
+                            builder.init(place(id), *at);
+                            locals.borrow_mut().insert(name.clone(), id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn ownership_body(name: &str, script: &Script, end: Position) -> Body {
+    let mut builder = BodyBuilder::new(name, "verified file");
+    let locals = RefCell::new(HashMap::new());
+    replay(&mut builder, &locals, &script.events);
+    builder.finish(end)
+}

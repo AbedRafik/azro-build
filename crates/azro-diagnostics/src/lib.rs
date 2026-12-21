@@ -108,6 +108,18 @@ pub enum ParseError {
         "{loc}: `type` followed by a name: `type` is a function, and a declaration of a type is not part of the language; write `type(x)` to get the type of `x`"
     )]
     TypeBeforeName { loc: Location },
+    /// E-VFY-DIR (proposal AZ-0083, section 7.3): the `@verify` directive is
+    /// the first node of a file and a file carries at most one. `loc` is the
+    /// position of the `@` of the directive at fault.
+    #[error("{loc}: E-VFY-DIR: misplaced or repeated `@verify` directive: {reason}")]
+    VerifyDirective { loc: Location, reason: String },
+    /// E-VFY-CLAUSE (card AZ-0097): a contract clause is written on a line of
+    /// the body of a function. `loc` is the position of the first word of a
+    /// clause written elsewhere; `clause` names the clause.
+    #[error(
+        "{loc}: E-VFY-CLAUSE: a contract clause is written on a line of the body of a function; this `{clause}` is outside every function"
+    )]
+    ContractOutsideFunction { loc: Location, clause: String },
     #[error("lex error: {0}")]
     LexError(#[from] LexError),
 }

@@ -1,0 +1,11 @@
+[package]
+name = "azro-egraph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Equality saturation over a bounded subset of the Azro Typed IR (card AZ-0093)."
+
+[dependencies]

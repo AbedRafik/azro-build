@@ -1,0 +1,67 @@
+//! The positions: the spans of the AST are byte offsets in the source text;
+//! the positions of the Typed IR and of the ownership facts are a line and a
+//! column, both numbered from 1.
+
+use azro_ir::SourceLoc;
+use azro_ownership::Position;
+
+/// The lines of one source text.
+#[derive(Debug, Clone)]
+pub struct Lines {
+    source: String,
+    /// The byte offset of the first byte of every line.
+    starts: Vec<usize>,
+}
+
+impl Lines {
+    /// Indexes the lines of `source`.
+    pub fn new(source: &str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(
+            source
+                .bytes()
+                .enumerate()
+                .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset + 1)),
+        );
+        Self {
+            source: source.to_owned(),
+            starts,
+        }
+    }
+
+    /// The line and the column (both from 1) of the byte `offset`. An offset
+    /// past the end of the text is the end of the text.
+    pub fn line_column(&self, offset: usize) -> (usize, usize) {
+        let offset = offset.min(self.source.len());
+        let line = self.starts.partition_point(|&start| start <= offset) - 1;
+        let column = self.source[self.starts[line]..offset].chars().count();
+        (line + 1, column + 1)
+    }
+
+    /// The position of the IR for the byte `offset`.
+    pub fn loc(&self, offset: usize) -> SourceLoc {
+        let (line, column) = self.line_column(offset);
+        SourceLoc::new(line as u32, column as u32)
+    }
+
+    /// The position of the ownership facts for the byte `offset`.
+    pub fn position(&self, offset: usize) -> Position {
+        let (line, column) = self.line_column(offset);
+        Position::new(line, column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Lines;
+
+    #[test]
+    fn line_and_column_count_from_one() {
+        let lines = Lines::new("fn f(x: int) -> int\n    return x\n");
+        assert_eq!(lines.line_column(0), (1, 1));
+        assert_eq!(lines.line_column(19), (1, 20));
+        assert_eq!(lines.line_column(20), (2, 1));
+        assert_eq!(lines.line_column(24), (2, 5));
+        assert_eq!(lines.line_column(10_000), (3, 1));
+    }
+}

@@ -31,6 +31,7 @@ enum Command {
     Run { file: PathBuf },
     Repl,
     Check { file: PathBuf },
+    Verify { file: PathBuf },
     Lex { file: PathBuf },
     Ast { file: PathBuf },
     Info,
@@ -45,6 +46,7 @@ fn main() {
         None | Some(Command::Repl) => cmd_repl(),
         Some(Command::Run { file }) => cmd_run(&file),
         Some(Command::Check { file }) => cmd_check(&file),
+        Some(Command::Verify { file }) => cmd_verify(&file),
         Some(Command::Lex { file }) => cmd_lex(&file),
         Some(Command::Ast { file }) => cmd_ast(&file),
         Some(Command::Info) => cmd_info(),
@@ -166,15 +168,57 @@ fn cmd_run(path: &Path) -> Result<(), String> {
     }
 }
 
+/// The verification pipeline on one parsed file, under the Core edition. The
+/// source is the text the module was parsed from: the spans of the AST are
+/// byte offsets in it.
+fn verify_parsed(module: &azro_ast::Module, src: &str) -> azro_verify_pipeline::FileReport {
+    let edition = azro_analysis::Edition::Core;
+    azro_verify_pipeline::verify_module(module, &edition, src)
+}
+
 fn cmd_check(path: &Path) -> Result<(), String> {
     let src = read_source_with_profile(path)?;
-    match azro_parser::parse(&src) {
-        Ok(_) => {
-            println!("{} {}", "OK".green().bold(), path.display());
-            Ok(())
+    let module = azro_parser::parse(&src).map_err(|e| format!("{e}"))?;
+    // An ordinary file is untouched. A verified file must permit an artifact:
+    // an obligation that fails or stays unknown fails its check.
+    let report = verify_parsed(&module, &src);
+    if report.is_verified() && !report.artifact_permitted {
+        for line in report.describe() {
+            println!("{line}");
         }
-        Err(e) => Err(format!("{e}")),
+        return Err(format!(
+            "{}: a verified file whose obligations are not all proved; no artifact is permitted",
+            path.display()
+        ));
     }
+    println!("{} {}", "OK".green().bold(), path.display());
+    Ok(())
+}
+
+/// `azroc verify <file>`: the verdict of a file. An ordinary file carries no
+/// obligation (exit 0). A verified file prints one line per translation
+/// diagnostic and per finding, then `PASS` (exit 0) or `FAIL` (exit 1).
+fn cmd_verify(path: &Path) -> Result<(), String> {
+    let src = read_source_with_profile(path)?;
+    let module = azro_parser::parse(&src).map_err(|e| format!("{e}"))?;
+    let report = verify_parsed(&module, &src);
+    if !report.is_verified() {
+        println!(
+            "{} {} carries no verification obligation",
+            "OK".green().bold(),
+            path.display()
+        );
+        return Ok(());
+    }
+    for line in report.describe() {
+        println!("{line}");
+    }
+    if report.artifact_permitted {
+        println!("{}", "PASS".green().bold());
+        return Ok(());
+    }
+    println!("{}", "FAIL".red().bold());
+    std::process::exit(1);
 }
 
 fn cmd_lex(path: &Path) -> Result<(), String> {
@@ -215,7 +259,7 @@ fn cmd_info() -> Result<(), String> {
     );
     println!("────────────────────────────────");
     println!("Toolchain:");
-    println!("  azroc run/check/lex/ast/repl/info");
+    println!("  azroc run/check/verify/lex/ast/repl/info");
     println!("  azro  add/remove/update/upgrade/list/search/info/syntax/run");
     println!("────────────────────────────────");
     println!("Package install (decentralized):");

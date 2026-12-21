@@ -12,6 +12,12 @@ members = [
     "crates/azro-codegen",
     "crates/azro-ir",
     "crates/azro-runtime",
+    "crates/azro-ownership",
+    "crates/azro-verify-kernel",
+    "crates/azro-analysis",
+    "crates/azro-verify-pipeline",
+    "crates/azro-egraph",
+    "crates/azro-loopnest",
 ]
 resolver = "3"
 

@@ -11,11 +11,17 @@
 //! Nothing here creates a managed heap object: there is no GC and no heap.
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
 //! Rust type crosses the boundary (7).
+//!
+//! The services of the explicit domain (decision D-05) live in [`explicit`]:
+//! they are Rust services beside the ABI services and add no C symbol.
+
+pub mod explicit;
 
 use std::ffi::c_void;
 use std::io::Write;
 
 use azro_diagnostics::RuntimeError;
+use explicit::rooted::RootStructure;
 
 /// Major number of the ABI (`azro_abi_version_1 >> 16`), section 7.
 pub const ABI_MAJOR_VERSION: i32 = 1;
@@ -48,6 +54,10 @@ pub mod kind {
     pub const FUNCTION: u8 = 9;
     /// `AZVK_NATIVE_FUNCTION`.
     pub const NATIVE_FUNCTION: u8 = 10;
+    /// `AZVK_REF` (3.3): a rooted handle (section 8, rule M1). Slice 0
+    /// produces none; the `rooted<T>` wrapper of the explicit domain carries
+    /// this kind.
+    pub const REF: u8 = 16;
 }
 
 /// Error codes of 6.1.
@@ -68,6 +78,9 @@ pub mod err {
     pub const OUTPUT: i32 = 6;
     /// 7: `internal error: <detail>`.
     pub const INTERNAL: i32 = 7;
+    /// 13: `size limit exceeded: <limit>` (6.1). No service of version 1
+    /// raises it; the explicit domain raises it for a size that overflows.
+    pub const SIZE_LIMIT: i32 = 13;
 }
 
 /// The default `max_call_depth` (5.2): 1000 nested calls.
@@ -162,6 +175,9 @@ pub struct AzroThread {
     pub max_call_depth: u64,
     /// Beyond offset 24: the text R8 prints for the pending error.
     text: String,
+    /// Appended after the text (M6: the thread state grows at the end): the
+    /// root structure the `rooted<T>` handles name and the collector scans.
+    roots: RootStructure,
 }
 
 impl AzroThread {
@@ -175,7 +191,21 @@ impl AzroThread {
             call_depth: 0,
             max_call_depth,
             text: String::new(),
+            roots: RootStructure::new(),
         }
+    }
+
+    /// The root structure of this thread (M1, M6): the slots the handles of
+    /// kind `AZVK_REF` name, for the scan of the collector.
+    #[must_use]
+    pub fn roots(&self) -> &RootStructure {
+        &self.roots
+    }
+
+    /// The root structure of this thread, for the services of the explicit
+    /// domain.
+    pub fn roots_mut(&mut self) -> &mut RootStructure {
+        &mut self.roots
     }
 }
 

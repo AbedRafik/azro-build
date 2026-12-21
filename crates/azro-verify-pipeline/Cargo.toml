@@ -1,0 +1,19 @@
+[package]
+name = "azro-verify-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional whole-file contract verification of Azro: from the clauses of one verified source file to the verdict of the analysis."
+
+[dependencies]
+azro-ast = { path = "../azro-ast" }
+azro-ir = { path = "../azro-ir" }
+azro-ownership = { path = "../azro-ownership" }
+azro-analysis = { path = "../azro-analysis" }
+
+[dev-dependencies]
+azro-parser = { path = "../azro-parser" }
+azro-verify-kernel = { path = "../azro-verify-kernel" }

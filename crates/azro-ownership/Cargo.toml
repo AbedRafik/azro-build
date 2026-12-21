@@ -1,0 +1,11 @@
+[package]
+name = "azro-ownership"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ownership, borrowing and initialization of Azro: the analysis as side tables over the facts of a function body."
+
+[dependencies]

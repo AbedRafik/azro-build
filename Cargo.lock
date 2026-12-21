@@ -87,6 +87,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "azro-analysis"
+version = "0.1.0"
+dependencies = [
+ "azro-ir",
+ "azro-ownership",
+ "azro-verify-kernel",
+]
+
+[[package]]
 name = "azro-ast"
 version = "0.1.0"
 
@@ -105,6 +114,10 @@ version = "0.1.0"
 dependencies = [
  "thiserror",
 ]
+
+[[package]]
+name = "azro-egraph"
+version = "0.1.0"
 
 [[package]]
 name = "azro-interpreter"
@@ -128,6 +141,14 @@ dependencies = [
  "azro-diagnostics",
  "unicode-ident",
 ]
+
+[[package]]
+name = "azro-loopnest"
+version = "0.1.0"
+
+[[package]]
+name = "azro-ownership"
+version = "0.1.0"
 
 [[package]]
 name = "azro-parser"
@@ -174,9 +195,26 @@ name = "azro-syntax"
 version = "0.1.0"
 
 [[package]]
+name = "azro-verify-kernel"
+version = "0.1.0"
+
+[[package]]
+name = "azro-verify-pipeline"
+version = "0.1.0"
+dependencies = [
+ "azro-analysis",
+ "azro-ast",
+ "azro-ir",
+ "azro-ownership",
+ "azro-parser",
+ "azro-verify-kernel",
+]
+
+[[package]]
 name = "azroc"
 version = "0.1.0"
 dependencies = [
+ "azro-analysis",
  "azro-ast",
  "azro-diagnostics",
  "azro-interpreter",
@@ -185,6 +223,7 @@ dependencies = [
  "azro-pkg",
  "azro-std",
  "azro-syntax",
+ "azro-verify-pipeline",
  "clap",
  "colored",
  "rustyline",

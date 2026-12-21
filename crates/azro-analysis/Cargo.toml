@@ -1,0 +1,14 @@
+[package]
+name = "azro-analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Automatic analysis and optional verified-file contract pipeline of Azro: independent of the front end and of the CLI."
+
+[dependencies]
+azro-ir = { path = "../azro-ir" }
+azro-ownership = { path = "../azro-ownership" }
+azro-verify-kernel = { path = "../azro-verify-kernel" }

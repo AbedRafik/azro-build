@@ -26,9 +26,242 @@ impl<T> Spanned<T> {
     }
 }
 
+/// The module (one source file).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub stmts: Vec<Stmt>,
+    /// The `@verify` directive of the file (decision D-02): the first node of the
+    /// file, at most one. `None` for a file that carries none.
+    pub verify: Option<Spanned<VerifyDirective>>,
+    /// The blocks under the explicit memory policy (decision D-01), in source
+    /// order. The statements of such a block stay, in order, in the list of
+    /// statements that contains the block; an entry gives the span of the words
+    /// `mem explicit` and the span from `mem` to the end of the last statement
+    /// of the block, so a consumer finds the statements of a block by the
+    /// containment of their spans.
+    pub mem_explicit_blocks: Vec<MemExplicitBlock>,
+}
+
+/// The obligations a file selects with `@verify` (proposal section 1.4; the
+/// profile `unsafe` is the decision D-08).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifyDirective {
+    /// The profiles as written, in order. `all` is the short form and is the
+    /// only name of its directive.
+    pub profiles: Vec<Spanned<VerifyProfile>>,
+}
+
+/// A profile of the `@verify` directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyProfile {
+    Memory,
+    Init,
+    Bounds,
+    Int,
+    Contracts,
+    Unsafe,
+    /// The short form: every profile except `int`.
+    All,
+}
+
+/// A block under the explicit memory policy: `mem explicit` followed by an
+/// indented block. See `Module::mem_explicit_blocks`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemExplicitBlock {
+    /// The two words `mem explicit`.
+    pub keyword: Span,
+    /// From `mem` to the end of the last statement of the block.
+    pub span: Span,
+}
+
+/// The verification of a file (card AZ-0097): the answer of
+/// `Module::verification`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileVerification {
+    /// True when the file is a verified file: it carries the `@verify`
+    /// directive, or at least one of its functions carries a `requires` or an
+    /// `ensures` clause.
+    pub is_verified: bool,
+    /// The profiles in force, in the order written: those of the directive, or
+    /// the default `VerifyProfile::DEFAULT` when a clause activates the file.
+    /// Empty in a file that is not verified.
+    pub profiles: Vec<VerifyProfile>,
+    /// What activates the file: the directive, or the first function of the
+    /// file that carries a `requires` or an `ensures` clause. `None` in a file
+    /// that is not verified.
+    pub cause: Option<VerificationCause>,
+}
+
+/// What makes a file a verified file (card AZ-0097).
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerificationCause {
+    /// The `@verify` directive of the file; the span is the directive's own.
+    Directive(Span),
+    /// A function of the file carries a `requires` or an `ensures` clause.
+    Contract {
+        /// The name of the first such function of the file, in source order.
+        fn_name: String,
+        /// The span of the definition of that function.
+        fn_span: Span,
+        /// The first such clause of that function: `Requires` or `Ensures`.
+        clause: ContractKind,
+        /// The span of that clause.
+        clause_span: Span,
+    },
+}
+
+/// A function definition of a file, as `Module::functions` returns it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopedFn<'a> {
+    /// From `fn` or `async` to the end of the last statement of the body.
+    pub span: Span,
+    pub def: &'a FnDef,
+}
+
+impl VerifyProfile {
+    /// The profile in force in a file that a contract clause activates and
+    /// that carries no `@verify` directive (card AZ-0097). PROPOSED: the owner
+    /// decides whether the default profile is `all`.
+    pub const DEFAULT: Self = Self::All;
+}
+
+impl Module {
+    /// The verification of the file (card AZ-0097), computed from the file
+    /// alone. The file is verified when it carries the `@verify` directive or
+    /// when at least one of its functions carries a `requires` or an `ensures`
+    /// clause; the verification then covers every function of the file
+    /// (`Module::functions`) and no function of another file. `mem explicit`
+    /// never activates the file, and neither does an `unsafe contract(...)`
+    /// clause alone.
+    pub fn verification(&self) -> FileVerification {
+        if let Some(directive) = &self.verify {
+            return FileVerification {
+                is_verified: true,
+                profiles: directive
+                    .node
+                    .profiles
+                    .iter()
+                    .map(|profile| profile.node)
+                    .collect(),
+                cause: Some(VerificationCause::Directive(directive.span)),
+            };
+        }
+        for function in self.functions() {
+            let clause = function.def.contracts.iter().find(|clause| {
+                matches!(clause.kind, ContractKind::Requires | ContractKind::Ensures)
+            });
+            if let Some(clause) = clause {
+                return FileVerification {
+                    is_verified: true,
+                    profiles: vec![VerifyProfile::DEFAULT],
+                    cause: Some(VerificationCause::Contract {
+                        fn_name: function.def.name.clone(),
+                        fn_span: function.span,
+                        clause: clause.kind,
+                        clause_span: clause.span,
+                    }),
+                };
+            }
+        }
+        FileVerification {
+            is_verified: false,
+            profiles: Vec::new(),
+            cause: None,
+        }
+    }
+
+    /// Every function definition of the file in source order: the functions
+    /// of the file, its methods and its nested functions, whatever the
+    /// activation of the file. They are the functions the verification covers
+    /// when the file is verified. A lambda is an expression, not a function
+    /// definition.
+    pub fn functions(&self) -> Vec<ScopedFn<'_>> {
+        let mut functions = Vec::new();
+        collect_functions(&self.stmts, &mut functions);
+        functions.sort_by_key(|function| function.span.start);
+        functions
+    }
+}
+
+/// Adds every function definition of `stmts`, and of the statement lists they
+/// hold, to `functions`. Every variant that holds statements is visited: a
+/// statement list that the walk skipped would leave its functions outside the
+/// scope of the verification.
+fn collect_functions<'a>(stmts: &'a [Stmt], functions: &mut Vec<ScopedFn<'a>>) {
+    for stmt in stmts {
+        match &stmt.node {
+            StmtKind::FnDef(def) => {
+                functions.push(ScopedFn {
+                    span: stmt.span,
+                    def,
+                });
+                collect_functions(&def.body, functions);
+            }
+            StmtKind::ClassDef(class) => collect_functions(&class.body, functions),
+            StmtKind::If {
+                then_body,
+                elif_clauses,
+                else_body,
+                ..
+            } => {
+                collect_functions(then_body, functions);
+                for (_, body) in elif_clauses {
+                    collect_functions(body, functions);
+                }
+                if let Some(body) = else_body {
+                    collect_functions(body, functions);
+                }
+            }
+            StmtKind::Unless {
+                body, else_body, ..
+            } => {
+                collect_functions(body, functions);
+                if let Some(body) = else_body {
+                    collect_functions(body, functions);
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Until { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::Repeat { body, .. } => collect_functions(body, functions),
+            StmtKind::Match {
+                arms, else_body, ..
+            } => {
+                for arm in arms {
+                    collect_functions(&arm.body, functions);
+                }
+                if let Some(body) = else_body {
+                    collect_functions(body, functions);
+                }
+            }
+            StmtKind::Try {
+                body,
+                catch_clause,
+                finally_body,
+            } => {
+                collect_functions(body, functions);
+                if let Some(catch) = catch_clause {
+                    collect_functions(&catch.body, functions);
+                }
+                if let Some(body) = finally_body {
+                    collect_functions(body, functions);
+                }
+            }
+            StmtKind::Let { .. }
+            | StmtKind::LetDestruct { .. }
+            | StmtKind::Assign { .. }
+            | StmtKind::AugAssign { .. }
+            | StmtKind::Return(_)
+            | StmtKind::Expr(_)
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Pass
+            | StmtKind::Raise(_)
+            | StmtKind::Import { .. }
+            | StmtKind::FromImport { .. }
+            | StmtKind::Export { .. } => {}
+        }
+    }
 }
 pub type Stmt = Spanned<StmtKind>;
 
@@ -152,6 +385,28 @@ pub struct FnDef {
     pub return_ty: Option<TypeExpr>,
     pub body: Vec<Stmt>,
     pub is_async: bool,
+    /// The words `mem explicit` when the whole function is under the explicit
+    /// memory policy (decision D-01); `None` for the automatic default.
+    pub mem_explicit: Option<Span>,
+    /// The contract clauses of the function (decision D-03), in source order.
+    pub contracts: Vec<ContractClause>,
+}
+/// A contract clause written on a line of the body of a function.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContractClause {
+    pub kind: ContractKind,
+    /// From the first word of the clause to the end of its expression.
+    pub span: Span,
+    /// The boolean expression of `requires` and `ensures`; the call
+    /// `contract(...)` of `unsafe contract(...)`. The name `result` of an
+    /// expression is the return value of the function.
+    pub expr: Expr,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractKind {
+    Requires,
+    Ensures,
+    UnsafeContract,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {

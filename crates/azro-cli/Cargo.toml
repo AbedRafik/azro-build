@@ -25,6 +25,8 @@ azro-interpreter = { path = "../azro-interpreter" }
 azro-std = { path = "../azro-std" }
 azro-pkg = { path = "../azro-pkg" }
 azro-syntax = { path = "../azro-syntax" }
+azro-analysis = { path = "../azro-analysis" }
+azro-verify-pipeline = { path = "../azro-verify-pipeline" }
 clap.workspace = true
 rustyline.workspace = true
 colored.workspace = true

@@ -1,0 +1,632 @@
+//! Loans: the shared and exclusive borrows, their lifetime and their
+//! conflicts (research document 01, section 6; research document 02).
+//!
+//! A borrow creates a loan: it records the place it borrows and the local
+//! that holds the reference. The loan is in scope at a point when the
+//! reference, or a reference derived from it by a reborrow, is still live
+//! there: it ends after the last use of the reference. An access or a move
+//! that overlaps a loan in scope conflicts with it, unless both are shared.
+
+use crate::access::{AccessKind, place_name, statement_accesses, terminator_accesses};
+use crate::cfg::{Cfg, Point};
+use crate::dataflow::{BitSet, ForwardProblem, forward_fixpoint};
+use crate::diagnostics::{Diagnostic, DiagnosticKind, borrow_name};
+use crate::facts::{Body, BorrowKind, LocalId, Place, Position, Projection, StatementKind};
+use std::collections::VecDeque;
+
+/// The index of a loan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LoanId(pub usize);
+
+/// A loan: a borrow and the places it borrows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loan {
+    pub id: LoanId,
+    pub kind: BorrowKind,
+    /// The local that receives the reference.
+    pub holder: LocalId,
+    /// The borrowed place as the statement writes it.
+    pub place: Place,
+    /// The places the loan borrows once the dereferences are resolved: one
+    /// per loan it is derived from, or the place itself.
+    pub resolved: Vec<Place>,
+    /// The loans a reborrow extends.
+    pub parents: Vec<LoanId>,
+    pub point: Point,
+    pub position: Position,
+    /// The position of the last use of the reference that keeps the loan in
+    /// scope.
+    pub last_use: Option<Position>,
+}
+
+/// The loans in scope at the entry of a point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoansAtPoint {
+    pub point: Point,
+    pub loans: Vec<LoanId>,
+}
+
+/// A conflict between an access and a loan in scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    pub loan: LoanId,
+    pub point: Point,
+    pub position: Position,
+    pub kind: DiagnosticKind,
+    /// The access, as the messages name it.
+    pub access: String,
+}
+
+/// The result of the analysis of the loans.
+#[derive(Debug, Default)]
+pub struct BorrowAnalysis {
+    pub loans: Vec<Loan>,
+    /// The locals that may hold the reference of each loan.
+    pub holders: Vec<Vec<LocalId>>,
+    pub loans_in_scope: Vec<LoansAtPoint>,
+    pub conflicts: Vec<Conflict>,
+    pub diagnostics: Vec<Diagnostic>,
+    /// The loans in scope at the entry of each point, before the loan a
+    /// borrow creates there.
+    pub scope_at: Vec<Vec<LoanId>>,
+}
+
+/// The loans a point may create: one per borrow statement.
+fn loan_issues(body: &Body, cfg: &Cfg) -> Vec<Option<LoanId>> {
+    let mut issues = vec![None; cfg.points.len()];
+    let mut next = 0;
+    for (index, &point) in cfg.points.iter().enumerate() {
+        let block = &body.blocks[point.block.0];
+        if point.index < block.statements.len() {
+            if let StatementKind::SharedBorrow { .. } | StatementKind::ExclusiveBorrow { .. } =
+                block.statements[point.index].kind
+            {
+                issues[index] = Some(LoanId(next));
+                next += 1;
+            }
+        }
+    }
+    issues
+}
+
+/// Whether two places without a leading dereference may design the same
+/// storage (proposal, section 3.2, rule 9; research document 01, section 6).
+pub fn places_overlap(a: &Place, b: &Place) -> bool {
+    if a.base != b.base {
+        return false;
+    }
+    for (x, y) in a.projections.iter().zip(&b.projections) {
+        match (x, y) {
+            (Projection::Field { index: i, .. }, Projection::Field { index: j, .. }) => {
+                if i != j {
+                    return false;
+                }
+            }
+            (Projection::ConstIndex(i), Projection::ConstIndex(j)) => {
+                if i != j {
+                    return false;
+                }
+            }
+            (Projection::Deref, _) | (_, Projection::Deref) => return true,
+            (Projection::Field { .. }, _) | (_, Projection::Field { .. }) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The forward problem of the holders: the pairs (loan, local) such that the
+/// local may hold the reference of the loan. A reborrow through a reference
+/// and a copy or a move of a reference local add holders; nothing removes
+/// them, since the liveness of the local ends the loan.
+struct Holders<'a> {
+    body: &'a Body,
+    cfg: &'a Cfg,
+    issues: &'a [Option<LoanId>],
+    loan_count: usize,
+}
+
+impl ForwardProblem for Holders<'_> {
+    fn bits(&self) -> usize {
+        self.loan_count * self.body.locals.len()
+    }
+
+    fn initial(&self) -> BitSet {
+        BitSet::new(self.bits())
+    }
+
+    fn statement(&self, point: Point, state: &mut BitSet) {
+        let locals = self.body.locals.len();
+        let block = &self.body.blocks[point.block.0];
+        if point.index == block.statements.len() {
+            return;
+        }
+        let index = self.cfg.index_of(point);
+        match &block.statements[point.index].kind {
+            StatementKind::SharedBorrow { result, place }
+            | StatementKind::ExclusiveBorrow { result, place } => {
+                if place.through_reference() {
+                    let base = place.base.0;
+                    for loan in 0..self.loan_count {
+                        if state.contains(loan * locals + base) {
+                            state.set(loan * locals + result.0);
+                        }
+                    }
+                }
+                if let Some(loan) = self.issues[index] {
+                    state.set(loan.0 * locals + result.0);
+                }
+            }
+            StatementKind::Move { target, source } | StatementKind::Copy { target, source } => {
+                if target.is_plain_local() && source.is_plain_local() {
+                    for loan in 0..self.loan_count {
+                        if state.contains(loan * locals + source.base.0) {
+                            state.set(loan * locals + target.base.0);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn edge(&self, _edge: &crate::cfg::Edge, _state: &mut BitSet) {}
+}
+
+/// The forward problem of the loans in scope: a borrow creates its loan, and
+/// a loan ends where no local that holds its reference is live anymore.
+struct LoansInScope<'a> {
+    cfg: &'a Cfg,
+    holders: &'a [Vec<LocalId>],
+    live: &'a [BitSet],
+    issues: &'a [Option<LoanId>],
+}
+
+impl ForwardProblem for LoansInScope<'_> {
+    fn bits(&self) -> usize {
+        self.holders.len()
+    }
+
+    fn initial(&self) -> BitSet {
+        BitSet::new(self.bits())
+    }
+
+    fn statement(&self, point: Point, state: &mut BitSet) {
+        let index = self.cfg.index_of(point);
+        self.end_dead_loans(index, state);
+        if let Some(loan) = self.issues[index] {
+            state.set(loan.0);
+        }
+    }
+
+    fn edge(&self, _edge: &crate::cfg::Edge, _state: &mut BitSet) {}
+}
+
+impl LoansInScope<'_> {
+    fn end_dead_loans(&self, index: usize, state: &mut BitSet) {
+        for loan in 0..self.holders.len() {
+            if state.contains(loan)
+                && self.holders[loan]
+                    .iter()
+                    .all(|holder| !self.live[index].contains(holder.0))
+            {
+                state.clear(loan);
+            }
+        }
+    }
+}
+
+/// Analyses the loans of the body. `live` is the liveness at the entry of
+/// each point and `implicit_releases` the assignments that release the old
+/// value of their target first.
+pub fn analyze_borrows(
+    body: &Body,
+    cfg: &Cfg,
+    live: &[BitSet],
+    implicit_releases: &[(Point, Place)],
+) -> BorrowAnalysis {
+    let issues = loan_issues(body, cfg);
+    let loan_count = issues.iter().flatten().count();
+    let holders_problem = Holders {
+        body,
+        cfg,
+        issues: &issues,
+        loan_count,
+    };
+    let holder_states = forward_fixpoint(cfg, &holders_problem);
+    let locals = body.locals.len();
+    let mut holders: Vec<Vec<LocalId>> = vec![Vec::new(); loan_count];
+    for state in &holder_states {
+        for loan in 0..loan_count {
+            for local in 0..locals {
+                if state.contains(loan * locals + local) && !holders[loan].contains(&LocalId(local))
+                {
+                    holders[loan].push(LocalId(local));
+                }
+            }
+        }
+    }
+    let scope_problem = LoansInScope {
+        cfg,
+        holders: &holders,
+        live,
+        issues: &issues,
+    };
+    let mut loan_states = forward_fixpoint(cfg, &scope_problem);
+    let mut scope_at: Vec<Vec<LoanId>> = Vec::with_capacity(cfg.points.len());
+    let mut loans: Vec<Loan> = Vec::with_capacity(loan_count);
+    for (index, &point) in cfg.points.iter().enumerate() {
+        scope_problem.end_dead_loans(index, &mut loan_states[index]);
+        scope_at.push(loan_states[index].iter().map(LoanId).collect());
+        if let Some(loan) = issues[index] {
+            let block = &body.blocks[point.block.0];
+            let statement = &block.statements[point.index];
+            let (kind, result, place) = match &statement.kind {
+                StatementKind::SharedBorrow { result, place } => {
+                    (BorrowKind::Shared, *result, place)
+                }
+                StatementKind::ExclusiveBorrow { result, place } => {
+                    (BorrowKind::Exclusive, *result, place)
+                }
+                _ => unreachable!("a loan is created by a borrow"),
+            };
+            let mut parents = Vec::new();
+            if place.through_reference() {
+                for parent in 0..loan_count {
+                    if holder_states[index].contains(parent * locals + place.base.0) {
+                        parents.push(LoanId(parent));
+                    }
+                }
+            }
+            loans.push(Loan {
+                id: loan,
+                kind,
+                holder: result,
+                place: place.clone(),
+                resolved: Vec::new(),
+                parents,
+                point,
+                position: statement.position,
+                last_use: None,
+            });
+        }
+    }
+    // The resolved places of a reborrow come from its parents; a loop may
+    // create a parent after its derived loan in the order of the points.
+    loop {
+        let mut changed = false;
+        for loan in 0..loan_count {
+            let (place, parents) = (loans[loan].place.clone(), loans[loan].parents.clone());
+            let resolved = if place.through_reference() {
+                let tail = &place.projections[1..];
+                let mut resolved = Vec::new();
+                for parent in &parents {
+                    for borrowed in &loans[parent.0].resolved {
+                        resolved.push(borrowed.clone().append(tail));
+                    }
+                }
+                resolved
+            } else {
+                vec![place.clone()]
+            };
+            if resolved != loans[loan].resolved {
+                loans[loan].resolved = resolved;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for loan in 0..loan_count {
+        let mut last: Option<(usize, Position)> = None;
+        for (index, &point) in cfg.points.iter().enumerate() {
+            if !scope_at[index].contains(&LoanId(loan)) {
+                continue;
+            }
+            let used = holders[loan].iter().any(|holder| {
+                live[index].contains(holder.0) && uses_holder_at(body, point, *holder)
+            });
+            if used {
+                last = Some((index, position_of(body, point)));
+            }
+        }
+        loans[loan].last_use = last.map(|(_, position)| position);
+    }
+    let loans_in_scope = cfg
+        .points
+        .iter()
+        .zip(&scope_at)
+        .map(|(&point, loans)| LoansAtPoint {
+            point,
+            loans: loans.clone(),
+        })
+        .collect();
+
+    let mut analysis = BorrowAnalysis {
+        loans,
+        holders,
+        loans_in_scope,
+        conflicts: Vec::new(),
+        diagnostics: Vec::new(),
+        scope_at,
+    };
+    check_conflicts(body, cfg, implicit_releases, &holder_states, &mut analysis);
+    analysis
+}
+
+fn position_of(body: &Body, point: Point) -> Position {
+    let block = &body.blocks[point.block.0];
+    if point.index == block.statements.len() {
+        block.terminator.position
+    } else {
+        block.statements[point.index].position
+    }
+}
+
+fn uses_holder_at(body: &Body, point: Point, holder: LocalId) -> bool {
+    crate::dataflow::locals_used_at(body, point).contains(&holder)
+}
+
+/// The first use of a holder of `loan` from the point of index `from`, the
+/// one closest to it; a definition of a holder ends the search for it.
+fn first_later_use(
+    body: &Body,
+    cfg: &Cfg,
+    holders: &[LocalId],
+    from: usize,
+    skip_self: bool,
+) -> Option<Position> {
+    let mut best: Option<(usize, Position)> = None;
+    for holder in holders {
+        let mut queue = VecDeque::from([(from, 0usize)]);
+        let mut visited = vec![false; cfg.points.len()];
+        visited[from] = true;
+        while let Some((index, depth)) = queue.pop_front() {
+            let point = cfg.points[index];
+            if !(skip_self && index == from) && uses_holder_at(body, point, *holder) {
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_depth, _)| depth < *best_depth)
+                {
+                    best = Some((depth, position_of(body, point)));
+                }
+                break;
+            }
+            let defines = defines_local(body, point, *holder);
+            if defines && index != from {
+                continue;
+            }
+            for &edge in &cfg.out_edges[index] {
+                let next = cfg.index_of(cfg.edges[edge].to);
+                if !visited[next] {
+                    visited[next] = true;
+                    queue.push_back((next, depth + 1));
+                }
+            }
+        }
+    }
+    best.map(|(_, position)| position)
+}
+
+/// The first use of a holder of a loan from the point of index `from`.
+pub fn later_use_from(
+    body: &Body,
+    cfg: &Cfg,
+    holders: &[LocalId],
+    from: usize,
+) -> Option<Position> {
+    first_later_use(body, cfg, holders, from, false)
+}
+
+fn defines_local(body: &Body, point: Point, local: LocalId) -> bool {
+    let block = &body.blocks[point.block.0];
+    if point.index == block.statements.len() {
+        return false;
+    }
+    crate::access::definition(&block.statements[point.index].kind)
+        .is_some_and(|target| target.base == local && target.is_plain_local())
+}
+
+fn check_conflicts(
+    body: &Body,
+    cfg: &Cfg,
+    implicit_releases: &[(Point, Place)],
+    holder_states: &[BitSet],
+    analysis: &mut BorrowAnalysis,
+) {
+    let locals = body.locals.len();
+    let mut reported: Vec<(usize, LoanId, String)> = Vec::new();
+    for (index, &point) in cfg.points.iter().enumerate() {
+        let block = &body.blocks[point.block.0];
+        let (position, mut accesses) = if point.index == block.statements.len() {
+            (
+                block.terminator.position,
+                terminator_accesses(&block.terminator.kind),
+            )
+        } else {
+            (
+                block.statements[point.index].position,
+                statement_accesses(&block.statements[point.index].kind),
+            )
+        };
+        for (release_point, target) in implicit_releases {
+            if *release_point == point {
+                accesses.push(crate::access::Access {
+                    place: target.clone(),
+                    kind: AccessKind::MoveOut,
+                    role: "release of the old value",
+                });
+            }
+        }
+        for access in &accesses {
+            let through = access.place.through_reference();
+            let own: Vec<LoanId> = if through {
+                (0..analysis.loans.len())
+                    .filter(|loan| {
+                        holder_states[index].contains(loan * locals + access.place.base.0)
+                            && analysis.scope_at[index].contains(&LoanId(*loan))
+                    })
+                    .map(LoanId)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let resolved: Vec<Place> = if through {
+                own.iter()
+                    .flat_map(|loan| {
+                        analysis.loans[loan.0]
+                            .resolved
+                            .iter()
+                            .map(|place| place.clone().append(&access.place.projections[1..]))
+                    })
+                    .collect()
+            } else {
+                vec![access.place.clone()]
+            };
+            let access_name = match access.role {
+                "shared borrow" | "exclusive borrow" => {
+                    borrow_name(access_kind_to_borrow(access.kind))
+                }
+                _ => access.role,
+            };
+            for loan in analysis.scope_at[index].clone() {
+                let borrowed = &analysis.loans[loan.0];
+                if own.contains(&loan) {
+                    if access.kind == AccessKind::Write && borrowed.kind == BorrowKind::Shared {
+                        let name = place_name(body, &borrowed.place);
+                        let mut diagnostic = Diagnostic::new(
+                            DiagnosticKind::Access,
+                            position,
+                            name.clone(),
+                            format!("write of `{name}` through a shared borrow"),
+                        );
+                        diagnostic = diagnostic.with_label(
+                            borrowed.position,
+                            format!("shared borrow of `{name}` here"),
+                        );
+                        if let Some(use_position) =
+                            first_later_use(body, cfg, &analysis.holders[loan.0], index, true)
+                        {
+                            diagnostic =
+                                diagnostic.with_label(use_position, "the borrow later used here");
+                        }
+                        analysis.diagnostics.push(diagnostic);
+                        analysis.conflicts.push(Conflict {
+                            loan,
+                            point,
+                            position,
+                            kind: DiagnosticKind::Access,
+                            access: access_name.to_string(),
+                        });
+                        // One diagnostic per access.
+                        break;
+                    }
+                    continue;
+                }
+                let compatible =
+                    access.kind == AccessKind::Read && borrowed.kind == BorrowKind::Shared;
+                let overlaps = resolved.iter().any(|place| {
+                    borrowed
+                        .resolved
+                        .iter()
+                        .any(|other| places_overlap(place, other))
+                });
+                if compatible || !overlaps {
+                    continue;
+                }
+                let key = (index, loan, access_name.to_string());
+                if reported.contains(&key) {
+                    continue;
+                }
+                reported.push(key);
+                // The message names the place of the access; the label names
+                // the place of the first loan.
+                let name = place_name(body, &access.place);
+                let borrowed_name = place_name(body, &borrowed.place);
+                let later_use = first_later_use(body, cfg, &analysis.holders[loan.0], index, false);
+                let first = format!("{} of `{borrowed_name}` here", borrow_name(borrowed.kind));
+                let is_borrow = matches!(access.role, "shared borrow" | "exclusive borrow");
+                let diagnostic = match (access.kind, is_borrow) {
+                    (_, true) => {
+                        let mut diagnostic = Diagnostic::new(
+                            DiagnosticKind::Conflict,
+                            position,
+                            name.clone(),
+                            format!("conflicting {} of `{name}`", access_name),
+                        );
+                        diagnostic = diagnostic.with_label(borrowed.position, first);
+                        if let Some(use_position) = later_use {
+                            diagnostic =
+                                diagnostic.with_label(use_position, "first borrow later used here");
+                        }
+                        diagnostic
+                    }
+                    (AccessKind::Read, false) => {
+                        let mut diagnostic = Diagnostic::new(
+                            DiagnosticKind::Access,
+                            position,
+                            name.clone(),
+                            format!("use of `{name}` while it is exclusively borrowed"),
+                        );
+                        diagnostic = diagnostic.with_label(borrowed.position, first);
+                        if let Some(use_position) = later_use {
+                            diagnostic =
+                                diagnostic.with_label(use_position, "the borrow later used here");
+                        }
+                        diagnostic
+                    }
+                    (AccessKind::MoveOut, false) => {
+                        let mut diagnostic = Diagnostic::new(
+                            DiagnosticKind::MovedWhileLoaned,
+                            position,
+                            name.clone(),
+                            format!("move out of `{name}` because it is borrowed"),
+                        );
+                        diagnostic = diagnostic.with_label(borrowed.position, first);
+                        if let Some(use_position) = later_use {
+                            diagnostic =
+                                diagnostic.with_label(use_position, "the borrow later used here");
+                        }
+                        diagnostic
+                    }
+                    (AccessKind::Write, false) => {
+                        let mut diagnostic = Diagnostic::new(
+                            DiagnosticKind::Access,
+                            position,
+                            name.clone(),
+                            format!(
+                                "assignment to `{name}` while it is {} borrowed",
+                                borrowed.kind
+                            ),
+                        );
+                        diagnostic = diagnostic.with_label(borrowed.position, first);
+                        if let Some(use_position) = later_use {
+                            diagnostic =
+                                diagnostic.with_label(use_position, "the borrow later used here");
+                        }
+                        diagnostic
+                    }
+                };
+                let kind = diagnostic.kind;
+                analysis.diagnostics.push(diagnostic);
+                analysis.conflicts.push(Conflict {
+                    loan,
+                    point,
+                    position,
+                    kind,
+                    access: access_name.to_string(),
+                });
+                // One diagnostic per access.
+                break;
+            }
+        }
+    }
+}
+
+fn access_kind_to_borrow(kind: AccessKind) -> BorrowKind {
+    match kind {
+        AccessKind::Write => BorrowKind::Exclusive,
+        _ => BorrowKind::Shared,
+    }
+}

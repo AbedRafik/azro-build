@@ -31,6 +31,9 @@ const PARSER_STACK_SIZE: usize = 32 * 1024 * 1024;
 /// The part of it the parser may use before it reports the recursion limit;
 /// the rest is a margin for frames that run between two nesting checks.
 const PARSER_STACK_BUDGET: usize = PARSER_STACK_SIZE - 1024 * 1024;
+/// The reason of the error E-VFY-DIR for a directive that is not the first node of its file.
+const MISPLACED_DIRECTIVE: &str =
+    "the directive is the first node of the file, before every statement";
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -44,6 +47,9 @@ pub struct Parser {
     /// is reported. Zero disables the check.
     stack_floor: usize,
     stack_budget_hit: bool,
+    /// The blocks under the explicit memory policy met so far, in source order.
+    /// `parse_statements` moves them into the module.
+    mem_explicit_blocks: Vec<MemExplicitBlock>,
 }
 impl Parser {
     pub fn new(mut tokens: Vec<Token>, src: &str) -> Self {
@@ -60,6 +66,7 @@ impl Parser {
             recursion_depth: 0,
             stack_floor: 0,
             stack_budget_hit: false,
+            mem_explicit_blocks: Vec::new(),
         }
     }
     fn peek(&self) -> &TokenKind {
@@ -67,6 +74,17 @@ impl Parser {
             .get(self.pos)
             .map(|t| &t.kind)
             .unwrap_or(&TokenKind::Eof)
+    }
+    /// The kind of the token `offset` tokens after the current one.
+    fn peek_at(&self, offset: usize) -> &TokenKind {
+        self.tokens
+            .get(self.pos + offset)
+            .map(|t| &t.kind)
+            .unwrap_or(&TokenKind::Eof)
+    }
+    /// True when the current token is the name `word`.
+    fn at_name(&self, word: &str) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if name == word)
     }
     fn peek_tok(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
@@ -83,6 +101,24 @@ impl Parser {
     }
     fn span(&self) -> Span {
         self.peek_tok().span
+    }
+
+    /// The span of the last token consumed. It is the end of a construct
+    /// (card AZ-0098): `span` gives the token that follows it, which is not
+    /// part of it.
+    fn last_span(&self) -> Span {
+        self.tokens[self.pos.saturating_sub(1)].span
+    }
+
+    /// The span of a statement that ends with a block: from its first token to
+    /// the end of the last statement of the block (card AZ-0098). A block
+    /// without a statement ends at the last token consumed.
+    fn span_of_block(&self, start: Span, body: &[Stmt]) -> Span {
+        let end = match body.last() {
+            Some(stmt) => stmt.span,
+            None => self.last_span(),
+        };
+        start.merge(end)
     }
 
     /// Bound recursive expression productions so hostile source cannot
@@ -136,6 +172,9 @@ impl Parser {
         }
     }
     fn expect(&mut self, k: TokenKind, d: &str) -> Result<&Token, ParseError> {
+        if matches!(self.peek(), TokenKind::Verify) {
+            return Err(self.verify_directive_error(MISPLACED_DIRECTIVE));
+        }
         if std::mem::discriminant(self.peek()) == std::mem::discriminant(&k) {
             Ok(self.advance())
         } else {
@@ -167,11 +206,127 @@ impl Parser {
     fn parse_statements(&mut self) -> Result<Module, ParseError> {
         let mut stmts = Vec::new();
         self.skip_nl();
+        // The `@verify` directive is the first node of the file (decision D-02):
+        // blank lines and comments may come before it, no statement may.
+        let verify = if matches!(self.peek(), TokenKind::Verify) {
+            Some(self.parse_verify_directive()?)
+        } else {
+            None
+        };
+        // The directive leaves the end of its line.
+        self.skip_nl();
         while !matches!(self.peek(), TokenKind::Eof) {
-            stmts.push(self.parse_stmt()?);
+            if matches!(self.peek(), TokenKind::Verify) {
+                let reason = match &verify {
+                    Some(first) => {
+                        let at = offset_to_location(&self.src, first.span.start);
+                        format!(
+                            "a file carries at most one directive, and the first one is at {at}"
+                        )
+                    }
+                    None => MISPLACED_DIRECTIVE.to_string(),
+                };
+                return Err(self.verify_directive_error(&reason));
+            }
+            if let Some(clause) = self.misplaced_contract_clause() {
+                // Card AZ-0097: the top level of a file is not the body of a
+                // function.
+                return Err(self.contract_outside_function_error(clause));
+            }
+            if self.at_mem_explicit_block() {
+                stmts.extend(self.parse_mem_explicit_block()?);
+            } else {
+                stmts.push(self.parse_stmt()?);
+            }
             self.skip_nl();
         }
-        Ok(Module { stmts })
+        let mut mem_explicit_blocks = std::mem::take(&mut self.mem_explicit_blocks);
+        // In source order: a nested block is recorded before the block that
+        // holds it, because it ends first.
+        mem_explicit_blocks.sort_by_key(|block| block.span.start);
+        Ok(Module {
+            stmts,
+            verify,
+            mem_explicit_blocks,
+        })
+    }
+
+    /// `@verify` and its list of profiles, up to the end of its line.
+    fn parse_verify_directive(&mut self) -> Result<Spanned<VerifyDirective>, ParseError> {
+        let start = self.span();
+        self.advance();
+        let mut profiles = vec![self.parse_verify_profile()?];
+        // The short form `all` selects every profile: it is written alone, at
+        // the first name of the list or at any later one.
+        const ALL_ALONE: &str =
+            "the end of the directive: `all` selects every profile and is written alone";
+        while self.eat(&TokenKind::Comma) {
+            if matches!(
+                profiles.last().map(|profile| profile.node),
+                Some(VerifyProfile::All)
+            ) {
+                return Err(ParseError::Expected {
+                    loc: self.loc(),
+                    expected: ALL_ALONE.to_string(),
+                    got: format!("{:?}", self.peek()),
+                });
+            }
+            let profile = self.parse_verify_profile()?;
+            if profile.node == VerifyProfile::All {
+                return Err(ParseError::Expected {
+                    loc: offset_to_location(&self.src, profile.span.start),
+                    expected: ALL_ALONE.to_string(),
+                    got: format!("{:?}", TokenKind::Ident("all".to_string())),
+                });
+            }
+            profiles.push(profile);
+        }
+        let end = profiles.last().map_or(start, |profile| profile.span);
+        if !matches!(self.peek(), TokenKind::Newline | TokenKind::Eof) {
+            return Err(ParseError::Expected {
+                loc: self.loc(),
+                expected: "the end of the directive (a line ending)".to_string(),
+                got: format!("{:?}", self.peek()),
+            });
+        }
+        Ok(Spanned::new(VerifyDirective { profiles }, start.merge(end)))
+    }
+
+    /// One name of the list of profiles of the directive.
+    fn parse_verify_profile(&mut self) -> Result<Spanned<VerifyProfile>, ParseError> {
+        let profile = match self.peek() {
+            TokenKind::Ident(name) => match name.as_str() {
+                "memory" => VerifyProfile::Memory,
+                "init" => VerifyProfile::Init,
+                "bounds" => VerifyProfile::Bounds,
+                "int" => VerifyProfile::Int,
+                "contracts" => VerifyProfile::Contracts,
+                "unsafe" => VerifyProfile::Unsafe,
+                "all" => VerifyProfile::All,
+                _ => return Err(self.unknown_profile()),
+            },
+            _ => return Err(self.unknown_profile()),
+        };
+        let span = self.span();
+        self.advance();
+        Ok(Spanned::new(profile, span))
+    }
+
+    fn unknown_profile(&self) -> ParseError {
+        ParseError::Expected {
+            loc: self.loc(),
+            expected: "a profile of `@verify`: `memory`, `init`, `bounds`, `int`, `contracts`, `unsafe` or `all`"
+                .to_string(),
+            got: format!("{:?}", self.peek()),
+        }
+    }
+
+    /// The error E-VFY-DIR at the current token, which is a `@verify` token.
+    fn verify_directive_error(&self, reason: &str) -> ParseError {
+        ParseError::VerifyDirective {
+            loc: self.loc(),
+            reason: reason.to_string(),
+        }
     }
 
     /// Parses the module again on a thread whose stack size is known. The
@@ -185,6 +340,7 @@ impl Parser {
         self.block_depth = 0;
         self.recursion_depth = 0;
         self.stack_budget_hit = false;
+        self.mem_explicit_blocks.clear();
         std::thread::scope(|scope| -> Result<Module, ParseError> {
             let handle = std::thread::Builder::new()
                 .stack_size(PARSER_STACK_SIZE)
@@ -252,6 +408,8 @@ impl Parser {
             TokenKind::Question => self.parse_print_shorthand(),
             // `export name` — marks a binding as exported from the module
             TokenKind::Export => self.parse_export(),
+            // The `@verify` directive is admitted at the head of the file only.
+            TokenKind::Verify => Err(self.verify_directive_error(MISPLACED_DIRECTIVE)),
             _ => {
                 let expr = self.parse_expr()?;
                 self.parse_assign_or_expr(expr, start)
@@ -265,7 +423,7 @@ impl Parser {
         let start = self.span();
         self.advance(); // consume `export`
         let name = self.expect_ident()?;
-        let end = self.span();
+        let end = self.last_span();
         self.eat_nl();
         Ok(Spanned::new(StmtKind::Export { name }, start.merge(end)))
     }
@@ -435,6 +593,12 @@ impl Parser {
                 break;
             }
         }
+        let span = self.span_of_block(
+            start,
+            els.as_deref()
+                .or_else(|| elifs.last().map(|(_, body)| body.as_slice()))
+                .unwrap_or(&then),
+        );
         Ok(Spanned::new(
             StmtKind::If {
                 condition: cond,
@@ -442,7 +606,7 @@ impl Parser {
                 elif_clauses: elifs,
                 else_body: els,
             },
-            start.merge(self.span()),
+            span,
         ))
     }
 
@@ -455,12 +619,13 @@ impl Parser {
         self.loop_depth += 1;
         let body = self.parse_block()?;
         self.loop_depth -= 1;
+        let span = self.span_of_block(start, &body);
         Ok(Spanned::new(
             StmtKind::While {
                 condition: cond,
                 body,
             },
-            start.merge(self.span()),
+            span,
         ))
     }
 
@@ -473,12 +638,13 @@ impl Parser {
         self.loop_depth += 1;
         let body = self.parse_block()?;
         self.loop_depth -= 1;
+        let span = self.span_of_block(start, &body);
         Ok(Spanned::new(
             StmtKind::Until {
                 condition: cond,
                 body,
             },
-            start.merge(self.span()),
+            span,
         ))
     }
 
@@ -497,13 +663,14 @@ impl Parser {
         } else {
             None
         };
+        let span = self.span_of_block(start, else_body.as_deref().unwrap_or(&body));
         Ok(Spanned::new(
             StmtKind::Unless {
                 condition: cond,
                 body,
                 else_body,
             },
-            start.merge(self.span()),
+            span,
         ))
     }
 
@@ -516,10 +683,8 @@ impl Parser {
         self.loop_depth += 1;
         let body = self.parse_block()?;
         self.loop_depth -= 1;
-        Ok(Spanned::new(
-            StmtKind::Repeat { count, body },
-            start.merge(self.span()),
-        ))
+        let span = self.span_of_block(start, &body);
+        Ok(Spanned::new(StmtKind::Repeat { count, body }, span))
     }
 
     fn parse_match(&mut self) -> Result<Stmt, ParseError> {
@@ -550,13 +715,20 @@ impl Parser {
             arms.push(MatchArm { pattern, body });
         }
         self.eat(&TokenKind::Dedent);
+        let span = self.span_of_block(
+            start,
+            else_body
+                .as_deref()
+                .or_else(|| arms.last().map(|arm| arm.body.as_slice()))
+                .unwrap_or(&[]),
+        );
         Ok(Spanned::new(
             StmtKind::Match {
                 expr,
                 arms,
                 else_body,
             },
-            start.merge(self.span()),
+            span,
         ))
     }
 
@@ -571,10 +743,8 @@ impl Parser {
         self.loop_depth += 1;
         let body = self.parse_block()?;
         self.loop_depth -= 1;
-        Ok(Spanned::new(
-            StmtKind::For { name, iter, body },
-            start.merge(self.span()),
-        ))
+        let span = self.span_of_block(start, &body);
+        Ok(Spanned::new(StmtKind::For { name, iter, body }, span))
     }
 
     fn parse_fn(&mut self) -> Result<Stmt, ParseError> {
@@ -604,16 +774,33 @@ impl Parser {
         self.expect(TokenKind::RParen, "`)`")?;
 
         self.validate_params(&params)?;
+        // The memory policy of the whole function (decision D-01) is written
+        // `mem explicit`, before or after the return type, once.
+        let mem_before = self.eat_mem_explicit();
         let ret = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type()?)
         } else {
             None
         };
+        let mem_after = self.eat_mem_explicit();
+        let mem_explicit = match (mem_before, mem_after) {
+            (Some(span), None) | (None, Some(span)) => Some(span),
+            (Some(_), Some(second)) => {
+                return Err(ParseError::Expected {
+                    loc: offset_to_location(&self.src, second.start),
+                    expected: "the body of the function (`mem explicit` is written once)"
+                        .to_string(),
+                    got: format!("{:?}", TokenKind::Ident("mem".to_string())),
+                });
+            }
+            (None, None) => None,
+        };
         self.eat_optional_colon();
         self.eat_nl();
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         self.fn_depth += 1;
-        let body_result = self.parse_block();
+        let mut contracts = Vec::new();
+        let body_result = self.parse_block_with_contracts(Some(&mut contracts));
         self.fn_depth -= 1;
         self.loop_depth = saved_loop_depth;
         let mut body = body_result?;
@@ -623,6 +810,7 @@ impl Parser {
         // that returns the last expression's value.
         apply_implicit_return(&mut body);
 
+        let span = self.span_of_block(start, &body);
         Ok(Spanned::new(
             StmtKind::FnDef(FnDef {
                 name,
@@ -630,9 +818,172 @@ impl Parser {
                 return_ty: ret,
                 body,
                 is_async,
+                mem_explicit,
+                contracts,
             }),
-            start.merge(self.span()),
+            span,
         ))
+    }
+
+    /// True when the current token is the name `mem` followed by the name
+    /// `explicit`: the two words of the modifier of a function, where nothing
+    /// else can follow the parameter list.
+    fn at_mem_explicit(&self) -> bool {
+        self.at_name("mem")
+            && matches!(self.peek_at(1), TokenKind::Ident(word) if word == "explicit")
+    }
+
+    /// True when a block under the explicit memory policy starts at the
+    /// current token: `mem explicit`, an optional colon, the end of the line
+    /// and an indented block. Without that block, `mem` and `explicit` are two
+    /// names written one after the other, as before the construct.
+    fn at_mem_explicit_block(&self) -> bool {
+        if !self.at_mem_explicit() {
+            return false;
+        }
+        let mut offset = 2;
+        if matches!(self.peek_at(offset), TokenKind::Colon) {
+            offset += 1;
+        }
+        if !matches!(self.peek_at(offset), TokenKind::Newline) {
+            return false;
+        }
+        while matches!(self.peek_at(offset), TokenKind::Newline) {
+            offset += 1;
+        }
+        matches!(self.peek_at(offset), TokenKind::Indent)
+    }
+
+    /// Eats the modifier `mem explicit` of a function and gives its span.
+    fn eat_mem_explicit(&mut self) -> Option<Span> {
+        if !self.at_mem_explicit() {
+            return None;
+        }
+        let start = self.span();
+        self.advance();
+        let end = self.span();
+        self.advance();
+        Some(start.merge(end))
+    }
+
+    /// A block under the explicit memory policy: `mem explicit`, an optional
+    /// colon and an indented block. The statements of the block are returned
+    /// to the list that contains the construct, in order; the block itself is
+    /// recorded with its spans (see `Module::mem_explicit_blocks`).
+    fn parse_mem_explicit_block(&mut self) -> Result<Vec<Stmt>, ParseError> {
+        let keyword = self
+            .eat_mem_explicit()
+            .expect("the caller checked for `mem explicit`");
+        self.eat_optional_colon();
+        self.skip_nl();
+        let body = self.parse_block()?;
+        let end = body.last().map_or(keyword.end, |stmt| stmt.span.end);
+        self.mem_explicit_blocks.push(MemExplicitBlock {
+            keyword,
+            span: Span::new(keyword.start, end),
+        });
+        Ok(body)
+    }
+
+    /// The clause written on the line that starts at the current token when
+    /// that line cannot be an expression statement, for a statement list that
+    /// is not the body of a function: the clause is then written outside every
+    /// function (card AZ-0097). `requires(x)`, `requires[0]` and `requires - 1`
+    /// stay the expressions they are outside a function. The result names the
+    /// clause.
+    fn misplaced_contract_clause(&self) -> Option<&'static str> {
+        match (self.peek(), self.peek_at(1), self.peek_at(2)) {
+            (TokenKind::Ident(word), next, _)
+                if (word == "requires" || word == "ensures")
+                    && starts_expression_after_a_name(next) =>
+            {
+                Some(if word == "requires" {
+                    "requires"
+                } else {
+                    "ensures"
+                })
+            }
+            (TokenKind::Ident(word), TokenKind::Ident(contract), TokenKind::LParen)
+                if word == "unsafe" && contract == "contract" =>
+            {
+                Some("unsafe contract")
+            }
+            _ => None,
+        }
+    }
+
+    /// The error E-VFY-CLAUSE for the clause that starts at the current token.
+    fn contract_outside_function_error(&self, clause: &str) -> ParseError {
+        ParseError::ContractOutsideFunction {
+            loc: self.loc(),
+            clause: clause.to_string(),
+        }
+    }
+
+    /// The clause written on the line that starts at the current token, when
+    /// there is one: `requires` and `ensures` are clauses when any expression
+    /// of the language follows them (card AZ-0097), and `unsafe contract` is a
+    /// clause when `(` follows the two words. Only the body of a function
+    /// asks (`parse_block_inner`).
+    fn peek_contract_clause(&self) -> Option<ContractKind> {
+        match (self.peek(), self.peek_at(1), self.peek_at(2)) {
+            (TokenKind::Ident(word), next, _) if word == "requires" || word == "ensures" => {
+                starts_clause_expression(next).then_some(if word == "requires" {
+                    ContractKind::Requires
+                } else {
+                    ContractKind::Ensures
+                })
+            }
+            (TokenKind::Ident(word), TokenKind::Ident(contract), TokenKind::LParen)
+                if word == "unsafe" && contract == "contract" =>
+            {
+                Some(ContractKind::UnsafeContract)
+            }
+            _ => None,
+        }
+    }
+
+    /// One contract clause, up to the end of its line.
+    fn parse_contract_clause(&mut self, kind: ContractKind) -> Result<ContractClause, ParseError> {
+        let start = self.span();
+        let expr = match kind {
+            ContractKind::Requires | ContractKind::Ensures => {
+                self.advance();
+                self.parse_expr()?
+            }
+            ContractKind::UnsafeContract => {
+                self.advance();
+                let contract = self.span();
+                self.advance();
+                self.expect(TokenKind::LParen, "`(` after `unsafe contract`")?;
+                let (args, kwargs) = self.parse_call_args()?;
+                let end = self.expect(TokenKind::RParen, "`)`")?.span;
+                Spanned::new(
+                    ExprKind::Call {
+                        callee: Box::new(Spanned::new(
+                            ExprKind::Name("contract".to_string()),
+                            contract,
+                        )),
+                        args,
+                        kwargs,
+                    },
+                    contract.merge(end),
+                )
+            }
+        };
+        let end = expr.span;
+        if !matches!(self.peek(), TokenKind::Newline | TokenKind::Eof) {
+            return Err(ParseError::Expected {
+                loc: self.loc(),
+                expected: "the end of the clause: one clause is written on one line".to_string(),
+                got: format!("{:?}", self.peek()),
+            });
+        }
+        Ok(ContractClause {
+            kind,
+            span: start.merge(end),
+            expr,
+        })
     }
 
     fn parse_class(&mut self) -> Result<Stmt, ParseError> {
@@ -652,9 +1003,10 @@ impl Parser {
         let body_result = self.parse_block();
         self.loop_depth = saved_loop_depth;
         let body = body_result?;
+        let span = self.span_of_block(start, &body);
         Ok(Spanned::new(
             StmtKind::ClassDef(ClassDef { name, base, body }),
-            start.merge(self.span()),
+            span,
         ))
     }
 
@@ -691,13 +1043,19 @@ impl Parser {
                 break;
             }
         }
+        let span = self.span_of_block(
+            start,
+            fin.as_deref()
+                .or_else(|| catch_c.as_ref().map(|clause| clause.body.as_slice()))
+                .unwrap_or(&body),
+        );
         Ok(Spanned::new(
             StmtKind::Try {
                 body,
                 catch_clause: catch_c,
                 finally_body: fin,
             },
-            start.merge(self.span()),
+            span,
         ))
     }
 
@@ -710,7 +1068,7 @@ impl Parser {
         } else {
             None
         };
-        let end = self.span();
+        let end = self.last_span();
         self.eat_nl();
         Ok(Spanned::new(
             StmtKind::Import { path, alias },
@@ -728,7 +1086,7 @@ impl Parser {
         } else {
             None
         };
-        let end = self.span();
+        let end = self.last_span();
         self.eat_nl();
         Ok(Spanned::new(
             StmtKind::FromImport { path, name, alias },
@@ -838,6 +1196,16 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, ParseError> {
+        self.parse_block_with_contracts(None)
+    }
+
+    /// An indented block. With `contracts`, a contract clause written on a
+    /// line of the block is added to it instead of the statements: the body of
+    /// a function is such a block. A block needs one statement.
+    fn parse_block_with_contracts(
+        &mut self,
+        contracts: Option<&mut Vec<ContractClause>>,
+    ) -> Result<Vec<Stmt>, ParseError> {
         if self.block_depth >= MAX_PARSE_BLOCK_DEPTH {
             return Err(ParseError::NestingLimitExceeded {
                 loc: self.loc(),
@@ -848,12 +1216,15 @@ impl Parser {
             return Err(self.recursion_limit_exceeded());
         }
         self.block_depth += 1;
-        let result = self.parse_block_inner();
+        let result = self.parse_block_inner(contracts);
         self.block_depth -= 1;
         result
     }
 
-    fn parse_block_inner(&mut self) -> Result<Vec<Stmt>, ParseError> {
+    fn parse_block_inner(
+        &mut self,
+        mut contracts: Option<&mut Vec<ContractClause>>,
+    ) -> Result<Vec<Stmt>, ParseError> {
         self.expect(TokenKind::Indent, "indented block")?;
         let mut stmts = Vec::new();
         loop {
@@ -861,9 +1232,34 @@ impl Parser {
             if matches!(self.peek(), TokenKind::Dedent | TokenKind::Eof) {
                 break;
             }
-            stmts.push(self.parse_stmt()?);
+            if contracts.is_some() {
+                if let Some(kind) = self.peek_contract_clause() {
+                    let clause = self.parse_contract_clause(kind)?;
+                    if let Some(list) = contracts.as_mut() {
+                        list.push(clause);
+                    }
+                    continue;
+                }
+            } else if let Some(clause) = self.misplaced_contract_clause() {
+                // Card AZ-0097: a clause is written on a line of the body of a
+                // function, never in a block that is not such a body.
+                return Err(self.contract_outside_function_error(clause));
+            }
+            if self.at_mem_explicit_block() {
+                stmts.extend(self.parse_mem_explicit_block()?);
+            } else {
+                stmts.push(self.parse_stmt()?);
+            }
         }
         self.eat(&TokenKind::Dedent);
+        if contracts.is_some() && stmts.is_empty() {
+            return Err(ParseError::Expected {
+                loc: self.loc(),
+                expected: "a statement of the body of the function (`pass` for an empty body)"
+                    .to_string(),
+                got: format!("{:?}", self.peek()),
+            });
+        }
         Ok(stmts)
     }
 
@@ -1186,7 +1582,7 @@ impl Parser {
                     } else {
                         self.expect_ident()?
                     };
-                    let end = self.span();
+                    let end = self.last_span();
                     e_depth = self.chain_depth(e_depth, 0)?;
                     e = Spanned::new(
                         ExprKind::Attr {
@@ -1199,8 +1595,7 @@ impl Parser {
                 TokenKind::LBracket => {
                     self.advance();
                     let i = self.parse_expr()?;
-                    self.expect(TokenKind::RBracket, "`]`")?;
-                    let end = self.span();
+                    let end = self.expect(TokenKind::RBracket, "`]`")?.span;
                     e_depth = self.chain_depth(e_depth, expr_depth(&i))?;
                     e = Spanned::new(
                         ExprKind::Index {
@@ -1213,8 +1608,7 @@ impl Parser {
                 TokenKind::LParen => {
                     self.advance();
                     let (args, kwargs) = self.parse_call_args()?;
-                    self.expect(TokenKind::RParen, "`)`")?;
-                    let end = self.span();
+                    let end = self.expect(TokenKind::RParen, "`)`")?.span;
                     let arg_depth = args
                         .iter()
                         .map(expr_depth)
@@ -1340,7 +1734,7 @@ impl Parser {
                 if self.eat(&TokenKind::RParen) {
                     return Ok(Spanned::new(
                         ExprKind::Tuple(vec![]),
-                        start.merge(self.span()),
+                        start.merge(self.last_span()),
                     ));
                 }
                 let first = self.parse_expr()?;
@@ -1352,8 +1746,7 @@ impl Parser {
                             break;
                         }
                     }
-                    self.expect(TokenKind::RParen, "`)`")?;
-                    let end = self.span();
+                    let end = self.expect(TokenKind::RParen, "`)`")?.span;
                     Ok(Spanned::new(ExprKind::Tuple(items), start.merge(end)))
                 } else {
                     self.expect(TokenKind::RParen, "`)`")?;
@@ -1369,8 +1762,7 @@ impl Parser {
                         break;
                     }
                 }
-                self.expect(TokenKind::RBracket, "`]`")?;
-                let end = self.span();
+                let end = self.expect(TokenKind::RBracket, "`]`")?.span;
                 Ok(Spanned::new(ExprKind::List(items), start.merge(end)))
             }
             TokenKind::LBrace => {
@@ -1385,8 +1777,7 @@ impl Parser {
                         break;
                     }
                 }
-                self.expect(TokenKind::RBrace, "`}`")?;
-                let end = self.span();
+                let end = self.expect(TokenKind::RBrace, "`}`")?.span;
                 Ok(Spanned::new(ExprKind::Dict(pairs), start.merge(end)))
             }
             TokenKind::Lambda => {
@@ -1404,6 +1795,8 @@ impl Parser {
                     start.merge(end),
                 ))
             }
+            // In an expression, a `@verify` token is a directive outside the head of the file.
+            TokenKind::Verify => Err(self.verify_directive_error(MISPLACED_DIRECTIVE)),
             _ => Err(ParseError::UnexpectedToken {
                 loc: self.loc(),
                 token: format!("{:?}", self.peek()),
@@ -1411,6 +1804,9 @@ impl Parser {
         }
     }
     fn expect_ident(&mut self) -> Result<String, ParseError> {
+        if matches!(self.peek(), TokenKind::Verify) {
+            return Err(self.verify_directive_error(MISPLACED_DIRECTIVE));
+        }
         match self.peek().clone() {
             TokenKind::Ident(s) => {
                 self.advance();
@@ -1608,6 +2004,41 @@ impl Parser {
             Ok(TypeExpr::Name(name))
         }
     }
+}
+
+/// True when a token of this kind starts the expression of a `requires` or
+/// `ensures` clause: any expression of the language does (card AZ-0097), also
+/// one in parentheses, a list and a negation, although after a name these
+/// three also start a call, an index and a subtraction.
+fn starts_clause_expression(kind: &TokenKind) -> bool {
+    starts_expression_after_a_name(kind)
+        || matches!(
+            kind,
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::Minus
+        )
+}
+
+/// True when a token of this kind starts an expression and cannot continue an
+/// operation on the name before it. Outside the body of a function, a line
+/// that starts with `requires` or `ensures` followed by such a token cannot be
+/// an expression statement: it is a clause written outside a function.
+fn starts_expression_after_a_name(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Int(_)
+            | TokenKind::Float(_)
+            | TokenKind::Str(_)
+            | TokenKind::InterpStr(_)
+            | TokenKind::Bool(_)
+            | TokenKind::None
+            | TokenKind::Ident(_)
+            | TokenKind::Removed(_)
+            | TokenKind::LBrace
+            | TokenKind::Lambda
+            | TokenKind::Tilde
+            | TokenKind::Not
+            | TokenKind::Await
+    )
 }
 
 macro_rules! bin {

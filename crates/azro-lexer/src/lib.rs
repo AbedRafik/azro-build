@@ -98,6 +98,10 @@ pub enum TokenKind {
     NullCoalesce,
     /// `export` keyword for marking module exports
     Export,
+    /// `@verify` written as one word (decision D-02): the directive of a file.
+    /// The sign glued to another word, and the same text inside a comment or a
+    /// string literal, is not this token.
+    Verify,
     Newline,
     Indent,
     Dedent,
@@ -827,7 +831,27 @@ impl<'s> Lexer<'s> {
                 ',' => tokens.push(Token::new(TokenKind::Comma, start, self.cur_pos())),
                 '.' => tokens.push(Token::new(TokenKind::Dot, start, self.cur_pos())),
                 ';' => tokens.push(Token::new(TokenKind::Semicolon, start, self.cur_pos())),
-                '@' => tokens.push(Token::new(TokenKind::At, start, self.cur_pos())),
+                // `@verify` is the directive of a file only when the word is glued to
+                // the sign and is a whole word; `@ verify`, `@verified` and `@name`
+                // keep the sign and the name as two tokens.
+                '@' => {
+                    let mut word = String::new();
+                    let mut lookahead = self.chars.clone();
+                    while let Some(&(_, c)) = lookahead.peek() {
+                        if unicode_ident::is_xid_continue(c) || c == '_' {
+                            word.push(c);
+                            lookahead.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if word == "verify" {
+                        self.chars = lookahead;
+                        tokens.push(Token::new(TokenKind::Verify, start, self.cur_pos()));
+                    } else {
+                        tokens.push(Token::new(TokenKind::At, start, self.cur_pos()));
+                    }
+                }
                 '?' => {
                     if self.peek_char() == Some('?') {
                         self.next_char();
@@ -1118,6 +1142,131 @@ mod interpolation_regression_tests {
         let tokens = lex("$\"price: $5 and \\$name\"").unwrap();
         assert!(
             matches!(&tokens[0].kind, TokenKind::InterpStr(parts) if parts.len() == 1 && parts[0] == "price: $5 and $name")
+        );
+    }
+}
+
+/// The `@verify` directive of a file (card AZ-0088, decision D-02): one token,
+/// produced only by the sign glued to the whole word.
+#[cfg(test)]
+mod verify_directive_tests {
+    use super::{TokenKind, lex};
+
+    fn kinds(source: &str) -> Vec<TokenKind> {
+        lex(source)
+            .unwrap()
+            .into_iter()
+            .map(|token| token.kind)
+            .filter(|kind| !matches!(kind, TokenKind::Eof))
+            .collect()
+    }
+
+    #[test]
+    fn the_sign_glued_to_the_whole_word_is_one_token_with_exact_spans() {
+        let tokens = lex("@verify memory, init, bounds, contracts").unwrap();
+        assert!(matches!(tokens[0].kind, TokenKind::Verify));
+        assert_eq!((tokens[0].span.start, tokens[0].span.end), (0, 7));
+        assert_eq!(
+            tokens[1..4]
+                .iter()
+                .map(|token| token.kind.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                TokenKind::Ident("memory".to_string()),
+                TokenKind::Comma,
+                TokenKind::Ident("init".to_string()),
+            ]
+        );
+        assert_eq!((tokens[1].span.start, tokens[1].span.end), (8, 14));
+        // The sign alone on a line that follows another token is still glued to
+        // the word only.
+        assert_eq!(
+            kinds("let x = 1\n@verify all"),
+            vec![
+                TokenKind::Let,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::Assign,
+                TokenKind::Int(1),
+                TokenKind::Newline,
+                TokenKind::Verify,
+                TokenKind::Ident("all".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_sign_glued_to_another_word_is_not_the_directive() {
+        assert_eq!(
+            kinds("@verified"),
+            vec![TokenKind::At, TokenKind::Ident("verified".to_string())]
+        );
+        assert_eq!(
+            kinds("@ verify"),
+            vec![TokenKind::At, TokenKind::Ident("verify".to_string())]
+        );
+        assert_eq!(
+            kinds("@name"),
+            vec![TokenKind::At, TokenKind::Ident("name".to_string())]
+        );
+        assert_eq!(kinds("@"), vec![TokenKind::At]);
+        // A word that contains the directive is a name.
+        assert_eq!(
+            kinds("re@verify"),
+            vec![TokenKind::Ident("re".to_string()), TokenKind::Verify]
+        );
+    }
+
+    #[test]
+    fn the_same_text_in_a_comment_or_a_string_literal_is_not_a_directive() {
+        assert_eq!(
+            kinds("# @verify all\nlet x = 1"),
+            vec![
+                TokenKind::Let,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::Assign,
+                TokenKind::Int(1),
+            ]
+        );
+        for source in ["let s = \"@verify all\"", "let s = '@verify all'"] {
+            assert_eq!(
+                kinds(source),
+                vec![
+                    TokenKind::Let,
+                    TokenKind::Ident("s".to_string()),
+                    TokenKind::Assign,
+                    TokenKind::Str("@verify all".to_string()),
+                ],
+                "{source}"
+            );
+        }
+        // The literal parts of an interpolated string, and the text of an
+        // interpolation, are parts of the string token.
+        let tokens = lex("? $\"text @verify all and $verify\"").unwrap();
+        assert!(matches!(
+            &tokens[1].kind,
+            TokenKind::InterpStr(parts) if parts == &[
+                "text @verify all and ".to_string(),
+                "verify".to_string(),
+                "".to_string(),
+            ]
+        ));
+        // The text of an interpolation is collected as the expression of the part.
+        let tokens = lex("? $\"value: ${@verify all}\"").unwrap();
+        assert!(matches!(
+            &tokens[1].kind,
+            TokenKind::InterpStr(parts) if parts == &[
+                "value: ".to_string(),
+                "@verify all".to_string(),
+                "".to_string(),
+            ]
+        ));
+        assert!(
+            lex(
+                "# @verify all\nlet s = \"@verify all\"\n? $\"@verify all\"\n? $\"${@verify all}\""
+            )
+            .unwrap()
+            .iter()
+            .all(|token| !matches!(token.kind, TokenKind::Verify))
         );
     }
 }

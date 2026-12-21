@@ -1,0 +1,11 @@
+[package]
+name = "azro-verify-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The independent proof kernel of Azro: the only authority that returns PASS for a proof."
+
+[dependencies]

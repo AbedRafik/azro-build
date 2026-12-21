@@ -1,0 +1,497 @@
+//! Loans on the corpus of the proposal (section 10) and of research document
+//! 02 (section 7): shared and exclusive borrows, the end of a loan after the
+//! last use, reborrows, disjoint places and escapes.
+
+use azro_ownership::*;
+
+fn position(line: usize) -> Position {
+    Position::new(line, 5)
+}
+
+struct Function {
+    builder: BodyBuilder,
+}
+
+impl Function {
+    fn new(name: &str) -> Self {
+        Self {
+            builder: BodyBuilder::new(name, "test.az"),
+        }
+    }
+
+    fn owner(&mut self, name: &str, line: usize) -> LocalId {
+        let id = self.builder.local(name, LocalKind::Owner, position(line));
+        self.builder.init(Place::local(id), position(line));
+        id
+    }
+
+    fn shared(&mut self, name: &str, place: Place, line: usize) -> LocalId {
+        let id = self
+            .builder
+            .local(name, LocalKind::SharedRef, position(line));
+        self.builder.shared_borrow(id, place, position(line));
+        id
+    }
+
+    fn exclusive(&mut self, name: &str, place: Place, line: usize) -> LocalId {
+        let id = self
+            .builder
+            .local(name, LocalKind::ExclusiveRef, position(line));
+        self.builder.exclusive_borrow(id, place, position(line));
+        id
+    }
+
+    fn finish(self) -> Body {
+        self.builder.finish(position(99))
+    }
+}
+
+#[test]
+fn proposal_case_3_shared_and_exclusive_borrows_conflict() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    let m = f.exclusive("m", Place::local(v), 4);
+    f.builder.read(Place::local(r), position(5));
+    f.builder.read(Place::local(m), position(6));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-CONFLICT"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(4));
+    assert_eq!(diagnostic.message, "conflicting exclusive borrow of `v`");
+    assert_eq!(diagnostic.labels[0].position, position(3));
+    assert_eq!(diagnostic.labels[0].text, "shared borrow of `v` here");
+    assert_eq!(diagnostic.labels[1].position, position(5));
+    assert_eq!(diagnostic.labels[1].text, "first borrow later used here");
+}
+
+#[test]
+fn proposal_case_4_borrow_ends_after_its_last_use() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    f.builder.read(Place::local(r), position(4));
+    let m = f.exclusive("m", Place::local(v), 5);
+    f.builder
+        .write(Place::local(m).deref().field(0, "x"), position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(analysis.loans.len(), 2);
+    assert_eq!(analysis.loans[0].last_use, Some(position(4)));
+    assert_eq!(analysis.loans[1].last_use, Some(position(6)));
+}
+
+#[test]
+fn proposal_case_4_borrow_that_escapes_its_owner() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    f.builder.return_(
+        Operand::Borrow {
+            place: Place::local(v),
+            kind: BorrowKind::Shared,
+        },
+        position(3),
+    );
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ESCAPE"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(3));
+    assert_eq!(diagnostic.message, "borrow of `v` escapes its owner");
+}
+
+#[test]
+fn research_02_d1_returning_a_shared_borrow_of_an_owner_is_refused() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    f.builder
+        .return_(Operand::Place(Place::local(r)), position(4));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ESCAPE"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(4));
+    assert_eq!(diagnostic.labels[0].position, position(3));
+    assert_eq!(diagnostic.labels[0].text, "shared borrow of `v` here");
+}
+
+#[test]
+fn research_02_d2_a_borrow_stored_in_an_outer_place_escapes_at_the_scope_exit() {
+    let mut f = Function::new("f");
+    let outer = f.builder.local("outer", LocalKind::SharedRef, position(2));
+    f.builder.scoped(position(3), |b| {
+        let inner = b.local("inner", LocalKind::Owner, position(4));
+        b.init(Place::local(inner), position(4));
+        let r = b.local("r", LocalKind::SharedRef, position(5));
+        b.shared_borrow(r, Place::local(inner), position(5));
+        b.move_(Place::local(outer), Place::local(r), position(6));
+    });
+    f.builder.read(Place::local(outer), position(8));
+    let analysis = analyze(&f.finish());
+    assert_eq!(
+        analysis.identifiers(),
+        vec!["E-MEM-ESCAPE"],
+        "{}",
+        analysis.render("test.az")
+    );
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(3));
+    assert_eq!(diagnostic.message, "borrow of `inner` escapes its owner");
+    let texts: Vec<&str> = diagnostic.labels.iter().map(|l| l.text.as_str()).collect();
+    assert!(texts.contains(&"owner released here"));
+    assert!(texts.contains(&"borrow later used here"));
+    assert_eq!(diagnostic.labels[2].position, position(8));
+}
+
+#[test]
+fn research_02_a_several_shared_borrows_and_a_direct_read() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r1 = f.shared("r1", Place::local(v), 3);
+    let r2 = f.shared("r2", Place::local(v), 4);
+    f.builder.read(Place::local(v), position(5));
+    f.builder.read(Place::local(r1), position(6));
+    f.builder.read(Place::local(r2), position(7));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+}
+
+#[test]
+fn research_02_b1_two_exclusive_borrows() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let m1 = f.exclusive("m1", Place::local(v), 3);
+    let m2 = f.exclusive("m2", Place::local(v), 4);
+    f.builder.read(Place::local(m1), position(5));
+    f.builder.read(Place::local(m2), position(6));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-CONFLICT"]);
+    assert_eq!(
+        analysis.diagnostics[0].message,
+        "conflicting exclusive borrow of `v`"
+    );
+    assert_eq!(analysis.diagnostics[0].position, position(4));
+}
+
+#[test]
+fn research_02_b2_read_and_write_before_the_last_use() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let m = f.exclusive("m", Place::local(v), 3);
+    f.builder.read(Place::local(v), position(4));
+    f.builder.read(Place::local(m), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(
+        diagnostic.message,
+        "use of `v` while it is exclusively borrowed"
+    );
+    assert_eq!(diagnostic.position, position(4));
+    assert_eq!(diagnostic.labels[0].position, position(3));
+    assert_eq!(diagnostic.labels[1].position, position(5));
+    assert_eq!(diagnostic.labels[1].text, "the borrow later used here");
+
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    f.builder.read(Place::local(r), position(4));
+    f.exclusive("m2", Place::local(v), 5);
+    f.builder.read(Place::local(r), position(6));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-CONFLICT"]);
+    assert_eq!(analysis.diagnostics[0].position, position(5));
+}
+
+#[test]
+fn research_02_c1_write_after_the_last_use_is_accepted() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let m = f.exclusive("m", Place::local(v), 3);
+    f.builder
+        .write(Place::local(m).deref().field(0, "x"), position(4));
+    f.builder.read(Place::local(m), position(5));
+    f.builder.write(Place::local(v).field(0, "x"), position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+}
+
+#[test]
+fn research_02_c2_write_before_the_last_use_is_refused() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let m = f.exclusive("m", Place::local(v), 3);
+    f.builder.write(Place::local(v).field(0, "x"), position(4));
+    f.builder.read(Place::local(m), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(
+        diagnostic.message,
+        "assignment to `v.x` while it is exclusive borrowed"
+    );
+    assert_eq!(diagnostic.position, position(4));
+}
+
+#[test]
+fn research_02_c3_a_write_in_a_loop_before_a_later_use() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    f.builder.loop_(position(4), |b| {
+        b.write(Place::local(v).field(0, "x"), position(5));
+        b.read(Place::local(r), position(6));
+    });
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert_eq!(analysis.diagnostics[0].position, position(5));
+    assert_eq!(analysis.diagnostics[0].labels[1].position, position(6));
+}
+
+#[test]
+fn proposal_case_5_disjoint_fields_and_indexes() {
+    let mut f = Function::new("f");
+    let rec = f.owner("rec", 2);
+    let ra = f.shared("ra", Place::local(rec).field(0, "a"), 3);
+    let rb = f.shared("rb", Place::local(rec).field(1, "b"), 4);
+    f.builder.read(Place::local(ra), position(5));
+    f.builder.read(Place::local(rb), position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+
+    let mut f = Function::new("f");
+    let rec = f.owner("rec", 2);
+    let ma = f.exclusive("ma", Place::local(rec).field(0, "a"), 3);
+    let mb = f.exclusive("mb", Place::local(rec).field(1, "b"), 4);
+    f.builder.read(Place::local(ma), position(5));
+    f.builder.read(Place::local(mb), position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+}
+
+#[test]
+fn proposal_case_5_the_whole_overlaps_a_field() {
+    let mut f = Function::new("f");
+    let rec = f.owner("rec", 2);
+    let ra = f.shared("ra", Place::local(rec).field(0, "a"), 3);
+    let m = f.exclusive("m", Place::local(rec), 4);
+    f.builder.read(Place::local(ra), position(5));
+    f.builder.read(Place::local(m), position(6));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-CONFLICT"]);
+    assert_eq!(
+        analysis.diagnostics[0].message,
+        "conflicting exclusive borrow of `rec`"
+    );
+
+    let mut f = Function::new("f");
+    let rec = f.owner("rec", 2);
+    let ma = f.exclusive("ma", Place::local(rec).field(0, "a"), 3);
+    f.builder.read(Place::local(rec), position(4));
+    f.builder.read(Place::local(ma), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+}
+
+#[test]
+fn proposal_case_5_constant_and_variable_indexes() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r0 = f.exclusive("r0", Place::local(v).const_index(0), 3);
+    let r1 = f.exclusive("r1", Place::local(v).const_index(1), 4);
+    f.builder.read(Place::local(r0), position(5));
+    f.builder.read(Place::local(r1), position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r0 = f.exclusive("r0", Place::local(v).var_index(), 3);
+    let r1 = f.exclusive("r1", Place::local(v).var_index(), 4);
+    f.builder.read(Place::local(r0), position(5));
+    f.builder.read(Place::local(r1), position(6));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-CONFLICT"]);
+    assert_eq!(analysis.diagnostics[0].position, position(4));
+}
+
+#[test]
+fn research_01_move_of_a_borrowed_value() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    let b = f.builder.local("b", LocalKind::Owner, position(4));
+    f.builder
+        .move_(Place::local(b), Place::local(v), position(4));
+    f.builder.read(Place::local(r), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-MOVED-LOAN"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(4));
+    assert_eq!(diagnostic.message, "move out of `v` because it is borrowed");
+    assert_eq!(diagnostic.labels[0].position, position(3));
+}
+
+#[test]
+fn research_01_access_under_an_exclusive_borrow() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let m = f.exclusive("m", Place::local(v), 3);
+    f.builder.read(Place::local(v), position(4));
+    f.builder.read(Place::local(m), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert_eq!(analysis.diagnostics[0].position, position(4));
+}
+
+#[test]
+fn research_01_mutable_borrow_under_a_shared_borrow() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    let m = f.exclusive("m", Place::local(v), 4);
+    f.builder.read(Place::local(r), position(5));
+    f.builder.read(Place::local(m), position(6));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-CONFLICT"]);
+}
+
+#[test]
+fn a_write_through_a_shared_borrow_is_refused() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    f.builder
+        .write(Place::local(r).deref().field(0, "x"), position(4));
+    f.builder.read(Place::local(r), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert_eq!(
+        analysis.diagnostics[0].message,
+        "write of `v` through a shared borrow"
+    );
+}
+
+#[test]
+fn research_02_f_a_reborrow_extends_the_loan() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let m = f.exclusive("m", Place::local(v), 3);
+    let m2 = f.exclusive("m2", Place::local(m).deref(), 4);
+    f.builder.write(Place::local(v).field(0, "x"), position(5));
+    f.builder.read(Place::local(m2), position(6));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert_eq!(analysis.diagnostics[0].position, position(5));
+    assert_eq!(analysis.diagnostics[0].labels[1].position, position(6));
+    let loan = &analysis.loans[1];
+    assert_eq!(loan.parents, vec![LoanId(0)]);
+    assert_eq!(loan.resolved, vec![Place::local(v)]);
+
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let m = f.exclusive("m", Place::local(v), 3);
+    let m2 = f.exclusive("m2", Place::local(m).deref(), 4);
+    f.builder.read(Place::local(m2), position(5));
+    f.builder.write(Place::local(v).field(0, "x"), position(6));
+    let analysis = analyze(&f.finish());
+    // The loan ends with the last use of the reference derived from it.
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let m = f.exclusive("m", Place::local(v), 3);
+    let m2 = f.exclusive("m2", Place::local(m).deref(), 4);
+    f.builder
+        .write(Place::local(m2).deref().field(0, "x"), position(5));
+    f.builder.read(Place::local(m2), position(6));
+    f.builder.write(Place::local(v).field(0, "x"), position(7));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+}
+
+#[test]
+fn a_reference_used_after_a_reborrow_conflicts_with_it() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let m = f.exclusive("m", Place::local(v), 3);
+    let m2 = f.exclusive("m2", Place::local(m).deref(), 4);
+    f.builder
+        .write(Place::local(m).deref().field(0, "x"), position(5));
+    f.builder.read(Place::local(m2), position(6));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+}
+
+#[test]
+fn a_loan_ends_when_its_reference_is_assigned_again() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let w = f.owner("w", 3);
+    let r = f.builder.local("r", LocalKind::SharedRef, position(4));
+    f.builder.shared_borrow(r, Place::local(v), position(4));
+    f.builder.shared_borrow(r, Place::local(w), position(5));
+    f.builder.read(Place::local(r), position(6));
+    f.builder.write(Place::local(v).field(0, "x"), position(7));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+}
+
+#[test]
+fn a_call_argument_borrows_for_the_call_only() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    f.builder.call(
+        "g",
+        vec![Argument::exclusive(Place::local(v))],
+        false,
+        position(4),
+    );
+    f.builder.read(Place::local(r), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-CONFLICT"]);
+    assert_eq!(analysis.diagnostics[0].position, position(4));
+
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    f.builder.write(Place::local(v).field(0, "x"), position(4));
+    f.builder.call(
+        "g",
+        vec![Argument::shared(Place::local(v)), Argument::Ref(r)],
+        false,
+        position(5),
+    );
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert_eq!(analysis.diagnostics[0].position, position(4));
+    assert_eq!(analysis.diagnostics[0].labels[1].position, position(5));
+}
+
+#[test]
+fn the_side_tables_of_the_loans() {
+    let mut f = Function::new("f");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    f.builder.read(Place::local(r), position(4));
+    f.builder.write(Place::local(v).field(0, "x"), position(5));
+    let body = f.finish();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(analysis.loans.len(), 1);
+    assert_eq!(analysis.loans[0].holder, r);
+    assert_eq!(analysis.loans[0].last_use, Some(position(4)));
+    assert_eq!(analysis.loans[0].position, position(3));
+    let in_scope: Vec<bool> = analysis
+        .loans_in_scope
+        .iter()
+        .map(|at| at.loans.contains(&LoanId(0)))
+        .collect();
+    // The loan is in scope from its borrow up to its last use, and not after.
+    assert!(!in_scope[0]);
+    assert!(!in_scope[1]);
+    assert!(in_scope[2]);
+    assert!(!in_scope[3]);
+    assert!(!in_scope[in_scope.len() - 1]);
+    assert!(analysis.conflicts.is_empty());
+}
