@@ -75,8 +75,6 @@ pub fn compile_slice(
     {
         return Err(CodegenError::OutputDirectory(out_dir.to_path_buf()));
     }
-    std::fs::create_dir_all(out_dir)
-        .map_err(|_| CodegenError::OutputDirectory(out_dir.to_path_buf()))?;
     let ir_before_path = out_dir.join(format!("{}.before.{IR_EXTENSION}", options.stem));
     let ir_after_path = out_dir.join(format!("{}.after.{IR_EXTENSION}", options.stem));
     let object_path = out_dir.join(format!("{}.{OBJECT_EXTENSION}", options.stem));
@@ -90,6 +88,10 @@ pub fn compile_slice(
     let machine = target_machine(&module, level)?;
     // Structural verification before anything is optimised or emitted.
     verify(&module, Stage::BeforeOptimization)?;
+    // The output directory appears with the first file written: a module the
+    // lowering or the LLVM verifier refuses leaves nothing behind.
+    std::fs::create_dir_all(out_dir)
+        .map_err(|_| CodegenError::OutputDirectory(out_dir.to_path_buf()))?;
     let ir_before = module.print_to_string().to_string();
     module.print_to_file(&ir_before_path).map_err(|message| {
         CodegenError::Emit(format!(

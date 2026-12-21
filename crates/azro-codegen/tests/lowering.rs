@@ -2,18 +2,24 @@
 //! LLVM verifier accepts the module before and after the default pipeline,
 //! the IR has the constructs of the mapping, and the rest of the Typed IR is
 //! refused with a diagnostic that names the instruction.
+//!
+//! The tests read the IR as LLVM prints it. LLVM's builder folds an
+//! operation whose operands are all constants, so the fixtures, whose
+//! operands are constants, hold the folded values; the instructions of the
+//! mapping are read on the parameters of a function built for that purpose.
 
 #![cfg(feature = "llvm23-1")]
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use azro_codegen::abi;
 use azro_codegen::lower::lower_module;
 use azro_codegen::{CodegenError, CompileOptions, LoweringError, Optimization, compile_slice};
-use azro_ir::{BinaryOp, ErrorCode, SlotDecl, Type};
+use azro_ir::{BinaryOp, ErrorCode, Op, SlotDecl, Type, UnaryOp, ValueId};
 use common::{FnBuilder, fixtures, module};
 use inkwell::context::Context;
 
@@ -85,6 +91,25 @@ fn cleanup(compiled: &azro_codegen::CompiledSlice) {
     );
 }
 
+/// The int arithmetic instructions of a module text, as `(opcode, tail)`:
+/// `tail` is what follows the opcode on the line, the type and the operands
+/// or a flag written before them (`add nsw i64 %a, %b`). The `nuw` of a
+/// struct `getelementptr` comes from LLVM's own builder and is not one of
+/// them.
+fn arithmetic(text: &str) -> Vec<(&str, &str)> {
+    text.lines()
+        .filter_map(|line| line.split_once(" = "))
+        .filter_map(|(_, operation)| {
+            let (opcode, tail) = operation.split_once(' ')?;
+            matches!(
+                opcode,
+                "add" | "sub" | "mul" | "shl" | "lshr" | "ashr" | "sdiv" | "udiv" | "srem" | "urem"
+            )
+            .then_some((opcode, tail))
+        })
+        .collect()
+}
+
 #[test]
 fn every_fixture_lowers_verifies_and_compiles_with_the_default_pipeline() {
     let _guard = lock();
@@ -94,6 +119,8 @@ fn every_fixture_lowers_verifies_and_compiles_with_the_default_pipeline() {
         (23, 1),
         "the `llvm23-1` feature must link LLVM 23.1.x"
     );
+    let mut lowered_operations: BTreeSet<String> = BTreeSet::new();
+    let mut printing = 0;
     for (name, fixture) in fixtures() {
         let context = Context::create();
         let lowered = lower_module(&context, &fixture)
@@ -109,22 +136,40 @@ fn every_fixture_lowers_verifies_and_compiles_with_the_default_pipeline() {
             text.contains("define void @azro_program_main(ptr"),
             "fixture {name}: no program entry:\n{text}"
         );
-        assert!(
-            !text.contains(" nsw ") && !text.contains(" nuw "),
-            "fixture {name}: a wrapping operation carries a flag:\n{text}"
-        );
+        // AR-1: the int operations wrap, so no instruction carries `nsw`
+        // or `nuw`.
+        for (opcode, tail) in arithmetic(&text) {
+            assert!(
+                !tail.starts_with("nsw ") && !tail.starts_with("nuw "),
+                "fixture {name}: {opcode} carries a flag: {opcode} {tail}\n{text}"
+            );
+            lowered_operations.insert(opcode.to_owned());
+        }
         assert!(
             !text.contains(" undef") && !text.contains(" poison"),
             "fixture {name}: undef or poison:\n{text}"
         );
-        assert!(
-            text.contains("%azro.value = type { i64, i64 }"),
-            "fixture {name}: the box type:\n{text}"
-        );
-        assert!(
-            text.contains("declare i32 @azro_io_print_value(ptr, ptr)"),
-            "fixture {name}: R3:\n{text}"
-        );
+        // A module that prints has the box type and declares R3; a fixture
+        // such as `int_div_by_zero` boxes nothing and needs neither.
+        let prints = fixture.functions.iter().any(|function| {
+            function.blocks.iter().any(|block| {
+                block
+                    .instrs
+                    .iter()
+                    .any(|instr| matches!(instr.op, Op::Print { .. }))
+            })
+        });
+        if prints {
+            printing += 1;
+            assert!(
+                text.contains("%azro.value = type { i64, i64 }"),
+                "fixture {name}: the box type:\n{text}"
+            );
+            assert!(
+                text.contains("declare i32 @azro_io_print_value(ptr, ptr)"),
+                "fixture {name}: R3:\n{text}"
+            );
+        }
         drop(lowered);
         let compiled = compile(&fixture, Optimization::Default);
         println!(
@@ -137,27 +182,135 @@ fn every_fixture_lowers_verifies_and_compiles_with_the_default_pipeline() {
         );
         cleanup(&compiled);
     }
+    // The check above read the three wrapping operations on operands that
+    // are not constants; it is not vacuous.
+    for opcode in ["add", "sub", "mul"] {
+        assert!(
+            lowered_operations.contains(opcode),
+            "no fixture lowers {opcode} on runtime operands"
+        );
+    }
+    assert!(printing > 0, "no fixture prints");
+}
+
+/// The rows of the mapping on operands that are not constants: `fn @ops(%a:
+/// int, %b: int, %c: bool) -> none` applies every int and bool operation of
+/// the slice to its parameters and passes the bool to `@take`. Returns the
+/// module and the LLVM instruction each operation lowers to, without its
+/// result name.
+fn operations() -> (azro_ir::Module, Vec<&'static str>) {
+    let mut take = FnBuilder::new("take", &[("c", Type::Bool)], Type::None);
+    take.ret(None);
+
+    let mut ops = FnBuilder::new(
+        "ops",
+        &[("a", Type::Int), ("b", Type::Int), ("c", Type::Bool)],
+        Type::None,
+    );
+    let a = ValueId::new("a".to_owned());
+    let b = ValueId::new("b".to_owned());
+    let c = ValueId::new("c".to_owned());
+    // `%0` is the context and `%1` to `%3` the parameters; the lowering
+    // turns the bool parameter into `%6 = icmp ne i8 %3, 0`.
+    let mut expected = Vec::new();
+    for (op, instruction) in [
+        (BinaryOp::IAdd, "add i64 %1, %2"),
+        (BinaryOp::ISub, "sub i64 %1, %2"),
+        (BinaryOp::IMul, "mul i64 %1, %2"),
+        (BinaryOp::BAnd, "and i64 %1, %2"),
+        (BinaryOp::BOr, "or i64 %1, %2"),
+        (BinaryOp::BXor, "xor i64 %1, %2"),
+        (BinaryOp::IEq, "icmp eq i64 %1, %2"),
+        (BinaryOp::INe, "icmp ne i64 %1, %2"),
+        (BinaryOp::ILt, "icmp slt i64 %1, %2"),
+        (BinaryOp::ILe, "icmp sle i64 %1, %2"),
+        (BinaryOp::IGt, "icmp sgt i64 %1, %2"),
+        (BinaryOp::IGe, "icmp sge i64 %1, %2"),
+    ] {
+        ops.binary(op, &a, &b);
+        expected.push(instruction);
+    }
+    for (op, instruction) in [
+        (BinaryOp::BEq, "icmp eq i1 %6, %6"),
+        (BinaryOp::BNe, "icmp ne i1 %6, %6"),
+        (BinaryOp::BAnd, "and i1 %6, %6"),
+        (BinaryOp::BOr, "or i1 %6, %6"),
+        (BinaryOp::BXor, "xor i1 %6, %6"),
+    ] {
+        ops.binary(op, &c, &c);
+        expected.push(instruction);
+    }
+    ops.ineg(&a);
+    expected.push("sub i64 0, %1");
+    ops.unary(UnaryOp::BNot, &a);
+    expected.push("xor i64 %1, -1");
+    ops.truthy(&a);
+    expected.push("icmp ne i64 %1, 0");
+    // A bool argument leaves as one byte (ABI 4.1).
+    ops.call("take", &[&c], Type::None);
+    expected.push("zext i1 %6 to i8");
+    ops.ret(None);
+    (module("ops", vec![take.finish(), ops.finish()]), expected)
 }
 
 #[test]
 fn the_ir_has_the_constructs_of_the_mapping() {
     let _guard = lock();
 
+    // AR-1: on constants the operation folds to the wrapped value; the
+    // smallest int (`-9223372036854775807 - 1`) folds inside two of them.
     let wrap = text_of(&fixture("int_wrap_add"));
-    assert!(wrap.contains(" = add i64 "), "wrapping add: {wrap}");
+    for (operation, wrapped) in [
+        ("the largest int plus one", "-9223372036854775808"),
+        ("the largest int plus itself", "-2"),
+        ("the smallest int plus itself", "0"),
+        ("the smallest int plus -1", "9223372036854775807"),
+    ] {
+        assert!(
+            wrap.contains(&format!("store %azro.value {{ i64 1, i64 {wrapped} }}")),
+            "{operation} does not wrap to {wrapped}:\n{wrap}"
+        );
+    }
+
+    // The instructions of the mapping on operands that are not constants,
+    // and a bool at a function boundary.
+    let (operations, expected) = operations();
+    let text = text_of(&operations);
+    let take = abi::mangle_function("ops", "take");
     assert!(
-        wrap.contains(" = sub i64 "),
-        "the smallest int is a subtraction: {wrap}"
+        text.contains(" = icmp ne i8 %3, 0\n"),
+        "a bool parameter arrives as one byte (ABI 4.1):\n{text}"
+    );
+    for instruction in &expected {
+        assert!(
+            text.contains(&format!(" = {instruction}\n")),
+            "{instruction} is not lowered:\n{text}"
+        );
+    }
+    assert!(
+        text.contains(&format!("call void @{take}(ptr %0, i8 %7)")),
+        "a bool argument leaves as one byte:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("define internal void @{take}(ptr %0, i8 %1) {{")),
+        "the callee takes the byte:\n{text}"
     );
 
+    // R5 and R6: the service is called with the context and the out slot,
+    // and its status is tested and branched on before the result is read.
     let division = text_of(&fixture("int_floor_division"));
+    let call = division
+        .find("call i32 @azro_num_floor_div_i64(ptr %0, i64 10, i64 3, ptr %out.1)")
+        .expect("the first division calls R5");
+    let read = call
+        + division[call..]
+            .find("load i64, ptr %out.1")
+            .expect("the result is read from the out slot");
+    let between = &division[call..read];
     assert!(
-        division.contains("call i32 @azro_num_floor_div_i64(ptr, i64, i64, ptr)"),
-        "{division}"
-    );
-    assert!(
-        division.contains("icmp ne i32"),
-        "the status is tested: {division}"
+        between.contains("icmp ne i32 %1, 0")
+            && between.contains("br i1 %2, label %b_err, label %ok2"),
+        "the status is tested and the error edge taken before the result is read:\n{between}"
     );
     assert!(
         !division.contains(" sdiv "),
@@ -165,90 +318,131 @@ fn the_ir_has_the_constructs_of_the_mapping() {
     );
     let remainder = text_of(&fixture("int_modulo"));
     assert!(
-        remainder.contains("call i32 @azro_num_rem_i64(ptr, i64, i64, ptr)"),
-        "{remainder}"
+        remainder.contains("call i32 @azro_num_rem_i64(ptr %0, i64 10, i64 3, ptr %out.1)"),
+        "R6:\n{remainder}"
+    );
+    assert!(
+        !remainder.contains(" srem "),
+        "R6 is the reference implementation: {remainder}"
     );
 
+    // 4.1, ABI 4.1 and the depth bracket of a function other than the module.
     let recursion = text_of(&fixture("fn_recursion_factorial"));
-    let recursion_name = abi::mangle_function("fn_recursion_factorial", "factorial");
+    let factorial = abi::mangle_function("fn_recursion_factorial", "factorial");
     assert!(
-        recursion.contains(&format!("define i64 @{recursion_name}(ptr, i64)")),
-        "the static form of 4.1: {recursion}"
+        recursion.contains(&format!(
+            "define internal i64 @{factorial}(ptr %0, i64 %1) {{"
+        )),
+        "the static form of 4.1:\n{recursion}"
     );
     assert!(
-        recursion.contains("phi i64 "),
-        "the block parameter lowers to a phi: {recursion}"
+        recursion.contains("phi i64 [ 1, %b_then ], [ %v6, %ok1 ]"),
+        "the block parameter lowers to a phi:\n{recursion}"
     );
     assert!(
-        recursion.contains(&format!("call i64 @{recursion_name}(")),
-        "{recursion}"
+        recursion.contains(&format!("call i64 @{factorial}(ptr %0, i64 %v4)")),
+        "the recursive call:\n{recursion}"
     );
     assert!(
-        recursion.contains("call i32 @azro_err_raise(ptr, i32 5)"),
-        "the depth bracket raises code 5: {recursion}"
+        recursion.contains("call i32 @azro_err_raise(ptr %0, i32 5)"),
+        "the depth bracket raises code 5:\n{recursion}"
     );
     assert!(
-        recursion.contains("icmp ugt i64"),
-        "depth + 1 > max: {recursion}"
+        recursion.contains("icmp ugt i64 %new_depth, %max_depth"),
+        "the depth of the call is compared with the maximum:\n{recursion}"
     );
-    assert!(
-        recursion.contains("getelementptr %azro.thread, ptr"),
-        "the thread state fields: {recursion}"
-    );
+    for (field, index) in [
+        ("pending_error", "0"),
+        ("call_depth", "2"),
+        ("max_call_depth", "3"),
+    ] {
+        assert!(
+            recursion.contains(&format!("%azro.thread, ptr %0, i32 0, i32 {index}\n")),
+            "the thread field {field}:\n{recursion}"
+        );
+    }
     assert!(
         recursion.contains("ret i64 0"),
-        "the error return is the zero value: {recursion}"
+        "the error return is the zero value:\n{recursion}"
     );
     assert!(
-        !recursion.contains("define internal i64 @azro_program_main"),
-        "the program entry is external"
+        recursion.contains("define void @azro_program_main(ptr %0) {"),
+        "the program entry is external and returns nothing:\n{recursion}"
     );
 
+    // ABI 4.1: a bool at a function boundary is one byte.
     let booleans = text_of(&fixture("fn_recursion_depth_200"));
-    let even_name = abi::mangle_function("fn_recursion_depth_200", "is_even");
+    let even = abi::mangle_function("fn_recursion_depth_200", "is_even");
     assert!(
-        booleans.contains(&format!("define internal i8 @{even_name}(ptr, i64)")),
-        "a bool result is one byte: {booleans}"
+        booleans.contains(&format!("define internal i8 @{even}(ptr %0, i64 %1) {{")),
+        "a bool result is one byte:\n{booleans}"
     );
     assert!(
-        booleans.contains("zext i1 to i8"),
-        "a bool return: {booleans}"
+        booleans.contains("ret i8 1") && booleans.contains("ret i8 0"),
+        "true and the error return are bytes:\n{booleans}"
     );
     assert!(
-        booleans.contains("icmp ne i8"),
-        "a bool parameter: {booleans}"
+        booleans.contains("icmp ne i8 %v6, 0")
+            && booleans.contains("zext i1 %10 to i8")
+            && booleans.contains("ret i8 %11"),
+        "a bool call result arrives as a byte and a bool return leaves as one:\n{booleans}"
     );
 
+    // A box passed as a block parameter, and the box built from the zero box.
     let joins = text_of(&fixture("logic_short_circuit"));
     assert!(
-        joins.contains("phi %azro.value"),
-        "a box passed as a block parameter: {joins}"
+        joins.contains("phi %azro.value [ { i64 3, i64 0 }, %b_short_5f_and ], [ %9, %ok2 ]"),
+        "the short-circuit edge of `and` passes false as a box:\n{joins}"
     );
     assert!(
-        joins.contains("insertvalue %azro.value"),
-        "the box is built from the zero box: {joins}"
+        joins.contains("phi %azro.value [ { i64 3, i64 1 }, %b_short_5f_or ], [ %10, %ok6 ]"),
+        "the short-circuit edge of `or` passes true as a box:\n{joins}"
+    );
+    assert!(
+        joins.contains("insertvalue %azro.value { i64 1, i64 0 }, i64 %v6, 1"),
+        "the box is built from the zero box:\n{joins}"
     );
 
+    // 4.6: a comparison of constants folds to its bool box, the kind 3 and
+    // the value: `1 == 1`, `1 == 2`, ..., `2 >= 2`, `1 >= 2`, `-1 < 0`.
     let comparisons = text_of(&fixture("int_comparisons"));
-    assert!(
-        comparisons.contains("icmp slt i64") && comparisons.contains("icmp sge i64"),
-        "{comparisons}"
+    let truths = comparisons
+        .lines()
+        .filter_map(|line| line.strip_prefix("  store %azro.value { i64 3, i64 "))
+        .map(|rest| &rest[..1])
+        .collect::<String>();
+    assert_eq!(
+        truths, "1010101010101",
+        "the thirteen comparisons in order:\n{comparisons}"
     );
 
+    // R3: the print slots are allocated in the entry block, the box is
+    // stored and the service is called with the context.
     let printed = text_of(&fixture("int_literals"));
+    let slot = printed
+        .find(" = alloca %azro.value, align 8")
+        .expect("a print slot");
+    let body = printed.find("br label %body").expect("the prologue");
     assert!(
-        printed.contains("alloca %azro.value"),
-        "a print slot in the entry block: {printed}"
+        slot < body,
+        "the print slot is allocated before the body:\n{printed}"
     );
     assert!(
-        printed.contains("call i32 @azro_io_print_value(ptr, ptr)"),
-        "{printed}"
+        printed.contains("store %azro.value { i64 1, i64 42 }, ptr %print.slot.7, align 4")
+            && printed.contains("call i32 @azro_io_print_value(ptr %0, ptr %print.slot.7)"),
+        "the box of 42 is stored and printed:\n{printed}"
     );
 
+    // A block parameter of a loop head: one phi with an incoming value per
+    // edge, and the increment on it.
     let looped = text_of(&fixture("while_break_continue"));
     assert!(
-        looped.contains("phi i64 "),
-        "the loop head's parameter: {looped}"
+        looped.contains("phi i64 [ 0, %body ], [ %v3, %b_head ], [ %v3, %ok2 ]"),
+        "the loop head's parameter:\n{looped}"
+    );
+    assert!(
+        looped.contains(" = add i64 %vhead_5f_i, 1\n"),
+        "the increment on the parameter:\n{looped}"
     );
 
     let body_only = text_of(&fixture("int_literals"));
@@ -305,50 +499,85 @@ fn assert_refused(error: CodegenError, instruction: &str, position: &str) {
     assert!(!reason.is_empty());
 }
 
+/// Compiles `module` and expects the compiler to refuse it: the error is
+/// returned and nothing is written.
+fn refused(module: &azro_ir::Module, options: &CompileOptions) -> CodegenError {
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    let error = compile_slice(module, options).expect_err("the compiler must refuse the module");
+    assert!(!options.out_dir.exists(), "a refused module writes nothing");
+    error
+}
+
 #[test]
 fn an_instruction_outside_the_slice_is_refused_with_its_position() {
     let _guard = lock();
-
-    let mut f = FnBuilder::new("module", &[], Type::None);
-    let one = f.cint(1);
-    f.cfloat(2.5);
-    f.print(&one);
     let options = options("refused", Optimization::None);
-    let _ = std::fs::remove_dir_all(&options.out_dir);
-    let error = compile_slice(&module("m", vec![f.finish()]), &options)
-        .expect_err("const.float is outside the slice");
-    assert_refused(error, "const.float", "@module/entry/1");
-    assert!(!options.out_dir.exists(), "a refused module writes nothing");
 
+    // A constant outside the slice: the second instruction of the block.
     let mut f = FnBuilder::new("module", &[], Type::None);
-    let one = f.cint(1);
-    let two = f.cint(2);
-    f.binary(BinaryOp::IPow, &one, &two);
-    let error = compile_slice(&module("m", vec![f.finish()]), &options)
-        .expect_err("ipow is outside the slice");
-    assert_refused(error, "ipow", "@module/entry/2");
+    f.cint(1);
+    f.cfloat(2.5);
+    f.ret(None);
+    assert_refused(
+        refused(&module("m", vec![f.finish()]), &options),
+        "const.float",
+        "@module/entry/1",
+    );
 
+    // `ipow` with the result `int` passes the verifier (V10: the exponent is
+    // a constant of at least 0) and is refused by the lowering.
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let base = f.cint(1);
+    let exponent = f.cint(2);
+    f.binary_typed(BinaryOp::IPow, &base, &exponent, Some(Type::Int));
+    f.ret(None);
+    assert_refused(
+        refused(&module("m", vec![f.finish()]), &options),
+        "ipow",
+        "@module/entry/2",
+    );
+
+    // `print` of a value that is not a box never reaches the lowering: the
+    // verifier refuses it first (R5).
     let mut f = FnBuilder::new("module", &[], Type::None);
     let one = f.cint(1);
     f.print(&one);
-    let error =
-        compile_slice(&module("m", vec![f.finish()]), &options).expect_err("print takes a box");
-    assert_refused(error, "print", "@module/entry/1");
+    f.ret(None);
+    let error = refused(&module("m", vec![f.finish()]), &options);
+    let CodegenError::Lowering(LoweringError::TypedIr(report)) = &error else {
+        panic!("print of an int fails R5, got {error:?}");
+    };
+    assert!(
+        report.contains("R5")
+            && report.contains("@module/entry/1:")
+            && report
+                .contains("print takes a box, union(...) or dynamic for operand 1 and got int"),
+        "{report}"
+    );
 
+    // A row of the mapping that waits for its runtime service: `ishl` (its
+    // error edge goes through R12).
     let mut f = FnBuilder::new("module", &[], Type::None);
     let one = f.cint(1);
     let two = f.cint(2);
     f.binary(BinaryOp::IShl, &one, &two);
-    let error = compile_slice(&module("m", vec![f.finish()]), &options)
-        .expect_err("the shift error needs R12");
-    assert_refused(error, "ishl", "@module/entry/2");
+    f.ret(None);
+    assert_refused(
+        refused(&module("m", vec![f.finish()]), &options),
+        "ishl",
+        "@module/entry/2",
+    );
 
+    // A parameter of a type outside the slice: the position is the function.
     let mut g = FnBuilder::new("f", &[("a", Type::Float)], Type::None);
     g.ret(None);
-    let error = compile_slice(&module("m", vec![g.finish()]), &options)
-        .expect_err("a float parameter is outside the slice");
-    assert_refused(error, "parameter a of type float", "@f");
+    assert_refused(
+        refused(&module("m", vec![g.finish()]), &options),
+        "parameter %a of type float",
+        "@f",
+    );
 
+    // A module-level slot: the position is the slot.
     let slotted = azro_ir::Module {
         name: "m".to_owned(),
         slots: vec![SlotDecl {
@@ -357,9 +586,7 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
         }],
         functions: Vec::new(),
     };
-    let error =
-        compile_slice(&slotted, &options).expect_err("a module-level slot is outside the slice");
-    assert_refused(error, "module-level slot", "@$x");
+    assert_refused(refused(&slotted, &options), "module-level slot", "@$x");
 }
 
 /// The structural verifier runs first: an invalid module never reaches LLVM.
@@ -372,14 +599,14 @@ fn a_module_the_typed_ir_verifier_refuses_never_reaches_llvm() {
     f.ret(Some(&one));
     let error = compile_slice(&module("m", vec![f.finish()]), &options)
         .expect_err("a value returned from a none function fails V7");
-    let CodegenError::Lowering(LoweringError::TypedIr(report)) = error else {
+    let CodegenError::Lowering(LoweringError::TypedIr(report)) = &error else {
         panic!("{error:?}")
     };
     assert!(
-        report.contains("V7") && report.contains("@module/entry/0"),
-        "{report}"
+        report.contains("V7") && report.contains("@module/entry/1:"),
+        "the `ret` is the second instruction of the block, so its position is index 1 (section 7):\n{report}"
     );
-    assert!(!options.out_dir.exists());
+    assert!(!options.out_dir.exists(), "a refused module writes nothing");
 
     let context = Context::create();
     let mut g = FnBuilder::new("g", &[], Type::Int);
@@ -387,7 +614,15 @@ fn a_module_the_typed_ir_verifier_refuses_never_reaches_llvm() {
     g.jump("nowhere", &[&one]);
     let error = lower_module(&context, &module("m", vec![g.finish()]))
         .expect_err("a jump to a missing block fails V5");
-    assert!(matches!(error, LoweringError::TypedIr(_)), "{error}");
+    let LoweringError::TypedIr(report) = error else {
+        panic!("{error}")
+    };
+    assert!(
+        report.contains("V5")
+            && report.contains("at @g/entry/1:")
+            && report.contains("jump targets nowhere, which is not a block of @g"),
+        "{report}"
+    );
 }
 
 /// The codes and the version the backend emits are the ABI's.

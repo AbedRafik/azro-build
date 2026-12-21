@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use azro_ir::{
     BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Module, Op, Param, SlotDecl,
-    SourceLoc, Terminator, Type, ValueId,
+    SourceLoc, Terminator, Type, UnaryOp, ValueId,
 };
 
 /// The location of every instruction of the fixtures: a 1-based line and
@@ -159,9 +159,35 @@ impl FnBuilder {
         self.instruction(Op::ConstFloat(number), None, None)
     }
 
-    /// `%r = <op> %a, %b` for a binary operation of two ints or two bools.
+    /// `%r = <op> %a, %b` for a binary operation of two ints or two bools,
+    /// without a written result type.
     pub fn binary(&mut self, op: BinaryOp, lhs: &ValueId, rhs: &ValueId) -> ValueId {
-        let raising = matches!(op, BinaryOp::IFloorDiv | BinaryOp::IMod);
+        self.binary_typed(op, lhs, rhs, None)
+    }
+
+    /// `%r = <op> %a, %b` or `%r = <op> %a, %b -> T` for a binary operation;
+    /// `ipow` always writes its result type (R1). The rows whose Raises column
+    /// is not `no` (TYPED_IR 4.7 and 4.8) mark the function as raising: the
+    /// same rows the verifier applies for V6, which then requires the `err`
+    /// block that `finish` adds.
+    pub fn binary_typed(
+        &mut self,
+        op: BinaryOp,
+        lhs: &ValueId,
+        rhs: &ValueId,
+        ty: Option<Type>,
+    ) -> ValueId {
+        let raising = matches!(
+            op,
+            BinaryOp::IShl
+                | BinaryOp::IShr
+                | BinaryOp::ITrueDiv
+                | BinaryOp::IFloorDiv
+                | BinaryOp::IMod
+                | BinaryOp::FDiv
+                | BinaryOp::FFloorDiv
+                | BinaryOp::FMod
+        );
         self.raising |= raising;
         self.instruction(
             Op::Binary {
@@ -170,7 +196,7 @@ impl FnBuilder {
                 rhs: rhs.clone(),
             },
             None,
-            None,
+            ty,
         )
     }
 
@@ -189,16 +215,21 @@ impl FnBuilder {
         self.binary(BinaryOp::IMul, lhs, rhs)
     }
 
-    /// `%r = ineg %a`.
-    pub fn ineg(&mut self, operand: &ValueId) -> ValueId {
+    /// `%r = <op> %a` for a unary operation of 4.7 (`ineg`, `bnot`).
+    pub fn unary(&mut self, op: UnaryOp, operand: &ValueId) -> ValueId {
         self.instruction(
             Op::Unary {
-                op: azro_ir::UnaryOp::INeg,
+                op,
                 operand: operand.clone(),
             },
             None,
             None,
         )
+    }
+
+    /// `%r = ineg %a`.
+    pub fn ineg(&mut self, operand: &ValueId) -> ValueId {
+        self.unary(UnaryOp::INeg, operand)
     }
 
     /// `%r = itrue_div`... no: `%r = ifloor_div %a, %b`.

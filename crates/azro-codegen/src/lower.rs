@@ -258,7 +258,7 @@ impl<'ctx> Abi<'ctx> {
 }
 
 /// The instructions of 4.1 to 4.12 whose lowering has an error edge to the
-/// `err` block (the Raises column).
+/// `err` block (the Raises column): the same rows as the verifier's V6.
 fn raises(op: &Op) -> bool {
     matches!(
         op,
@@ -272,7 +272,6 @@ fn raises(op: &Op) -> bool {
                     | BinaryOp::ITrueDiv
                     | BinaryOp::IFloorDiv
                     | BinaryOp::IMod
-                    | BinaryOp::FPow
                     | BinaryOp::FDiv
                     | BinaryOp::FFloorDiv
                     | BinaryOp::FMod,
@@ -365,12 +364,12 @@ pub fn lower_module<'ctx>(
     for function in &ir.functions {
         if let Some(slot) = function.slots.first() {
             return Err(unsupported(
-                format!("@{}", function.name),
+                format!("@{}", function.name.as_str()),
                 format!("slot {}", slot.name),
                 "function-local slots are outside the slice",
             ));
         }
-        let position = format!("@{}", function.name);
+        let position = format!("@{}", function.name.as_str());
         let mut params: Vec<BasicTypeEnum<'ctx>> = vec![BasicTypeEnum::PointerType(
             context.ptr_type(inkwell::AddressSpace::default()),
         )];
@@ -463,7 +462,9 @@ struct FunctionLowerer<'f, 'ctx> {
 
 impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     fn position(&self, block: &str, index: usize) -> String {
-        format!("@{}/{block}/{index}", self.ir.name)
+        // The rule of section 7 of TYPED_IR, as the verifier writes it: the
+        // bare name, without the `@` its display form carries.
+        format!("@{}/{block}/{index}", self.ir.name.as_str())
     }
 
     fn llvm(&self, position: impl Into<String>, error: BuilderError) -> LoweringError {
@@ -507,7 +508,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     fn value(&self, id: &ValueId) -> Result<Val<'ctx>, LoweringError> {
         self.values.get(id.as_str()).copied().ok_or_else(|| {
             self.internal(
-                format!("@{}", self.ir.name),
+                format!("@{}", self.ir.name.as_str()),
                 format!("operand {id} is not lowered where it is used"),
             )
         })
@@ -527,7 +528,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     fn ty(&self, id: &ValueId) -> Result<Type, LoweringError> {
         self.types.get(id.as_str()).cloned().ok_or_else(|| {
             self.internal(
-                format!("@{}", self.ir.name),
+                format!("@{}", self.ir.name.as_str()),
                 format!("the type of {id} is not recorded"),
             )
         })
@@ -554,7 +555,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let slot = self
             .builder
             .build_alloca(ty, &name)
-            .map_err(|error| self.llvm(format!("@{}", self.ir.name), error))?;
+            .map_err(|error| self.llvm(format!("@{}", self.ir.name.as_str()), error))?;
         if let Some(current) = current {
             self.builder.position_at_end(current);
         }
@@ -679,7 +680,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .scalar(&param.ty)
                     .map_err(|reason| {
                         unsupported(
-                            format!("@{}/{}", self.ir.name, block.label),
+                            format!("@{}/{}", self.ir.name.as_str(), block.label),
                             format!("parameter {} of type {}", param.name, param.ty),
                             reason,
                         )
@@ -687,7 +688,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .expect("int, bool or a box has a type");
                 let name = format!("v{}", abi::escape_name(param.name.as_str()));
                 let phi = self.builder.build_phi(ty, &name).map_err(|error| {
-                    self.llvm(format!("@{}/{}", self.ir.name, block.label), error)
+                    self.llvm(format!("@{}/{}", self.ir.name.as_str(), block.label), error)
                 })?;
                 phis.push(phi);
             }
@@ -706,7 +707,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// The prologue `entry`: for a function the call-depth bracket of 5.2,
     /// then `br body`; for the module body only `br body`.
     fn lower_prologue(&mut self, is_module_body: bool) -> Result<(), LoweringError> {
-        let position = format!("@{}", self.ir.name);
+        let position = format!("@{}", self.ir.name.as_str());
         self.builder
             .position_at_end(self.prologue.expect("the prologue exists"));
         let body = self.blocks["entry"];
@@ -780,7 +781,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 (Type::Bool, BasicValueEnum::IntValue(byte)) => Val::Bool(
                     self.builder
                         .build_int_compare(IntPredicate::NE, byte, self.abi.i8.const_zero(), "")
-                        .map_err(|error| self.llvm(format!("@{}", self.ir.name), error))?,
+                        .map_err(|error| self.llvm(format!("@{}", self.ir.name.as_str()), error))?,
                 ),
                 (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
                 (Type::Dynamic | Type::Union(_), BasicValueEnum::StructValue(struct_)) => {
