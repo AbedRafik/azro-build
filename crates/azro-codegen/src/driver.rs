@@ -277,7 +277,15 @@ fn verified_optimizations(
         match gate.run(&accepted, &pass.contract(), pass.as_ref()) {
             Ok(transaction) => {
                 report.evidence.push(transaction.record_path.clone());
-                let outcome = format!("{:?} {:?}", transaction.verdict, transaction.reason);
+                // The verdict carries the name it has in the record (`PASS`,
+                // `FAIL`, `INCONCLUSIVE`), so that a reader of the report and a
+                // reader of the evidence read the same word.
+                let outcome = match &transaction.reason {
+                    Some(reason) => {
+                        format!("{} {reason}", transaction.verdict.as_str())
+                    }
+                    None => transaction.verdict.as_str().to_owned(),
+                };
                 match transaction.accepted {
                     Some(new) => accepted = new,
                     None => {
