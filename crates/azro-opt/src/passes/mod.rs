@@ -9,8 +9,10 @@ use crate::contract::{Context, Contract, Limits};
 use crate::json::Json;
 
 pub mod const_fold;
+pub mod egraph;
 
 pub use const_fold::ConstFold;
+pub use egraph::Egraph;
 
 /// What a pass returns.
 pub struct PassOutput {

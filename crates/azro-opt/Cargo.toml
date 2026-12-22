@@ -10,3 +10,4 @@ description = "Verified Optimization Layer of the Azro compiler: snapshots, the 
 
 [dependencies]
 azro-ir = { path = "../azro-ir" }
+azro-egraph = { path = "../azro-egraph" }
