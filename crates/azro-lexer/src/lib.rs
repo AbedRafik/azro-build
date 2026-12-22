@@ -55,6 +55,10 @@ pub enum TokenKind {
     Colon,
     Comma,
     Dot,
+    /// `..`: the inclusive range literal `a..b` (design AZ-0027, section 4).
+    /// Two dots form one token; a dot followed by a digit still starts a
+    /// number (`1.5`, `.5`), so `1..5` is `1`, `..`, `5`.
+    DotDot,
     Arrow,
     Semicolon,
     At,
@@ -717,6 +721,13 @@ impl<'s> Lexer<'s> {
                 }
                 '"' | '\'' => tokens.push(self.lex_string(ch, start)?),
                 '0'..='9' => tokens.push(self.lex_number(ch, start)?),
+                // Two dots are the range token, tested before the number that a
+                // dot followed by a digit starts: `1..5` is `1`, `..`, `5`, and
+                // `1.5`, `.5` and the member access `a.b` do not change.
+                '.' if self.peek_char() == Some('.') => {
+                    self.next_char();
+                    tokens.push(Token::new(TokenKind::DotDot, start, self.cur_pos()));
+                }
                 '.' if self.peek_char().is_some_and(|next| next.is_ascii_digit()) => {
                     tokens.push(self.lex_number(ch, start)?);
                 }
@@ -967,6 +978,34 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
 mod tests {
     use super::{TokenKind, lex};
     use azro_diagnostics::LexError;
+
+    #[test]
+    fn two_dots_are_one_token_and_a_dot_before_a_digit_still_starts_a_number() {
+        let kinds = |source: &str| {
+            lex(source)
+                .unwrap()
+                .into_iter()
+                .filter(|token| !matches!(token.kind, TokenKind::Eof | TokenKind::Newline))
+                .map(|token| token.kind.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds("1..5"),
+            vec![TokenKind::Int(1), TokenKind::DotDot, TokenKind::Int(5)]
+        );
+        // A dot followed by a digit still starts a number, and a member access
+        // still takes one dot.
+        assert_eq!(kinds("1.5"), vec![TokenKind::Float(1.5)]);
+        assert_eq!(kinds(".5"), vec![TokenKind::Float(0.5)]);
+        assert_eq!(
+            kinds("a.b"),
+            vec![
+                TokenKind::Ident("a".to_owned()),
+                TokenKind::Dot,
+                TokenKind::Ident("b".to_owned())
+            ]
+        );
+    }
 
     #[test]
     fn rejects_malformed_and_out_of_range_numeric_literals() {

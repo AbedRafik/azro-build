@@ -4,7 +4,11 @@
 //! same candidate, as long as no time limit is set. It never certifies its
 //! own result: the candidate it returns is untrusted until the independent
 //! Verified Optimization Layer accepts it; the [`Outcome::witness`] is the
-//! list of the rule instances that made two classes one, for that checker.
+//! list of the rule instances that made two classes one, for that checker:
+//! one instance of I13 per instruction the hash-consing merged, then one
+//! instance per application of a rule or of the constant folding. The crate
+//! holds no checker: [`crate::gate`] applies a candidate only behind the
+//! validation record that the independent authority returns for it.
 
 use std::time::{Duration, Instant};
 
@@ -129,7 +133,8 @@ pub struct Outcome {
     pub rewritten: bool,
     /// Why the search ended.
     pub stop: StopReason,
-    /// The rule instances that made two classes one, with canonical e-nodes.
+    /// The rule instances that made two classes one, with canonical e-nodes:
+    /// the instances of I13 first, then those of the rules.
     pub witness: Vec<RuleInstance>,
     /// The measures of the candidate.
     pub metrics: Metrics,
@@ -177,7 +182,7 @@ pub fn rewrite(region: &Region, limits: &Limits, policy: &Policy) -> Result<Outc
             name: "max_memory_bytes",
         }));
     }
-    let (mut graph, instr_class) = EGraph::from_region(region)?;
+    let (mut graph, instr_class, common) = EGraph::from_region_with_witness(region)?;
     let roots: Vec<Id> = region.roots.iter().map(|&root| instr_class[root]).collect();
     let input_metrics = Metrics::of(region, &policy.model);
     let unchanged = |stop: StopReason| Outcome {
@@ -231,8 +236,12 @@ pub fn rewrite(region: &Region, limits: &Limits, policy: &Policy) -> Result<Outc
     if extracted.region.check().is_err() || !policy.accepts(&extracted.metrics, &input_metrics) {
         return Ok(unchanged(stop));
     }
-    let witness: Vec<RuleInstance> = best_witness
+    // The instances of I13 come first: the hash-consing built the graph the
+    // rules then rewrote, and every entry is checked against the graph of the
+    // last complete round.
+    let witness: Vec<RuleInstance> = common
         .iter()
+        .chain(best_witness.iter())
         .map(|instance| instance.canonicalized(&best))
         .collect();
     Ok(Outcome {

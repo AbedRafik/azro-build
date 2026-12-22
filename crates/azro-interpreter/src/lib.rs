@@ -794,6 +794,45 @@ pub fn slice_bounds(n: i64, start: Option<i64>, end: Option<i64>, step: i64) -> 
     (first, stop)
 }
 
+/// The list of the integers from `start` by `step` while the walk has not
+/// passed `stop`: `stop` is exclusive unless `inclusive` is set, which is the
+/// literal `a..b` (design AZ-0027, section 4). The walk stops when the
+/// increment overflows, as the design requires, so
+/// `9223372036854775806..9223372036854775807` gives both integers where
+/// `stop + 1` would wrap. The size limit of a collection applies.
+pub fn integer_range(start: i64, stop: i64, step: i64, inclusive: bool) -> AzResult<Value> {
+    let limits = current_runtime_limits();
+    let mut out = Vec::new();
+    let mut i = start;
+    loop {
+        let done = if inclusive {
+            if step > 0 { i > stop } else { i < stop }
+        } else if step > 0 {
+            i >= stop
+        } else {
+            i <= stop
+        };
+        if done {
+            break;
+        }
+        if out.len() >= limits.max_collection_size {
+            return Err(RuntimeError::SizeLimitExceeded {
+                limit: limits.max_collection_size,
+            });
+        }
+        out.try_reserve(1)
+            .map_err(|_| RuntimeError::SizeLimitExceeded {
+                limit: limits.max_collection_size,
+            })?;
+        out.push(Value::Int(i));
+        let Some(next) = i.checked_add(step) else {
+            break;
+        };
+        i = next;
+    }
+    Ok(Value::List(Rc::new(RefCell::new(out))))
+}
+
 pub fn as_f64(v: &Value) -> AzResult<f64> {
     match v {
         Value::Int(i) => Ok(*i as f64),
@@ -1795,6 +1834,15 @@ impl Interpreter {
                     None => None,
                 };
                 self.do_slice(&obj, start.as_ref(), end.as_ref(), step.as_ref())
+            }
+            ExprKind::Range { start, end } => {
+                // Left to right, once each, then the two conversions in that
+                // order: a range of a float raises after both were evaluated.
+                let start = self.eval_expr(start, scope)?;
+                let end = self.eval_expr(end, scope)?;
+                let start = as_int(&start)?;
+                let end = as_int(&end)?;
+                integer_range(start, end, 1, true)
             }
             ExprKind::List(items) => {
                 let limits = self.limits.clone();
@@ -3791,46 +3839,9 @@ impl Interpreter {
                         msg: "range step cannot be zero".into(),
                     });
                 }
-                let limits = current_runtime_limits();
-                let mut out = Vec::new();
-                if step > 0 {
-                    let mut i = start;
-                    while i < stop {
-                        if out.len() >= limits.max_collection_size {
-                            return Err(RuntimeError::SizeLimitExceeded {
-                                limit: limits.max_collection_size,
-                            });
-                        }
-                        out.try_reserve(1)
-                            .map_err(|_| RuntimeError::SizeLimitExceeded {
-                                limit: limits.max_collection_size,
-                            })?;
-                        out.push(Value::Int(i));
-                        let Some(next) = i.checked_add(step) else {
-                            break;
-                        };
-                        i = next;
-                    }
-                } else {
-                    let mut i = start;
-                    while i > stop {
-                        if out.len() >= limits.max_collection_size {
-                            return Err(RuntimeError::SizeLimitExceeded {
-                                limit: limits.max_collection_size,
-                            });
-                        }
-                        out.try_reserve(1)
-                            .map_err(|_| RuntimeError::SizeLimitExceeded {
-                                limit: limits.max_collection_size,
-                            })?;
-                        out.push(Value::Int(i));
-                        let Some(next) = i.checked_add(step) else {
-                            break;
-                        };
-                        i = next;
-                    }
-                }
-                Ok(Value::List(Rc::new(RefCell::new(out))))
+                // The end of `range` is exclusive; the inclusive literal `a..b`
+                // is the same walk with `inclusive` set.
+                integer_range(start, stop, step, false)
             }),
         );
 

@@ -1,0 +1,7 @@
+# Freezes that a descending range and a range of equal bounds are not the
+# same thing: a start past the end gives an empty list and an equal start and
+# end give one element.
+? 5..1
+? 0..-1
+? 2..2
+? -3..-1

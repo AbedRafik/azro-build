@@ -9,3 +9,4 @@ repository.workspace = true
 description = "Bounded loop-nest optimization over the Azro Typed IR (card AZ-0094)."
 
 [dependencies]
+azro-ir = { path = "../azro-ir" }

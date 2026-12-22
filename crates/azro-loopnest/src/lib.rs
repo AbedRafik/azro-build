@@ -66,20 +66,34 @@
 //! on these inputs, not a proof of equivalence on every input: the crate
 //! reports it as such. The transformation itself is proved legal by the
 //! queries above, and the claims it writes (the transformation, the map of
-//! the counters, the dependences and the guard) are what an independent
-//! checker verifies; that checker is outside this crate.
+//! the counters, the dependences and the guard) are what the independent
+//! checker of [`check`] verifies: that module shares no code with the pass
+//! and reads only the certificate and the two nests.
+//!
+//! # From the Typed IR and back
+//!
+//! [`recognize::recognize`] reads a function of the Typed IR (`azro-ir`) and
+//! builds a [`Nest`] for each loop nest of the canonical shape, or a refusal
+//! with its reason. [`emit::emit`] writes the guarded rewriting of a
+//! recognized nest as a module that passes the structural verifier of the
+//! Typed IR. The crate depends on `azro-ir` for these two steps only.
 
 #![forbid(unsafe_code)]
 
 mod affine;
+pub mod check;
 mod dependence;
+pub mod emit;
 mod eval;
 mod legality;
 mod nest;
+pub mod recognize;
 mod transform;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ir;
 
 pub use affine::{Affine, MAX_COEFFICIENT};
 pub use dependence::{Analysis, Dependence, analyze};

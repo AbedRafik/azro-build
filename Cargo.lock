@@ -146,6 +146,9 @@ dependencies = [
 [[package]]
 name = "azro-loopnest"
 version = "0.1.0"
+dependencies = [
+ "azro-ir",
+]
 
 [[package]]
 name = "azro-opt"

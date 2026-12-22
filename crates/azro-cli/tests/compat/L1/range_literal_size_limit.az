@@ -1,0 +1,3 @@
+# Freezes that the literal is a materialised list: beyond the size limit of a
+# collection it raises, as range does.
+? 0..1000000

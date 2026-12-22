@@ -28,6 +28,11 @@ pub struct CostModel {
     pub registers: usize,
     /// The penalty of a value that lives beyond the registers: a spill.
     pub spill_penalty: u32,
+    /// The cost of a division or a remainder, integer or float, in units of
+    /// an addition. Version 2 adds it for `ifloor_div`, `imod` and `fdiv`;
+    /// the value is a hypothesis of the order of magnitude of an integer
+    /// division on a 64-bit target and was not calibrated.
+    pub division_cost: u32,
 }
 
 impl CostModel {
@@ -35,19 +40,27 @@ impl CostModel {
     pub const GENERIC_64: Self = Self {
         registers: 16,
         spill_penalty: 4,
+        division_cost: 10,
     };
 
     /// The estimated runtime cost of an instruction. Constants and inputs
     /// cost nothing; a multiplication costs three times an addition or a
-    /// bitwise instruction; `ipow` costs one multiplication per
+    /// bitwise instruction; a shift costs as a bitwise instruction; a
+    /// division or a remainder costs `division_cost`; a float addition,
+    /// subtraction, multiplication, negation or comparison costs as its
+    /// integer counterpart; `ipow` costs one multiplication per
     /// multiplication of its square-and-multiply.
     pub fn node_cost(&self, node: &Node<Id>) -> u32 {
         match node {
-            Node::Input(_) | Node::ConstInt(_) | Node::ConstBool(_) => 0,
-            Node::Unary { .. } => 1,
+            Node::Input(_) | Node::ConstInt(_) | Node::ConstBool(_) | Node::ConstFloat(_) => 0,
+            Node::Unary { .. } | Node::Shift { .. } => 1,
             Node::Binary {
                 op: BinOp::IMul, ..
             } => 3,
+            Node::Binary {
+                op: BinOp::IFloorDiv | BinOp::IMod | BinOp::FDiv,
+                ..
+            } => self.division_cost,
             Node::Binary { .. } => 1,
             Node::IPow { exponent, .. } => {
                 let multiplications = if *exponent == 0 {

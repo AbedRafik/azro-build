@@ -8,11 +8,26 @@ use std::time::{Duration, Instant};
 use azro_egraph::egraph::EGraph;
 use azro_egraph::extract::{CostModel, Extraction, Metrics};
 use azro_egraph::pass::{Limits, Outcome, PassError, Policy, Statistics, StopReason, rewrite};
-use azro_egraph::rules::{self, Abort};
-use azro_egraph::term::{BinOp, Instr, Node, Region, RegionError, Ty, UnOp, Value};
+use azro_egraph::rules::{self, Abort, RuleId};
+use azro_egraph::term::{BinOp, Float, Instr, Node, Region, RegionError, ShiftOp, Ty, UnOp, Value};
 
 const INTS: [i64; 7] = [i64::MIN, -2, -1, 0, 1, 2, i64::MAX];
 const BOOLS: [bool; 2] = [false, true];
+const FLOATS: [Float; 8] = [
+    Float::of(0.0),
+    Float::of(-0.0),
+    Float::of(1.5),
+    Float::of(-2.0),
+    Float::of(f64::INFINITY),
+    Float::of(f64::NEG_INFINITY),
+    Float::of(f64::from_bits(1)),
+    Float::of(f64::NAN),
+];
+/// The constant divisors of the random regions: other than 0 and -1.
+const DIVISORS: [i64; 5] = [-7, -3, 2, 3, i64::MAX];
+/// The constant float divisors of the random regions: other than the zeros.
+const FLOAT_DIVISORS: [Float; 3] = [Float::of(2.0), Float::of(0.5), Float::of(-3.0)];
+const COUNTS: [u32; 6] = [0, 1, 2, 7, 31, 63];
 const INT_UNARY: [UnOp; 3] = [UnOp::INeg, UnOp::BNot, UnOp::Truthy];
 const INT_BINARY: [BinOp; 6] = [
     BinOp::IAdd,
@@ -31,6 +46,16 @@ const COMPARE: [BinOp; 6] = [
     BinOp::IGe,
 ];
 const BOOL_BINARY: [BinOp; 5] = [BinOp::BAnd, BinOp::BOr, BinOp::BXor, BinOp::BEq, BinOp::BNe];
+const DIVISION: [BinOp; 2] = [BinOp::IFloorDiv, BinOp::IMod];
+const FLOAT_BINARY: [BinOp; 3] = [BinOp::FAdd, BinOp::FSub, BinOp::FMul];
+const FLOAT_COMPARE: [BinOp; 6] = [
+    BinOp::FEq,
+    BinOp::FNe,
+    BinOp::FLt,
+    BinOp::FLe,
+    BinOp::FGt,
+    BinOp::FGe,
+];
 const EXPONENTS: [u64; 6] = [0, 1, 2, 3, 5, 7];
 
 fn ci(value: i64) -> Node<Instr> {
@@ -53,6 +78,19 @@ fn region(inputs: usize, instrs: Vec<Node<Instr>>, roots: Vec<Instr>) -> Region 
     }
 }
 
+/// A region over one `float` input.
+fn float_region(instrs: Vec<Node<Instr>>, roots: Vec<Instr>) -> Region {
+    Region {
+        inputs: vec![Ty::Float],
+        instrs,
+        roots,
+    }
+}
+
+fn shift(op: ShiftOp, operand: Instr, count: u32) -> Node<Instr> {
+    Node::Shift { op, operand, count }
+}
+
 fn run(region: &Region) -> Outcome {
     rewrite(region, &Limits::PROPOSED, &Policy::PROPOSED).expect("the region is valid")
 }
@@ -64,6 +102,7 @@ fn assignments(inputs: &[Ty]) -> Vec<Vec<Value>> {
         let domain: Vec<Value> = match ty {
             Ty::Int => INTS.iter().map(|v| Value::Int(*v)).collect(),
             Ty::Bool => BOOLS.iter().map(|b| Value::Bool(*b)).collect(),
+            Ty::Float => FLOATS.iter().map(|f| Value::Float(*f)).collect(),
         };
         all = all
             .into_iter()
@@ -79,6 +118,14 @@ fn assignments(inputs: &[Ty]) -> Vec<Vec<Value>> {
     all
 }
 
+/// Whether two values agree: the same value, or two NaNs (CMP-7).
+fn agree(lhs: &Value, rhs: &Value) -> bool {
+    match (lhs, rhs) {
+        (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+        _ => lhs == rhs,
+    }
+}
+
 fn assert_same_roots(before: &Region, after: &Region, what: &str) {
     assert_eq!(before.roots.len(), after.roots.len(), "{what}");
     for values in assignments(&before.inputs) {
@@ -86,7 +133,13 @@ fn assert_same_roots(before: &Region, after: &Region, what: &str) {
         let rhs = after
             .eval_roots(&values)
             .unwrap_or_else(|| panic!("{what}: the candidate does not take the same inputs"));
-        assert_eq!(lhs, rhs, "{what} changed the value on {values:?}");
+        assert_eq!(lhs.len(), rhs.len(), "{what}");
+        for (a, b) in lhs.iter().zip(&rhs) {
+            assert!(
+                agree(a, b),
+                "{what} changed the value on {values:?}: {a:?} vs {b:?}"
+            );
+        }
     }
 }
 
@@ -135,15 +188,18 @@ fn pick(rng: &mut Rng, tys: &[Ty], ty: Ty) -> Instr {
     candidates[rng.below(candidates.len())]
 }
 
-/// A random region of the subset over two `int` inputs and one `bool` input.
+/// A random region of the subset over two `int` inputs, one `bool` input
+/// and one `float` input, with the forms that never raise: shifts of a
+/// constant count and divisions of a constant divisor.
 fn random_region(rng: &mut Rng) -> Region {
-    let inputs = vec![Ty::Int, Ty::Int, Ty::Bool];
-    let mut instrs: Vec<Node<Instr>> = (0u32..3).map(Node::Input).collect();
+    let inputs = vec![Ty::Int, Ty::Int, Ty::Bool, Ty::Float];
+    let mut instrs: Vec<Node<Instr>> = (0u32..4).map(Node::Input).collect();
     let mut tys = inputs.clone();
     for _ in 0..4 + rng.below(9) {
         let int = |rng: &mut Rng| pick(rng, &tys, Ty::Int);
         let boolean = |rng: &mut Rng| pick(rng, &tys, Ty::Bool);
-        let node = match rng.below(8) {
+        let float = |rng: &mut Rng| pick(rng, &tys, Ty::Float);
+        let node = match rng.below(12) {
             0 => Node::ConstInt(INTS[rng.below(INTS.len())]),
             1 => Node::ConstBool(rng.below(2) == 1),
             2 => Node::Unary {
@@ -169,10 +225,62 @@ fn random_region(rng: &mut Rng) -> Region {
                 lhs: boolean(rng),
                 rhs: boolean(rng),
             },
-            _ => Node::IPow {
+            7 => Node::IPow {
                 base: int(rng),
                 exponent: EXPONENTS[rng.below(EXPONENTS.len())],
             },
+            8 => {
+                let op = if rng.below(2) == 0 {
+                    ShiftOp::Left
+                } else {
+                    ShiftOp::Right
+                };
+                shift(op, int(rng), COUNTS[rng.below(COUNTS.len())])
+            }
+            9 => {
+                let lhs = int(rng);
+                let divisor = DIVISORS[rng.below(DIVISORS.len())];
+                instrs.push(ci(divisor));
+                tys.push(Ty::Int);
+                let rhs = instrs.len() - 1;
+                Node::Binary {
+                    op: DIVISION[rng.below(DIVISION.len())],
+                    lhs,
+                    rhs,
+                }
+            }
+            10 => {
+                if rng.below(4) == 0 {
+                    Node::Unary {
+                        op: UnOp::FNeg,
+                        operand: float(rng),
+                    }
+                } else if rng.below(2) == 0 {
+                    Node::Binary {
+                        op: FLOAT_COMPARE[rng.below(FLOAT_COMPARE.len())],
+                        lhs: float(rng),
+                        rhs: float(rng),
+                    }
+                } else {
+                    Node::Binary {
+                        op: FLOAT_BINARY[rng.below(FLOAT_BINARY.len())],
+                        lhs: float(rng),
+                        rhs: float(rng),
+                    }
+                }
+            }
+            _ => {
+                let lhs = float(rng);
+                let divisor = FLOAT_DIVISORS[rng.below(FLOAT_DIVISORS.len())];
+                instrs.push(Node::ConstFloat(divisor));
+                tys.push(Ty::Float);
+                let rhs = instrs.len() - 1;
+                Node::Binary {
+                    op: BinOp::FDiv,
+                    lhs,
+                    rhs,
+                }
+            }
         };
         let ty = node
             .ty(&|operand| Some(tys[operand]), &|index| {
@@ -345,6 +453,140 @@ fn known_rewrites_give_the_expected_region() {
             ),
             region(0, vec![Node::ConstBool(true)], vec![0]),
         ),
+        (
+            "x * 8 is x << 3 (I04)",
+            region(1, vec![input(0), ci(8), bin(BinOp::IMul, 0, 1)], vec![2]),
+            region(1, vec![input(0), shift(ShiftOp::Left, 0, 3)], vec![1]),
+        ),
+        (
+            "x // 4 is x >> 2 (I05)",
+            region(
+                1,
+                vec![input(0), ci(4), bin(BinOp::IFloorDiv, 0, 1)],
+                vec![2],
+            ),
+            region(1, vec![input(0), shift(ShiftOp::Right, 0, 2)], vec![1]),
+        ),
+        (
+            "x % 8 is x & 7 (I06)",
+            region(1, vec![input(0), ci(8), bin(BinOp::IMod, 0, 1)], vec![2]),
+            region(1, vec![input(0), ci(7), bin(BinOp::BAnd, 0, 1)], vec![2]),
+        ),
+        (
+            "x << 0 is x (I08)",
+            region(1, vec![input(0), shift(ShiftOp::Left, 0, 0)], vec![1]),
+            region(1, vec![input(0)], vec![0]),
+        ),
+        (
+            "(x << 1) << 2 is x << 3 (I11)",
+            region(
+                1,
+                vec![
+                    input(0),
+                    shift(ShiftOp::Left, 0, 1),
+                    shift(ShiftOp::Left, 1, 2),
+                ],
+                vec![2],
+            ),
+            region(1, vec![input(0), shift(ShiftOp::Left, 0, 3)], vec![1]),
+        ),
+        (
+            "(x >> 31) >> 31 is x >> 62 (I11)",
+            region(
+                1,
+                vec![
+                    input(0),
+                    shift(ShiftOp::Right, 0, 31),
+                    shift(ShiftOp::Right, 1, 31),
+                ],
+                vec![2],
+            ),
+            region(1, vec![input(0), shift(ShiftOp::Right, 0, 62)], vec![1]),
+        ),
+        (
+            "(x // 3) * 3 + x % 3 is x (I12)",
+            region(
+                1,
+                vec![
+                    input(0),
+                    ci(3),
+                    bin(BinOp::IFloorDiv, 0, 1),
+                    bin(BinOp::IMul, 2, 1),
+                    bin(BinOp::IMod, 0, 1),
+                    bin(BinOp::IAdd, 3, 4),
+                ],
+                vec![5],
+            ),
+            region(1, vec![input(0)], vec![0]),
+        ),
+        (
+            "x / 2.0 is x * 0.5 (F06)",
+            float_region(
+                vec![
+                    input(0),
+                    Node::ConstFloat(Float::of(2.0)),
+                    bin(BinOp::FDiv, 0, 1),
+                ],
+                vec![2],
+            ),
+            float_region(
+                vec![
+                    input(0),
+                    Node::ConstFloat(Float::of(0.5)),
+                    bin(BinOp::FMul, 0, 1),
+                ],
+                vec![2],
+            ),
+        ),
+        (
+            "x + -0.0 is x (F01)",
+            float_region(
+                vec![
+                    input(0),
+                    Node::ConstFloat(Float::of(-0.0)),
+                    bin(BinOp::FAdd, 0, 1),
+                ],
+                vec![2],
+            ),
+            float_region(vec![input(0)], vec![0]),
+        ),
+        (
+            "-(-x) is x on a float (F05)",
+            float_region(
+                vec![
+                    input(0),
+                    Node::Unary {
+                        op: UnOp::FNeg,
+                        operand: 0,
+                    },
+                    Node::Unary {
+                        op: UnOp::FNeg,
+                        operand: 1,
+                    },
+                ],
+                vec![2],
+            ),
+            float_region(vec![input(0)], vec![0]),
+        ),
+        (
+            "inf - inf folds to the NaN the semantics computes (F08)",
+            float_region(
+                vec![
+                    Node::ConstFloat(Float::of(f64::INFINITY)),
+                    Node::ConstFloat(Float::of(f64::INFINITY)),
+                    bin(BinOp::FSub, 0, 1),
+                ],
+                vec![2],
+            ),
+            // The sign bit of the NaN is the one the host computes at run
+            // time; the language does not fix it (CMP-7).
+            float_region(
+                vec![Node::ConstFloat(Float::of(
+                    std::hint::black_box(f64::INFINITY) - std::hint::black_box(f64::INFINITY),
+                ))],
+                vec![0],
+            ),
+        ),
     ];
     for (name, input, expected) in &cases {
         let outcome = run(input);
@@ -361,8 +603,13 @@ fn known_rewrites_give_the_expected_region() {
             .expect("the candidate is a region");
         if *name == "(a - b) * (a - b) computes a - b once" {
             // Only the hash-consing of I13 rewrote the region: no rule made
-            // two classes one, so the witness is empty.
-            assert!(outcome.witness.is_empty(), "{name}");
+            // two classes one, so the witness holds the one instance of I13.
+            assert_eq!(outcome.witness.len(), 1, "{name}: {:?}", outcome.witness);
+            assert_eq!(
+                outcome.witness[0].rule,
+                RuleId::CommonSubexpression,
+                "{name}"
+            );
         } else {
             assert!(!outcome.witness.is_empty(), "{name}: no witness");
         }
@@ -378,6 +625,10 @@ fn known_rewrites_give_the_expected_region() {
 #[test]
 fn what_has_nothing_better_is_kept() {
     let kept = vec![
+        (
+            "x + x on a float has the cost of x * 2.0",
+            float_region(vec![input(0), bin(BinOp::FAdd, 0, 0)], vec![1]),
+        ),
         (
             "truthy x",
             Region {
@@ -629,6 +880,51 @@ fn a_region_outside_the_subset_is_an_error() {
     assert_eq!(
         rewrite(&unknown_input, &Limits::PROPOSED, &Policy::PROPOSED).unwrap_err(),
         PassError::Region(RegionError::UnknownInput { instr: 0, input: 3 })
+    );
+    // The forms that raise are outside the subset.
+    let count_64 = region(1, vec![input(0), shift(ShiftOp::Left, 0, 64)], vec![1]);
+    assert_eq!(
+        rewrite(&count_64, &Limits::PROPOSED, &Policy::PROPOSED).unwrap_err(),
+        PassError::Region(RegionError::ShiftCount {
+            instr: 1,
+            count: 64
+        })
+    );
+    let refused = |instrs: Vec<Node<Instr>>| {
+        let region = region(2, instrs, vec![2]);
+        assert_eq!(
+            rewrite(&region, &Limits::PROPOSED, &Policy::PROPOSED).unwrap_err(),
+            PassError::Region(RegionError::DivisorCanRaise { instr: 2 })
+        );
+    };
+    refused(vec![input(0), input(1), bin(BinOp::IFloorDiv, 0, 1)]);
+    refused(vec![input(0), ci(0), bin(BinOp::IFloorDiv, 0, 1)]);
+    refused(vec![input(0), ci(-1), bin(BinOp::IMod, 0, 1)]);
+    let float_divisor = |divisor: f64| {
+        let region = Region {
+            inputs: vec![Ty::Float, Ty::Float],
+            instrs: vec![
+                input(0),
+                Node::ConstFloat(Float::of(divisor)),
+                bin(BinOp::FDiv, 0, 1),
+            ],
+            roots: vec![2],
+        };
+        assert_eq!(
+            rewrite(&region, &Limits::PROPOSED, &Policy::PROPOSED).unwrap_err(),
+            PassError::Region(RegionError::DivisorCanRaise { instr: 2 })
+        );
+    };
+    float_divisor(0.0);
+    float_divisor(-0.0);
+    let by_input = Region {
+        inputs: vec![Ty::Float, Ty::Float],
+        instrs: vec![input(0), input(1), bin(BinOp::FDiv, 0, 1)],
+        roots: vec![2],
+    };
+    assert_eq!(
+        rewrite(&by_input, &Limits::PROPOSED, &Policy::PROPOSED).unwrap_err(),
+        PassError::Region(RegionError::DivisorCanRaise { instr: 2 })
     );
 }
 

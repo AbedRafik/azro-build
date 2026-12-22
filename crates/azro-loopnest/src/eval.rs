@@ -136,6 +136,17 @@ fn value(
     match expr {
         Expr::ConstInt(c) => Ok(Word::Int(*c)),
         Expr::ConstFloat(c) => Ok(Word::Float(c.to_bits())),
+        Expr::Counter(k) => counters
+            .get(*k)
+            .copied()
+            .map(Word::Int)
+            .ok_or(Fault::BadInput),
+        Expr::Param(p) => state
+            .params
+            .get(*p)
+            .copied()
+            .map(Word::Int)
+            .ok_or(Fault::BadInput),
         Expr::Read { base, index } => read(*base, index),
         Expr::IntOp { op, lhs, rhs } => {
             let (Word::Int(a), Word::Int(b)) = (

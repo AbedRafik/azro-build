@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::rules::{RuleId, RuleInstance};
 use crate::term::{Node, Region, RegionError, Ty, Value};
 
 /// The identifier of an e-class. After a union the class of the smaller
@@ -75,18 +76,44 @@ impl EGraph {
     /// class (the common subexpression I13). Returns the graph and the class
     /// of every instruction, in textual order.
     pub fn from_region(region: &Region) -> Result<(Self, Vec<Id>), RegionError> {
+        let (graph, instr_class, _) = Self::from_region_with_witness(region)?;
+        Ok((graph, instr_class))
+    }
+
+    /// Builds the graph of a region as [`EGraph::from_region`] does, and
+    /// records one instance of I13 for every instruction the hash-consing
+    /// merged into an earlier one: the e-node it shares, which is both the
+    /// left side and the right side of the instance. An instruction whose
+    /// e-node was new records nothing; a constant or an input that comes
+    /// twice is hash-consed without an instance, as I13 is the rule of the
+    /// instructions.
+    pub fn from_region_with_witness(
+        region: &Region,
+    ) -> Result<(Self, Vec<Id>, Vec<RuleInstance>), RegionError> {
         region.check()?;
         let mut graph = Self::with_input_types(region.inputs.clone());
         for input in 0..region.inputs.len() {
             graph.add(Node::Input(input as u32));
         }
         let mut instr_class = Vec::with_capacity(region.instrs.len());
+        let mut witness = Vec::new();
         for instr in &region.instrs {
-            let (node, _) = graph.add(instr.map(|operand| instr_class[operand]));
-            instr_class.push(graph.class_of_node(node));
+            let (node_id, is_new) = graph.add(instr.map(|operand| instr_class[operand]));
+            // An input or a constant that comes twice is hash-consed like an
+            // instruction, but I13 is the rule of the instructions; the
+            // instance names the instruction the later one shares.
+            if !is_new && instr.children()[0].is_some() {
+                let shared = graph.canonical_node(node_id);
+                witness.push(RuleInstance {
+                    rule: RuleId::CommonSubexpression,
+                    matched: vec![shared],
+                    built: Some(shared),
+                });
+            }
+            instr_class.push(graph.class_of_node(node_id));
         }
         graph.rebuild();
-        Ok((graph, instr_class))
+        Ok((graph, instr_class, witness))
     }
 
     /// The number of e-nodes of the graph.

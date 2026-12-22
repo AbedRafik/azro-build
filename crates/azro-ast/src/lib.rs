@@ -509,6 +509,13 @@ pub enum ExprKind {
         end: Option<Box<Expr>>,
         step: Option<Box<Expr>>,
     },
+    /// `a..b`: the list of the integers from `a` to `b` included (design
+    /// AZ-0027, section 4). Both operands are evaluated; the literal allocates
+    /// a list and is not an assignment target.
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
     List(Vec<Expr>),
     Dict(Vec<(Expr, Expr)>),
     Tuple(Vec<Expr>),
@@ -694,6 +701,7 @@ fn expr_async(e: &Expr) -> bool {
                 || end.as_deref().is_some_and(expr_async)
                 || step.as_deref().is_some_and(expr_async)
         }
+        ExprKind::Range { start, end } => expr_async(start) || expr_async(end),
         ExprKind::List(i) | ExprKind::Tuple(i) => i.iter().any(expr_async),
         ExprKind::Dict(p) => p.iter().any(|(k, v)| expr_async(k) || expr_async(v)),
         ExprKind::Lambda { body, .. } => expr_async(body),

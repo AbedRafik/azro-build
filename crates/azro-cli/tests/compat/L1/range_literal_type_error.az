@@ -1,0 +1,4 @@
+# Freezes that an operand that is not an int raises a type error, after both
+# operands were evaluated: the right operand is read before the left one is
+# refused.
+? 1.5..3

@@ -15,6 +15,7 @@ use crate::affine::{Affine, MAX_COEFFICIENT};
 use crate::dependence::{self, Analysis, Dependence};
 use crate::legality;
 use crate::nest::{Expr, Loop, Nest, Stmt};
+use crate::recognize::expr_of_affine;
 use crate::{AliasPolicy, Limits, OutOfSubset, Refused};
 
 /// The largest size of a tile.
@@ -255,6 +256,10 @@ fn compose_expr(expr: &Expr, map: &[Affine]) -> Option<Expr> {
     Some(match expr {
         Expr::ConstInt(c) => Expr::ConstInt(*c),
         Expr::ConstFloat(c) => Expr::ConstFloat(*c),
+        // Under the map of the counters, a counter becomes an affine
+        // expression of the new counters; a parameter does not change.
+        Expr::Counter(k) => map.get(*k).cloned().map(|a| expr_of_affine(&a))?,
+        Expr::Param(p) => Expr::Param(*p),
         Expr::Read { base, index } => Expr::Read {
             base: *base,
             index: index.compose(map)?,

@@ -1,0 +1,11 @@
+# Freezes the range literal `a..b`: the list of the integers from a to b
+# included, which is what range(a, b + 1) gives without ever forming b + 1;
+# a bool counts as 1 or 0, and the literal is usable in every expression,
+# as the iterable of a `for`.
+? 1..5
+? range(1, 6)
+for i in 1..3
+    ? i
+? 0..0
+? true..2
+? 1..3 == [1, 2, 3]

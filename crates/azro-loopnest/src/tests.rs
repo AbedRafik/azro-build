@@ -10,7 +10,7 @@ use crate::{
 
 type Init<'a> = &'a dyn Fn(&[i64], usize, i64) -> Vec<Word>;
 
-const LIMITS: Limits = Limits {
+pub(super) const LIMITS: Limits = Limits {
     max_depth: 3,
     max_params: 8,
     max_bases: 16,
@@ -18,39 +18,39 @@ const LIMITS: Limits = Limits {
     max_step: 1024,
 };
 
-fn base(elem: Elem, len: usize, class: usize) -> Base {
+pub(super) fn base(elem: Elem, len: usize, class: usize) -> Base {
     Base { elem, len, class }
 }
 
-fn stmt(target: usize, index: Affine, value: Expr) -> Stmt {
+pub(super) fn stmt(target: usize, index: Affine, value: Expr) -> Stmt {
     Stmt::new(target, index, value)
 }
 
-fn read(base: usize, index: Affine) -> Expr {
+pub(super) fn read(base: usize, index: Affine) -> Expr {
     Expr::read(base, index)
 }
 
-fn c(v: i64) -> Affine {
+pub(super) fn c(v: i64) -> Affine {
     Affine::constant(v)
 }
 
-fn i(k: usize) -> Affine {
+pub(super) fn i(k: usize) -> Affine {
     Affine::counter(k)
 }
 
-fn n(p: usize) -> Affine {
+pub(super) fn n(p: usize) -> Affine {
     Affine::param(p)
 }
 
-fn plus(a: Affine, b: Affine) -> Affine {
+pub(super) fn plus(a: Affine, b: Affine) -> Affine {
     a.add(&b).unwrap()
 }
 
-fn lp(lower: Affine, upper: Affine) -> Loop {
+pub(super) fn lp(lower: Affine, upper: Affine) -> Loop {
     Loop::new(lower, upper)
 }
 
-fn nest(bases: Vec<Base>, loops: Vec<Loop>, body: Vec<Stmt>) -> Nest {
+pub(super) fn nest(bases: Vec<Base>, loops: Vec<Loop>, body: Vec<Stmt>) -> Nest {
     Nest {
         params: 8,
         bases,
@@ -122,7 +122,7 @@ fn assert_equivalent(original: &Nest, rewritten: &Rewritten, ranges: &[Vec<i64>]
 }
 
 /// `for i in 0..n: a[i] = b[i]`
-fn copy_nest() -> Nest {
+pub(super) fn copy_nest() -> Nest {
     nest(
         vec![base(Elem::Int, 0, 0), base(Elem::Int, 0, 1)],
         vec![lp(c(0), n(0))],
@@ -131,7 +131,7 @@ fn copy_nest() -> Nest {
 }
 
 /// `for i in 1..n: a[i] = a[i - 1] + 1`
-fn shift_nest() -> Nest {
+pub(super) fn shift_nest() -> Nest {
     let value = Expr::int(IntOp::Add, read(0, plus(i(0), c(-1))), Expr::ConstInt(1));
     nest(
         vec![base(Elem::Int, 0, 0)],
@@ -142,7 +142,7 @@ fn shift_nest() -> Nest {
 
 /// `for i in 0..n: for j in 0..n: a[i + j] = b[i + j] + 1` (`a` and `b` have
 /// length `m`, the second parameter).
-fn sum_nest() -> Nest {
+pub(super) fn sum_nest() -> Nest {
     let index = plus(i(0), i(1));
     let value = Expr::int(IntOp::Add, read(1, index.clone()), Expr::ConstInt(1));
     nest(
@@ -153,7 +153,7 @@ fn sum_nest() -> Nest {
 }
 
 /// `for i in 0..n: for j in 0..n: a[i + j] = a[i + j + 1]`
-fn wave_nest() -> Nest {
+pub(super) fn wave_nest() -> Nest {
     let index = plus(i(0), i(1));
     nest(
         vec![base(Elem::Int, 1, 0)],
@@ -163,7 +163,7 @@ fn wave_nest() -> Nest {
 }
 
 /// `for i in 0..n: for j in i..n: a[j] = a[j] + 1`
-fn trapezoid_nest() -> Nest {
+pub(super) fn trapezoid_nest() -> Nest {
     let value = Expr::int(IntOp::Add, read(0, i(1)), Expr::ConstInt(1));
     nest(
         vec![base(Elem::Int, 0, 0)],
@@ -173,7 +173,7 @@ fn trapezoid_nest() -> Nest {
 }
 
 /// `for i in 0..n: s[0] = s[0] op x[i]`
-fn accumulate(elem: Elem, int_op: IntOp, float_op: FloatOp, source: usize) -> Nest {
+pub(super) fn accumulate(elem: Elem, int_op: IntOp, float_op: FloatOp, source: usize) -> Nest {
     let value = match elem {
         Elem::Int => Expr::int(int_op, read(0, c(0)), read(source, i(0))),
         Elem::Float => Expr::float(float_op, read(0, c(0)), read(source, i(0))),

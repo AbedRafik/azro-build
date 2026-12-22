@@ -241,6 +241,9 @@ pub fn describe_expr(expr: &Expr) -> String {
         // A slice allocates: it is outside the fragment of slice 0 and fails
         // closed here, where the construct is named before the file is refused.
         ExprKind::Slice { .. } => "a slice",
+        // A range allocates a list: it is outside the fragment of slice 0 and
+        // fails closed here, where the construct is named before the file is refused.
+        ExprKind::Range { .. } => "a range",
         ExprKind::List(_) => "a list",
         ExprKind::Dict(_) => "a dict",
         ExprKind::Tuple(_) => "a tuple",

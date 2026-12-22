@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use azro_egraph::egraph::EGraph;
+use azro_egraph::rules::{self, RuleId};
 use azro_egraph::term::{BinOp, Node, Region, RegionError, Ty, UnOp, Value};
 
 struct Rng(u64);
@@ -267,4 +268,65 @@ fn an_ill_typed_node_panics() {
         op: UnOp::B2I,
         operand: a,
     });
+}
+
+#[test]
+fn the_hash_consing_records_one_instance_of_i13_per_merged_instruction() {
+    // `(a - b) * (a - b) + (a - b)`: the second and the third `a - b` share
+    // the e-node of the first; the two constants share one too, without an
+    // instance, as I13 is the rule of the instructions.
+    let region = Region {
+        inputs: vec![Ty::Int, Ty::Int],
+        instrs: vec![
+            Node::Input(0),
+            Node::Input(1),
+            Node::Binary {
+                op: BinOp::ISub,
+                lhs: 0,
+                rhs: 1,
+            },
+            Node::Binary {
+                op: BinOp::ISub,
+                lhs: 0,
+                rhs: 1,
+            },
+            Node::Binary {
+                op: BinOp::IMul,
+                lhs: 2,
+                rhs: 3,
+            },
+            Node::Binary {
+                op: BinOp::ISub,
+                lhs: 0,
+                rhs: 1,
+            },
+            Node::Binary {
+                op: BinOp::IAdd,
+                lhs: 4,
+                rhs: 5,
+            },
+        ],
+        roots: vec![6],
+    };
+    let (graph, instr_class, witness) =
+        EGraph::from_region_with_witness(&region).expect("the region is valid");
+    assert_eq!(witness.len(), 2);
+    let shared = graph.canonical_node(2);
+    for instance in &witness {
+        assert_eq!(instance.rule, RuleId::CommonSubexpression);
+        assert_eq!(instance.matched, vec![shared]);
+        assert_eq!(instance.built, Some(shared));
+        rules::validate(instance, &graph).expect("the instance of I13 validates");
+    }
+    assert_eq!(instr_class[2], instr_class[3]);
+    assert_eq!(instr_class[2], instr_class[5]);
+    assert_ne!(instr_class[2], instr_class[4]);
+    // A region without a repeated instruction records nothing.
+    let single = Region {
+        inputs: region.inputs.clone(),
+        instrs: region.instrs[..3].to_vec(),
+        roots: vec![2],
+    };
+    let (_, _, witness) = EGraph::from_region_with_witness(&single).expect("valid region");
+    assert!(witness.is_empty(), "{witness:?}");
 }

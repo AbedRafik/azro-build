@@ -1383,7 +1383,7 @@ impl Parser {
         }
     }
     fn parse_cmp(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.parse_bitor()?;
+        let mut left = self.parse_range()?;
         let mut left_depth = expr_depth(&left);
         let mut compared = false;
         loop {
@@ -1407,7 +1407,7 @@ impl Parser {
                     self.advance();
                     if matches!(self.peek(), TokenKind::Not) {
                         self.advance();
-                        let r = self.parse_bitor()?;
+                        let r = self.parse_range()?;
                         let e = r.span;
                         left_depth = self.chain_depth(left_depth, expr_depth(&r))?;
                         left = Spanned::new(
@@ -1419,7 +1419,7 @@ impl Parser {
                             s.merge(e),
                         );
                     } else {
-                        let r = self.parse_bitor()?;
+                        let r = self.parse_range()?;
                         let e = r.span;
                         left_depth = self.chain_depth(left_depth, expr_depth(&r))?;
                         left = Spanned::new(
@@ -1438,7 +1438,7 @@ impl Parser {
                     let s = left.span;
                     self.advance();
                     self.expect(TokenKind::In, "`in`")?;
-                    let r = self.parse_bitor()?;
+                    let r = self.parse_range()?;
                     let e = r.span;
                     left_depth = self.chain_depth(left_depth, expr_depth(&r))?;
                     left = Spanned::new(
@@ -1456,7 +1456,7 @@ impl Parser {
             compared = true;
             let s = left.span;
             self.advance();
-            let r = self.parse_bitor()?;
+            let r = self.parse_range()?;
             let e = r.span;
             left_depth = self.chain_depth(left_depth, expr_depth(&r))?;
             left = Spanned::new(
@@ -1489,6 +1489,32 @@ impl Parser {
             ),
             _ => false,
         }
+    }
+    /// `a..b`: the inclusive range literal (design AZ-0027, section 4). It
+    /// sits between `|` and the comparisons, so `1..n - 1` is `1..(n - 1)`
+    /// and `i in 1..n` tests membership in the list. It is not associative:
+    /// `1..5..7` is an error at the second `..`.
+    fn parse_range(&mut self) -> Result<Expr, ParseError> {
+        let start = self.parse_bitor()?;
+        if !matches!(self.peek(), TokenKind::DotDot) {
+            return Ok(start);
+        }
+        self.advance();
+        let end = self.parse_bitor()?;
+        if matches!(self.peek(), TokenKind::DotDot) {
+            return Err(ParseError::UnexpectedToken {
+                loc: self.loc(),
+                token: "`..`".to_owned(),
+            });
+        }
+        let span = start.span.merge(end.span);
+        Ok(Spanned::new(
+            ExprKind::Range {
+                start: Box::new(start),
+                end: Box::new(end),
+            },
+            span,
+        ))
     }
     fn parse_bitor(&mut self) -> Result<Expr, ParseError> {
         bin!(self, parse_bitxor, Pipe => BinOp::BitOr)
@@ -2149,6 +2175,10 @@ fn expr_depth(expr: &Expr) -> usize {
             } => {
                 pending.push((&**object, child));
                 pending.extend(start.iter().chain(end).chain(step).map(|b| (&**b, child)));
+            }
+            ExprKind::Range { start, end } => {
+                pending.push((&**start, child));
+                pending.push((&**end, child));
             }
             ExprKind::List(items) | ExprKind::Tuple(items) => {
                 pending.extend(items.iter().map(|item| (item, child)));
@@ -2817,5 +2847,61 @@ mod recursion_depth_tests {
                 assert!(parse(&source).is_ok(), "rejected: {}", &source[..20]);
             }
         });
+    }
+}
+
+/// The inclusive range literal `a..b` of card AZ-0064: its precedence, its
+/// two operands and the error of a second `..`.
+#[cfg(test)]
+mod range_tests {
+    use super::parse;
+    use azro_ast::{ExprKind, StmtKind};
+    use azro_diagnostics::ParseError;
+
+    /// The initializer of the first statement, a `let`.
+    fn initializer(source: &str) -> String {
+        let module = parse(source).expect("the source parses");
+        let StmtKind::Let { value, .. } = &module.stmts[0].node else {
+            panic!("the first statement is not a `let`");
+        };
+        format!("{:?}", value.node)
+    }
+
+    #[test]
+    fn the_range_sits_between_the_bit_or_and_the_comparisons() {
+        // Tighter than the comparisons: `i in 1..n` is a membership in a list.
+        assert!(initializer("let x = 1 in 1..3").starts_with("BinOp"));
+        // Looser than the arithmetic: `1..n - 1` is `1..(n - 1)`.
+        let source = initializer("let x = 1..n - 1");
+        assert!(source.contains("Range"), "{source}");
+        assert!(source.contains("BinOp"), "{source}");
+        // The bounds are the two operands, left to right.
+        assert!(initializer("let x = 1..5").starts_with("Range"), "{source}");
+    }
+
+    #[test]
+    fn a_second_range_operator_is_an_error_at_its_position() {
+        let error = parse("let x = 1..5..7").expect_err("the second `..` is refused");
+        assert!(
+            matches!(
+                error,
+                azro_diagnostics::AzroError::Parse(ParseError::UnexpectedToken { ref token, .. })
+                    if token == "`..`"
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_range_is_not_an_assignment_target() {
+        let error = parse("1..5 = [1]").expect_err("a range is not a target");
+        assert!(
+            error.to_string().contains("invalid assignment target"),
+            "{error}"
+        );
+        let _ = ExprKind::Range {
+            start: Box::new(azro_ast::Spanned::new(ExprKind::Int(1), Default::default())),
+            end: Box::new(azro_ast::Spanned::new(ExprKind::Int(2), Default::default())),
+        };
     }
 }

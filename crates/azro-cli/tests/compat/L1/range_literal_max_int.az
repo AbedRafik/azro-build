@@ -1,0 +1,5 @@
+# Freezes that the walk stops when its increment overflows, so the two last
+# integers of the type are both in the list where b + 1 would wrap.
+? 9223372036854775806..9223372036854775807
+? 9223372036854775807..9223372036854775807
+? 9223372036854775806..9223372036854775805

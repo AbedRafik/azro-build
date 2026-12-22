@@ -58,6 +58,10 @@ pub enum Expr {
     ConstInt(i64),
     /// A float constant.
     ConstFloat(f64),
+    /// The counter of the loop `counter`, an integer.
+    Counter(CounterId),
+    /// The parameter `param`, an integer that does not change during the nest.
+    Param(ParamId),
     /// The element at `index` of a list.
     Read { base: BaseId, index: Affine },
     /// An integer operation.
@@ -100,7 +104,7 @@ impl Expr {
 
     pub(crate) fn collect_reads(&self, out: &mut Vec<(BaseId, Affine)>) {
         match self {
-            Expr::ConstInt(_) | Expr::ConstFloat(_) => {}
+            Expr::ConstInt(_) | Expr::ConstFloat(_) | Expr::Counter(_) | Expr::Param(_) => {}
             Expr::Read { base, index } => out.push((*base, index.clone())),
             Expr::IntOp { lhs, rhs, .. } | Expr::FloatOp { lhs, rhs, .. } => {
                 lhs.collect_reads(out);
@@ -111,7 +115,7 @@ impl Expr {
 
     pub(crate) fn reads_base(&self, base: BaseId) -> bool {
         match self {
-            Expr::ConstInt(_) | Expr::ConstFloat(_) => false,
+            Expr::ConstInt(_) | Expr::ConstFloat(_) | Expr::Counter(_) | Expr::Param(_) => false,
             Expr::Read { base: b, .. } => *b == base,
             Expr::IntOp { lhs, rhs, .. } | Expr::FloatOp { lhs, rhs, .. } => {
                 lhs.reads_base(base) || rhs.reads_base(base)
@@ -305,7 +309,7 @@ impl Nest {
 
     fn expr_elem(&self, expr: &Expr) -> Result<Elem, Refused> {
         match expr {
-            Expr::ConstInt(_) => Ok(Elem::Int),
+            Expr::ConstInt(_) | Expr::Counter(_) | Expr::Param(_) => Ok(Elem::Int),
             Expr::ConstFloat(_) => Ok(Elem::Float),
             Expr::Read { base, .. } => {
                 self.bases
