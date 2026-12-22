@@ -1,0 +1,6 @@
+# Freezes the slice of a string: the unit is the Unicode scalar value, never
+# the byte, and the result is a new string.
+s = "héllo"
+? s[1:3]
+? s[-3:]
+? s[::-1]

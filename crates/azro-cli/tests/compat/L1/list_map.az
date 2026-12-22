@@ -1,0 +1,11 @@
+# Freezes list.map: one call per element from left to right on the call path of
+# the interpreter, the printed output of the calls before the new list, the
+# pipeline form, and an empty list that never calls its function.
+import list
+fn loud(n)
+    ? n
+    n * 2
+? list.map([1, 2, 3], x => x * 2)
+? [1, 2, 3] |> list.map(x => x * 2)
+? list.map([1, 2], loud)
+? list.map([], x => 1 // 0)

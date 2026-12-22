@@ -1,0 +1,7 @@
+# Freezes that an error of the function of list.map ends the call: the output
+# of the calls that ran is kept and no list is printed.
+import list
+fn broken(x)
+    ? x
+    x // 0
+? list.map([1, 2], broken)

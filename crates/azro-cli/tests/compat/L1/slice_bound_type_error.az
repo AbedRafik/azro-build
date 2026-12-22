@@ -1,0 +1,4 @@
+# Freezes that a bound of a slice that is not an int stops the program with a
+# type error (a bool counts as 1 or 0, as for the index).
+xs = [0, 1, 2, 3, 4, 5]
+? xs[1.0:2]

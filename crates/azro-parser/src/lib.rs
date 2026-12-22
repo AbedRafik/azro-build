@@ -1594,16 +1594,42 @@ impl Parser {
                 }
                 TokenKind::LBracket => {
                     self.advance();
-                    let i = self.parse_expr()?;
+                    // `xs[a]` is an index. A `:` right after `[` or right after the
+                    // first expression makes a slice: `xs[a:b]`, `xs[a:]`, `xs[:b]`,
+                    // `xs[:]`, `xs[a:b:c]`, `xs[::c]` and `xs[::-1]`.
+                    let first = if matches!(self.peek(), TokenKind::Colon) {
+                        None
+                    } else {
+                        Some(self.parse_expr()?)
+                    };
+                    let (node, depth) = match (first, matches!(self.peek(), TokenKind::Colon)) {
+                        (Some(index), false) => {
+                            let depth = expr_depth(&index);
+                            (
+                                ExprKind::Index {
+                                    object: Box::new(e),
+                                    index: Box::new(index),
+                                },
+                                depth,
+                            )
+                        }
+                        (start, _) => {
+                            let (start, end, step) = self.parse_slice_rest(start)?;
+                            let depth = slice_depth(&start, &end, &step);
+                            (
+                                ExprKind::Slice {
+                                    object: Box::new(e),
+                                    start,
+                                    end,
+                                    step,
+                                },
+                                depth,
+                            )
+                        }
+                    };
                     let end = self.expect(TokenKind::RBracket, "`]`")?.span;
-                    e_depth = self.chain_depth(e_depth, expr_depth(&i))?;
-                    e = Spanned::new(
-                        ExprKind::Index {
-                            object: Box::new(e),
-                            index: Box::new(i),
-                        },
-                        s.merge(end),
-                    );
+                    e_depth = self.chain_depth(e_depth, depth)?;
+                    e = Spanned::new(node, s.merge(end));
                 }
                 TokenKind::LParen => {
                     self.advance();
@@ -1637,6 +1663,28 @@ impl Parser {
             return Err(ParseError::AdjacentStringLiterals { loc: self.loc() });
         }
         Ok(e)
+    }
+    /// The rest of a slice after its optional start, with its first `:` as the
+    /// current token: an optional end, then an optional `:` with an optional
+    /// step. A bound or a step that is not written is `None`. The closing `]`
+    /// is left to the caller, as it is for an index.
+    fn parse_slice_rest(&mut self, start: Option<Expr>) -> Result<SliceParts, ParseError> {
+        self.expect(TokenKind::Colon, "`:`")?;
+        let end = if matches!(self.peek(), TokenKind::Colon | TokenKind::RBracket) {
+            None
+        } else {
+            Some(Box::new(self.parse_expr()?))
+        };
+        let step = if self.eat(&TokenKind::Colon) {
+            if matches!(self.peek(), TokenKind::RBracket) {
+                None
+            } else {
+                Some(Box::new(self.parse_expr()?))
+            }
+        } else {
+            None
+        };
+        Ok((start.map(Box::new), end, step))
     }
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         let start = self.span();
@@ -2093,6 +2141,15 @@ fn expr_depth(expr: &Expr) -> usize {
                 pending.push((&**object, child));
                 pending.push((&**index, child));
             }
+            ExprKind::Slice {
+                object,
+                start,
+                end,
+                step,
+            } => {
+                pending.push((&**object, child));
+                pending.extend(start.iter().chain(end).chain(step).map(|b| (&**b, child)));
+            }
             ExprKind::List(items) | ExprKind::Tuple(items) => {
                 pending.extend(items.iter().map(|item| (item, child)));
             }
@@ -2125,6 +2182,24 @@ fn expr_depth(expr: &Expr) -> usize {
         }
     }
     deepest
+}
+
+/// The optional start, end and step of a slice, as `ExprKind::Slice` holds
+/// them: a bound or a step that the source omits is `None`.
+type SliceParts = (Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>);
+
+/// Depth of the deepest bound or step written in a slice, 0 when none is; the
+/// object is counted by the chain step that builds the slice.
+fn slice_depth(
+    start: &Option<Box<Expr>>,
+    end: &Option<Box<Expr>>,
+    step: &Option<Box<Expr>>,
+) -> usize {
+    [start, end, step]
+        .iter()
+        .filter_map(|bound| bound.as_deref().map(expr_depth))
+        .max()
+        .unwrap_or(0)
 }
 
 fn expr_to_target(e: Expr) -> Option<AssignTarget> {
@@ -2347,6 +2422,133 @@ mod attribute_keyword_tests {
     }
 }
 
+/// The slice of card AZ-0063: `xs[a:b]` and `xs[a:b:step]` beside the index.
+#[cfg(test)]
+mod slice_tests {
+    use super::parse;
+    use azro_ast::{Expr, ExprKind, Module, StmtKind};
+    use azro_diagnostics::{AzroError, ParseError};
+
+    /// The initializer of the first statement of the source, a `let`.
+    fn initializer(module: &Module) -> &Expr {
+        let StmtKind::Let { value, .. } = &module.stmts[0].node else {
+            panic!("the first statement is not a `let`");
+        };
+        value
+    }
+
+    /// The text of the bound `which` (0 the start, 1 the end, 2 the step) of
+    /// the slice that is the initializer, or `None` when the source omits it.
+    fn bound(source: &str, which: usize) -> Option<String> {
+        let module = parse_module(source);
+        let value = initializer(&module);
+        let ExprKind::Slice {
+            object,
+            start,
+            end,
+            step,
+        } = &value.node
+        else {
+            panic!("{source:?} is not a slice");
+        };
+        assert_eq!(object.node, ExprKind::Name("xs".to_string()));
+        [start, end, step][which]
+            .as_ref()
+            .map(|bound| source[bound.span.start..bound.span.end].to_string())
+    }
+
+    fn parse_module(source: &str) -> Module {
+        parse(source).unwrap_or_else(|error| panic!("{source:?}: {error}"))
+    }
+
+    #[test]
+    fn every_form_of_the_slice_is_a_slice_with_its_written_bounds() {
+        for (source, start, end, step) in [
+            ("let a = xs[1:3]", Some("1"), Some("3"), None),
+            ("let a = xs[1:]", Some("1"), None, None),
+            ("let a = xs[:3]", None, Some("3"), None),
+            ("let a = xs[:]", None, None, None),
+            ("let a = xs[1:3:2]", Some("1"), Some("3"), Some("2")),
+            ("let a = xs[::2]", None, None, Some("2")),
+            ("let a = xs[::-1]", None, None, Some("-1")),
+            ("let a = xs[1::2]", Some("1"), None, Some("2")),
+            ("let a = xs[::]", None, None, None),
+            // A bound is a full expression.
+            ("let a = xs[n - 1:]", Some("n - 1"), None, None),
+        ] {
+            assert_eq!(bound(source, 0).as_deref(), start, "{source}");
+            assert_eq!(bound(source, 1).as_deref(), end, "{source}");
+            assert_eq!(bound(source, 2).as_deref(), step, "{source}");
+        }
+    }
+
+    #[test]
+    fn the_span_of_a_slice_ends_with_its_closing_bracket() {
+        for (source, expected) in [
+            ("let a = xs[1:3]\nlet b = 1", "xs[1:3]"),
+            ("let a = xs[:]\nlet b = 1", "xs[:]"),
+            ("let a = xs[::-1]\nlet b = 1", "xs[::-1]"),
+            ("let a = xs[1:2][0]\nlet b = 1", "xs[1:2][0]"),
+            ("let a = f(xs[:])[0]\nlet b = 1", "f(xs[:])[0]"),
+        ] {
+            let module = parse_module(source);
+            let value = initializer(&module);
+            assert_eq!(&source[value.span.start..value.span.end], expected);
+        }
+        // A slice is a postfix step: the index of a slice and the slice of a
+        // call nest as the index does.
+        let call = parse_module("let a = f(xs[:])[0:2]");
+        assert!(matches!(&initializer(&call).node, ExprKind::Slice { .. }));
+        let index = parse_module("let a = xs[:][0]");
+        let ExprKind::Index { object, .. } = &initializer(&index).node else {
+            panic!("the index of a slice is an index");
+        };
+        assert!(matches!(&object.node, ExprKind::Slice { .. }));
+    }
+
+    #[test]
+    fn an_index_stays_an_index() {
+        let index = parse_module("let a = xs[0]");
+        assert!(matches!(initializer(&index).node, ExprKind::Index { .. }));
+        // A dict whose key is an index: the colon follows the bracket.
+        assert!(parse("let a = {xs[0]: 1}").is_ok());
+        assert!(parse("let a = {xs[0:2]: 1}").is_ok());
+    }
+
+    #[test]
+    fn a_slice_is_not_an_assignment_target() {
+        for source in [
+            "xs[0:2] = [9]",
+            "xs[:] = [9]",
+            "xs[::2] = [9]",
+            "xs[0:2] += 1",
+            "xs[0:2] -= 1",
+        ] {
+            assert!(
+                matches!(
+                    parse(source),
+                    Err(AzroError::Parse(ParseError::InvalidAssignTarget { .. }))
+                ),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_slice_is_rejected() {
+        for source in [
+            "xs[1:2:3:4]",
+            "xs[]",
+            "xs[1 2]",
+            "xs[1:2 3]",
+            "xs[:1:2:3]",
+            "xs[1:2:0",
+        ] {
+            assert!(parse(source).is_err(), "{source:?} must not parse");
+        }
+    }
+}
+
 #[cfg(test)]
 mod regression_tests {
     use super::Parser;
@@ -2558,11 +2760,16 @@ mod recursion_depth_tests {
         expect_recursion_limit(&format!("value = a{}", ".b".repeat(256)));
         expect_recursion_limit(&format!("value = a{}", "(1)".repeat(256)));
         expect_recursion_limit(&format!("value = a{}", "[b]".repeat(256)));
+        // A slice is one postfix step, whatever it writes between its brackets.
+        expect_recursion_limit(&format!("value = a{}", "[::]".repeat(256)));
+        expect_recursion_limit(&format!("value = a{}", "[b:c:d]".repeat(256)));
         for source in [
             format!("value = 1{}", " + 1".repeat(255)),
             format!("value = a{}", ".b".repeat(255)),
             format!("value = a{}", "(1)".repeat(255)),
             format!("value = a{}", "[b]".repeat(255)),
+            format!("value = a{}", "[::]".repeat(255)),
+            format!("value = a{}", "[b:c:d]".repeat(255)),
         ] {
             assert!(parse(&source).is_ok(), "rejected: {}", &source[..20]);
         }

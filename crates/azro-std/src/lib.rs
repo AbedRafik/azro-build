@@ -30,7 +30,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use azro_diagnostics::RuntimeError;
-use azro_interpreter::{NativeFn, OrdKey, Value, current_runtime_limits};
+use azro_interpreter::{
+    CallFn, NativeFn, OrdKey, Value, current_runtime_limits, is_callable, truthy, type_name,
+};
 
 type AzResult<T> = Result<T, RuntimeError>;
 
@@ -41,6 +43,18 @@ fn native(
     Value::NativeFunction {
         name: name.to_string(),
         func: Rc::new(f) as NativeFn,
+    }
+}
+
+/// A native that calls function values of the program: the interpreter hands it
+/// its call function, so the calls go through the call path of the interpreter.
+fn callback_native(
+    name: &str,
+    f: impl Fn(Vec<Value>, Vec<(String, Value)>, CallFn<'_>) -> AzResult<Value> + 'static,
+) -> Value {
+    Value::CallbackNative {
+        name: name.to_string(),
+        func: Rc::new(f),
     }
 }
 
@@ -870,6 +884,49 @@ fn string_module() -> HashMap<String, Value> {
 // =========================================================================
 // list
 // =========================================================================
+/// The checks that `list.map` and `list.filter` share, in this order: two
+/// arguments, a list as the first, a callable as the second. The callable is
+/// checked before any element is read, so an empty list does not hide it.
+fn transform_arguments(args: &[Value]) -> AzResult<(Rc<RefCell<Vec<Value>>>, Value)> {
+    if args.len() != 2 {
+        return Err(RuntimeError::WrongArgCount {
+            expected: 2,
+            got: args.len(),
+        });
+    }
+    let Value::List(list) = &args[0] else {
+        return Err(RuntimeError::TypeError {
+            msg: "first argument must be a list".into(),
+        });
+    };
+    if !is_callable(&args[1]) {
+        return Err(RuntimeError::NotCallable {
+            name: type_name(&args[1]),
+        });
+    }
+    Ok((list.clone(), args[1].clone()))
+}
+
+/// The elements of `list`, read once before the first call: a change the
+/// function makes to the list shows in the list afterwards, never in the
+/// elements the native works on.
+fn snapshot(operation: &str, list: &Rc<RefCell<Vec<Value>>>) -> AzResult<Vec<Value>> {
+    let values = try_borrow_list_ref(list, operation)?;
+    let mut elements = Vec::new();
+    reserve_collection(&mut elements, values.len())?;
+    elements.extend(values.iter().cloned());
+    Ok(elements)
+}
+
+/// Reserves room for `len` more elements or reports the collection limit.
+fn reserve_collection(values: &mut Vec<Value>, len: usize) -> AzResult<()> {
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| RuntimeError::SizeLimitExceeded {
+            limit: current_runtime_limits().max_collection_size,
+        })
+}
+
 fn list_module() -> HashMap<String, Value> {
     let mut m = HashMap::new();
     m.insert(
@@ -1237,6 +1294,34 @@ fn list_module() -> HashMap<String, Value> {
                     msg: "first argument must be a list".into(),
                 })
             }
+        }),
+    );
+    m.insert(
+        "map".into(),
+        callback_native("list.map", |args, _, call| {
+            let (list, function) = transform_arguments(&args)?;
+            let elements = snapshot("list.map", &list)?;
+            let mut result = Vec::new();
+            reserve_collection(&mut result, elements.len())?;
+            for element in &elements {
+                result.push(call(function.clone(), vec![element.clone()])?);
+            }
+            Ok(Value::List(Rc::new(RefCell::new(result))))
+        }),
+    );
+    m.insert(
+        "filter".into(),
+        callback_native("list.filter", |args, _, call| {
+            let (list, predicate) = transform_arguments(&args)?;
+            let elements = snapshot("list.filter", &list)?;
+            let mut result = Vec::new();
+            reserve_collection(&mut result, elements.len())?;
+            for element in elements {
+                if truthy(&call(predicate.clone(), vec![element.clone()])?)? {
+                    result.push(element);
+                }
+            }
+            Ok(Value::List(Rc::new(RefCell::new(result))))
         }),
     );
     m
@@ -5887,8 +5972,299 @@ mod test_support {
             other => panic!("{name} is not a native function: {other}"),
         }
     }
+
+    /// Call a registered callback native the way the interpreter calls it: with
+    /// a call function that `call` stands in for.
+    pub fn call_callback_builtin(
+        module: &HashMap<String, Value>,
+        name: &str,
+        args: Vec<Value>,
+        call: impl FnMut(Value, Vec<Value>) -> AzResult<Value>,
+    ) -> AzResult<Value> {
+        let mut call = call;
+        match module
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} must be registered"))
+        {
+            Value::CallbackNative { func, .. } => func(args, Vec::new(), &mut call),
+            other => panic!("{name} is not a callback native: {other}"),
+        }
+    }
 }
 
+#[cfg(test)]
+mod list_transform_tests {
+    use super::test_support::call_callback_builtin;
+    use super::{RuntimeError, Value, list_module, native};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn ints(values: &[i64]) -> Value {
+        Value::List(Rc::new(RefCell::new(
+            values.iter().map(|n| Value::Int(*n)).collect(),
+        )))
+    }
+
+    fn shown(values: &[Value]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    /// The error of `result`; a value is a failure of the test.
+    fn error_of(result: super::AzResult<Value>) -> RuntimeError {
+        match result {
+            Ok(value) => panic!("expected an error, got {value}"),
+            Err(error) => error,
+        }
+    }
+
+    /// A function of the program: a native that doubles its argument.
+    fn double() -> Value {
+        native("double", |args, _| {
+            Ok(Value::Int(super::as_int(&args[0])? * 2))
+        })
+    }
+
+    /// The call function of the interpreter as the tests see it: it runs the
+    /// native the program passed and records the argument of every call.
+    fn call_recording(
+        calls: &mut Vec<Vec<String>>,
+    ) -> impl FnMut(Value, Vec<Value>) -> super::AzResult<Value> + '_ {
+        move |callee, args| {
+            calls.push(shown(&args));
+            match callee {
+                Value::NativeFunction { func, .. } => func(args, Vec::new()),
+                other => Err(RuntimeError::NotCallable {
+                    name: azro_interpreter::type_name(&other),
+                }),
+            }
+        }
+    }
+
+    #[test]
+    fn list_map_calls_the_function_once_per_element_from_left_to_right() {
+        let list = list_module();
+        let xs = ints(&[1, 2, 3]);
+        let mut calls = Vec::new();
+        let result = call_callback_builtin(
+            &list,
+            "map",
+            vec![xs.clone(), double()],
+            call_recording(&mut calls),
+        )
+        .unwrap();
+        let Value::List(mapped) = &result else {
+            panic!("map returns a list");
+        };
+        assert_eq!(shown(&mapped.borrow()), ["2", "4", "6"]);
+        assert_eq!(calls, [["1"], ["2"], ["3"]]);
+        let Value::List(source) = &xs else {
+            panic!("the argument is a list");
+        };
+        assert!(!Rc::ptr_eq(source, mapped), "map returns a new list");
+        assert_eq!(
+            shown(&source.borrow()),
+            ["1", "2", "3"],
+            "map changes nothing"
+        );
+    }
+
+    #[test]
+    fn list_map_checks_the_arguments_then_the_list_then_the_callable() {
+        let list = list_module();
+        for (args, got) in [
+            (vec![], 0),
+            (vec![ints(&[1])], 1),
+            (vec![ints(&[1]), double(), Value::None], 3),
+        ] {
+            let error = error_of(call_callback_builtin(&list, "map", args, |_, _| {
+                unreachable!("no call before the checks")
+            }));
+            assert!(
+                matches!(error, RuntimeError::WrongArgCount { expected: 2, got: n } if n == got)
+            );
+        }
+        let not_a_list = error_of(call_callback_builtin(
+            &list,
+            "map",
+            vec![Value::Int(5), double()],
+            |_, _| unreachable!("the list is checked first"),
+        ));
+        assert!(
+            matches!(not_a_list, RuntimeError::TypeError { ref msg } if msg == "first argument must be a list")
+        );
+
+        // The callable is checked before any element: an empty list does not hide it.
+        let not_callable = error_of(call_callback_builtin(
+            &list,
+            "map",
+            vec![ints(&[]), Value::Int(5)],
+            |_, _| unreachable!("a value that is not callable is never called"),
+        ));
+        assert!(matches!(not_callable, RuntimeError::NotCallable { ref name } if name == "int"));
+
+        let empty = call_callback_builtin(&list, "map", vec![ints(&[]), double()], |_, _| {
+            unreachable!("an empty list calls nothing")
+        })
+        .unwrap();
+        let Value::List(items) = &empty else {
+            panic!("map returns a list");
+        };
+        assert!(items.borrow().is_empty());
+    }
+
+    #[test]
+    fn list_map_reads_the_elements_once_before_the_first_call() {
+        let list = list_module();
+        let xs = ints(&[1, 2, 3]);
+        let grown = xs.clone();
+        let result = call_callback_builtin(&list, "map", vec![xs.clone(), double()], |_, args| {
+            // The function changes the list it maps over, as a program can.
+            if let (Value::List(target), Some(Value::Int(n))) = (&grown, args.first()) {
+                target.borrow_mut().push(Value::Int(n * 10));
+            }
+            Ok(Value::Int(super::as_int(&args[0])? * 2))
+        })
+        .unwrap();
+        let Value::List(mapped) = &result else {
+            panic!("map returns a list");
+        };
+        assert_eq!(
+            shown(&mapped.borrow()),
+            ["2", "4", "6"],
+            "the elements appended by the calls are not mapped"
+        );
+        let Value::List(source) = &xs else {
+            panic!("the argument is a list");
+        };
+        assert_eq!(
+            shown(&source.borrow()),
+            ["1", "2", "3", "10", "20", "30"],
+            "the change shows in the list afterwards"
+        );
+    }
+
+    #[test]
+    fn list_map_ends_with_the_error_of_the_function() {
+        let list = list_module();
+        let mut calls = 0;
+        let error = error_of(call_callback_builtin(
+            &list,
+            "map",
+            vec![ints(&[1, 2, 3]), double()],
+            |_, _| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(RuntimeError::ArithmeticError {
+                        msg: "division by zero".into(),
+                    });
+                }
+                Ok(Value::None)
+            },
+        ));
+        assert!(
+            matches!(error, RuntimeError::ArithmeticError { ref msg } if msg == "division by zero")
+        );
+        assert_eq!(calls, 2, "the call after the error does not run");
+    }
+
+    #[test]
+    fn list_filter_keeps_the_elements_whose_result_is_truthy() {
+        let list = list_module();
+        let inner = Rc::new(RefCell::new(vec![Value::Int(1)]));
+        let xs = Value::List(Rc::new(RefCell::new(vec![
+            Value::Int(0),
+            Value::Float(0.0),
+            Value::Bool(false),
+            Value::Str(String::new()),
+            Value::None,
+            ints(&[]),
+            Value::Str("a".into()),
+            Value::Int(7),
+            Value::Bool(true),
+            Value::List(inner.clone()),
+            Value::Tuple(Rc::new(vec![Value::Int(1), Value::Int(2)])),
+        ])));
+        let mut calls = Vec::new();
+        // The predicate is the identity: each result is the element itself.
+        let result = call_callback_builtin(&list, "filter", vec![xs, double()], |_, args| {
+            calls.push(shown(&args));
+            Ok(args[0].clone())
+        })
+        .unwrap();
+        let Value::List(kept) = &result else {
+            panic!("filter returns a list");
+        };
+        assert_eq!(
+            shown(&kept.borrow()),
+            ["a", "7", "true", "[1]", "(1, 2)"],
+            "false, 0, 0.0, an empty string, null and an empty list are dropped"
+        );
+        assert_eq!(calls.len(), 11, "one call per element, whatever its answer");
+        let Value::List(kept_inner) = &kept.borrow()[3] else {
+            panic!("the fourth kept element is the inner list");
+        };
+        assert!(
+            Rc::ptr_eq(kept_inner, &inner),
+            "a kept element is the element, not a copy"
+        );
+    }
+
+    #[test]
+    fn list_filter_shares_the_checks_and_ends_with_the_error_of_the_predicate() {
+        let list = list_module();
+        let wrong_count = error_of(call_callback_builtin(
+            &list,
+            "filter",
+            vec![ints(&[1])],
+            |_, _| unreachable!("no call before the checks"),
+        ));
+        assert!(matches!(
+            wrong_count,
+            RuntimeError::WrongArgCount {
+                expected: 2,
+                got: 1
+            }
+        ));
+        let not_a_list = error_of(call_callback_builtin(
+            &list,
+            "filter",
+            vec![Value::Int(5), double()],
+            |_, _| unreachable!("the list is checked first"),
+        ));
+        assert!(
+            matches!(not_a_list, RuntimeError::TypeError { ref msg } if msg == "first argument must be a list")
+        );
+        let not_callable = error_of(call_callback_builtin(
+            &list,
+            "filter",
+            vec![ints(&[]), Value::None],
+            |_, _| unreachable!("a value that is not callable is never called"),
+        ));
+        assert!(
+            matches!(not_callable, RuntimeError::NotCallable { ref name } if name == "NoneType")
+        );
+
+        let mut calls = 0;
+        let error = error_of(call_callback_builtin(
+            &list,
+            "filter",
+            vec![ints(&[1, 2, 3]), double()],
+            |_, _| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(RuntimeError::ArithmeticError {
+                        msg: "division by zero".into(),
+                    });
+                }
+                Ok(Value::Bool(true))
+            },
+        ));
+        assert!(
+            matches!(error, RuntimeError::ArithmeticError { ref msg } if msg == "division by zero")
+        );
+        assert_eq!(calls, 2, "the call after the error does not run");
+    }
+}
 #[cfg(test)]
 mod env_set_validation_regression_tests {
     use super::test_support::call_builtin;

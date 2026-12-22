@@ -1,0 +1,13 @@
+# Freezes the slice of a list: the result holds xs[i], xs[i + step], ... for
+# the bounds, a negative bound counts from the end, the step defaults to 1
+# and may be negative, and the result is a new list (a copy, never a view).
+xs = [0, 1, 2, 3, 4, 5]
+? xs[1:3]
+? xs[-2:]
+? xs[::2]
+? xs[::-1]
+? xs[4:1:-1]
+? xs[:] is xs
+ys = xs[:]
+xs.append(6)
+? ys

@@ -1,0 +1,8 @@
+# Freezes list.filter: an element is kept when its predicate result is truthy
+# by the table of the interpreter (false, 0, "", null are dropped), in source
+# order, as a new list.
+import list
+even = x => x % 2 == 0
+? list.filter([1, 2, 3, 4, 6], even)
+? [0, "", "a", null, 7] |> list.filter(x => x)
+? list.filter([1, 3], even)

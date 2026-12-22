@@ -1,0 +1,5 @@
+# Freezes that a step of zero stops the program with a value error after the
+# bounds were evaluated: the output printed before is kept.
+xs = [0, 1, 2, 3, 4, 5]
+? xs[1:3]
+? xs[1:2:0]

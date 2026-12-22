@@ -1,0 +1,9 @@
+# Freezes that a slice never raises for a bound out of range: the bounds are
+# clamped, so a start past the end, an end before the start and a bound far
+# outside the operand give an empty run, and an empty string stays empty.
+xs = [0, 1, 2, 3, 4, 5]
+? xs[3:1]
+? xs[10:20]
+? xs[-100:]
+? xs[:-100]
+? ""[1:]

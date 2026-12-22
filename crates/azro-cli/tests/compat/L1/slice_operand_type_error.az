@@ -1,0 +1,3 @@
+# Freezes that a slice of a value that is neither a list nor a string stops
+# the program with a type error.
+? 5[0:1]

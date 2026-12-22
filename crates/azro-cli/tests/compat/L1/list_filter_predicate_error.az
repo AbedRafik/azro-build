@@ -1,0 +1,7 @@
+# Freezes that an error of the predicate of list.filter ends the call: the
+# output of the calls that ran is kept and no list is printed.
+import list
+fn broken(x)
+    ? x
+    x // 0
+? list.filter([1, 2, 3], broken)

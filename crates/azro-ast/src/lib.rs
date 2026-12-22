@@ -500,6 +500,15 @@ pub enum ExprKind {
         object: Box<Expr>,
         index: Box<Expr>,
     },
+    /// `xs[a:b]` and `xs[a:b:step]`: a run of a list or a string. A bound or a
+    /// step that the source omits is `None` (`xs[:b]`, `xs[a:]`, `xs[::step]`).
+    /// The result is a new list or string; a slice is not an assignment target.
+    Slice {
+        object: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        step: Option<Box<Expr>>,
+    },
     List(Vec<Expr>),
     Dict(Vec<(Expr, Expr)>),
     Tuple(Vec<Expr>),
@@ -674,6 +683,17 @@ fn expr_async(e: &Expr) -> bool {
         }
         ExprKind::Attr { object, .. } => expr_async(object),
         ExprKind::Index { object, index } => expr_async(object) || expr_async(index),
+        ExprKind::Slice {
+            object,
+            start,
+            end,
+            step,
+        } => {
+            expr_async(object)
+                || start.as_deref().is_some_and(expr_async)
+                || end.as_deref().is_some_and(expr_async)
+                || step.as_deref().is_some_and(expr_async)
+        }
         ExprKind::List(i) | ExprKind::Tuple(i) => i.iter().any(expr_async),
         ExprKind::Dict(p) => p.iter().any(|(k, v)| expr_async(k) || expr_async(v)),
         ExprKind::Lambda { body, .. } => expr_async(body),

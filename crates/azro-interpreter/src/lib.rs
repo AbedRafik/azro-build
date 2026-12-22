@@ -22,6 +22,16 @@ pub use azro_diagnostics::RuntimeError;
 pub type AzResult<T> = Result<T, RuntimeError>;
 pub type NativeFn = Rc<dyn Fn(Vec<Value>, Vec<(String, Value)>) -> AzResult<Value>>;
 
+/// The call function that the interpreter hands to a callback native: it calls
+/// a function value on the call path of the interpreter (depth bracket, default
+/// values, errors), with positional arguments only.
+pub type CallFn<'a> = &'a mut dyn FnMut(Value, Vec<Value>) -> AzResult<Value>;
+/// A native that calls back into the interpreter. Beside its arguments it
+/// receives the call function of the running interpreter, so that it can call
+/// a function value of the program; `list.map` and `list.filter` are the first two.
+pub type CallbackNativeFn =
+    Rc<dyn Fn(Vec<Value>, Vec<(String, Value)>, CallFn<'_>) -> AzResult<Value>>;
+
 // =========================================================================
 // OrdKey — hashable, ordered dictionary keys (Int | Str | Bool | None)
 // =========================================================================
@@ -106,7 +116,16 @@ pub enum Value {
     Dict(Rc<RefCell<HashMap<OrdKey, Value>>>),
     Tuple(Rc<Vec<Value>>),
     Function(Rc<Function>),
-    NativeFunction { name: String, func: NativeFn },
+    NativeFunction {
+        name: String,
+        func: NativeFn,
+    },
+    /// A native that calls function values of the program: `call_value` hands it
+    /// the call function of the interpreter ([`CallbackNativeFn`]).
+    CallbackNative {
+        name: String,
+        func: CallbackNativeFn,
+    },
     Class(Rc<Class>),
     Instance(Rc<RefCell<Instance>>),
 }
@@ -142,7 +161,9 @@ pub fn type_name(v: &Value) -> String {
         Value::Dict(_) => "dict".into(),
         Value::Tuple(_) => "tuple".into(),
         Value::Function(f) => format!("function {}", f.name),
-        Value::NativeFunction { name, .. } => format!("builtin_function {}", name),
+        Value::NativeFunction { name, .. } | Value::CallbackNative { name, .. } => {
+            format!("builtin_function {}", name)
+        }
         Value::Class(c) => c.name.clone(),
         Value::Instance(i) => i
             .try_borrow()
@@ -259,7 +280,9 @@ fn fmt_value(
             result
         }
         Value::Function(function) => write!(formatter, "<function {}>", function.name),
-        Value::NativeFunction { name, .. } => write!(formatter, "<builtin function {}>", name),
+        Value::NativeFunction { name, .. } | Value::CallbackNative { name, .. } => {
+            write!(formatter, "<builtin function {}>", name)
+        }
         Value::Class(class) => write!(formatter, "<class {}>", class.name),
         Value::Instance(instance) => match instance.try_borrow() {
             Ok(instance) => write!(formatter, "<{} instance>", instance.class.name),
@@ -716,6 +739,18 @@ pub fn truthy(v: &Value) -> AzResult<bool> {
     })
 }
 
+/// Whether `call_value` can call `v`: a function, a native, a callback native
+/// or a class. Any other value raises `RuntimeError::NotCallable` there.
+pub fn is_callable(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Function(_)
+            | Value::NativeFunction { .. }
+            | Value::CallbackNative { .. }
+            | Value::Class(_)
+    )
+}
+
 pub fn as_int(v: &Value) -> AzResult<i64> {
     match v {
         Value::Int(i) => Ok(*i),
@@ -724,6 +759,39 @@ pub fn as_int(v: &Value) -> AzResult<i64> {
             msg: format!("expected int, got {}", type_name(v)),
         }),
     }
+}
+
+/// The operand of a slice that supports slicing: its list or its string.
+enum SliceSource<'a> {
+    List(&'a Rc<RefCell<Vec<Value>>>),
+    Str(&'a str),
+}
+
+/// The first index and the exclusive stop of a slice of `n` elements for a
+/// step that is not 0, as the table of the slice defines them: an omitted
+/// start is 0 or `n - 1` and an omitted end is `n` or `-1`; a written bound
+/// counts from the end when it is negative, then is clamped to `0..=n` for a
+/// positive step and to `-1..=n - 1` for a negative one. So a start at or
+/// past the end, an end at or below the start, and a bound far outside the
+/// operand select nothing and raise nothing.
+pub fn slice_bounds(n: i64, start: Option<i64>, end: Option<i64>, step: i64) -> (i64, i64) {
+    let (low, high) = if step > 0 { (0, n) } else { (-1, n - 1) };
+    let clamp = |bound: i64| {
+        // No overflow: `bound` is negative and `n` is a length.
+        let bound = if bound < 0 { bound + n } else { bound };
+        bound.clamp(low, high)
+    };
+    let first = match start {
+        Some(bound) => clamp(bound),
+        None if step > 0 => 0,
+        None => n - 1,
+    };
+    let stop = match end {
+        Some(bound) => clamp(bound),
+        None if step > 0 => n,
+        None => -1,
+    };
+    (first, stop)
 }
 
 pub fn as_f64(v: &Value) -> AzResult<f64> {
@@ -1706,6 +1774,28 @@ impl Interpreter {
                 let idx = self.eval_expr(index, scope)?;
                 self.do_index(&obj, &idx)
             }
+            ExprKind::Slice {
+                object,
+                start,
+                end,
+                step,
+            } => {
+                // Left to right, each once, before any check.
+                let obj = self.eval_expr(object, scope)?;
+                let start = match start {
+                    Some(bound) => Some(self.eval_expr(bound, scope)?),
+                    None => None,
+                };
+                let end = match end {
+                    Some(bound) => Some(self.eval_expr(bound, scope)?),
+                    None => None,
+                };
+                let step = match step {
+                    Some(bound) => Some(self.eval_expr(bound, scope)?),
+                    None => None,
+                };
+                self.do_slice(&obj, start.as_ref(), end.as_ref(), step.as_ref())
+            }
             ExprKind::List(items) => {
                 let limits = self.limits.clone();
                 if items.len() > limits.max_collection_size {
@@ -1878,6 +1968,14 @@ impl Interpreter {
                 self.call_input(args, kwargs)
             }
             Value::NativeFunction { func, .. } => func(args, kwargs),
+            Value::CallbackNative { func, .. } => {
+                // The native calls function values through the call path of
+                // this interpreter: the closure holds the only borrow of it.
+                let mut call = |callee: Value, call_args: Vec<Value>| {
+                    self.call_value(callee, call_args, Vec::new())
+                };
+                func(args, kwargs, &mut call)
+            }
             Value::Class(c) => self.call_class(c, args, kwargs),
             _ => Err(RuntimeError::NotCallable {
                 name: type_name(&val),
@@ -1981,10 +2079,7 @@ impl Interpreter {
             ("validate", validate.as_ref()),
         ] {
             if let Some(callback) = callback
-                && !matches!(
-                    callback,
-                    Value::Function(_) | Value::NativeFunction { .. } | Value::Class(_)
-                )
+                && !is_callable(callback)
             {
                 return Err(RuntimeError::TypeError {
                     msg: format!("input rule '{}' must be callable", name),
@@ -2811,6 +2906,72 @@ impl Interpreter {
             _ => Err(RuntimeError::TypeError {
                 msg: format!("{} does not support indexing", type_name(obj)),
             }),
+        }
+    }
+
+    /// `xs[start:end:step]`: a new list or a new string holding `xs[i]`,
+    /// `xs[i + step]`, ... while `i < end` for a positive step and `i > end`
+    /// for a negative one. The operand, the step, the start and the end are
+    /// checked in this order, once they were all evaluated. No bound raises: a
+    /// negative bound counts from the end and the bounds are clamped
+    /// ([`slice_bounds`]). The walk stops when `i + step` overflows, as the
+    /// loop of `range` does. Nested lists are shared, as `list.copy` shares
+    /// them.
+    fn do_slice(
+        &self,
+        obj: &Value,
+        start: Option<&Value>,
+        end: Option<&Value>,
+        step: Option<&Value>,
+    ) -> AzResult<Value> {
+        let (n, source) = match obj {
+            Value::List(list) => (list.borrow().len() as i64, SliceSource::List(list)),
+            // The unit of a string is its Unicode scalar values.
+            Value::Str(s) => (s.chars().count() as i64, SliceSource::Str(s)),
+            _ => {
+                return Err(RuntimeError::TypeError {
+                    msg: format!("{} does not support slicing", type_name(obj)),
+                });
+            }
+        };
+        let step = match step {
+            Some(value) => as_int(value)?,
+            None => 1,
+        };
+        if step == 0 {
+            return Err(RuntimeError::ValueError {
+                msg: "slice step cannot be zero".into(),
+            });
+        }
+        let start = match start {
+            Some(value) => Some(as_int(value)?),
+            None => None,
+        };
+        let end = match end {
+            Some(value) => Some(as_int(value)?),
+            None => None,
+        };
+        let (first, stop) = slice_bounds(n, start, end, step);
+        let mut next = Some(first);
+        let indices = std::iter::from_fn(move || {
+            let i = next?;
+            if (step > 0 && i >= stop) || (step < 0 && i <= stop) {
+                return None;
+            }
+            next = i.checked_add(step);
+            Some(i as usize)
+        });
+        match source {
+            SliceSource::List(list) => {
+                let list = list.borrow();
+                Ok(Value::List(Rc::new(RefCell::new(
+                    indices.map(|k| list[k].clone()).collect(),
+                ))))
+            }
+            SliceSource::Str(s) => {
+                let chars: Vec<char> = s.chars().collect();
+                Ok(Value::Str(indices.map(|k| chars[k]).collect()))
+            }
         }
     }
 
@@ -4000,6 +4161,9 @@ impl Interpreter {
                     Value::NativeFunction { func, .. } => {
                         Rc::as_ptr(func) as *const () as usize as i64
                     }
+                    Value::CallbackNative { func, .. } => {
+                        Rc::as_ptr(func) as *const () as usize as i64
+                    }
                     Value::Int(i) => *i,
                     Value::Str(s) => s.as_ptr() as usize as i64,
                     _ => 0,
@@ -5002,6 +5166,277 @@ mod runtime_limits_regression_tests {
         assert!(matches!(
             interpreter.exec_module(&module),
             Err(RuntimeError::InstructionLimitExceeded { limit: 1 })
+        ));
+    }
+}
+
+/// The slice of card AZ-0063 on the call path of the interpreter: the table
+/// of section 3 of `docs/architecture/LANGUAGE_TRANSFORM.md`.
+#[cfg(test)]
+mod slice_tests {
+    use super::{Interpreter, Value, slice_bounds};
+
+    /// Runs the source and gives the value of the global `result`, written as
+    /// `print` writes it.
+    fn printed(source: &str) -> String {
+        let mut interpreter = Interpreter::new();
+        let module = azro_parser::parse(source).expect("the source parses");
+        interpreter.exec_module(&module).expect("the source runs");
+        interpreter
+            .globals
+            .get("result")
+            .map(|value| value.to_string())
+            .expect("`result` is defined")
+    }
+
+    /// The run-time error of the source, as the diagnostic prints its text.
+    fn error_of(source: &str) -> String {
+        let mut interpreter = Interpreter::new();
+        let module = azro_parser::parse(source).expect("the source parses");
+        match interpreter.exec_module(&module) {
+            Err(error) => error.to_string(),
+            Ok(()) => panic!("{source:?} must fail"),
+        }
+    }
+
+    #[test]
+    fn a_slice_of_a_list_follows_the_table() {
+        let cases = [
+            ("result = xs[1:3]", "[1, 2]"),
+            ("result = xs[-2:]", "[4, 5]"),
+            ("result = xs[::2]", "[0, 2, 4]"),
+            ("result = xs[::-1]", "[5, 4, 3, 2, 1, 0]"),
+            ("result = xs[4:1:-1]", "[4, 3, 2]"),
+            ("result = xs[3:1]", "[]"),
+            ("result = xs[10:20]", "[]"),
+            ("result = xs[:]", "[0, 1, 2, 3, 4, 5]"),
+            ("result = xs[1:]", "[1, 2, 3, 4, 5]"),
+            ("result = xs[:3]", "[0, 1, 2]"),
+            ("result = xs[5:0:-2]", "[5, 3, 1]"),
+            ("result = xs[-100:100]", "[0, 1, 2, 3, 4, 5]"),
+            ("result = xs[100:]", "[]"),
+            ("result = xs[:-100]", "[]"),
+            ("result = xs[-1:-3:-1]", "[5, 4]"),
+            ("result = xs[1:3:1]", "[1, 2]"),
+            ("result = xs[3:1:-1]", "[3, 2]"),
+            ("result = xs[6::-1]", "[5, 4, 3, 2, 1, 0]"),
+            ("result = xs[:6:-1]", "[]"),
+            // A bool is 1 or 0, as for the index.
+            ("result = xs[true:3]", "[1, 2]"),
+            // The bounds are expressions.
+            ("n = 2\nresult = xs[n - 1:n + 1]", "[1, 2]"),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                printed(&format!("xs = [0, 1, 2, 3, 4, 5]\n{source}")),
+                expected,
+                "{source}"
+            );
+        }
+        // The walk stops when the index overflows, as `range` does.
+        assert_eq!(
+            printed("xs = [0, 1, 2, 3, 4, 5]\nresult = xs[::9223372036854775807]"),
+            "[0]"
+        );
+        assert_eq!(
+            printed("xs = [0, 1, 2, 3, 4, 5]\nresult = xs[::-9223372036854775807]"),
+            "[5]"
+        );
+        assert_eq!(
+            printed("xs = [0, 1, 2, 3, 4, 5]\nresult = xs[-9223372036854775807 - 1::-1]"),
+            "[]"
+        );
+        assert_eq!(
+            printed("xs = [0, 1, 2, 3, 4, 5]\nresult = xs[9223372036854775807:]"),
+            "[]"
+        );
+        assert_eq!(printed("xs = []\nresult = xs[::-1]"), "[]");
+    }
+
+    #[test]
+    fn a_slice_of_a_string_counts_unicode_scalar_values() {
+        let cases = [
+            ("result = s[1:3]", "él"),
+            ("result = s[-3:]", "llo"),
+            ("result = s[::-1]", "olléh"),
+            ("result = s[1:]", "éllo"),
+            ("result = s[:2]", "hé"),
+            ("result = s[::2]", "hlo"),
+            ("result = s[4:1:-1]", "oll"),
+            ("result = s[10:]", ""),
+            ("result = s[1:0]", ""),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                printed(&format!("s = \"héllo\"\n{source}")),
+                expected,
+                "{source}"
+            );
+        }
+        assert_eq!(printed("result = \"\"[1:]"), "");
+        assert_eq!(printed("result = \"\"[::-1]"), "");
+        // The unit is the scalar value, never the byte: a slice keeps the
+        // string well formed.
+        assert_eq!(printed("result = \"日本語\"[1:3]"), "本語");
+    }
+
+    #[test]
+    fn a_slice_is_a_new_object_and_shares_its_elements() {
+        let mut interpreter = Interpreter::new();
+        let module = azro_parser::parse(
+            "xs = [[1], 2]\nys = xs[:]\nresult = xs[:] is xs\nshared = ys[0] is xs[0]",
+        )
+        .unwrap();
+        interpreter.exec_module(&module).unwrap();
+        assert_eq!(
+            interpreter.globals.get("result").map(|v| v.to_string()),
+            Some("false".to_string())
+        );
+        assert_eq!(
+            interpreter.globals.get("shared").map(|v| v.to_string()),
+            Some("true".to_string())
+        );
+        assert_eq!(
+            interpreter.globals.get("ys").map(|v| v.to_string()),
+            Some("[[1], 2]".to_string())
+        );
+        // The copy does not follow a later change of the operand.
+        let module = azro_parser::parse("xs.append(3)").unwrap();
+        interpreter.exec_module(&module).unwrap();
+        assert_eq!(
+            interpreter.globals.get("ys").map(|v| v.to_string()),
+            Some("[[1], 2]".to_string())
+        );
+    }
+
+    #[test]
+    fn the_errors_keep_their_texts_and_their_order() {
+        let xs = "xs = [0, 1, 2, 3, 4, 5]\n";
+        assert_eq!(
+            error_of(&format!("{xs}result = xs[1:2:0]")),
+            "value error: slice step cannot be zero"
+        );
+        assert_eq!(
+            error_of(&format!("{xs}result = xs[::0]")),
+            "value error: slice step cannot be zero"
+        );
+        assert_eq!(
+            error_of(&format!("{xs}result = xs[1.0:2]")),
+            "type error: expected int, got float"
+        );
+        assert_eq!(
+            error_of(&format!("{xs}result = xs[0:\"two\"]")),
+            "type error: expected int, got str"
+        );
+        assert_eq!(
+            error_of(&format!("{xs}result = xs[0:2:\"one\"]")),
+            "type error: expected int, got str"
+        );
+        assert_eq!(
+            error_of("result = 5[0:1]"),
+            "type error: int does not support slicing"
+        );
+        assert_eq!(
+            error_of("result = (1, 2)[0:1]"),
+            "type error: tuple does not support slicing"
+        );
+        assert_eq!(
+            error_of("result = {\"a\": 1}[0:1]"),
+            "type error: dict does not support slicing"
+        );
+        // The operand, then the step, then the start, then the end.
+        assert_eq!(
+            error_of(&format!("{xs}result = 5[\"a\":\"b\":0]")),
+            "type error: int does not support slicing"
+        );
+        assert_eq!(
+            error_of(&format!("{xs}result = xs[\"a\":\"b\":0]")),
+            "value error: slice step cannot be zero"
+        );
+        assert_eq!(
+            error_of(&format!("{xs}result = xs[1.0:\"b\":1]")),
+            "type error: expected int, got float"
+        );
+        assert_eq!(
+            error_of(&format!("{xs}result = xs[1:\"b\":1]")),
+            "type error: expected int, got str"
+        );
+    }
+
+    #[test]
+    fn the_operand_and_the_bounds_are_evaluated_left_to_right_once() {
+        assert_eq!(
+            printed(
+                "xs = [0, 1, 2, 3, 4, 5]\norder = []\n\
+                 fn a()\n    order.append(\"a\")\n    1\n\
+                 result = xs[a():a():a()]",
+            ),
+            "[]"
+        );
+        let mut interpreter = Interpreter::new();
+        let module = azro_parser::parse(
+            "xs = [0, 1, 2, 3, 4, 5]\norder = []\n\
+             fn a()\n    order.append(\"a\")\n    1\n\
+             fn bad()\n    order.append(\"bad\")\n    \"x\"\n\
+             ys = xs[bad():a():a()]",
+        )
+        .unwrap();
+        let error = interpreter.exec_module(&module).unwrap_err();
+        assert_eq!(error.to_string(), "type error: expected int, got str");
+        // The three bounds ran, once each, left to right, before the check.
+        assert_eq!(
+            interpreter.globals.get("order").map(|v| v.to_string()),
+            Some("['bad', 'a', 'a']".to_string())
+        );
+    }
+
+    #[test]
+    fn slice_bounds_follow_the_table() {
+        // n, start, end, step, (first, stop)
+        let cases = [
+            (6, None, None, 1, (0, 6)),
+            (6, None, None, -1, (5, -1)),
+            (6, Some(1), Some(3), 1, (1, 3)),
+            (6, Some(-2), None, 1, (4, 6)),
+            (6, Some(4), Some(1), -1, (4, 1)),
+            (6, Some(-100), Some(100), 1, (0, 6)),
+            (6, Some(100), None, 1, (6, 6)),
+            (6, None, Some(-100), 1, (0, 0)),
+            (6, Some(6), None, -1, (5, -1)),
+            (6, None, Some(6), -1, (5, 5)),
+            (6, Some(3), Some(1), 1, (3, 1)),
+            (6, Some(1), Some(3), -1, (1, 3)),
+            (0, None, None, 1, (0, 0)),
+            (0, None, None, -1, (-1, -1)),
+            (6, Some(i64::MIN), Some(i64::MAX), 1, (0, 6)),
+            (6, Some(i64::MIN), None, -1, (-1, -1)),
+            (6, Some(i64::MAX), Some(i64::MAX), -1, (5, 5)),
+        ];
+        for (n, start, end, step, expected) in cases {
+            assert_eq!(slice_bounds(n, start, end, step), expected);
+        }
+    }
+
+    #[test]
+    fn a_slice_of_a_list_is_a_list_and_a_slice_of_a_string_a_string() {
+        let mut interpreter = Interpreter::new();
+        let module = azro_parser::parse("result = [1, 2][:]\ntext = \"ab\"[::-1]").unwrap();
+        interpreter.exec_module(&module).unwrap();
+        assert_eq!(
+            interpreter.globals.get("result").map(|v| v.to_string()),
+            Some("[1, 2]".to_string())
+        );
+        assert!(matches!(
+            interpreter.globals.get("result"),
+            Some(Value::List(_))
+        ));
+        assert_eq!(
+            interpreter.globals.get("text").map(|v| v.to_string()),
+            Some("ba".to_string())
+        );
+        assert!(matches!(
+            interpreter.globals.get("text"),
+            Some(Value::Str(_))
         ));
     }
 }

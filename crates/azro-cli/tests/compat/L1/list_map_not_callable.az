@@ -1,0 +1,4 @@
+# Freezes that list.map with a function that is not callable stops the program
+# with the error of a call of that value, before any element is read.
+import list
+? list.map([1], 5)
