@@ -363,7 +363,7 @@ fn every_accepted_case_agrees_between_the_interpreter_and_both_binaries() {
         };
         let witness = witness
             .as_ref()
-            .map_or_else(|| "not built".to_owned(), |built| built.0.to_string());
+            .map_or_else(|_| "not built".to_owned(), |built| built.0.to_string());
         println!(
             "case {name}: interpreter ({interpreter}), without the transaction ({without}; {}), with the transaction ({with}; verdict {}, {}), witness ({witness}){}",
             detail(&without_report),

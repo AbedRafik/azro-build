@@ -1,5 +1,5 @@
 //! The optional whole-file contract verification of Azro (card AZ-0091,
-//! decisions D0019 and D0020).
+//! decisions D0019, D0020 and D0024, the single Full edition).
 //!
 //! The pipeline takes the module of one source file, asks `azro-ast` whether
 //! the file is a verified file, translates the functions and the clauses of

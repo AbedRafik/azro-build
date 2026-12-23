@@ -1,0 +1,4 @@
+# Line endings are part of the bytes a program reads: the contracts of `azro-opt` are
+# digested as loaded (CT-09) and read with `include_str!`. A checkout converts nothing,
+# whatever the configuration of the machine.
+* text=auto eol=lf

@@ -126,7 +126,7 @@ fn normalise(ir: &str) -> String {
                 if let Some(next) = words.next() {
                     // `label %b_err` and `align 8`: the label is normalised
                     // here, the alignment is dropped.
-                    let (head, tail) = split_punct(next);
+                    let (_, tail) = split_punct(next);
                     if word == "label" {
                         out.push(format!("%#{tail}"));
                     }
@@ -169,7 +169,7 @@ fn function<'a>(ir: &'a str, header: &str) -> Vec<&'a str> {
         .filter(|line| {
             if line.starts_with("define ") {
                 inside = line.contains(header);
-            } else if line == "}" {
+            } else if *line == "}" {
                 inside = false;
             }
             inside
