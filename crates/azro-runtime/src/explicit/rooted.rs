@@ -234,7 +234,13 @@ impl Default for RootStructure {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Rooted<T> {
     box_: AzroValue,
-    _managed: PhantomData<fn() -> *mut T>,
+    // A raw pointer: `*mut T` is neither `Send` nor `Sync` whatever `T` is, so the
+    // wrapper is thread-confined as its documentation states, and the compiler
+    // rejects a root passed to `transfer` or `share_scoped` (AZ-0132). The earlier
+    // `PhantomData<fn() -> *mut T>` made `Rooted<T>` transferable and shareable for
+    // every `T`, because a function pointer is `Send + Sync` whatever it returns.
+    // `*mut T` keeps `T` invariant and is zero-sized: the wrapper stays 16 bytes.
+    _managed: PhantomData<*mut T>,
 }
 
 impl<T> Rooted<T> {

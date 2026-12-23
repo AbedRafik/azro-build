@@ -18,7 +18,8 @@
 //! # The rules, as the Rust compiler states them
 //!
 //! A value that names a slot of the root structure of one thread is not
-//! transferable:
+//! transferable, whatever the type it names: the wrapper itself is not `Send`, so
+//! the compiler rejects the call to [`transfer`].
 //!
 //! ```compile_fail,E0277
 //! use azro_runtime::AzroThread;
@@ -27,7 +28,22 @@
 //!
 //! let mut ctx = AzroThread::new(1000);
 //! let rooted = Rooted::<u8>::register(&mut ctx, ManagedRef::from_bits(8));
+//! // E0277 here: `Rooted<u8>` is not `Send`: its marker holds `*mut u8`.
 //! let handle = transfer(&mut ctx, rooted, |rooted| rooted.handle());
+//! ```
+//!
+//! The same value is not shareable either, although a share only borrows it: the
+//! slot still belongs to the root structure of one thread.
+//!
+//! ```compile_fail,E0277
+//! use azro_runtime::AzroThread;
+//! use azro_runtime::explicit::rooted::{ManagedRef, Rooted};
+//! use azro_runtime::explicit::thread::share_scoped;
+//!
+//! let mut ctx = AzroThread::new(1000);
+//! let rooted = Rooted::<u8>::register(&mut ctx, ManagedRef::from_bits(8));
+//! // E0277 here: `Rooted<u8>` is not `Sync`: its marker holds `*mut u8`.
+//! let handle = share_scoped(&rooted, |rooted| rooted.handle());
 //! ```
 //!
 //! A value that admits unsynchronized interior mutation is not shareable:
