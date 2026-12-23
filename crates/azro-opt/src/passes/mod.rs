@@ -10,9 +10,11 @@ use crate::json::Json;
 
 pub mod const_fold;
 pub mod egraph;
+pub mod loop_nest;
 
 pub use const_fold::ConstFold;
 pub use egraph::Egraph;
+pub use loop_nest::LoopNest;
 
 /// What a pass returns.
 pub struct PassOutput {

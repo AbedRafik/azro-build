@@ -15,15 +15,18 @@
 //!   and applies the verdict: PASS installs the candidate, FAIL or
 //!   INCONCLUSIVE keeps the last verified module.
 //!
-//! The crate has no dependency besides `azro-ir`: its SHA-256, its JSON
-//! parser and writer, and the validator of the records are part of the
-//! trusted base and are written here (section 6.5 of the specification).
+//! The passes depend on the crates that hold their transformations
+//! (`azro-egraph`, `azro-loopnest`); the trusted base of the layer (its
+//! SHA-256, its JSON parser and writer, the validator of the records and the
+//! replays of the checker) is written here (section 6.5 of the specification)
+//! on `azro-ir` alone.
 
 pub mod checker;
 pub mod contract;
 pub mod evidence;
 pub mod gate;
 pub mod json;
+mod loop_nest_replay;
 pub mod passes;
 pub mod sha256;
 pub mod snapshot;

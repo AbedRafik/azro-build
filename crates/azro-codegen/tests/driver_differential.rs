@@ -347,12 +347,12 @@ fn every_accepted_case_agrees_between_the_interpreter_and_both_binaries() {
                     }
                 }
             }
-            if let Some(live) = &live_error {
-                if !live.contains(text) {
-                    mismatches.push(format!(
-                        "the corpus records {text:?}, the live interpreter raises {live:?}"
-                    ));
-                }
+            if let Some(live) = &live_error
+                && !live.contains(text)
+            {
+                mismatches.push(format!(
+                    "the corpus records {text:?}, the live interpreter raises {live:?}"
+                ));
             }
         }
 

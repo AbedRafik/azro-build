@@ -285,6 +285,13 @@ fn replay(input: &Module, candidate: &Module, claims: &Json) -> Result<(), Repla
         .get("witness")
         .filter(|value| value.as_object().is_some())
         .ok_or_else(|| invalid("the witness is not an object"))?;
+    if witness.get("version").and_then(Json::as_str)
+        == Some(crate::passes::loop_nest::WITNESS_VERSION)
+    {
+        // The loop-nest certificate (AZ-0117) has its own replay: the nest,
+        // its dependences and the rewriting are recomputed from the input.
+        return crate::loop_nest_replay::replay(input, candidate, claims);
+    }
     if witness.get("version").and_then(Json::as_str) != Some(CERTIFICATE_VERSION) {
         return Err(invalid(&format!(
             "the version of the witness is not `{CERTIFICATE_VERSION}`"

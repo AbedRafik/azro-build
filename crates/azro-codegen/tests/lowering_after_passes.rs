@@ -202,11 +202,23 @@ fn line_of(parts: Vec<String>) -> Line {
     Line(parts)
 }
 
-/// Where the lines of a rule must be: one line anywhere, or the steps in
-/// order, each at most two lines after the previous.
+/// Where the lines of a rule must be: one line anywhere, or a form read on
+/// the lines of one function.
 enum Anchor {
     One(Vec<Line>),
-    Run(Vec<String>),
+    Form(Form),
+}
+
+/// Whether the lines of one function hold a form.
+type Read = Box<dyn Fn(&[&str]) -> bool>;
+
+/// A rule bound by its structure: the opcode, the type, the roles of the
+/// operands and the constants, whatever names the pipeline gives to the
+/// values.  `text` names the form; `read` says whether the lines of one
+/// function hold it.
+struct Form {
+    text: String,
+    read: Read,
 }
 
 impl Anchor {
@@ -217,7 +229,7 @@ impl Anchor {
                 .map(Line::text)
                 .collect::<Vec<_>>()
                 .join(" ; or "),
-            Self::Run(steps) => steps.join(" ; then "),
+            Self::Form(form) => form.text.clone(),
         }
     }
 }
@@ -249,11 +261,14 @@ fn any(rule: &'static str, alternatives: Vec<Line>) -> Pin {
     }
 }
 
-/// A pin on steps in order.
-fn run(rule: &'static str, steps: Vec<String>) -> Pin {
+/// A pin on a form read on the lines of one function.
+fn form(rule: &'static str, text: String, read: impl Fn(&[&str]) -> bool + 'static) -> Pin {
     Pin {
         rule,
-        anchor: Anchor::Run(steps),
+        anchor: Anchor::Form(Form {
+            text,
+            read: Box::new(read),
+        }),
     }
 }
 
@@ -262,23 +277,7 @@ fn located(anchor: &Anchor, lines: &[&str]) -> bool {
         Anchor::One(alternatives) => lines
             .iter()
             .any(|line| alternatives.iter().any(|expected| expected.matches(line))),
-        Anchor::Run(steps) => {
-            'start: for (start, line) in lines.iter().enumerate() {
-                if !line.contains(steps[0].as_str()) {
-                    continue;
-                }
-                let mut at = start;
-                for step in &steps[1..] {
-                    let end = (at + 3).min(lines.len());
-                    match (at + 1..end).find(|&index| lines[index].contains(step.as_str())) {
-                        Some(index) => at = index,
-                        None => continue 'start,
-                    }
-                }
-                return true;
-            }
-            false
-        }
+        Anchor::Form(form) => (form.read)(lines),
     }
 }
 
@@ -390,17 +389,398 @@ fn compare(
     )
 }
 
-/// The error edge after `call`: the status is tested and the edge to `err`
-/// taken at once.
-fn error_edge(rule: &'static str, call: String) -> Pin {
-    run(
-        rule,
-        vec![
-            call,
-            "%# = icmp ne i32 %#, 0".to_owned(),
-            "br i1 %#, label %#, label %#".to_owned(),
-        ],
-    )
+/// The value an instruction defines: the text before ` = ` (empty for a
+/// store or a branch).
+fn result_of(line: &str) -> &str {
+    line.split_once(" = ").map_or("", |(result, _)| result)
+}
+
+/// The line after the one at `at`, at most two lines further, that holds
+/// `fragment`.
+fn next_in<'a>(lines: &[&'a str], at: usize, fragment: &str) -> Option<(usize, &'a str)> {
+    lines
+        .iter()
+        .enumerate()
+        .skip(at + 1)
+        .take(2)
+        .find(|(_, line)| line.contains(fragment))
+        .map(|(index, line)| (index, *line))
+}
+
+/// The error edge after a call to `signature` (`i32 @service(ptr`): the
+/// status it returns, or the pending error `read` at most two lines after
+/// a call to a function of the module, is tested against 0 and the edge
+/// is taken at once.  The passes may test `eq` instead of `ne` and swap
+/// the two edges.
+fn edge(lines: &[&str], signature: &str, read: Option<&str>) -> bool {
+    lines.iter().enumerate().any(|(at, line)| {
+        if !(line.contains("call ") && line.contains(signature)) {
+            return false;
+        }
+        let (status, from) = match read {
+            Some(name) => {
+                let Some((at, _)) = next_in(lines, at, &format!("{name} = load i32, ptr")) else {
+                    return false;
+                };
+                (name.to_owned(), at)
+            }
+            None => (result_of(line).to_owned(), at),
+        };
+        let tests = [
+            format!("= icmp ne i32 {status}, 0"),
+            format!("= icmp eq i32 {status}, 0"),
+        ];
+        let Some((at, test)) = tests.iter().find_map(|test| next_in(lines, from, test)) else {
+            return false;
+        };
+        next_in(
+            lines,
+            at,
+            &format!("br i1 {}, label %#, label %#", result_of(test)),
+        )
+        .is_some()
+    })
+}
+
+/// The error edge after a service (`signature`: `i32 @service(ptr`).
+fn error_edge(rule: &'static str, signature: String) -> Pin {
+    let text = format!(
+        "{signature} ; then icmp ne i32 <the status it returns>, 0 ; then br i1 <the test>, label %#, label %# (the passes may test eq and swap the edges)"
+    );
+    form(rule, text, move |lines| edge(lines, &signature, None))
+}
+
+/// The error edge after a call to a function of the module (`signature`):
+/// the pending error is read at most two lines after the call, then
+/// tested.
+fn call_edge(rule: &'static str, signature: String) -> Pin {
+    let text = format!(
+        "{signature} ; then %pending_error = load i32, ptr ; then icmp ne i32 %pending_error, 0 ; then br i1 <the test>, label %#, label %# (the passes may test eq and swap the edges)"
+    );
+    form(rule, text, move |lines| {
+        edge(lines, &signature, Some("%pending_error"))
+    })
+}
+
+/// The bool the calls to `signature` return, tested as a byte: `icmp ne i8
+/// <the call>, 0`, or the `zext i8 <the call> to i64` the passes fold the
+/// test and the extension into when the callee says its result is 0 or 1.
+fn tested_byte(lines: &[&str], signature: &str) -> bool {
+    lines
+        .iter()
+        .filter(|line| line.contains("call ") && line.contains(signature))
+        .any(|call| {
+            let result = result_of(call);
+            lines.iter().any(|line| {
+                line.contains(&format!("= icmp ne i8 {result}, 0"))
+                    || (line.contains("= zext") && line.contains(&format!(" i8 {result} to i64")))
+            })
+        })
+}
+
+/// The field `index` of the thread, read by the bracket: the
+/// `getelementptr` into `%azro.thread` at `i32 0, i32 <index>`, or the
+/// byte address `offset` the passes fold it into (`i64 <offset>`); `load`
+/// is read through it at most two lines after.
+fn field(rule: &'static str, index: usize, offset: usize, load: &'static str) -> Pin {
+    let text = format!(
+        "getelementptr ... %azro.thread, ptr ..., i32 0, i32 {index} ; or getelementptr inbounds nuw i8, ptr ..., i64 {offset} ; then {load} = load i64, ptr <its result>"
+    );
+    form(rule, text, move |lines| {
+        lines.iter().enumerate().any(|(at, line)| {
+            let typed = line.contains("getelementptr")
+                && line.contains("%azro.thread, ptr")
+                && line.contains(&format!("i32 0, i32 {index}"));
+            let folded = line.contains("getelementptr inbounds nuw i8, ptr")
+                && line.contains(&format!(", i64 {offset}"));
+            (typed || folded)
+                && next_in(
+                    lines,
+                    at,
+                    &format!("{load} = load i64, ptr {}", result_of(line)),
+                )
+                .is_some()
+        })
+    })
+}
+
+/// Whether `line` defines the function: `internal`, the type `result` of
+/// its value, the types of `parameters` in order.  The calling convention
+/// and the attributes the passes add are skipped.
+fn is_defined(line: &str, name: &str, result: &str, parameters: &[&str]) -> bool {
+    fn read(line: &str, name: &str, result: &str, parameters: &[&str]) -> Option<()> {
+        /// `rest` once `parameter ` is off its head.
+        fn typed<'a>(rest: &'a str, parameter: &str) -> Option<&'a str> {
+            rest.strip_prefix(parameter)?.strip_prefix(' ')
+        }
+        /// `rest` once the value of a parameter and its comma are off its
+        /// head.
+        fn valued(rest: &str) -> Option<&str> {
+            rest.split_once(", ").map(|(_, after)| after)
+        }
+        let rest = line.strip_prefix("define internal ")?;
+        let rest = rest.strip_prefix("fastcc ").unwrap_or(rest);
+        // what `normalise` leaves of `range(i32 0, 2)`: the range of a bool result
+        let mut rest = rest.strip_prefix("0, 2) ").unwrap_or(rest);
+        rest = rest.strip_prefix(&format!("{result} @{name}("))?;
+        for (index, parameter) in parameters.iter().enumerate() {
+            rest = typed(rest, parameter)?;
+            if index + 1 < parameters.len() {
+                rest = valued(rest)?;
+            }
+        }
+        Some(())
+    }
+    read(line, name, result, parameters).is_some()
+}
+
+/// The definition of the function: `internal`, the type of its result, the
+/// types of its parameters in order.
+fn definition(
+    rule: &'static str,
+    name: &str,
+    result: &'static str,
+    parameters: &'static [&'static str],
+) -> Pin {
+    let text = format!(
+        "define internal {result} @{name}({})",
+        parameters.join(", ")
+    );
+    let name = name.to_owned();
+    form(rule, text, move |lines| {
+        lines
+            .iter()
+            .any(|line| is_defined(line, &name, result, parameters))
+    })
+}
+
+/// What a box carries.
+enum Payload {
+    /// A constant of the lowering.
+    Const(&'static str),
+    /// The result of an instruction, `%v<id>`.
+    Value(String),
+    /// The result of `zext i1 %v<id> to i64`.
+    Extended(String),
+    /// Any value: the box a `print` reads.
+    Any,
+}
+
+/// A box of kind `kind` (any kind when `None`) with `payload`, written in
+/// the print slot: one store of the aggregate, `insertvalue` then the store
+/// of the aggregate, or the two fields the passes split it into (the kind
+/// in the slot, the payload at byte 8 of it).  Returns the position of
+/// the line the box is complete on.
+fn boxed(lines: &[&str], kind: Option<&str>, payload: &Payload) -> Option<usize> {
+    // the values that are the payload and the line each is defined on
+    let definitions: Vec<(usize, String)> = match payload {
+        Payload::Const(value) => vec![(0, (*value).to_owned())],
+        Payload::Value(name) => vec![(0, name.clone())],
+        Payload::Extended(name) => lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains(&format!("= zext i1 {name} to i64")))
+            .map(|(at, line)| (at, result_of(line).to_owned()))
+            .collect(),
+        Payload::Any => Vec::new(),
+    };
+    let carries = |at: usize, value: &str| match payload {
+        // the extension is read at most three lines before its result is stored
+        Payload::Extended(_) => definitions
+            .iter()
+            .any(|(defined, name)| name == value && at.abs_diff(*defined) <= 3),
+        Payload::Any => true,
+        _ => definitions.iter().any(|(_, name)| name == value),
+    };
+    lines.iter().enumerate().find_map(|(at, line)| {
+        // the kind in the slot, when the passes split the aggregate
+        let kind_stored = match kind {
+            Some(kind) => line.contains(&format!("store i64 {kind}, ptr %print.slot.#")),
+            None => line.starts_with("store i64 ") && line.contains(", ptr %print.slot.#"),
+        };
+        if kind_stored {
+            // the payload at byte 8 of the slot
+            for (gep_at, gep) in lines
+                .iter()
+                .enumerate()
+                .take((at + 3).min(lines.len()))
+                .skip(at + 1)
+            {
+                let Some((address, rest)) = gep.split_once(" = ") else {
+                    continue;
+                };
+                if rest != "getelementptr inbounds nuw i8, ptr %print.slot.#, i64 8" {
+                    continue;
+                }
+                for (store_at, stored) in lines
+                    .iter()
+                    .enumerate()
+                    .take((gep_at + 3).min(lines.len()))
+                    .skip(gep_at + 1)
+                {
+                    let Some((value, to)) = stored
+                        .strip_prefix("store i64 ")
+                        .and_then(|rest| rest.split_once(", ptr "))
+                    else {
+                        continue;
+                    };
+                    // the address carries its alignment
+                    let to = to.split_once(',').map_or(to, |(to, _)| to);
+                    if to == address && carries(store_at, value) {
+                        return Some(store_at);
+                    }
+                }
+            }
+        }
+        // the aggregate, a constant: one store in the slot
+        let head = match kind {
+            Some(kind) => format!("store %azro.value {{ i64 {kind}, i64 "),
+            None => "store %azro.value { i64 ".to_owned(),
+        };
+        if line.contains(&head)
+            && line.contains(" }, ptr %print.slot.#")
+            && (matches!(payload, Payload::Any)
+                || definitions
+                    .iter()
+                    .any(|(_, name)| line.contains(&format!("{head}{name} }}"))))
+        {
+            return Some(at);
+        }
+        // the aggregate built with `insertvalue`, then stored in the slot
+        let (value, rest) = line.split_once(" = ")?;
+        let mut words = rest.split_whitespace().rev();
+        let kinded = kind.is_none_or(|kind| line.contains(&format!("{{ i64 {kind},")));
+        let stored = lines[at + 1..(at + 3).min(lines.len())].iter().any(|next| {
+            next.starts_with(&format!("store %azro.value {value},"))
+                && next.contains("ptr %print.slot.#")
+        });
+        (rest.starts_with("insertvalue")
+            && kinded
+            && words.next() == Some("1")
+            && words
+                .next()
+                .is_some_and(|value| carries(at, split_punct(value).0))
+            && stored)
+            .then_some(at + 1)
+    })
+}
+
+/// A pin on a box written in the print slot: kind `kind` (any kind when
+/// `None`), payload `payload`.
+fn box_pin(rule: &'static str, text: String, kind: Option<&'static str>, payload: Payload) -> Pin {
+    form(rule, text, move |lines| {
+        boxed(lines, kind, &payload).is_some()
+    })
+}
+
+/// `a == b` (`equal`) or `a != b` on two bools: `icmp eq i1` or `icmp ne
+/// i1`, the operands in either order.  The passes rewrite the first to
+/// `xor i1` then `xor i1 <it>, true`, the second to `xor i1`.
+fn bool_compare(
+    rule: &'static str,
+    text: String,
+    equal: bool,
+    lhs: &ValueId,
+    rhs: &ValueId,
+) -> Pin {
+    let (a, b) = (v(lhs), v(rhs));
+    form(rule, text, move |lines| {
+        lines.iter().any(|line| {
+            let pair = |opcode: &str| {
+                line.contains(&format!("= {opcode} i1 {a}, {b}"))
+                    || line.contains(&format!("= {opcode} i1 {b}, {a}"))
+            };
+            if equal {
+                pair("icmp eq")
+                    || (pair("xor")
+                        && lines.iter().any(|next| {
+                            next.contains(&format!("= xor i1 {}, true", result_of(line)))
+                        }))
+            } else {
+                pair("icmp ne") || pair("xor")
+            }
+        })
+    })
+}
+
+/// The operands of `%r = add i64 %a, %b` (with or without the flags the
+/// passes add): (`%r`, [`%a`, `%b`]), or `None` on any other line.
+fn added(line: &str) -> Option<(&str, [&str; 2])> {
+    let (result, rest) = line.split_once(" = ")?;
+    let mut words = rest.split_whitespace();
+    if words.next()? != "add" {
+        return None;
+    }
+    let mut kind = words.next()?;
+    while kind == "nuw" || kind == "nsw" {
+        kind = words.next()?;
+    }
+    if kind != "i64" {
+        return None;
+    }
+    // the first operand carries its comma
+    let operands = [split_punct(words.next()?).0, split_punct(words.next()?).0];
+    words.next().is_none().then_some((result, operands))
+}
+
+/// The loop of a `while`: the step `%next = add i64 %i, 1`, the phi of
+/// `%i` that takes `%next` back, the sum `%s = add i64 %total, %i` (either
+/// order) and the phi of `%total` that takes `%s` back.  `phis` is set
+/// when both phis hold the initial `0` of the lowering on their other
+/// incoming edge.  Whatever names the pipeline gives to these values.
+struct Loop {
+    index: String,
+    phis: bool,
+}
+
+fn r#loop(lines: &[&str]) -> Option<Loop> {
+    // `%name = phi ... [ <value>, ...`: the phi that takes `value` back
+    let takes_back = |name: &str, value: &str| {
+        lines.iter().any(|phi| {
+            phi.starts_with(&format!("{name} = phi ")) && phi.contains(&format!("[ {value}, "))
+        })
+    };
+    // `%name = phi ... [ 0, %preheader ]`: the phi holds the initial value
+    let initial = |name: &str| {
+        lines.iter().any(|phi| {
+            phi.starts_with(&format!("{name} = phi "))
+                && (phi.contains("[ 0, ") || phi.contains(", 0, "))
+        })
+    };
+    lines.iter().find_map(|line| {
+        let (next, [index, one]) = added(line)?;
+        if one != "1" || !takes_back(index, next) {
+            return None;
+        }
+        lines.iter().find_map(|line| {
+            let (sum, [a, b]) = added(line)?;
+            let total = if a == index {
+                b
+            } else if b == index {
+                a
+            } else {
+                return None;
+            };
+            (sum != next && total != index && takes_back(total, sum)).then(|| Loop {
+                index: index.to_owned(),
+                phis: initial(index) && initial(total),
+            })
+        })
+    })
+}
+
+/// A pin on the loop: `kept` reads one property of what `r#loop` finds;
+/// `bound` is the value the condition compares the index with.
+fn loop_pin(
+    rule: &'static str,
+    text: String,
+    bound: &ValueId,
+    kept: fn(&Loop, &str, &[&str]) -> bool,
+) -> Pin {
+    let bound = v(bound);
+    form(rule, text, move |lines| {
+        r#loop(lines).is_some_and(|found| kept(&found, &bound, lines))
+    })
 }
 
 /// The constants and every operation on opaque operands, boxed and printed,
@@ -476,13 +856,17 @@ fn operations() -> (Module, Vec<Pin>) {
     let module = common::module("ops", vec![f.finish()]);
 
     let pins = vec![
-        line(
+        box_pin(
             "const.int",
-            "store %azro.value { i64 1, i64 42 }, ptr %print.slot.#".to_owned(),
+            "store %azro.value { i64 1, i64 42 }, ptr %print.slot.# ; or store i64 1, ptr %print.slot.# ; then getelementptr inbounds nuw i8, ptr %print.slot.#, i64 8 ; then store i64 42, ptr <its result>".to_owned(),
+            Some("1"),
+            Payload::Const("42"),
         ),
-        line(
+        box_pin(
             "const.bool",
-            "store %azro.value { i64 3, i64 1 }, ptr %print.slot.#".to_owned(),
+            "store %azro.value { i64 3, i64 1 }, ptr %print.slot.# ; or store i64 3, ptr %print.slot.# ; then getelementptr inbounds nuw i8, ptr %print.slot.#, i64 8 ; then store i64 1, ptr <its result>".to_owned(),
+            Some("3"),
+            Payload::Const("1"),
         ),
         commutative("iadd", &add, "add i64", &q[0], &q[1]),
         line(
@@ -516,8 +900,28 @@ fn operations() -> (Module, Vec<Pin>) {
         commutative("band on bools", &cand, "and i1", &b1, &b2),
         commutative("bor on bools", &cor, "or i1", &b2, &b3),
         commutative("bxor on bools", &cxor, "xor i1", &b3, &b1),
-        commutative("beq", &beq, "icmp eq i1", &b1, &b3),
-        commutative("bne", &bne, "icmp ne i1", &b2, &b1),
+        bool_compare(
+            "beq",
+            format!(
+                "%beq = icmp eq i1 a, b ; or xor i1 a, b ; then %beq = xor i1 <it>, true (a, b in either order: {} and {})",
+                v(&b1),
+                v(&b3)
+            ),
+            true,
+            &b1,
+            &b3,
+        ),
+        bool_compare(
+            "bne",
+            format!(
+                "%bne = icmp ne i1 a, b ; or %bne = xor i1 a, b (a, b in either order: {} and {})",
+                v(&b2),
+                v(&b1)
+            ),
+            false,
+            &b2,
+            &b1,
+        ),
         line(
             "truthy",
             format!("{} = icmp ne i64 {}, 0", v(&truth), v(&q[7])),
@@ -528,7 +932,7 @@ fn operations() -> (Module, Vec<Pin>) {
         ),
         error_edge(
             "the error edge after R5",
-            "%# = call i32 @azro_num_floor_div_i64(ptr %#, i64 10, i64 3, ptr %out.#)".to_owned(),
+            "i32 @azro_num_floor_div_i64(ptr".to_owned(),
         ),
         line(
             "the result of R5 is read from its slot",
@@ -536,46 +940,61 @@ fn operations() -> (Module, Vec<Pin>) {
         ),
         line(
             "imod (R6)",
-            "%# = call i32 @azro_num_rem_i64(ptr %#, i64 64, i64 100, ptr %out.#)".to_owned(),
+            format!(
+                "call i32 @azro_num_rem_i64(ptr %#, i64 {}, i64 {}, ptr %out.#)",
+                v(&q[6]),
+                v(&q[1])
+            ),
         ),
         error_edge(
             "the error edge after R6",
-            "%# = call i32 @azro_num_rem_i64(ptr %#, i64 64, i64 100, ptr %out.#)".to_owned(),
+            "i32 @azro_num_rem_i64(ptr".to_owned(),
         ),
         line(
             "the result of R6 is read from its slot",
             format!("{} = load i64, ptr %out.#", v(&rem)),
         ),
-        any(
+        box_pin(
             "box of an int: the kind 1 and the payload",
-            vec![
-                text_line(format!(
-                    "insertvalue %azro.value {{ i64 1, i64 0 }}, i64 {}, 1",
-                    v(&add)
-                )),
-                text_line(format!("store %azro.value {{ i64 1, i64 {} }}", v(&add))),
-                line_of(vec!["{ i64 1,".to_owned(), v(&add)]),
-            ],
+            format!(
+                "%r = insertvalue %azro.value {{ i64 1, i64 0 }}, i64 {}, 1 ; then store %azro.value %r, ptr %print.slot.# ; or store i64 1, ptr %print.slot.# ; then getelementptr inbounds nuw i8, ptr %print.slot.#, i64 8 ; then store i64 {}, ptr <its result>",
+                v(&add),
+                v(&add)
+            ),
+            Some("1"),
+            Payload::Value(v(&add)),
         ),
         fragments(
             "box of a bool: the payload is extended",
             vec!["= zext i1".to_owned(), v(&lt), "to i64".to_owned()],
         ),
-        fragments("box of a bool: the kind 3", vec!["{ i64 3,".to_owned()]),
+        box_pin(
+            "box of a bool: the kind 3",
+            format!(
+                "%r = insertvalue %azro.value {{ i64 3, i64 0 }}, i64 <the zext of {}>, 1 ; then store %azro.value %r, ptr %print.slot.# ; or store i64 3, ptr %print.slot.# ; then getelementptr inbounds nuw i8, ptr %print.slot.#, i64 8 ; then store i64 <the zext>, ptr <its result>",
+                v(&lt)
+            ),
+            Some("3"),
+            Payload::Extended(v(&lt)),
+        ),
         line(
             "print (R3)",
             "%# = call i32 @azro_io_print_value(ptr %#, ptr %print.slot.#)".to_owned(),
         ),
         error_edge(
             "the error edge after print",
-            "%# = call i32 @azro_io_print_value(ptr %#, ptr %print.slot.#)".to_owned(),
+            "i32 @azro_io_print_value(ptr".to_owned(),
         ),
-        fragments(
+        form(
             "print: the box in a slot of the entry block",
-            vec![
-                "store %azro.value".to_owned(),
-                "ptr %print.slot.#".to_owned(),
-            ],
+            "store %azro.value <the box>, ptr %print.slot.# ; or store i64 <kind>, ptr %print.slot.# ; then getelementptr inbounds nuw i8, ptr %print.slot.#, i64 8 ; then store i64 <payload>, ptr <its result> ; then call i32 @azro_io_print_value(ptr %#, ptr %print.slot.#)".to_owned(),
+            |lines| {
+                boxed(lines, None, &Payload::Any).is_some_and(|end| {
+                    lines[end + 1..(end + 4).min(lines.len())].iter().any(|next| {
+                        next.contains("call i32 @azro_io_print_value(ptr %#, ptr %print.slot.#)")
+                    })
+                })
+            },
         ),
         line("ret of the module body", "ret void".to_owned()),
     ];
@@ -639,9 +1058,11 @@ fn calls() -> (Module, Vec<Pin>, Vec<Pin>) {
 
     let big = abi::mangle_function("calls", "big");
     let callee = vec![
-        line(
+        definition(
             "the signature of a function: a bool result is one byte",
-            format!("define internal i8 @{big}(ptr %#, i64 %#, i8 %#)"),
+            &big,
+            "i8",
+            &["ptr", "i64", "i8"],
         ),
         line(
             "a bool parameter arrives as one byte and is tested",
@@ -654,18 +1075,10 @@ fn calls() -> (Module, Vec<Pin>, Vec<Pin>) {
                 text_line(format!("and i1 {}, %#", v(&less))),
             ],
         ),
-        fragments(
-            "pending_error is field 0",
-            vec!["getelementptr".to_owned(), "i32 0, i32 0".to_owned()],
-        ),
-        fragments(
-            "call_depth is field 2",
-            vec!["%azro.thread, ptr".to_owned(), "i32 0, i32 2".to_owned()],
-        ),
-        fragments(
-            "max_call_depth is field 3",
-            vec!["%azro.thread, ptr".to_owned(), "i32 0, i32 3".to_owned()],
-        ),
+        // the IR after the pipeline reads field 2 at byte 8 and field 3 at
+        // byte 16 of the thread
+        field("call_depth is field 2", 2, 8, "%old_depth"),
+        field("max_call_depth is field 3", 3, 16, "%max_depth"),
         line(
             "the bracket reads call_depth",
             "%old_depth = load i64, ptr".to_owned(),
@@ -707,29 +1120,32 @@ fn calls() -> (Module, Vec<Pin>, Vec<Pin>) {
             vec!["= zext i1".to_owned(), "to i8".to_owned()],
         ),
         line("ret of a value of the function", "ret i8 ".to_owned()),
-        any(
-            "the pending error is read as an i32",
-            vec![
-                text_line("%pending_error = load i32, ptr".to_owned()),
-                text_line("= load i32, ptr".to_owned()),
-            ],
-        ),
         error_edge(
             "the error edge after a service in a function",
-            "%# = call i32 @azro_num_floor_div_i64(ptr".to_owned(),
+            "i32 @azro_num_floor_div_i64(ptr".to_owned(),
         ),
         line(
             "print in a function (R3)",
             "%# = call i32 @azro_io_print_value(ptr %#, ptr %print.slot.#)".to_owned(),
         ),
     ];
+    // the two pins of the pending error describe the program, the caller:
+    // the callee calls no function of the module and never reads it.
+    let call = format!("i8 @{big}(ptr");
+    let (second, third) = (call.clone(), call.clone());
+    let first = v(&q1);
+    let result = v(&r1);
     let program = vec![
-        fragments(
+        form(
             "a call to a function of the module",
-            vec![
-                format!("call i8 @{big}(ptr"),
-                format!("i64 {}, i8 ", v(&q1)),
-            ],
+            format!("call i8 @{big}(ptr %#, i64 {first}, i8 %#) ; the passes may add fastcc"),
+            move |lines| {
+                lines.iter().any(|line| {
+                    line.contains("call ")
+                        && line.contains(&call)
+                        && line.contains(&format!(", i64 {first}, i8 "))
+                })
+            },
         ),
         line(
             "a bool argument leaves as one byte",
@@ -739,13 +1155,36 @@ fn calls() -> (Module, Vec<Pin>, Vec<Pin>) {
             "the pending error is read after the call",
             vec!["%pending_error = load i32, ptr".to_owned()],
         ),
-        error_edge(
-            "a call, then the pending error read and tested",
-            format!("call i8 @{big}(ptr"),
+        form(
+            "pending_error is field 0",
+            "getelementptr ... %azro.thread, ptr ..., i32 0, i32 0 ; then load i32, ptr <its result> ; or %pending_error = load i32, ptr (the passes fold the address of the first field)".to_owned(),
+            |lines| {
+                lines.iter().enumerate().any(|(at, line)| {
+                    let address = line.contains("getelementptr")
+                        && line.contains("%azro.thread, ptr")
+                        && line.contains("i32 0, i32 0")
+                        && next_in(lines, at, "= load i32, ptr").is_some();
+                    address || line.contains("%pending_error = load i32, ptr")
+                })
+            },
         ),
-        line(
+        any(
+            "the pending error is read as an i32",
+            vec![
+                text_line("%pending_error = load i32, ptr".to_owned()),
+                text_line("= load i32, ptr".to_owned()),
+            ],
+        ),
+        call_edge(
+            "a call, then the pending error read and tested",
+            second,
+        ),
+        form(
             "a bool result arrives as a byte and is tested",
-            format!("%# = icmp ne i8 {}, 0", v(&r1)),
+            format!(
+                "%t = icmp ne i8 {result}, 0 ; or %t = zext [nneg] i8 {result} to i64 (the passes fold the test and the extension of a byte known to be 0 or 1)"
+            ),
+            move |lines| tested_byte(lines, &third),
         ),
         line("ret of the module body", "ret void".to_owned()),
     ];
@@ -811,32 +1250,43 @@ fn control_flow() -> (Module, Vec<Pin>) {
                 )),
             ],
         ),
-        any(
+        loop_pin(
             "the parameters of a loop head are phis",
-            vec![
-                text_line("%vhead_5f_i = phi i64".to_owned()),
-                text_line("%vhead_5f_total = phi i64".to_owned()),
-            ],
+            "the phi of the index and the phi of the sum of the loop, each [ <the step or the sum>, %back ], [ 0, %preheader ] (the step and the sum: the two pins below)".to_owned(),
+            &bound,
+            |found, _, _| found.phis,
         ),
-        commutative(
+        loop_pin(
             "iadd in the body of the loop",
-            &total,
-            "add i64",
-            &head[1],
-            &head[0],
+            "%s = add i64 %total, %i ; or %s = add i64 %i, %total, %s taken back by the phi of %total".to_owned(),
+            &bound,
+            |_, _, _| true,
         ),
-        fragments(
+        loop_pin(
             "the step of the loop is an add of 1 on the parameter",
-            vec!["= add".to_owned(), "i64 %vhead_5f_i, 1".to_owned()],
+            "%next = add i64 %i, 1 ; or %next = add nuw nsw i64 %i, 1, %next taken back by the phi of %i".to_owned(),
+            &bound,
+            |_, _, _| true,
         ),
-        any(
+        loop_pin(
             "the condition of the loop is a comparison of the parameter",
-            vec![
-                text_line(format!("icmp slt i64 %vhead_5f_i, {}", v(&bound))),
-                text_line(format!("icmp sge i64 %vhead_5f_i, {}", v(&bound))),
-                text_line(format!("icmp sgt i64 {}, %vhead_5f_i", v(&bound))),
-                text_line(format!("icmp sle i64 {}, %vhead_5f_i", v(&bound))),
-            ],
+            format!(
+                "icmp slt i64 %i, {b} ; or icmp sge i64 %i, {b} ; or icmp sgt i64 {b}, %i ; or icmp sle i64 {b}, %i (%i: the index of the loop)",
+                b = v(&bound)
+            ),
+            &bound,
+            |found, bound, lines| {
+                let index = found.index.as_str();
+                located(
+                    &Anchor::One(vec![
+                        text_line(format!("icmp slt i64 {index}, {bound}")),
+                        text_line(format!("icmp sge i64 {index}, {bound}")),
+                        text_line(format!("icmp sgt i64 {bound}, {index}")),
+                        text_line(format!("icmp sle i64 {bound}, {index}")),
+                    ]),
+                    lines,
+                )
+            },
         ),
         fragments("jump", vec!["br label %#".to_owned()]),
     ];
@@ -857,8 +1307,10 @@ fn the_function_rules_survive_the_default_pipeline() {
     let (module, callee, program) = calls();
     let compiled = compile(module);
     let big = format!("@{}", abi::mangle_function("calls", "big"));
-    assert_pinned(&compiled, &big, &callee, 18);
-    assert_pinned(&compiled, PROGRAM, &program, 6);
+    // 16 rules in the callee, 8 in the program: the two pins of the
+    // pending error are read in the program, which calls the callee.
+    assert_pinned(&compiled, &big, &callee, 16);
+    assert_pinned(&compiled, PROGRAM, &program, 8);
 }
 
 #[test]
