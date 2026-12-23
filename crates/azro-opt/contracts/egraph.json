@@ -1,0 +1,40 @@
+{
+  "id": "azro.egraph",
+  "version": "1.0.0+azro-egraph-rules.2.1bb79e44c0737c9f259917c3bc6282c0afc41e432d8bb63243fadfa6ea6924d8",
+  "ir_schema_version": "azro-tir-slice0/1",
+  "semantics_version": "azro-semantics-slice0/1",
+  "canonical_form_version": "azro-ir-printer/1",
+  "supported_subset": {
+    "families": ["constants", "boxes", "storage", "truthiness", "integer-arithmetic", "conversions-and-booleans", "float-arithmetic", "comparisons", "control-flow", "calls", "dynamic-operations", "raising"],
+    "types": ["int", "float", "bool", "str", "none", "function", "union", "dynamic"]
+  },
+  "preconditions": [],
+  "postconditions": [],
+  "preserved_invariants": ["V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10"],
+  "ir_stage": "typed-ir",
+  "analyses": [],
+  "required_facts": [],
+  "context": ["target_triple", "data_layout", "cpu_assumptions", "runtime_abi_version", "object_model_version", "mmtk"],
+  "checker": {
+    "strategy": "certificate",
+    "determinism_probe": {"compile": false, "validation": true}
+  },
+  "complementary": [
+    {"name": "differential", "applies": false, "run_kinds": [], "reason": "no differential harness against the interpreter exists for Typed IR modules in this version"},
+    {"name": "property", "applies": false, "run_kinds": [], "reason": "no property test driver is part of the offline build in this version"},
+    {"name": "fuzz", "applies": false, "run_kinds": [], "reason": "no fuzzing corpus or generator is part of the offline build in this version"},
+    {"name": "gc-stress", "applies": false, "run_kinds": [], "reason": "the e-graph allocates only during the search, at compile time, and the runtime of slice 0 links no MMTk plan"}
+  ],
+  "limits": {
+    "pass_cpu_ms": 5000,
+    "checker_cpu_ms": 5000,
+    "pass_memory_bytes": 1073741824,
+    "checker_memory_bytes": 1073741824,
+    "pass_recursion_depth": 64,
+    "checker_recursion_depth": 64,
+    "parallel_tasks": 1,
+    "evidence_bytes": 1048576,
+    "artifacts_bytes": 16777216
+  },
+  "failure_artifacts": ["input.tir", "candidate.tir", "artifacts/counterexample/distinguishing-input.json"]
+}

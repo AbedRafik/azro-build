@@ -249,11 +249,11 @@ fn cmd_run(path: &Path) -> Result<(), String> {
     }
 }
 
-/// The verification pipeline on one parsed file, under the Core edition. The
+/// The verification pipeline on one parsed file, under the single Full edition. The
 /// source is the text the module was parsed from: the spans of the AST are
 /// byte offsets in it.
 fn verify_parsed(module: &azro_ast::Module, src: &str) -> azro_verify_pipeline::FileReport {
-    let edition = azro_analysis::Edition::Core;
+    let edition = azro_analysis::Edition::open_default();
     azro_verify_pipeline::verify_module(module, &edition, src)
 }
 

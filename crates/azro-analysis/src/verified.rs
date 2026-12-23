@@ -138,7 +138,7 @@ pub struct VerifiedFile<'a> {
     /// The profiles in force, as a directive of the front end lists them. A
     /// property is an obligation when at least one of them includes it.
     pub profiles: Vec<Profile>,
-    /// The edition: `Core`, or `Full` with a validated corpus.
+    /// The single Full edition, with a validated local corpus.
     pub edition: &'a Edition,
     /// The budgets of the analyses.
     pub options: OrdinaryOptions,

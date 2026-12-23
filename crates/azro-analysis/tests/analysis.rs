@@ -382,7 +382,7 @@ fn clamp() -> Function {
 }
 
 fn ensures_is_proven_on_a_two_branch_function() {
-    let edition = Edition::Core;
+    let edition = Edition::default();
     let clamp_function = clamp();
     let file = contracts_file(
         vec![FunctionInput::new(
@@ -416,7 +416,7 @@ fn ensures_is_proven_on_a_two_branch_function() {
 }
 
 fn ensures_false_is_a_violation_with_a_certificate() {
-    let edition = Edition::Core;
+    let edition = Edition::default();
     let f = function(
         "identity",
         vec![int_param("x")],
@@ -451,7 +451,7 @@ fn ensures_false_is_a_violation_with_a_certificate() {
 }
 
 fn nonlinear_obligations_are_unknown() {
-    let edition = Edition::Core;
+    let edition = Edition::default();
     let square = function(
         "square",
         vec![int_param("x")],
@@ -510,7 +510,7 @@ fn nonlinear_obligations_are_unknown() {
 }
 
 fn zero_steps_never_pass() {
-    let edition = Edition::Core;
+    let edition = Edition::default();
     let clamp_function = clamp();
     let mut file = contracts_file(
         vec![FunctionInput::new(
@@ -791,7 +791,7 @@ fn count() -> Function {
 }
 
 fn loop_is_unknown_with_the_construct_name() {
-    let edition = Edition::Core;
+    let edition = Edition::default();
     let f = count();
     let file = contracts_file(
         vec![FunctionInput::new(
@@ -829,7 +829,7 @@ fn loop_is_unknown_with_the_construct_name() {
 }
 
 fn requires_are_obligations_at_call_sites() {
-    let edition = Edition::Core;
+    let edition = Edition::default();
     let callee = function(
         "inc",
         vec![int_param("x")],
@@ -983,7 +983,7 @@ fn printer_and_verifier_are_unchanged() {
     let verified_before = azro_ir::verify::verify_module(&m);
     assert!(verified_before.is_ok(), "{verified_before:?}");
 
-    let edition = Edition::Core;
+    let edition = Edition::default();
     for f in &m.functions {
         analyze_ordinary(f);
     }
@@ -1011,7 +1011,7 @@ fn printer_and_verifier_are_unchanged() {
 }
 
 fn ownership_profile() {
-    let edition = Edition::Core;
+    let edition = Edition::default();
     let f = clamp();
     let ok = {
         let mut b = BodyBuilder::new("clamp", "f.azro");
@@ -1135,7 +1135,7 @@ fn ownership() {
 fn all_excludes_int_and_profiles_combine() {
     use azro_analysis::verified::FileVerdict;
 
-    let edition = Edition::Core;
+    let edition = Edition::default();
     assert!(!Profile::All.includes(Property::Int));
     for property in [
         Property::Contracts,
@@ -1252,6 +1252,7 @@ fn shifted_facts(outside: Option<&str>) -> ParameterFacts {
 
 fn shifted_file(facts: ParameterFacts, ensures: Vec<ContractExpr>) -> VerifiedFile<'static> {
     let function: &'static Function = Box::leak(Box::new(shifted()));
+    let edition: &'static Edition = Box::leak(Box::<Edition>::default());
     contracts_file(
         vec![
             FunctionInput::new(
@@ -1266,7 +1267,7 @@ fn shifted_file(facts: ParameterFacts, ensures: Vec<ContractExpr>) -> VerifiedFi
             )
             .with_parameters(facts),
         ],
-        &Edition::Core,
+        edition,
     )
 }
 
@@ -1415,12 +1416,13 @@ fn implicit_argument_file() -> VerifiedFile<'static> {
             implicit: vec![0],
             at_return: AtReturn::default(),
         });
+    let edition: &'static Edition = Box::leak(Box::<Edition>::default());
     contracts_file(
         vec![
             callee_input,
             FunctionInput::new(caller, contract(vec![], vec![])),
         ],
-        &Edition::Core,
+        edition,
     )
 }
 
@@ -1453,7 +1455,7 @@ fn incomplete_path_summary_is_unknown_never_proven() {
     // Regression test of the correction 18b661a. `clamp` has two paths. A
     // budget of two blocks reaches one exit only, on which `result <= 10`
     // holds: that is no evidence for the exit that was not reached.
-    let edition = Edition::Core;
+    let edition = Edition::default();
     let clamp_function = clamp();
     let mut prover = Prover::new(OrdinaryOptions::default().steps, edition.corpus());
     let short = paths::summarize(&clamp_function, &[], &mut prover, 2);

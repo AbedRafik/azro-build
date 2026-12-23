@@ -1,45 +1,73 @@
-//! The two editions of the crate (item 7 of the brief).
+//! The single distributable edition of Azro: Full.
 //!
-//! `Core` has no theorem source: a goal is proven by the synthesis alone.
-//! `Full` reads a local directory of documented entries; every entry is
-//! validated by the kernel when the directory is opened, the valid entries
-//! are offered to a goal before the synthesis, and a goal that no entry
-//! covers falls back to the synthesis.
+//! Every verification uses the same independent kernel and automatic proof
+//! synthesis. A local theorem corpus is loaded when available; a missing
+//! theorem always falls back to synthesis. There is no Core edition.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::corpus::Corpus;
 
-/// The edition of a verification.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum Edition {
-    /// No theorem source.
-    #[default]
-    Core,
-    /// A corpus of entries, validated at the opening of its directory.
-    Full(Corpus),
+/// The only Azro language/proof-system edition: Full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edition {
+    corpus: Corpus,
+}
+
+impl Default for Edition {
+    /// A Full edition with no preloaded local corpus. This is useful for
+    /// development and tests; proof synthesis remains available. Official
+    /// Full installations should use open() with their corpus.
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl Edition {
-    /// The name of the edition.
+    /// A Full edition whose local corpus is empty.
+    pub fn empty() -> Self {
+        Self {
+            corpus: Corpus {
+                directory: PathBuf::new(),
+                theorems: Vec::new(),
+                rejected: Vec::new(),
+            },
+        }
+    }
+
+    /// The name of the only distributable edition.
     pub fn name(&self) -> &'static str {
-        match self {
-            Edition::Core => "Core",
-            Edition::Full(_) => "Full",
-        }
+        "Full"
     }
 
-    /// The validated theorems, in the `Full` edition.
+    /// The validated local theorem corpus.
     pub fn corpus(&self) -> Option<&Corpus> {
-        match self {
-            Edition::Core => None,
-            Edition::Full(corpus) => Some(corpus),
+        Some(&self.corpus)
+    }
+
+    /// Opens the Full edition on a directory. Entries the kernel refuses
+    /// are listed in Corpus::rejected and are never offered to synthesis.
+    pub fn open(directory: &Path) -> Self {
+        Self {
+            corpus: Corpus::open(directory),
         }
     }
 
-    /// Opens the `Full` edition on a directory. The entries that the kernel
-    /// refuses are listed in [`Corpus::rejected`] and never offered.
-    pub fn open(directory: &Path) -> Self {
-        Edition::Full(Corpus::open(directory))
+    /// Opens the locally installed corpus. AZRO_CORPUS_DIR overrides the
+    /// default share/azro/corpus directory beside the executable. If no
+    /// installed corpus is found, synthesis remains available with an empty
+    /// local corpus; no network lookup is attempted.
+    pub fn open_default() -> Self {
+        if let Some(directory) = std::env::var_os("AZRO_CORPUS_DIR") {
+            return Self::open(Path::new(&directory));
+        }
+        let directory = std::env::current_exe().ok().and_then(|exe| {
+            exe.parent()
+                .map(|parent| parent.join("../share/azro/corpus"))
+        });
+        match directory {
+            Some(path) if path.is_dir() => Self::open(&path),
+            _ => Self::empty(),
+        }
     }
 }

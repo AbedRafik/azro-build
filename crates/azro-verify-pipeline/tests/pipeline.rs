@@ -15,7 +15,7 @@ use azro_verify_kernel::{Expr, Kernel, Term, Weight, le};
 use azro_verify_pipeline::{FileReport, verify_module};
 
 fn pipe_report(source: &str) -> FileReport {
-    pipe_report_with(source, &Edition::Core)
+    pipe_report_with(source, &Edition::default())
 }
 
 fn pipe_report_with(source: &str, edition: &Edition) -> FileReport {
@@ -330,7 +330,7 @@ fn a_forged_certificate_is_rejected() {
     assert_eq!(corpus.names(), vec!["le_trans"], "{:?}", corpus.rejected);
     assert!(!corpus.rejected.is_empty(), "the forged entry is rejected");
 
-    // The verdicts are those of the Core edition: the synthesis decides,
+    // The verdicts are those of the single Full edition: the synthesis decides,
     // and the forged entry never makes a file pass.
     let forged_false = pipe_report_with(PIPE_FALSE, &edition);
     let core_false = pipe_report(PIPE_FALSE);
