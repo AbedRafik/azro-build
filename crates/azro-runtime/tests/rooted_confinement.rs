@@ -269,8 +269,8 @@ fn rlibs_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-/// The `out` directories of the units of every package of `build`.
-fn out_dirs_of(build: &Path) -> Vec<PathBuf> {
+/// The `out` directories of every package of `build`.
+fn unit_out_dirs_of(build: &Path) -> Vec<PathBuf> {
     entries(build)
         .unwrap_or_default()
         .into_iter()
@@ -280,23 +280,86 @@ fn out_dirs_of(build: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The candidate that cargo wrote last: the rlib of the latest build. The
-/// candidates are the units of the package in the directory of one profile (the
-/// library of the dev profile and the one of the test profile, for example),
-/// and the test executable was built after the rlib it links. A unit built
-/// later, by another command that runs at the same time, is a limit: it has
-/// the same sources and another profile.
-fn newest(candidates: Vec<PathBuf>) -> PathBuf {
-    candidates
-        .into_iter()
-        .max_by_key(|rlib| {
-            fs::metadata(rlib)
-                .and_then(|metadata| metadata.modified())
-                .map_or(0, |time| {
-                    time.duration_since(UNIX_EPOCH)
-                        .map_or(0, |since| since.as_nanos())
-                })
+/// Whether `path` is a library crate that rustc can load from its directory: an
+/// rlib, or a crate of procedural macros (a dylib).
+fn is_library(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            (name.starts_with("lib") && name.ends_with(".rlib"))
+                || [".so", ".dylib", ".dll"]
+                    .iter()
+                    .any(|extension| name.ends_with(extension) && !name.ends_with(".dll.a"))
         })
+}
+
+/// The `out` directories of `build` that a fixture needs, never every one: those
+/// that hold a library crate. The crates that the runtime depends on, at any
+/// depth (a crate of macros included), are among them; which ones exactly is
+/// known to cargo only, so a few directories are passed that are not needed.
+/// Rustc takes each crate it needs by the hash in the name of its file.
+fn out_dirs_of(build: &Path) -> Vec<PathBuf> {
+    unit_out_dirs_of(build)
+        .into_iter()
+        .filter(|dir| {
+            entries(dir)
+                .unwrap_or_default()
+                .into_iter()
+                .any(|lib| is_library(&lib))
+        })
+        .collect()
+}
+
+/// When `path` was last written, since the UNIX epoch.
+fn written(path: &Path) -> Option<u128> {
+    Some(
+        fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos(),
+    )
+}
+
+/// The rlib that the candidates hold for this test executable: the newest of
+/// those written before it. Cargo writes the rlib before the executable that
+/// links it, and this executable was built with the rlib of its own sources. An
+/// rlib written later comes from another command: other sources, another
+/// checkout sharing the target, another profile. It is refused, and when no
+/// other is left the test fails with its path rather than compile a fixture
+/// against it.
+fn newest(candidates: Vec<PathBuf>) -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let before = written(&exe);
+    let (kept, refused): (Vec<PathBuf>, Vec<PathBuf>) = candidates.into_iter().partition(|rlib| {
+        before.is_some_and(|before| written(rlib).is_some_and(|at| at <= before))
+    });
+    if !refused.is_empty() {
+        eprintln!(
+            "refused, not written before this test executable `{}`: {}",
+            exe.display(),
+            refused
+                .iter()
+                .map(|rlib| rlib.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if kept.is_empty() {
+        panic!(
+            "no rlib of the runtime found was written before this test executable, so none is \
+             known to be built for it: {}. The tests compile their fixtures against the rlib that \
+             cargo built for them: run them through `cargo test`",
+            refused
+                .iter()
+                .map(|rlib| rlib.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    kept.into_iter()
+        .max_by_key(|rlib| written(rlib).unwrap_or_default())
         .expect("one candidate at least")
 }
 
@@ -305,7 +368,8 @@ fn newest(candidates: Vec<PathBuf>) -> PathBuf {
 /// back untouched. Nothing is linked.
 fn compile(fixture: &Path) -> Output {
     let build = BuildDir::of_this_executable();
-    // Shown with the output of a failing test: the rlib the fixture was compiled against.
+    // Shown with the output of a failing test: the rlib the fixture is compiled
+    // against, and the size of the command line of the compiler.
     eprintln!(
         "the fixture is compiled against the rlib {}",
         build.rlib.display()
@@ -330,6 +394,16 @@ fn compile(fixture: &Path) -> Output {
         .arg(format!("azro_runtime={}", build.rlib.display()))
         .args(&search_args)
         .arg(fixture);
+    let characters: usize = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().len() + 1)
+        .sum();
+    let characters = command.get_program().to_string_lossy().len() + characters;
+    eprintln!(
+        "the command line of the compiler: {} arguments, {} characters",
+        command.get_args().count() + 1,
+        characters
+    );
     match command.output() {
         Ok(output) => output,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
