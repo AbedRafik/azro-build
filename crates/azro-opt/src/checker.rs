@@ -292,9 +292,12 @@ fn replay(input: &Module, candidate: &Module, claims: &Json) -> Result<(), Repla
         // its dependences and the rewriting are recomputed from the input.
         return crate::loop_nest_replay::replay(input, candidate, claims);
     }
-    if witness.get("version").and_then(Json::as_str) != Some(CERTIFICATE_VERSION) {
+    let found = witness.get("version").and_then(Json::as_str);
+    if found != Some(CERTIFICATE_VERSION) {
+        let found = found.map_or_else(|| "absent".to_owned(), |version| format!("`{version}`"));
         return Err(invalid(&format!(
-            "the version of the witness is not `{CERTIFICATE_VERSION}`"
+            "the version of the witness is {found}, not `{CERTIFICATE_VERSION}` nor `{}`: this checker replays a const-fold witness of the first version or a loop-nest witness of the second with at most one claim",
+            crate::passes::loop_nest::WITNESS_VERSION
         )));
     }
     let steps = witness

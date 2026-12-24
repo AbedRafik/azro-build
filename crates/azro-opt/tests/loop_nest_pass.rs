@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use azro_ir::printer::print_module;
+use azro_ir::printer::{print_function, print_module};
 use azro_ir::verify::verify_module;
 use azro_ir::{
     BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Module, Op, Param, SourceLoc,
@@ -23,8 +23,8 @@ use azro_ir::{
 use azro_loopnest::emit::emit;
 use azro_loopnest::recognize::{ParamValue, Recognized, recognize};
 use azro_loopnest::{
-    Affine, AliasPolicy, Guard, Input, Limits as NestLimits, Rewritten, Transformation, Word,
-    analyze, interchange, validate_bounded,
+    Affine, AliasPolicy, Base, Elem, Expr, Guard, Input, Limits as NestLimits, Loop, Nest, Refused,
+    Rewritten, Stmt, Transformation, Word, analyze, interchange, validate_bounded,
 };
 use azro_opt::contract::{Context, Contract, Limits};
 use azro_opt::evidence::{Outcome, RunKind};
@@ -38,7 +38,7 @@ use azro_opt::sha256::sha256_hex;
 use azro_opt::snapshot::Snapshot;
 
 /// The digest of the bytes of `contracts/loop-nest.json` (CT-09).
-const CONTRACT_DIGEST: &str = "1cd6c297908f99031251f68f2beea46bfe0211fa77bcc4c7eb6c3e9005656f68";
+const CONTRACT_DIGEST: &str = "bd8280f3bac9a192874687f6f544d708f100827a3e89b948221c4d104ec6b8c0";
 
 // The Typed IR of the fixtures.
 
@@ -174,35 +174,58 @@ enum Body {
     Product,
 }
 
-/// Builds `fn @name(params: int...) -> scalar`: `s = init; for i in 0..u0 { ...
-/// for j in 0..u1 { body } }; s`, in the canonical shape that `recognize`
-/// reads, with one name per value as the verifier of the Typed IR requires.
-fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body: Body) -> Module {
+/// Builds `fn @name(params: int...) -> scalar`: `s = init; [u = init;] for i in
+/// 0..u0 { ... for j in 0..u1 { body } }; s`, in the canonical shape that
+/// `recognize` reads, with one name per value as the verifier of the Typed IR
+/// requires. `scalars` holds one or two accumulators, each with the body that
+/// updates it. Every accumulator is a list of one element for the nest, so two
+/// accumulators make two lists; the function returns the first.
+fn nested(name: &str, params: &[&str], uppers: &[Upper], scalars: &[(Scalar, Body)]) -> Module {
+    assert!(
+        !scalars.is_empty() && scalars.len() <= 2,
+        "one or two scalars"
+    );
     let depth = uppers.len();
     assert!(depth >= 2, "the fixtures hold two loops at least");
     let inner = depth - 1;
     let line = 10;
-    let (init, init_op) = scalar.init();
+    // The name of the scalar `j` in the block `place` of loop `k`: `s` and
+    // `u` (`h0_s`, `b_s`, `l0_s`, `x_s`, then the same with `u`).
+    let last = |j: usize| if j == 0 { "s" } else { "u" };
+    let scalar = |place: &str, k: usize, j: usize| match place {
+        "b" | "x" => format!("{place}_{}", last(j)),
+        _ => format!("{place}{k}_{}", last(j)),
+    };
+    let mut entry = vec![ins(Some("zero"), Op::ConstInt(0), line)];
+    let mut args = vec!["zero".to_owned()];
+    for (j, (kind, _)) in scalars.iter().enumerate() {
+        let (init, init_op) = kind.init();
+        let init = if j == 0 {
+            init.to_owned()
+        } else {
+            format!("{init}{j}")
+        };
+        entry.push(ins(Some(&init), init_op, line));
+        args.push(init);
+    }
     let mut blocks = vec![block(
         "entry",
         Vec::new(),
-        vec![
-            ins(Some("zero"), Op::ConstInt(0), line),
-            ins(Some(init), init_op, line),
-        ],
-        jump("h0", &["zero", init], line),
+        entry,
+        jump("h0", &refs(&args), line),
     )];
     // The headers: `h{k}` tests `h{k}_c{k} < upper`; the true edge enters the
     // next header or the body, the false edge leaves to the latch of loop
     // `k - 1` or to the exit.
     for (k, bound) in uppers.iter().copied().enumerate() {
         let c = |place: &str, t: usize| format!("{place}{k}_c{t}");
-        let s = format!("h{k}_s");
         let mut inputs = vec![param(&c("h", k), Type::Int)];
         for t in 0..k {
             inputs.push(param(&c("h", t), Type::Int));
         }
-        inputs.push(param(&s, scalar.ty()));
+        for (j, (kind, _)) in scalars.iter().enumerate() {
+            inputs.push(param(&scalar("h", k, j), kind.ty()));
+        }
         let upper = match bound {
             Upper::Param(name) => name.to_owned(),
             Upper::Outer => c("h", 0),
@@ -210,7 +233,7 @@ fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body
         let cond = format!("h{k}_cond");
         let instrs = vec![bin(&cond, BinaryOp::ILt, &c("h", k), &upper, line)];
         // The first value of the counter of the next header enters with the
-        // true edge; the body takes the counters and the scalar only.
+        // true edge; the body takes the counters and the scalars only.
         let mut then = Vec::new();
         if k < inner {
             then.push("zero".to_owned());
@@ -219,12 +242,16 @@ fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body
         for t in (0..=k).rev() {
             then.push(c("h", t));
         }
-        then.push(s.clone());
+        for j in 0..scalars.len() {
+            then.push(scalar("h", k, j));
+        }
         let mut else_args = Vec::new();
         for t in 0..k {
             else_args.push(c("h", t));
         }
-        else_args.push(s);
+        for j in 0..scalars.len() {
+            else_args.push(scalar("h", k, j));
+        }
         let else_label = if k > 0 {
             format!("l{}", k - 1)
         } else {
@@ -249,34 +276,64 @@ fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body
             ),
         ));
     }
-    // The body: the statements of the nest, then the step of the innermost
+    // The body: the statements of every scalar, then the step of the innermost
     // counter.
     let mut inputs = vec![param(&format!("b_c{inner}"), Type::Int)];
     for t in 0..inner {
         inputs.push(param(&format!("b_c{t}"), Type::Int));
     }
-    inputs.push(param("b_s", scalar.ty()));
-    let (mut instrs, updated) = match body {
-        Body::Last => (
-            vec![
-                ins(Some("b_ten"), Op::ConstInt(10), line),
-                bin("b_t0", BinaryOp::IMul, "b_c0", "b_ten", line),
-                bin("b_t1", BinaryOp::IAdd, "b_t0", "b_c1", line),
-            ],
-            "b_t1",
-        ),
-        Body::Sum => (
-            vec![bin("b_t0", BinaryOp::IAdd, "b_s", "b_c1", line)],
-            "b_t0",
-        ),
-        Body::Product => (
-            vec![
-                ins(Some("b_f"), Op::ConstFloat(1.5), line),
-                bin("b_t0", BinaryOp::FMul, "b_s", "b_f", line),
-            ],
-            "b_t0",
-        ),
-    };
+    for (j, (kind, _)) in scalars.iter().enumerate() {
+        inputs.push(param(&scalar("b", 0, j), kind.ty()));
+    }
+    let mut instrs = Vec::new();
+    let mut updated = Vec::new();
+    for (j, (_, body)) in scalars.iter().enumerate() {
+        let own = scalar("b", 0, j);
+        // The temporaries of the first scalar are `b_t*` and `b_f`, those of
+        // the second `b_v*` and `b_vf`.
+        let (t, f) = if j == 0 { ("t", "f") } else { ("v", "vf") };
+        let (statements, value) = match body {
+            Body::Last => (
+                vec![
+                    ins(Some(&format!("b_{t}en")), Op::ConstInt(10), line),
+                    bin(
+                        &format!("b_{t}0"),
+                        BinaryOp::IMul,
+                        "b_c0",
+                        &format!("b_{t}en"),
+                        line,
+                    ),
+                    bin(
+                        &format!("b_{t}1"),
+                        BinaryOp::IAdd,
+                        &format!("b_{t}0"),
+                        "b_c1",
+                        line,
+                    ),
+                ],
+                format!("b_{t}1"),
+            ),
+            Body::Sum => (
+                vec![bin(&format!("b_{t}0"), BinaryOp::IAdd, &own, "b_c1", line)],
+                format!("b_{t}0"),
+            ),
+            Body::Product => (
+                vec![
+                    ins(Some(&format!("b_{f}")), Op::ConstFloat(1.5), line),
+                    bin(
+                        &format!("b_{t}0"),
+                        BinaryOp::FMul,
+                        &own,
+                        &format!("b_{f}"),
+                        line,
+                    ),
+                ],
+                format!("b_{t}0"),
+            ),
+        };
+        instrs.extend(statements);
+        updated.push(value);
+    }
     instrs.push(ins(Some("b_one"), Op::ConstInt(1), line));
     instrs.push(bin(
         "b_next",
@@ -289,7 +346,7 @@ fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body
     for t in 0..inner {
         args.push(format!("b_c{t}"));
     }
-    args.push(updated.to_owned());
+    args.extend(updated);
     blocks.push(block(
         "body",
         inputs,
@@ -302,7 +359,9 @@ fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body
         for t in 0..=j {
             inputs.push(param(&format!("l{j}_c{t}"), Type::Int));
         }
-        inputs.push(param(&format!("l{j}_s"), scalar.ty()));
+        for (s, (kind, _)) in scalars.iter().enumerate() {
+            inputs.push(param(&scalar("l", j, s), kind.ty()));
+        }
         let instrs = vec![
             ins(Some(&format!("l{j}_one")), Op::ConstInt(1), line),
             bin(
@@ -317,7 +376,9 @@ fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body
         for t in 0..j {
             args.push(format!("l{j}_c{t}"));
         }
-        args.push(format!("l{j}_s"));
+        for s in 0..scalars.len() {
+            args.push(scalar("l", j, s));
+        }
         blocks.push(block(
             &format!("l{j}"),
             inputs,
@@ -325,16 +386,15 @@ fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body
             jump(&format!("h{j}"), &refs(&args), line),
         ));
     }
-    blocks.push(block(
-        "exit",
-        vec![param("x_s", scalar.ty())],
-        Vec::new(),
-        ret("x_s", line),
-    ));
+    let mut exit = Vec::new();
+    for (j, (kind, _)) in scalars.iter().enumerate() {
+        exit.push(param(&scalar("x", 0, j), kind.ty()));
+    }
+    blocks.push(block("exit", exit, Vec::new(), ret("x_s", line)));
     let function = Function {
         name: FnName::from(name),
         params: params.iter().map(|name| param(name, Type::Int)).collect(),
-        result: scalar.ty(),
+        result: scalars[0].0.ty(),
         loc: Some(at(line)),
         slots: Vec::new(),
         blocks,
@@ -344,6 +404,11 @@ fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body
         slots: Vec::new(),
         functions: vec![function],
     }
+}
+
+/// Builds the nest with one accumulator.
+fn canonical(name: &str, params: &[&str], uppers: &[Upper], scalar: Scalar, body: Body) -> Module {
+    nested(name, params, uppers, &[(scalar, body)])
 }
 
 /// `fn @last(n: int, m: int) -> int`: `s = 0; for i in 0..n { for j in 0..m {
@@ -404,6 +469,77 @@ fn printed() -> Module {
         loc: at(11),
     });
     module
+}
+
+/// `@last` and, in the same module, the same nest as `fn @other`: two
+/// functions, two nests; the pass rewrites the first one only.
+fn two_nests() -> Module {
+    let mut module = last();
+    let mut other = canonical(
+        "other",
+        &["n", "m"],
+        &[Upper::Param("n"), Upper::Param("m")],
+        Scalar::Int,
+        Body::Last,
+    );
+    module
+        .functions
+        .push(other.functions.pop().expect("one function"));
+    module
+}
+
+/// `fn @two_lists(n: int, m: int) -> int`: `s = 0; u = 1.0; for i in 0..n {
+/// for j in 0..m { s = i * 10 + j; u = u * 1.5 } }; s`. Two lists in one nest;
+/// the float one depends on its own value.
+fn two_lists() -> Module {
+    nested(
+        "two_lists",
+        &["n", "m"],
+        &[Upper::Param("n"), Upper::Param("m")],
+        &[(Scalar::Int, Body::Last), (Scalar::Float, Body::Product)],
+    )
+}
+
+/// `@two_lists` where both lists take the value of the counters: two lists,
+/// no dependence.
+fn two_copies() -> Module {
+    nested(
+        "two_copies",
+        &["n", "m"],
+        &[Upper::Param("n"), Upper::Param("m")],
+        &[(Scalar::Int, Body::Last), (Scalar::Int, Body::Last)],
+    )
+}
+
+/// `for i in 0..n { for j in 0..n { a[i + 1] = 7; b[i] = a[i] } }` on two
+/// lists that are two different objects, built by hand: the write of
+/// `a[i + 1]` and the read of `a[i]` touch the same element one iteration
+/// of `i` apart, so their dependence has a non-zero distance.
+fn shifted() -> Nest {
+    let next = Affine::counter(0)
+        .add(&Affine::constant(1))
+        .expect("i + 1 is a bounded affine expression");
+    Nest {
+        params: 1,
+        bases: vec![
+            Base {
+                elem: Elem::Int,
+                len: 0,
+                class: 0,
+            },
+            Base {
+                elem: Elem::Int,
+                len: 0,
+                class: 1,
+            },
+        ],
+        loops: vec![Loop::new(Affine::constant(0), Affine::param(0)); 2],
+        body: vec![
+            Stmt::new(0, next, Expr::ConstInt(7)),
+            Stmt::new(1, Affine::counter(0), Expr::read(0, Affine::counter(0))),
+        ],
+        proven_distinct: vec![(0, 1)],
+    }
 }
 
 // A small evaluator of the fixtures and of their emitted rewriting: the
@@ -601,7 +737,40 @@ impl Pass for Forged<'_> {
     }
 }
 
-// The gate.
+/// A pass that hands a candidate and claims of its own to the gate: the
+/// candidate is accepted or refused for its claims alone.
+struct Given<'module>(&'module Module, Json);
+
+impl Pass for Given<'_> {
+    fn run(&self, _input: &Module, _context: &Context, _limits: &Limits) -> PassOutput {
+        PassOutput {
+            candidate: self.0.clone(),
+            claims: self.1.clone(),
+        }
+    }
+
+    fn contract_bytes(&self) -> &[u8] {
+        CONTRACT.as_bytes()
+    }
+}
+
+/// One claim of a loop-nest certificate.
+fn claim(function: &str, nest: i64, p: i64, q: i64) -> Json {
+    Json::object(vec![
+        ("function", Json::string(function)),
+        ("nest", Json::Int(nest)),
+        ("p", Json::Int(p)),
+        ("q", Json::Int(q)),
+    ])
+}
+
+/// A loop-nest witness of the given claims.
+fn witness_of(claims: Vec<Json>) -> Json {
+    Json::object(vec![
+        ("version", Json::string(WITNESS_VERSION)),
+        ("claims", Json::Array(claims)),
+    ])
+}
 
 fn context() -> Context {
     Context::new(
@@ -713,6 +882,18 @@ fn the_contract_digest_is_bound() {
         !bytes.contains(&b'\r'),
         "the contract file has LF endings only"
     );
+    // The contract carries the analyses the replay runs again and its notes
+    // on what it refuses: a nest with an integer reduction, a guard pair.
+    let contract_json = azro_opt::json::parse(CONTRACT).expect("the contract is JSON");
+    let analyses = contract_json
+        .get("analyses")
+        .and_then(Json::as_array)
+        .expect("the analyses of the contract");
+    let notes = analyses.iter().filter_map(Json::as_str).collect::<Vec<_>>();
+    assert_eq!(analyses.len(), 3);
+    assert!(notes.iter().all(|note| note.starts_with("azro-loopnest/")));
+    assert!(notes[1].contains("integer reduction"), "{notes:?}");
+    assert!(notes[2].contains("guard pair"), "{notes:?}");
     // The contract is bound to what the pass applies.
     let contract = pass.contract();
     assert_eq!(contract.id(), "azro.loop-nest");
@@ -1020,4 +1201,297 @@ fn a_limit_stops_and_nothing_is_installed() {
         }
     }
     assert_eq!(print_module(snapshot.module()), print_module(&input));
+}
+
+// The refusals of the replay that no test above reached (BACKEND-38, after
+// VERIFY-09). The replay (`src/loop_nest_replay.rs`) is a private module: every
+// test goes through the gate and `checker::check`, and names the line of the
+// replay or the function of `azro-loopnest` it reaches.
+
+/// Reaches `loop_nest_replay::replay` at its first refusal, the number of
+/// claims, through `checker::check`: a certificate holds at most one claim.
+/// The candidate is the honest rewriting of the first claim, so only the
+/// number of claims can refuse it; the second claim names an interchange that
+/// the candidate does not hold (the mutant M6 of VERIFY-09).
+#[test]
+fn replay_refuses_a_certificate_of_two_claims() {
+    let input = two_nests();
+    assert_eq!(verify_module(&input), Ok(()));
+    let pass = LoopNest::new();
+    let contract = pass.contract();
+    let honest = pass.run(&input, &context(), &contract.limits());
+    let claims = claims_of(&honest.claims);
+    assert_eq!(claims.len(), 1);
+    assert_eq!(str_of(&claims[0], "function"), Some("last"));
+    assert_eq!(
+        print_function(&honest.candidate.functions[1]),
+        print_function(&input.functions[1]),
+        "the nest of @other is not rewritten"
+    );
+    let context = context();
+    let digest = context.digest();
+    // The candidate is accepted with the one honest claim.
+    let one = certificate(digest, witness_of(vec![claim("last", 0, 0, 1)]));
+    let (_, control) = gated(
+        "two-claims-one",
+        &input,
+        &contract,
+        &Given(&honest.candidate, one),
+    );
+    assert!(matches!(control.verdict, Outcome::Pass));
+    // The same candidate with two claims is refused and nothing is installed:
+    // the second claim would not be looked at.
+    let two = certificate(
+        digest,
+        witness_of(vec![claim("last", 0, 0, 1), claim("other", 0, 0, 1)]),
+    );
+    let (snapshot, transaction) = gated(
+        "two-claims",
+        &input,
+        &contract,
+        &Given(&honest.candidate, two),
+    );
+    assert!(matches!(transaction.verdict, Outcome::Fail));
+    assert_eq!(transaction.reason.as_deref(), Some("witness-invalid"));
+    assert!(!transaction.is_accepted());
+    assert!(transaction.accepted.is_none());
+    let diagnostic = semantic_of(&transaction);
+    assert_eq!(
+        diagnostic,
+        "the replay admits at most one transformation per module"
+    );
+    assert_eq!(print_module(snapshot.module()), print_module(&input));
+}
+
+/// Reaches `loop_nest_replay::replay` at the refusal of the pair through
+/// `checker::check`: the two loops of a claim are two distinct loops of the
+/// claimed nest, the first above the second. The candidate is the honest
+/// rewriting, so that only the declared pair can refuse it (the mutant M10 of
+/// VERIFY-09). A nest of two loops holds one pair with `p < q`, the declared
+/// pair, and it is admitted.
+#[test]
+fn replay_refuses_a_pair_that_is_not_two_loops_in_order() {
+    let input = last();
+    let pass = LoopNest::new();
+    let contract = pass.contract();
+    let honest = pass.run(&input, &context(), &contract.limits());
+    let nest = recognized(&input.functions[0]);
+    assert_eq!(nest.nest.depth(), 2);
+    let context = context();
+    let digest = context.digest();
+    let declared = certificate(digest, witness_of(vec![claim("last", 0, 0, 1)]));
+    let (_, control) = gated(
+        "pair-declared",
+        &input,
+        &contract,
+        &Given(&honest.candidate, declared),
+    );
+    assert!(matches!(control.verdict, Outcome::Pass));
+    // `p >= q` and `q >= depth` are refused before any rewriting is rebuilt.
+    for (p, q) in [(1, 0), (1, 1), (0, 2)] {
+        let claims = certificate(digest, witness_of(vec![claim("last", 0, p, q)]));
+        let (snapshot, transaction) = gated(
+            &format!("pair-{p}-{q}"),
+            &input,
+            &contract,
+            &Given(&honest.candidate, claims),
+        );
+        assert!(matches!(transaction.verdict, Outcome::Fail), "({p}, {q})");
+        assert_eq!(transaction.reason.as_deref(), Some("witness-invalid"));
+        assert!(!transaction.is_accepted());
+        assert!(transaction.accepted.is_none());
+        let diagnostic = semantic_of(&transaction);
+        assert_eq!(
+            diagnostic,
+            format!("loops {p} and {q} are not two loops of the claimed nest, of depth 2")
+        );
+        assert_eq!(print_module(snapshot.module()), print_module(&input));
+    }
+}
+
+/// Reaches `loop_nest_replay::replay` where it recomputes the dependences of
+/// a nest of two lists and asks the legality of the interchange, through
+/// `checker::check`. No module of the Typed IR reaches the refusal of a guard
+/// pair of the replay (the mutant M7 of VERIFY-09 survives here): the
+/// recognition gives every accumulator a class of its own and proves every
+/// pair of lists distinct, and the replay asks a conservative analysis, which
+/// reports no guard pair. What a module reaches is bound: the two lists are
+/// analysed together, and the dependence of one of them refuses the
+/// interchange; two lists without a dependence are interchanged and installed.
+#[test]
+fn replay_refuses_an_interchange_that_reverses_one_of_two_lists() {
+    let input = two_lists();
+    assert_eq!(verify_module(&input), Ok(()));
+    let nest = recognized(&input.functions[0]);
+    assert_eq!(nest.nest.bases.len(), 2);
+    assert_eq!(nest.nest.proven_distinct, vec![(0, 1)]);
+    let limits = NestLimits::default();
+    for policy in [AliasPolicy::Conservative, AliasPolicy::GuardIdentity] {
+        let analysis = analyze(&nest.nest, &limits, policy).expect("the test decides the nest");
+        assert!(
+            analysis.reductions.is_empty() && analysis.guard_pairs.is_empty(),
+            "{analysis:?}"
+        );
+        assert_eq!(analysis.dependences.len(), 1, "{analysis:?}");
+    }
+    let analysis =
+        analyze(&nest.nest, &limits, AliasPolicy::Conservative).expect("the test decides the nest");
+    let dependence = &analysis.dependences[0];
+    let accesses = nest.nest.accesses();
+    assert_eq!(accesses[dependence.from].base, accesses[dependence.to].base);
+    assert_eq!(
+        nest.nest.bases[accesses[dependence.from].base].elem,
+        Elem::Float
+    );
+    assert_eq!(dependence.alpha, Vec::<i64>::new());
+    assert_eq!(dependence.delta, 0);
+    // The honest pass claims nothing.
+    let pass = LoopNest::new();
+    let contract = pass.contract();
+    let honest = pass.run(&input, &context(), &contract.limits());
+    assert!(claims_of(&honest.claims).is_empty());
+    assert_eq!(print_module(&honest.candidate), print_module(&input));
+    // The forged pass claims the interchange anyway: the replay recomputes the
+    // dependence of the float list and refuses.
+    let forged = Forged(&input, [1, 0]);
+    let (snapshot, transaction) = gated("two-lists", &input, &contract, &forged);
+    assert!(matches!(transaction.verdict, Outcome::Fail));
+    assert_eq!(transaction.reason.as_deref(), Some("witness-invalid"));
+    assert!(!transaction.is_accepted());
+    assert!(transaction.accepted.is_none());
+    let diagnostic = semantic_of(&transaction);
+    assert_eq!(
+        diagnostic,
+        "the interchange of loops 0 and 1 is not legal for the dependences recomputed from the input: Violated { first: 1, second: 1, distance: [1, -1] }"
+    );
+    assert_eq!(print_module(snapshot.module()), print_module(&input));
+    // Two lists without a dependence: the interchange is legal and installed,
+    // and the first list keeps the result of the program.
+    let clean = two_copies();
+    assert_eq!(verify_module(&clean), Ok(()));
+    let clean_nest = recognized(&clean.functions[0]);
+    let clean_analysis = analyze(&clean_nest.nest, &limits, AliasPolicy::GuardIdentity)
+        .expect("the test decides the nest");
+    assert!(clean_analysis.dependences.is_empty() && clean_analysis.guard_pairs.is_empty());
+    let output = pass.run(&clean, &context(), &contract.limits());
+    assert_eq!(claims_of(&output.claims).len(), 1);
+    let (_, transaction) = gated("two-copies", &clean, &contract, &pass);
+    assert!(matches!(transaction.verdict, Outcome::Pass));
+    let installed_function = &transaction
+        .accepted
+        .as_ref()
+        .expect("the candidate is installed")
+        .module()
+        .functions[0];
+    for n in 0..=5 {
+        for m in 0..=5 {
+            assert_eq!(
+                run_function(installed_function, &[Val::Int(n), Val::Int(m)]),
+                last_of(n, m),
+                "n = {n}, m = {m}"
+            );
+        }
+    }
+}
+
+/// Reaches `analyze` and `interchange` of `azro-loopnest`, the functions the
+/// replay calls to recompute the dependences and to ask the legality, on a
+/// nest whose dependence has a non-zero distance (the mutant D3 of the
+/// dependence analysis, which no module reaches: the recognition gives every
+/// accumulator one element at the index 0, so every dependence of a module has
+/// the distance 0). The replay itself is reached with the distance it
+/// recomputes on a float accumulator, and the diagnostic names that distance.
+#[test]
+fn analyze_and_interchange_bind_a_non_zero_distance_that_the_replay_recomputes() {
+    let nest = shifted();
+    let limits = NestLimits::default();
+    let analysis =
+        analyze(&nest, &limits, AliasPolicy::Conservative).expect("the test decides the nest");
+    // One dependence, from the write of `a[i + 1]` to the read of `a[i]`: the
+    // points that touch the same element are one iteration of `i` apart.
+    assert!(analysis.reductions.is_empty() && analysis.guard_pairs.is_empty());
+    assert_eq!(analysis.dependences.len(), 1);
+    let dependence = &analysis.dependences[0];
+    assert_eq!(
+        (
+            dependence.from,
+            dependence.to,
+            dependence.from_stmt,
+            dependence.to_stmt
+        ),
+        (0, 1, 0, 1)
+    );
+    // Only the counters the index functions use are listed: a difference has
+    // one coordinate per listed counter, and the legality completes it with
+    // zeros up to the depth of the nest.
+    assert_eq!(dependence.alpha, vec![1]);
+    assert_eq!(dependence.delta, 1);
+    assert!(dependence.contains(&[1]));
+    assert!(!dependence.contains(&[0]) && !dependence.contains(&[2]));
+    // The interchange of loops 0 and 1 reverses that dependence: once `j` is
+    // the outer loop, the point (i + 1, j - 1) comes before (i, j).
+    let refused = interchange(&nest, 0, 1, &limits, AliasPolicy::Conservative)
+        .expect_err("the interchange reverses a dependence");
+    assert_eq!(
+        refused,
+        Refused::Violated {
+            first: 0,
+            second: 1,
+            distance: vec![1, -1]
+        }
+    );
+    // The reverse pair is no pair at all: the crate refuses it before any
+    // dependence is read.
+    assert_eq!(
+        interchange(&nest, 1, 0, &limits, AliasPolicy::Conservative),
+        Err(Refused::NotALoopPair)
+    );
+    // The replay on a module: the dependence of the float accumulator (no
+    // counter, distance 0) is reversed, and the refusal names the distance
+    // the replay computed again from the input.
+    let input = fprod();
+    let forged = Forged(&input, [1, 0]);
+    let contract = LoopNest::new().contract();
+    let (snapshot, transaction) = gated("distance", &input, &contract, &forged);
+    assert!(matches!(transaction.verdict, Outcome::Fail));
+    assert_eq!(transaction.reason.as_deref(), Some("witness-invalid"));
+    assert!(transaction.accepted.is_none());
+    let diagnostic = semantic_of(&transaction);
+    assert_eq!(
+        diagnostic,
+        "the interchange of loops 0 and 1 is not legal for the dependences recomputed from the input: Violated { first: 0, second: 0, distance: [1, -1] }"
+    );
+    assert_eq!(print_module(snapshot.module()), print_module(&input));
+}
+
+/// Reaches `checker::replay` at the refusal of the version of the witness: a
+/// witness of a version this checker does not replay is refused, and the
+/// diagnostic names the version found and the two versions replayed.
+#[test]
+fn checker_names_the_versions_of_a_witness_it_cannot_replay() {
+    let input = last();
+    let contract = LoopNest::new().contract();
+    for (tag, found) in [
+        ("next", "azro-loop-nest-certificate/2"),
+        ("fold", "azro-const-fold-certificate/0"),
+    ] {
+        let witness = Json::object(vec![("version", Json::string(found))]);
+        let claims = certificate(context().digest(), witness);
+        let (snapshot, transaction) = gated(
+            &format!("version-{tag}"),
+            &input,
+            &contract,
+            &Given(&input, claims),
+        );
+        assert!(matches!(transaction.verdict, Outcome::Fail), "{found}");
+        assert_eq!(transaction.reason.as_deref(), Some("witness-invalid"));
+        assert!(transaction.accepted.is_none());
+        assert_eq!(
+            semantic_of(&transaction),
+            format!(
+                "the version of the witness is `{found}`, not `azro-const-fold-certificate/1` nor `azro-loop-nest-certificate/1`: this checker replays a const-fold witness of the first version or a loop-nest witness of the second with at most one claim"
+            )
+        );
+        assert_eq!(print_module(snapshot.module()), print_module(&input));
+    }
 }

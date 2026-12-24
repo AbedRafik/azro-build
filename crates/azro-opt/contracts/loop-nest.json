@@ -12,7 +12,11 @@
   "postconditions": [],
   "preserved_invariants": ["V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10"],
   "ir_stage": "typed-ir",
-  "analyses": [],
+  "analyses": [
+    "azro-loopnest/recognize: the outermost nests of the canonical shape; the replay recognizes the claimed nest again from the input and a nest that is refused is not a candidate",
+    "azro-loopnest/dependence-test: the dependences of the nest, computed again by the replay; a nest with an integer reduction is not installed: the replay answers INCONCLUSIVE `missing-semantic-rule` because the fact that the integer operations wrap and commute is held by no decision of the owner (D-13)",
+    "azro-loopnest/dependence-test: a nest whose test reports a guard pair, two lists of different classes not proved distinct, is not installed: the replay answers INCONCLUSIVE `missing-semantic-rule`, the identity of two lists at run time being a fact the kernel does not hold (D-13); the conservative policy the replay uses reports no guard pair, and a pair the test does not decide refuses the claim"
+  ],
   "required_facts": [],
   "context": ["target_triple", "data_layout", "cpu_assumptions", "runtime_abi_version", "object_model_version", "mmtk"],
   "checker": {

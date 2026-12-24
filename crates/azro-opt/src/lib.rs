@@ -16,10 +16,15 @@
 //!   INCONCLUSIVE keeps the last verified module.
 //!
 //! The passes depend on the crates that hold their transformations
-//! (`azro-egraph`, `azro-loopnest`); the trusted base of the layer (its
-//! SHA-256, its JSON parser and writer, the validator of the records and the
-//! replays of the checker) is written here (section 6.5 of the specification)
-//! on `azro-ir` alone.
+//! (`azro-egraph`, `azro-loopnest`). The SHA-256, the JSON parser and
+//! writer, the validator of the records and the replays of the checker are
+//! written here (section 6.5 of the specification) and read `azro-ir` alone,
+//! with one exception: the replay of the loop-nest certificate
+//! ([`passes::loop_nest`]) is written here too but recomputes the nest, its
+//! dependences and the rewriting with `recognize`, `analyze`, `interchange`
+//! and `emit` of `azro-loopnest`, the pure functions the pass calls as well.
+//! It is not a second implementation of them; whether that shared base is
+//! trusted is a decision of the owner (D-13, card AZ-0117), not taken here.
 
 pub mod checker;
 pub mod contract;
