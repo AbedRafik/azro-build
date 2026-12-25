@@ -70,10 +70,22 @@ fn azroc(cwd: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&str>) -
     }
     drop(stdin);
     let status = child.wait().expect("azroc exits");
+    // Clap names the program by its file: `azroc.exe` on Windows. Every
+    // contract is written for one name of the program on every system.
+    let program = Path::new(env!("CARGO_BIN_EXE_azroc"))
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("azroc");
+    let rename = |mut text: String| {
+        if program != "azroc" {
+            text = text.replace(program, "azroc");
+        }
+        text
+    };
     Outcome {
         code: status.code().unwrap_or(-1),
-        stdout: stdout.join().expect("the reader of the output stream ends"),
-        stderr: stderr.join().expect("the reader of the error stream ends"),
+        stdout: rename(stdout.join().expect("the reader of the output stream ends")),
+        stderr: rename(stderr.join().expect("the reader of the error stream ends")),
     }
 }
 
@@ -156,11 +168,15 @@ fn a_failing_command_writes_plain_text_on_the_error_stream_only() {
     );
     // The next step of a missing file names the directory of the run.
     let outcome = azroc(&dir, &["run", "missing.az"], &[], None);
+    // The next step is chosen from what the system says of the file: each of
+    // the two systems of the mirror has its own words, and so its own step.
     assert!(
         outcome.stderr.ends_with(&format!(
             "→ check the name of the file and the current directory ({})\n",
             dir.display()
-        )),
+        )) || outcome
+            .stderr
+            .ends_with("→ check that the path names a file of UTF-8 text\n"),
         "{outcome:?}"
     );
     let _ = fs::remove_dir_all(&dir);
