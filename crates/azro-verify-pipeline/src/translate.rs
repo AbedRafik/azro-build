@@ -10,11 +10,20 @@
 //! with and without `else`, and `elif`; `return` with a value in a function
 //! that has an `ensures` clause; a call of a function by its name, with one
 //! argument per parameter when the function is in the file; the integer
-//! literals, `+`, `-`, `*`, `//`, `%`, the comparisons and the unary `-`.
+//! literals, `+`, `-`, `*`, `//`, `%`, the comparisons and the unary `-`;
+//! a slice of a `str` literal whose written bounds and step are integer
+//! literals, which is one `const.str` holding the bytes of the result (the
+//! semantics are those of the interpreter: the unit is the Unicode scalar
+//! value and no bound raises).
 //! Every other construct stops the translation: the caller receives its name
 //! and its span, and the function receives a stub whose obligations stay
 //! UNKNOWN. `/` is outside the fragment: it is the true division, whose
 //! result is not an integer.
+//!
+//! The `const.str` of a folded slice is a value outside the integer
+//! fragment: it moves as any value does, and an operation of the fragment
+//! that reads it decides nothing, so that no obligation which depends on it
+//! is proved.
 //!
 //! The statements that follow a `return` in the same list are dead code and
 //! are not translated. The last expression of the body of a function is its
@@ -238,8 +247,9 @@ pub fn describe_expr(expr: &Expr) -> String {
         }
         ExprKind::Attr { .. } => "a field access",
         ExprKind::Index { .. } => "an index",
-        // A slice allocates: it is outside the fragment of slice 0 and fails
-        // closed here, where the construct is named before the file is refused.
+        // A slice allocates: outside the fragment of slice 0, except a slice of
+        // a `str` literal with literal bounds, which `Builder::expr` folds to
+        // one `const.str` before it can fail closed here.
         ExprKind::Slice { .. } => "a slice",
         // A range allocates a list: it is outside the fragment of slice 0 and
         // fails closed here, where the construct is named before the file is refused.
@@ -256,6 +266,104 @@ pub fn describe_expr(expr: &Expr) -> String {
         ExprKind::Int(_) => "an integer literal",
     }
     .to_owned()
+}
+
+/// The text of `expr` when it is a string literal.
+fn str_literal(expr: &Expr) -> Option<&str> {
+    match &expr.node {
+        ExprKind::Str(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// The value of `expr` when it is an integer literal, with the unary `-` of
+/// the source (`"héllo"[-3:]`) when the negated value fits.
+fn int_literal(expr: &Expr) -> Option<i64> {
+    match &expr.node {
+        ExprKind::Int(value) => Some(*value),
+        ExprKind::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+        } => match &operand.node {
+            ExprKind::Int(value) => value.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The first index and the exclusive stop of a slice of `n` elements for a
+/// step that is not 0, as the interpreter computes them (`slice_bounds`,
+/// interp:777-795): an omitted start is 0 or `n - 1`, an omitted end is `n`
+/// or `-1`; a negative bound counts from the end, then is clamped to `0..=n`
+/// for a positive step and to `-1..=n - 1` for a negative one. No bound
+/// raises.
+fn slice_bounds(n: i64, start: Option<i64>, end: Option<i64>, step: i64) -> (i64, i64) {
+    let (low, high) = if step > 0 { (0, n) } else { (-1, n - 1) };
+    let clamp = |bound: i64| {
+        // No overflow: `bound` is negative and `n` is a length.
+        let bound = if bound < 0 { bound + n } else { bound };
+        bound.clamp(low, high)
+    };
+    let first = match start {
+        Some(bound) => clamp(bound),
+        None if step > 0 => 0,
+        None => n - 1,
+    };
+    let stop = match end {
+        Some(bound) => clamp(bound),
+        None if step > 0 => n,
+        None => -1,
+    };
+    (first, stop)
+}
+
+/// Folds `object[start:end:step]` to the bytes of its result when `object`
+/// is a `str` literal and the written bounds and the step are integer
+/// literals: the unit is the Unicode scalar value. `None` when the
+/// interpreter raises, which for such a slice is a step of 0 (`value error:
+/// slice step cannot be zero`), and when the operand, a bound or the step is
+/// not a literal: the slice then stays outside the fragment. The walk is
+/// that of the string branch of `do_slice` (interp:2968-3024): `object[i]`,
+/// `object[i + step]`, ... while `i` has not passed the stop, and it ends
+/// when `i + step` overflows. The loop runs at most once per scalar value of
+/// the literal.
+fn fold_str_slice(
+    object: &Expr,
+    start: Option<&Expr>,
+    end: Option<&Expr>,
+    step: Option<&Expr>,
+) -> Option<String> {
+    let text = str_literal(object)?;
+    let step = match step {
+        Some(bound) => int_literal(bound)?,
+        None => 1,
+    };
+    if step == 0 {
+        return None;
+    }
+    let start = match start {
+        Some(bound) => Some(int_literal(bound)?),
+        None => None,
+    };
+    let end = match end {
+        Some(bound) => Some(int_literal(bound)?),
+        None => None,
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let (first, stop) = slice_bounds(chars.len() as i64, start, end, step);
+    let mut text = String::new();
+    let mut next = Some(first);
+    while let Some(i) = next {
+        if (step > 0 && i >= stop) || (step < 0 && i <= stop) {
+            break;
+        }
+        // An index the walk yields is in `0..n`: below the stop (at most
+        // `n`) for a positive step, above it (at least `-1`) otherwise.
+        text.push(chars[i as usize]);
+        next = i.checked_add(step);
+    }
+    Some(text)
 }
 
 fn binary_op(op: BinOp) -> Option<BinaryOp> {
@@ -797,6 +905,21 @@ impl<'a> Builder<'a> {
                 self.binary(*op, lhs, rhs, span)
             }
             ExprKind::Call { .. } => self.call(expr, script),
+            ExprKind::Slice {
+                object,
+                start,
+                end,
+                step,
+            } => {
+                // A slice of a `str` literal with literal bounds cannot fail
+                // and costs one `const.str` (LANGUAGE_TRANSFORM, section 3);
+                // every other slice allocates and stays outside the fragment
+                // of slice 0, with the refusal of today.
+                match fold_str_slice(object, start.as_deref(), end.as_deref(), step.as_deref()) {
+                    Some(text) => Ok(self.compute("k", Op::ConstStr(text), span)),
+                    None => Err(Outside::new(&describe_expr(expr), span)),
+                }
+            }
             _ => Err(Outside::new(&describe_expr(expr), span)),
         }
     }
@@ -996,4 +1119,121 @@ fn ownership_body(name: &str, script: &Script, end: Position) -> Body {
     let locals = RefCell::new(HashMap::new());
     replay(&mut builder, &locals, &script.events);
     builder.finish(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `fn f(x: int) -> int:\n    return <expr>\n`: `x` is a name a bound can
+    /// name.
+    fn source(expr: &str) -> String {
+        format!("fn f(x: int) -> int:\n    return {expr}\n")
+    }
+
+    /// The text the fold gives to the slice that the one function of `source`
+    /// returns.
+    fn folded(source: &str) -> Option<String> {
+        let module = azro_parser::parse(source).expect("the source parses");
+        let def = &module.functions()[0].def;
+        let Some(stmt) = def.body.first() else {
+            panic!("the body of the function is one statement: {source}");
+        };
+        let StmtKind::Return(Some(expr)) = &stmt.node else {
+            panic!("the statement is a `return` with a value: {source}");
+        };
+        let ExprKind::Slice {
+            object,
+            start,
+            end,
+            step,
+        } = &expr.node
+        else {
+            panic!("the value returned is a slice: {source}");
+        };
+        fold_str_slice(object, start.as_deref(), end.as_deref(), step.as_deref())
+    }
+
+    #[test]
+    fn a_slice_of_a_str_literal_follows_the_interpreter() {
+        // The three first cases are the corpus case `slice_string` of the
+        // interpreter (its recorded output); the unit is the scalar value.
+        let cases = [
+            ("\"héllo\"[1:3]", Some("él")),
+            ("\"héllo\"[-3:]", Some("llo")),
+            ("\"héllo\"[::-1]", Some("olléh")),
+            ("\"\"[1:]", Some("")),
+            ("\"héllo\"[:]", Some("héllo")),
+            ("\"héllo\"[::2]", Some("hlo")),
+            ("\"héllo\"[4:1:-1]", Some("oll")),
+            ("\"héllo\"[3:1]", Some("")),
+            ("\"héllo\"[10:20]", Some("")),
+            ("\"a😀b\"[::-1]", Some("b😀a")),
+        ];
+        for (expr, expected) in cases {
+            assert_eq!(folded(&source(expr)), expected.map(str::to_owned), "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_slice_the_interpreter_refuses_is_not_folded() {
+        // A step of 0 raises `value error: slice step cannot be zero`.
+        for expr in ["\"héllo\"[::0]", "\"héllo\"[1:3:0]"] {
+            assert_eq!(folded(&source(expr)), None, "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_slice_that_is_not_all_literal_is_not_folded() {
+        for expr in [
+            "\"héllo\"[x:3]",
+            "\"héllo\"[1:x]",
+            "\"héllo\"[::x]",
+            "\"héllo\"[1 + 1:3]",
+            "\"héllo\"[x * 2:]",
+            "\"héllo\"[true:2]",
+            "\"héllo\"[1.0:2]",
+            "x[1:2]",
+            "[1, 2][0:1]",
+            "5[0:1]",
+            "(\"a\" + \"b\")[0:1]",
+        ] {
+            assert_eq!(folded(&source(expr)), None, "{expr}");
+        }
+    }
+
+    #[test]
+    fn the_walk_stops_when_the_next_index_overflows() {
+        // `1 + step` does not fit in the 64-bit signed integer: the walk
+        // gives the index 1 and stops.
+        let source = source("\"héllo\"[1:3:9223372036854775807]");
+        assert_eq!(folded(&source), Some("é".to_owned()));
+    }
+
+    #[test]
+    fn a_negation_that_does_not_fit_is_not_a_literal() {
+        let span = Span::new(0, 0);
+        let text = Expr::new(ExprKind::Str("abc".to_owned()), span);
+        let negated = |value| {
+            Expr::new(
+                ExprKind::UnaryOp {
+                    op: UnaryOp::Neg,
+                    operand: Box::new(Expr::new(ExprKind::Int(value), span)),
+                },
+                span,
+            )
+        };
+        // The negation that fits is the literal: the string is reversed.
+        assert_eq!(
+            fold_str_slice(&text, None, None, Some(&negated(1))),
+            Some("cba".to_owned())
+        );
+        // `-(-9223372036854775808)` does not fit: the step is not a literal,
+        // and the slice is not folded.
+        assert_eq!(int_literal(&negated(i64::MIN)), None);
+        assert_eq!(
+            fold_str_slice(&text, None, None, Some(&negated(i64::MIN))),
+            None
+        );
+    }
 }

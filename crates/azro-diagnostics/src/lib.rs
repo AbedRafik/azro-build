@@ -181,6 +181,57 @@ pub enum AzroError {
     Runtime(#[from] RuntimeError),
 }
 
+/// The source line of `loc` and a second line of spaces with a caret under
+/// the span of `len` characters that starts there; nothing else, no style.
+///
+/// A tab of the line is written as spaces up to the next column that is a
+/// multiple of 8, on both lines, so that the caret stays under its
+/// character whatever the width of a tab on the terminal. Other control
+/// characters are not written. A column past the end of its line puts the
+/// caret after the last character, at least one; a line past the end of the
+/// source returns an empty string.
+pub fn source_excerpt(src: &str, loc: Location, len: usize) -> String {
+    const TAB_WIDTH: usize = 8;
+    let Some(line) = src.lines().nth(loc.line.saturating_sub(1)) else {
+        return String::new();
+    };
+    let column = loc.column.saturating_sub(1);
+    let end = column.saturating_add(len.max(1));
+    let mut shown = String::with_capacity(line.len());
+    // The column of `shown` as the terminal counts it, where the carets
+    // start and where they end.
+    let mut width = 0;
+    let mut caret = None;
+    let mut caret_end = None;
+    for (index, character) in line.chars().enumerate() {
+        if index >= column && caret.is_none() {
+            caret = Some(width);
+        }
+        if index >= end && caret_end.is_none() {
+            caret_end = Some(width);
+        }
+        match character {
+            '\t' => {
+                let spaces = TAB_WIDTH - width % TAB_WIDTH;
+                shown.push_str(&" ".repeat(spaces));
+                width += spaces;
+            }
+            character if character.is_control() => {}
+            character => {
+                shown.push(character);
+                width += 1;
+            }
+        }
+    }
+    let caret = caret.unwrap_or(width);
+    let caret_end = caret_end.unwrap_or(width).max(caret + 1);
+    format!(
+        "{shown}\n{}{}",
+        " ".repeat(caret),
+        "^".repeat(caret_end - caret)
+    )
+}
+
 #[cfg(test)]
 mod location_tests {
     use super::{Location, offset_to_location};

@@ -88,6 +88,7 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
             optimization: Optimization::Default,
             out_dir: out_dir.clone(),
             stem: name.to_owned(),
+            target_triple: None,
         };
         let compiled = match compile_slice(&fixture, &options) {
             Ok(compiled) => compiled,

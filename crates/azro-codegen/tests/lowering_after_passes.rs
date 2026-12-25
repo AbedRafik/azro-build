@@ -61,6 +61,7 @@ fn compile(module: Module) -> CompiledSlice {
         optimization: Optimization::Default,
         out_dir: out_dir.clone(),
         stem: "after".to_owned(),
+        target_triple: None,
     };
     let compiled = compile_slice(&module, &options)
         .unwrap_or_else(|error| panic!("module {} does not compile: {error:?}", module.name));

@@ -22,7 +22,7 @@ pub const SMOKE_CONSTANT: i32 = 42;
 pub struct SmokeModule {
     /// The textual LLVM IR file `<out_dir>/azro_smoke.ll`.
     pub ir_path: PathBuf,
-    /// The native object file `<out_dir>/azro_smoke.o` (`.obj` on Windows).
+    /// The object file of the target, `<out_dir>/azro_smoke.o` (`.obj` on Windows).
     pub object_path: PathBuf,
 }
 
@@ -69,26 +69,40 @@ impl std::error::Error for SmokeError {}
 /// `out_dir` (created if missing): the textual IR `<out_dir>/azro_smoke.ll`
 /// and the object file `<out_dir>/azro_smoke.o` (`.obj` on Windows).
 ///
+/// The target of the object is the one of
+/// [`CompileOptions::target_triple`](crate::CompileOptions::target_triple),
+/// the only member of `options` that is read: the option exists for any
+/// triple, and absent, the default, the target is the host. A triple LLVM
+/// cannot serve is a [`SmokeError::Emit`] that names the triple. Which
+/// targets, or pairs of a target with a platform, are supported is not
+/// declared here.
+///
 /// The module has one external function, `i32 @azro_smoke_answer()`, whose
 /// only instruction returns [`SMOKE_CONSTANT`].
 ///
 /// With the `llvm23-1` feature off nothing is written and the result is
 /// [`SmokeError::LlvmNotCompiledIn`].
-pub fn emit_smoke_module(out_dir: impl AsRef<Path>) -> Result<SmokeModule, SmokeError> {
+pub fn emit_smoke_module(
+    out_dir: impl AsRef<Path>,
+    options: &crate::CompileOptions,
+) -> Result<SmokeModule, SmokeError> {
     #[cfg(feature = "llvm23-1")]
     {
-        emit_smoke_module_llvm(out_dir)
+        emit_smoke_module_llvm(out_dir, options.target_triple.as_deref())
     }
     #[cfg(not(feature = "llvm23-1"))]
     {
-        let _ = out_dir;
+        let _ = (out_dir, options);
         Err(SmokeError::LlvmNotCompiledIn)
     }
 }
 
 /// LLVM implementation of [`emit_smoke_module`].
 #[cfg(feature = "llvm23-1")]
-fn emit_smoke_module_llvm(out_dir: impl AsRef<Path>) -> Result<SmokeModule, SmokeError> {
+fn emit_smoke_module_llvm(
+    out_dir: impl AsRef<Path>,
+    target_triple: Option<&str>,
+) -> Result<SmokeModule, SmokeError> {
     use inkwell::OptimizationLevel;
     use inkwell::context::Context;
     use inkwell::targets::{
@@ -120,8 +134,17 @@ fn emit_smoke_module_llvm(out_dir: impl AsRef<Path>) -> Result<SmokeModule, Smok
         .verify()
         .map_err(|message| SmokeError::Verify(message.to_string()))?;
 
-    Target::initialize_native(&InitializationConfig::default()).map_err(SmokeError::Emit)?;
-    let triple = TargetMachine::get_default_triple();
+    let triple = match target_triple {
+        Some(triple) => {
+            Target::initialize_all(&InitializationConfig::default());
+            inkwell::targets::TargetTriple::create(triple)
+        }
+        None => {
+            Target::initialize_native(&InitializationConfig::default())
+                .map_err(SmokeError::Emit)?;
+            TargetMachine::get_default_triple()
+        }
+    };
     let target =
         Target::from_triple(&triple).map_err(|message| SmokeError::Emit(message.to_string()))?;
     let target_machine = target
@@ -163,8 +186,15 @@ mod stub_tests {
         let out_dir =
             std::env::temp_dir().join(format!("azro-codegen-stub-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out_dir);
+        let options = crate::CompileOptions {
+            optimization: crate::Optimization::None,
+            out_dir: out_dir.clone(),
+            stem: "smoke".to_owned(),
+            target_triple: None,
+        };
 
-        let error = emit_smoke_module(&out_dir).expect_err("the stub must not emit a module");
+        let error =
+            emit_smoke_module(&out_dir, &options).expect_err("the stub must not emit a module");
 
         assert_eq!(error, SmokeError::LlvmNotCompiledIn);
         assert!(
@@ -197,8 +227,14 @@ mod llvm_tests {
         let out_dir =
             std::env::temp_dir().join(format!("azro-codegen-smoke-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out_dir);
+        let options = crate::CompileOptions {
+            optimization: crate::Optimization::None,
+            out_dir: out_dir.clone(),
+            stem: "smoke".to_owned(),
+            target_triple: None,
+        };
 
-        let smoke = emit_smoke_module(&out_dir).expect("the smoke module to be emitted");
+        let smoke = emit_smoke_module(&out_dir, &options).expect("the smoke module to be emitted");
 
         assert_eq!(smoke.ir_path, out_dir.join("azro_smoke.ll"));
         let object_name = if cfg!(windows) {

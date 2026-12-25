@@ -36,6 +36,7 @@ fn options(tag: &str, optimization: Optimization) -> CompileOptions {
         optimization,
         out_dir: std::env::temp_dir().join(format!("azro-codegen-{tag}-{}", std::process::id())),
         stem: tag.to_owned(),
+        target_triple: None,
     }
 }
 

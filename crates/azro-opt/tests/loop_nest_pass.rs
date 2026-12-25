@@ -772,11 +772,15 @@ fn witness_of(claims: Vec<Json>) -> Json {
     ])
 }
 
+/// The target of the tests: the fixture of the unit tests of the crate,
+/// the triple with its data layout.
+#[path = "../src/test_support/target.rs"]
+mod target;
+
 fn context() -> Context {
     Context::new(
-        "x86_64-unknown-linux-gnu".to_owned(),
-        "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
-            .to_owned(),
+        target::TARGET.triple.to_owned(),
+        target::TARGET.data_layout.to_owned(),
         "none".to_owned(),
         "azro_abi_version_1".to_owned(),
         "azro-object-model/1".to_owned(),

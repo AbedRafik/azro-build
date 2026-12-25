@@ -324,9 +324,8 @@ mod tests {
 
     fn context() -> Context {
         Context::new(
-            "x86_64-unknown-linux-gnu".to_owned(),
-            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
-                .to_owned(),
+            test_support::target::TARGET.triple.to_owned(),
+            test_support::target::TARGET.data_layout.to_owned(),
             "none".to_owned(),
             "azro_abi_version_1".to_owned(),
             "azro-object-model/1".to_owned(),

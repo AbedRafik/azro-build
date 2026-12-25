@@ -146,6 +146,12 @@ pub struct DriverOptions {
     pub runtime_staticlib: Option<PathBuf>,
     /// The transactions of the Verified Optimization Layer, in order.
     pub passes: Vec<Box<dyn Pass>>,
+    /// The LLVM target triple of the target of the object; absent, the
+    /// default, the target is the host. It is handed to
+    /// [`CompileOptions::target_triple`](crate::CompileOptions::target_triple),
+    /// and the context of the transactions carries the triple and the data
+    /// layout of the same target.
+    pub target_triple: Option<String>,
 }
 
 /// The options print the identifiers of their transactions, never the
@@ -165,12 +171,14 @@ impl std::fmt::Debug for DriverOptions {
                     .map(|pass| pass.contract().id().to_owned())
                     .collect::<Vec<String>>(),
             )
+            .field("target_triple", &self.target_triple)
             .finish()
     }
 }
 
 impl DriverOptions {
     /// The default driver: the default LLVM pipeline and `azro.const-fold`.
+    /// The target is the host.
     pub fn new(out_dir: impl Into<PathBuf>, stem: impl Into<String>) -> Self {
         Self {
             optimization: Optimization::Default,
@@ -178,6 +186,7 @@ impl DriverOptions {
             stem: stem.into(),
             runtime_staticlib: None,
             passes: vec![Box::new(ConstFold::new())],
+            target_triple: None,
         }
     }
 
@@ -249,8 +258,8 @@ fn verified_optimizations(
     if options.passes.is_empty() {
         return Ok((input.clone(), "no transaction registered".to_owned()));
     }
-    let (triple, data_layout) =
-        native_target().map_err(|error| format!("the target of the context: {error:?}"))?;
+    let (triple, data_layout) = native_target(options.target_triple.as_deref())
+        .map_err(|error| format!("the target of the context: {error:?}"))?;
     let context = Context::new(
         triple,
         data_layout,
@@ -378,6 +387,7 @@ pub fn drive(
         optimization: options.optimization,
         out_dir: options.out_dir.clone(),
         stem: options.stem.clone(),
+        target_triple: options.target_triple.clone(),
     };
     let mut observed: Vec<PhaseRecord> = Vec::new();
     let mut last = Instant::now();

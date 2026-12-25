@@ -24,17 +24,29 @@ use crate::{
 /// the new pass manager.
 pub const DEFAULT_PIPELINE: &str = "default<O2>";
 
-/// Prepares the target: the native target, its triple, a portable target
-/// machine of the requested code-generation level, and the module carrying
-/// the triple and the data layout.
+/// Prepares the target of `target_triple`: the native target when it is
+/// absent, else the target the triple names, every target of LLVM being
+/// initialised then (the native one alone may not be the target asked for).
+/// Returns a portable target machine of the requested code-generation level,
+/// and sets on the module the triple and the data layout. A triple LLVM
+/// cannot serve is a [`CodegenError::Emit`] that names the triple.
 pub(crate) fn target_machine(
     module: &inkwell::module::Module<'_>,
     level: OptimizationLevel,
+    target_triple: Option<&str>,
 ) -> Result<TargetMachine, CodegenError> {
-    Target::initialize_native(&InitializationConfig::default()).map_err(|message| {
-        CodegenError::Emit(format!("initialising the native target: {message}"))
-    })?;
-    let triple = TargetMachine::get_default_triple();
+    let triple = match target_triple {
+        Some(triple) => {
+            Target::initialize_all(&InitializationConfig::default());
+            inkwell::targets::TargetTriple::create(triple)
+        }
+        None => {
+            Target::initialize_native(&InitializationConfig::default()).map_err(|message| {
+                CodegenError::Emit(format!("initialising the native target: {message}"))
+            })?;
+            TargetMachine::get_default_triple()
+        }
+    };
     let target = Target::from_triple(&triple).map_err(|message| {
         CodegenError::Emit(format!("the triple {triple}: {}", message.to_string()))
     })?;
@@ -60,12 +72,13 @@ fn verify(module: &inkwell::module::Module<'_>, stage: Stage) -> Result<(), Code
     })
 }
 
-/// The native target of the build: its triple and its data layout, read
-/// from a probe module the target machine of [`target_machine`] prepared.
-pub(crate) fn native_target() -> Result<(String, String), CodegenError> {
+/// The target of `target_triple`: its triple and its data layout, the
+/// native target when it is absent, read from a probe module the target
+/// machine of [`target_machine`] prepared.
+pub(crate) fn native_target(target_triple: Option<&str>) -> Result<(String, String), CodegenError> {
     let context = inkwell::context::Context::create();
     let probe = context.create_module("azro_target_probe");
-    let machine = target_machine(&probe, OptimizationLevel::None)?;
+    let machine = target_machine(&probe, OptimizationLevel::None, target_triple)?;
     drop(machine);
     let text = probe.print_to_string().to_string();
     let member = |name: &str| -> Option<String> {
@@ -117,7 +130,7 @@ pub fn compile_slice_observed(
         Optimization::Default => OptimizationLevel::Default,
         Optimization::None => OptimizationLevel::None,
     };
-    let machine = target_machine(&module, level)?;
+    let machine = target_machine(&module, level, options.target_triple.as_deref())?;
     observer("lowered", &module.print_to_string().to_string());
     // Structural verification before anything is optimised or emitted.
     verify(&module, Stage::BeforeOptimization)?;

@@ -106,6 +106,13 @@ pub struct CompileOptions {
     pub out_dir: PathBuf,
     /// The base name of the files, ASCII letters, digits, `_` and `-` only.
     pub stem: String,
+    /// The LLVM target triple of the target of the object. The option
+    /// exists for any triple; absent, the default, the target is the host.
+    /// The triple and the data layout of the lowered module come from it,
+    /// and a triple LLVM cannot serve is a [`CodegenError::Emit`] that
+    /// names it. Which targets, or pairs of a target with a platform, are
+    /// supported is not declared here.
+    pub target_triple: Option<String>,
 }
 
 /// The artifacts of one compilation.
@@ -115,7 +122,7 @@ pub struct CompiledSlice {
     pub ir_before_path: PathBuf,
     /// The textual IR after the pipeline, `<out_dir>/<stem>.after.ll`.
     pub ir_after_path: PathBuf,
-    /// The native object, `<out_dir>/<stem>.o` (`.obj` on Windows).
+    /// The object of the target, `<out_dir>/<stem>.o` (`.obj` on Windows).
     pub object_path: PathBuf,
     /// The IR before the pipeline.
     pub ir_before: String,
@@ -227,6 +234,7 @@ mod stub_tests {
             optimization: Optimization::Default,
             out_dir: PathBuf::from("/nonexistent/azro-stub"),
             stem: "stub".to_owned(),
+            target_triple: None,
         };
         let error = compile_slice(&module, &options).expect_err("the stub must not compile");
         assert_eq!(error, CodegenError::LlvmNotCompiledIn);
