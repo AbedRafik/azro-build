@@ -15,6 +15,18 @@
 //! literals, which is one `const.str` holding the bytes of the result (the
 //! semantics are those of the interpreter: the unit is the Unicode scalar
 //! value and no bound raises).
+//! `? expr` and a call of `print` whose name no parameter, no local and no
+//! function of the file binds are the print service of the ABI (T27, step 6
+//! of `TYPE_MODEL.md`; the lowering rule under R3 of `RUNTIME_ABI.md`). The
+//! Typed IR has an instruction for it and no function (`TYPED_IR.md`, 4.10):
+//! the translation emits `box %v -> dynamic`, then `print`, at the `?` (or
+//! `print`) token, and the function receives the `err` block that a raising
+//! instruction requires. The value printed is a value of the fragment or a
+//! literal of one of the five kinds of the slice (`int`, `float`, `bool`,
+//! `str` and the null value). A call without an argument, with several or
+//! with a keyword argument is outside the fragment: the instruction prints
+//! one value. The value of `print(...)` is `none`, as the interpreter gives
+//! (PRN-1).
 //! Every other construct stops the translation: the caller receives its name
 //! and its span, and the function receives a stub whose obligations stay
 //! UNKNOWN. `/` is outside the fragment: it is the true division, whose
@@ -57,6 +69,37 @@ use azro_ownership::{Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Posi
 
 use crate::Outside;
 use crate::lines::Lines;
+
+/// The one built-in of the slice, the print service of the ABI (TYPE_MODEL,
+/// T27 step 6): an instruction of the Typed IR, never a function of a module.
+const PRINT: &str = "print";
+
+/// Whether an instruction raises (`TYPED_IR.md`, common rule 2 of section 4):
+/// its error edge goes to the `err` block of its function. These are the
+/// raising instructions the fragment emits; the verifier counts the same.
+fn raises(op: &Op) -> bool {
+    match op {
+        Op::Call { .. } | Op::Print { .. } => true,
+        Op::Binary { op, .. } => matches!(
+            op,
+            BinaryOp::IShl | BinaryOp::IShr | BinaryOp::IFloorDiv | BinaryOp::IMod
+        ),
+        _ => false,
+    }
+}
+
+/// The constant of a literal the print service accepts and the fragment
+/// does not: a `float`, a `bool`, a `str` and the null value. An integer
+/// literal and every expression of the fragment go through `Builder::expr`.
+fn print_literal(expr: &Expr) -> Option<Op> {
+    match &expr.node {
+        ExprKind::Float(value) => Some(Op::ConstFloat(*value)),
+        ExprKind::Bool(value) => Some(Op::ConstBool(*value)),
+        ExprKind::Str(text) => Some(Op::ConstStr(text.clone())),
+        ExprKind::None => Some(Op::ConstNone),
+        _ => None,
+    }
+}
 
 /// A function of the fragment: its Typed IR and its ownership facts.
 pub struct Translated {
@@ -197,6 +240,8 @@ pub fn translate_function(
     function.result = function_result(def, &returned, returned_none, falls_off);
     if function.result != Type::None {
         return_none(&mut function);
+    } else {
+        return_bare(&mut function);
     }
     let ownership = ownership_body(&def.name, &script, lines.position(span.end));
     Ok(Translated {
@@ -215,7 +260,8 @@ pub fn translate_function(
 /// `none`; it makes the result `dynamic` in a function that returns a value
 /// on another path. A function that declares a result and returns no value
 /// is `dynamic` as well: its signature and its paths disagree. A function
-/// that declares no result and returns no value is `none`.
+/// that declares no result and returns no value, or the null value on every
+/// path, is `none`.
 fn function_result(def: &FnDef, returned: &[Type], returned_none: bool, falls_off: bool) -> Type {
     let Some(first) = returned.iter().find(|ty| **ty != Type::None).cloned() else {
         return if def.return_ty.is_some() {
@@ -254,6 +300,33 @@ fn return_none(function: &mut Function) {
             unreachable!("the block ends with `ret` without a value");
         };
         *value = Some(none);
+    }
+}
+
+/// In a function whose result is `none`, a block which returns the null
+/// value (`return print(x)`, PRN-1) ends with `ret` alone: the null value is
+/// the one such a function returns, and the verifier refuses a `ret` with a
+/// value in it (V7). The `const.none` the block computed last for that
+/// value, which nothing reads any more, goes with it.
+fn return_bare(function: &mut Function) {
+    for block in &mut function.blocks {
+        let Terminator::Ret {
+            value: Some(value), ..
+        } = &block.term
+        else {
+            continue;
+        };
+        let computed_last = block
+            .instrs
+            .last()
+            .is_some_and(|instr| instr.op == Op::ConstNone && instr.result.as_ref() == Some(value));
+        if computed_last {
+            block.instrs.pop();
+        }
+        let Terminator::Ret { value, .. } = &mut block.term else {
+            unreachable!("the block ends with `ret` and a value");
+        };
+        *value = None;
     }
 }
 
@@ -457,6 +530,8 @@ fn binary_op(op: BinOp) -> Option<BinaryOp> {
 fn value_type(op: &Op) -> Type {
     match op {
         Op::ConstInt(_) => Type::Int,
+        Op::ConstFloat(_) => Type::Float,
+        Op::ConstBool(_) => Type::Bool,
         Op::ConstStr(_) => Type::Str,
         Op::ConstNone => Type::None,
         Op::Unary { .. } => Type::Int,
@@ -513,6 +588,9 @@ struct Builder<'a> {
     result_required: bool,
     /// The functions of the file and their number of parameters.
     callees: Vec<(String, usize)>,
+    /// Whether a raising instruction was emitted: the function then has an
+    /// `err` block.
+    raising: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -553,11 +631,17 @@ impl<'a> Builder<'a> {
                 .iter()
                 .any(|clause| matches!(clause.kind, ContractKind::Ensures)),
             callees: callees.to_vec(),
+            raising: false,
         }
     }
 
     fn is_parameter(&self, name: &str) -> bool {
         self.parameters.iter().any(|param| param == name)
+    }
+
+    /// Whether a function of the file is named `name`.
+    fn is_function_of_file(&self, name: &str) -> bool {
+        self.callees.iter().any(|(callee, _)| callee == name)
     }
 
     fn fresh_name(&mut self, prefix: &str) -> String {
@@ -583,10 +667,11 @@ impl<'a> Builder<'a> {
         self.dead = false;
     }
 
-    fn emit(&mut self, result: Option<ValueId>, op: Op, span: Span) {
+    fn emit(&mut self, result: Option<ValueId>, ty: Option<Type>, op: Op, span: Span) {
+        self.raising |= raises(&op);
         self.current.instrs.push(Instruction {
             result,
-            ty: None,
+            ty,
             op,
             loc: self.lines.loc(span.start),
         });
@@ -595,8 +680,24 @@ impl<'a> Builder<'a> {
     fn compute(&mut self, prefix: &str, op: Op, span: Span) -> ValueId {
         let value = self.fresh_value(prefix);
         self.types.insert(value.clone(), value_type(&op));
-        self.emit(Some(value.clone()), op, span);
+        self.emit(Some(value.clone()), None, op, span);
         value
+    }
+
+    /// `%b = box %v -> dynamic`: the box of a value which is not one. The
+    /// written result type selects the lowering (R1).
+    fn boxed(&mut self, value: &ValueId, span: Span) -> ValueId {
+        let boxed = self.fresh_value("t");
+        self.types.insert(boxed.clone(), Type::Dynamic);
+        self.emit(
+            Some(boxed.clone()),
+            Some(Type::Dynamic),
+            Op::Box {
+                operand: value.clone(),
+            },
+            span,
+        );
+        boxed
     }
 
     /// The type of `value`: the one its operation gave it, and `dynamic`
@@ -659,8 +760,18 @@ impl<'a> Builder<'a> {
     /// Ends the function. The open block is the one `terminate` left after
     /// the last `return`: no edge reaches it and it holds nothing, so it is
     /// left out; a `ret` there would return no value in a function that
-    /// returns one. The caller sets the result type.
-    fn finish(self, def: &FnDef, params: Vec<Param>) -> Function {
+    /// returns one. A function with a raising instruction has one `err`
+    /// block, which holds `ret_err` alone (`TYPED_IR.md`, section 5 and V6).
+    /// The caller sets the result type.
+    fn finish(mut self, def: &FnDef, params: Vec<Param>) -> Function {
+        if self.raising {
+            self.blocks.push(Block {
+                label: Label::new("err".to_owned()),
+                params: Vec::new(),
+                instrs: Vec::new(),
+                term: Terminator::RetErr,
+            });
+        }
         Function {
             name: FnName::new(def.name.clone()),
             params,
@@ -692,7 +803,13 @@ impl<'a> Builder<'a> {
                 // The parser turns the implicit return into a `return`; a bare
                 // expression that remains is evaluated and its value dropped.
                 StmtKind::Expr(expr) => {
-                    self.expr(expr, script)?;
+                    // The print service whose value is dropped is the
+                    // statement of the listings: the instruction alone.
+                    if let Some(args) = self.print_call(expr) {
+                        self.print(expr, args, script)?;
+                    } else {
+                        self.expr(expr, script)?;
+                    }
                 }
                 _ => self.stmt(stmt, script)?,
             }
@@ -957,6 +1074,11 @@ impl<'a> Builder<'a> {
                 expr.span,
             ));
         }
+        if let Some(args) = self.print_call(expr) {
+            // The value of `print(...)` is the null value (PRN-1).
+            self.print(expr, args, script)?;
+            return Ok(self.compute("k", Op::ConstNone, expr.span));
+        }
         // A function of another file, or no function at all, stays in the
         // model as a call to an unknown callee: the analysis answers UNKNOWN.
         match self.callees.iter().find(|(callee, _)| callee == name) {
@@ -985,6 +1107,60 @@ impl<'a> Builder<'a> {
             },
             expr.span,
         ))
+    }
+
+    /// The arguments of `expr` when it is a call of the built-in `print`
+    /// (T27, step 6): the callee is the name, no keyword argument is given,
+    /// and no parameter or local of the function and no function of the file
+    /// binds the name. Such a call is the print service; a call that a
+    /// binding of the name precedes is a call of that binding, which the
+    /// fragment decides elsewhere.
+    fn print_call<'e>(&self, expr: &'e Expr) -> Option<&'e [Expr]> {
+        let ExprKind::Call {
+            callee,
+            args,
+            kwargs,
+        } = &expr.node
+        else {
+            return None;
+        };
+        let ExprKind::Name(name) = &callee.node else {
+            return None;
+        };
+        (kwargs.is_empty()
+            && name == PRINT
+            && !self.env.contains_key(name)
+            && !self.is_function_of_file(name))
+        .then_some(args.as_slice())
+    }
+
+    /// Emits the print service for the call `expr` of `print` with `args`
+    /// (`TYPED_IR.md`, 4.10): the value of the one argument, boxed unless it
+    /// is a box already (a `dynamic` value, TYPE_MODEL section 12, step 8),
+    /// then `print`, which defines no value. The box carries the location of
+    /// the expression boxed and the instruction the `?` (or `print`) token
+    /// (`TYPED_IR.md`, 4.13).
+    fn print(&mut self, expr: &Expr, args: &[Expr], script: &mut Script) -> Result<(), Outside> {
+        let [arg] = args else {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{PRINT}` with {} arguments, where the Typed IR prints one value per instruction",
+                    args.len()
+                ),
+                expr.span,
+            ));
+        };
+        let value = match print_literal(arg) {
+            Some(op) => self.compute("k", op, arg.span),
+            None => self.expr(arg, script)?,
+        };
+        let boxed = if self.type_of(&value) == Type::Dynamic {
+            value
+        } else {
+            self.boxed(&value, arg.span)
+        };
+        self.emit(None, None, Op::Print { operand: boxed }, expr.span);
+        Ok(())
     }
 
     fn expr(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {

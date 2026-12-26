@@ -29,7 +29,8 @@ mod update;
 
 pub use integrity::{
     INSTALL_RECORD_FILE, InstallRecord, IntegrityError, MAX_INSTALL_RECORD_BYTES, Sha256, Verified,
-    content_digest, install_cloned_package_in, sha256_hex, verify_installed, verify_installed_in,
+    content_digest, install_cloned_package_in, package_path_bytes, sha256_hex, verify_installed,
+    verify_installed_in,
 };
 pub use update::{
     Recovery, RecoveryAction, UPDATE_JOURNAL_FILE, UpdateJournal, UpdateState, abort_update,
@@ -912,19 +913,13 @@ mod package_source_sanitizer_tests {
     }
 }
 
-pub fn install_from_git(repo_url: &str, pkg_name: &str) -> Result<String, String> {
-    // Validate package name to prevent path traversal
-    validate_pkg_name(pkg_name)?;
-
-    // Clone by passing arguments directly (never through a shell). Only
-    // HTTPS remotes are accepted; reject malformed authorities and controls.
+/// Check that `repo_url` is an address over HTTPS a package can be cloned
+/// from: an authority without user information, and no query string nor
+/// fragment, which are not part of a stable Git remote.
+fn validate_https_source(repo_url: &str) -> Result<(), String> {
     if !repo_url.starts_with("https://") || repo_url.chars().any(|ch| ch.is_control()) {
         return Err("repository URL must use HTTPS".into());
     }
-    // Query strings and fragments are not part of a stable Git remote. They
-    // are also a common place for access tokens; the sanitized .azro-source
-    // cannot preserve them for later updates, so reject them instead of
-    // silently storing a different URL.
     if repo_url.contains(['?', '#']) {
         return Err("repository URL must not contain a query string or fragment".into());
     }
@@ -941,17 +936,52 @@ pub fn install_from_git(repo_url: &str, pkg_name: &str) -> Result<String, String
     {
         return Err("repository URL has an invalid HTTPS authority".into());
     }
+    Ok(())
+}
 
-    let packages_root = packages_dir();
-    fs::create_dir_all(&packages_root)
-        .map_err(|error| format!("cannot create packages directory: {}", error))?;
-    // Recover the updates which were interrupted, and take the slot of the
-    // update of this package which is in progress, before the destination is
-    // inspected: the previous version of a package kept in a backup is put
-    // back here, not overwritten by the clone.
-    let transaction = update::prepare_install_slot(&packages_root, pkg_name)?;
-    let dest = safe_install_path(pkg_name)?;
+/// The local repository named by `source`: a directory of the file system,
+/// given by its absolute path (a relative path is read from the current
+/// directory of the process). An address over HTTPS is not a local
+/// repository; a source of another kind names one which cannot be read.
+fn local_repository(source: &str) -> Result<PathBuf, String> {
+    if source.chars().any(|ch| ch.is_control()) {
+        return Err("local repository holds a control character".into());
+    }
+    let path = Path::new(source);
+    // A relative path is read from the current directory of the process.
+    let (absolute, shown) = if path.is_absolute() {
+        (path.to_path_buf(), source.to_owned())
+    } else {
+        let current = std::env::current_dir()
+            .map_err(|error| format!("cannot read the current directory: {error}"))?;
+        (
+            current.join(path),
+            format!("{source} (in {})", current.display()),
+        )
+    };
+    match fs::metadata(&absolute) {
+        Ok(metadata) if metadata.is_dir() => Ok(absolute),
+        Ok(_) => Err(format!("local repository {shown} is not a directory")),
+        Err(error) => Err(format!("local repository {shown} cannot be read: {error}")),
+    }
+}
 
+/// Clone `repository` into the directory of the package `pkg_name` under the
+/// canonical `packages_root` and complete its installation (its commit, the
+/// digest of its content and the record of the installation); `source` is
+/// what the record names as the origin. The destination must be free.
+///
+/// The clone runs Git without the configuration of the user and of the
+/// system, without a prompt and without a hook: packages are installed as
+/// source, never executed during the clone. Nothing here reads or writes the
+/// journal of an update.
+fn clone_and_install(
+    packages_root: &Path,
+    repository: &str,
+    source: &str,
+    pkg_name: &str,
+) -> Result<String, String> {
+    let dest = packages_root.join(pkg_name);
     match fs::symlink_metadata(&dest) {
         Ok(_) => {
             return Err(format!(
@@ -961,13 +991,10 @@ pub fn install_from_git(repo_url: &str, pkg_name: &str) -> Result<String, String
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(format!("cannot inspect package destination: {}", error));
+            return Err(format!("cannot inspect package destination: {error}"));
         }
     }
 
-    // Suppress system/user Git configuration and interactive credential prompts.
-    // Disable template hooks and submodules: packages are installed as source,
-    // not executed during the clone step.
     let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let status = std::process::Command::new("git")
         .args([
@@ -978,7 +1005,7 @@ pub fn install_from_git(repo_url: &str, pkg_name: &str) -> Result<String, String
             "1",
             "--no-recurse-submodules",
             "--",
-            repo_url,
+            repository,
             &dest.to_string_lossy(),
         ])
         // Do not inherit caller-controlled Git state, local repository config,
@@ -1019,14 +1046,41 @@ pub fn install_from_git(repo_url: &str, pkg_name: &str) -> Result<String, String
         let _ = fs::remove_dir_all(&dest);
         return Err(format!(
             "git clone failed for {} (exit code {})",
-            sanitize_package_source_url(repo_url),
+            sanitize_package_source_url(repository),
             status.code().unwrap_or(-1)
         ));
     }
 
     // The clone is complete: its commit is read, its content digested, its
     // Git metadata removed and the record of the installation written.
-    let install_result = integrity::install_cloned_package_in(&packages_root, pkg_name, repo_url);
+    integrity::install_cloned_package_in(packages_root, pkg_name, source)
+}
+
+/// Install the package `pkg_name` from the Git repository at `repo_url`, an
+/// address over HTTPS, in the packages directory ([`packages_dir`]).
+///
+/// This installation owns the journal of an update it finds for the package:
+/// when a transaction begun with [`begin_update`] is in progress, the new
+/// version ends it (the journal and the backup are removed) and a failed
+/// installation puts the previous version back. An update which was
+/// interrupted is recovered first, in every case. A caller which wants to end
+/// the transaction itself calls [`install_update`] between [`begin_update`]
+/// and [`finish_update`] or [`abort_update`].
+pub fn install_from_git(repo_url: &str, pkg_name: &str) -> Result<String, String> {
+    // Validate package name to prevent path traversal
+    validate_pkg_name(pkg_name)?;
+    // Only HTTPS remotes are accepted; reject malformed authorities and controls.
+    validate_https_source(repo_url)?;
+
+    let packages_root = packages_dir();
+    fs::create_dir_all(&packages_root)
+        .map_err(|error| format!("cannot create packages directory: {error}"))?;
+    // Recover the updates which were interrupted, and take the slot of the
+    // update of this package which is in progress, before the destination is
+    // inspected: the previous version of a package kept in a backup is put
+    // back here, not overwritten by the clone.
+    let transaction = update::prepare_install_slot(&packages_root, pkg_name)?;
+    let install_result = clone_and_install(&packages_root, repo_url, repo_url, pkg_name);
     match (install_result.is_ok(), transaction) {
         (true, Some(backup)) => {
             // The new version is in place: the transaction of the update ends
@@ -1049,6 +1103,57 @@ pub fn install_from_git(repo_url: &str, pkg_name: &str) -> Result<String, String
         }
         _ => install_result,
     }
+}
+
+/// Install the new version of the package `pkg_name` under `packages_root`
+/// from the Git repository `source`, in a transaction of update begun by the
+/// caller with [`begin_update_in`].
+///
+/// This installation never ends the transaction: the journal stays as
+/// `begin_update_in` wrote it and the backup of the previous version stays in
+/// place. The caller owns the journal and ends the transaction with
+/// [`finish_update_in`] once this function returned `Ok` (the new version is
+/// installed and recorded), or with [`abort_update_in`] once it returned
+/// `Err`, which puts the previous version back. A transaction which is not
+/// ended is resolved by the recovery at the start of the next command of the
+/// library, by the same rules. Without a transaction of this package in
+/// progress nothing is installed and the error says so: unlike
+/// [`install_from_git`], this function never installs a package which is not
+/// being updated.
+///
+/// `source` is either an address over HTTPS (the rules of [`install_from_git`]
+/// apply to it) or the path of a local repository, a directory of the file
+/// system, which lets an update run without the network.
+pub fn install_update_in(
+    packages_root: &Path,
+    source: &str,
+    pkg_name: &str,
+) -> Result<String, String> {
+    validate_pkg_name(pkg_name)?;
+    let repository = if source.starts_with("https://") {
+        validate_https_source(source)?;
+        source.to_owned()
+    } else if source.contains("://") {
+        return Err("repository URL must use HTTPS".into());
+    } else {
+        local_repository(source)?
+            .to_str()
+            .ok_or_else(|| "local repository is not a path of UTF-8 text".to_owned())?
+            .to_owned()
+    };
+    // The root is given to Git as the caller spells it: the canonical form of
+    // Windows carries a prefix which Git does not accept everywhere.
+    if update::prepare_install_slot(packages_root, pkg_name)?.is_none() {
+        return Err(format!(
+            "no update of '{pkg_name}' is in progress: begin it before installing its new version"
+        ));
+    }
+    clone_and_install(packages_root, &repository, &repository, pkg_name)
+}
+
+/// [`install_update_in`] in the packages directory ([`packages_dir`]).
+pub fn install_update(source: &str, pkg_name: &str) -> Result<String, String> {
+    install_update_in(&packages_dir(), source, pkg_name)
 }
 
 /// Install a package from a GitHub shorthand: github:user/repo

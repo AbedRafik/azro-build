@@ -131,27 +131,81 @@ fn current_directory() -> String {
         .unwrap_or_else(|_| ".".to_owned())
 }
 
+/// Why the system refused a path where a file was expected, by kind. The
+/// wording of the system is never read: the same
+/// [`std::io::ErrorKind::NotFound`] is `No such file or directory` on Linux
+/// and `The system cannot find the file specified. (os error 2)` on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRefusal {
+    /// No entry of this name: [`std::io::ErrorKind::NotFound`].
+    Missing,
+    /// The path names a directory where a file is expected.
+    Directory,
+    /// The entry is there and this user cannot read it:
+    /// [`std::io::ErrorKind::PermissionDenied`].
+    Unreadable,
+}
+
+impl FileRefusal {
+    /// The refusal the error of the system tells, or `None` when its kind
+    /// says nothing about a file to read (the failure has another cause).
+    pub fn of_error(error: &std::io::Error) -> Option<Self> {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => Some(Self::Missing),
+            std::io::ErrorKind::IsADirectory => Some(Self::Directory),
+            std::io::ErrorKind::PermissionDenied => Some(Self::Unreadable),
+            _ => None,
+        }
+    }
+
+    /// The refusal of the path `path`, asked to the system after a reader
+    /// which hands over a message only refused it: [`Self::of_error`] on the
+    /// error of `File::open`, the first step of a reader. The path is looked
+    /// at first: on Windows the system answers `PermissionDenied`
+    /// (`Access is denied. (os error 5)`) for a directory opened as a file.
+    /// `None` when the path opens and is not a directory: the refusal has
+    /// another cause (the limit of the size of a source, its encoding).
+    pub fn of_path(path: &Path) -> Option<Self> {
+        if path.is_dir() {
+            return Some(Self::Directory);
+        }
+        Self::of_error(&std::fs::File::open(path).err()?)
+    }
+}
+
 /// A file that cannot be read. `message` is the message of the reader; it
-/// names the file and what the system answered.
-pub fn unreadable_file(message: &str) -> Failure {
-    let next_step = if message.contains("No such file or directory") {
-        format!(
+/// names the file and what the system answered. `refusal` is what the system
+/// answered about the path, by kind: [`FileRefusal::of_path`] when the caller
+/// holds the path, [`FileRefusal::of_error`] when it holds the error. It
+/// chooses the next step. `None` when the message carries no error of the
+/// system: then, and only then, the message is read as a text (the limit of
+/// the size of a source, a text which is not UTF-8). The wording of the
+/// system is never read, as it differs on every system.
+pub fn unreadable_file(refusal: Option<FileRefusal>, message: &str) -> Failure {
+    let next_step = match refusal {
+        Some(FileRefusal::Missing) => format!(
             "check the name of the file and the current directory ({})",
             current_directory()
-        )
-    } else if message.contains("Is a directory") {
-        "give the path of a file: this path names a directory".to_owned()
-    } else if message.contains("Permission denied") {
-        "check that this user can read the file".to_owned()
-    } else if message.contains("exceeds the configured") {
+        ),
+        Some(FileRefusal::Directory) => {
+            "give the path of a file: this path names a directory".to_owned()
+        }
+        Some(FileRefusal::Unreadable) => "check that this user can read the file".to_owned(),
+        None => next_step_of_text(message),
+    };
+    Failure::new(message).with_next_step(next_step)
+}
+
+/// The next step of a message which carries no error of the system.
+fn next_step_of_text(message: &str) -> String {
+    if message.contains("exceeds the configured") {
         "move part of the file into a module and import it: the file is above the string limit of the interpreter"
             .to_owned()
     } else if message.contains("valid UTF-8") {
         "save the file as UTF-8 text".to_owned()
     } else {
         "check that the path names a file of UTF-8 text".to_owned()
-    };
-    Failure::new(message).with_next_step(next_step)
+    }
 }
 
 /// An error of the lexer or of the parser in the source `src` of `path`.
@@ -657,26 +711,98 @@ mod tests {
 
     #[test]
     fn a_file_that_cannot_be_read_says_what_to_check() {
-        let failure = unreadable_file("cannot open m.az: No such file or directory (os error 2)");
+        use std::io::{Error, ErrorKind};
+        // The kind of the error of the system chooses the next step; the
+        // first line keeps the message, with the wording of Windows here.
+        let missing = unreadable_file(
+            FileRefusal::of_error(&Error::from(ErrorKind::NotFound)),
+            "cannot open m.az: The system cannot find the file specified. (os error 2)",
+        );
         assert_eq!(
-            failure.what,
-            "cannot open m.az: No such file or directory (os error 2)"
+            missing.what,
+            "cannot open m.az: The system cannot find the file specified. (os error 2)"
         );
         assert!(
-            failure
+            missing
                 .next_step
                 .starts_with("check the name of the file and the current directory (")
         );
-        assert!(
-            unreadable_file("source file b.az exceeds the configured 1000000-byte string limit")
-                .next_step
-                .contains("module")
+        // The wording of Linux is not read: the same kind, the same next step.
+        assert_eq!(
+            unreadable_file(
+                FileRefusal::of_error(&Error::from(ErrorKind::NotFound)),
+                "cannot open m.az: No such file or directory (os error 2)"
+            )
+            .next_step,
+            missing.next_step
         );
-        assert!(
-            unreadable_file("cannot read b.az: Permission denied")
-                .next_step
-                .contains("read")
+        // A directory where a file is expected. On Windows the system answers
+        // `Access is denied. (os error 5)`, the kind `PermissionDenied`, so
+        // the path is looked at before the error (`FileRefusal::of_path`).
+        let directory = unreadable_file(
+            Some(FileRefusal::Directory),
+            "cannot open d: Access is denied. (os error 5)",
         );
+        assert_eq!(
+            directory.what,
+            "cannot open d: Access is denied. (os error 5)"
+        );
+        assert_eq!(
+            directory.next_step,
+            "give the path of a file: this path names a directory"
+        );
+        assert_eq!(
+            FileRefusal::of_error(&Error::from(ErrorKind::IsADirectory)),
+            Some(FileRefusal::Directory)
+        );
+        // A file this user cannot read.
+        let denied = unreadable_file(
+            FileRefusal::of_error(&Error::from(ErrorKind::PermissionDenied)),
+            "cannot read b.az: Access is denied. (os error 5)",
+        );
+        assert_eq!(denied.next_step, "check that this user can read the file");
+        assert_eq!(
+            denied.what,
+            "cannot read b.az: Access is denied. (os error 5)"
+        );
+        // A kind which says nothing about a file to read.
+        assert_eq!(FileRefusal::of_error(&Error::from(ErrorKind::Other)), None);
+        // A message which carries no error of the system is read as a text.
+        assert!(
+            unreadable_file(
+                None,
+                "source file b.az exceeds the configured 1000000-byte string limit"
+            )
+            .next_step
+            .contains("module")
+        );
+        assert_eq!(
+            unreadable_file(None, "cannot read b.az: stream did not contain valid UTF-8").next_step,
+            "save the file as UTF-8 text"
+        );
+        assert_eq!(
+            unreadable_file(None, "cannot read b.az: Input/output error (os error 5)").next_step,
+            "check that the path names a file of UTF-8 text"
+        );
+    }
+
+    #[test]
+    fn the_system_is_asked_about_the_path_by_its_kind() {
+        let root = std::env::temp_dir().join(format!("azro-report-refusal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a_directory")).expect("the directory is created");
+        std::fs::write(root.join("a.az"), "x = 1\n").expect("the file is written");
+        assert_eq!(
+            FileRefusal::of_path(&root.join("missing.az")),
+            Some(FileRefusal::Missing)
+        );
+        assert_eq!(
+            FileRefusal::of_path(&root.join("a_directory")),
+            Some(FileRefusal::Directory)
+        );
+        // A file which opens says nothing: the refusal has another cause.
+        assert_eq!(FileRefusal::of_path(&root.join("a.az")), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

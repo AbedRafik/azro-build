@@ -48,7 +48,8 @@ fn site(name: &str) -> PathBuf {
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(root.join("home/.azro/packages")).expect("the directory of the packages");
+    fs::create_dir_all(root.join("home").join(".azro").join("packages"))
+        .expect("the directory of the packages");
     fs::create_dir_all(root.join("work")).expect("the directory of the work");
     fs::create_dir_all(root.join("bin")).expect("the directory of the program");
     fs::copy(
@@ -61,7 +62,7 @@ fn site(name: &str) -> PathBuf {
 
 /// The directory of the packages of the test.
 fn packages(root: &Path) -> PathBuf {
-    root.join("home/.azro/packages")
+    root.join("home").join(".azro").join("packages")
 }
 
 /// `azro` with `args`, run as `azro.exe` in `cwd` with piped streams: the
@@ -735,10 +736,11 @@ fn info_distinguishes_verified_a_mismatch_and_the_absence_of_a_record() {
 }
 
 #[test]
-fn info_of_a_record_which_cannot_be_read_says_so_and_exits_0() {
+fn info_of_a_record_which_cannot_be_read_exits_1_with_the_report() {
     // The record of an older azro held the address of the repository only:
-    // the library cannot read it, so the content cannot be verified. That is
-    // said plainly, never `verified`, and the exit code stays 0.
+    // the library cannot read it, so the content cannot be verified. Like a
+    // mismatch, that is a failure of the verification (decision of the owner
+    // of 2026-12-26), never a plain note.
     let root = site("old-record");
     let work = root.join("work");
     let package = installed(&root, "alpha");
@@ -748,7 +750,7 @@ fn info_of_a_record_which_cannot_be_read_says_so_and_exits_0() {
     )
     .expect("the record of an older azro is written");
     let outcome = azro(&root, &work, &["info", "alpha"], &[]);
-    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(
         outcome
             .stdout
@@ -756,14 +758,373 @@ fn info_of_a_record_which_cannot_be_read_says_so_and_exits_0() {
         "{outcome:?}"
     );
     assert!(!outcome.stdout.contains("verified"), "{outcome:?}");
-    let lines: Vec<&str> = outcome.stderr.lines().collect();
-    assert_eq!(lines.len(), 1, "{outcome:?}");
+    // What, where, the likely cause and one next step; no note.
     assert!(
-        lines[0].starts_with(
-            "note: the record of the installation of package 'alpha' cannot be read at "
-        ) && lines[0].contains("azro add"),
+        outcome.stderr.starts_with(
+            "error: the record of the installation of package 'alpha' cannot be read at "
+        ),
+        "{outcome:?}"
+    );
+    let record = fs::canonicalize(&package)
+        .expect("the package")
+        .join(azro_pkg::INSTALL_RECORD_FILE);
+    assert!(
+        outcome
+            .stderr
+            .contains(&format!("\n  in {}\n", record.display())),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr.matches('→').count(), 1, "{outcome:?}");
+    assert!(
+        outcome
+            .stderr
+            .lines()
+            .last()
+            .is_some_and(|line| line.starts_with("  → ") && line.contains("azro add")),
+        "{outcome:?}"
+    );
+    assert!(!outcome.stderr.contains("note:"), "{outcome:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// =========================================================================
+// The exit codes of the commands of the packages: 0 on success, 1 when an
+// item fails, 2 on a usage error
+// =========================================================================
+
+/// Run Git in `directory` with an identity of test, without the configuration
+/// of the user and of the system, and without a prompt.
+fn git(root: &Path, directory: &Path, arguments: &[&str]) -> String {
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Pkg Test",
+            "-c",
+            "user.email=pkg-test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(arguments)
+        .current_dir(directory)
+        .env("HOME", root.join("home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("git answers UTF-8")
+        .trim()
+        .to_owned()
+}
+
+/// A local repository with the package `name`, whose library returns `1`, made
+/// with `git init` in `directory` of the site. The result is its path.
+fn local_repository(root: &Path, directory: &str, name: &str) -> PathBuf {
+    let repository = root.join(directory);
+    fs::create_dir_all(&repository).expect("the repository is created");
+    git(root, &repository, &["init", "--quiet", "."]);
+    fs::write(
+        repository.join("package.toml"),
+        format!(
+            "name = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"a package of the tests\"\nentry = \"lib.az\"\n"
+        ),
+    )
+    .expect("the manifest is written");
+    fs::write(
+        repository.join("lib.az"),
+        "fn value()\n    1\n\nexport value\n",
+    )
+    .expect("the library is written");
+    git(root, &repository, &["add", "--all"]);
+    git(
+        root,
+        &repository,
+        &["commit", "--quiet", "--message", "one"],
+    );
+    repository
+}
+
+/// Add to `repository` a commit whose library returns `value`; the result is
+/// the identifier of that commit.
+fn commit(root: &Path, repository: &Path, value: &str) -> String {
+    fs::write(
+        repository.join("lib.az"),
+        format!("fn value()\n    {value}\n\nexport value\n"),
+    )
+    .expect("the library is written");
+    git(root, repository, &["add", "--all"]);
+    git(
+        root,
+        repository,
+        &["commit", "--quiet", "--message", "next"],
+    );
+    git(root, repository, &["rev-parse", "--verify", "HEAD"])
+}
+
+/// Install `name` from a clone of the local `repository`, with `source` as
+/// the source its record names.
+fn install_from_local_clone(root: &Path, repository: &Path, name: &str, source: &str) {
+    git(
+        root,
+        root,
+        &[
+            "clone",
+            "--quiet",
+            "--",
+            &repository.to_string_lossy(),
+            &packages(root).join(name).to_string_lossy(),
+        ],
+    );
+    let message = azro_pkg::install_cloned_package_in(&packages(root), name, source)
+        .expect("the package is installed");
+    assert!(message.starts_with("installed"), "{message}");
+}
+
+/// The names of the entries of the directory of the packages, sorted.
+fn entries(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(packages(root))
+        .expect("the directory of the packages")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn update_exits_0_when_every_package_is_updated_from_its_repository() {
+    let root = site("update-all");
+    let work = root.join("work");
+    // Two packages installed from two local repositories made with `git init`;
+    // each repository then receives a new commit.
+    let alpha = local_repository(&root, "alpha-repository", "alpha");
+    let beta = local_repository(&root, "beta-repository", "beta");
+    let alpha_source = alpha.to_string_lossy().into_owned();
+    let beta_source = beta.to_string_lossy().into_owned();
+    install_from_local_clone(&root, &alpha, "alpha", &alpha_source);
+    install_from_local_clone(&root, &beta, "beta", &beta_source);
+    let alpha_next = commit(&root, &alpha, "2");
+    let beta_next = commit(&root, &beta, "2");
+
+    let outcome = azro(&root, &work, &["update"], &[]);
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        outcome.stdout.ends_with("✓ 2 updated, 0 failed\n"),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.stdout.matches(" updated\n").count(),
+        2,
+        "{outcome:?}"
+    );
+    // Only the notice of the work comes on the error stream: no report.
+    assert_eq!(
+        outcome.stderr, "note: updating 2 package(s)...\n",
+        "{outcome:?}"
+    );
+    // The new versions are in place and verify; nothing of the transactions
+    // remains.
+    assert_eq!(entries(&root), vec!["alpha".to_owned(), "beta".to_owned()]);
+    for (name, next) in [("alpha", alpha_next), ("beta", beta_next)] {
+        let info = azro(&root, &work, &["info", name], &[]);
+        assert_eq!(info.code, 0, "{name}: {info:?}");
+        assert!(
+            info.stdout.contains(&format!("  commit:      {next}\n")),
+            "{name}: {info:?}"
+        );
+        assert!(
+            info.stdout.contains("  integrity:   verified\n"),
+            "{name}: {info:?}"
+        );
+        assert!(info.stderr.is_empty(), "{name}: {info:?}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn update_exits_1_when_one_package_fails_and_the_other_is_updated() {
+    let root = site("update-one-fails");
+    let work = root.join("work");
+    let alpha = local_repository(&root, "alpha-repository", "alpha");
+    install_from_local_clone(&root, &alpha, "alpha", &alpha.to_string_lossy());
+    let alpha_next = commit(&root, &alpha, "2");
+    // The source of `broken` names a local repository which does not exist.
+    let broken = local_repository(&root, "broken-repository", "broken");
+    let missing = format!("git:{}", root.join("missing-repository").display());
+    install_from_local_clone(&root, &broken, "broken", &missing);
+
+    let outcome = azro(&root, &work, &["update"], &[]);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(
+        outcome.stdout.ends_with("✗ 1 updated, 1 failed\n"),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("  • broken... failed update failed; the previous package is restored: "),
+        "{outcome:?}"
+    );
+    // The report on the error stream is that of the failure, after the notice.
+    let lines: Vec<&str> = outcome.stderr.lines().collect();
+    assert_eq!(lines[0], "note: updating 2 package(s)...", "{outcome:?}");
+    assert!(
+        lines[1].starts_with(&format!(
+            "error: the update of package 'broken' failed: local repository {missing} (in "
+        )),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr.matches("error:").count(), 1, "{outcome:?}");
+    assert_eq!(outcome.stderr.matches('→').count(), 1, "{outcome:?}");
+    // The package which failed is whole, with its previous content.
+    let info = azro(&root, &work, &["info", "broken"], &[]);
+    assert_eq!(info.code, 0, "{info:?}");
+    assert!(
+        info.stdout.contains("  integrity:   verified\n"),
+        "{info:?}"
+    );
+    // The other one has its new version.
+    let info = azro(&root, &work, &["info", "alpha"], &[]);
+    assert_eq!(info.code, 0, "{info:?}");
+    assert!(
+        info.stdout
+            .contains(&format!("  commit:      {alpha_next}\n")),
+        "{info:?}"
+    );
+    assert_eq!(
+        entries(&root),
+        vec!["alpha".to_owned(), "broken".to_owned()]
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_commands_of_the_packages_exit_2_on_a_usage_error() {
+    let root = site("usage-of-the-packages");
+    let work = root.join("work");
+    let cases = [
+        vec!["list", "unexpected"],
+        vec!["add"],
+        vec!["add", "one", "two"],
+        vec!["remove"],
+        vec!["update", "unexpected"],
+        vec!["info"],
+    ];
+    for args in cases {
+        let outcome = azro(&root, &work, &args, &[]);
+        assert_eq!(outcome.code, 2, "{args:?}: {outcome:?}");
+        assert!(outcome.stdout.is_empty(), "{args:?}: {outcome:?}");
+        assert!(
+            outcome.stderr.starts_with("error:"),
+            "{args:?}: {outcome:?}"
+        );
+    }
+    assert_eq!(entries(&root), Vec::<String>::new());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remove_exits_0_and_the_package_is_gone() {
+    let root = site("remove");
+    let work = root.join("work");
+    installed(&root, "kept");
+    let outcome = azro(&root, &work, &["remove", "kept"], &[]);
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert_eq!(outcome.stdout, "✓ removed kept\n", "{outcome:?}");
+    assert_eq!(outcome.stderr, "note: removing 'kept'...\n", "{outcome:?}");
+    assert_eq!(entries(&root), Vec::<String>::new());
+    // Once removed, the package is no longer installed.
+    let info = azro(&root, &work, &["info", "kept"], &[]);
+    assert_eq!(info.code, 1, "{info:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn syntax_init_with_an_unknown_template_exits_2_and_writes_nothing() {
+    // Kept by decision of the owner (2026-12-26): an unknown template is a
+    // usage error.
+    let root = site("unknown-template");
+    let work = root.join("work");
+    let outcome = azro(
+        &root,
+        &work,
+        &["syntax", "init", "--template", "arabic"],
+        &[],
+    );
+    assert_eq!(outcome.code, 2, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert!(
+        outcome
+            .stderr
+            .ends_with("→ run `azro syntax init --help` to read the usage\n"),
+        "{outcome:?}"
+    );
+    assert!(!work.join("syntax.toml").exists(), "nothing is written");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn publish_outside_a_package_exits_1_with_its_report() {
+    // Kept by decision of the owner (2026-12-26).
+    let root = site("publish");
+    let work = root.join("work");
+    let outcome = azro(&root, &work, &["publish"], &[]);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(
+        outcome.stderr.starts_with(
+            "error: cannot publish: package.toml is missing in the current directory\n"
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr.matches('→').count(), 1, "{outcome:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn info_of_a_package_whose_manifest_cannot_be_read_warns_and_exits_0() {
+    // Kept by decision of the owner (2026-12-26): the manifest cannot be read,
+    // but the content is the one which was recorded, so the exit code is 0.
+    let root = site("unreadable-manifest");
+    let work = root.join("work");
+    let package = installed(&root, "alpha");
+    fs::write(package.join("package.toml"), "name = \"unterminated\n")
+        .expect("the manifest is damaged");
+    // The record is written again for the content as it is now.
+    let digest = azro_pkg::content_digest(&package).expect("the digest");
+    fs::write(
+        package.join(azro_pkg::INSTALL_RECORD_FILE),
+        azro_pkg::InstallRecord {
+            source: "https://example.invalid/alpha.git".to_owned(),
+            commit: None,
+            digest,
+        }
+        .to_text(),
+    )
+    .expect("the record is written again");
+    let outcome = azro(&root, &work, &["info", "alpha"], &[]);
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        outcome.stderr.starts_with(
+            "warning: package 'alpha' is installed, but its package.toml cannot be read: "
+        ),
         "{outcome:?}"
     );
     assert!(!outcome.stderr.contains("error:"), "{outcome:?}");
+    assert!(
+        outcome.stdout.contains("  integrity:   verified\n"),
+        "{outcome:?}"
+    );
     let _ = fs::remove_dir_all(&root);
 }

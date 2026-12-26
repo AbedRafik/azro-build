@@ -121,11 +121,23 @@ pub fn local_repository_with_two_commits(base: &Path) -> (PathBuf, String, Strin
 }
 
 /// Clone the local `repository` into `destination` with the Git of the system.
+/// The ends of the lines are not converted: the clone holds the bytes of the
+/// repository on every system, whatever the configuration of Git says (Git
+/// for Windows converts them by default), like the clone of the library,
+/// which reads no configuration of the system.
 pub fn clone_local(repository: &Path, destination: &Path) {
     let destination = destination.to_str().expect("the path is UTF-8");
     let repository = repository.to_str().expect("the path is UTF-8");
     let output = Command::new("git")
-        .args(["clone", "--quiet", "--", repository, destination])
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "clone",
+            "--quiet",
+            "--",
+            repository,
+            destination,
+        ])
         .current_dir(std::env::temp_dir())
         .output()
         .expect("git runs");

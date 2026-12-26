@@ -40,7 +40,8 @@ fn site(name: &str) -> PathBuf {
     let root =
         std::env::temp_dir().join(format!("azro-pkg-integrity-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(root.join("home/.azro/packages")).expect("the directory of the packages");
+    fs::create_dir_all(root.join("home").join(".azro").join("packages"))
+        .expect("the directory of the packages");
     fs::create_dir_all(root.join("work")).expect("the directory of the work");
     fs::create_dir_all(root.join("bin")).expect("the directory of the program");
     fs::copy(
@@ -53,7 +54,7 @@ fn site(name: &str) -> PathBuf {
 
 /// The directory of the packages of the test.
 fn packages(root: &Path) -> PathBuf {
-    root.join("home/.azro/packages")
+    root.join("home").join(".azro").join("packages")
 }
 
 /// The names of the entries of the directory of the packages, sorted.
@@ -551,7 +552,14 @@ fn remove_info_update_and_add_recover_an_interrupted_update_and_say_it() {
         &format!("git:{}", repository.display()),
     );
     let backup = interrupt_update(&root, "kept");
-    let outcome = azro(&root, &work, &["add", &missing_source(&root)]);
+    // The name is given: `azro add` derives it from a `git:` source by a split
+    // on `/`, made for addresses over HTTPS, so the name of a local path of
+    // Windows would keep its `\` and be refused before the recovery.
+    let outcome = azro(
+        &root,
+        &work,
+        &["add", "--name", "repository", &missing_source(&root)],
+    );
     assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
     assert!(

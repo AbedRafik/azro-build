@@ -16,7 +16,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::{read_package_meta, sanitize_package_source_url};
 
@@ -192,23 +192,69 @@ fn is_lower_hex(text: &str, lengths: &[usize]) -> bool {
 // Digest of the content of a package
 // =========================================================================
 
+/// The bytes hashed for the path of an entry, in the form of the package:
+/// the names of its components, from the root of the package, joined by `/`.
+///
+/// The form is the same on every system. A path built with the separator of
+/// the system (`a\c.txt` on Windows) gives the bytes of `a/c.txt`, and the
+/// digest of a package does not depend on the system which computes it. The
+/// path must be relative to the root of the package: a prefix (`C:`, `\\?\`),
+/// a root (`/`) and a parent directory (`..`) are refused, since the digest
+/// must not depend on the place of the package on the disk. On a system
+/// where the backslash is an ordinary character of a name, a name which
+/// holds one is one name: its bytes are hashed as they are.
+pub fn package_path_bytes(relative: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                if !bytes.is_empty() {
+                    bytes.push(b'/');
+                }
+                bytes.extend_from_slice(name.as_encoded_bytes());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "{} leaves the package: a parent directory is not hashed",
+                    relative.display()
+                ));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "{} is not relative to the root of the package",
+                    relative.display()
+                ));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 /// The digest of the content of `package_dir`.
 ///
 /// Every entry of the tree is hashed in the sorted order of the bytes of its
-/// relative path: a tag (`F` for a file, `L` for a symbolic link), the bytes
-/// of the relative path, one zero byte, the length of the content as a 64-bit
-/// little-endian integer, and the content itself (the target for a link). The
-/// Git directory of the clone and the record of the installation are left
-/// out. A package without a file has the digest of an empty input. An entry
-/// of another kind (a socket, a device) is an error.
+/// relative path in the form of the package ([`package_path_bytes`]: the
+/// names joined by `/`, with no prefix and no root, so that the order and the
+/// bytes are the same on every system): a tag (`F` for a file, `L` for a
+/// symbolic link), the bytes of that path, one zero byte, the length of the
+/// content as a 64-bit little-endian integer, and the content itself (the
+/// target for a link). The Git directory of the clone and the record of the
+/// installation are left out. A package without a file has the digest of an
+/// empty input. An entry of another kind (a socket, a device) is an error.
+///
+/// The content is hashed as it is on the disk: a checkout which converts the
+/// ends of lines gives another digest than the one of another system. The
+/// record of the installation is written on the system which installs, so
+/// its verification stays consistent.
 pub fn content_digest(package_dir: &Path) -> Result<String, String> {
     let entries = collect_entries(package_dir)?;
     let mut hasher = Sha256::new();
-    for (relative, file_type) in entries {
+    for (path_bytes, relative, file_type) in entries {
         let path = package_dir.join(&relative);
         let link = file_type.is_symlink();
         hasher.update(&[if link { b'L' } else { b'F' }]);
-        hasher.update(relative.as_os_str().as_encoded_bytes());
+        hasher.update(&path_bytes);
         hasher.update(&[0]);
         if link {
             let target = fs::read_link(&path)
@@ -223,7 +269,11 @@ pub fn content_digest(package_dir: &Path) -> Result<String, String> {
     Ok(hex(&hasher.finish()))
 }
 
-fn collect_entries(package_dir: &Path) -> Result<Vec<(PathBuf, fs::FileType)>, String> {
+/// The entries of the tree of `package_dir`: the bytes of the relative path
+/// in the form of the package, that path as the system writes it, and the
+/// kind of the entry. The order is that of the bytes, so that it is the same
+/// on every system.
+fn collect_entries(package_dir: &Path) -> Result<Vec<(Vec<u8>, PathBuf, fs::FileType)>, String> {
     let mut entries = Vec::new();
     let mut pending = vec![(PathBuf::new(), package_dir.to_path_buf())];
     while let Some((relative, directory)) = pending.pop() {
@@ -258,13 +308,16 @@ fn collect_entries(package_dir: &Path) -> Result<Vec<(PathBuf, fs::FileType)>, S
             }
         }
     }
-    entries.sort_by(|left, right| {
-        left.0
-            .as_os_str()
-            .as_encoded_bytes()
-            .cmp(right.0.as_os_str().as_encoded_bytes())
-    });
-    Ok(entries)
+    let mut keyed = Vec::with_capacity(entries.len());
+    for (relative, file_type) in entries {
+        let path_bytes = package_path_bytes(&relative)?;
+        keyed.push((path_bytes, relative, file_type));
+    }
+    // The order is that of the bytes in the form of the package, never that
+    // of the separator of the system: `a/c.txt` sorts before `a0.txt` on
+    // every system.
+    keyed.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(keyed)
 }
 
 fn hash_file(hasher: &mut Sha256, path: &Path) -> Result<(), String> {

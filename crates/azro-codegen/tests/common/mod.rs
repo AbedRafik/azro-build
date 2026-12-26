@@ -390,10 +390,11 @@ impl FnBuilder {
 }
 
 /// The fixtures: one module per corpus case of the subset, in corpus order,
-/// plus `slice_str_literal` and `stack_overflow`, which have no corpus case
-/// (the program and the output of the interpreter of the first are recorded
-/// by [`recorded_case`]; the expectation of the second is the interpreter's
-/// OBSERVED X18 of RUNTIME_ABI 10.3 and RET-6).
+/// plus `print_value_kinds`, `slice_str_literal`, `stack_overflow`,
+/// `while_break_continue` and `while_loop`, which have no corpus case (the
+/// program and the output of the interpreter of the first two are recorded
+/// by [`recorded_case`]; the expectation of `stack_overflow` is the
+/// interpreter's OBSERVED X18 of RUNTIME_ABI 10.3 and RET-6).
 pub fn fixtures() -> Vec<(&'static str, Module)> {
     vec![
         ("bindings_assign", bindings_assign()),
@@ -419,6 +420,7 @@ pub fn fixtures() -> Vec<(&'static str, Module)> {
         ("int_wrap_mul", int_wrap_mul()),
         ("int_wrap_sub", int_wrap_sub()),
         ("logic_short_circuit", logic_short_circuit()),
+        ("print_value_kinds", print_value_kinds()),
         ("slice_str_literal", slice_str_literal()),
         ("stack_overflow", stack_overflow()),
         ("while_break_continue", while_break_continue()),
@@ -993,6 +995,25 @@ fn slice_str_literal() -> Module {
     module("slice_str_literal", vec![f.finish()])
 }
 
+/// `print_value_kinds.az`: the print service of the ABI (`TYPED_IR.md`, 4.10;
+/// `TYPE_MODEL.md`, T27 step 6) on a `str`, an int and a bool. `? "héllo"`,
+/// `? 42` and `? true` are each one `box` of the value then one `print`, as
+/// the frontend emits them for a `?` (`azro-verify-pipeline`, `translate.rs`).
+/// A float and the null value are the two other value kinds of the slice
+/// (TYPE_MODEL T-1); the backend lowers neither today, so the fixture does
+/// not print them. The bytes of `héllo` are in UTF-8: 6 bytes.
+fn print_value_kinds() -> Module {
+    let mut f = body();
+    let text = f.cstr("héllo");
+    f.print_str(&text);
+    let number = f.cint(42);
+    f.print_int(&number);
+    let flag = f.cbool(true);
+    f.print_bool(&flag);
+    f.ret(None);
+    module("print_value_kinds", vec![f.finish()])
+}
+
 /// `fn r(n) { r(n + 1) }; r(0)`: the call-depth bracket ends the program with
 /// `stack overflow: max depth 1000` (RET-6; RUNTIME_ABI 10.3, X18).
 fn stack_overflow() -> Module {
@@ -1053,11 +1074,21 @@ const SLICE_STR_LITERAL: &str = "# A slice of a `str` literal with literal bound
      ? \"héllo\"[:2:-1]\n\
      ? \"\"[1:]\n";
 
+/// `print_value_kinds.az`.
+const PRINT_VALUE_KINDS: &str = "# The print service on a str, an int and a bool.\n\
+     ? \"héllo\"\n\
+     ? 42\n\
+     ? true\n";
+
 /// The fixtures without a file in the corpus; `None` for every other name.
 /// `stack_overflow` is not here: its program cannot be run live, and its
 /// expectation is a constant of `differential.rs`.
 pub fn recorded_case(name: &str) -> Option<RecordedCase> {
     match name {
+        "print_value_kinds" => Some(RecordedCase {
+            program: PRINT_VALUE_KINDS,
+            stdout: b"h\xC3\xA9llo\n42\ntrue\n",
+        }),
         "slice_str_literal" => Some(RecordedCase {
             program: SLICE_STR_LITERAL,
             stdout: b"\xC3\xA9l\nllo\noll\xC3\xA9h\nol\n\n",

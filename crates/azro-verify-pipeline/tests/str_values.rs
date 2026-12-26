@@ -8,11 +8,11 @@
 //! whose result is a value returns `none` on a path that ends without a
 //! value, as the interpreter does (`call_function`, interp:2335).
 //!
-//! Two cases do not pass the verifier, for a reason which is neither a value
-//! of `str` nor the last return: `? s` is the call of `print`, and the
-//! verifier refuses a call whose callee is not a function of the module
-//! (V2). The tests assert the message of the verifier, so that the limit is
-//! written once; the frontend does not widen its fix.
+//! `? s` and a call of `print` are the print service of the ABI, an
+//! instruction of the Typed IR: the `str` is boxed, then printed, and the
+//! module passes the verifier (`print_builtin.rs` holds the instruction).
+//! As the last statement of a body, `? s` is the implicit return of
+//! `print(s)`, whose value is `none`.
 
 use azro_ir::verify::VerifierError;
 use azro_ir::{Function, Instruction, Module, Op, Terminator, Type, ValueId};
@@ -91,15 +91,13 @@ fn block_params(function: &Function) -> Vec<Type> {
         .collect()
 }
 
-/// The refusal of the verifier of a call of `print`: `print` is not a
-/// function of the module.
-fn print_is_not_a_function(position: &str) -> VerifierError {
-    VerifierError {
-        id: "V2",
-        name: "operand types",
-        message: "call names @print, which is not a function of the module".to_owned(),
-        position: position.to_owned(),
-    }
+/// The instructions of `function`, in the order of the blocks.
+fn instructions(function: &Function) -> Vec<&Instruction> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .collect()
 }
 
 #[test]
@@ -145,57 +143,42 @@ fn a_local_which_holds_a_slice_is_str() {
     let source = "fn show():\n    let s = \"héllo\"[1:3]\n    ? s\n";
     let functions = translated(source);
     assert_eq!(functions[0].locals.get("s"), Some(&Type::Str));
-    // `? s` is the call of `print`. As the last statement of the body it is
-    // the implicit return of the function, whose result is `dynamic`.
-    assert_eq!(functions[0].function.result, Type::Dynamic);
-    // The argument of the call is the `const.str`.
-    let calls: Vec<&Instruction> = functions[0]
-        .function
-        .blocks
-        .iter()
-        .flat_map(|block| block.instrs.iter())
-        .filter(|instr| matches!(instr.op, Op::Call { .. }))
-        .collect();
-    assert_eq!(calls.len(), 1, "one call: {calls:#?}");
-    let call = calls[0];
-    let Op::Call { callee, args } = &call.op else {
-        panic!("the instruction is a call");
-    };
-    assert_eq!(callee.as_str(), "print");
-    assert_eq!(args.len(), 1);
-    assert_eq!(
-        defining(&functions[0].function, &args[0]).op,
-        Op::ConstStr("él".to_owned())
-    );
-    // The verifier refuses the call: `print` is a function of no module.
-    assert_eq!(
-        verified(source),
-        Err(print_is_not_a_function("@show/entry/1"))
-    );
+    // `? s` is the print service: the `str` is boxed, then printed. As the
+    // last statement of the body it is the implicit return of `print(s)`,
+    // whose value is `none` (PRN-1).
+    assert_eq!(functions[0].function.result, Type::None);
+    let function = &functions[0].function;
+    let instrs = instructions(function);
+    // The `const.str`, its box and the print: the implicit return returns
+    // the null value, which a function of result `none` returns with `ret`.
+    assert_eq!(instrs.len(), 3, "{instrs:#?}");
+    assert_eq!(instrs[0].op, Op::ConstStr("él".to_owned()));
+    let text = instrs[0].result.clone().expect("the `const.str`");
+    assert_eq!(instrs[1].op, Op::Box { operand: text });
+    assert_eq!(instrs[1].ty, Some(Type::Dynamic));
+    let boxed = instrs[1].result.clone().expect("the box");
+    assert_eq!(instrs[2].op, Op::Print { operand: boxed });
+    assert_eq!(ret_values(function), vec![None]);
+    // The verifier accepts the module: no call of a name which is not a
+    // function of the module is left.
+    assert_eq!(verified(source), Ok(()));
 }
 
 #[test]
 fn a_slice_passed_as_an_argument_of_print_is_str() {
     let source = "fn show():\n    ? \"héllo\"[1:3]\n";
     let functions = translated(source);
-    let instrs: Vec<&Instruction> = functions[0]
-        .function
-        .blocks
-        .iter()
-        .flat_map(|block| block.instrs.iter())
-        .collect();
-    assert_eq!(instrs.len(), 2, "the `const.str`, then the call");
+    let function = &functions[0].function;
+    let instrs = instructions(function);
+    assert_eq!(instrs.len(), 3, "the `const.str`, its box, the print");
     assert_eq!(instrs[0].op, Op::ConstStr("él".to_owned()));
-    let Op::Call { callee, args } = &instrs[1].op else {
-        panic!("the second instruction is the call of `print`");
-    };
-    assert_eq!(callee.as_str(), "print");
-    assert_eq!(args, &[instrs[0].result.clone().expect("the `const.str`")]);
-    // The verifier refuses the call: `print` is a function of no module.
-    assert_eq!(
-        verified(source),
-        Err(print_is_not_a_function("@show/entry/1"))
-    );
+    let text = instrs[0].result.clone().expect("the `const.str`");
+    assert_eq!(instrs[1].op, Op::Box { operand: text });
+    let boxed = instrs[1].result.clone().expect("the box");
+    assert_eq!(instrs[2].op, Op::Print { operand: boxed });
+    assert_eq!(function.result, Type::None);
+    assert_eq!(ret_values(function), vec![None]);
+    assert_eq!(verified(source), Ok(()));
 }
 
 #[test]

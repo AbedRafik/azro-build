@@ -5,11 +5,12 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 
 use azro_pkg::{
     Recovery, RecoveryAction, UPDATE_BACKUP_PREFIX, UPDATE_JOURNAL_FILE, abort_update_in,
-    begin_update_in, finish_update_in, install_cloned_package_in, list_installed_in,
-    recover_installed_in, remove_package_in, verify_installed_in,
+    begin_update_in, finish_update_in, install_cloned_package_in, install_update_in,
+    list_installed_in, recover_installed_in, remove_package_in, verify_installed_in,
 };
 use common::{
     TempRoot, clone_local, install_package, library_source, local_repository_with_two_commits,
@@ -287,4 +288,158 @@ fn the_removal_of_a_package_whose_update_was_interrupted_removes_the_whole_of_it
     );
     let error = remove_package_in(&packages, "alpha").unwrap_err();
     assert!(error.contains("is not installed"), "{error}");
+}
+
+// =========================================================================
+// The owner of the journal: the caller begins, installs and ends
+// =========================================================================
+
+/// Install `alpha` from a local repository made with `git init`, with the
+/// path of that repository as its source. The result is the repository and
+/// what the library verified at the installation.
+fn installed_from_local_repository(
+    packages: &Path,
+    base: &Path,
+) -> (std::path::PathBuf, azro_pkg::Verified) {
+    let (repository, _, _) = local_repository_with_two_commits(base);
+    clone_local(&repository, &packages.join("alpha"));
+    let source = repository.to_str().expect("the path is UTF-8");
+    install_cloned_package_in(packages, "alpha", source).expect("installed");
+    (
+        repository,
+        verify_installed_in(packages, "alpha").expect("verified"),
+    )
+}
+
+/// Add a commit to `repository` whose library returns `value`; the result is
+/// the identifier of that commit.
+fn commit(repository: &Path, value: &str) -> String {
+    write_file(&repository.join("lib.az"), &library_source(value));
+    common::git(repository, &["add", "--all"]);
+    common::git(repository, &["commit", "--quiet", "--message", "next"]);
+    common::git(repository, &["rev-parse", "--verify", "HEAD"])
+}
+
+/// The names of the entries of `directory`, sorted.
+fn names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .expect("the directory is read")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_caller_ends_the_update_after_the_installation_succeeded() {
+    let root = TempRoot::new("caller-finishes");
+    let packages = root.packages();
+    let (repository, before) = installed_from_local_repository(&packages, root.path());
+    let source = repository.to_str().expect("the path is UTF-8");
+    let third = commit(&repository, "3");
+
+    let backup = begin_update_in(&packages, "alpha").expect("the update begins");
+    let journal = packages.join(UPDATE_JOURNAL_FILE);
+    assert!(
+        !packages.join("alpha").exists(),
+        "the package is in its backup"
+    );
+
+    // The installation puts the new version in place and leaves the journal
+    // and the backup to the caller.
+    let message = install_update_in(&packages, source, "alpha").expect("installed");
+    assert!(message.starts_with("installed alpha v0.1.0"), "{message}");
+    assert!(journal.is_file(), "the journal is left to the caller");
+    assert!(backup.is_dir(), "the backup is left to the caller");
+    let installed = verify_installed_in(&packages, "alpha").expect("verified");
+    assert_eq!(installed.commit.as_deref(), Some(third.as_str()));
+    assert_eq!(installed.source, source);
+    assert_ne!(installed.digest, before.digest);
+    assert_eq!(
+        read_file(&packages.join("alpha/lib.az")),
+        library_source("3")
+    );
+
+    // The caller ends the transaction.
+    finish_update_in(&packages, "alpha").expect("finished");
+    assert!(!journal.exists());
+    assert!(!backup.exists());
+    assert_eq!(names(&packages), vec!["alpha".to_owned()]);
+    let error = finish_update_in(&packages, "alpha").unwrap_err();
+    assert_eq!(error, "no update of 'alpha' is in progress");
+}
+
+#[test]
+fn the_caller_ends_the_update_with_an_abort_after_the_installation_failed() {
+    let root = TempRoot::new("caller-aborts");
+    let packages = root.packages();
+    let (_repository, before) = installed_from_local_repository(&packages, root.path());
+    let journal = packages.join(UPDATE_JOURNAL_FILE);
+    let backup = begin_update_in(&packages, "alpha").expect("the update begins");
+    let missing = root.path().join("missing-repository");
+    assert!(!missing.exists());
+    let shown = missing.display().to_string();
+
+    // The installation fails and leaves the transaction to the caller.
+    let error = install_update_in(&packages, &shown, "alpha").unwrap_err();
+    assert!(
+        error.starts_with(&format!("local repository {shown} cannot be read: ")),
+        "{error}"
+    );
+    assert!(journal.is_file(), "the journal is left to the caller");
+    assert!(backup.is_dir(), "the backup is left to the caller");
+    assert!(!packages.join("alpha").exists());
+
+    // The caller aborts: the previous version is whole again.
+    abort_update_in(&packages, "alpha").expect("aborted");
+    assert!(!journal.exists());
+    assert!(!backup.exists());
+    assert_eq!(names(&packages), vec!["alpha".to_owned()]);
+    assert_eq!(
+        verify_installed_in(&packages, "alpha").expect("verified"),
+        before
+    );
+    let error = abort_update_in(&packages, "alpha").unwrap_err();
+    assert_eq!(error, "no update of 'alpha' is in progress");
+}
+
+#[test]
+fn an_installation_in_update_needs_a_transaction_begun_by_the_caller() {
+    let root = TempRoot::new("no-transaction");
+    let packages = root.packages();
+    install_package(&packages, "alpha", "0.1.0", "1");
+    let (repository, _, _) = local_repository_with_two_commits(root.path());
+    let source = repository.to_str().expect("the path is UTF-8");
+
+    // Without a transaction begun for the package, nothing is installed.
+    let error = install_update_in(&packages, source, "alpha").unwrap_err();
+    assert_eq!(
+        error,
+        "no update of 'alpha' is in progress: begin it before installing its new version"
+    );
+    assert_eq!(names(&packages), vec!["alpha".to_owned()]);
+    assert_eq!(
+        read_file(&packages.join("alpha/lib.az")),
+        library_source("1")
+    );
+
+    // An address of another scheme is refused, as `install_from_git` refuses it.
+    let error =
+        install_update_in(&packages, "http://example.invalid/alpha.git", "alpha").unwrap_err();
+    assert_eq!(error, "repository URL must use HTTPS");
+    // A source which is neither is a local repository which cannot be read;
+    // a relative one is named as it was given, with the place it was looked
+    // for.
+    let error = install_update_in(&packages, "git:alpha", "alpha").unwrap_err();
+    assert!(
+        error.starts_with("local repository git:alpha (in ")
+            && error.contains(") cannot be read: "),
+        "{error}"
+    );
 }

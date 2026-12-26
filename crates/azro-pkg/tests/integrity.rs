@@ -9,7 +9,7 @@ use std::path::Path;
 
 use azro_pkg::{
     InstallRecord, IntegrityError, Sha256, content_digest, install_cloned_package_in,
-    installed_package_source_in, sha256_hex, verify_installed_in,
+    installed_package_source_in, package_path_bytes, sha256_hex, verify_installed_in,
 };
 use common::{TempRoot, clone_local, local_repository_with_two_commits, manifest, write_file};
 
@@ -80,6 +80,9 @@ fn digest_walks_in_sorted_order_and_leaves_out_git_and_the_record() {
     write_file(&package.join("b.txt"), "B");
     write_file(&package.join("a/c.txt"), "C");
     write_file(&package.join("a.txt"), "A");
+    // Sorted after `a/c.txt` on every system: `/` sorts before `0`, while
+    // the separator of Windows (`\`) would sort after it.
+    write_file(&package.join("a0.txt"), "0");
     write_file(&package.join(".git/config"), "left out");
     write_file(&package.join(".azro-source"), "left out");
     write_file(
@@ -87,9 +90,10 @@ fn digest_walks_in_sorted_order_and_leaves_out_git_and_the_record() {
         "kept: only the root .git is left out",
     );
 
-    let entries: [(&str, &[u8]); 4] = [
+    let entries: [(&str, &[u8]); 5] = [
         ("a.txt", b"A"),
         ("a/c.txt", b"C"),
+        ("a0.txt", b"0"),
         ("b.txt", b"B"),
         ("sub/.git/keep", b"kept: only the root .git is left out"),
     ];
@@ -102,6 +106,69 @@ fn digest_walks_in_sorted_order_and_leaves_out_git_and_the_record() {
         expected.extend(content);
     }
     assert_eq!(content_digest(&package).unwrap(), sha256_hex(&expected));
+}
+
+/// The bytes hashed for a path: the relative path in the form of the
+/// package, built from the relative paths of the tree whatever the separator
+/// of the system. The path of `c.txt` under `a` is written with the separator
+/// of Windows where that separator is the one of the system.
+#[test]
+fn the_path_hashed_is_relative_and_joined_by_slashes_on_every_system() {
+    let root = TempRoot::new("path-form");
+    // A path built by the system itself: `a\b\c.txt` on Windows.
+    let native = Path::new("a").join("b").join("c.txt");
+    assert_eq!(package_path_bytes(&native).unwrap(), b"a/b/c.txt");
+    assert_eq!(package_path_bytes(Path::new("")).unwrap(), b"");
+    // A prefix, a root or a parent directory is refused: the digest never
+    // depends on the place of the package on the disk.
+    assert!(package_path_bytes(root.path()).is_err(), "an absolute path");
+    assert!(package_path_bytes(Path::new("/")).is_err(), "a root");
+    assert!(
+        package_path_bytes(Path::new("../a")).is_err(),
+        "a parent directory"
+    );
+    if cfg!(unix) {
+        // Where the backslash is an ordinary character of a name, a name
+        // which holds one is one name: its bytes are hashed as they are.
+        assert_eq!(
+            package_path_bytes(Path::new("a\\c.txt")).unwrap(),
+            b"a\\c.txt"
+        );
+    }
+
+    let package = root.packages().join("form");
+    write_file(&package.join("a.txt"), "A");
+    let nested = if cfg!(windows) {
+        package.join("a\\c.txt")
+    } else {
+        package.join("a/c.txt")
+    };
+    write_file(&nested, "C");
+    let mut expected = Vec::new();
+    for (path, content) in [("a.txt", b"A"), ("a/c.txt", b"C")] {
+        expected.push(b'F');
+        expected.extend(path.as_bytes());
+        expected.push(0);
+        expected.extend((content.len() as u64).to_le_bytes());
+        expected.extend(content);
+    }
+    assert_eq!(content_digest(&package).unwrap(), sha256_hex(&expected));
+}
+
+#[test]
+fn the_digest_does_not_depend_on_the_place_of_the_package() {
+    let root = TempRoot::new("place");
+    let here = root.packages().join("alpha");
+    let there = root.path().join("elsewhere/deeper/a copy of alpha");
+    for base in [&here, &there] {
+        write_file(&base.join("lib.az"), "one");
+        write_file(&base.join("sub/.git/keep"), "kept");
+    }
+    assert!(here.is_dir() && there.is_dir());
+    assert_eq!(
+        content_digest(&here).unwrap(),
+        content_digest(&there).unwrap()
+    );
 }
 
 #[test]
@@ -209,7 +276,10 @@ fn the_removal_of_the_record_fails_the_verification() {
         panic!("a removed record is a missing record, got {error:?}");
     };
     assert_eq!(package, "alpha");
-    assert_eq!(path, &packages.join("alpha/.azro-source"));
+    // The record is named in the directory of the package, as the library
+    // resolved it (the canonical form of the system).
+    let resolved = fs::canonicalize(packages.join("alpha")).unwrap();
+    assert_eq!(path, &resolved.join(".azro-source"));
     let text = error.to_string();
     assert!(
         text.contains("'alpha'") && text.contains(".azro-source"),

@@ -14,6 +14,17 @@
 //! [`crate::UPDATE_BACKUP_PREFIX`] and ends with the name of the package, the
 //! identifier of the process and a counter. A backup without a journal (left
 //! by an update which does not write one) is recovered by the same rules.
+//!
+//! The journal has one owner at a time. A caller which runs an update itself
+//! begins the transaction with [`begin_update_in`], installs the new version
+//! with [`crate::install_update_in`] (or with [`crate::install_cloned_package_in`]
+//! on a tree it obtained by another way) and ends it with [`finish_update_in`]
+//! or [`abort_update_in`]: none of these installations writes or removes the
+//! journal. [`crate::install_from_git`] is the installation which ends the
+//! transaction itself when it finds one for the package. The two ways are
+//! never mixed: after `install_from_git`, there is nothing left to finish or
+//! to abort. The recovery ([`recover_installed_in`]) resolves a transaction
+//! which was left open, whoever began it.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -511,10 +522,11 @@ pub(crate) fn complete_install(root: &Path, package: &str, backup: &Path) -> io:
 // =========================================================================
 
 /// Start the update of the package `name` installed under `packages_root`:
-/// write the journal, then move the package to its backup. The installation
-/// which follows completes the transaction; the result is the path of the
-/// backup. An update which was interrupted is recovered first, and a journal
-/// which remains after that blocks the new transaction.
+/// write the journal, then move the package to its backup. The caller then
+/// installs the new version ([`crate::install_update_in`]) and ends the
+/// transaction with [`finish_update_in`] or [`abort_update_in`]; the result
+/// is the path of the backup. An update which was interrupted is recovered
+/// first, and a journal which remains after that blocks the new transaction.
 pub fn begin_update_in(packages_root: &Path, name: &str) -> Result<PathBuf, String> {
     let package_dir = crate::installed_package_dir_in(packages_root, name)?;
     let root = packages_root
@@ -560,7 +572,12 @@ pub fn begin_update_in(packages_root: &Path, name: &str) -> Result<PathBuf, Stri
 }
 
 /// End the update of the package `name` under `packages_root` after its new
-/// version was installed: the backup and the journal are removed.
+/// version was installed by the caller (with [`crate::install_update_in`], or
+/// with [`crate::install_cloned_package_in`] on a tree obtained by another
+/// way): the backup and the journal are removed.
+///
+/// The error says that no update is in progress when no journal names the
+/// package: none was begun, or [`crate::install_from_git`] ended it already.
 pub fn finish_update_in(packages_root: &Path, name: &str) -> Result<(), String> {
     let root = packages_root
         .canonicalize()
@@ -573,7 +590,12 @@ pub fn finish_update_in(packages_root: &Path, name: &str) -> Result<(), String> 
 }
 
 /// Abort the update of the package `name` under `packages_root`: the previous
-/// version is put back and the journal removed.
+/// version is put back and the journal removed. The caller calls it after the
+/// installation of the new version failed ([`crate::install_update_in`]).
+///
+/// The error says that no update is in progress when no journal names the
+/// package: none was begun, or [`crate::install_from_git`] put the previous
+/// version back already.
 pub fn abort_update_in(packages_root: &Path, name: &str) -> Result<(), String> {
     let root = packages_root
         .canonicalize()

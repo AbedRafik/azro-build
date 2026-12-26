@@ -6,7 +6,7 @@
 // two programs have one wording and one decision of color per stream.
 mod native_consent;
 
-use azro_cli::report::{self, EXIT_FAILURE, EXIT_USAGE, Failure};
+use azro_cli::report::{self, EXIT_FAILURE, EXIT_USAGE, Failure, FileRefusal};
 use azro_cli::term::{self, ColorChoice, Role, Styles};
 use azro_pkg::IntegrityError;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -382,7 +382,7 @@ fn package_failure(message: &str) -> Failure {
     {
         Failure::new(what).with_next_step("correct package.toml, then rerun the command")
     } else {
-        system_failure(message)
+        library_system_failure(message)
     }
 }
 
@@ -405,25 +405,41 @@ fn unknown_package(name: &str) -> Failure {
     .with_next_step("run `azro registry` to read the names of the registry, or give a GitHub shorthand: `azro add User/Lib`")
 }
 
-/// A failure the system answered: the cause and the next step follow the
-/// words of the system when they are known.
-fn system_failure(message: &str) -> Failure {
+/// A failure the system answered, when the caller holds its error: the cause
+/// and the next step follow the kind of the error ([`FileRefusal`]), never
+/// the wording of the system, which differs on Windows. `None` when the kind
+/// says nothing about a path (the failure has its own cause).
+fn system_failure(refusal: Option<FileRefusal>, message: &str) -> Failure {
     let failure = Failure::new(message.to_owned());
-    if message.contains("No such file or directory") {
-        failure
+    match refusal {
+        Some(FileRefusal::Missing) => failure
             .with_cause("the path does not exist")
-            .with_next_step("check the name of the file or the directory and the current directory, then rerun the command")
-    } else if message.contains("Permission denied") {
-        failure
-            .with_cause("this user is not allowed to do that there")
-            .with_next_step("check the rights of this user on the path, then rerun the command")
-    } else if message.contains("Is a directory") {
-        failure
+            .with_next_step("check the name of the file or the directory and the current directory, then rerun the command"),
+        Some(FileRefusal::Directory) => failure
             .with_cause("the path names a directory where a file is expected")
-            .with_next_step("give the path of a file, then rerun the command")
-    } else {
-        failure.with_next_step("read the message above, correct its cause, then rerun the command")
+            .with_next_step("give the path of a file, then rerun the command"),
+        Some(FileRefusal::Unreadable) => failure
+            .with_cause("this user is not allowed to do that there")
+            .with_next_step("check the rights of this user on the path, then rerun the command"),
+        None => failure.with_next_step("read the message above, correct its cause, then rerun the command"),
     }
+}
+
+/// The same failure for a message of the library `azro-pkg`, which hands
+/// over the text of the error of the system and not the error: the caller
+/// holds no error to classify, so the wording of Linux is read as a last
+/// resort.
+fn library_system_failure(message: &str) -> Failure {
+    let refusal = if message.contains("No such file or directory") {
+        Some(FileRefusal::Missing)
+    } else if message.contains("Is a directory") {
+        Some(FileRefusal::Directory)
+    } else if message.contains("Permission denied") {
+        Some(FileRefusal::Unreadable)
+    } else {
+        None
+    };
+    system_failure(refusal, message)
 }
 
 /// A failure about the native library of a package or about its build: the
@@ -448,7 +464,7 @@ fn native_failure(message: &str, package_dir: &Path) -> Failure {
             .at(place)
             .with_next_step("replace the path by a regular file or a real directory inside the package, then rerun the command")
     } else {
-        system_failure(message).at(place)
+        library_system_failure(message).at(place)
     }
 }
 
@@ -652,11 +668,14 @@ enum Previous {
 /// the kind of the message, and the one next step says first where the
 /// previous version is.
 fn update_failure(name: &str, source: &str, message: &str, previous: Previous) -> Failure {
-    let (cause, action): (String, String) = if message.starts_with("repository URL") {
+    let (cause, action): (String, String) = if message.starts_with("repository URL")
+        || message.starts_with("local repository")
+    {
         (
             format!(
-                "the source recorded for the package (`{}`) is not an address over HTTPS, the only kind the package system clones",
-                safe(source, 512)
+                "the source recorded for the package (`{}`) is neither an address over HTTPS nor a local repository which can be read ({})",
+                safe(source, 512),
+                safe(message, 240)
             ),
             format!(
                 "reinstall the package from an address over HTTPS: `azro remove {name}`, then `azro add git:https://github.com/User/Lib`"
@@ -706,43 +725,39 @@ fn update_failure(name: &str, source: &str, message: &str, previous: Previous) -
     .with_next_step(next_step)
 }
 
-/// Update one package as a transaction of the library: the journal is written
-/// and the previous version moved to its backup before the installation
-/// starts; the new version ends the transaction, and a failure puts the
-/// previous version back. The line of the result is printed on the output
-/// stream; the failure, when there is one, is returned for the report.
+/// Update one package as a transaction of the library which the command line
+/// owns from its beginning to its end: the journal is written and the previous
+/// version moved to its backup before the installation starts; the
+/// installation leaves the journal alone; the transaction is finished when it
+/// succeeded and aborted, which puts the previous version back, when it
+/// failed. The line of the result is printed on the output stream; the
+/// failure, when there is one, is returned for the report.
 fn update_package(name: &str, source: &str, streams: &Streams) -> Result<(), Failure> {
-    let packages_root = azro_pkg::packages_dir();
     let backup = azro_pkg::begin_update(name)
         .map_err(|message| update_failure(name, source, &message, Previous::Untouched))?;
-    match azro_pkg::install_from_git(source, name) {
-        Ok(message) => {
-            // The installation of the library ends the transaction itself
-            // when it succeeds: there is then nothing left to finish. What it
-            // left open (a backup which could not be removed) is finished
-            // here, and said when it still cannot be.
-            match azro_pkg::finish_update(name) {
-                Ok(()) => println!("{}", streams.results.success("updated")),
-                Err(_) if !packages_root.join(azro_pkg::UPDATE_JOURNAL_FILE).exists() => {
-                    println!("{}", streams.results.success("updated"));
-                }
-                Err(error) => println!(
+    match azro_pkg::install_update(source, name) {
+        Ok(message) => match azro_pkg::finish_update(name) {
+            Ok(()) => {
+                println!("{}", streams.results.success("updated"));
+                Ok(())
+            }
+            Err(error) => {
+                // The new version is installed and recorded; only the backup
+                // of the previous one could not be removed. The next command
+                // removes it, and says so if it still cannot.
+                println!(
                     "{} updated, but the previous version remains in its backup, which the next command removes: {} ({})",
                     streams.results.warning("!"),
                     safe(&error, 240),
                     safe(&message, 240)
-                ),
+                );
+                Ok(())
             }
-            Ok(())
-        }
+        },
         Err(error) => {
-            // The installation failed: the previous version is put back. The
-            // library puts it back itself when its installation went past
-            // the journal; `abort_update` does it in the other cases.
-            let restored = match azro_pkg::abort_update(name) {
-                Ok(()) => true,
-                Err(_) => azro_pkg::is_installed(name),
-            };
+            // The installation failed: the previous version is put back here
+            // and now; when it cannot be, it stays in its backup.
+            let restored = azro_pkg::abort_update(name).is_ok();
             if restored {
                 println!(
                     "{} update failed; the previous package is restored: {}",
@@ -1055,8 +1070,9 @@ fn recorded_origin(package_dir: &Path) -> Option<(String, Option<String>)> {
 
 /// Print what the record of the installation says and whether the content of
 /// the package is still the one it recorded: `verified`; a `mismatch`, with
-/// the digest recorded and the digest found, which fails; or the absence of
-/// a record the verification can use, said plainly.
+/// the digest recorded and the digest found, which fails; a record which
+/// cannot be read, which fails like a mismatch; or the absence of a record,
+/// said plainly.
 fn print_integrity(package_name: &str, streams: &Streams) -> Result<(), CommandFailure> {
     let shown = safe(package_name, 128);
     let reinstall = format!(
@@ -1110,13 +1126,22 @@ fn print_integrity(package_name: &str, streams: &Streams) -> Result<(), CommandF
             Ok(())
         }
         Err(IntegrityError::UnreadableRecord { path, reason, .. }) => {
-            println!("  integrity:   no record which can be read");
-            streams.note(&format!(
-                "the record of the installation of package '{shown}' cannot be read at {} ({}): it was written by an older version of azro, or it was damaged, so the content cannot be verified; {reinstall}",
-                safe(&path.display().to_string(), 240),
-                safe(&reason, 240)
-            ));
-            Ok(())
+            println!(
+                "  integrity:   {}",
+                streams.results.error("no record which can be read")
+            );
+            // A record which cannot be read verifies nothing: like a
+            // mismatch, it is a failure of the verification.
+            Err(Failure::new(format!(
+                "the record of the installation of package '{shown}' cannot be read at {}: {reason}",
+                safe(&path.display().to_string(), 240)
+            ))
+            .at(path.display().to_string())
+            .with_cause(
+                "the record was written by an older version of azro, or it was damaged, so the content of the package cannot be verified",
+            )
+            .with_next_step(reinstall)
+            .into())
         }
         Err(IntegrityError::UnreadableContent { path, reason, .. }) => {
             println!("  integrity:   cannot be verified");
@@ -1245,9 +1270,12 @@ fn cmd_new(
 
 /// A file or a directory that cannot be written.
 fn cannot_write(place: &str, error: std::io::Error) -> CommandFailure {
-    system_failure(&format!("cannot write '{place}': {error}"))
-        .at(place.to_owned())
-        .into()
+    system_failure(
+        FileRefusal::of_error(&error),
+        &format!("cannot write '{place}': {error}"),
+    )
+    .at(place.to_owned())
+    .into()
 }
 
 /// `azro init` — initialize a package in the current directory.
@@ -1262,7 +1290,10 @@ fn cmd_init(name: Option<String>, template: &str, streams: &Streams) -> Result<(
         }
         None => {
             let cwd = std::env::current_dir().map_err(|error| {
-                system_failure(&format!("cannot get the current directory: {error}"))
+                system_failure(
+                    FileRefusal::of_error(&error),
+                    &format!("cannot get the current directory: {error}"),
+                )
             })?;
             let dir_name = cwd
                 .file_name()
@@ -1352,8 +1383,12 @@ fn cmd_init(name: Option<String>, template: &str, streams: &Streams) -> Result<(
 ///   3. Entry file parses without errors
 ///   4. All declared dependencies are installed
 fn cmd_verify(streams: &Streams) -> Result<(), CommandFailure> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| system_failure(&format!("cannot get the current directory: {error}")))?;
+    let cwd = std::env::current_dir().map_err(|error| {
+        system_failure(
+            FileRefusal::of_error(&error),
+            &format!("cannot get the current directory: {error}"),
+        )
+    })?;
 
     streams.note(&format!(
         "verifying the package in {}",
@@ -1544,8 +1579,12 @@ fn cmd_verify(streams: &Streams) -> Result<(), CommandFailure> {
 
 /// `azro publish` — guide for publishing a package to GitHub (decentralized registry).
 fn cmd_publish(streams: &Streams) -> Result<(), CommandFailure> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| system_failure(&format!("cannot get the current directory: {error}")))?;
+    let cwd = std::env::current_dir().map_err(|error| {
+        system_failure(
+            FileRefusal::of_error(&error),
+            &format!("cannot get the current directory: {error}"),
+        )
+    })?;
 
     println!("{}", streams.results.heading("azro publish guide"));
     println!();
@@ -2680,8 +2719,12 @@ fn find_built_native_library(
 }
 
 fn cmd_native_build(debug: bool, streams: &Streams) -> Result<(), CommandFailure> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| system_failure(&format!("cannot get the current directory: {error}")))?;
+    let cwd = std::env::current_dir().map_err(|error| {
+        system_failure(
+            FileRefusal::of_error(&error),
+            &format!("cannot get the current directory: {error}"),
+        )
+    })?;
     let native_dir = cwd.join("native");
     let native_place = native_dir.display().to_string();
 
@@ -2711,7 +2754,10 @@ fn cmd_native_build(debug: bool, streams: &Streams) -> Result<(), CommandFailure
     package(azro_pkg::validate_native_library_name(&meta))?;
 
     let package_root = cwd.canonicalize().map_err(|error| {
-        system_failure(&format!("cannot resolve the package directory: {error}"))
+        system_failure(
+            FileRefusal::of_error(&error),
+            &format!("cannot resolve the package directory: {error}"),
+        )
     })?;
     let native_metadata = std::fs::symlink_metadata(&native_dir).map_err(|_| {
         Failure::new("no real `native/` directory found in the package")
@@ -2725,9 +2771,10 @@ fn cmd_native_build(debug: bool, streams: &Streams) -> Result<(), CommandFailure
             .into());
     }
     let canonical_native_dir = native_dir.canonicalize().map_err(|error| {
-        system_failure(&format!(
-            "cannot resolve the native build directory: {error}"
-        ))
+        system_failure(
+            FileRefusal::of_error(&error),
+            &format!("cannot resolve the native build directory: {error}"),
+        )
     })?;
     if canonical_native_dir.parent() != Some(package_root.as_path()) {
         return Err(Failure::new(
@@ -2778,10 +2825,13 @@ fn cmd_native_build(debug: bool, streams: &Streams) -> Result<(), CommandFailure
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(system_failure(&format!(
-                    "cannot inspect the Cargo target path {}: {error}",
-                    directory.display()
-                ))
+                return Err(system_failure(
+                    FileRefusal::of_error(&error),
+                    &format!(
+                        "cannot inspect the Cargo target path {}: {error}",
+                        directory.display()
+                    ),
+                )
                 .at(directory.display().to_string())
                 .into());
             }
@@ -2830,10 +2880,13 @@ fn cmd_native_build(debug: bool, streams: &Streams) -> Result<(), CommandFailure
     // treat an older library already present in native/ as the new build output.
     let target_dir = target_profile_dir;
     let metadata = std::fs::symlink_metadata(&target_dir).map_err(|error| {
-        system_failure(&format!(
-            "expected the Cargo build directory {}: {error}",
-            target_dir.display()
-        ))
+        system_failure(
+            FileRefusal::of_error(&error),
+            &format!(
+                "expected the Cargo build directory {}: {error}",
+                target_dir.display()
+            ),
+        )
     })?;
     if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
         return Err(Failure::new(format!(
@@ -2953,19 +3006,27 @@ fn cmd_native_list(streams: &Streams) -> Result<(), CommandFailure> {
     let mut native_pkgs = Vec::new();
     let entries = std::fs::read_dir(&pkgs_dir).map_err(|error| {
         at(
-            system_failure(&format!("cannot read the packages directory: {error}")).into(),
+            system_failure(
+                FileRefusal::of_error(&error),
+                &format!("cannot read the packages directory: {error}"),
+            )
+            .into(),
             packages_place(),
         )
     })?;
     for entry in entries {
         let entry = entry.map_err(|error| {
-            system_failure(&format!(
-                "cannot read an entry of the packages directory: {error}"
-            ))
+            system_failure(
+                FileRefusal::of_error(&error),
+                &format!("cannot read an entry of the packages directory: {error}"),
+            )
         })?;
-        let entry_type = entry
-            .file_type()
-            .map_err(|error| system_failure(&format!("cannot inspect a package entry: {error}")))?;
+        let entry_type = entry.file_type().map_err(|error| {
+            system_failure(
+                FileRefusal::of_error(&error),
+                &format!("cannot inspect a package entry: {error}"),
+            )
+        })?;
         let installed_name = entry.file_name();
         if entry_type.is_symlink()
             || !entry_type.is_dir()
@@ -3231,10 +3292,10 @@ fn cmd_syntax_apply(target: &str, streams: &Streams) -> Result<(), CommandFailur
     let files: Vec<PathBuf> = if target == "*" {
         let mut collected = Vec::new();
         let entries = fs::read_dir(&cwd).map_err(|error| {
-            system_failure(&format!(
-                "cannot read the directory '{}': {error}",
-                cwd.display()
-            ))
+            system_failure(
+                FileRefusal::of_error(&error),
+                &format!("cannot read the directory '{}': {error}", cwd.display()),
+            )
         })?;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -3452,7 +3513,7 @@ fn cmd_syntax_info(streams: &Streams) -> Result<(), CommandFailure> {
 
 fn cmd_run(path: &Path, streams: &Streams) -> Result<(), CommandFailure> {
     let raw = azro_pkg::read_source_file_bounded(path)
-        .map_err(|message| report::unreadable_file(&message))?;
+        .map_err(|message| report::unreadable_file(report::FileRefusal::of_path(path), &message))?;
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let table =

@@ -198,7 +198,7 @@ fn install_native_loader_hook() {
 /// is discovered in the current working directory).
 fn read_source_with_profile(path: &Path, streams: &Streams) -> Result<String, Failure> {
     let raw = azro_pkg::read_source_file_bounded(path)
-        .map_err(|message| report::unreadable_file(&message))?;
+        .map_err(|message| report::unreadable_file(report::FileRefusal::of_path(path), &message))?;
     // Discover syntax profile in the current working directory.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     match azro_syntax::load_for_dir(&cwd) {
