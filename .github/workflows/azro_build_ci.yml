@@ -2,12 +2,15 @@
 # code in this checkout with a pinned toolchain on standard GitHub-hosted runners.
 # The llvm-feature job installs LLVM 23 from the LLVM apt repository and runs the
 # feature build of azro-codegen (Inkwell 0.11.0, llvm-sys 231) on Linux only.
+# A push to a lane of validation (agent/<agent-id>/<task-id>) runs the llvm-feature
+# job only: the lane proves code which needs LLVM 23.1 before it reaches main.
 name: build
 on:
   push:
     branches:
       - main
       - "snapshot/**"
+      - "agent/**"
   pull_request:
     branches:
       - main
@@ -23,6 +26,7 @@ env:
 jobs:
   linux:
     name: Linux fmt, clippy, debug and release tests
+    if: ${{ !startsWith(github.ref, 'refs/heads/agent/') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -54,6 +58,7 @@ jobs:
         run: cargo test --workspace --release --locked
   windows:
     name: Windows debug and release tests
+    if: ${{ !startsWith(github.ref, 'refs/heads/agent/') }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
