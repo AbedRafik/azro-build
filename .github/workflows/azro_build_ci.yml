@@ -1,9 +1,8 @@
 # Destination-owned build workflow of the azro-build mirror. It builds only the
 # code in this checkout with a pinned toolchain on standard GitHub-hosted runners.
-# The llvm-feature job installs LLVM 23 from the LLVM apt repository and runs the
-# feature build of azro-codegen (Inkwell 0.11.0, llvm-sys 231) on Linux only.
-# A push to a lane of validation (agent/<agent-id>/<task-id>) runs the llvm-feature
-# job only: the lane proves code which needs LLVM 23.1 before it reaches main.
+# The workflow validates task-owned agent branches with Linux and Windows tests,
+# plus the LLVM 23.1 feature build (Inkwell 0.11.0, llvm-sys 231) on Linux.
+# Agent branches receive the same required validation jobs before code promotion.
 name: build
 on:
   push:
