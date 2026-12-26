@@ -5,7 +5,9 @@
 //! Shared by the tests of `azro-codegen` in both configurations: without
 //! LLVM every fixture must pass the structural verifier; with the
 //! `llvm23-1` feature each one lowers, compiles, links and must print what
-//! the interpreter printed (the `.out` and `.status` files of AZ-0013).
+//! the interpreter printed (the `.out` and `.status` files of AZ-0013, or
+//! the output recorded by [`recorded_case`] for a fixture without a file in
+//! the corpus).
 //!
 //! What the fixtures assume of the frontend, for the subset only: a binding
 //! defined on every path is one SSA value per version (T16, no slot); a
@@ -157,6 +159,13 @@ impl FnBuilder {
     /// `%r = const.float X`.
     pub fn cfloat(&mut self, number: f64) -> ValueId {
         self.instruction(Op::ConstFloat(number), None, None)
+    }
+
+    /// `%r = const.str "<text>"`, without a written result type: the text is
+    /// the slice of a literal the frontend folds (LANG-10), already in its
+    /// final form.
+    pub fn cstr(&mut self, text: &str) -> ValueId {
+        self.instruction(Op::ConstStr(text.to_owned()), None, None)
     }
 
     /// `%r = <op> %a, %b` for a binary operation of two ints or two bools,
@@ -372,11 +381,19 @@ impl FnBuilder {
         let boxed = self.boxed(value, Type::Dynamic);
         self.print(&boxed);
     }
+
+    /// `? expr` for a str: box it and print it, inside one expression.
+    pub fn print_str(&mut self, value: &ValueId) {
+        let boxed = self.boxed(value, Type::Dynamic);
+        self.print(&boxed);
+    }
 }
 
 /// The fixtures: one module per corpus case of the subset, in corpus order,
-/// plus `stack_overflow`, which has no corpus case (its expectation is the
-/// interpreter's OBSERVED X18 of RUNTIME_ABI 10.3 and RET-6).
+/// plus `slice_str_literal` and `stack_overflow`, which have no corpus case
+/// (the program and the output of the interpreter of the first are recorded
+/// by [`recorded_case`]; the expectation of the second is the interpreter's
+/// OBSERVED X18 of RUNTIME_ABI 10.3 and RET-6).
 pub fn fixtures() -> Vec<(&'static str, Module)> {
     vec![
         ("bindings_assign", bindings_assign()),
@@ -402,6 +419,7 @@ pub fn fixtures() -> Vec<(&'static str, Module)> {
         ("int_wrap_mul", int_wrap_mul()),
         ("int_wrap_sub", int_wrap_sub()),
         ("logic_short_circuit", logic_short_circuit()),
+        ("slice_str_literal", slice_str_literal()),
         ("stack_overflow", stack_overflow()),
         ("while_break_continue", while_break_continue()),
         ("while_loop", while_loop()),
@@ -960,6 +978,21 @@ fn logic_short_circuit() -> Module {
     module("logic_short_circuit", vec![f.finish()])
 }
 
+/// `slice_str_literal.az`: a slice of a `str` literal with literal bounds is
+/// one `const.str` once the frontend has folded it (LANG-10): `"héllo"[1:3]`
+/// prints `él`, `"héllo"[-3:]` prints `llo`, `"héllo"[::-1]` prints `olléh`,
+/// `"héllo"[:2:-1]` prints `ol` and `""[1:]` prints an empty line. The bytes
+/// are in UTF-8: `él` is 3 bytes, `olléh` is 6 and the last literal is empty.
+fn slice_str_literal() -> Module {
+    let mut f = body();
+    for text in ["él", "llo", "olléh", "ol", ""] {
+        let value = f.cstr(text);
+        f.print_str(&value);
+    }
+    f.ret(None);
+    module("slice_str_literal", vec![f.finish()])
+}
+
 /// `fn r(n) { r(n + 1) }; r(0)`: the call-depth bracket ends the program with
 /// `stack overflow: max depth 1000` (RET-6; RUNTIME_ABI 10.3, X18).
 fn stack_overflow() -> Module {
@@ -997,6 +1030,40 @@ pub struct Case {
     pub stdout: Vec<u8>,
     /// The outcome expected.
     pub expectation: Expectation,
+}
+
+/// A fixture whose case is not a file of the corpus (the corpus belongs to
+/// `azro-cli`): the program the fixture stands for and what the interpreter
+/// printed on it, so that the differential tests compare the compiled program
+/// with the interpreter as they do for a corpus case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedCase {
+    /// The program, as `<name>.az` would hold it.
+    pub program: &'static str,
+    /// The exact standard output of `azroc run` on the program, which ends
+    /// with status 0.
+    pub stdout: &'static [u8],
+}
+
+/// `slice_str_literal.az`.
+const SLICE_STR_LITERAL: &str = "# A slice of a `str` literal with literal bounds: one `const.str`.\n\
+     ? \"héllo\"[1:3]\n\
+     ? \"héllo\"[-3:]\n\
+     ? \"héllo\"[::-1]\n\
+     ? \"héllo\"[:2:-1]\n\
+     ? \"\"[1:]\n";
+
+/// The fixtures without a file in the corpus; `None` for every other name.
+/// `stack_overflow` is not here: its program cannot be run live, and its
+/// expectation is a constant of `differential.rs`.
+pub fn recorded_case(name: &str) -> Option<RecordedCase> {
+    match name {
+        "slice_str_literal" => Some(RecordedCase {
+            program: SLICE_STR_LITERAL,
+            stdout: b"\xC3\xA9l\nllo\noll\xC3\xA9h\nol\n\n",
+        }),
+        _ => None,
+    }
 }
 
 /// The corpus of AZ-0013: `crates/azro-cli/tests/compat/L0`.

@@ -1,16 +1,105 @@
 // azro — package manager + syntax profile manager + runner for azro lang
+//
+// The results go to the output stream; the notes, the warnings and the
+// failures go to the error stream. Both speak through the roles of `term`
+// and the reports of `report`, shared with `azroc` by the library, so the
+// two programs have one wording and one decision of color per stream.
 mod native_consent;
 
-use clap::{Parser, Subcommand};
-use colored::Colorize;
+use azro_cli::report::{self, EXIT_FAILURE, EXIT_USAGE, Failure};
+use azro_cli::term::{self, ColorChoice, Role, Styles};
+use azro_pkg::IntegrityError;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use azro_interpreter::{Interpreter, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// The name of the program as the user types it, whatever the name of its
+/// file (`azro.exe` on Windows).
+const PROGRAM: &str = "azro";
+
 static NATIVE_LOAD_ASSUME_YES: AtomicBool = AtomicBool::new(false);
+
+/// The two streams of the program, each with its own decision of color: the
+/// output stream carries the results, the error stream the diagnostics and
+/// the notices. Their decisions are taken once, in `main`.
+#[derive(Clone, Copy)]
+struct Streams {
+    results: Styles,
+    diagnostics: Styles,
+}
+
+impl Streams {
+    fn new(choice: ColorChoice) -> Self {
+        Self {
+            results: Styles::stdout(choice),
+            diagnostics: Styles::stderr(choice),
+        }
+    }
+
+    /// A notice on the error stream: what the program is doing, or a remark
+    /// that is not a result.
+    fn note(&self, text: &str) {
+        eprintln!("{} {text}", self.diagnostics.accent("note:"));
+    }
+
+    /// A warning on the error stream: what deserves attention without
+    /// failing.
+    fn warn(&self, text: &str) {
+        eprintln!("{} {text}", self.diagnostics.warning("warning:"));
+    }
+
+    /// One line of a list of results: a marker and its text, indented.
+    fn item(&self, marker: &str, role: Role, text: &str) {
+        println!("  {} {text}", self.results.paint(role, marker));
+    }
+
+    fn ok(&self, text: &str) {
+        self.item("✓", Role::Success, text);
+    }
+
+    fn bad(&self, text: &str) {
+        self.item("✗", Role::Error, text);
+    }
+
+    fn attention(&self, text: &str) {
+        self.item("!", Role::Warning, text);
+    }
+
+    fn muted(&self, text: &str) {
+        self.item("•", Role::Secondary, text);
+    }
+}
+
+/// Why a command stops: the report written on the error stream and the code
+/// of the exit of the program (1 for a failure, 2 for a usage error).
+struct CommandFailure {
+    report: Box<Failure>,
+    code: i32,
+}
+
+impl From<Failure> for CommandFailure {
+    fn from(report: Failure) -> Self {
+        Self {
+            report: Box::new(report),
+            code: EXIT_FAILURE,
+        }
+    }
+}
+
+impl CommandFailure {
+    /// A usage error: the exit code is 2, as for every usage error of
+    /// `azroc`.
+    fn usage(report: Failure) -> Self {
+        Self {
+            report: Box::new(report),
+            code: EXIT_USAGE,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -23,6 +112,14 @@ struct Cli {
     /// Skip native-module confirmation prompts; security warnings remain visible.
     #[arg(short = 'y', long = "yes", global = true)]
     yes: bool,
+    /// Color the output: auto (on a terminal only), always or never
+    #[arg(
+        long = "color",
+        value_name = "WHEN",
+        global = true,
+        default_value = "auto"
+    )]
+    color: ColorChoice,
     #[command(subcommand)]
     command: Command,
 }
@@ -31,6 +128,10 @@ struct Cli {
 enum Command {
     // ─────────────────── Package management ───────────────────
     /// Install a package: `azro add User/Lib` (GitHub shorthand) or `azro add name` (registry)
+    #[command(
+        long_about = "Install a package from GitHub, from the official registry or from a Git repository.",
+        after_long_help = "Sources:\n  User/Lib           GitHub shorthand: https://github.com/User/Lib\n  name               a package of the official registry\n  git:https://…      a Git repository over HTTPS\n  github:User/Lib    the GitHub shorthand, spelled out\n\nExamples:\n  azro add User/Lib\n  azro add name\n  azro add git:https://github.com/User/Lib"
+    )]
     Add {
         /// Package source: `User/Lib` (GitHub), `name` (registry), or `git:<url>`
         package: String,
@@ -118,8 +219,12 @@ enum NativeAction {
 #[derive(Subcommand)]
 enum SyntaxAction {
     /// Create a new syntax.toml in the current directory
+    #[command(
+        long_about = "Create a new syntax profile (syntax.toml) in the current directory, from a template.",
+        after_long_help = "Templates:\n  hindi     the Hindi profile (Devanagari)\n  python    the Python-style profile\n  blank     a profile without aliases, to write your own\n\nExamples:\n  azro syntax init --template hindi\n  azro syntax init --template python\n  azro syntax init"
+    )]
     Init {
-        /// Profile template to use: arabic, hindi, python, or blank
+        /// Profile template to use: hindi, python, or blank
         #[arg(long, default_value = "blank")]
         template: String,
         /// Output filename (default: syntax.toml)
@@ -140,34 +245,239 @@ enum SyntaxAction {
 fn main() {
     azro_std::register_all();
     install_native_loader_hook();
-    let cli = Cli::parse();
+    let cli = parse_cli();
     NATIVE_LOAD_ASSUME_YES.store(cli.yes, Ordering::Relaxed);
+    let streams = Streams::new(cli.color);
     let result = match cli.command {
-        Command::Add { package, name } => cmd_add(&package, name),
-        Command::Remove { package } => cmd_remove(&package),
-        Command::Update => cmd_update(),
-        Command::Upgrade => cmd_upgrade(),
-        Command::Search { query } => cmd_search(&query),
-        Command::List => cmd_list(),
-        Command::Registry => cmd_registry(),
-        Command::Info { package } => cmd_info(&package),
+        Command::Add { package, name } => cmd_add(&package, name, &streams),
+        Command::Remove { package } => cmd_remove(&package, &streams),
+        Command::Update => cmd_update(&streams),
+        Command::Upgrade => cmd_upgrade(&streams),
+        Command::Search { query } => cmd_search(&query, &streams),
+        Command::List => cmd_list(&streams),
+        Command::Registry => cmd_registry(&streams),
+        Command::Info { package } => cmd_info(&package, &streams),
         Command::New {
             name,
             template,
             git,
-        } => cmd_new(&name, &template, git),
-        Command::Init { name, template } => cmd_init(name, &template),
-        Command::Verify => cmd_verify(),
-        Command::Publish => cmd_publish(),
-        Command::Native { action } => cmd_native(action),
-        Command::Syntax { action } => cmd_syntax(action),
-        Command::Run { file } => cmd_run(&file),
+        } => cmd_new(&name, &template, git, &streams),
+        Command::Init { name, template } => cmd_init(name, &template, &streams),
+        Command::Verify => cmd_verify(&streams),
+        Command::Publish => cmd_publish(&streams),
+        Command::Native { action } => cmd_native(action, &streams),
+        Command::Syntax { action } => cmd_syntax(action, &streams),
+        Command::Run { file } => cmd_run(&file, &streams),
     };
-    if let Err(error) = result {
-        let safe_error = azro_pkg::sanitize_terminal_text(&error, 4096);
-        eprintln!("{} {}", "error:".red().bold(), safe_error);
-        std::process::exit(1);
+    if let Err(failure) = result {
+        eprintln!("{}", failure.report.render(&streams.diagnostics));
+        std::process::exit(failure.code);
     }
+}
+
+/// The command line, parsed by clap. What clap answers itself (`--help`,
+/// `--version`, a usage error) goes through the roles of `term`, on the
+/// stream of clap and with its exit code: 0 for the help and the version,
+/// 2 for a usage error.
+fn parse_cli() -> Cli {
+    // The answer of clap follows `--color`, read here before the argument
+    // is parsed: one decision of color for the whole output.
+    let color = term::requested_color(std::env::args_os());
+    let mut command = Cli::command();
+    let mut matches = match command.try_get_matches_from_mut(std::env::args_os()) {
+        Ok(matches) => matches,
+        Err(error) => clap_failure(error, color),
+    };
+    match Cli::from_arg_matches_mut(&mut matches) {
+        Ok(cli) => cli,
+        Err(error) => clap_failure(error, color),
+    }
+}
+
+/// The answer of clap on its stream, written as clap would write it: a
+/// closed pipe is not an error of the program.
+fn clap_failure(error: clap::Error, color: ColorChoice) -> ! {
+    let text = error.render().to_string();
+    let written = if error.use_stderr() {
+        write(
+            &report::clap_error_as(PROGRAM, &text, &Styles::stderr(color)),
+            &mut std::io::stderr(),
+        )
+    } else {
+        write(
+            &report::clap_help(&text, &Styles::stdout(color)),
+            &mut std::io::stdout(),
+        )
+    };
+    // A closed pipe is not an error of the program: the code is that of the
+    // answer of clap. The help and the version succeed, a usage error does
+    // not.
+    let _ = written;
+    std::process::exit(if error.use_stderr() {
+        EXIT_USAGE
+    } else {
+        report::EXIT_SUCCESS
+    })
+}
+
+/// Write one rendered text on one stream, then flush the stream.
+fn write(text: &str, stream: &mut dyn Write) -> std::io::Result<()> {
+    stream.write_all(text.as_bytes())?;
+    stream.flush()
+}
+
+/// `text` without the characters the terminal must not receive, cut to
+/// `max_chars` characters.
+fn safe(text: &str, max_chars: usize) -> String {
+    azro_pkg::sanitize_terminal_text(text, max_chars)
+}
+
+/// The directory the command runs in, as the user sees it.
+fn current_directory() -> String {
+    std::env::current_dir()
+        .map(|directory| directory.display().to_string())
+        .unwrap_or_else(|_| ".".to_owned())
+}
+
+/// The directory of the installed packages, as a report names it.
+fn packages_place() -> String {
+    azro_pkg::packages_dir().display().to_string()
+}
+
+/// The result of a function of `azro-pkg`, whose message says what failed:
+/// the report adds where, the likely cause and the next step.
+fn package<T>(result: Result<T, String>) -> Result<T, CommandFailure> {
+    result.map_err(|message| package_failure(&message).into())
+}
+
+/// The failure of a function of `azro-pkg`, by the kind of its message.
+fn package_failure(message: &str) -> Failure {
+    let what = message.to_owned();
+    if message.contains("is not installed") {
+        Failure::new(what)
+            .at(packages_place())
+            .with_cause("no package of that name is installed there")
+            .with_next_step("run `azro list` to see the installed packages, or install the package first: `azro add User/Lib` takes a GitHub repository, `azro add name` a package of the official registry")
+    } else if message.starts_with("package name") || message.starts_with("invalid native") {
+        invalid_name(message)
+    } else if message.contains("already installed") {
+        Failure::new(what)
+            .at(packages_place())
+            .with_next_step("run `azro remove <name>` first, or install it under another name with `azro add <source> --name <new-name>`")
+    } else if message.starts_with("repository URL") {
+        Failure::new(what)
+            .at("the source given to `azro add`")
+            .with_next_step("give a GitHub shorthand (`User/Lib`) or an HTTPS address (`git:https://github.com/User/Lib`), without query string nor fragment")
+    } else if message.starts_with("failed to run git") {
+        Failure::new(what)
+            .with_cause("git is not installed or cannot be started")
+            .with_next_step("install git, then rerun the command")
+    } else if message.starts_with("git clone failed") {
+        Failure::new(what)
+            .with_cause("the repository could not be cloned: it may not exist, this user may not read it, or the network may be unreachable")
+            .with_next_step("check the address of the repository and the access to the network, then rerun the command")
+    } else if message.contains("package.toml")
+        || message.starts_with("only a native-only package")
+        || message.starts_with("package entry path")
+    {
+        Failure::new(what).with_next_step("correct package.toml, then rerun the command")
+    } else {
+        system_failure(message)
+    }
+}
+
+/// A name the package system refuses.
+fn invalid_name(message: &str) -> Failure {
+    Failure::new(message.to_owned())
+        .with_cause("a package name is not empty, is at most 128 bytes, and holds only characters portable across the supported filesystems")
+        .with_next_step("give another name (letters, digits, '-' and '_' are safe), or override the derived name with `--name`")
+}
+
+/// A name that is neither a GitHub shorthand nor a package of the official
+/// registry.
+fn unknown_package(name: &str) -> Failure {
+    Failure::new(format!(
+        "package '{}' is not in the official registry",
+        safe(name, 128)
+    ))
+    .at("the official registry (registry/official.toml)")
+    .with_cause("a name without a slash is looked up in the official registry, which has no entry of that name")
+    .with_next_step("run `azro registry` to read the names of the registry, or give a GitHub shorthand: `azro add User/Lib`")
+}
+
+/// A failure the system answered: the cause and the next step follow the
+/// words of the system when they are known.
+fn system_failure(message: &str) -> Failure {
+    let failure = Failure::new(message.to_owned());
+    if message.contains("No such file or directory") {
+        failure
+            .with_cause("the path does not exist")
+            .with_next_step("check the name of the file or the directory and the current directory, then rerun the command")
+    } else if message.contains("Permission denied") {
+        failure
+            .with_cause("this user is not allowed to do that there")
+            .with_next_step("check the rights of this user on the path, then rerun the command")
+    } else if message.contains("Is a directory") {
+        failure
+            .with_cause("the path names a directory where a file is expected")
+            .with_next_step("give the path of a file, then rerun the command")
+    } else {
+        failure.with_next_step("read the message above, correct its cause, then rerun the command")
+    }
+}
+
+/// A failure about the native library of a package or about its build: the
+/// message says what, the next step follows its kind.
+fn native_failure(message: &str, package_dir: &Path) -> Failure {
+    let place = package_dir.display().to_string();
+    if message.starts_with("native library not found") {
+        Failure::new(message.to_owned())
+            .at(place)
+            .with_cause("the library was not built, or the package was installed without it")
+            .with_next_step("run `azro native build` in the directory of the package, or install the package again with `azro add`")
+    } else if message.starts_with("Cargo produced") {
+        Failure::new(message.to_owned())
+            .at(place)
+            .with_cause("Cargo did not produce the one shared library the package declares")
+            .with_next_step("check `crate-type = [\"cdylib\"]` in native/Cargo.toml and the name of the library in package.toml, then rerun `azro native build`")
+    } else if message.contains("symlink")
+        || message.starts_with("refusing")
+        || message.contains("must be")
+    {
+        Failure::new(message.to_owned())
+            .at(place)
+            .with_next_step("replace the path by a regular file or a real directory inside the package, then rerun the command")
+    } else {
+        system_failure(message).at(place)
+    }
+}
+
+/// A native module was not loaded, or not built, because the approval was
+/// not given.
+fn consent_failure(message: &str, action: &str) -> Failure {
+    Failure::new(message.to_owned())
+        .with_cause("a native module runs with the rights of this user: it is loaded only after a visible approval")
+        .with_next_step(format!(
+            "review the package, then rerun the command with `--yes` to {action} it"
+        ))
+}
+
+/// A failure about the syntax profile: the message says what, the profile
+/// is where.
+fn profile_failure(message: &str, path: Option<&Path>) -> Failure {
+    let failure = report::profile_error(message);
+    match path {
+        Some(path) => failure.at(path.display().to_string()),
+        None => failure,
+    }
+}
+
+/// No syntax profile was found for the current directory.
+fn no_profile(cwd: &Path) -> Failure {
+    Failure::new("no syntax.toml found for the current directory")
+        .at(cwd.display().to_string())
+        .with_cause("a syntax profile is looked up in the current directory and in the directories above it")
+        .with_next_step("run `azro syntax init --template hindi` to create one, or run the command in the directory of the profile")
 }
 
 /// Install the native-module loader hook so `import <native_pkg>` works
@@ -213,14 +523,47 @@ fn install_native_loader_hook() {
 // Package management
 // =========================================================================
 
-fn cmd_add(package: &str, name_override: Option<String>) -> Result<(), String> {
+/// Run the recovery of the library at the start of a command which reads or
+/// changes an installed package, and say on the error stream, for each update
+/// which was interrupted, what was found and what was done. A state the
+/// library does not resolve by itself is a warning: the previous version
+/// stays in its backup until the user acts.
+fn recover_and_note(streams: &Streams) {
+    for recovery in azro_pkg::recover_installed() {
+        let package = if recovery.package.is_empty() {
+            "a package".to_owned()
+        } else {
+            format!("package '{}'", safe(&recovery.package, 128))
+        };
+        let detail = safe(&recovery.detail, 400);
+        if recovery.action == azro_pkg::RecoveryAction::LeftAlone {
+            streams.warn(&format!(
+                "an update of {package} was interrupted and was left as it is: {detail}"
+            ));
+            streams.note(&format!(
+                "look at what the message above says was kept, under {}, then rerun the command",
+                packages_place()
+            ));
+        } else {
+            streams.note(&format!(
+                "recovered the update of {package} which was interrupted: {detail}"
+            ));
+        }
+    }
+}
+
+fn cmd_add(
+    package_source: &str,
+    name_override: Option<String>,
+    streams: &Streams,
+) -> Result<(), CommandFailure> {
     // Determine the package name and source.
     // Supported formats:
     //   1. `User/Lib`       — GitHub shorthand → https://github.com/User/Lib
     //   2. `name`           — official registry lookup
     //   3. `git:<url>`      — raw Git URL
     //   4. `github:User/Lib`— explicit GitHub (legacy, still works)
-    let (pkg_name, source) = if let Some(rest) = package.strip_prefix("github:") {
+    let (pkg_name, source) = if let Some(rest) = package_source.strip_prefix("github:") {
         // Legacy explicit GitHub form.
         let name = name_override.unwrap_or_else(|| {
             rest.trim_end_matches('/')
@@ -231,7 +574,7 @@ fn cmd_add(package: &str, name_override: Option<String>) -> Result<(), String> {
                 .to_string()
         });
         (name, format!("https://github.com/{}", rest))
-    } else if let Some(url) = package.strip_prefix("git:") {
+    } else if let Some(url) = package_source.strip_prefix("git:") {
         // Raw HTTPS Git URL. Remove the transport prefix before calling Git.
         let name = name_override.unwrap_or_else(|| {
             let path = url
@@ -246,239 +589,333 @@ fn cmd_add(package: &str, name_override: Option<String>) -> Result<(), String> {
                 .to_string()
         });
         (name, url.to_string())
-    } else if package.contains('/') {
+    } else if package_source.contains('/') {
         // User/Lib shorthand → GitHub.
         let name = name_override.unwrap_or_else(|| {
-            package
+            package_source
                 .trim_end_matches('/')
                 .split('/')
                 .next_back()
-                .unwrap_or(package)
+                .unwrap_or(package_source)
                 .trim_end_matches(".git")
                 .to_string()
         });
-        let url = format!("https://github.com/{}", package);
+        let url = format!("https://github.com/{}", package_source);
         (name, url)
     } else {
         // Official registry lookup
-        let entry = azro_pkg::read_registry_entry(package)
-            .ok_or_else(|| format!("package '{}' not found in registry", package))?;
+        let entry = azro_pkg::read_registry_entry(package_source)
+            .ok_or_else(|| unknown_package(package_source))?;
         let name = name_override.unwrap_or_else(|| entry.name.clone());
         (name, entry.repository)
     };
 
     // Validate before writing package-controlled text to the terminal.
-    azro_pkg::validate_pkg_name(&pkg_name)?;
-    println!(
-        "{} installing {}...",
-        "→".cyan(),
-        azro_pkg::sanitize_terminal_text(&pkg_name, 128).bold()
-    );
+    package(azro_pkg::validate_pkg_name(&pkg_name))?;
+    // An update which was interrupted is recovered before this installation
+    // takes its place.
+    recover_and_note(streams);
+    streams.note(&format!(
+        "installing '{}' from {}",
+        safe(&pkg_name, 128),
+        safe(&azro_pkg::sanitize_package_source_url(&source), 512)
+    ));
 
-    let result = azro_pkg::install_from_git(&source, &pkg_name);
-
-    match result {
-        Ok(msg) => {
-            println!("{} {}", "✓".green().bold(), msg);
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
-}
-
-fn cmd_remove(package: &str) -> Result<(), String> {
-    azro_pkg::validate_pkg_name(package)?;
-    println!(
-        "{} removing {}...",
-        "→".cyan(),
-        azro_pkg::sanitize_terminal_text(package, 128).bold()
-    );
-    let msg = azro_pkg::remove_package(package)?;
-    println!("{} {}", "✓".green().bold(), msg);
+    let message = package(azro_pkg::install_from_git(&source, &pkg_name))?;
+    println!("{} {message}", streams.results.success("✓"));
     Ok(())
 }
 
-fn cmd_update() -> Result<(), String> {
+fn cmd_remove(package_name: &str, streams: &Streams) -> Result<(), CommandFailure> {
+    package(azro_pkg::validate_pkg_name(package_name))?;
+    // The whole of the package is removed, never a part of it kept in a
+    // backup by an interrupted update.
+    recover_and_note(streams);
+    streams.note(&format!("removing '{}'...", safe(package_name, 128)));
+    let message = package(azro_pkg::remove_package(package_name))?;
+    println!("{} {message}", streams.results.success("✓"));
+    Ok(())
+}
+
+/// Where the previous version of a package is after its update failed.
+enum Previous {
+    /// The update did not start: the package was not moved.
+    Untouched,
+    /// The previous version is in place again.
+    Restored,
+    /// The previous version is still in its backup.
+    Kept(PathBuf),
+}
+
+/// The failure of the update of one package: the message of the library says
+/// what, the place is the directory of the packages, the likely cause follows
+/// the kind of the message, and the one next step says first where the
+/// previous version is.
+fn update_failure(name: &str, source: &str, message: &str, previous: Previous) -> Failure {
+    let (cause, action): (String, String) = if message.starts_with("repository URL") {
+        (
+            format!(
+                "the source recorded for the package (`{}`) is not an address over HTTPS, the only kind the package system clones",
+                safe(source, 512)
+            ),
+            format!(
+                "reinstall the package from an address over HTTPS: `azro remove {name}`, then `azro add git:https://github.com/User/Lib`"
+            ),
+        )
+    } else if message.starts_with("git clone failed") {
+        (
+            "the repository could not be cloned: it may not exist, this user may not read it, or the network may be unreachable"
+                .to_owned(),
+            "check the address of the repository and the access to the network, then rerun `azro update`"
+                .to_owned(),
+        )
+    } else if message.starts_with("failed to run git") {
+        (
+            "git is not installed or cannot be started".to_owned(),
+            "install git, then rerun `azro update`".to_owned(),
+        )
+    } else if message.contains("package.toml") || message.starts_with("package manifest name") {
+        (
+            "the new version was cloned, but its package.toml is invalid or names another package"
+                .to_owned(),
+            format!(
+                "reinstall the package once its manifest is corrected: `azro remove {name}`, then `azro add <its source>`"
+            ),
+        )
+    } else {
+        (
+            "the installation of the new version did not complete".to_owned(),
+            format!("reinstall the package: `azro remove {name}`, then `azro add <its source>`"),
+        )
+    };
+    let next_step = match previous {
+        Previous::Untouched => action,
+        Previous::Restored => format!("the previous version of '{name}' is in place; {action}"),
+        Previous::Kept(backup) => format!(
+            "the previous version of '{name}' is kept in {}; move it back by hand, then {action}",
+            safe(&backup.display().to_string(), 240)
+        ),
+    };
+    Failure::new(format!(
+        "the update of package '{}' failed: {}",
+        safe(name, 128),
+        safe(message, 240)
+    ))
+    .at(packages_place())
+    .with_cause(cause)
+    .with_next_step(next_step)
+}
+
+/// Update one package as a transaction of the library: the journal is written
+/// and the previous version moved to its backup before the installation
+/// starts; the new version ends the transaction, and a failure puts the
+/// previous version back. The line of the result is printed on the output
+/// stream; the failure, when there is one, is returned for the report.
+fn update_package(name: &str, source: &str, streams: &Streams) -> Result<(), Failure> {
+    let packages_root = azro_pkg::packages_dir();
+    let backup = azro_pkg::begin_update(name)
+        .map_err(|message| update_failure(name, source, &message, Previous::Untouched))?;
+    match azro_pkg::install_from_git(source, name) {
+        Ok(message) => {
+            // The installation of the library ends the transaction itself
+            // when it succeeds: there is then nothing left to finish. What it
+            // left open (a backup which could not be removed) is finished
+            // here, and said when it still cannot be.
+            match azro_pkg::finish_update(name) {
+                Ok(()) => println!("{}", streams.results.success("updated")),
+                Err(_) if !packages_root.join(azro_pkg::UPDATE_JOURNAL_FILE).exists() => {
+                    println!("{}", streams.results.success("updated"));
+                }
+                Err(error) => println!(
+                    "{} updated, but the previous version remains in its backup, which the next command removes: {} ({})",
+                    streams.results.warning("!"),
+                    safe(&error, 240),
+                    safe(&message, 240)
+                ),
+            }
+            Ok(())
+        }
+        Err(error) => {
+            // The installation failed: the previous version is put back. The
+            // library puts it back itself when its installation went past
+            // the journal; `abort_update` does it in the other cases.
+            let restored = match azro_pkg::abort_update(name) {
+                Ok(()) => true,
+                Err(_) => azro_pkg::is_installed(name),
+            };
+            if restored {
+                println!(
+                    "{} update failed; the previous package is restored: {}",
+                    streams.results.error("failed"),
+                    safe(&error, 240)
+                );
+                Err(update_failure(name, source, &error, Previous::Restored))
+            } else {
+                println!(
+                    "{} update failed: {}; the previous version was not put back and is kept at {}",
+                    streams.results.error("failed"),
+                    safe(&error, 240),
+                    safe(&backup.display().to_string(), 240)
+                );
+                Err(update_failure(name, source, &error, Previous::Kept(backup)))
+            }
+        }
+    }
+}
+
+fn cmd_update(streams: &Streams) -> Result<(), CommandFailure> {
+    recover_and_note(streams);
     let installed = azro_pkg::list_installed();
     if installed.is_empty() {
         println!("No packages installed.");
-        println!("Use '{}' to install a package.", "azro add User/Lib".cyan());
+        println!(
+            "Use `{}` to install a package.",
+            streams.results.accent("azro add User/Lib")
+        );
         return Ok(());
     }
 
-    println!("{} updating {} package(s)...", "→".cyan(), installed.len());
+    streams.note(&format!("updating {} package(s)...", installed.len()));
     let mut updated = 0;
-    let mut failed = 0;
+    let mut failures: Vec<Failure> = Vec::new();
     for pkg_info in &installed {
         // Package names cannot contain whitespace, so the first token is stable.
         let name = pkg_info.split_whitespace().next().unwrap_or("");
         if name.is_empty() {
             continue;
         }
-        print!("  {} {}... ", "•".dimmed(), name.bold());
+        print!(
+            "  {} {}... ",
+            streams.results.secondary("•"),
+            streams.results.heading(name)
+        );
 
-        // Read and validate everything before moving the old installation.
-        let package_dir = match azro_pkg::installed_package_dir(name) {
-            Ok(path) => path,
-            Err(error) => {
-                println!("{} {}", "failed".red(), error);
-                failed += 1;
-                continue;
-            }
-        };
+        // Read and validate everything before the transaction starts.
+        if let Err(error) = azro_pkg::installed_package_dir(name) {
+            println!("{} {}", streams.results.error("failed"), safe(&error, 240));
+            failures.push(package_failure(&error));
+            continue;
+        }
         let source = azro_pkg::installed_package_source(name)
             .ok()
             .flatten()
             .or_else(|| azro_pkg::read_registry_entry(name).map(|entry| entry.repository));
         let Some(source) = source else {
-            println!("{}", "no source found; existing package kept".yellow());
-            failed += 1;
+            println!(
+                "{}",
+                streams
+                    .results
+                    .warning("no source found; existing package kept")
+            );
+            failures.push(
+                Failure::new(format!(
+                    "the update of package '{}' failed: no source is recorded for it and the official registry has no entry of it",
+                    safe(name, 128)
+                ))
+                .at(packages_place())
+                .with_cause("neither the record of the installation nor package.toml names a repository")
+                .with_next_step(format!(
+                    "reinstall the package from its repository: `azro remove {name}`, then `azro add User/Lib`"
+                )),
+            );
             continue;
         };
-
-        // Move the previous package aside on the same filesystem. If the
-        // download/validation fails, restore it instead of losing the install.
-        let packages_root = package_dir
-            .parent()
-            .ok_or_else(|| format!("invalid package path for '{}'", name))?;
-        let backup = (0..1000)
-            .map(|attempt| {
-                packages_root.join(format!(
-                    "{}{}-{}-{}",
-                    azro_pkg::UPDATE_BACKUP_PREFIX,
-                    name,
-                    std::process::id(),
-                    attempt
-                ))
-            })
-            .find(|candidate| std::fs::symlink_metadata(candidate).is_err())
-            .ok_or_else(|| format!("cannot allocate update backup path for '{}'", name))?;
-
-        if let Err(error) = std::fs::rename(&package_dir, &backup) {
-            println!("{} cannot stage current package: {}", "failed".red(), error);
-            failed += 1;
-            continue;
-        }
-
-        match azro_pkg::install_from_git(&source, name) {
-            Ok(message) => {
-                match std::fs::remove_dir_all(&backup) {
-                    Ok(()) => println!("{}", "updated".green()),
-                    Err(error) => println!(
-                        "{} updated, but could not remove backup {}: {} ({})",
-                        "!".yellow(),
-                        backup.display(),
-                        error,
-                        message
-                    ),
-                }
-                updated += 1;
-            }
-            Err(error) => {
-                let new_install = azro_pkg::install_path(name);
-                if std::fs::symlink_metadata(&new_install).is_ok()
-                    && let Err(cleanup_error) = azro_pkg::remove_package(name)
-                {
-                    println!(
-                        "{} update failed: {}; cannot safely clean partial install: {}; old package retained at {}",
-                        "failed".red(),
-                        error,
-                        cleanup_error,
-                        backup.display()
-                    );
-                    failed += 1;
-                    continue;
-                }
-                match std::fs::rename(&backup, &new_install) {
-                    Ok(()) => println!(
-                        "{} update failed; previous package restored: {}",
-                        "failed".red(),
-                        error
-                    ),
-                    Err(restore_error) => println!(
-                        "{} update failed: {}; restoration also failed: {}. Previous package is at {}",
-                        "failed".red(),
-                        error,
-                        restore_error,
-                        backup.display()
-                    ),
-                }
-                failed += 1;
-            }
+        match update_package(name, &source, streams) {
+            Ok(()) => updated += 1,
+            Err(failure) => failures.push(failure),
         }
     }
     println!();
-    println!(
-        "{} {} updated, {} failed",
-        "✓".green().bold(),
-        updated,
-        failed
-    );
-    Ok(())
+    let failed = failures.len();
+    if failed == 0 {
+        println!(
+            "{} {updated} updated, {failed} failed",
+            streams.results.success("✓")
+        );
+        Ok(())
+    } else {
+        println!(
+            "{} {updated} updated, {failed} failed",
+            streams.results.error("✗")
+        );
+        // The report on the error stream is that of the first failure; every
+        // failure has its line on the output stream.
+        Err(failures.swap_remove(0).into())
+    }
 }
 
-fn cmd_upgrade() -> Result<(), String> {
-    println!("{} checking for azro language updates...", "→".cyan());
-
-    // Try to fetch the latest release tag from GitHub
-    let url = "https://github.com/AbedRafik/azro-lang";
-    println!("  Repository: {}", url);
+fn cmd_upgrade(streams: &Streams) -> Result<(), CommandFailure> {
+    println!(
+        "{}",
+        streams.results.heading("Upgrade of the azro language")
+    );
+    // The latest release is read on the repository; azro downloads nothing itself.
+    println!("  Repository: https://github.com/AbedRafik/azro-lang");
     println!();
     println!("To upgrade azro manually:");
     println!(
         "  1. Pull the latest changes:  {}",
-        "git pull origin main".cyan()
+        streams.results.accent("git pull origin main")
     );
     println!(
         "  2. Rebuild:                  {}",
-        "cargo build --release".cyan()
+        streams.results.accent("cargo build --release")
     );
-    println!("  3. Reinstall:                {}", "./install.sh".cyan());
+    println!(
+        "  3. Reinstall:                {}",
+        streams.results.accent("./install.sh")
+    );
     println!();
     println!("Or re-clone from scratch:");
     println!(
         "  {}",
-        "git clone https://github.com/AbedRafik/azro-lang.git".cyan()
+        streams
+            .results
+            .accent("git clone https://github.com/AbedRafik/azro-lang.git")
     );
     Ok(())
 }
 
-fn cmd_search(query: &str) -> Result<(), String> {
+fn cmd_search(query: &str, streams: &Streams) -> Result<(), CommandFailure> {
     let results = azro_pkg::search_registry(query);
     if results.is_empty() {
-        println!(
-            "No packages found matching '{}'.",
-            azro_pkg::sanitize_terminal_text(query, 200)
-        );
+        println!("No packages found matching '{}'.", safe(query, 200));
+        println!("Run `azro registry` to read every package of the official registry.");
         return Ok(());
     }
     println!("Found {} package(s):", results.len());
     for entry in results {
         println!(
             "  {} {} — {}",
-            azro_pkg::sanitize_terminal_text(&entry.name, 128).bold(),
-            format!("v{}", azro_pkg::sanitize_terminal_text(&entry.version, 64)).dimmed(),
-            azro_pkg::sanitize_terminal_text(&entry.description, 200)
+            streams.results.heading(&safe(&entry.name, 128)),
+            streams
+                .results
+                .secondary(&format!("v{}", safe(&entry.version, 64))),
+            safe(&entry.description, 200)
         );
     }
     Ok(())
 }
 
-fn cmd_list() -> Result<(), String> {
+fn cmd_list(streams: &Streams) -> Result<(), CommandFailure> {
+    recover_and_note(streams);
     let installed = azro_pkg::list_installed();
     if installed.is_empty() {
         println!("No packages installed.");
-        println!("Use '{}' to install a package.", "azro add User/Lib".cyan());
+        println!(
+            "Use `{}` to install a package.",
+            streams.results.accent("azro add User/Lib")
+        );
         return Ok(());
     }
     println!("Installed packages ({}):", installed.len());
     for pkg in &installed {
-        println!("  {} {}", "✓".green(), pkg);
+        streams.ok(&safe(pkg, 400));
     }
     Ok(())
 }
 
-fn cmd_registry() -> Result<(), String> {
+fn cmd_registry(streams: &Streams) -> Result<(), CommandFailure> {
     let entries = azro_pkg::list_registry();
     if entries.is_empty() {
         println!("Registry is empty.");
@@ -487,106 +924,217 @@ fn cmd_registry() -> Result<(), String> {
     println!("Official registry packages ({}):", entries.len());
     for entry in entries {
         let installed = if azro_pkg::is_installed(&entry.name) {
-            " [installed]".green().to_string()
+            format!(" {}", streams.results.success("[installed]"))
         } else {
             String::new()
         };
         println!(
             "  {} {} — {}{}",
-            azro_pkg::sanitize_terminal_text(&entry.name, 128).bold(),
-            format!("v{}", azro_pkg::sanitize_terminal_text(&entry.version, 64)).dimmed(),
-            azro_pkg::sanitize_terminal_text(&entry.description, 200),
+            streams.results.heading(&safe(&entry.name, 128)),
+            streams
+                .results
+                .secondary(&format!("v{}", safe(&entry.version, 64))),
+            safe(&entry.description, 200),
             installed
         );
     }
     Ok(())
 }
 
-fn cmd_info(package: &str) -> Result<(), String> {
-    if azro_pkg::is_installed(package) {
-        let path = azro_pkg::install_path(package);
+fn cmd_info(package_name: &str, streams: &Streams) -> Result<(), CommandFailure> {
+    recover_and_note(streams);
+    if azro_pkg::is_installed(package_name) {
+        let path = azro_pkg::install_path(package_name);
         match azro_pkg::read_package_meta(&path) {
             Ok(meta) => {
                 println!(
-                    "{} {} {}",
-                    azro_pkg::sanitize_terminal_text(package, 128).bold(),
-                    format!("v{}", azro_pkg::sanitize_terminal_text(&meta.version, 64)).cyan(),
-                    "[installed]".green()
+                    "  {} {} {}",
+                    streams.results.heading(&safe(package_name, 128)),
+                    streams
+                        .results
+                        .accent(&format!("v{}", safe(&meta.version, 64))),
+                    streams.results.success("[installed]")
                 );
-                println!(
-                    "  description: {}",
-                    azro_pkg::sanitize_terminal_text(&meta.description, 200)
+                print_details(
+                    &meta.description,
+                    &meta.author,
+                    &meta.license,
+                    &meta.repository,
+                    Some(meta.entry.as_str()),
+                    &meta.dependencies,
                 );
-                println!(
-                    "  author:      {}",
-                    azro_pkg::sanitize_terminal_text(&meta.author, 100)
-                );
-                println!(
-                    "  license:     {}",
-                    azro_pkg::sanitize_terminal_text(&meta.license, 80)
-                );
-                println!(
-                    "  repository:  {}",
-                    azro_pkg::sanitize_terminal_text(
-                        &azro_pkg::sanitize_package_source_url(&meta.repository),
-                        512
-                    )
-                );
-                println!(
-                    "  entry:       {}",
-                    azro_pkg::sanitize_terminal_text(&meta.entry, 160)
-                );
-                if !meta.dependencies.is_empty() {
-                    println!("  dependencies:");
-                    for dep in &meta.dependencies {
-                        println!("    - {}", azro_pkg::sanitize_terminal_text(dep, 160));
-                    }
-                }
-                return Ok(());
             }
-            Err(_) => {
+            Err(error) => {
+                streams.warn(&format!(
+                    "package '{}' is installed, but its package.toml cannot be read: {}",
+                    safe(package_name, 128),
+                    safe(&error, 240)
+                ));
                 println!(
-                    "{} [installed] (no package.toml)",
-                    azro_pkg::sanitize_terminal_text(package, 128).bold()
+                    "  {} {}",
+                    streams.results.heading(&safe(package_name, 128)),
+                    streams.results.success("[installed]")
                 );
-                return Ok(());
+                streams.note("run `azro verify` in that directory to read the cause");
             }
         }
+        return print_integrity(package_name, streams);
     }
 
-    if let Some(entry) = azro_pkg::read_registry_entry(package) {
+    if let Some(entry) = azro_pkg::read_registry_entry(package_name) {
         println!(
-            "{} {} {}",
-            azro_pkg::sanitize_terminal_text(&entry.name, 128).bold(),
-            format!("v{}", azro_pkg::sanitize_terminal_text(&entry.version, 64)).cyan(),
-            "[registry]".dimmed()
+            "  {} {} {}",
+            streams.results.heading(&safe(&entry.name, 128)),
+            streams
+                .results
+                .accent(&format!("v{}", safe(&entry.version, 64))),
+            streams.results.secondary("[registry]")
         );
-        println!(
-            "  description: {}",
-            azro_pkg::sanitize_terminal_text(&entry.description, 200)
-        );
-        println!(
-            "  author:      {}",
-            azro_pkg::sanitize_terminal_text(&entry.author, 100)
-        );
-        println!(
-            "  license:     {}",
-            azro_pkg::sanitize_terminal_text(&entry.license, 80)
-        );
-        println!(
-            "  repository:  {}",
-            azro_pkg::sanitize_terminal_text(
-                &azro_pkg::sanitize_package_source_url(&entry.repository),
-                512
-            )
+        print_details(
+            &entry.description,
+            &entry.author,
+            &entry.license,
+            &entry.repository,
+            None,
+            &[],
         );
         return Ok(());
     }
 
-    Err(format!(
-        "package '{}' not found in installed packages or registry",
-        azro_pkg::sanitize_terminal_text(package, 128)
+    Err(Failure::new(format!(
+        "package '{}' is neither installed nor in the official registry",
+        safe(package_name, 128)
     ))
+    .at(packages_place())
+    .with_cause("the name is not a directory of the packages directory, and the registry has no entry of it")
+    .with_next_step("run `azro list` for the installed packages and `azro registry` for the official ones, or install it: `azro add User/Lib`")
+    .into())
+}
+
+/// Print the fields of a package, as `azro info` shows them. The entry and
+/// the dependencies are those of an installed package only.
+fn print_details(
+    description: &str,
+    author: &str,
+    license: &str,
+    repository: &str,
+    entry: Option<&str>,
+    dependencies: &[String],
+) {
+    println!("  description: {}", safe(description, 200));
+    println!("  author:      {}", safe(author, 100));
+    println!("  license:     {}", safe(license, 80));
+    println!(
+        "  repository:  {}",
+        safe(&azro_pkg::sanitize_package_source_url(repository), 512)
+    );
+    if let Some(entry) = entry.filter(|entry| !entry.is_empty()) {
+        println!("  entry:       {}", safe(entry, 160));
+    }
+    if !dependencies.is_empty() {
+        println!("  dependencies:");
+        for dep in dependencies {
+            println!("    - {}", safe(dep, 160));
+        }
+    }
+}
+
+/// The source and the commit of the record of the package in `package_dir`,
+/// when the record can still be read: the error of a mismatch names the two
+/// digests only.
+fn recorded_origin(package_dir: &Path) -> Option<(String, Option<String>)> {
+    let mut text = String::new();
+    fs::File::open(package_dir.join(azro_pkg::INSTALL_RECORD_FILE))
+        .ok()?
+        .take(azro_pkg::MAX_INSTALL_RECORD_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    let record = azro_pkg::InstallRecord::parse(&text).ok()?;
+    Some((record.source, record.commit))
+}
+
+/// Print what the record of the installation says and whether the content of
+/// the package is still the one it recorded: `verified`; a `mismatch`, with
+/// the digest recorded and the digest found, which fails; or the absence of
+/// a record the verification can use, said plainly.
+fn print_integrity(package_name: &str, streams: &Streams) -> Result<(), CommandFailure> {
+    let shown = safe(package_name, 128);
+    let reinstall = format!(
+        "install the package again to record its content: `azro remove {shown}`, then `azro add <its source>`"
+    );
+    match azro_pkg::verify_installed(package_name) {
+        Ok(verified) => {
+            println!("  source:      {}", safe(&verified.source, 512));
+            println!(
+                "  commit:      {}",
+                verified.commit.as_deref().unwrap_or("(not recorded)")
+            );
+            println!("  digest:      sha256:{}", verified.digest);
+            println!("  integrity:   {}", streams.results.success("verified"));
+            Ok(())
+        }
+        Err(IntegrityError::DigestMismatch {
+            path,
+            expected,
+            found,
+            ..
+        }) => {
+            if let Some((source, commit)) = recorded_origin(&path) {
+                println!("  source:      {}", safe(&source, 512));
+                println!(
+                    "  commit:      {}",
+                    commit.as_deref().unwrap_or("(not recorded)")
+                );
+            }
+            println!("  digest:      sha256:{expected} (recorded)");
+            println!("  digest:      sha256:{found} (found)");
+            println!("  integrity:   {}", streams.results.error("mismatch"));
+            Err(Failure::new(format!(
+                "the content of package '{shown}' differs from its record: expected digest sha256:{expected}, found digest sha256:{found}"
+            ))
+            .at(path.display().to_string())
+            .with_cause(
+                "at least one file of the package was changed, added or removed after its installation",
+            )
+            .with_next_step(format!(
+                "if the change is not wanted, {reinstall}; if it is, the record is written again by that installation"
+            ))
+            .into())
+        }
+        Err(IntegrityError::MissingRecord { path, .. }) => {
+            println!("  integrity:   no record of the installation");
+            streams.note(&format!(
+                "package '{shown}' was installed before its content was recorded, or from the official registry: {} is missing, so the content cannot be verified; {reinstall}",
+                safe(&path.display().to_string(), 240)
+            ));
+            Ok(())
+        }
+        Err(IntegrityError::UnreadableRecord { path, reason, .. }) => {
+            println!("  integrity:   no record which can be read");
+            streams.note(&format!(
+                "the record of the installation of package '{shown}' cannot be read at {} ({}): it was written by an older version of azro, or it was damaged, so the content cannot be verified; {reinstall}",
+                safe(&path.display().to_string(), 240),
+                safe(&reason, 240)
+            ));
+            Ok(())
+        }
+        Err(IntegrityError::UnreadableContent { path, reason, .. }) => {
+            println!("  integrity:   cannot be verified");
+            Err(Failure::new(format!(
+                "the content of package '{shown}' cannot be read: {}",
+                safe(&reason, 240)
+            ))
+            .at(path.display().to_string())
+            .with_cause("a file of the package cannot be read, so its digest cannot be recomputed and compared to the record")
+            .with_next_step(format!(
+                "check the rights on the files of the package and rerun `azro info {shown}`, or {reinstall}"
+            ))
+            .into())
+        }
+        Err(IntegrityError::NotInstalled { reason, .. }) => {
+            Err(package_failure(&format!("package '{shown}' is not installed: {reason}")).into())
+        }
+    }
 }
 
 // =========================================================================
@@ -601,26 +1149,40 @@ fn cmd_info(package: &str) -> Result<(), String> {
 ///   - `README.md` — package documentation
 ///   - `.gitignore` — ignores build artifacts
 ///   - (optionally) `tests/test.az` — example test file
-fn cmd_new(name: &str, template: &str, init_git: bool) -> Result<(), String> {
+fn cmd_new(
+    name: &str,
+    template: &str,
+    init_git: bool,
+    streams: &Streams,
+) -> Result<(), CommandFailure> {
     // Validate the package name
-    azro_pkg::validate_pkg_name(name)?;
+    package(azro_pkg::validate_pkg_name(name))?;
 
     // Check the target directory doesn't already exist
     let target_dir = PathBuf::from(name);
     if target_dir.exists() {
-        return Err(format!("directory '{}' already exists", name));
+        return Err(
+            Failure::new(format!("directory '{}' already exists", safe(name, 128)))
+                .at(current_directory())
+                .with_cause(
+                    "`azro new` creates a new directory and writes nothing inside an existing one",
+                )
+                .with_next_step(format!(
+                    "choose another name, or run `azro init` inside '{}' to make it a package",
+                    safe(name, 128)
+                ))
+                .into(),
+        );
     }
 
-    println!(
-        "{} creating new package '{}' (template: {})...",
-        "→".cyan(),
-        name.bold(),
-        template
-    );
+    streams.note(&format!(
+        "creating the new package '{}' (template: {})...",
+        safe(name, 128),
+        safe(template, 64)
+    ));
 
     // Create the directory structure
-    fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("cannot create directory '{}': {}", name, e))?;
+    fs::create_dir_all(&target_dir).map_err(|error| cannot_write(name, error))?;
 
     let template_files = generate_template(name, template);
 
@@ -628,53 +1190,80 @@ fn cmd_new(name: &str, template: &str, init_git: bool) -> Result<(), String> {
         let full_path = target_dir.join(path);
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create directory '{}': {}", parent.display(), e))?;
+                .map_err(|error| cannot_write(&parent.display().to_string(), error))?;
         }
         fs::write(&full_path, content)
-            .map_err(|e| format!("cannot write '{}': {}", full_path.display(), e))?;
-        println!("  {} {}", "✓".green(), path);
+            .map_err(|error| cannot_write(&full_path.display().to_string(), error))?;
+        streams.ok(path);
     }
 
     // Optionally initialize a git repository
     if init_git {
-        println!("\n{} initializing git repository...", "→".cyan());
         let status = std::process::Command::new("git")
             .args(["init", name])
-            .status()
-            .map_err(|e| format!("failed to run git init: {}", e))?;
-        if status.success() {
-            println!("  {} git repository initialized", "✓".green());
+            .status();
+        match status {
+            Ok(status) if status.success() => streams.ok("git repository initialized"),
+            Ok(status) => streams.warn(&format!(
+                "git init did not succeed ({}): the package is created without a git repository",
+                status
+                    .code()
+                    .map_or("no exit code".to_owned(), |code| format!(
+                        "exit code {code}"
+                    ))
+            )),
+            Err(error) => streams.warn(&format!(
+                "cannot run git init: {}: the package is created without a git repository",
+                safe(&error.to_string(), 240)
+            )),
         }
     }
 
     println!(
         "\n{} package '{}' created successfully!",
-        "✓".green().bold(),
-        name
+        streams.results.success("✓"),
+        streams.results.heading(&safe(name, 128))
     );
     println!("\nNext steps:");
-    println!("  cd {}", name);
-    println!("  azro run lib.az          # test your package");
-    println!("  azro verify              # verify package structure");
-    println!("  azro publish             # guide for publishing to GitHub");
+    println!("  cd {}", safe(name, 128));
+    println!(
+        "  {}          # test your package",
+        streams.results.accent("azro run lib.az")
+    );
+    println!(
+        "  {}              # verify package structure",
+        streams.results.accent("azro verify")
+    );
+    println!(
+        "  {}             # guide for publishing to GitHub",
+        streams.results.accent("azro publish")
+    );
     println!("\nEdit lib.az to start writing your package.");
 
     Ok(())
+}
+
+/// A file or a directory that cannot be written.
+fn cannot_write(place: &str, error: std::io::Error) -> CommandFailure {
+    system_failure(&format!("cannot write '{place}': {error}"))
+        .at(place.to_owned())
+        .into()
 }
 
 /// `azro init` — initialize a package in the current directory.
 ///
 /// Creates `package.toml` and `lib.az` in the current directory.
 /// The package name defaults to the current directory name.
-fn cmd_init(name: Option<String>, template: &str) -> Result<(), String> {
+fn cmd_init(name: Option<String>, template: &str, streams: &Streams) -> Result<(), CommandFailure> {
     let pkg_name = match name {
         Some(n) => {
-            azro_pkg::validate_pkg_name(&n)?;
+            package(azro_pkg::validate_pkg_name(&n))?;
             n
         }
         None => {
-            let cwd = std::env::current_dir()
-                .map_err(|e| format!("cannot get current directory: {}", e))?;
+            let cwd = std::env::current_dir().map_err(|error| {
+                system_failure(&format!("cannot get the current directory: {error}"))
+            })?;
             let dir_name = cwd
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -691,7 +1280,12 @@ fn cmd_init(name: Option<String>, template: &str) -> Result<(), String> {
                 })
                 .collect();
             if sanitized.is_empty() {
-                return Err("cannot derive package name from current directory; use --name".into());
+                return Err(Failure::new(
+                    "cannot derive a package name from the name of the current directory",
+                )
+                .at(cwd.display().to_string())
+                .with_next_step("rerun the command with `--name <name>`")
+                .into());
             }
             sanitized
         }
@@ -699,14 +1293,21 @@ fn cmd_init(name: Option<String>, template: &str) -> Result<(), String> {
 
     let package_toml_path = PathBuf::from("package.toml");
     if package_toml_path.exists() {
-        return Err("package.toml already exists in the current directory".into());
+        return Err(
+            Failure::new("package.toml already exists in the current directory")
+                .at("./package.toml")
+                .with_cause("`azro init` does not overwrite a package")
+                .with_next_step(
+                    "run `azro verify` to check the package, or choose another directory",
+                )
+                .into(),
+        );
     }
 
-    println!(
-        "{} initializing package '{}' in current directory...",
-        "→".cyan(),
-        pkg_name.bold()
-    );
+    streams.note(&format!(
+        "initializing the package '{}' in the current directory...",
+        safe(&pkg_name, 128)
+    ));
 
     let template_files = generate_template(&pkg_name, template);
 
@@ -714,25 +1315,31 @@ fn cmd_init(name: Option<String>, template: &str) -> Result<(), String> {
         // Skip creating lib.az if it already exists
         let full_path = PathBuf::from(path);
         if full_path.exists() {
-            println!("  {} {} (already exists, skipped)", "•".dimmed(), path);
+            streams.muted(&format!("{path} (already exists, skipped)"));
             continue;
         }
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create directory '{}': {}", parent.display(), e))?;
+                .map_err(|error| cannot_write(&parent.display().to_string(), error))?;
         }
-        fs::write(&full_path, content).map_err(|e| format!("cannot write '{}': {}", path, e))?;
-        println!("  {} {}", "✓".green(), path);
+        fs::write(&full_path, content).map_err(|error| cannot_write(path, error))?;
+        streams.ok(path);
     }
 
     println!(
         "\n{} package '{}' initialized!",
-        "✓".green().bold(),
-        pkg_name
+        streams.results.success("✓"),
+        streams.results.heading(&safe(&pkg_name, 128))
     );
     println!("\nNext steps:");
-    println!("  azro run lib.az          # test your package");
-    println!("  azro verify              # verify package structure");
+    println!(
+        "  {}          # test your package",
+        streams.results.accent("azro run lib.az")
+    );
+    println!(
+        "  {}              # verify package structure",
+        streams.results.accent("azro verify")
+    );
 
     Ok(())
 }
@@ -744,15 +1351,14 @@ fn cmd_init(name: Option<String>, template: &str) -> Result<(), String> {
 ///   2. Entry file (lib.az or main.az) exists
 ///   3. Entry file parses without errors
 ///   4. All declared dependencies are installed
-fn cmd_verify() -> Result<(), String> {
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot get current directory: {}", e))?;
+fn cmd_verify(streams: &Streams) -> Result<(), CommandFailure> {
+    let cwd = std::env::current_dir()
+        .map_err(|error| system_failure(&format!("cannot get the current directory: {error}")))?;
 
-    println!(
-        "{} verifying package in {}...",
-        "→".cyan(),
-        azro_pkg::sanitize_terminal_text(&cwd.display().to_string(), 240)
-    );
+    streams.note(&format!(
+        "verifying the package in {}",
+        safe(&cwd.display().to_string(), 240)
+    ));
     println!();
 
     let mut errors = 0;
@@ -760,82 +1366,61 @@ fn cmd_verify() -> Result<(), String> {
 
     // 1. Check package.toml
     let pkg_toml = cwd.join("package.toml");
+    let mut manifest_missing = false;
     if !pkg_toml.exists() {
-        println!("  {} package.toml — MISSING", "✗".red());
+        streams.bad("package.toml — MISSING");
         errors += 1;
+        manifest_missing = true;
     } else {
         match azro_pkg::read_package_meta(&cwd) {
             Ok(meta) => {
-                println!("  {} package.toml — valid", "✓".green());
-                println!(
-                    "    name:        {}",
-                    azro_pkg::sanitize_terminal_text(&meta.name, 128)
-                );
-                println!(
-                    "    version:     {}",
-                    azro_pkg::sanitize_terminal_text(&meta.version, 64)
-                );
-                println!(
-                    "    description: {}",
-                    azro_pkg::sanitize_terminal_text(&meta.description, 200)
-                );
-                println!(
-                    "    entry:       {}",
-                    azro_pkg::sanitize_terminal_text(&meta.entry, 160)
-                );
+                streams.ok("package.toml — valid");
+                println!("    name:        {}", safe(&meta.name, 128));
+                println!("    version:     {}", safe(&meta.version, 64));
+                println!("    description: {}", safe(&meta.description, 200));
+                println!("    entry:       {}", safe(&meta.entry, 160));
                 if meta.author.is_empty() {
-                    println!("  {} author field is empty", "!".yellow());
+                    streams.attention("author field is empty");
                     warnings += 1;
                 }
                 if meta.license.is_empty() {
-                    println!("  {} license field is empty", "!".yellow());
+                    streams.attention("license field is empty");
                     warnings += 1;
                 }
                 if meta.repository.is_empty() {
-                    println!(
-                        "  {} repository field is empty (needed for publishing)",
-                        "!".yellow()
-                    );
+                    streams.attention("repository field is empty (needed for publishing)");
                     warnings += 1;
                 }
 
                 // 2. Native-only packages may intentionally have no Azro wrapper.
                 if meta.kind == azro_pkg::PackageKind::Native && meta.entry.is_empty() {
-                    println!(
-                        "  {} native-only package — no Azro source wrapper declared",
-                        "•".dimmed()
-                    );
+                    streams.muted("native-only package — no Azro source wrapper declared");
                 } else {
                     // Resolve a regular package entry without following symlinks.
                     match azro_pkg::checked_package_entry_path(&cwd, &meta.entry) {
                         Ok(entry_path) => {
-                            println!(
-                                "  {} entry file '{}' — exists",
-                                "✓".green(),
-                                azro_pkg::sanitize_terminal_text(&meta.entry, 160)
-                            );
+                            streams
+                                .ok(&format!("entry file '{}' — exists", safe(&meta.entry, 160)));
 
                             // 3. Check entry file parses.
-                            let src = azro_pkg::read_source_file_bounded(&entry_path)?;
+                            let src = package(azro_pkg::read_source_file_bounded(&entry_path))?;
                             match azro_parser::parse(&src) {
-                                Ok(_) => println!("  {} entry file parses — OK", "✓".green()),
+                                Ok(_) => streams.ok("entry file parses — OK"),
                                 Err(error) => {
-                                    println!(
-                                        "  {} entry file parse error: {}",
-                                        "✗".red(),
-                                        azro_pkg::sanitize_terminal_text(&error.to_string(), 240)
-                                    );
+                                    streams.bad(&format!(
+                                        "entry file parse error: {}",
+                                        safe(&error.to_string(), 240)
+                                    ));
                                     errors += 1;
                                 }
                             }
                         }
                         Err(error) => {
-                            println!(
-                                "  {} entry file '{}' — invalid or unavailable: {}",
-                                "✗".red(),
-                                azro_pkg::sanitize_terminal_text(&meta.entry, 160),
-                                azro_pkg::sanitize_terminal_text(&error, 240)
-                            );
+                            streams.bad(&format!(
+                                "entry file '{}' — invalid or unavailable: {}",
+                                safe(&meta.entry, 160),
+                                safe(&error, 240)
+                            ));
                             errors += 1;
                         }
                     }
@@ -843,22 +1428,18 @@ fn cmd_verify() -> Result<(), String> {
 
                 // 4. Check dependencies
                 if meta.dependencies.is_empty() {
-                    println!("  {} no dependencies", "•".dimmed());
+                    streams.muted("no dependencies");
                 } else {
                     for dep in &meta.dependencies {
                         let dep_name = dep.split_whitespace().next().unwrap_or(dep);
                         if azro_pkg::is_installed(dep_name) {
-                            println!(
-                                "  {} dependency '{}' — installed",
-                                "✓".green(),
-                                azro_pkg::sanitize_terminal_text(dep_name, 128)
-                            );
+                            streams
+                                .ok(&format!("dependency '{}' — installed", safe(dep_name, 128)));
                         } else {
-                            println!(
-                                "  {} dependency '{}' — NOT installed",
-                                "✗".red(),
-                                azro_pkg::sanitize_terminal_text(dep_name, 128)
-                            );
+                            streams.bad(&format!(
+                                "dependency '{}' — NOT installed",
+                                safe(dep_name, 128)
+                            ));
                             errors += 1;
                         }
                     }
@@ -867,41 +1448,30 @@ fn cmd_verify() -> Result<(), String> {
                 // 5. Check native library (if kind != az)
                 if meta.kind != azro_pkg::PackageKind::Az {
                     println!();
-                    println!(
-                        "  {} native extension package (kind = {})",
-                        "•".dimmed(),
-                        meta.kind.as_str()
-                    );
-                    println!(
-                        "    entry symbol: {}",
-                        azro_pkg::sanitize_terminal_text(&meta.native.entry_symbol, 255)
-                    );
+                    streams.muted(&format!(
+                        "native extension package (kind = {})",
+                        safe(meta.kind.as_str(), 32)
+                    ));
+                    println!("    entry symbol: {}", safe(&meta.native.entry_symbol, 255));
 
                     match azro_pkg::checked_native_library_path(&cwd, &meta) {
                         Ok(lib_path) => {
                             let size = std::fs::metadata(&lib_path)
                                 .map(|metadata| metadata.len())
                                 .unwrap_or(0);
-                            println!("  {} native library — valid ({} bytes)", "✓".green(), size);
-                            println!(
-                                "    path: {}",
-                                azro_pkg::sanitize_terminal_text(
-                                    &lib_path.display().to_string(),
-                                    240
-                                )
-                            );
+                            streams.ok(&format!("native library — valid ({size} bytes)"));
+                            println!("    path: {}", safe(&lib_path.display().to_string(), 240));
                         }
                         Err(error) => {
-                            println!(
-                                "  {} native library — invalid or missing: {}",
-                                "✗".red(),
-                                azro_pkg::sanitize_terminal_text(&error, 240)
-                            );
+                            streams.bad(&format!(
+                                "native library — invalid or missing: {}",
+                                safe(&error, 240)
+                            ));
                             println!();
                             println!(
-                                "  {} hint: run {} to build the extension after reviewing its source",
-                                "→".cyan(),
-                                "azro native build".cyan()
+                                "    {} run {} to build the extension after reviewing its source",
+                                streams.results.secondary("hint:"),
+                                streams.results.accent("azro native build")
                             );
                             errors += 1;
                         }
@@ -922,22 +1492,17 @@ fn cmd_verify() -> Result<(), String> {
                         })
                         .unwrap_or(false);
                     if native_dir_is_real && cargo_is_real {
-                        println!("  {} native/Cargo.toml — valid", "✓".green());
+                        streams.ok("native/Cargo.toml — valid");
                     } else {
-                        println!(
-                            "  {} native/Cargo.toml — missing or not a regular file (required for `azro native build`)",
-                            "!".yellow()
+                        streams.attention(
+                            "native/Cargo.toml — missing or not a regular file (required for `azro native build`)",
                         );
                         warnings += 1;
                     }
                 }
             }
             Err(e) => {
-                println!(
-                    "  {} package.toml — INVALID: {}",
-                    "✗".red(),
-                    azro_pkg::sanitize_terminal_text(&e, 240)
-                );
+                streams.bad(&format!("package.toml — INVALID: {}", safe(&e, 240)));
                 errors += 1;
             }
         }
@@ -946,112 +1511,131 @@ fn cmd_verify() -> Result<(), String> {
     // Check for README.md
     let readme = cwd.join("README.md");
     if !readme.exists() {
-        println!("  {} README.md — missing (recommended)", "!".yellow());
+        streams.attention("README.md — missing (recommended)");
         warnings += 1;
     } else {
-        println!("  {} README.md — exists", "✓".green());
+        streams.ok("README.md — exists");
     }
 
     println!();
     if errors > 0 {
-        println!(
-            "{} {} error(s), {} warning(s)",
-            "✗".red().bold(),
-            errors,
-            warnings
-        );
-        Err(format!(
-            "package verification failed with {} error(s)",
-            errors
+        let next_step = if manifest_missing {
+            "run `azro init` in this directory to create package.toml, then rerun `azro verify`"
+        } else {
+            "correct what the lines marked ✗ report, then rerun `azro verify`"
+        };
+        return Err(Failure::new(format!(
+            "package verification failed with {errors} error(s) and {warnings} warning(s)"
         ))
-    } else if warnings > 0 {
-        println!("{} 0 errors, {} warning(s)", "!".yellow().bold(), warnings);
-        Ok(())
-    } else {
-        println!("{} package is valid, 0 warnings", "✓".green().bold());
-        Ok(())
+        .at(cwd.display().to_string())
+        .with_next_step(next_step)
+        .into());
     }
+    if warnings > 0 {
+        streams.attention(&format!("0 errors, {warnings} warning(s)"));
+    } else {
+        println!(
+            "{} package is valid, 0 warnings",
+            streams.results.success("✓")
+        );
+    }
+    Ok(())
 }
 
 /// `azro publish` — guide for publishing a package to GitHub (decentralized registry).
-fn cmd_publish() -> Result<(), String> {
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot get current directory: {}", e))?;
+fn cmd_publish(streams: &Streams) -> Result<(), CommandFailure> {
+    let cwd = std::env::current_dir()
+        .map_err(|error| system_failure(&format!("cannot get the current directory: {error}")))?;
 
-    println!("{}", "=== azro publish guide ===".cyan().bold());
+    println!("{}", streams.results.heading("azro publish guide"));
     println!();
 
     // Check if this is a valid package
     let pkg_toml = cwd.join("package.toml");
     if !pkg_toml.exists() {
-        println!(
-            "{} No package.toml found in the current directory.",
-            "!".yellow()
-        );
-        println!("   Run 'azro init' first to create a package.");
-        return Ok(());
+        return Err(Failure::new(
+            "cannot publish: package.toml is missing in the current directory",
+        )
+        .at(cwd.display().to_string())
+        .with_cause("the guide needs the name and the version of the package")
+        .with_next_step(
+            "run `azro init` in this directory to create package.toml, then rerun `azro publish`",
+        )
+        .into());
     }
 
-    let meta = azro_pkg::read_package_meta(&cwd)?;
+    let meta = package(azro_pkg::read_package_meta(&cwd))?;
     println!(
-        "{} Package: {} v{}",
-        "→".cyan(),
-        azro_pkg::sanitize_terminal_text(&meta.name, 128),
-        azro_pkg::sanitize_terminal_text(&meta.version, 64)
+        "Package: {} {}",
+        safe(&meta.name, 128),
+        streams
+            .results
+            .secondary(&format!("v{}", safe(&meta.version, 64)))
     );
     println!();
 
-    println!("{}", "Step 1: Verify your package".cyan().bold());
-    println!("  Run: {}", "azro verify".cyan());
+    println!("{}", streams.results.heading("Step 1: Verify your package"));
+    println!("  Run: {}", streams.results.accent("azro verify"));
     println!("  Fix any errors before publishing.");
     println!();
 
-    println!("{}", "Step 2: Create a GitHub repository".cyan().bold());
+    println!(
+        "{}",
+        streams
+            .results
+            .heading("Step 2: Create a GitHub repository")
+    );
     println!("  1. Go to https://github.com/new");
     println!(
         "  2. Repository name: {} (or any name you prefer)",
-        azro_pkg::sanitize_terminal_text(&meta.name, 128)
+        safe(&meta.name, 128)
     );
     println!("  3. Set to Public");
     println!("  4. Do NOT initialize with README (you have one already)");
     println!();
 
-    println!("{}", "Step 3: Push your code to GitHub".cyan().bold());
+    println!(
+        "{}",
+        streams.results.heading("Step 3: Push your code to GitHub")
+    );
     println!("  git init");
     println!("  git add .");
     println!(
         "  git commit -m \"feat: initial release of {}\"",
-        azro_pkg::sanitize_terminal_text(&meta.name, 128)
+        safe(&meta.name, 128)
     );
     println!("  git branch -M main");
     println!("  git remote add origin https://github.com/YOUR_USERNAME/YOUR_REPO.git");
     println!("  git push -u origin main");
     println!();
 
-    println!("{}", "Step 4: Test installation".cyan().bold());
+    println!("{}", streams.results.heading("Step 4: Test installation"));
     println!("  Others can now install your package with:");
-    println!("  {}", "azro add YOUR_USERNAME/YOUR_REPO".cyan());
+    println!(
+        "  {}",
+        streams.results.accent("azro add YOUR_USERNAME/YOUR_REPO")
+    );
     println!();
     println!("  Or, if the repo name matches your package name:");
     println!(
         "  {}",
-        format!(
-            "azro add YOUR_USERNAME/{}",
-            azro_pkg::sanitize_terminal_text(&meta.name, 128)
-        )
-        .cyan()
+        streams
+            .results
+            .accent(&format!("azro add YOUR_USERNAME/{}", safe(&meta.name, 128)))
     );
     println!();
 
     println!(
         "{}",
-        "Step 5: (Optional) Add to official registry".cyan().bold()
+        streams
+            .results
+            .heading("Step 5: (Optional) Add to the official registry")
     );
     println!("  To be listed in the official registry, open a PR adding a");
     println!("  [[package]] block to registry/official.toml in the azro-lang repo.");
     println!();
 
-    println!("{}", "Publishing tips:".cyan().bold());
+    println!("{}", streams.results.heading("Publishing tips"));
     println!("  - Tag releases: git tag v1.0.0 && git push --tags");
     println!("  - Update package.toml version before each release");
     println!("  - Include a README.md with usage examples");
@@ -1060,7 +1644,6 @@ fn cmd_publish() -> Result<(), String> {
 
     Ok(())
 }
-
 /// Generate template files for a new package.
 ///
 /// Returns a list of (relative_path, content) pairs.
@@ -1769,7 +2352,11 @@ fn install_built_native_library(
     source: &Path,
     destination: &Path,
     native_dir: &Path,
+    diagnostics: &Styles,
 ) -> Result<u64, String> {
+    // Only Windows reads the stream: it keeps the previous library until the
+    // new one is in place, and says so when that backup remains.
+    let _ = diagnostics;
     let canonical_native_dir = native_dir
         .canonicalize()
         .map_err(|error| format!("cannot resolve native directory: {}", error))?;
@@ -1932,7 +2519,7 @@ fn install_built_native_library(
             if let Err(error) = std::fs::remove_file(&backup) {
                 eprintln!(
                     "{} new native library installed, but old backup remains at {}: {}",
-                    "!".yellow(),
+                    diagnostics.warning("warning:"),
                     backup.display(),
                     error
                 );
@@ -1943,11 +2530,11 @@ fn install_built_native_library(
     Ok(copied_bytes)
 }
 
-fn cmd_native(action: NativeAction) -> Result<(), String> {
+fn cmd_native(action: NativeAction, streams: &Streams) -> Result<(), CommandFailure> {
     match action {
-        NativeAction::Build { debug } => cmd_native_build(debug),
-        NativeAction::Load { package } => cmd_native_load(&package),
-        NativeAction::List => cmd_native_list(),
+        NativeAction::Build { debug } => cmd_native_build(debug, streams),
+        NativeAction::Load { package } => cmd_native_load(&package, streams),
+        NativeAction::List => cmd_native_list(streams),
     }
 }
 
@@ -2092,50 +2679,79 @@ fn find_built_native_library(
     }
 }
 
-fn cmd_native_build(debug: bool) -> Result<(), String> {
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot get current directory: {}", e))?;
+fn cmd_native_build(debug: bool, streams: &Streams) -> Result<(), CommandFailure> {
+    let cwd = std::env::current_dir()
+        .map_err(|error| system_failure(&format!("cannot get the current directory: {error}")))?;
+    let native_dir = cwd.join("native");
+    let native_place = native_dir.display().to_string();
 
     // Verify we're in a native package
     let pkg_toml = cwd.join("package.toml");
     if !pkg_toml.exists() {
-        return Err("no package.toml in the current directory".into());
+        return Err(no_manifest(
+            &cwd,
+            "run `azro init` in this directory to create package.toml (then set `kind = \"native\"`), or run the command inside the native package",
+        )
+        .into());
     }
-    let meta = azro_pkg::read_package_meta(&cwd)?;
+    let meta = package(azro_pkg::read_package_meta(&cwd))?;
     if meta.kind == azro_pkg::PackageKind::Az {
-        return Err(format!(
-            "package '{}' is not a native extension (kind = az). \
-             Set `kind = \"native\"` and add a [native] section in package.toml.",
-            meta.name
-        ));
+        return Err(Failure::new(format!(
+            "package '{}' is not a native extension (kind = az)",
+            safe(&meta.name, 128)
+        ))
+        .at(pkg_toml.display().to_string())
+        .with_next_step(
+            "set `kind = \"native\"` and add a [native] section in package.toml, then rerun `azro native build`",
+        )
+        .into());
     }
 
     // Reject invalid output names before prompting or executing Cargo build scripts.
-    azro_pkg::validate_native_library_name(&meta)?;
+    package(azro_pkg::validate_native_library_name(&meta))?;
 
-    let package_root = cwd
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve package directory: {}", error))?;
-    let native_dir = cwd.join("native");
-    let native_metadata = std::fs::symlink_metadata(&native_dir)
-        .map_err(|_| format!("no real `native/` directory found in {}", cwd.display()))?;
+    let package_root = cwd.canonicalize().map_err(|error| {
+        system_failure(&format!("cannot resolve the package directory: {error}"))
+    })?;
+    let native_metadata = std::fs::symlink_metadata(&native_dir).map_err(|_| {
+        Failure::new("no real `native/` directory found in the package")
+            .at(native_place.clone())
+            .with_next_step("create `native/` as a Cargo crate with `crate-type = [\"cdylib\"]`, then rerun `azro native build`")
+    })?;
     if native_metadata.file_type().is_symlink() || !native_metadata.file_type().is_dir() {
-        return Err("native build directory must be a real directory, not a symlink".into());
+        return Err(Failure::new("the native build directory must be a real directory, not a symlink")
+            .at(native_place)
+            .with_next_step("replace the link by a real directory inside the package, then rerun `azro native build`")
+            .into());
     }
-    let canonical_native_dir = native_dir
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve native build directory: {}", error))?;
+    let canonical_native_dir = native_dir.canonicalize().map_err(|error| {
+        system_failure(&format!(
+            "cannot resolve the native build directory: {error}"
+        ))
+    })?;
     if canonical_native_dir.parent() != Some(package_root.as_path()) {
-        return Err(
-            "native build directory must be a direct child of the package directory".into(),
-        );
+        return Err(Failure::new(
+            "the native build directory must be a direct child of the package directory",
+        )
+        .at(canonical_native_dir.display().to_string())
+        .with_next_step(
+            "move `native/` inside the package directory, then rerun `azro native build`",
+        )
+        .into());
     }
 
     let cargo_toml = canonical_native_dir.join("Cargo.toml");
-    let cargo_metadata = std::fs::symlink_metadata(&cargo_toml)
-        .map_err(|_| "no `native/Cargo.toml` found — native/ must be a Cargo crate with `crate-type = [\"cdylib\"]`".to_string())?;
+    let cargo_metadata = std::fs::symlink_metadata(&cargo_toml).map_err(|_| {
+        Failure::new("no `native/Cargo.toml` found")
+            .at(cargo_toml.display().to_string())
+            .with_cause("`native/` must be a Cargo crate with `crate-type = [\"cdylib\"]`")
+            .with_next_step("create `native/Cargo.toml`, then rerun `azro native build`")
+    })?;
     if cargo_metadata.file_type().is_symlink() || !cargo_metadata.file_type().is_file() {
-        return Err("native/Cargo.toml must be a regular file, not a symlink".into());
+        return Err(Failure::new("native/Cargo.toml must be a regular file, not a symlink")
+            .at(cargo_toml.display().to_string())
+            .with_next_step("replace the link by a regular file inside the package, then rerun `azro native build`")
+            .into());
     }
 
     native_consent::confirm_native_build(
@@ -2143,42 +2759,45 @@ fn cmd_native_build(debug: bool) -> Result<(), String> {
         &cwd,
         (!meta.repository.trim().is_empty()).then_some(meta.repository.as_str()),
         NATIVE_LOAD_ASSUME_YES.load(Ordering::Relaxed),
-    )?;
+    )
+    .map_err(|message| consent_failure(&message, "build"))?;
 
     let target_root = canonical_native_dir.join("target");
     let target_profile_dir = target_root.join(if debug { "debug" } else { "release" });
     for directory in [&target_root, &target_profile_dir] {
         match std::fs::symlink_metadata(directory) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
-                return Err(format!(
-                    "Cargo target path must be a real directory, not a symlink: {}",
-                    directory.display()
-                ));
+                return Err(Failure::new(format!(
+                    "the Cargo target path must be a real directory, not a symlink: {}",
+                    safe(&directory.display().to_string(), 240)
+                ))
+                .at(native_place)
+                .with_next_step("remove the link and let Cargo create the directory, then rerun `azro native build`")
+                .into());
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(format!(
-                    "cannot inspect Cargo target path {}: {}",
-                    directory.display(),
-                    error
-                ));
+                return Err(system_failure(&format!(
+                    "cannot inspect the Cargo target path {}: {error}",
+                    directory.display()
+                ))
+                .at(directory.display().to_string())
+                .into());
             }
         }
     }
 
-    println!(
-        "{} building native extension '{}' (mode: {})...",
-        "→".cyan(),
-        meta.name.bold(),
-        if debug { "debug" } else { "release" }
-    );
-    println!("  cwd:    {}", canonical_native_dir.display());
-    println!("  crate:  {}", cargo_toml.display());
+    streams.note(&format!(
+        "building the native extension '{}' (mode: {}) in {}",
+        safe(&meta.name, 128),
+        if debug { "debug" } else { "release" },
+        safe(&canonical_native_dir.display().to_string(), 240)
+    ));
 
     // A prior .so/.dylib/.dll in target/ is not evidence that this build
     // produced it. Remove stale profile outputs before launching Cargo.
-    clear_stale_native_build_outputs(&target_profile_dir)?;
+    package(clear_stale_native_build_outputs(&target_profile_dir))?;
 
     let mut cmd = std::process::Command::new("cargo");
     cmd.arg("build").arg("--target-dir").arg(&target_root);
@@ -2187,86 +2806,144 @@ fn cmd_native_build(debug: bool) -> Result<(), String> {
     }
     cmd.current_dir(&canonical_native_dir);
 
-    let status = cmd
-        .status()
-        .map_err(|e| format!("failed to run `cargo build`: {}", e))?;
+    let status = cmd.status().map_err(|error| {
+        Failure::new(format!("cannot start `cargo build`: {error}"))
+            .at(&native_place)
+            .with_cause("Cargo is not installed or cannot be started")
+            .with_next_step("install Cargo, then rerun `azro native build`")
+    })?;
 
     if !status.success() {
-        return Err(format!(
+        return Err(Failure::new(format!(
             "cargo build failed with exit code {}",
-            status.code().unwrap_or(-1)
-        ));
+            status
+                .code()
+                .map_or("-1".to_owned(), |code| code.to_string())
+        ))
+        .at(canonical_native_dir.display().to_string())
+        .with_cause("Cargo reports the cause above, on this stream")
+        .with_next_step("correct what Cargo reports, then rerun `azro native build`")
+        .into());
     }
 
     // Always install the artifact produced by this Cargo invocation. Never
     // treat an older library already present in native/ as the new build output.
     let target_dir = target_profile_dir;
     let metadata = std::fs::symlink_metadata(&target_dir).map_err(|error| {
-        format!(
-            "expected Cargo build directory {}: {}",
-            target_dir.display(),
-            error
-        )
+        system_failure(&format!(
+            "expected the Cargo build directory {}: {error}",
+            target_dir.display()
+        ))
     })?;
     if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-        return Err(format!(
-            "Cargo build directory must be a real directory, not a symlink: {}",
-            target_dir.display()
-        ));
+        return Err(Failure::new(format!(
+            "the Cargo build directory must be a real directory, not a symlink: {}",
+            safe(&target_dir.display().to_string(), 240)
+        ))
+        .at(native_place)
+        .with_next_step(
+            "remove the link and let Cargo create the directory, then rerun `azro native build`",
+        )
+        .into());
     }
 
     let lib_path = azro_pkg::resolve_native_library_path(&package_root, &meta);
-    let lib_filename = lib_path
-        .file_name()
-        .ok_or_else(|| "native library path has no filename".to_string())?;
-    let lib_in_target = find_built_native_library(&target_dir, lib_filename)?;
-    let built_bytes =
-        install_built_native_library(&lib_in_target, &lib_path, &canonical_native_dir)?;
+    let lib_filename = lib_path.file_name().ok_or_else(|| {
+        Failure::new("the native library path has no file name")
+            .at(cargo_toml.display().to_string())
+    })?;
+    let lib_in_target = find_built_native_library(&target_dir, lib_filename)
+        .map_err(|message| native_failure(&message, &package_root))?;
+    let built_bytes = install_built_native_library(
+        &lib_in_target,
+        &lib_path,
+        &canonical_native_dir,
+        &streams.diagnostics,
+    )
+    .map_err(|message| native_failure(&message, &package_root))?;
 
     println!(
-        "  {} built {} ({} bytes)",
-        "✓".green().bold(),
-        lib_path.display(),
+        "{} built {} ({} bytes)",
+        streams.results.success("✓"),
+        safe(&lib_path.display().to_string(), 240),
         built_bytes
     );
     println!();
     println!("Next steps:");
-    println!("  azro verify              # verify the package + library");
-    println!("  azro run main.az        # use the native module from azro");
+    println!(
+        "  {}              # verify the package + library",
+        streams.results.accent("azro verify")
+    );
+    println!(
+        "  {}        # use the native module from azro",
+        streams.results.accent("azro run main.az")
+    );
 
     Ok(())
+}
+
+/// The current directory is not a package: it has no package.toml.
+fn no_manifest(cwd: &Path, next_step: &str) -> Failure {
+    Failure::new("no package.toml in the current directory")
+        .at(cwd.join("package.toml").display().to_string())
+        .with_cause("the command works inside a package")
+        .with_next_step(next_step)
+}
+
+/// The same failure, at `place`.
+fn at(mut failure: CommandFailure, place: String) -> CommandFailure {
+    failure.report = Box::new(failure.report.at(place));
+    failure
 }
 
 /// `azro native load <package>` — manually load (register) an installed
 /// native module without running a script. Useful for debugging.
-fn cmd_native_load(package: &str) -> Result<(), String> {
+fn cmd_native_load(package_name: &str, streams: &Streams) -> Result<(), CommandFailure> {
     install_native_loader_hook();
-    let package_dir = azro_pkg::installed_package_dir(package)?;
-    let meta = azro_pkg::read_package_meta(&package_dir)?;
-    if meta.name != package {
-        return Err(format!(
+    let package_dir = package(azro_pkg::installed_package_dir(package_name))?;
+    let manifest = package_dir.join("package.toml");
+    let meta = package(azro_pkg::read_package_meta(&package_dir))
+        .map_err(|failure| at(failure, manifest.display().to_string()))?;
+    if meta.name != package_name {
+        return Err(Failure::new(format!(
             "installed package name mismatch: requested '{}', manifest declares '{}'",
-            package, meta.name
-        ));
+            safe(package_name, 128),
+            safe(&meta.name, 128)
+        ))
+        .at(manifest.display().to_string())
+        .with_next_step("correct `name` in package.toml, or install the package again")
+        .into());
     }
     if meta.kind == azro_pkg::PackageKind::Az {
-        return Err(format!("package '{}' is not a native module", package));
+        return Err(Failure::new(format!(
+            "package '{}' is not a native module",
+            safe(package_name, 128)
+        ))
+        .at(manifest.display().to_string())
+        .with_next_step("run `azro native list` to see the installed native packages")
+        .into());
     }
-    let library_path = azro_pkg::checked_native_library_path(&package_dir, &meta)?;
+    let library_path = azro_pkg::checked_native_library_path(&package_dir, &meta)
+        .map_err(|message| native_failure(&message, &package_dir))?;
     native_consent::confirm_native_module_load(
-        package,
+        package_name,
         &library_path,
         NATIVE_LOAD_ASSUME_YES.load(Ordering::Relaxed),
-    )?;
+    )
+    .map_err(|message| consent_failure(&message, "load"))?;
     // SAFETY: the user approved loading this native library (or supplied -y).
     // This is consent UX only; the library still has host-process privileges.
-    let msg = unsafe { azro_pkg::load_native_module(&package_dir, &meta) }?;
-    println!("{} {}", "✓".green().bold(), msg);
+    let message = unsafe { azro_pkg::load_native_module(&package_dir, &meta) }.map_err(|message| {
+        Failure::new(message)
+            .at(library_path.display().to_string())
+            .with_next_step("run `azro verify` in the directory of the package to check the library, or install the package again with `azro add`")
+    })?;
+    println!("{} {message}", streams.results.success("✓"));
     Ok(())
 }
 
 /// `azro native list` — list installed packages that have a `[native]` section.
-fn cmd_native_list() -> Result<(), String> {
+fn cmd_native_list(streams: &Streams) -> Result<(), CommandFailure> {
     let pkgs_dir = azro_pkg::packages_dir();
     if !pkgs_dir.exists() {
         println!("No packages installed.");
@@ -2274,11 +2951,21 @@ fn cmd_native_list() -> Result<(), String> {
     }
 
     let mut native_pkgs = Vec::new();
-    for entry in std::fs::read_dir(&pkgs_dir).map_err(|e| format!("read_dir failed: {}", e))? {
-        let entry = entry.map_err(|e| format!("dir entry failed: {}", e))?;
+    let entries = std::fs::read_dir(&pkgs_dir).map_err(|error| {
+        at(
+            system_failure(&format!("cannot read the packages directory: {error}")).into(),
+            packages_place(),
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            system_failure(&format!(
+                "cannot read an entry of the packages directory: {error}"
+            ))
+        })?;
         let entry_type = entry
             .file_type()
-            .map_err(|error| format!("cannot inspect package entry: {}", error))?;
+            .map_err(|error| system_failure(&format!("cannot inspect a package entry: {error}")))?;
         let installed_name = entry.file_name();
         if entry_type.is_symlink()
             || !entry_type.is_dir()
@@ -2287,17 +2974,14 @@ fn cmd_native_list() -> Result<(), String> {
             continue;
         }
         let path = entry.path();
-        match azro_pkg::read_package_meta(&path) {
-            Ok(meta) => {
-                if meta.kind != azro_pkg::PackageKind::Az {
-                    native_pkgs.push((
-                        entry.file_name().to_string_lossy().to_string(),
-                        azro_pkg::sanitize_terminal_text(&meta.version, 64),
-                        meta.kind,
-                    ));
-                }
-            }
-            Err(_) => continue,
+        if let Ok(meta) = azro_pkg::read_package_meta(&path)
+            && meta.kind != azro_pkg::PackageKind::Az
+        {
+            native_pkgs.push((
+                installed_name.to_string_lossy().to_string(),
+                meta.version,
+                meta.kind,
+            ));
         }
     }
 
@@ -2305,7 +2989,10 @@ fn cmd_native_list() -> Result<(), String> {
         println!("No native packages installed.");
         println!();
         println!("To create a native package:");
-        println!("  {} my_lib --template native", "azro new".cyan());
+        println!(
+            "  {}",
+            streams.results.accent("azro new my_lib --template native")
+        );
         return Ok(());
     }
 
@@ -2313,9 +3000,11 @@ fn cmd_native_list() -> Result<(), String> {
     for (name, version, kind) in native_pkgs {
         println!(
             "  {} {} [{}]",
-            azro_pkg::sanitize_terminal_text(&name, 128).bold(),
-            format!("v{}", azro_pkg::sanitize_terminal_text(&version, 64)).dimmed(),
-            kind.as_str()
+            streams.results.heading(&safe(&name, 128)),
+            streams
+                .results
+                .secondary(&format!("v{}", safe(&version, 64))),
+            safe(kind.as_str(), 32)
         );
     }
     Ok(())
@@ -2325,24 +3014,32 @@ fn cmd_native_list() -> Result<(), String> {
 // Syntax profile management
 // =========================================================================
 
-fn cmd_syntax(action: SyntaxAction) -> Result<(), String> {
+fn cmd_syntax(action: SyntaxAction, streams: &Streams) -> Result<(), CommandFailure> {
     match action {
-        SyntaxAction::Init { template, output } => cmd_syntax_init(&template, output),
-        SyntaxAction::Apply { target } => cmd_syntax_apply(&target),
-        SyntaxAction::Validate => cmd_syntax_validate(),
-        SyntaxAction::Info => cmd_syntax_info(),
+        SyntaxAction::Init { template, output } => cmd_syntax_init(&template, output, streams),
+        SyntaxAction::Apply { target } => cmd_syntax_apply(&target, streams),
+        SyntaxAction::Validate => cmd_syntax_validate(streams),
+        SyntaxAction::Info => cmd_syntax_info(streams),
     }
 }
 
-fn cmd_syntax_init(template: &str, output: Option<String>) -> Result<(), String> {
+fn cmd_syntax_init(
+    template: &str,
+    output: Option<String>,
+    streams: &Streams,
+) -> Result<(), CommandFailure> {
     let filename = output.unwrap_or_else(|| "syntax.toml".into());
     let path = PathBuf::from(&filename);
 
     if path.exists() {
-        return Err(format!(
-            "'{}' already exists in the current directory",
-            filename
-        ));
+        return Err(Failure::new(format!(
+            "syntax profile '{}' already exists",
+            safe(&filename, 240)
+        ))
+        .at(path.display().to_string())
+        .with_cause("`azro syntax init` does not overwrite a profile")
+        .with_next_step("edit that file, or choose another name with `--output`")
+        .into());
     }
 
     let content = match template {
@@ -2350,34 +3047,37 @@ fn cmd_syntax_init(template: &str, output: Option<String>) -> Result<(), String>
         "python" => azro_syntax::PYTHON_PROFILE_TEMPLATE,
         "blank" | "custom" | "" => azro_syntax::BLANK_PROFILE_TEMPLATE,
         other => {
-            return Err(format!(
-                "unknown template '{}': use hindi, python, or blank",
-                other
+            // A template that does not exist is a usage error: the templates
+            // are read in the help of the command.
+            return Err(CommandFailure::usage(
+                Failure::new(format!("unknown template '{}'", safe(other, 64)))
+                    .with_cause("the templates are hindi, python and blank")
+                    .with_next_step("run `azro syntax init --help` to read the usage"),
             ));
         }
     };
 
-    fs::write(&path, content).map_err(|e| format!("cannot write '{}': {}", filename, e))?;
+    fs::write(&path, content).map_err(|error| cannot_write(&filename, error))?;
 
     println!(
         "{} created {} (template: {})",
-        "✓".green().bold(),
-        filename.bold(),
-        template
+        streams.results.success("✓"),
+        streams.results.heading(&safe(&filename, 240)),
+        safe(template, 64)
     );
     println!();
     println!("Edit the file to customize your syntax, then run:");
     println!(
         "  {} — verify the profile is valid",
-        "azro syntax validate".cyan()
+        streams.results.accent("azro syntax validate")
     );
     println!(
         "  {} — rewrite source files in the profile's preferred form",
-        "azro syntax apply main.az".cyan()
+        streams.results.accent("azro syntax apply main.az")
     );
     println!(
         "  {} — run a program (the profile is auto-discovered)",
-        "azro run main.az".cyan()
+        streams.results.accent("azro run main.az")
     );
 
     Ok(())
@@ -2450,34 +3150,92 @@ fn atomic_rewrite_source(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_syntax_apply(target: &str) -> Result<(), String> {
+/// The syntax profile that applies to `cwd`: where it is and what it
+/// rewrites. `None` when no profile is found.
+fn load_table(cwd: &Path) -> Result<Option<(PathBuf, azro_syntax::SyntaxTable)>, CommandFailure> {
+    let Some(path) =
+        azro_syntax::discover(cwd).map_err(|message| profile_failure(&message, None))?
+    else {
+        return Ok(None);
+    };
+    let profile = azro_syntax::load_profile(&path)
+        .map_err(|message| profile_failure(&message, Some(&path)))?;
+    if !profile.enabled {
+        return Err(Failure::new(format!(
+            "syntax profile '{}' is disabled (enabled = false)",
+            safe(&path.display().to_string(), 240)
+        ))
+        .at(path.display().to_string())
+        .with_next_step("set `enabled = true` in the profile, then rerun the command")
+        .into());
+    }
+    if let Err(errors) = azro_syntax::validate_profile(&profile) {
+        return Err(invalid_profile(
+            &path,
+            errors.iter().map(|error| error.message.as_str()),
+        ));
+    }
+    Ok(Some((
+        path,
+        azro_syntax::SyntaxTable::from_profile(&profile),
+    )))
+}
+
+/// A profile that fails its validation: its errors are the cause.
+fn invalid_profile<'a>(path: &Path, messages: impl IntoIterator<Item = &'a str>) -> CommandFailure {
+    let messages: Vec<&str> = messages.into_iter().collect();
+    let shown: Vec<String> = messages
+        .iter()
+        .take(3)
+        .map(|message| safe(message, 200))
+        .collect();
+    let mut cause = shown.join("; ");
+    if messages.len() > shown.len() {
+        cause.push_str(&format!("; and {} more", messages.len() - shown.len()));
+    }
+    Failure::new(format!(
+        "syntax profile is invalid: {} validation error(s)",
+        messages.len()
+    ))
+    .at(path.display().to_string())
+    .with_cause(cause)
+    .with_next_step("correct the profile, then rerun `azro syntax validate`")
+    .into()
+}
+
+/// One file the profile could not rewrite: its report goes to the error
+/// stream and the other files are still processed.
+fn refused_file(file: &Path, what: &str, error: &str, next_step: &str, streams: &Streams) {
+    eprintln!(
+        "{}",
+        Failure::new(format!("{what}: {error}"))
+            .at(file.display().to_string())
+            .with_next_step(next_step)
+            .render(&streams.diagnostics)
+    );
+}
+
+fn cmd_syntax_apply(target: &str, streams: &Streams) -> Result<(), CommandFailure> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let table = match azro_syntax::discover(&cwd)? {
-        None => return Err("no syntax.toml found in the current directory".into()),
-        Some(path) => {
-            let profile = azro_syntax::load_profile(&path)?;
-            if !profile.enabled {
-                return Err(format!(
-                    "syntax profile '{}' is disabled (enabled = false)",
-                    path.display()
-                ));
-            }
-            if let Err(errs) = azro_syntax::validate_profile(&profile) {
-                let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
-                return Err(format!("invalid syntax profile: {}", msgs.join("; ")));
-            }
-            azro_syntax::SyntaxTable::from_profile(&profile)
-        }
+    let Some((profile_path, table)) = load_table(&cwd)? else {
+        return Err(no_profile(&cwd).into());
     };
 
     if table.is_canonical {
-        return Err("syntax profile is canonical — nothing to apply".into());
+        return Err(Failure::new("the syntax profile is canonical: there is nothing to apply")
+            .at(profile_path.display().to_string())
+            .with_next_step("run `azro syntax init --template hindi` to create a profile that rewrites the keywords")
+            .into());
     }
 
     let files: Vec<PathBuf> = if target == "*" {
         let mut collected = Vec::new();
-        let entries = fs::read_dir(&cwd)
-            .map_err(|e| format!("cannot read directory '{}': {}", cwd.display(), e))?;
+        let entries = fs::read_dir(&cwd).map_err(|error| {
+            system_failure(&format!(
+                "cannot read the directory '{}': {error}",
+                cwd.display()
+            ))
+        })?;
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(ext) = path.extension()
@@ -2497,71 +3255,77 @@ fn cmd_syntax_apply(target: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    println!(
-        "{} applying syntax profile '{}' to {} file(s)",
-        "→".cyan(),
-        table.profile_name,
+    streams.note(&format!(
+        "applying the syntax profile '{}' to {} file(s)",
+        safe(&table.profile_name, 240),
         files.len()
-    );
+    ));
     println!();
 
     let mut total_conversions = 0usize;
+    let regular = "give a regular file of Azro source, not a symbolic link or a directory";
+    let readable = "check that the file is a regular file of UTF-8 text this user can read";
+    let writable = "check that this user can write in the directory of the file, and that the file is a regular file";
     for file in &files {
         match fs::symlink_metadata(file) {
             Ok(metadata) if metadata.file_type().is_file() => {}
             Ok(_) => {
-                eprintln!(
-                    "  {} refusing non-regular or symlink source {}",
-                    "✗".red(),
-                    file.display()
+                refused_file(
+                    file,
+                    "refusing to rewrite the source",
+                    "it is not a regular file",
+                    regular,
+                    streams,
                 );
                 continue;
             }
             Err(error) => {
-                eprintln!(
-                    "  {} cannot inspect {}: {}",
-                    "✗".red(),
-                    file.display(),
-                    error
+                refused_file(
+                    file,
+                    "cannot inspect the source",
+                    &error.to_string(),
+                    readable,
+                    streams,
                 );
                 continue;
             }
         }
         let raw = match azro_pkg::read_source_file_bounded(file) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("  {} cannot read {}: {}", "✗".red(), file.display(), e);
+            Ok(source) => source,
+            Err(error) => {
+                refused_file(file, "cannot read the source", &error, readable, streams);
                 continue;
             }
         };
         let rewritten = table.to_profile(&raw);
         if raw == rewritten {
-            println!("  {} {} (no changes)", "•".dimmed(), file.display());
+            streams.muted(&format!(
+                "{} (no changes)",
+                safe(&file.display().to_string(), 240)
+            ));
             continue;
         }
         let conversions = count_token_changes(&raw, &rewritten);
         total_conversions += conversions;
         match atomic_rewrite_source(file, &rewritten) {
-            Ok(_) => println!(
-                "  {} {} ({} conversions)",
-                "✓".green(),
-                file.display(),
-                conversions
-            ),
-            Err(e) => eprintln!(
-                "  {} cannot safely rewrite {}: {}",
-                "✗".red(),
-                file.display(),
-                e
+            Ok(()) => streams.ok(&format!(
+                "{} ({conversions} conversions)",
+                safe(&file.display().to_string(), 240)
+            )),
+            Err(error) => refused_file(
+                file,
+                "cannot safely rewrite the source",
+                &error,
+                writable,
+                streams,
             ),
         }
     }
 
     println!();
     println!(
-        "{} {} total conversion(s) across {} file(s)",
-        "✓".green().bold(),
-        total_conversions,
+        "{} {total_conversions} total conversion(s) across {} file(s)",
+        streams.results.success("✓"),
         files.len()
     );
     Ok(())
@@ -2582,19 +3346,26 @@ fn count_token_changes(original: &str, rewritten: &str) -> usize {
     changes
 }
 
-fn cmd_syntax_validate() -> Result<(), String> {
+fn cmd_syntax_validate(streams: &Streams) -> Result<(), CommandFailure> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let path = match azro_syntax::discover(&cwd)? {
-        None => return Err("no syntax.toml found in the current directory".into()),
-        Some(p) => p,
+    let Some(path) =
+        azro_syntax::discover(&cwd).map_err(|message| profile_failure(&message, None))?
+    else {
+        return Err(no_profile(&cwd).into());
     };
+    let profile = azro_syntax::load_profile(&path)
+        .map_err(|message| profile_failure(&message, Some(&path)))?;
 
-    println!("{} validating {}", "→".cyan(), path.display());
-    let profile = azro_syntax::load_profile(&path)?;
-
-    println!("  name:        {}", profile.name);
-    println!("  description: {}", profile.description);
-    println!("  author:      {}", profile.author);
+    println!(
+        "{}",
+        streams.results.heading(&format!(
+            "Syntax profile {}",
+            safe(&path.display().to_string(), 240)
+        ))
+    );
+    println!("  name:        {}", safe(&profile.name, 240));
+    println!("  description: {}", safe(&profile.description, 400));
+    println!("  author:      {}", safe(&profile.author, 240));
     println!("  version:     {}", profile.version);
     println!("  enabled:     {}", profile.enabled);
     println!("  canonical:   {}", profile.canonical);
@@ -2606,55 +3377,69 @@ fn cmd_syntax_validate() -> Result<(), String> {
 
     match azro_syntax::validate_profile(&profile) {
         Ok(()) => {
-            println!("{} syntax profile is valid", "✓".green().bold());
+            println!("{} syntax profile is valid", streams.results.success("✓"));
             Ok(())
         }
-        Err(errs) => {
-            eprintln!("{} syntax profile is invalid:", "✗".red().bold());
-            for e in &errs {
-                eprintln!("  {} {}", "•".red(), e.message);
+        Err(errors) => {
+            for error in &errors {
+                eprintln!(
+                    "  {} {}",
+                    streams.diagnostics.error("✗"),
+                    safe(&error.message, 400)
+                );
             }
-            Err(format!("{} validation error(s)", errs.len()))
+            Err(invalid_profile(
+                &path,
+                errors.iter().map(|error| error.message.as_str()),
+            ))
         }
     }
 }
 
-fn cmd_syntax_info() -> Result<(), String> {
+fn cmd_syntax_info(streams: &Streams) -> Result<(), CommandFailure> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let table = azro_syntax::load_for_dir(&cwd)?;
+    let table =
+        azro_syntax::load_for_dir(&cwd).map_err(|message| profile_failure(&message, None))?;
 
-    println!("{}", "Azro Syntax Profile".cyan().bold());
-    println!("────────────────────────────────");
-    println!("  name:        {}", table.profile_name);
-    println!("  description: {}", table.profile_description);
-    println!("  author:      {}", table.profile_author);
+    println!("{}", streams.results.heading("Azro syntax profile"));
+    println!("  name:        {}", safe(&table.profile_name, 240));
+    println!("  description: {}", safe(&table.profile_description, 400));
+    println!("  author:      {}", safe(&table.profile_author, 240));
     println!("  canonical:   {}", table.is_canonical);
     println!("  aliases:     {}", table.alias_count());
-    println!("────────────────────────────────");
 
     if table.is_canonical {
-        println!("Using canonical Azro syntax — no profile loaded.");
         println!();
+        println!("Using canonical Azro syntax: no profile is loaded.");
         println!(
             "To create a profile, run: {}",
-            "azro syntax init --template arabic".cyan()
+            streams.results.accent("azro syntax init --template hindi")
         );
         return Ok(());
     }
 
-    let kw = table.keyword_entries();
-    if !kw.is_empty() {
-        println!("Keyword aliases ({}):", kw.len());
-        for (canonical, preferred) in &kw {
-            println!("  {} → {}", canonical.dimmed(), preferred.bold());
+    let keywords = table.keyword_entries();
+    if !keywords.is_empty() {
+        println!();
+        println!("Keyword aliases ({}):", keywords.len());
+        for (canonical, preferred) in &keywords {
+            println!(
+                "  {} = {}",
+                streams.results.secondary(&safe(canonical, 128)),
+                streams.results.heading(&safe(preferred, 128))
+            );
         }
     }
 
-    let std = table.stdlib_entries();
-    if !std.is_empty() {
-        println!("Stdlib aliases ({}):", std.len());
-        for (canonical, preferred) in &std {
-            println!("  {} → {}", canonical.dimmed(), preferred.bold());
+    let stdlib = table.stdlib_entries();
+    if !stdlib.is_empty() {
+        println!("Stdlib aliases ({}):", stdlib.len());
+        for (canonical, preferred) in &stdlib {
+            println!(
+                "  {} = {}",
+                streams.results.secondary(&safe(canonical, 128)),
+                streams.results.heading(&safe(preferred, 128))
+            );
         }
     }
 
@@ -2665,30 +3450,29 @@ fn cmd_syntax_info() -> Result<(), String> {
 // Run — execute an Azro source file with syntax profile discovery
 // =========================================================================
 
-fn cmd_run(path: &Path) -> Result<(), String> {
-    let raw = azro_pkg::read_source_file_bounded(path)?;
+fn cmd_run(path: &Path, streams: &Streams) -> Result<(), CommandFailure> {
+    let raw = azro_pkg::read_source_file_bounded(path)
+        .map_err(|message| report::unreadable_file(&message))?;
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let table = azro_syntax::load_for_dir(&cwd)?;
+    let table =
+        azro_syntax::load_for_dir(&cwd).map_err(|message| profile_failure(&message, None))?;
     let src = if table.is_canonical {
         raw
     } else {
-        eprintln!(
-            "{} applying syntax profile '{}'",
-            "→".cyan(),
-            table.profile_name
-        );
+        streams.note(&format!(
+            "applying the syntax profile '{}'",
+            safe(&table.profile_name, 240)
+        ));
         table.to_canonical(&raw)
     };
 
     // The program is parsed once, here. The error of the lexer or of the parser keeps its own
     // kind (`lex error` or `parse error`): it is not a run-time error.
-    let module = azro_parser::parse(&src).map_err(|error| error.to_string())?;
+    let module = azro_parser::parse(&src)
+        .map_err(|error| report::syntax_error_as(PROGRAM, path, &src, &error, "run"))?;
     if azro_ast::uses_async_await(&module) {
-        eprintln!(
-            "{} async/await is currently sequential — no concurrency.",
-            "warning:".yellow().bold()
-        );
+        streams.warn("async/await is currently sequential: no concurrency runs");
     }
 
     let script_dir = path
@@ -2710,15 +3494,13 @@ fn cmd_run(path: &Path) -> Result<(), String> {
             }
             interp.exec_module(&module)
         })
-        .map_err(|e| format!("spawn: {e}"))?;
+        .map_err(report::cannot_spawn)?;
 
-    match handle
-        .join()
-        .map_err(|_| "execution thread panicked".to_string())?
-    {
-        Ok(()) => Ok(()),
-        Err(azro_interpreter::RuntimeError::ProcessExit { code }) => std::process::exit(code),
-        Err(error) => Err(error.to_string()),
+    match handle.join() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(azro_interpreter::RuntimeError::ProcessExit { code })) => std::process::exit(code),
+        Ok(Err(error)) => Err(report::runtime_error(path, &error).into()),
+        Err(_) => Err(report::thread_panicked("execution thread").into()),
     }
 }
 
@@ -2831,8 +3613,13 @@ mod native_build_artifact_tests {
         fs::write(&source, b"fresh build output").expect("write Cargo artifact");
         fs::write(&destination, b"stale installed library").expect("write old library");
 
-        let copied = install_built_native_library(&source, &destination, &native_dir)
-            .expect("new artifact should replace old library");
+        let copied = install_built_native_library(
+            &source,
+            &destination,
+            &native_dir,
+            &azro_cli::term::Styles::stderr(azro_cli::term::ColorChoice::Never),
+        )
+        .expect("new artifact should replace old library");
 
         assert_eq!(copied, b"fresh build output".len() as u64);
         assert_eq!(
@@ -2856,7 +3643,8 @@ mod native_build_artifact_tests {
         fs::write(&outside, b"do not modify").expect("write outside target");
         symlink(&outside, &destination).expect("create destination symlink");
 
-        assert!(install_built_native_library(&source, &destination, &native_dir).is_err());
+        let never = azro_cli::term::Styles::stderr(azro_cli::term::ColorChoice::Never);
+        assert!(install_built_native_library(&source, &destination, &native_dir, &never).is_err());
         assert_eq!(
             fs::read(&outside).expect("read outside target"),
             b"do not modify"

@@ -8,21 +8,32 @@
 use azro_analysis::edition::Edition;
 use azro_analysis::vocabulary::{Outcome, Property};
 use azro_ast::{Expr, ExprKind, StmtKind};
-use azro_ir::{Function, Instruction, Op, Terminator};
+use azro_ir::{Function, Instruction, Module, Op, Terminator};
 use azro_verify_pipeline::lines::Lines;
 use azro_verify_pipeline::translate::{check_signature, translate_function};
 use azro_verify_pipeline::{FileReport, Outside, verify_module};
 
 /// The Typed IR of the one function of `source`, as the frontend translates
-/// it.
+/// it. A function in the fragment is returned only when the module which
+/// holds it passes the verifier of the Typed IR (`azro-ir`, section 7).
 fn translated(source: &str) -> Result<Function, Outside> {
     let module = azro_parser::parse(source).expect("the source parses");
     let function = &module.functions()[0];
     let lines = Lines::new(source);
     let params =
         check_signature(function.def, function.span).expect("the signature is in the fragment");
-    translate_function(function.def, function.span, params, &[], &lines)
-        .map(|translated| translated.function)
+    let translated = translate_function(function.def, function.span, params, &[], &lines)
+        .map(|translated| translated.function);
+    if let Ok(function) = &translated {
+        let module = Module {
+            name: "fold_str_slice".to_owned(),
+            slots: Vec::new(),
+            functions: vec![function.clone()],
+        };
+        azro_ir::verify::verify_module(&module)
+            .expect("the module passes the verifier of the Typed IR");
+    }
+    translated
 }
 
 /// The instructions of `function`, in the order of its blocks.

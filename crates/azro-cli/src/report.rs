@@ -157,6 +157,19 @@ pub fn unreadable_file(message: &str) -> Failure {
 /// An error of the lexer or of the parser in the source `src` of `path`.
 /// `command` names the command that was asked for, to run it again.
 pub fn syntax_error(path: &Path, src: &str, error: &AzroError, command: &str) -> Failure {
+    syntax_error_as("azroc", path, src, error, command)
+}
+
+/// An error of the lexer or of the parser for the program `program` (the stem
+/// of its file): the same report as [`syntax_error`], whose next step names
+/// the command of that program to run again.
+pub fn syntax_error_as(
+    program: &str,
+    path: &Path,
+    src: &str,
+    error: &AzroError,
+    command: &str,
+) -> Failure {
     let (loc, hint) = location_and_hint(error);
     Failure::new(error.to_string())
         .at(format!("{}:{loc}", path.display()))
@@ -165,7 +178,7 @@ pub fn syntax_error(path: &Path, src: &str, error: &AzroError, command: &str) ->
             loc,
             span_len(line_at(src, loc), loc.column, hint),
         ))
-        .with_next_step(syntax_next_step(error, path, command))
+        .with_next_step(syntax_next_step(program, error, path, command))
 }
 
 /// An error of the lexer or of the parser on one input of the REPL: there
@@ -289,7 +302,7 @@ fn native_refusal(message: &str) -> Option<(String, String)> {
 }
 
 /// What to do next about an error of the lexer or of the parser.
-fn syntax_next_step(error: &AzroError, path: &Path, command: &str) -> String {
+fn syntax_next_step(program: &str, error: &AzroError, path: &Path, command: &str) -> String {
     match error {
         AzroError::Lex(LexError::UnexpectedChar { ch, .. }) => format!(
             "remove or replace the character `{ch}` under the caret: no token of the language starts with it"
@@ -308,7 +321,7 @@ fn syntax_next_step(error: &AzroError, path: &Path, command: &str) -> String {
             format!("write {kept} instead of {got}")
         }
         _ => format!(
-            "correct the file under the caret, then rerun `azroc {command} {}`",
+            "correct the file under the caret, then rerun `{program} {command} {}`",
             path.display()
         ),
     }
@@ -454,24 +467,34 @@ pub fn clap_help(text: &str, styles: &Styles) -> String {
     rendered
 }
 
-/// A usage error clap answers, for the error stream: its last line, `For
-/// more information, try '--help'`, becomes the one next step.
+/// A usage error clap answers for `azroc`, for the error stream: its last
+/// line, `For more information, try '--help'.`, becomes the one next step.
 pub fn clap_error(text: &str, styles: &Styles) -> String {
+    clap_error_as("azroc", text, styles)
+}
+
+/// A usage error clap answers for the program `program` (the stem of its
+/// file): the same text as [`clap_error`], whose next step names the help of
+/// that program.
+pub fn clap_error_as(program: &str, text: &str, styles: &Styles) -> String {
     const TRY_HELP: &str = "For more information, try '--help'.\n";
     let plain = plain(text);
     let body = plain.strip_suffix(TRY_HELP).unwrap_or(&plain).trim_end();
-    // The usage names the command of the error, when it is a subcommand.
+    // The usage names the command of the error, when it is a subcommand. The
+    // first word of the line is the program, named by its file on Windows
+    // (`azroc.exe`): it is skipped, whatever its name.
     let subcommand = body
         .lines()
-        .find_map(|line| line.strip_prefix("Usage: azroc "))
+        .find_map(|line| line.strip_prefix("Usage: "))
+        .and_then(|rest| rest.split_once(' ').map(|(_, after)| after))
         .and_then(|rest| rest.split(['[', '<']).next())
         .unwrap_or("")
         .trim()
         .to_owned();
     let help = if subcommand.is_empty() {
-        "azroc --help".to_owned()
+        format!("{program} --help")
     } else {
-        format!("azroc {subcommand} --help")
+        format!("{program} {subcommand} --help")
     };
     let mut rendered = clap_text(body, styles);
     rendered.push_str(&format!(
@@ -702,6 +725,52 @@ mod tests {
     }
 
     #[test]
+    fn the_program_is_named_by_the_caller() {
+        let styles = plain_styles();
+        // The next step of a syntax error names the program and the command to run again.
+        let failure = syntax_error_as(
+            "azro",
+            Path::new("a.az"),
+            "1 < 2 < 3\n",
+            &AzroError::Parse(ParseError::ChainedComparison {
+                loc: Location { line: 1, column: 7 },
+            }),
+            "run",
+        );
+        assert!(
+            failure.next_step.ends_with("then rerun `azro run a.az`"),
+            "{}",
+            failure.next_step
+        );
+        // On Windows, clap names the program by its file in the usage: the
+        // next step still names the stem, inside a subcommand or not.
+        for (text, help) in [
+            (
+                "error: unexpected argument '--bogus' found\n\nUsage: azro.exe [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+                "azro --help",
+            ),
+            (
+                "error: unexpected argument '--bogus' found\n\nUsage: azro.exe syntax init [OPTIONS]\n\nFor more information, try '--help'.\n",
+                "azro syntax init --help",
+            ),
+            (
+                "error: unexpected argument '--bogus' found\n\nUsage: azro.exe native <COMMAND>\n\nFor more information, try '--help'.\n",
+                "azro native --help",
+            ),
+        ] {
+            let rendered = clap_error_as("azro", text, &styles);
+            assert!(
+                rendered.ends_with(&format!("  → run `{help}` to read the usage\n")),
+                "{rendered}"
+            );
+            // The usage of clap names the file; the next step names the program.
+            let next_step = rendered.lines().next_back().expect("one next step");
+            assert!(!next_step.contains("azro.exe"), "{rendered}");
+            assert_eq!(rendered.matches('→').count(), 1, "{rendered}");
+        }
+    }
+
+    #[test]
     fn clap_answers_through_the_roles() {
         let styles = plain_styles();
         assert_eq!(
@@ -718,6 +787,22 @@ mod tests {
                 &styles
             )
             .contains("→ run `azroc run --help` to read the usage")
+        );
+        // On Windows, clap names the program by its file in the usage: the
+        // next step still names the help of the subcommand.
+        assert!(
+            clap_error(
+                "error: unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'\n\nUsage: azroc.exe run [OPTIONS] <FILE>\n\nFor more information, try '--help'.\n",
+                &styles
+            )
+            .contains("→ run `azroc run --help` to read the usage")
+        );
+        assert!(
+            clap_error(
+                "error: unexpected argument '--bogus' found\n\nUsage: azroc.exe [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n",
+                &styles
+            )
+            .contains("→ run `azroc --help` to read the usage")
         );
         // The escape sequences of clap are removed, then its roles take ours.
         let colored = colored();

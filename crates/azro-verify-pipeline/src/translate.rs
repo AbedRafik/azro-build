@@ -25,6 +25,19 @@
 //! that reads it decides nothing, so that no obligation which depends on it
 //! is proved.
 //!
+//! The Typed IR is typed where that value goes. A value has the type of its
+//! operation: `int` for a parameter, an integer literal or an integer
+//! operation, `bool` for a comparison, `str` for a `const.str` and
+//! `dynamic` for the result of a call, which the frontend does not know. The
+//! parameter of the block where an `if` merges its arms has the type of the
+//! two values its arms pass when they agree, and `dynamic` otherwise. The
+//! result of a function is the type of the values its `return` statements
+//! return when they agree, and `dynamic` when they differ. A function that
+//! returns a value on a path, or that declares a result, returns `none` on a
+//! path that ends without a value, as the interpreter does (`call_function`,
+//! interp:2335; a `return` without a value, interp:1311), and its result is
+//! then `dynamic`.
+//!
 //! The statements that follow a `return` in the same list are dead code and
 //! are not translated. The last expression of the body of a function is its
 //! implicit return.
@@ -53,6 +66,9 @@ pub struct Translated {
     /// IR value of every parameter at that return, in the order of the
     /// parameters (decision D0024).
     pub at_return: BTreeMap<usize, Vec<ValueId>>,
+    /// The type of every parameter and every local of the function, by
+    /// name: the type of the value the name holds where the body ends.
+    pub locals: BTreeMap<String, Type>,
 }
 
 /// Checks the signature of `def` and returns its parameters of the IR: every
@@ -159,7 +175,9 @@ pub fn translate_function(
     let at = lines.position(span.start);
     let mut builder = Builder::new(lines, def, &params, callees, &mut script, at);
     builder.stmts(&def.body, &mut script)?;
-    if !builder.dead {
+    // Whether the body can end without a `return`.
+    let falls_off = !builder.dead;
+    if falls_off {
         if builder.result_required {
             return Err(Outside::new(
                 "a path that reaches the end of the function without returning a value, in a function that has an `ensures` clause",
@@ -171,23 +189,72 @@ pub fn translate_function(
         builder.terminate(Terminator::Ret { value: None, loc });
         script.return_(None, lines.position(span.end));
     }
-    let returned_value = builder.returned_value;
-    let returned_call = builder.returned_call;
+    let returned = std::mem::take(&mut builder.returned);
+    let returned_none = builder.returned_none;
     let at_return = std::mem::take(&mut builder.at_return);
-    let function = builder.finish(def, params);
-    let result = match (&def.return_ty, returned_value, returned_call) {
-        (Some(_), _, _) => Type::Int,
-        (None, _, true) => Type::Dynamic,
-        (None, true, _) => Type::Int,
-        (None, false, _) => Type::None,
-    };
-    let function = Function { result, ..function };
+    let locals = builder.locals();
+    let mut function = builder.finish(def, params);
+    function.result = function_result(def, &returned, returned_none, falls_off);
+    if function.result != Type::None {
+        return_none(&mut function);
+    }
     let ownership = ownership_body(&def.name, &script, lines.position(span.end));
     Ok(Translated {
         function,
         ownership,
         at_return,
+        locals,
     })
+}
+
+/// The result type of a function whose `return` statements with a value
+/// returned the types in `returned`, which met a `return` without a value
+/// when `returned_none`, and whose body ends without a `return` when
+/// `falls_off`: the one type of the values it returns when they agree, and
+/// `dynamic` when they differ. A path that ends without a value returns
+/// `none`; it makes the result `dynamic` in a function that returns a value
+/// on another path. A function that declares a result and returns no value
+/// is `dynamic` as well: its signature and its paths disagree. A function
+/// that declares no result and returns no value is `none`.
+fn function_result(def: &FnDef, returned: &[Type], returned_none: bool, falls_off: bool) -> Type {
+    let Some(first) = returned.iter().find(|ty| **ty != Type::None).cloned() else {
+        return if def.return_ty.is_some() {
+            Type::Dynamic
+        } else {
+            Type::None
+        };
+    };
+    let agrees = returned.iter().all(|ty| *ty == first);
+    if returned_none || falls_off || !agrees {
+        return Type::Dynamic;
+    }
+    first
+}
+
+/// In a function whose result is a value, a block that ends without one
+/// returns `const.none`: the value the interpreter gives to a call whose
+/// body ends without a `return` (interp:2335) and to a `return` without a
+/// value (interp:1311).
+fn return_none(function: &mut Function) {
+    for block in &mut function.blocks {
+        if !matches!(block.term, Terminator::Ret { value: None, .. }) {
+            continue;
+        }
+        let Terminator::Ret { loc, .. } = &block.term else {
+            unreachable!("the block ends with `ret` without a value");
+        };
+        let none = ValueId::new(format!("{}.none", block.label));
+        block.instrs.push(Instruction {
+            result: Some(none.clone()),
+            ty: None,
+            op: Op::ConstNone,
+            loc: *loc,
+        });
+        let Terminator::Ret { value, .. } = &mut block.term else {
+            unreachable!("the block ends with `ret` without a value");
+        };
+        *value = Some(none);
+    }
 }
 
 /// Names the construct of a statement outside the fragment.
@@ -383,6 +450,30 @@ fn binary_op(op: BinOp) -> Option<BinaryOp> {
     }
 }
 
+/// The type of the result of `op` in the fragment: `int` for an integer
+/// literal or an integer operation (the unary `-` of the fragment), `bool`
+/// for a comparison, `str` for a `const.str`, `none` for a `const.none` and
+/// `dynamic` for the result of a call, which the frontend does not know.
+fn value_type(op: &Op) -> Type {
+    match op {
+        Op::ConstInt(_) => Type::Int,
+        Op::ConstStr(_) => Type::Str,
+        Op::ConstNone => Type::None,
+        Op::Unary { .. } => Type::Int,
+        Op::Binary { op, .. } => match op {
+            BinaryOp::IEq
+            | BinaryOp::INe
+            | BinaryOp::ILt
+            | BinaryOp::ILe
+            | BinaryOp::IGt
+            | BinaryOp::IGe => Type::Bool,
+            _ => Type::Int,
+        },
+        Op::Call { .. } => Type::Dynamic,
+        _ => Type::Dynamic,
+    }
+}
+
 fn check_type(ty: &Option<TypeExpr>, span: Span) -> Result<(), Outside> {
     match ty {
         None => Ok(()),
@@ -402,10 +493,15 @@ struct Builder<'a> {
     blocks: Vec<Block>,
     current: Pending,
     env: HashMap<String, ValueId>,
+    /// The type of every value of the function, by value.
+    types: HashMap<ValueId, Type>,
     fresh: usize,
     block_count: usize,
-    returned_value: bool,
-    returned_call: bool,
+    /// The type of the value of every `return` with a value, in the order
+    /// of the walk.
+    returned: Vec<Type>,
+    /// Whether a `return` without a value was met.
+    returned_none: bool,
     dead: bool,
     /// The names of the parameters, in order: a `let` never shadows one.
     parameters: Vec<String>,
@@ -429,8 +525,10 @@ impl<'a> Builder<'a> {
         at: Position,
     ) -> Self {
         let mut env = HashMap::new();
+        let mut types = HashMap::new();
         for (source, param) in def.params.iter().zip(params) {
             env.insert(source.name.clone(), param.name.clone());
+            types.insert(param.name.clone(), param.ty.clone());
             script.parameter(&source.name, at);
         }
         Self {
@@ -442,10 +540,11 @@ impl<'a> Builder<'a> {
                 instrs: Vec::new(),
             },
             env,
+            types,
             fresh: 0,
             block_count: 0,
-            returned_value: false,
-            returned_call: false,
+            returned: Vec::new(),
+            returned_none: false,
             dead: false,
             parameters: def.params.iter().map(|param| param.name.clone()).collect(),
             at_return: BTreeMap::new(),
@@ -495,8 +594,24 @@ impl<'a> Builder<'a> {
 
     fn compute(&mut self, prefix: &str, op: Op, span: Span) -> ValueId {
         let value = self.fresh_value(prefix);
+        self.types.insert(value.clone(), value_type(&op));
         self.emit(Some(value.clone()), op, span);
         value
+    }
+
+    /// The type of `value`: the one its operation gave it, and `dynamic`
+    /// for a value the builder did not define.
+    fn type_of(&self, value: &ValueId) -> Type {
+        self.types.get(value).cloned().unwrap_or(Type::Dynamic)
+    }
+
+    /// The type of every parameter and every local, by name, as the name
+    /// holds it where the body ends.
+    fn locals(&self) -> BTreeMap<String, Type> {
+        self.env
+            .iter()
+            .map(|(name, value)| (name.clone(), self.type_of(value)))
+            .collect()
     }
 
     /// Takes the open block; the next statements go to a new block.
@@ -541,20 +656,15 @@ impl<'a> Builder<'a> {
         self.close(pending, term);
     }
 
-    fn finish(mut self, def: &FnDef, params: Vec<Param>) -> Function {
-        let next = self.fresh_label();
-        let pending = self.take(next);
-        self.close(
-            pending,
-            Terminator::Ret {
-                value: None,
-                loc: self.lines.loc(0),
-            },
-        );
+    /// Ends the function. The open block is the one `terminate` left after
+    /// the last `return`: no edge reaches it and it holds nothing, so it is
+    /// left out; a `ret` there would return no value in a function that
+    /// returns one. The caller sets the result type.
+    fn finish(self, def: &FnDef, params: Vec<Param>) -> Function {
         Function {
             name: FnName::new(def.name.clone()),
             params,
-            result: Type::Int,
+            result: Type::None,
             loc: None,
             slots: Vec::new(),
             blocks: self.blocks,
@@ -692,14 +802,10 @@ impl<'a> Builder<'a> {
             }
             None => script.return_(None, at),
         }
-        self.returned_value |= value.is_some();
-        self.returned_call |= matches!(
-            expr,
-            Some(Expr {
-                node: ExprKind::Call { .. },
-                ..
-            })
-        );
+        match &value {
+            Some(value) => self.returned.push(self.type_of(value)),
+            None => self.returned_none = true,
+        }
         self.record_return();
         self.terminate(Terminator::Ret {
             value,
@@ -776,10 +882,19 @@ impl<'a> Builder<'a> {
                 (Some(then_value), Some(else_value)) if then_value == else_value => {}
                 (Some(then_value), Some(else_value)) => {
                     let value = self.fresh_value(&format!("{name}."));
+                    // The parameter has the type of the two values when
+                    // they agree, and `dynamic` otherwise.
+                    let ty = self.type_of(then_value);
+                    let ty = if ty == self.type_of(else_value) {
+                        ty
+                    } else {
+                        Type::Dynamic
+                    };
                     params.push(Param {
                         name: value.clone(),
-                        ty: Type::Int,
+                        ty: ty.clone(),
                     });
+                    self.types.insert(value.clone(), ty);
                     then_args.push(then_value.clone());
                     else_args.push(else_value.clone());
                     merged.push((name, value));

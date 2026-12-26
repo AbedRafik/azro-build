@@ -21,8 +21,21 @@
 //   - automatic downloads during program execution
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+mod integrity;
+mod update;
+
+pub use integrity::{
+    INSTALL_RECORD_FILE, InstallRecord, IntegrityError, MAX_INSTALL_RECORD_BYTES, Sha256, Verified,
+    content_digest, install_cloned_package_in, sha256_hex, verify_installed, verify_installed_in,
+};
+pub use update::{
+    Recovery, RecoveryAction, UPDATE_JOURNAL_FILE, UpdateJournal, UpdateState, abort_update,
+    abort_update_in, backup_package, backup_prefix, begin_update, begin_update_in, finish_update,
+    finish_update_in, recover_installed, recover_installed_in, recover_package_in,
+};
 
 // =========================================================================
 // Package metadata (package.toml)
@@ -438,15 +451,23 @@ pub fn registry_dir() -> PathBuf {
 /// character makes it invalid under `validate_pkg_name`, so valid packages cannot collide.
 pub const UPDATE_BACKUP_PREFIX: &str = ".azro-update$-";
 
-/// List all installed packages.
+/// List all installed packages. An update which was interrupted is recovered
+/// first, so that a package kept in a backup is listed again.
 pub fn list_installed() -> Vec<String> {
-    let dir = packages_dir();
+    list_installed_in(&packages_dir())
+}
+
+/// [`list_installed`] under `packages_root`.
+pub fn list_installed_in(packages_root: &Path) -> Vec<String> {
+    recover_installed_in(packages_root);
+    let dir = packages_root;
     let mut result = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let installed_name = file_name.to_string_lossy();
             if installed_name.starts_with(UPDATE_BACKUP_PREFIX)
+                || installed_name == UPDATE_JOURNAL_FILE
                 || validate_pkg_name(&installed_name).is_err()
             {
                 continue;
@@ -590,33 +611,37 @@ fn canonical_installed_package_child(
 /// Resolve an installed package and reject symlinks or paths that are not
 /// direct children of the canonical packages directory.
 pub fn installed_package_dir(name: &str) -> Result<PathBuf, String> {
+    installed_package_dir_in(&packages_dir(), name)
+}
+
+/// [`installed_package_dir`] under `packages_root`: the package is resolved
+/// there, and symlinks and paths which are not direct children of that
+/// directory are rejected.
+pub fn installed_package_dir_in(packages_root: &Path, name: &str) -> Result<PathBuf, String> {
     validate_pkg_name(name)?;
-    let path = safe_install_path(name)?;
-    let packages_root = packages_dir()
+    let path = packages_root.join(name);
+    let packages_root = packages_root
         .canonicalize()
         .map_err(|error| format!("cannot canonicalize packages directory: {}", error))?;
     canonical_installed_package_child(&packages_root, &path, name)
 }
 
-/// Return the package's recorded installation source, falling back to its
-/// manifest repository field. This is mutable local metadata, not proof of
-/// publisher identity or artifact integrity.
+/// Return the package's recorded installation source (the `source` of its
+/// record of installation), falling back to its manifest repository field
+/// when the record is missing or cannot be read. This is mutable local
+/// metadata, not proof of publisher identity or artifact integrity.
 pub fn installed_package_source(name: &str) -> Result<Option<String>, String> {
-    let package_dir = installed_package_dir(name)?;
-    let source_path = package_dir.join(".azro-source");
+    installed_package_source_in(&packages_dir(), name)
+}
 
-    if let Ok(metadata) = fs::symlink_metadata(&source_path)
-        && metadata.file_type().is_file()
-        && metadata.len() <= 4096
-        && let Ok(file) = fs::File::open(&source_path)
-    {
-        let mut source = String::new();
-        if file.take(4097).read_to_string(&mut source).is_ok() && source.len() <= 4096 {
-            let source = source.trim().to_owned();
-            if !source.is_empty() {
-                return Ok(Some(source));
-            }
-        }
+/// [`installed_package_source`] under `packages_root`.
+pub fn installed_package_source_in(
+    packages_root: &Path,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let package_dir = installed_package_dir_in(packages_root, name)?;
+    if let Ok(record) = integrity::read_install_record(&package_dir) {
+        return Ok(Some(record.source));
     }
 
     let meta = read_package_meta(&package_dir)?;
@@ -920,6 +945,11 @@ pub fn install_from_git(repo_url: &str, pkg_name: &str) -> Result<String, String
     let packages_root = packages_dir();
     fs::create_dir_all(&packages_root)
         .map_err(|error| format!("cannot create packages directory: {}", error))?;
+    // Recover the updates which were interrupted, and take the slot of the
+    // update of this package which is in progress, before the destination is
+    // inspected: the previous version of a package kept in a backup is put
+    // back here, not overwritten by the clone.
+    let transaction = update::prepare_install_slot(&packages_root, pkg_name)?;
     let dest = safe_install_path(pkg_name)?;
 
     match fs::symlink_metadata(&dest) {
@@ -994,97 +1024,30 @@ pub fn install_from_git(repo_url: &str, pkg_name: &str) -> Result<String, String
         ));
     }
 
-    // Remove Git metadata and propagate cleanup errors.
-    let git_dir = dest.join(".git");
-    if git_dir.exists() {
-        fs::remove_dir_all(&git_dir)
-            .map_err(|e| format!("failed to remove Git metadata: {}", e))?;
-    }
-
-    // Packages without a manifest are allowed as source-only modules, but a
-    // present manifest must parse successfully and identify the requested package.
-    let manifest_path = dest.join("package.toml");
-    let manifest_present = match fs::symlink_metadata(&manifest_path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&dest);
-            return Err(format!("cannot inspect package.toml: {}", error));
-        }
-    };
-    let install_result = if manifest_present {
-        match read_package_meta(&dest) {
-            Ok(meta) if meta.name == pkg_name => {
-                Ok(format!("installed {} v{}", meta.name, meta.version))
-            }
-            Ok(meta) => {
-                let _ = fs::remove_dir_all(&dest);
-                Err(format!(
-                    "package manifest name '{}' does not match requested name '{}'",
-                    meta.name, pkg_name
-                ))
-            }
-            Err(error) => {
-                let _ = fs::remove_dir_all(&dest);
-                Err(format!("package.toml is invalid: {}", error))
-            }
-        }
-    } else {
-        Ok(format!("installed {} (source-only package)", pkg_name))
-    };
-
-    match install_result {
-        Ok(message) => {
-            // Preserve the requested remote after removing .git metadata so
-            // native-load warnings can identify where this package came from.
-            let recorded_source = sanitize_package_source_url(repo_url);
-            let source_path = dest.join(".azro-source");
-            match fs::symlink_metadata(&source_path) {
-                Ok(metadata)
-                    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() =>
-                {
-                    if let Err(error) = fs::remove_dir_all(&source_path) {
-                        let _ = fs::remove_dir_all(&dest);
-                        return Err(format!(
-                            "failed to replace package source metadata: {}",
-                            error
-                        ));
-                    }
-                }
-                Ok(_) => {
-                    // remove_file removes a symlink itself rather than following it.
-                    if let Err(error) = fs::remove_file(&source_path) {
-                        let _ = fs::remove_dir_all(&dest);
-                        return Err(format!(
-                            "failed to replace package source metadata: {}",
-                            error
-                        ));
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    // The clone is complete: its commit is read, its content digested, its
+    // Git metadata removed and the record of the installation written.
+    let install_result = integrity::install_cloned_package_in(&packages_root, pkg_name, repo_url);
+    match (install_result.is_ok(), transaction) {
+        (true, Some(backup)) => {
+            // The new version is in place: the transaction of the update ends
+            // here. A backup which cannot be removed now is removed by the
+            // recovery run at the start of the next command.
+            match update::complete_install(&packages_root, pkg_name, &backup) {
+                Ok(()) => install_result,
                 Err(error) => {
-                    let _ = fs::remove_dir_all(&dest);
-                    return Err(format!(
-                        "failed to inspect package source metadata: {}",
-                        error
-                    ));
+                    let message = install_result.unwrap_or_default();
+                    Ok(format!(
+                        "{message}; the previous version remains in a backup, which the next command removes ({error})"
+                    ))
                 }
             }
-
-            let source_write = (|| -> std::io::Result<()> {
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&source_path)?;
-                file.write_all(format!("{recorded_source}\n").as_bytes())
-            })();
-            if let Err(error) = source_write {
-                let _ = fs::remove_dir_all(&dest);
-                return Err(format!("failed to record package source: {}", error));
-            }
-            Ok(message)
         }
-        Err(error) => Err(error),
+        (false, Some(_)) => {
+            // The new version was not installed: the previous one is put back.
+            update::recover_package_in(&packages_root, pkg_name);
+            install_result
+        }
+        _ => install_result,
     }
 }
 
@@ -1107,7 +1070,15 @@ pub fn install_from_github(shorthand: &str, pkg_name: &str) -> Result<String, St
 /// Security: validates the package name and canonicalizes the path to
 /// ensure it is inside `packages_dir()` before deleting.
 pub fn remove_package(name: &str) -> Result<String, String> {
-    let package_dir = installed_package_dir(name)?;
+    remove_package_in(&packages_dir(), name)
+}
+
+/// [`remove_package`] under `packages_root`. An update of the package which
+/// was interrupted is recovered first, so that the whole of the package is
+/// removed, not a part of it.
+pub fn remove_package_in(packages_root: &Path, name: &str) -> Result<String, String> {
+    update::recover_package_in(packages_root, name);
+    let package_dir = installed_package_dir_in(packages_root, name)?;
     fs::remove_dir_all(&package_dir)
         .map_err(|error| format!("failed to remove {}: {}", package_dir.display(), error))?;
     Ok(format!("removed {}", name))

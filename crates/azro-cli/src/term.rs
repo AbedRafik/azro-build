@@ -1,4 +1,5 @@
-//! The semantic styles of the output of `azroc` and its decision of color.
+//! The semantic styles of the output of `azroc` and `azro` and their decision
+//! of color.
 //!
 //! Six roles name every label of the program ([`Role`]). One pure function
 //! decides the color of one stream ([`color_on`]) from the choice of

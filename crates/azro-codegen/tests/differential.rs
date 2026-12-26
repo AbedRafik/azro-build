@@ -114,13 +114,21 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
         let stdout = output.stdout.clone();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-        // The interpreter's expectation: the corpus files, or RET-6 for the
-        // program without a corpus case. The live interpreter runs the same
-        // source in this process, on the 64 MiB thread `azroc run` gives it
-        // (RET-8); the stack overflow alone is not run live, since its
-        // expected error is the recorded RET-6 text.
+        // The interpreter's expectation: the corpus files, RET-6 for the
+        // program without a corpus case, or, for a case recorded in `common`
+        // (the corpus is not written by this crate), the output the
+        // interpreter gave. The live interpreter runs the same source in this
+        // process, on the 64 MiB thread `azroc run` gives it (RET-8); the
+        // stack overflow alone is not run live, since its expected error is
+        // the recorded RET-6 text.
         let (expected_stdout, expected_error, live_error) = if name == "stack_overflow" {
             (Vec::new(), Some(STACK_OVERFLOW_ERROR.to_owned()), None)
+        } else if let Some(recorded) = common::recorded_case(name) {
+            (
+                recorded.stdout.to_vec(),
+                None,
+                interpreter_error(recorded.program),
+            )
         } else {
             let case = match read_case(&corpus, name) {
                 Ok(case) => case,

@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use azro_codegen::abi;
 use azro_codegen::lower::lower_module;
 use azro_codegen::{CodegenError, CompileOptions, LoweringError, Optimization, compile_slice};
-use azro_ir::{BinaryOp, ErrorCode, Op, SlotDecl, Type, UnaryOp, ValueId};
+use azro_ir::{BinaryOp, ErrorCode, Kind, Op, SlotDecl, Type, UnaryOp, ValueId};
 use common::{FnBuilder, fixtures, module};
 use inkwell::context::Context;
 
@@ -457,6 +457,133 @@ fn the_ir_has_the_constructs_of_the_mapping() {
     );
 }
 
+/// The module body which prints each literal of `texts`, every one inside
+/// one expression: `const.str`, `box` to `dynamic`, `print`.
+fn printed_strings(texts: &[&str]) -> azro_ir::Module {
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    for text in texts {
+        let value = f.cstr(text);
+        f.print_str(&value);
+    }
+    f.ret(None);
+    module("strings", vec![f.finish()])
+}
+
+/// The store of the box of a static string as LLVM prints it before the
+/// passes (3.3): the kind byte and the byte length above it in `meta`, the
+/// address of the first byte of the constant `@azro.str.<n>` in the payload;
+/// without the name of the slot, which LLVM numbers.
+fn str_box(text: &str, constant: usize) -> String {
+    let meta = abi::kind_code(Kind::StrStatic) | ((text.len() as u64) << abi::STR_STATIC_LEN_SHIFT);
+    format!(
+        "store %azro.value {{ i64 {meta}, i64 ptrtoint (ptr @{}{constant} to i64) }}, ptr %print.slot.",
+        abi::STR_CONSTANT_PREFIX
+    )
+}
+
+/// The lines of a module text which define a string constant.
+fn string_constants(text: &str) -> Vec<&str> {
+    let prefix = format!("@{}", abi::STR_CONSTANT_PREFIX);
+    text.lines()
+        .filter(|line| line.starts_with(&prefix))
+        .collect()
+}
+
+#[test]
+fn a_string_constant_is_a_private_constant_boxed_and_printed() {
+    let _guard = lock();
+    let text = text_of(&printed_strings(&["héllo"]));
+
+    // ABI 3.2: the bytes in UTF-8, six for five characters, without a
+    // terminator, in a private constant of the module.
+    assert!(
+        text.contains(&format!(
+            "@{}1 = private constant [6 x i8] c\"h\\C3\\A9llo\", align 1\n",
+            abi::STR_CONSTANT_PREFIX
+        )),
+        "the bytes of the literal:\n{text}"
+    );
+    assert_eq!(
+        string_constants(&text).len(),
+        1,
+        "one literal, one constant:\n{text}"
+    );
+
+    // ABI 3.3: the box `AZVK_STR_STATIC`, stored in the slot of the print.
+    assert!(
+        text.contains(&str_box("héllo", 1)),
+        "the box of the literal:\n{text}"
+    );
+
+    // R3 writes the bytes and the line: the call with the context and the
+    // slot, then the test of its status and the edge to the error block.
+    assert!(
+        text.contains("declare i32 @azro_io_print_value(ptr, ptr)"),
+        "R3 is declared:\n{text}"
+    );
+    let call = text
+        .find("call i32 @azro_io_print_value(ptr %0, ptr %print.slot.")
+        .expect("the call of R3");
+    let mut following = text[call..].lines().skip(1);
+    let test = following.next().expect("the status of R3 is tested");
+    // The comparison has a result name, which LLVM numbers: `%2 = icmp ne`.
+    assert!(
+        test.trim_start().contains(" = icmp ne i32 "),
+        "the status of R3 is tested first:\n{text}"
+    );
+    let branch = following.next().expect("the error edge of the print");
+    assert!(
+        branch.contains("br i1 ") && branch.contains(", label %b_err, label %ok"),
+        "a failing print takes the error edge:\n{text}"
+    );
+    assert_eq!(
+        text.matches("call i32 @azro_io_print_value(").count(),
+        1,
+        "one print, one call:\n{text}"
+    );
+    assert!(
+        !text.contains("azro_io_write("),
+        "the bytes and the line go through R3 alone:\n{text}"
+    );
+}
+
+#[test]
+fn the_same_literal_is_one_constant_and_the_empty_literal_has_no_byte() {
+    let _guard = lock();
+    let text = text_of(&printed_strings(&["héllo", "", "héllo"]));
+
+    // The literal is the key: three prints, two constants.
+    let constants = string_constants(&text);
+    assert_eq!(constants.len(), 2, "two distinct literals:\n{text}");
+    assert!(
+        constants[0].starts_with(&format!(
+            "@{}1 = private constant [6 x i8] c\"h\\C3\\A9llo\"",
+            abi::STR_CONSTANT_PREFIX
+        )),
+        "{}",
+        constants[0]
+    );
+    assert!(
+        constants[1].starts_with(&format!(
+            "@{}2 = private constant [0 x i8] ",
+            abi::STR_CONSTANT_PREFIX
+        )),
+        "the empty literal is a constant without a byte:\n{}",
+        constants[1]
+    );
+    // The same address for the two prints of `héllo`; the empty box has
+    // the kind alone: its length is zero and its address is not null.
+    assert_eq!(
+        text.matches(&str_box("héllo", 1)).count(),
+        2,
+        "the two prints share the constant:\n{text}"
+    );
+    assert!(
+        text.contains(&str_box("", 2)),
+        "the box of the empty literal:\n{text}"
+    );
+}
+
 #[test]
 fn the_default_pipeline_runs_and_keeps_the_module_verified() {
     let _guard = lock();
@@ -588,6 +715,44 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
         functions: Vec::new(),
     };
     assert_refused(refused(&slotted, &options), "module-level slot", "@$x");
+}
+
+/// A `str` stays inside the expression which prints it (ABI 3.2): the
+/// verifier admits these three modules and the lowering refuses each one.
+#[test]
+fn a_str_is_refused_outside_the_printed_expression() {
+    let _guard = lock();
+    let options = options("refused-str", Optimization::None);
+
+    // The truthiness of a str.
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let text = f.cstr("x");
+    f.truthy(&text);
+    f.ret(None);
+    assert_refused(
+        refused(&module("m", vec![f.finish()]), &options),
+        "truthy",
+        "@module/entry/1",
+    );
+
+    // A str parameter: the position is the function.
+    let mut g = FnBuilder::new("f", &[("s", Type::Str)], Type::None);
+    g.ret(None);
+    assert_refused(
+        refused(&module("m", vec![g.finish()]), &options),
+        "parameter %s of type str",
+        "@f",
+    );
+
+    // A str result, returned by the function.
+    let mut g = FnBuilder::new("f", &[], Type::Str);
+    let text = g.cstr("x");
+    g.ret(Some(&text));
+    assert_refused(
+        refused(&module("m", vec![g.finish()]), &options),
+        "result type str",
+        "@f",
+    );
 }
 
 /// The structural verifier runs first: an invalid module never reaches LLVM.

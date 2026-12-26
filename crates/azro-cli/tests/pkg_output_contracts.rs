@@ -1,0 +1,769 @@
+//! The contracts of the output of the real `azro`, started with piped
+//! streams from a copy of the program named `azro.exe`, as on Windows: the
+//! results on the output stream, the diagnostics on the error stream, the
+//! exit codes (0, 1 and 2 for a usage error), and one decision of color per
+//! stream. Every test works in its own directory, with its own empty
+//! directory of packages, and never touches the network.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+
+/// The variables that color other tools. Every case starts without them
+/// and states its own.
+const COLOR_VARIABLES: [&str; 6] = [
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "FORCE_COLOR",
+    "TERM",
+    "COLORTERM",
+];
+
+/// The first byte of every escape sequence.
+const ESCAPE: char = '\x1b';
+
+/// One case: the arguments of the program and the variables of its environment.
+type Case = (
+    &'static [&'static str],
+    &'static [(&'static str, &'static str)],
+);
+
+/// What one run of the program left on its streams, and how it ended.
+#[derive(Debug)]
+struct Outcome {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// A directory for one test: `home` holds an empty directory of packages
+/// (the program reads `$HOME/.azro/packages`), `work` is where the commands
+/// run and `bin` holds the copy of the program named `azro.exe`.
+fn site(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "azro-pkg-output-contracts-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("home/.azro/packages")).expect("the directory of the packages");
+    fs::create_dir_all(root.join("work")).expect("the directory of the work");
+    fs::create_dir_all(root.join("bin")).expect("the directory of the program");
+    fs::copy(
+        env!("CARGO_BIN_EXE_azro"),
+        root.join("bin").join("azro.exe"),
+    )
+    .expect("the copy of the program");
+    root
+}
+
+/// The directory of the packages of the test.
+fn packages(root: &Path) -> PathBuf {
+    root.join("home/.azro/packages")
+}
+
+/// `azro` with `args`, run as `azro.exe` in `cwd` with piped streams: the
+/// home of the test is the home of the program, the variables of the color
+/// are removed, then `env` sets them.
+fn azro(root: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Outcome {
+    let mut command = Command::new(root.join("bin").join("azro.exe"));
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in COLOR_VARIABLES {
+        command.env_remove(name);
+    }
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    // Linux may answer `Text file busy` (ETXTBSY, 26) for an instant after
+    // the copy of the program was written: the start is tried again.
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error) if error.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => panic!("failed to spawn azro: {error}"),
+        }
+    };
+    // Each pipe is read on its own thread, so the program never blocks on a
+    // full one.
+    let read = |mut pipe: Box<dyn Read + Send>| {
+        thread::spawn(move || {
+            let mut text = String::new();
+            pipe.read_to_string(&mut text)
+                .expect("read the output of azro");
+            text
+        })
+    };
+    let stdout = read(Box::new(child.stdout.take().expect("piped stdout")));
+    let stderr = read(Box::new(child.stderr.take().expect("piped stderr")));
+    let status = child.wait().expect("azro exits");
+    // Clap names the program by its file, `azro.exe`: every contract is
+    // written for the name the user types.
+    Outcome {
+        code: status.code().unwrap_or(-1),
+        stdout: stdout
+            .join()
+            .expect("the reader of the output stream ends")
+            .replace("azro.exe", "azro"),
+        stderr: stderr
+            .join()
+            .expect("the reader of the error stream ends")
+            .replace("azro.exe", "azro"),
+    }
+}
+
+/// Writes `source` under `name` where the commands run.
+fn write(root: &Path, name: &str, source: &str) {
+    fs::write(root.join("work").join(name), source).expect("the file is written");
+}
+
+#[test]
+fn a_piped_stream_has_no_escape_sequence_whatever_the_environment() {
+    // Every kind of answer: a help, a list, an empty search, a failure of a
+    // package, of a file and of a profile, a usage error, a guide.
+    let cases: [Case; 13] = [
+        (&["--help"], &[]),
+        (&["list"], &[("CLICOLOR_FORCE", "1")]),
+        (&["registry"], &[("FORCE_COLOR", "1")]),
+        (&["search", "nomatch"], &[("COLORTERM", "truecolor")]),
+        (&["native", "list"], &[("TERM", "xterm-256color")]),
+        (
+            &["info", "missing"],
+            &[("CLICOLOR", "1"), ("TERM", "xterm")],
+        ),
+        (&["remove", "missing"], &[]),
+        (&["run", "missing.az"], &[("FORCE_COLOR", "1")]),
+        (&["--bogus"], &[("CLICOLOR_FORCE", "1")]),
+        (&["syntax", "validate"], &[]),
+        (&["syntax", "info"], &[("COLORTERM", "truecolor")]),
+        (&["upgrade"], &[("TERM", "xterm-256color")]),
+        (&["syntax", "init", "--template", "arabic"], &[]),
+    ];
+    for (index, (args, env)) in cases.iter().enumerate() {
+        let root = site(&format!("piped-{index}"));
+        let outcome = azro(&root, &root.join("work"), args, env);
+        assert!(!outcome.stdout.contains(ESCAPE), "{args:?}: {outcome:?}");
+        assert!(!outcome.stderr.contains(ESCAPE), "{args:?}: {outcome:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn no_color_wins_and_color_always_is_obeyed_on_a_pipe() {
+    let root = site("color");
+    let work = root.join("work");
+    // Piped, the sequences come only from `--color always`.
+    let automatic = azro(&root, &work, &["list"], &[("CLICOLOR_FORCE", "1")]);
+    assert!(!automatic.stdout.contains(ESCAPE), "{automatic:?}");
+    let always = azro(&root, &work, &["--color", "always", "list"], &[]);
+    assert_eq!(always.code, 0, "{always:?}");
+    assert!(always.stdout.contains(ESCAPE), "{always:?}");
+    // `NO_COLOR` wins over the argument, and `never` over the environment.
+    let refused = azro(
+        &root,
+        &work,
+        &["--color", "always", "list"],
+        &[("NO_COLOR", "1")],
+    );
+    assert!(!refused.stdout.contains(ESCAPE), "{refused:?}");
+    let never = azro(
+        &root,
+        &work,
+        &["--color", "never", "list"],
+        &[("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!never.stdout.contains(ESCAPE), "{never:?}");
+    // The argument is accepted before or after the command.
+    let after = azro(&root, &work, &["list", "--color", "always"], &[]);
+    assert!(after.stdout.contains(ESCAPE), "{after:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_usage_error_exits_2_with_its_diagnostic_on_the_error_stream_only() {
+    let root = site("usage");
+    let work = root.join("work");
+    let cases = [
+        (vec!["--bogus"], "azro --help"),
+        (vec!["add", "--bogus"], "azro add --help"),
+        (
+            vec!["syntax", "init", "--template", "arabic"],
+            "azro syntax init --help",
+        ),
+        (vec!["--color", "sometimes", "list"], "azro --help"),
+    ];
+    for (args, help) in cases {
+        let outcome = azro(&root, &work, &args, &[]);
+        assert_eq!(outcome.code, 2, "{args:?}: {outcome:?}");
+        assert!(outcome.stdout.is_empty(), "{args:?}: {outcome:?}");
+        assert!(
+            outcome.stderr.starts_with("error:"),
+            "{args:?}: {outcome:?}"
+        );
+        // The one next step names the help of the program, by the name the
+        // user types, never the name of the file.
+        assert!(
+            outcome
+                .stderr
+                .ends_with(&format!("→ run `{help}` to read the usage\n")),
+            "{args:?}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.stderr.matches('→').count(),
+            1,
+            "{args:?}: {outcome:?}"
+        );
+        assert!(
+            !outcome.stderr.contains("azro.exe"),
+            "{args:?}: {outcome:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_package_not_installed_exits_1_with_what_where_the_cause_and_the_next_step() {
+    let root = site("not-installed");
+    let work = root.join("work");
+    let cases = [vec!["info", "missing"], vec!["remove", "missing"]];
+    for args in cases {
+        let outcome = azro(&root, &work, &args, &[]);
+        assert_eq!(outcome.code, 1, "{args:?}: {outcome:?}");
+        assert!(outcome.stdout.is_empty(), "{args:?}: {outcome:?}");
+        // A notice may come first on the error stream; the report follows.
+        let lines: Vec<&str> = outcome.stderr.lines().collect();
+        let first = lines
+            .iter()
+            .position(|line| line.starts_with("error: "))
+            .expect("the report starts with error:");
+        assert!(lines[first].contains("missing"), "{args:?}: {outcome:?}");
+        assert_eq!(
+            lines[first + 1],
+            format!("  in {}", packages(&root).display()),
+            "{args:?}: {outcome:?}"
+        );
+        // Where, the cause, then one next step that says how to get the
+        // package.
+        assert!(lines.len() >= first + 4, "{args:?}: {outcome:?}");
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.starts_with("  → run `azro"))
+                && outcome.stderr.contains("azro add"),
+            "{args:?}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.stderr.matches('→').count(),
+            1,
+            "{args:?}: {outcome:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_missing_file_exits_1_with_what_where_and_the_next_step() {
+    let root = site("missing-file");
+    let work = root.join("work");
+    let outcome = azro(&root, &work, &["run", "missing.az"], &[]);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert!(
+        outcome.stderr.starts_with("error: ") && outcome.stderr.contains("missing.az"),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome.stderr.ends_with(&format!(
+            "→ check the name of the file and the current directory ({})\n",
+            work.display()
+        )),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr.matches('→').count(), 1, "{outcome:?}");
+    // A directory where a file is expected has its own next step.
+    fs::create_dir_all(work.join("a_directory")).expect("the directory is created");
+    let outcome = azro(&root, &work, &["run", "a_directory"], &[]);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(
+        outcome
+            .stderr
+            .ends_with("→ give the path of a file: this path names a directory\n"),
+        "{outcome:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_result_is_on_the_output_stream_and_the_program_exits_0() {
+    let root = site("result");
+    let work = root.join("work");
+    let cases = [
+        (
+            vec!["list"],
+            "No packages installed.\nUse `azro add User/Lib` to install a package.\n",
+        ),
+        (
+            vec!["native", "list"],
+            "No native packages installed.\n\nTo create a native package:\n  azro new my_lib --template native\n",
+        ),
+    ];
+    for (args, text) in cases {
+        let outcome = azro(&root, &work, &args, &[]);
+        assert_eq!(outcome.code, 0, "{args:?}: {outcome:?}");
+        assert_eq!(outcome.stdout, text, "{args:?}: {outcome:?}");
+        assert!(outcome.stderr.is_empty(), "{args:?}: {outcome:?}");
+    }
+    // An empty search is a result too.
+    let outcome = azro(&root, &work, &["search", "nomatch"], &[]);
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        outcome
+            .stdout
+            .starts_with("No packages found matching 'nomatch'."),
+        "{outcome:?}"
+    );
+    assert!(outcome.stderr.is_empty(), "{outcome:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_long_help_keeps_the_hints_of_add_and_the_templates_of_syntax_init() {
+    let root = site("help");
+    let work = root.join("work");
+    let add = azro(&root, &work, &["add", "--help"], &[]);
+    assert_eq!(add.code, 0, "{add:?}");
+    assert!(add.stderr.is_empty(), "{add:?}");
+    for hint in [
+        "User/Lib",
+        "https://github.com/User/Lib",
+        "git:https://",
+        "github:User/Lib",
+        "azro add name",
+    ] {
+        assert!(add.stdout.contains(hint), "{hint}: {add:?}");
+    }
+    let init = azro(&root, &work, &["syntax", "init", "--help"], &[]);
+    assert_eq!(init.code, 0, "{init:?}");
+    assert!(init.stderr.is_empty(), "{init:?}");
+    for template in ["hindi", "python", "blank"] {
+        assert!(init.stdout.contains(template), "{template}: {init:?}");
+    }
+    assert!(
+        init.stdout.contains("azro syntax init --template hindi"),
+        "{init:?}"
+    );
+    // The surface did not change: every command is still there.
+    let help = azro(&root, &work, &["--help"], &[]);
+    for command in [
+        "add", "remove", "update", "upgrade", "search", "list", "registry", "info", "new", "init",
+        "verify", "publish", "native", "syntax", "run",
+    ] {
+        assert!(help.stdout.contains(command), "{command}: {help:?}");
+    }
+    assert!(help.stdout.contains("--color"), "{help:?}");
+    assert!(help.stdout.contains("--yes"), "{help:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_name_the_package_system_refuses_stops_before_any_download() {
+    let root = site("refused-name");
+    let work = root.join("work");
+    let outcome = azro(
+        &root,
+        &work,
+        &["add", "--name", "bad/name", "User/Lib"],
+        &[],
+    );
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert!(
+        outcome.stderr.starts_with("error: package name"),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome.stderr.contains("→ give another name"),
+        "{outcome:?}"
+    );
+    // Nothing was installed: the directory of the packages is still empty.
+    let installed = fs::read_dir(packages(&root))
+        .expect("the directory of the packages")
+        .count();
+    assert_eq!(installed, 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn run_reports_a_lexical_error_and_a_runtime_error_like_azroc() {
+    let root = site("run");
+    let work = root.join("work");
+    write(&root, "lex.az", "x = 1 $ 2\n");
+    let outcome = azro(&root, &work, &["run", "lex.az"], &[]);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert!(outcome.stderr.contains("  in lex.az:1:"), "{outcome:?}");
+    // The caret stands alone on its line, under the character.
+    assert!(
+        outcome
+            .stderr
+            .lines()
+            .any(|line| line.trim_start().starts_with('^')),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr.matches('→').count(), 1, "{outcome:?}");
+    // The next step of the lexer names the character and what to do of it.
+    assert!(
+        outcome
+            .stderr
+            .contains("→ remove or replace the character `$` under the caret"),
+        "{outcome:?}"
+    );
+
+    write(&root, "runtime.az", "nope\n");
+    let outcome = azro(&root, &work, &["run", "runtime.az"], &[]);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert!(
+        outcome
+            .stderr
+            .starts_with("error: name `nope` is not defined\n  in runtime.az\n"),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .stderr
+            .ends_with("→ check the spelling of `nope`, or define it before its first use\n"),
+        "{outcome:?}"
+    );
+
+    // A program that runs writes its result on the output stream.
+    write(&root, "good.az", "print(1 + 1)\n");
+    let outcome = azro(&root, &work, &["run", "good.az"], &[]);
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(outcome.stderr.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.stdout, "2\n", "{outcome:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn verify_keeps_its_checks_on_the_output_stream_and_reports_the_failure_on_the_error_stream() {
+    let root = site("verify");
+    let work = root.join("work");
+    // Outside a package: the check is a result, the verdict is a failure.
+    let outcome = azro(&root, &work, &["verify"], &[]);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(
+        outcome.stdout.contains("package.toml — MISSING"),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .stderr
+            .contains("error: package verification failed with 1 error(s)"),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome.stderr.ends_with(
+            "→ run `azro init` in this directory to create package.toml, then rerun `azro verify`\n"
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr.matches('→').count(), 1, "{outcome:?}");
+
+    // A package created by `azro new` passes the verification.
+    let created = azro(&root, &work, &["new", "demo"], &[]);
+    assert_eq!(created.code, 0, "{created:?}");
+    // The error stream carries the notice of the work, nothing else.
+    assert!(
+        created
+            .stderr
+            .starts_with("note: creating the new package 'demo'"),
+        "{created:?}"
+    );
+    assert!(!created.stderr.contains("error:"), "{created:?}");
+    assert!(
+        created
+            .stdout
+            .contains("package 'demo' created successfully!"),
+        "{created:?}"
+    );
+    let verified = azro(&root, &work.join("demo"), &["verify"], &[]);
+    assert_eq!(verified.code, 0, "{verified:?}");
+    // The error stream carries the notice of the work, no failure.
+    assert!(
+        verified.stderr.starts_with("note: verifying"),
+        "{verified:?}"
+    );
+    assert!(!verified.stderr.contains("error:"), "{verified:?}");
+    assert!(
+        verified.stdout.contains("package.toml — valid"),
+        "{verified:?}"
+    );
+    assert!(
+        verified.stdout.contains("entry file parses — OK"),
+        "{verified:?}"
+    );
+    // The same name twice is a failure that says where and what to do.
+    let twice = azro(&root, &work, &["new", "demo"], &[]);
+    assert_eq!(twice.code, 1, "{twice:?}");
+    assert!(twice.stderr.contains("already exists"), "{twice:?}");
+    assert!(
+        twice.stderr.contains(&format!("  in {}", work.display())),
+        "{twice:?}"
+    );
+    assert_eq!(twice.stderr.matches('→').count(), 1, "{twice:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn syntax_init_validate_and_info_are_results_and_a_second_init_is_a_failure() {
+    let root = site("syntax");
+    let work = root.join("work");
+    let created = azro(
+        &root,
+        &work,
+        &["syntax", "init", "--template", "hindi"],
+        &[],
+    );
+    assert_eq!(created.code, 0, "{created:?}");
+    assert!(created.stderr.is_empty(), "{created:?}");
+    assert!(
+        created
+            .stdout
+            .contains("created syntax.toml (template: hindi)"),
+        "{created:?}"
+    );
+    assert!(work.join("syntax.toml").is_file(), "the profile is written");
+    let validated = azro(&root, &work, &["syntax", "validate"], &[]);
+    assert_eq!(validated.code, 0, "{validated:?}");
+    assert!(validated.stderr.is_empty(), "{validated:?}");
+    assert!(
+        validated.stdout.contains("syntax profile is valid"),
+        "{validated:?}"
+    );
+    let info = azro(&root, &work, &["syntax", "info"], &[]);
+    assert_eq!(info.code, 0, "{info:?}");
+    assert!(info.stdout.contains("Keyword aliases"), "{info:?}");
+
+    // Without a profile, the commands say where they looked and how to get one.
+    let bare = site("syntax-bare");
+    let bare_work = bare.join("work");
+    let outcome = azro(&bare, &bare_work, &["syntax", "validate"], &[]);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(
+        outcome
+            .stderr
+            .contains(&format!("  in {}", bare_work.display())),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .stderr
+            .ends_with("→ run `azro syntax init --template hindi` to create one, or run the command in the directory of the profile\n"),
+        "{outcome:?}"
+    );
+    let again = azro(&root, &work, &["syntax", "init"], &[]);
+    assert_eq!(again.code, 1, "{again:?}");
+    assert!(again.stderr.contains("already exists"), "{again:?}");
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&bare);
+}
+
+/// A package installed by the library under the directory of the packages of
+/// the test, without Git: its record holds the digest of its content and no
+/// commit. The result is its directory.
+fn installed(root: &Path, name: &str) -> PathBuf {
+    let package = packages(root).join(name);
+    fs::create_dir_all(&package).expect("the directory of the package");
+    fs::write(
+        package.join("package.toml"),
+        format!(
+            "name = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"a package of the tests\"\nentry = \"lib.az\"\n"
+        ),
+    )
+    .expect("the manifest is written");
+    fs::write(
+        package.join("lib.az"),
+        "fn value()\n    1\n\nexport value\n",
+    )
+    .expect("the library is written");
+    let source = format!("https://example.invalid/{name}.git");
+    let message =
+        azro_pkg::install_cloned_package_in(&packages(root), name, &source).expect("installed");
+    assert!(message.starts_with("installed"), "{message}");
+    package
+}
+
+#[test]
+fn update_without_packages_is_a_result_with_an_empty_error_stream() {
+    // Nothing to recover and nothing to update: the two lines of the result,
+    // no note.
+    let root = site("update-empty");
+    let work = root.join("work");
+    let outcome = azro(&root, &work, &["update"], &[]);
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert_eq!(
+        outcome.stdout, "No packages installed.\nUse `azro add User/Lib` to install a package.\n",
+        "{outcome:?}"
+    );
+    assert!(outcome.stderr.is_empty(), "{outcome:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_recovered_update_is_one_note_on_the_error_stream_and_the_result_follows() {
+    for (label, args) in [("list", vec!["list"]), ("info", vec!["info", "kept"])] {
+        let root = site(&format!("recovered-update-{label}"));
+        let work = root.join("work");
+        installed(&root, "kept");
+        // The update was interrupted after the swap: the journal is written and
+        // the package is in its backup.
+        azro_pkg::begin_update_in(&packages(&root), "kept").expect("the update begins");
+        let outcome = azro(&root, &work, &args, &[]);
+        assert_eq!(outcome.code, 0, "{label}: {outcome:?}");
+        // The package, what was found and what was done, in one note.
+        let lines: Vec<&str> = outcome.stderr.lines().collect();
+        assert_eq!(lines.len(), 1, "{label}: {outcome:?}");
+        assert!(
+            lines[0].starts_with(
+                "note: recovered the update of package 'kept' which was interrupted: the new version was not installed; the previous one was put back"
+            ),
+            "{label}: {outcome:?}"
+        );
+        // The result names the package.
+        assert!(outcome.stdout.contains("kept"), "{label}: {outcome:?}");
+        // Nothing is left to recover: the next command says nothing.
+        let again = azro(&root, &work, &["list"], &[]);
+        assert_eq!(again.code, 0, "{label}: {again:?}");
+        assert!(again.stderr.is_empty(), "{label}: {again:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn info_distinguishes_verified_a_mismatch_and_the_absence_of_a_record() {
+    let root = site("integrity");
+    let work = root.join("work");
+    let package = installed(&root, "alpha");
+
+    // Verified: the source, the commit and the digest of the record, then the
+    // result, and the exit code 0.
+    let verified = azro(&root, &work, &["info", "alpha"], &[]);
+    assert_eq!(verified.code, 0, "{verified:?}");
+    assert!(verified.stderr.is_empty(), "{verified:?}");
+    for line in [
+        "  source:      https://example.invalid/alpha.git\n",
+        "  commit:      (not recorded)\n",
+        "  digest:      sha256:",
+        "  integrity:   verified\n",
+    ] {
+        assert!(verified.stdout.contains(line), "{line:?}: {verified:?}");
+    }
+
+    // No record, for a package installed before the record existed: said
+    // plainly, with one note, and the exit code 0.
+    fs::remove_file(package.join(azro_pkg::INSTALL_RECORD_FILE)).expect("the record is removed");
+    let absent = azro(&root, &work, &["info", "alpha"], &[]);
+    assert_eq!(absent.code, 0, "{absent:?}");
+    assert!(
+        absent
+            .stdout
+            .contains("  integrity:   no record of the installation\n"),
+        "{absent:?}"
+    );
+    assert!(
+        absent
+            .stderr
+            .starts_with("note: package 'alpha' was installed before its content was recorded")
+            && absent.stderr.lines().count() == 1,
+        "{absent:?}"
+    );
+
+    // A record again, then one file of the package changes: the digest
+    // recorded and the digest found, and the exit code 1.
+    azro_pkg::install_cloned_package_in(
+        &packages(&root),
+        "alpha",
+        "https://example.invalid/alpha.git",
+    )
+    .expect("the record is written again");
+    fs::write(
+        package.join("lib.az"),
+        "fn value()\n    2\n\nexport value\n",
+    )
+    .expect("the library is changed");
+    let mismatch = azro(&root, &work, &["info", "alpha"], &[]);
+    assert_eq!(mismatch.code, 1, "{mismatch:?}");
+    assert!(
+        mismatch.stdout.contains("  integrity:   mismatch\n"),
+        "{mismatch:?}"
+    );
+    assert_eq!(
+        mismatch
+            .stdout
+            .lines()
+            .filter(|line| line.starts_with("  digest:      sha256:"))
+            .count(),
+        2,
+        "{mismatch:?}"
+    );
+    assert!(
+        mismatch.stderr.starts_with(
+            "error: the content of package 'alpha' differs from its record: expected digest sha256:"
+        ),
+        "{mismatch:?}"
+    );
+    assert!(
+        mismatch.stderr.contains(&format!(
+            "\n  in {}\n",
+            fs::canonicalize(&package).expect("the package").display()
+        )),
+        "{mismatch:?}"
+    );
+    assert_eq!(mismatch.stderr.matches('→').count(), 1, "{mismatch:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn info_of_a_record_which_cannot_be_read_says_so_and_exits_0() {
+    // The record of an older azro held the address of the repository only:
+    // the library cannot read it, so the content cannot be verified. That is
+    // said plainly, never `verified`, and the exit code stays 0.
+    let root = site("old-record");
+    let work = root.join("work");
+    let package = installed(&root, "alpha");
+    fs::write(
+        package.join(azro_pkg::INSTALL_RECORD_FILE),
+        "https://example.invalid/alpha.git\n",
+    )
+    .expect("the record of an older azro is written");
+    let outcome = azro(&root, &work, &["info", "alpha"], &[]);
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert!(
+        outcome
+            .stdout
+            .contains("  integrity:   no record which can be read\n"),
+        "{outcome:?}"
+    );
+    assert!(!outcome.stdout.contains("verified"), "{outcome:?}");
+    let lines: Vec<&str> = outcome.stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "{outcome:?}");
+    assert!(
+        lines[0].starts_with(
+            "note: the record of the installation of package 'alpha' cannot be read at "
+        ) && lines[0].contains("azro add"),
+        "{outcome:?}"
+    );
+    assert!(!outcome.stderr.contains("error:"), "{outcome:?}");
+    let _ = fs::remove_dir_all(&root);
+}

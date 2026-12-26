@@ -127,6 +127,18 @@ fn interpreter_outcome(
         };
         return Ok((outcome, error, None));
     }
+    if let Some(recorded) = common::recorded_case(name) {
+        // A case recorded in `common` (the corpus is not written by this
+        // crate): the output the interpreter gave, and the error of the live
+        // interpreter on the program.
+        let live_error = interpreter_error(recorded.program);
+        let outcome = Outcome {
+            status: Some(i32::from(live_error.is_some())),
+            stdout: recorded.stdout.to_vec(),
+            error: live_error.clone(),
+        };
+        return Ok((outcome, None, live_error));
+    }
     let case = read_case(corpus, name)?;
     let source = std::fs::read_to_string(&case.program)
         .map_err(|error| format!("{}: {error}", case.program.display()))?;

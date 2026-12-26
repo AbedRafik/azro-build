@@ -1,8 +1,7 @@
 // azro lang CLI
 mod native_consent;
-mod report;
-mod term;
 
+use azro_cli::{report, term};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};

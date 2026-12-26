@@ -25,6 +25,14 @@
 //! | `raise C` | R7, then the error return |
 //! | `jump b(..)`, `br` | `br`, and one `phi` per block parameter of the target |
 //! | `ret`, `ret_err`, an implicit error edge | the exit of the bracket, `ret` of the value or of its zero |
+//!
+//! A `str` constant (AZ-0065) is a static datum (ABI 3.2): its bytes in
+//! UTF-8, without a terminator, live in a private constant of the module and
+//! the value is the borrowed pair (address, byte length); `box` makes it the
+//! box `AZVK_STR_STATIC` of 3.3, which R3 prints with a line. No handle, no
+//! root and no barrier: generated code reads the bytes of the constant only
+//! (M7), and nothing is allocated. The pair stays inside the expression that
+//! holds it: a `str` parameter, result or block parameter is refused.
 
 use std::collections::{HashMap, HashSet};
 
@@ -65,10 +73,14 @@ fn type_reason(ty: &Type) -> Option<&'static str> {
     match ty {
         Type::Int | Type::Bool | Type::None | Type::Dynamic | Type::Union(_) => None,
         Type::Float => Some("float values are outside the slice"),
-        Type::Str => Some("str values are outside the slice"),
+        Type::Str => Some("a str parameter, result or block parameter is outside the slice"),
         Type::Function => Some("function values are outside the slice"),
     }
 }
+
+/// Why a lowered `str` does not leave the expression that holds it.
+const STR_CROSSING: &str =
+    "a str value crosses no block edge and no function boundary in this slice";
 
 /// The one-line textual form of an instruction, without its location, for
 /// diagnostics.
@@ -87,19 +99,28 @@ fn terminator_text(terminator: &Terminator) -> String {
         .map_or_else(|| line.trim().to_owned(), |(text, _)| text.to_owned())
 }
 
-/// A lowered value: an `i64` int, an `i1` bool or a box.
+/// A lowered value: an `i64` int, an `i1` bool, a box or a `str`.
 #[derive(Debug, Clone, Copy)]
 enum Val<'ctx> {
     Int(IntValue<'ctx>),
     Bool(IntValue<'ctx>),
     Box(StructValue<'ctx>),
+    /// The borrowed pair of a `str` constant (ABI 3.2): the address of the
+    /// first byte in a private constant of the module, and its byte length.
+    Str {
+        data: PointerValue<'ctx>,
+        len: IntValue<'ctx>,
+    },
 }
 
 impl<'ctx> Val<'ctx> {
-    fn basic(self) -> BasicValueEnum<'ctx> {
+    /// The value on an edge to a block; `None` for a `str`, which no edge of
+    /// this slice carries ([`STR_CROSSING`]).
+    fn basic(self) -> Option<BasicValueEnum<'ctx>> {
         match self {
-            Self::Int(value) | Self::Bool(value) => BasicValueEnum::IntValue(value),
-            Self::Box(value) => BasicValueEnum::StructValue(value),
+            Self::Int(value) | Self::Bool(value) => Some(BasicValueEnum::IntValue(value)),
+            Self::Box(value) => Some(BasicValueEnum::StructValue(value)),
+            Self::Str { .. } => None,
         }
     }
 
@@ -109,21 +130,25 @@ impl<'ctx> Val<'ctx> {
             Self::Int(_) => Type::Int,
             Self::Bool(_) => Type::Bool,
             Self::Box(_) => Type::Dynamic,
+            Self::Str { .. } => Type::Str,
         }
     }
 
-    /// The value at a function boundary: a `bool` becomes one byte.
+    /// The value at a function boundary: a `bool` becomes one byte; `None`
+    /// for a `str`, which no boundary of this slice carries ([`STR_CROSSING`]).
     fn boundary(
         self,
         abi: &Abi<'ctx>,
         builder: &Builder<'ctx>,
-    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
-        match self {
-            Self::Bool(value) => Ok(BasicValueEnum::IntValue(
+    ) -> Result<Option<BasicValueEnum<'ctx>>, BuilderError> {
+        Ok(match self {
+            Self::Bool(value) => Some(BasicValueEnum::IntValue(
                 builder.build_int_z_extend(value, abi.i8, "")?,
             )),
-            other => Ok(other.basic()),
-        }
+            Self::Int(value) => Some(BasicValueEnum::IntValue(value)),
+            Self::Box(value) => Some(BasicValueEnum::StructValue(value)),
+            Self::Str { .. } => None,
+        })
     }
 }
 
@@ -342,6 +367,28 @@ fn block_name(label: &str) -> String {
     }
 }
 
+/// The distinct texts of the `const.str` instructions of the module, in the
+/// order of their first use in the module: the order in which
+/// [`lower_module`] numbers their constants.
+fn string_literals(ir: &IrModule) -> Vec<&str> {
+    let texts = ir
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter())
+        .flat_map(|block| block.instrs.iter())
+        .filter_map(|instruction| match &instruction.op {
+            Op::ConstStr(text) => Some(text.as_str()),
+            _ => None,
+        });
+    let mut distinct: Vec<&str> = Vec::new();
+    for text in texts {
+        if !distinct.contains(&text) {
+            distinct.push(text);
+        }
+    }
+    distinct
+}
+
 /// Lowers one verified Typed IR module to an LLVM module of `context`.
 pub fn lower_module<'ctx>(
     context: &'ctx Context,
@@ -407,12 +454,36 @@ pub fn lower_module<'ctx>(
         );
         functions.insert(function.name.as_str(), value);
     }
+    // The private constant of every string literal of the module (ABI 3.2):
+    // one per distinct text, numbered in order of first use and read by
+    // every function. Like `functions`, the map is built here and only read
+    // by the lowering: through a mutable reference the struct would be
+    // invariant in `'ctx`, and the borrow checker then refuses the locals,
+    // which are borrowed for less than `'ctx`.
+    let mut strings: HashMap<&str, PointerValue<'ctx>> = HashMap::new();
+    for text in string_literals(ir) {
+        let name = format!("{}{}", abi::STR_CONSTANT_PREFIX, strings.len() + 1);
+        let ty = abi.i8.array_type(text.len() as u32);
+        let global = module.add_global(ty, None, &name);
+        if text.is_empty() {
+            // The empty literal is the zero constant of `[0 x i8]`: no byte
+            // is given to the constructor of string constants.
+            global.set_initializer(&ty.const_zero());
+        } else {
+            global.set_initializer(&context.const_string(text.as_bytes(), false));
+        }
+        global.set_linkage(Linkage::Private);
+        global.set_constant(true);
+        global.set_alignment(1);
+        strings.insert(text, global.as_pointer_value());
+    }
     for function in &ir.functions {
         FunctionLowerer {
             context,
             builder: &builder,
             abi: &abi,
             functions: &functions,
+            strings: &strings,
             ir: function,
             value: functions[function.name.as_str()],
             prologue: None,
@@ -436,6 +507,9 @@ struct FunctionLowerer<'f, 'ctx> {
     builder: &'f Builder<'ctx>,
     abi: &'f Abi<'ctx>,
     functions: &'f HashMap<&'f str, FunctionValue<'ctx>>,
+    /// The address of the bytes of the constant of every string literal of
+    /// the module, by its text; [`lower_module`] creates them first.
+    strings: &'f HashMap<&'f str, PointerValue<'ctx>>,
     ir: &'f Function,
     value: FunctionValue<'ctx>,
     /// The prologue block, the first of the function.
@@ -827,8 +901,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             ));
         }
         for (phi, arg) in phis.iter().zip(args) {
-            let value = self.value(arg)?;
-            phi.add_incoming(&[(&value.basic(), predecessor)]);
+            let Some(value) = self.value(arg)?.basic() else {
+                return Err(unsupported(
+                    position,
+                    format!("argument {arg} of the edge to {}", target.as_str()),
+                    STR_CROSSING,
+                ));
+            };
+            phi.add_incoming(&[(&value, predecessor)]);
         }
         Ok(())
     }
@@ -859,19 +939,50 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
 
     /// The boxed form of a scalar: the kind byte in `meta`, the payload in
     /// the second field (3.3); built from the zero box, never from `undef`.
+    /// A `str` is the box `AZVK_STR_STATIC`: the byte length above the kind
+    /// byte in `meta`, the address of the first byte in the second field.
     fn box_value(
         &mut self,
         operand: Val<'ctx>,
         position: &str,
     ) -> Result<StructValue<'ctx>, LoweringError> {
-        let (kind, payload): (u64, IntValue<'ctx>) = match operand {
-            Val::Int(value) => (abi::kind_code(Kind::Int), value),
+        let build = |error: BuilderError| self.llvm(position, error);
+        let (meta, payload): (IntValue<'ctx>, IntValue<'ctx>) = match operand {
+            Val::Int(value) => (
+                self.abi.i64.const_int(abi::kind_code(Kind::Int), false),
+                value,
+            ),
             Val::Bool(value) => (
-                abi::kind_code(Kind::Bool),
+                self.abi.i64.const_int(abi::kind_code(Kind::Bool), false),
                 self.builder
                     .build_int_z_extend(value, self.abi.i64, "")
-                    .map_err(|error| self.llvm(position, error))?,
+                    .map_err(build)?,
             ),
+            Val::Str { data, len } => {
+                let shifted = self
+                    .builder
+                    .build_left_shift(
+                        len,
+                        self.abi.i64.const_int(abi::STR_STATIC_LEN_SHIFT, false),
+                        "",
+                    )
+                    .map_err(build)?;
+                let meta = self
+                    .builder
+                    .build_or(
+                        self.abi
+                            .i64
+                            .const_int(abi::kind_code(Kind::StrStatic), false),
+                        shifted,
+                        "",
+                    )
+                    .map_err(build)?;
+                let address = self
+                    .builder
+                    .build_ptr_to_int(data, self.abi.i64, "")
+                    .map_err(build)?;
+                (meta, address)
+            }
             Val::Box(_) => {
                 return Err(self.internal(
                     position,
@@ -882,16 +993,32 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let zero = self.abi.value.const_zero();
         let with_kind = self
             .builder
-            .build_insert_value(zero, self.abi.i64.const_int(kind, false), 0, "")
-            .map_err(|error| self.llvm(position, error))?;
+            .build_insert_value(zero, meta, 0, "")
+            .map_err(build)?;
         let boxed = self
             .builder
             .build_insert_value(with_kind, payload, 1, "")
-            .map_err(|error| self.llvm(position, error))?;
+            .map_err(build)?;
         Ok(match boxed {
             AggregateValueEnum::StructValue(struct_) => struct_,
             _ => unreachable!("an insertvalue on a struct gives a struct"),
         })
+    }
+
+    /// The borrowed pair of a string constant (ABI 3.2): the address of the
+    /// first byte and the byte length. The bytes are the private constant
+    /// [`lower_module`] created for the text: UTF-8, without a terminator
+    /// (they may hold zero bytes: the length travels with the address) and
+    /// aligned on one byte. The literal is the key: the same text in two
+    /// functions is one constant, read by both.
+    fn string_constant(&self, text: &str) -> Val<'ctx> {
+        let data = self
+            .strings
+            .get(text)
+            .copied()
+            .expect("every const.str of the module has its constant");
+        let len = self.abi.i64.const_int(text.len() as u64, false);
+        Val::Str { data, len }
     }
 
     /// R5 or R6 on two ints, the result read only after the status is tested
@@ -947,7 +1074,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 self,
                 Val::Bool(self.abi.i1.const_int(u64::from(*boolean), false)),
             ),
-            Op::ConstFloat(_) | Op::ConstStr(_) | Op::ConstNone => {
+            Op::ConstStr(text) => {
+                let value = self.string_constant(text.as_str());
+                define(self, value);
+            }
+            Op::ConstFloat(_) | Op::ConstNone => {
                 return Err(unsupported(
                     position,
                     instruction_text(instruction),
@@ -992,6 +1123,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                             position,
                             instruction_text(instruction),
                             "truthiness of a box goes through dyn.truthy, outside the slice",
+                        ));
+                    }
+                    Val::Str { .. } => {
+                        return Err(unsupported(
+                            position,
+                            instruction_text(instruction),
+                            "truthiness of a str is outside the slice",
                         ));
                     }
                 };
@@ -1121,12 +1259,18 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
                     vec![self.ctx().into()];
                 for arg in args {
-                    arguments.push(
-                        self.value(arg)?
-                            .boundary(self.abi, self.builder)
-                            .map_err(|error| self.llvm(position, error))?
-                            .into(),
-                    );
+                    let Some(value) = self
+                        .value(arg)?
+                        .boundary(self.abi, self.builder)
+                        .map_err(|error| self.llvm(position, error))?
+                    else {
+                        return Err(unsupported(
+                            position,
+                            format!("argument {arg} of the call"),
+                            STR_CROSSING,
+                        ));
+                    };
+                    arguments.push(value.into());
                 }
                 let call = self
                     .builder
@@ -1245,10 +1389,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Terminator::Ret {
                 value: Some(value), ..
             } => {
-                let returned = self
+                let Some(returned) = self
                     .value(value)?
                     .boundary(self.abi, self.builder)
-                    .map_err(|error| self.llvm(position, error))?;
+                    .map_err(|error| self.llvm(position, error))?
+                else {
+                    return Err(unsupported(position, format!("ret {value}"), STR_CROSSING));
+                };
                 self.return_value(Some(returned), position)?;
             }
             Terminator::Ret { value: None, .. } => self.return_value(None, position)?,

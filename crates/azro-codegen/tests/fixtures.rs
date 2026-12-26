@@ -4,7 +4,7 @@
 mod common;
 
 use azro_ir::{printer, verify};
-use common::{corpus_dir, fixtures, read_case};
+use common::{corpus_dir, fixtures, read_case, recorded_case};
 
 #[test]
 fn every_fixture_passes_the_verifier_and_prints() {
@@ -31,12 +31,34 @@ fn every_corpus_case_of_the_subset_has_its_files_and_expectations() {
             // interpreter's OBSERVED X18 of RUNTIME_ABI 10.3 and RET-6.
             continue;
         }
+        if recorded_case(name).is_some() {
+            // The program and the output of the interpreter of this fixture
+            // are recorded in `common`: the corpus is not written by this
+            // crate.
+            continue;
+        }
         let case = read_case(&dir, name).unwrap_or_else(|error| panic!("fixture {name}: {error}"));
         assert!(case.program.is_file(), "{}", case.program.display());
         corpus_cases += 1;
     }
     assert_eq!(
         corpus_cases, 22,
-        "the stack_overflow fixture has no corpus case"
+        "the slice_str_literal and stack_overflow fixtures have no corpus case"
     );
+}
+
+/// The program recorded for a fixture without a corpus case is a program the
+/// interpreter runs to its end.
+#[test]
+fn the_recorded_program_runs_on_the_interpreter() {
+    let case = recorded_case("slice_str_literal").expect("the recorded case");
+    assert_eq!(
+        case.program
+            .lines()
+            .filter(|line| line.starts_with("? "))
+            .count(),
+        case.stdout.iter().filter(|byte| **byte == b'\n').count(),
+        "one printed line per `?` line"
+    );
+    azro_interpreter::run(case.program).expect("the interpreter runs the program");
 }

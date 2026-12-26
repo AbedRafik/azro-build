@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use common::{corpus_dir, fixtures};
 
-const STRINGS: &str = "string constants: `const.str` is outside the slice";
+const STRINGS: &str = "string values outside one printed literal: `const.str` is lowered boxed and printed inside one expression; a str bound, returned, passed, looped on or printed through the `call @print` of the frontend is outside the slice";
 const FLOATS: &str =
     "float constants and operations (`const.float`, the float arithmetic): outside the slice";
 const LISTS: &str = "a list literal and the operations on lists are outside the slice";
@@ -294,7 +294,7 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
         }
     }
     println!(
-        "accepted {} ({} cases of L0 and the fixture `stack_overflow`, which has no corpus case); refused {} of L0 and {} of L1",
+        "accepted {} ({} cases of L0 and the fixtures `slice_str_literal` and `stack_overflow`, which have no corpus case); refused {} of L0 and {} of L1",
         accepted.len(),
         accepted_cases,
         refused_l0.len(),

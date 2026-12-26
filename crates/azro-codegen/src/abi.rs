@@ -34,10 +34,19 @@ pub const THREAD_CALL_DEPTH: u32 = 2;
 pub const THREAD_MAX_CALL_DEPTH: u32 = 3;
 
 /// The slice-0 subset this backend lowers, as a sentence for diagnostics.
-pub const SLICE_SUBSET: &str = "int and bool constants and bindings, boxing into a box, print, \
+pub const SLICE_SUBSET: &str = "int and bool constants and bindings, boxing into a box, \
+     a str constant boxed and printed inside one expression, print, \
      wrapping int + - * & | ^ ~, int // and % with their errors, int and bool comparisons, \
      truthiness of int and bool, calls and returns of static int/bool/none functions, \
      jump, br and the error return";
+
+/// The prefix of the name of the private constant holding the bytes of a
+/// string literal: `@azro.str.<n>`, numbered from 1 in the module, one per
+/// distinct literal.
+pub const STR_CONSTANT_PREFIX: &str = "azro.str.";
+/// `AZVK_STR_STATIC` (3.3): the address of the first byte is in `payload`
+/// and the byte length in bits 8 to 63 of `meta`, above the kind byte.
+pub const STR_STATIC_LEN_SHIFT: u64 = 8;
 
 /// The number of a kind of 3.3, in the ABI's numbering.
 #[must_use]
