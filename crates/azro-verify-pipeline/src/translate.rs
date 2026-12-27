@@ -53,6 +53,64 @@
 //! The statements that follow a `return` in the same list are dead code and
 //! are not translated. The last expression of the body of a function is its
 //! implicit return.
+//!
+//! # The native entry
+//!
+//! [`translate_entry`] translates a function of the file for the native
+//! compiler, in the Typed IR the backend lowers (slice R1): `while` with
+//! `break` and `continue` in the shape of the fixtures `while_loop` and
+//! `while_break_continue`, and `and` and `or` as the short-circuit edge of
+//! the fixture `logic_short_circuit`. Slice R1b adds the rules below; each
+//! reuses a shape the backend lowers already, so that no new instruction of
+//! the Typed IR is needed.
+//!
+//! - A `str` literal is a value: a `const.str` that is bound to a name,
+//!   returned, passed to a function or chosen by a branch. Where it crosses
+//!   a block edge or a function boundary the backend carries its box
+//!   (`AZVK_STR_STATIC`, ABI 3.3), so a block parameter, a parameter, an
+//!   argument or a returned value of type `str` is admitted by the verifier
+//!   and lowered as a box. The truthiness of a `str`, its comparisons and
+//!   its operations stay outside the subset: a condition still is an `int`
+//!   or a `bool`.
+//! - `not x` is the negation of the truthiness of `x`, a `bool`:
+//!   `beq` of the condition of `x` and `false`, where the condition is `x`
+//!   itself when it is a `bool` and its `truthy` when it is an `int` (the
+//!   verifier admits `bnot` on an `int` only, so the negation of a bool is a
+//!   comparison with `false`).
+//! - `&`, `|` and `^` on two `int` operands are `band`, `bor` and `bxor`;
+//!   `~x` on an `int` is `bnot`; `<<` and `>>` are `ishl` and `ishr`. The
+//!   backend lowers a shift whose count is a constant in `0..=63`, the range
+//!   the interpreter accepts (`shift count must be in 0..64`); a shift whose
+//!   count the backend cannot decide is refused by the lowering, never
+//!   miscompiled.
+//! - `unless cond: body else: other` is the `if` chain with the two edges of
+//!   its header swapped: the body is the `else` edge of the condition.
+//! - `until cond: body` is the `while` shape with the two edges of the
+//!   header swapped: the body runs while the condition is false.
+//! - `repeat count: body` is the `while` shape over a counter. The count is
+//!   evaluated once, before the loop, and must be an `int` (the interpreter
+//!   refuses another type: `repeat count must be int`). The counter is the
+//!   first parameter of the header; it starts at 0, the body runs while the
+//!   counter is below the count (so a negative count runs nothing, as the
+//!   interpreter's `0..n` does), and the first value the body computes is
+//!   the counter of the next iteration: `continue` and the end of the body
+//!   pass it back to the header. A name the body assigns is carried as for
+//!   `while`.
+//! - `a if cond else b` evaluates the condition, then one arm only, as the
+//!   interpreter does. The value is the scalar of the common type of the
+//!   arms when they have one, and a box of the union of their two types
+//!   otherwise, as for `and` and `or`: each arm passes its value to the
+//!   block that merges them.
+//! - A call of a function whose result is `none` (`return` without a value,
+//!   or a body that ends without a value) is written `call @f(..) -> none`
+//!   and its value is the null value, which the backend boxes as
+//!   `AZVK_NONE` and the print service prints as `null`, as the interpreter
+//!   does. A function that returns a value on a path and none on another has
+//!   the result `dynamic`: the path without a value returns the null box.
+//!
+//! The literal `none` written as the value printed by `?`, and the value of
+//! `print(...)`, stay refused: the native entry has no source construct for
+//! the null box other than a call of a function that returns nothing.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -432,6 +490,7 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
         | StmtKind::If { .. }
         | StmtKind::While { .. }
         | StmtKind::Pass => None,
+        StmtKind::Until { .. } | StmtKind::Repeat { .. } | StmtKind::Unless { .. } => None,
         StmtKind::Import { .. } | StmtKind::FromImport { .. } | StmtKind::Export { .. } => {
             Some("an import or an export".to_owned())
         }
@@ -513,7 +572,17 @@ fn assigned_in(list: &[Stmt]) -> BTreeSet<String> {
                         walk(body, names);
                     }
                 }
-                StmtKind::While { body, .. } => walk(body, names),
+                StmtKind::While { body, .. }
+                | StmtKind::Until { body, .. }
+                | StmtKind::Repeat { body, .. } => walk(body, names),
+                StmtKind::Unless {
+                    body, else_body, ..
+                } => {
+                    walk(body, names);
+                    if let Some(body) = else_body {
+                        walk(body, names);
+                    }
+                }
                 _ => {}
             }
         }
@@ -523,14 +592,29 @@ fn assigned_in(list: &[Stmt]) -> BTreeSet<String> {
     names
 }
 
-/// The statements a `while` loop of the native entry is translating: its
-/// edges and the locals it carries.
+/// The statements a loop of the native entry is translating: its edges, the
+/// locals it carries and, for a `repeat`, its counter.
 struct Loop {
     head: Label,
+    /// The parameters of the header; the counter of a `repeat` comes first.
     head_params: Vec<Param>,
     exit: Label,
     exit_params: Vec<Param>,
     carried: Vec<String>,
+    /// `while`, `until` or `repeat`, as a refusal names the loop.
+    keyword: &'static str,
+    /// A `repeat`: the value the counter holds in the body, which `continue`
+    /// and the end of the body pass back to the header.
+    counter: Option<ValueId>,
+}
+
+/// What decides the iterations of a loop of the native entry.
+enum Head<'e> {
+    /// `while cond`, or `until cond` when `inverted`: the body then runs
+    /// while the condition is false.
+    Condition { condition: &'e Expr, inverted: bool },
+    /// `repeat count`.
+    Count(&'e Expr),
 }
 
 /// Names the construct of an expression outside the fragment.
@@ -696,6 +780,20 @@ fn binary_op(op: BinOp) -> Option<BinaryOp> {
     }
 }
 
+/// The bitwise operators and the shifts of the native entry, on `int`
+/// operands only: `&`, `|`, `^`, `<<` and `>>`. The verification keeps to
+/// the arithmetic fragment above.
+fn bitwise_op(op: BinOp) -> Option<BinaryOp> {
+    match op {
+        BinOp::BitAnd => Some(BinaryOp::BAnd),
+        BinOp::BitOr => Some(BinaryOp::BOr),
+        BinOp::BitXor => Some(BinaryOp::BXor),
+        BinOp::Shl => Some(BinaryOp::IShl),
+        BinOp::Shr => Some(BinaryOp::IShr),
+        _ => None,
+    }
+}
+
 /// The type of the result of `op` in the fragment: `int` for an integer
 /// literal or an integer operation (the unary `-` of the fragment), `bool`
 /// for a comparison, `str` for a `const.str`, `none` for a `const.none` and
@@ -714,7 +812,9 @@ fn value_type(op: &Op) -> Type {
             | BinaryOp::ILt
             | BinaryOp::ILe
             | BinaryOp::IGt
-            | BinaryOp::IGe => Type::Bool,
+            | BinaryOp::IGe
+            | BinaryOp::BEq
+            | BinaryOp::BNe => Type::Bool,
             _ => Type::Int,
         },
         Op::Call { .. } => Type::Dynamic,
@@ -903,14 +1003,19 @@ impl<'a> Builder<'a> {
     /// The arguments of an edge to the block of a loop whose parameters are
     /// `params`: the values the carried names hold here, each of the type
     /// of its parameter.
-    fn loop_args(&mut self, carried: &[String], params: &[Param]) -> Result<Vec<ValueId>, Outside> {
+    fn loop_args(
+        &mut self,
+        carried: &[String],
+        params: &[Param],
+        keyword: &str,
+    ) -> Result<Vec<ValueId>, Outside> {
         let mut args = Vec::new();
         for (name, param) in carried.iter().zip(params) {
             let value = self.env[name].clone();
             if !self.unknown.contains(&value) && self.type_of(&value) != param.ty {
                 return Err(Outside::new(
                     &format!(
-                        "the local `{name}`, which the body of the `while` assigns a value of another type"
+                        "the local `{name}`, which the body of the `{keyword}` assigns a value of another type"
                     ),
                     Span::new(0, 0),
                 ));
@@ -920,19 +1025,66 @@ impl<'a> Builder<'a> {
         Ok(args)
     }
 
-    /// `while cond: body` with `break` and `continue` (the native entry), in
-    /// the shape of the fixtures `while_loop` and `while_break_continue`:
-    /// `head` receives the locals the body assigns, decides, and edges to
-    /// `body` or to `exit` with the same locals; `continue` and the end of
-    /// the body edge to `head`, `break` to `exit`. A local defined in the
-    /// body lives in the body only.
-    fn while_loop(
+    /// The arguments of the edge back to the header of the innermost loop:
+    /// the values the carried names hold, and the counter of a `repeat` first.
+    fn back_edge_args(&mut self) -> Result<Vec<ValueId>, Outside> {
+        let Some(loopy) = self.loops.last() else {
+            unreachable!("a loop is being translated");
+        };
+        let carried = loopy.carried.clone();
+        let keyword = loopy.keyword;
+        let counter = loopy.counter.clone();
+        let skip = usize::from(counter.is_some());
+        let params = loopy.head_params[skip..].to_vec();
+        let mut args = self.loop_args(&carried, &params, keyword)?;
+        if let Some(counter) = counter {
+            args.insert(0, counter);
+        }
+        Ok(args)
+    }
+
+    /// The count of a `repeat`, evaluated once before the loop: an `int`. The
+    /// interpreter refuses another type (`repeat count must be int`).
+    fn repeat_count(&mut self, count: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        let total = self.expr(count, script)?;
+        match self.type_of(&total) {
+            Type::Int => Ok(total),
+            // Open in a provisional pass; the final pass decides.
+            Type::Dynamic if self.unknown.contains(&total) => Ok(total),
+            ty => Err(Outside::new(
+                &format!(
+                    "a `repeat` count that is {}, where the count is an `int`",
+                    describe_type(&ty)
+                ),
+                count.span,
+            )),
+        }
+    }
+
+    /// `while cond: body`, `until cond: body` and `repeat n: body`, with
+    /// `break` and `continue` (the native entry), in the shape of the fixtures
+    /// `while_loop` and `while_break_continue`: `head` receives the locals the
+    /// body assigns, decides, and edges to `body` or to `exit` with the same
+    /// locals; `continue` and the end of the body edge to `head`, `break` to
+    /// `exit`. A local defined in the body lives in the body only. `until`
+    /// swaps the two edges of the header. `repeat` counts: the counter is the
+    /// first parameter of the header, starts at 0, and the body runs while it
+    /// is below the count; the first value the body computes is the counter of
+    /// the next iteration.
+    fn loop_shape(
         &mut self,
-        condition: &Expr,
+        given: Head,
         body: &[Stmt],
         span: Span,
         script: &mut Script,
     ) -> Result<(), Outside> {
+        let keyword = match &given {
+            Head::Condition {
+                inverted: false, ..
+            } => "while",
+            Head::Condition { inverted: true, .. } => "until",
+            Head::Count(_) => "repeat",
+        };
         let carried: Vec<String> = assigned_in(body)
             .into_iter()
             .filter(|name| self.env.contains_key(name))
@@ -942,9 +1094,25 @@ impl<'a> Builder<'a> {
         let head = self.fresh_label();
         let body_label = self.fresh_label();
         let exit = self.fresh_label();
-        let head_params = self.carried_params(&carried, &before)?;
+        let carried_params = self.carried_params(&carried, &before)?;
         let exit_params = self.carried_params(&carried, &before)?;
-        let args = self.carried_args(&carried, &before);
+        let mut args = self.carried_args(&carried, &before);
+        let mut head_params = Vec::new();
+        let total = match &given {
+            Head::Count(count) => {
+                let total = self.repeat_count(count, script)?;
+                args.insert(0, self.compute("k", Op::ConstInt(0), span));
+                let counter = self.fresh_value("k");
+                self.types.insert(counter.clone(), Type::Int);
+                head_params.push(Param {
+                    name: counter,
+                    ty: Type::Int,
+                });
+                Some(total)
+            }
+            Head::Condition { .. } => None,
+        };
+        head_params.extend(carried_params.iter().cloned());
         self.terminate(Terminator::Jump {
             target: head.clone(),
             args,
@@ -956,28 +1124,66 @@ impl<'a> Builder<'a> {
         // parameter of the header, as at the exit, so that the condition and
         // the body read the values of the current iteration and not the ones
         // the locals held where the loop starts.
-        for (name, param) in carried.iter().zip(&head_params) {
+        for (name, param) in carried.iter().zip(&carried_params) {
             self.env.insert(name.clone(), param.name.clone());
         }
-        let cond = self.condition(condition, script)?;
+        let cond = match &total {
+            Some(total) => self.compute_typed(
+                "t",
+                Op::Binary {
+                    op: BinaryOp::ILt,
+                    lhs: head_params[0].name.clone(),
+                    rhs: total.clone(),
+                },
+                Type::Bool,
+                span,
+            ),
+            None => match &given {
+                Head::Condition { condition, .. } => self.condition(condition, script)?,
+                Head::Count(_) => unreachable!("a count was evaluated"),
+            },
+        };
+        // The body is the `then` edge of the header, except for `until`.
+        let exit_args = carried_params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect();
+        let (then_edge, else_edge) = match &given {
+            Head::Condition { inverted: true, .. } => (
+                Edge {
+                    target: exit.clone(),
+                    args: exit_args,
+                },
+                Edge {
+                    target: body_label.clone(),
+                    args: Vec::new(),
+                },
+            ),
+            _ => (
+                Edge {
+                    target: body_label.clone(),
+                    args: Vec::new(),
+                },
+                Edge {
+                    target: exit.clone(),
+                    args: exit_args,
+                },
+            ),
+        };
         self.terminate(Terminator::Br {
             cond,
-            then_edge: Edge {
-                target: body_label.clone(),
-                args: Vec::new(),
-            },
-            else_edge: Edge {
-                target: exit.clone(),
-                args: head_params.iter().map(|param| param.name.clone()).collect(),
-            },
+            then_edge,
+            else_edge,
             loc,
         });
         self.loops.push(Loop {
             head: head.clone(),
-            head_params: head_params.clone(),
+            head_params,
             exit: exit.clone(),
             exit_params,
             carried: carried.clone(),
+            keyword,
+            counter: None,
         });
         let exit_after = self
             .loops
@@ -985,9 +1191,26 @@ impl<'a> Builder<'a> {
             .map(|loopy| loopy.exit_params.clone())
             .expect("the loop was pushed");
         self.start(body_label);
+        if total.is_some() {
+            let counter = self
+                .loops
+                .last()
+                .map(|loopy| loopy.head_params[0].name.clone());
+            let one = self.compute("k", Op::ConstInt(1), span);
+            let next = self.compute(
+                "t",
+                Op::Binary {
+                    op: BinaryOp::IAdd,
+                    lhs: counter.expect("a `repeat` header has a counter"),
+                    rhs: one,
+                },
+                span,
+            );
+            self.loops.last_mut().expect("the loop was pushed").counter = Some(next);
+        }
         self.stmts(body, script)?;
         if !self.dead {
-            let args = self.loop_args(&carried, &head_params)?;
+            let args = self.back_edge_args()?;
             self.terminate(Terminator::Jump {
                 target: head.clone(),
                 args,
@@ -1005,7 +1228,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// `break` or `continue` of the innermost `while` loop.
+    /// `break` or `continue` of the innermost loop.
     fn leave_loop(&mut self, break_: bool, span: Span) -> Result<(), Outside> {
         let Some(loopy) = self.loops.last() else {
             return Err(Outside::new(
@@ -1017,13 +1240,17 @@ impl<'a> Builder<'a> {
                 span,
             ));
         };
-        let (target, params) = if break_ {
-            (loopy.exit.clone(), loopy.exit_params.clone())
+        let (target, args) = if break_ {
+            let carried = loopy.carried.clone();
+            let params = loopy.exit_params.clone();
+            let keyword = loopy.keyword;
+            (
+                loopy.exit.clone(),
+                self.loop_args(&carried, &params, keyword)?,
+            )
         } else {
-            (loopy.head.clone(), loopy.head_params.clone())
+            (loopy.head.clone(), self.back_edge_args()?)
         };
-        let carried = loopy.carried.clone();
-        let args = self.loop_args(&carried, &params)?;
         self.terminate(Terminator::Jump {
             target,
             args,
@@ -1417,10 +1644,43 @@ impl<'a> Builder<'a> {
                 else_body.as_deref(),
                 span,
                 script,
+                false,
             ),
-            StmtKind::While { condition, body } if self.executable() => {
-                self.while_loop(condition, body, span, script)
+            StmtKind::While { condition, body } if self.executable() => self.loop_shape(
+                Head::Condition {
+                    condition,
+                    inverted: false,
+                },
+                body,
+                span,
+                script,
+            ),
+            StmtKind::Until { condition, body } if self.executable() => self.loop_shape(
+                Head::Condition {
+                    condition,
+                    inverted: true,
+                },
+                body,
+                span,
+                script,
+            ),
+            StmtKind::Repeat { count, body } if self.executable() => {
+                self.loop_shape(Head::Count(count), body, span, script)
             }
+            // `unless cond: body else: other` is an `if` whose edges are swapped.
+            StmtKind::Unless {
+                condition,
+                body,
+                else_body,
+            } if self.executable() => self.if_chain(
+                condition,
+                body,
+                &[],
+                else_body.as_deref(),
+                span,
+                script,
+                true,
+            ),
             StmtKind::Break if self.executable() => self.leave_loop(true, span),
             StmtKind::Continue if self.executable() => self.leave_loop(false, span),
             _ => Err(Outside::new(&describe_stmt(stmt), span)),
@@ -1479,6 +1739,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn if_chain(
         &mut self,
         condition: &Expr,
@@ -1487,6 +1748,7 @@ impl<'a> Builder<'a> {
         else_body: Option<&[Stmt]>,
         span: Span,
         script: &mut Script,
+        unless: bool,
     ) -> Result<(), Outside> {
         let cond = self.condition(condition, script)?;
         let at = self.lines.position(span.start);
@@ -1496,14 +1758,21 @@ impl<'a> Builder<'a> {
         let then_label = self.fresh_label();
         let else_label = self.fresh_label();
         let merge = self.fresh_label();
+        // `unless` runs its body when the condition is false: the two edges
+        // are swapped.
+        let (then_target, else_target) = if unless {
+            (else_label.clone(), then_label.clone())
+        } else {
+            (then_label.clone(), else_label.clone())
+        };
         self.terminate(Terminator::Br {
             cond,
             then_edge: Edge {
-                target: then_label.clone(),
+                target: then_target,
                 args: Vec::new(),
             },
             else_edge: Edge {
-                target: else_label.clone(),
+                target: else_target,
                 args: Vec::new(),
             },
             loc,
@@ -1521,7 +1790,9 @@ impl<'a> Builder<'a> {
 
         self.start(else_label);
         let else_result = match elifs.split_first() {
-            Some((first, rest)) => self.if_chain(&first.0, &first.1, rest, else_body, span, script),
+            Some((first, rest)) => {
+                self.if_chain(&first.0, &first.1, rest, else_body, span, script, false)
+            }
             None => match else_body {
                 Some(body) => self.stmts(body, script),
                 None => Ok(()),
@@ -1599,6 +1870,95 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// `a if cond else b` (the native entry): the condition decides which arm
+    /// is evaluated, and only that one is; the value is the scalar of the
+    /// common type of the arms, and a box of the union of their two types
+    /// otherwise, as for `and` and `or`.
+    fn if_expr(
+        &mut self,
+        condition: &Expr,
+        then_expr: &Expr,
+        else_expr: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let cond = self.condition(condition, script)?;
+        let at = self.lines.position(span.start);
+        let loc = self.lines.loc(span.start);
+        let cond_local = self.fresh_name(".cond");
+        script.local(&cond_local, at);
+        let then_label = self.fresh_label();
+        let else_label = self.fresh_label();
+        let end = self.fresh_label();
+        self.terminate(Terminator::Br {
+            cond,
+            then_edge: Edge {
+                target: then_label.clone(),
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: else_label.clone(),
+                args: Vec::new(),
+            },
+            loc,
+        });
+        let before = self.env.clone();
+        let mark = script.mark();
+        self.start(then_label);
+        let then_value = self.expr(then_expr, script)?;
+        let next = self.fresh_label();
+        let then_tail = self.take(next);
+        let then_events = script.cut(mark);
+        self.start(else_label);
+        let else_value = self.expr(else_expr, script)?;
+        let next = self.fresh_label();
+        let else_tail = self.take(next);
+        let else_events = script.cut(mark);
+        let unknown = self.unknown.contains(&then_value) || self.unknown.contains(&else_value);
+        let same = !unknown && self.type_of(&then_value) == self.type_of(&else_value);
+        let ty = if same {
+            self.type_of(&then_value)
+        } else if unknown {
+            Type::Dynamic
+        } else {
+            union_of(&[self.type_of(&then_value), self.type_of(&else_value)]).map_err(
+                |mut outside| {
+                    outside.span = span;
+                    outside
+                },
+            )?
+        };
+        let arm = |builder: &mut Self, value: &ValueId, at: Span| {
+            if same {
+                value.clone()
+            } else {
+                builder.boxed_as(value, ty.clone(), at)
+            }
+        };
+        let then_arg = arm(self, &then_value, then_expr.span);
+        let else_arg = arm(self, &else_value, else_expr.span);
+        let value = self.fresh_value("v");
+        self.types.insert(value.clone(), ty.clone());
+        if unknown {
+            self.unknown.insert(value.clone());
+        }
+        let jump = |args| Terminator::Jump {
+            target: end.clone(),
+            args,
+            loc,
+        };
+        self.close(then_tail, jump(vec![then_arg]));
+        self.close(else_tail, jump(vec![else_arg]));
+        self.start(end);
+        self.current.params = vec![Param {
+            name: value.clone(),
+            ty,
+        }];
+        self.env = before;
+        script.branch(&cond_local, then_events, else_events, Vec::new(), at);
+        Ok(value)
+    }
+
     fn binary(
         &mut self,
         op: BinOp,
@@ -1607,8 +1967,13 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Result<ValueId, Outside> {
         let op_ast = op;
-        let op = binary_op(op)
-            .ok_or_else(|| Outside::new(&format!("the operator `{}`", crate::op_name(op)), span))?;
+        let op = match binary_op(op) {
+            Some(op) => Some(op),
+            // The native entry lowers the bitwise operators and the shifts too.
+            None if self.executable() => bitwise_op(op),
+            None => None,
+        }
+        .ok_or_else(|| Outside::new(&format!("the operator `{}`", crate::op_name(op)), span))?;
         // The native entry lowers the integer operators only.
         if self.executable() {
             for operand in [&lhs, &rhs] {
@@ -1751,7 +2116,7 @@ impl<'a> Builder<'a> {
         let value = match print_literal(arg) {
             Some(Op::ConstNone) if self.executable() => {
                 return Err(Outside::new(
-                    "the value `none`, which the native entry does not print",
+                    "the value `none` written as a literal, which the native entry does not translate",
                     arg.span,
                 ));
             }
@@ -1774,6 +2139,57 @@ impl<'a> Builder<'a> {
             ExprKind::Bool(value) if self.executable() => {
                 Ok(self.compute("k", Op::ConstBool(*value), span))
             }
+            // A string literal is a value of the native entry (ABI 3.3): it
+            // is returned, bound, or chosen by a branch.
+            ExprKind::Str(text) if self.executable() => {
+                Ok(self.compute("k", Op::ConstStr(text.clone()), span))
+            }
+            // `not x` is the negation of the truthiness of `x`: `beq` of the
+            // condition and `false` (the verifier gives `bnot` an `int`
+            // operand only, so the negation of a bool is a comparison).
+            ExprKind::UnaryOp {
+                op: UnaryOp::Not,
+                operand,
+            } if self.executable() => {
+                let value = self.expr(operand, script)?;
+                let truth = self.condition_of(value, operand.span)?;
+                let no = self.compute("k", Op::ConstBool(false), span);
+                Ok(self.compute(
+                    "t",
+                    Op::Binary {
+                        op: BinaryOp::BEq,
+                        lhs: truth,
+                        rhs: no,
+                    },
+                    span,
+                ))
+            }
+            ExprKind::UnaryOp {
+                op: UnaryOp::BitNot,
+                operand,
+            } if self.executable() => {
+                let value = self.expr(operand, script)?;
+                let ty = self.type_of(&value);
+                if ty != Type::Int && !self.unknown.contains(&value) {
+                    return Err(Outside::new(
+                        &format!("the operator `~` on {}", describe_type(&ty)),
+                        span,
+                    ));
+                }
+                Ok(self.compute(
+                    "t",
+                    Op::Unary {
+                        op: IrUnaryOp::BNot,
+                        operand: value,
+                    },
+                    span,
+                ))
+            }
+            ExprKind::IfExpr {
+                condition,
+                then_expr,
+                else_expr,
+            } if self.executable() => self.if_expr(condition, then_expr, else_expr, span, script),
             ExprKind::Name(name) => self.name(name, span, script),
             ExprKind::UnaryOp {
                 op: UnaryOp::Neg,

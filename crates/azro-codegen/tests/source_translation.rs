@@ -301,3 +301,61 @@ fn a_call_is_written_with_the_result_of_its_callee() {
         assert_eq!(function.result, result, "{name}");
     }
 }
+
+/// The rules of slice R1b, each read on a case of the corpus the native entry
+/// refused before: the translation admits the construct, the verifier admits
+/// the module, and the Typed IR holds the instruction the rule emits.
+#[test]
+fn the_rules_of_slice_r1b_translate_and_verify() {
+    for (case, instruction) in [
+        ("logic_and_or_not", "beq"),
+        ("logic_values", "truthy"),
+        ("syntax_bitwise_operators", "ishl"),
+        ("syntax_unless", "br"),
+        ("syntax_until", "br"),
+        ("syntax_repeat", "ilt"),
+        ("syntax_conditional_expression", "const.str"),
+        ("if_elif_else", "const.str"),
+        ("fn_return", "call @early"),
+    ] {
+        let module = common::source::translated(case)
+            .unwrap_or_else(|diagnostics| panic!("{case}: {diagnostics:?}"));
+        azro_ir::verify::verify_module(&module).unwrap_or_else(|report| panic!("{case}: {report}"));
+        let text = azro_ir::printer::print_module(&module);
+        assert!(
+            text.contains(instruction),
+            "{case} has no `{instruction}`:\n{text}"
+        );
+    }
+}
+
+/// `not x` is the negation of the truthiness of `x`: a comparison of the
+/// condition with `false` (`beq`), never `bne`, which gives the condition
+/// back. The first native run of `logic_and_or_not` printed `not true` as
+/// `true` for that reason; the row is read here, where LLVM is not needed.
+#[test]
+fn not_is_a_comparison_of_the_condition_with_false() {
+    for case in ["logic_and_or_not", "logic_values"] {
+        let module = common::source::translated(case)
+            .unwrap_or_else(|diagnostics| panic!("{case}: {diagnostics:?}"));
+        let text = azro_ir::printer::print_module(&module);
+        let rows: Vec<&str> = text.lines().map(str::trim).collect();
+        let mut negations = 0;
+        for pair in rows.windows(2) {
+            let Some((_, operands)) = pair[1].split_once(" = beq ") else {
+                continue;
+            };
+            negations += 1;
+            let (_, rhs) = operands
+                .split_once(", ")
+                .expect("the two operands of the comparison");
+            let rhs = rhs.split(' ').next().expect("the right operand");
+            assert!(
+                pair[0].starts_with(&format!("{rhs} = const.bool false")),
+                "the comparison of `not` is with `false`, written before it:\n{text}"
+            );
+        }
+        assert!(negations > 0, "{case} has no `beq`:\n{text}");
+        assert!(!text.contains(" = bne "), "`not` is not `bne`:\n{text}");
+    }
+}

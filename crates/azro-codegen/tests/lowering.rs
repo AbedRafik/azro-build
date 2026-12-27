@@ -791,17 +791,39 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
     let _guard = lock();
     let options = options("refused", Optimization::None);
 
-    // A constant outside the slice: the null constant, the second
-    // instruction of the block (`const.float` lowers: see
-    // `a_float_constant_is_a_double_boxed_with_its_bit_pattern_and_printed`).
+    // A shift whose count is not a constant in `0..=63`: its error edge
+    // goes through R12, which the runtime does not implement (a constant
+    // count lowers: see `the_shifts_the_null_value_and_a_str_result_lower`).
     let mut f = FnBuilder::new("module", &[], Type::None);
-    f.cint(1);
-    f.cnone();
+    let one = f.cint(1);
+    let count = f.cint(64);
+    f.binary(BinaryOp::IShl, &one, &count);
+    f.ret(None);
+    let CodegenError::Lowering(LoweringError::Unsupported {
+        position,
+        instruction,
+        reason,
+    }) = refused(&module("m", vec![f.finish()]), &options)
+    else {
+        panic!("a shift of 64 must be refused by the lowering");
+    };
+    assert_eq!(
+        position, "@module/entry/2",
+        "the shift is the third instruction"
+    );
+    assert_eq!(instruction, "ishl on int and int");
+    assert!(reason.contains("0..=63"), "{reason}");
+
+    // A negative count reads as a large unsigned value: refused as well.
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let one = f.cint(1);
+    let count = f.cint(-1);
+    f.binary(BinaryOp::IShr, &one, &count);
     f.ret(None);
     assert_refused(
         refused(&module("m", vec![f.finish()]), &options),
-        "const.none",
-        "@module/entry/1",
+        "ishr on int and int",
+        "@module/entry/2",
     );
 
     // A float is lowered as a constant, boxed and printed; its truthiness
@@ -857,19 +879,6 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
         "{report}"
     );
 
-    // A row of the mapping that waits for its runtime service: `ishl` (its
-    // error edge goes through R12).
-    let mut f = FnBuilder::new("module", &[], Type::None);
-    let one = f.cint(1);
-    let two = f.cint(2);
-    f.binary(BinaryOp::IShl, &one, &two);
-    f.ret(None);
-    assert_refused(
-        refused(&module("m", vec![f.finish()]), &options),
-        "ishl",
-        "@module/entry/2",
-    );
-
     // A parameter of a type outside the slice: the position is the function
     // (a `float` parameter is a `double`: see
     // `a_float_crosses_the_boundaries_as_a_double`).
@@ -893,10 +902,10 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
     assert_refused(refused(&slotted, &options), "module-level slot", "@$x");
 }
 
-/// A `str` stays inside the expression which prints it (ABI 3.2): the
-/// verifier admits these three modules and the lowering refuses each one.
+/// The truthiness of a `str` stays outside the slice (a `str` crosses a
+/// boundary as its box: see `the_shifts_the_null_value_and_a_str_result_lower`).
 #[test]
-fn a_str_is_refused_outside_the_printed_expression() {
+fn the_truthiness_of_a_str_is_refused() {
     let _guard = lock();
     let options = options("refused-str", Optimization::None);
 
@@ -909,25 +918,6 @@ fn a_str_is_refused_outside_the_printed_expression() {
         refused(&module("m", vec![f.finish()]), &options),
         "truthy",
         "@module/entry/1",
-    );
-
-    // A str parameter: the position is the function.
-    let mut g = FnBuilder::new("f", &[("s", Type::Str)], Type::None);
-    g.ret(None);
-    assert_refused(
-        refused(&module("m", vec![g.finish()]), &options),
-        "parameter %s of type str",
-        "@f",
-    );
-
-    // A str result, returned by the function.
-    let mut g = FnBuilder::new("f", &[], Type::Str);
-    let text = g.cstr("x");
-    g.ret(Some(&text));
-    assert_refused(
-        refused(&module("m", vec![g.finish()]), &options),
-        "result type str",
-        "@f",
     );
 }
 
@@ -995,4 +985,58 @@ fn the_backend_emits_the_abi_numbers() {
     assert_eq!(abi::kind_code(azro_ir::Kind::Int), 1);
     assert_eq!(abi::kind_code(azro_ir::Kind::Bool), 3);
     assert_eq!(abi::AZ_OK, 0);
+}
+
+/// The rows of slice R1b: a shift of a constant count folds like the other
+/// integer operations (`shl` to the left, `ashr` to the right); the null
+/// value is the box `AZVK_NONE`; a `str` result crosses the function
+/// boundary as the box `AZVK_STR_STATIC` (ABI 3.3).
+#[test]
+fn the_shifts_the_null_value_and_a_str_result_lower() {
+    let _guard = lock();
+    let mut g = FnBuilder::new("f", &[], Type::Str);
+    let text = g.cstr("x");
+    g.ret(Some(&text));
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let one = f.cint(1);
+    let four = f.cint(4);
+    let shifted = f.binary(BinaryOp::IShl, &one, &four);
+    f.print_int(&shifted);
+    let negative = f.cint(-16);
+    let two = f.cint(2);
+    let shifted = f.binary(BinaryOp::IShr, &negative, &two);
+    f.print_int(&shifted);
+    let none = f.cnone();
+    let boxed = f.boxed(&none, Type::Dynamic);
+    f.print(&boxed);
+    let text = f.call("f", &[], Type::Str);
+    f.print_str(&text);
+    f.ret(None);
+    let text = text_of(&module("m", vec![g.finish(), f.finish()]));
+    let f_name = abi::mangle_function("m", "f");
+    for (what, expected) in [
+        ("1 << 4 folds to 16", "store %azro.value { i64 1, i64 16 }"),
+        (
+            "-16 >> 2 folds to -4",
+            "store %azro.value { i64 1, i64 -4 }",
+        ),
+        (
+            "the null value is the box of kind 5",
+            "store %azro.value { i64 5, i64 0 }",
+        ),
+        (
+            "a str result is a box",
+            &format!("call %azro.value @{f_name}(ptr %0)"),
+        ),
+        (
+            "a str function returns a box",
+            &format!("define internal %azro.value @{f_name}(ptr %0) {{"),
+        ),
+    ] {
+        assert!(text.contains(expected), "{what}:\n{text}");
+    }
+    assert!(
+        !text.contains("undef") && !text.contains("poison"),
+        "no undefined value:\n{text}"
+    );
 }

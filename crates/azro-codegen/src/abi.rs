@@ -33,13 +33,17 @@ pub const THREAD_PENDING_ERROR: u32 = 0;
 pub const THREAD_CALL_DEPTH: u32 = 2;
 pub const THREAD_MAX_CALL_DEPTH: u32 = 3;
 
-/// The slice-0 subset this backend lowers, as a sentence for diagnostics.
+/// The subset this backend lowers, as a sentence for diagnostics.
 pub const SLICE_SUBSET: &str = "int and bool constants and bindings, a float constant as a double \
      (boxed and printed, also passed to and returned by a function), boxing into a box, \
-     a str constant boxed and printed inside one expression, print, \
-     wrapping int + - * & | ^ ~, int // and % with their errors, int and bool comparisons, \
-     truthiness of int and bool, calls and returns of static int/float/bool/none functions, \
-     jump, br and the error return";
+     a str constant as its box, printed inside one expression or crossing a block edge or a \
+     function boundary (a block parameter, a parameter, an argument or a returned value), \
+     the null value as its box, print, wrapping int + - * & | ^ ~, the shifts << and >> of a \
+     constant count in 0..=63, int // and % with their errors, int and bool comparisons, \
+     truthiness of int and bool, not of a bool, calls and returns of static \
+     int/float/bool/str/none functions, if, unless and the conditional expression, while, \
+     until and repeat with break and continue (the branches and the loops lower as the \
+     existing br and jump shapes), jump, br and the error return";
 
 /// The prefix of the name of the private constant holding the bytes of a
 /// string literal: `@azro.str.<n>`, numbered from 1 in the module, one per
@@ -153,5 +157,30 @@ mod tests {
         assert_eq!(mangle_function("arith", "add"), "azro_fn_5_arith_3_add");
         assert_ne!(mangle_function("a", "b_c"), mangle_function("a_b", "c"));
         assert_ne!(mangle_function("a_5f", "b"), mangle_function("a", "5f_b"));
+    }
+
+    /// The sentence names every row the backend lowers: the ones of the first
+    /// slices and the ones the native entry added (a `str` that crosses an
+    /// edge or a boundary, the null value, `not`, the shifts, the three loop
+    /// forms), so that a diagnostic which quotes it does not understate
+    /// what compiles.
+    #[test]
+    fn the_subset_names_the_rows_the_backend_lowers() {
+        for row in [
+            "int // and % with their errors",
+            "a float constant as a double",
+            "crossing a block edge or a function boundary",
+            "the null value as its box",
+            "constant count in 0..=63",
+            "not of a bool",
+            "int/float/bool/str/none functions",
+            "unless",
+            "until and repeat with break and continue",
+        ] {
+            assert!(
+                SLICE_SUBSET.contains(row),
+                "the subset does not name {row:?}"
+            );
+        }
     }
 }

@@ -126,11 +126,26 @@ case!(
     "while_break_continue"
 );
 case!(while_loop_compiles_from_source, "while_loop");
+case!(fn_return_compiles_from_source, "fn_return");
+case!(if_elif_else_compiles_from_source, "if_elif_else");
+case!(
+    syntax_conditional_expression_compiles_from_source,
+    "syntax_conditional_expression"
+);
+case!(logic_and_or_not_compiles_from_source, "logic_and_or_not");
+case!(logic_values_compiles_from_source, "logic_values");
+case!(
+    syntax_bitwise_operators_compiles_from_source,
+    "syntax_bitwise_operators"
+);
+case!(syntax_unless_compiles_from_source, "syntax_unless");
+case!(syntax_until_compiles_from_source, "syntax_until");
+case!(syntax_repeat_compiles_from_source, "syntax_repeat");
 
 /// The list of [`ACCEPTED`] is the complement of the refused cases.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 22);
+    assert_eq!(ACCEPTED.len(), 31);
 }
 
 macro_rules! refused {
@@ -149,8 +164,7 @@ refused!(
     "fn_call_undefined",
     "which is not a function of the file"
 );
-refused!(a_string_returned_is_refused, "fn_return", "a string");
-refused!(a_type_error_is_refused, "int_add_type_error", "a string");
+refused!(a_type_error_is_refused, "int_add_type_error", "on a `str`");
 refused!(
     a_name_that_is_no_literal_is_refused,
     "int_hex_prefix_is_not_a_literal",
@@ -161,21 +175,11 @@ refused!(
     "int_true_division",
     "the operator `/`"
 );
-refused!(
-    the_operator_not_is_refused,
-    "logic_and_or_not",
-    "the operator `not`"
-);
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
 refused!(
     the_true_division_assignment_is_refused,
     "syntax_augmented_assignment",
     "the operator `/`"
-);
-refused!(
-    a_bitwise_operator_is_refused,
-    "syntax_bitwise_operators",
-    "the operator `"
 );
 refused!(a_class_is_refused, "syntax_class", "a class");
 refused!(an_import_is_refused, "syntax_import", "an import");
@@ -191,9 +195,6 @@ refused!(
     "syntax_power",
     "the operator `**`"
 );
-refused!(a_repeat_loop_is_refused, "syntax_repeat", "`repeat`");
-refused!(an_unless_is_refused, "syntax_unless", "`unless`");
-refused!(an_until_loop_is_refused, "syntax_until", "`until`");
 
 #[test]
 fn a_for_loop_outside_the_file_fragment_is_refused() {

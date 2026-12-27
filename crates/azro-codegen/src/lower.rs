@@ -32,8 +32,16 @@
 //! the value is the borrowed pair (address, byte length); `box` makes it the
 //! box `AZVK_STR_STATIC` of 3.3, which R3 prints with a line. No handle, no
 //! root and no barrier: generated code reads the bytes of the constant only
-//! (M7), and nothing is allocated. The pair stays inside the expression that
-//! holds it: a `str` parameter, result or block parameter is refused.
+//! (M7), and nothing is allocated. Where a `str` crosses a block edge or a
+//! function boundary (a parameter, a result, a block parameter, an argument
+//! or a returned value) it takes that box (ABI 3.1, 3.3); the pair stays
+//! inside the expression that holds it. The null value is the box
+//! `AZVK_NONE`, which R3 prints as `null`: the constant, and the result of a
+//! call of a function that returns nothing. `ishl` and `ishr` lower when the
+//! count is a constant in `0..=63` (the interpreter's shift: wrapping to the
+//! left, arithmetic to the right); another count raises a value error whose
+//! detail R12 composes, which the runtime of this slice does not implement,
+//! and is refused.
 //!
 //! A float constant (AZ-0065) is an LLVM `double` constant (ABI 3.1: `float`
 //! is `f64`, copied by value, also as a parameter, a result and a block
@@ -80,15 +88,19 @@ fn unsupported(
 /// The reason a type is outside the slice.
 fn type_reason(ty: &Type) -> Option<&'static str> {
     match ty {
-        Type::Int | Type::Bool | Type::None | Type::Float | Type::Dynamic | Type::Union(_) => None,
-        Type::Str => Some("a str parameter, result or block parameter is outside the slice"),
+        Type::Int
+        | Type::Bool
+        | Type::None
+        | Type::Float
+        | Type::Str
+        | Type::Dynamic
+        | Type::Union(_) => None,
         Type::Function => Some("function values are outside the slice"),
     }
 }
 
-/// Why a lowered `str` does not leave the expression that holds it.
-const STR_CROSSING: &str =
-    "a str value crosses no block edge and no function boundary in this slice";
+/// Why a shift of another count than a constant in `0..=63` is refused.
+const SHIFT_COUNT: &str = "a shift whose count is not a constant in 0..=63: its error edge goes through R12, which the runtime does not implement";
 
 /// The one-line textual form of an instruction, without its location, for
 /// diagnostics.
@@ -126,17 +138,6 @@ enum Val<'ctx> {
 }
 
 impl<'ctx> Val<'ctx> {
-    /// The value on an edge to a block; `None` for a `str`, which no edge of
-    /// this slice carries ([`STR_CROSSING`]).
-    fn basic(self) -> Option<BasicValueEnum<'ctx>> {
-        match self {
-            Self::Int(value) | Self::Bool(value) => Some(BasicValueEnum::IntValue(value)),
-            Self::Float(value) => Some(BasicValueEnum::FloatValue(value)),
-            Self::Box(value) => Some(BasicValueEnum::StructValue(value)),
-            Self::Str { .. } => None,
-        }
-    }
-
     /// The IR type of the lowered value when its definition says nothing.
     fn own_type(self) -> Type {
         match self {
@@ -148,23 +149,16 @@ impl<'ctx> Val<'ctx> {
         }
     }
 
-    /// The value at a function boundary: a `bool` becomes one byte and a
-    /// `float` stays a `double` (ABI 4.1); `None` for a `str`, which no
-    /// boundary of this slice carries ([`STR_CROSSING`]).
-    fn boundary(
-        self,
-        abi: &Abi<'ctx>,
-        builder: &Builder<'ctx>,
-    ) -> Result<Option<BasicValueEnum<'ctx>>, BuilderError> {
-        Ok(match self {
-            Self::Bool(value) => Some(BasicValueEnum::IntValue(
-                builder.build_int_z_extend(value, abi.i8, "")?,
-            )),
-            Self::Int(value) => Some(BasicValueEnum::IntValue(value)),
-            Self::Float(value) => Some(BasicValueEnum::FloatValue(value)),
-            Self::Box(value) => Some(BasicValueEnum::StructValue(value)),
-            Self::Str { .. } => None,
-        })
+    /// The value as LLVM carries it; a `str` crosses as its box, which
+    /// [`FunctionLowerer::edge_value`] and [`FunctionLowerer::boundary_value`]
+    /// build where it crosses (ABI 3.3).
+    fn basic(self) -> BasicValueEnum<'ctx> {
+        match self {
+            Self::Int(value) | Self::Bool(value) => BasicValueEnum::IntValue(value),
+            Self::Float(value) => BasicValueEnum::FloatValue(value),
+            Self::Box(value) => BasicValueEnum::StructValue(value),
+            Self::Str { .. } => unreachable!("a str crosses as its box"),
+        }
     }
 }
 
@@ -285,7 +279,7 @@ impl<'ctx> Abi<'ctx> {
             Type::Int => Ok(Some(self.i64.into())),
             Type::Bool => Ok(Some(self.i1.into())),
             Type::Float => Ok(Some(self.f64.into())),
-            Type::Dynamic | Type::Union(_) => Ok(Some(self.value.into())),
+            Type::Dynamic | Type::Union(_) | Type::Str => Ok(Some(self.value.into())),
             Type::None => Ok(None),
             other => Err(type_reason(other).expect("a type outside the slice has a reason")),
         }
@@ -663,7 +657,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Type::Bool => Some(BasicValueEnum::IntValue(self.abi.i8.const_zero())),
             // ABI 4.1: the zero of a float result is `0.0`.
             Type::Float => Some(BasicValueEnum::FloatValue(self.abi.f64.const_zero())),
-            Type::Dynamic | Type::Union(_) => {
+            Type::Dynamic | Type::Union(_) | Type::Str => {
                 Some(BasicValueEnum::StructValue(self.abi.value.const_zero()))
             }
             _ => unreachable!("a function of another type was refused before"),
@@ -863,6 +857,50 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(())
     }
 
+    /// The null value: the box `AZVK_NONE` of 3.3, which R3 prints as `null`.
+    fn none_box(&self) -> StructValue<'ctx> {
+        self.abi.value.const_named_struct(&[
+            self.abi
+                .i64
+                .const_int(abi::kind_code(Kind::None), false)
+                .into(),
+            self.abi.i64.const_zero().into(),
+        ])
+    }
+
+    /// The value an edge carries to a block parameter: a `str` takes its box
+    /// `AZVK_STR_STATIC` where it crosses (ABI 3.3).
+    fn edge_value(
+        &mut self,
+        value: Val<'ctx>,
+        position: &str,
+    ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
+        match value {
+            Val::Str { .. } => Ok(BasicValueEnum::StructValue(
+                self.box_value(value, position)?,
+            )),
+            other => Ok(other.basic()),
+        }
+    }
+
+    /// The value at a function boundary (ABI 4.1): a `bool` is one byte, a
+    /// `float` a `double` and a `str` its box.
+    fn boundary_value(
+        &mut self,
+        value: Val<'ctx>,
+        position: &str,
+    ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
+        match value {
+            Val::Str { .. } => self.edge_value(value, position),
+            Val::Bool(byte) => Ok(BasicValueEnum::IntValue(
+                self.builder
+                    .build_int_z_extend(byte, self.abi.i8, "")
+                    .map_err(|error| self.llvm(position, error))?,
+            )),
+            other => Ok(other.basic()),
+        }
+    }
+
     /// The parameters of the function, bound in `body` before the first IR
     /// instruction; a `bool` parameter arrives as one byte (4.1).
     fn lower_parameters(&mut self) -> Result<(), LoweringError> {
@@ -880,9 +918,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 ),
                 (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
                 (Type::Float, BasicValueEnum::FloatValue(float)) => Val::Float(float),
-                (Type::Dynamic | Type::Union(_), BasicValueEnum::StructValue(struct_)) => {
-                    Val::Box(struct_)
-                }
+                (
+                    Type::Dynamic | Type::Union(_) | Type::Str,
+                    BasicValueEnum::StructValue(struct_),
+                ) => Val::Box(struct_),
                 _ => unreachable!("a parameter has the type of its declaration"),
             };
             self.define(&param.name, param.ty.clone(), lowered);
@@ -893,7 +932,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// Adds to the `phi` nodes of the target the arguments an edge passes;
     /// `predecessor` is the LLVM block holding the edge's terminator.
     fn add_incoming(
-        &self,
+        &mut self,
         target: &Label,
         args: &[ValueId],
         predecessor: BasicBlock<'ctx>,
@@ -922,15 +961,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 ),
             ));
         }
-        for (phi, arg) in phis.iter().zip(args) {
-            let Some(value) = self.value(arg)?.basic() else {
-                return Err(unsupported(
-                    position,
-                    format!("argument {arg} of the edge to {}", target.as_str()),
-                    STR_CROSSING,
-                ));
-            };
-            phi.add_incoming(&[(&value, predecessor)]);
+        for (index, arg) in args.iter().enumerate() {
+            let value = self.edge_value(self.value(arg)?, position)?;
+            self.phis[target.as_str()][index].add_incoming(&[(&value, predecessor)]);
         }
         Ok(())
     }
@@ -947,9 +980,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 (Type::Bool, BasicValueEnum::IntValue(int)) => Val::Bool(int),
                 (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
                 (Type::Float, BasicValueEnum::FloatValue(float)) => Val::Float(float),
-                (Type::Dynamic | Type::Union(_), BasicValueEnum::StructValue(struct_)) => {
-                    Val::Box(struct_)
-                }
+                (
+                    Type::Dynamic | Type::Union(_) | Type::Str,
+                    BasicValueEnum::StructValue(struct_),
+                ) => Val::Box(struct_),
                 _ => unreachable!("a phi has the type of its parameter"),
             };
             self.define(&param.name, param.ty.clone(), lowered);
@@ -1116,16 +1150,23 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             // ABI 3.1: the constant is the `double` of the same value; LLVM
             // keeps its bits, also for a NaN or an infinity.
             Op::ConstFloat(number) => define(self, Val::Float(self.abi.f64.const_float(*number))),
+            // The null value is the box `AZVK_NONE` (3.3), which R3 prints
+            // as `null`.
             Op::ConstNone => {
-                return Err(unsupported(
-                    position,
-                    instruction_text(instruction),
-                    "this constant is outside the slice",
-                ));
+                if let Some(id) = result {
+                    self.define(id, Type::None, Val::Box(self.none_box()));
+                }
             }
             Op::Box { operand } => {
                 let value = self.value(operand)?;
-                let boxed = self.box_value(value, position)?;
+                // A `str` that crossed a boundary and the null value are
+                // their box already (ABI 3.3).
+                let boxed = match value {
+                    Val::Box(already) if matches!(self.ty(operand)?, Type::Str | Type::None) => {
+                        already
+                    }
+                    other => self.box_value(other, position)?,
+                };
                 define(self, Val::Box(boxed));
             }
             Op::KindTest { .. }
@@ -1284,6 +1325,37 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     (BinaryOp::IMod, Val::Int(l), Val::Int(r)) => {
                         self.integer_service(self.abi.rem, l, r, &name, position)?
                     }
+                    // The shifts of the interpreter: wrapping to the left,
+                    // arithmetic to the right. A count outside `0..=63`
+                    // raises a value error whose detail R12 composes; the
+                    // runtime of this slice does not implement it, so the
+                    // count is decided here and must be a constant.
+                    (op @ (BinaryOp::IShl | BinaryOp::IShr), Val::Int(l), Val::Int(r)) => {
+                        // A negative count reads as a large unsigned value.
+                        match r.get_zero_extended_constant() {
+                            Some(count) if count <= 63 => {}
+                            _ => {
+                                return Err(unsupported(
+                                    position,
+                                    format!("{op} on {} and {}", self.ty(lhs)?, self.ty(rhs)?),
+                                    SHIFT_COUNT,
+                                ));
+                            }
+                        }
+                        if matches!(op, BinaryOp::IShl) {
+                            Val::Int(
+                                self.builder
+                                    .build_left_shift(l, r, &name)
+                                    .map_err(|error| self.llvm(position, error))?,
+                            )
+                        } else {
+                            Val::Int(
+                                self.builder
+                                    .build_right_shift(l, r, true, &name)
+                                    .map_err(|error| self.llvm(position, error))?,
+                            )
+                        }
+                    }
                     (op, _, _) => {
                         return Err(unsupported(
                             position,
@@ -1304,17 +1376,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
                     vec![self.ctx().into()];
                 for arg in args {
-                    let Some(value) = self
-                        .value(arg)?
-                        .boundary(self.abi, self.builder)
-                        .map_err(|error| self.llvm(position, error))?
-                    else {
-                        return Err(unsupported(
-                            position,
-                            format!("argument {arg} of the call"),
-                            STR_CROSSING,
-                        ));
-                    };
+                    let value = self.boundary_value(self.value(arg)?, position)?;
                     arguments.push(value.into());
                 }
                 let call = self
@@ -1328,7 +1390,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .clone()
                     .expect("call writes its result type; R1");
                 let lowered = match (callee_result, call.try_as_basic_value()) {
-                    (Type::None, ValueKind::Instruction(_)) => None,
+                    // A function that returns nothing gives the null value.
+                    (Type::None, ValueKind::Instruction(_)) => Some(Val::Box(self.none_box())),
                     (Type::Int, ValueKind::Basic(BasicValueEnum::IntValue(int))) => {
                         Some(Val::Int(int))
                     }
@@ -1347,8 +1410,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                                 .map_err(|error| self.llvm(position, error))?,
                         ))
                     }
+                    // A `str` result arrives as its box (ABI 3.3).
                     (
-                        Type::Dynamic | Type::Union(_),
+                        Type::Dynamic | Type::Union(_) | Type::Str,
                         ValueKind::Basic(BasicValueEnum::StructValue(struct_)),
                     ) => Some(Val::Box(struct_)),
                     _ => unreachable!("a call returns the type of its declaration"),
@@ -1437,13 +1501,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Terminator::Ret {
                 value: Some(value), ..
             } => {
-                let Some(returned) = self
-                    .value(value)?
-                    .boundary(self.abi, self.builder)
-                    .map_err(|error| self.llvm(position, error))?
-                else {
-                    return Err(unsupported(position, format!("ret {value}"), STR_CROSSING));
-                };
+                let returned = self.boundary_value(self.value(value)?, position)?;
                 self.return_value(Some(returned), position)?;
             }
             Terminator::Ret { value: None, .. } => self.return_value(None, position)?,

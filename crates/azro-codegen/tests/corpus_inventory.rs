@@ -23,6 +23,47 @@ use std::path::{Path, PathBuf};
 
 use common::{corpus_dir, fixtures};
 
+/// The cases of L0 the native entry compiles from source (slice R1b) and the
+/// driver does not run yet: each waits for its hand-built fixture.
+pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
+    (
+        "fn_return",
+        "accepted from source by the native entry (slice R1b): a str crosses a block edge or a function boundary as its box; the driver waits for a hand-built fixture",
+    ),
+    (
+        "if_elif_else",
+        "accepted from source by the native entry (slice R1b): a str crosses a block edge or a function boundary as its box; the driver waits for a hand-built fixture",
+    ),
+    (
+        "syntax_conditional_expression",
+        "accepted from source by the native entry (slice R1b): a str crosses a block edge as its box; the driver waits for a hand-built fixture",
+    ),
+    (
+        "logic_and_or_not",
+        "accepted from source by the native entry (slice R1b): `not` is `beq` of the truthiness and `false`; the driver waits for a hand-built fixture",
+    ),
+    (
+        "logic_values",
+        "accepted from source by the native entry (slice R1b): `not` is `beq` of the truthiness and `false`; the driver waits for a hand-built fixture",
+    ),
+    (
+        "syntax_bitwise_operators",
+        "accepted from source by the native entry (slice R1b): `&`, `|`, `^`, `~` and a shift of a constant count lower; the driver waits for a hand-built fixture",
+    ),
+    (
+        "syntax_unless",
+        "accepted from source by the native entry (slice R1b): `unless` translates to the `if` shape; the driver waits for a hand-built fixture",
+    ),
+    (
+        "syntax_until",
+        "accepted from source by the native entry (slice R1b): `until` translates to the `while` shape with the edges of its header swapped; the driver waits for a hand-built fixture",
+    ),
+    (
+        "syntax_repeat",
+        "accepted from source by the native entry (slice R1b): `repeat` translates to the `while` shape over a counter; the driver waits for a hand-built fixture",
+    ),
+];
+
 const STRINGS: &str = "string values outside one printed literal: `const.str` is lowered boxed and printed inside one expression; a str bound, returned, passed, looped on or printed through the `call @print` of the frontend is outside the slice";
 const FLOATS: &str = "the float arithmetic, the conversions and the comparisons of a float are outside the slice (`const.float` is lowered as a double, boxed and printed: see `print_value_kinds`; `float_literals` only prints constants and waits for a fixture)";
 const LISTS: &str = "a list literal and the operations on lists are outside the slice";
@@ -50,8 +91,6 @@ const REFUSED_L0: &[(&str, &str)] = &[
         "fn_call_undefined",
         "calls a function that is never defined: no well-typed module",
     ),
-    ("fn_return", STRINGS),
-    ("if_elif_else", STRINGS),
     ("int_add_type_error", TYPE_ERROR),
     (
         "int_hex_prefix_is_not_a_literal",
@@ -78,14 +117,6 @@ const REFUSED_L0: &[(&str, &str)] = &[
         "`/` is the true division, a float operation outside the slice",
     ),
     (
-        "logic_and_or_not",
-        "`not` of a bool is `bnot` on a bool: the unary rules lower `ineg` and `bnot` on ints only",
-    ),
-    (
-        "logic_values",
-        "`and` and `or` on ints return one of their operands and `not` on an int yields a bool: only the bitwise `band` and `bor` on ints and `truthy` are lowered",
-    ),
-    (
         "syntax_async_await",
         "`async` and `await` are outside the slice",
     ),
@@ -93,13 +124,8 @@ const REFUSED_L0: &[(&str, &str)] = &[
         "syntax_augmented_assignment",
         "`/=` is the true division, a float operation outside the slice",
     ),
-    (
-        "syntax_bitwise_operators",
-        "the shifts `<<` and `>>` (`ishl`, `ishr`) are outside the slice; the four other operators of this case are lowered",
-    ),
     ("syntax_class", CLASSES),
     ("syntax_closure", FUNCTIONS_AS_VALUES),
-    ("syntax_conditional_expression", STRINGS),
     ("syntax_first_class_functions", FUNCTIONS_AS_VALUES),
     (
         "syntax_fn_default_and_named_arguments",
@@ -133,10 +159,7 @@ const REFUSED_L0: &[(&str, &str)] = &[
         "`import`, a list literal, a lambda and the pipeline: function values and lists, outside the slice",
     ),
     ("syntax_power", "`**` is `ipow`, outside the slice"),
-    ("syntax_repeat", STRINGS),
     ("syntax_type_annotations", STRINGS),
-    ("syntax_unless", STRINGS),
-    ("syntax_until", STRINGS),
 ];
 
 /// The L1 cases the driver refuses, with the reason.
@@ -255,17 +278,26 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
     let accepted: BTreeSet<&str> = fixtures().iter().map(|(name, _)| *name).collect();
     let refused_l0 = names(REFUSED_L0);
     let refused_l1 = names(REFUSED_L1);
+    let source_only = names(SOURCE_ONLY_L0);
     let accepted_cases = accepted.iter().filter(|name| l0.contains(**name)).count();
     assert_eq!(
-        refused_l0.len(),
+        refused_l0.len() + source_only.len(),
         l0.len() - accepted_cases,
-        "L0: every case without a fixture is refused"
+        "L0: every case without a fixture is refused or accepted from source"
     );
     assert_eq!(refused_l1.len(), l1.len(), "L1: every case is refused");
 
     for (name, _) in REFUSED_L0 {
         assert!(l0.contains(*name), "{name} is not a case of L0");
         assert!(!accepted.contains(*name), "{name} has a fixture");
+    }
+    for (name, _) in SOURCE_ONLY_L0 {
+        assert!(l0.contains(*name), "{name} is not a case of L0");
+        assert!(!accepted.contains(*name), "{name} has a fixture");
+        assert!(
+            !refused_l0.contains(*name),
+            "{name} is refused and accepted from source"
+        );
     }
     for (name, _) in REFUSED_L1 {
         assert!(l1.contains(*name), "{name} is not a case of L1");
@@ -275,7 +307,8 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
         for case in dir {
             let count = usize::from(accepted.contains(case.as_str()))
                 + usize::from(refused_l0.contains(case.as_str()))
-                + usize::from(refused_l1.contains(case.as_str()));
+                + usize::from(refused_l1.contains(case.as_str()))
+                + usize::from(source_only.contains(case.as_str()));
             assert_eq!(count, 1, "{case} is classified {count} times");
             assert!(
                 !other.contains(case.as_str()),
