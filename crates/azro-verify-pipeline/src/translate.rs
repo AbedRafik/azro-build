@@ -221,7 +221,7 @@ pub fn translate_function(
     translate_in(def, span, params, callees, None, false, lines)
 }
 
-/// Translates `def` for the native entry (card AZ-0137): `callees` lists the
+/// Translates `def` for the native entry (slice R1): `callees` lists the
 /// functions of the file, and `results` the result type of each one,
 /// which every call writes. A `while` loop, `break`, `continue` and `and` and
 /// `or` are translated; a construct outside the subset is refused. While
@@ -952,6 +952,13 @@ impl<'a> Builder<'a> {
         });
         self.start(head.clone());
         self.current.params = head_params.clone();
+        // The header is a new block: each carried name refers to its
+        // parameter of the header, as at the exit, so that the condition and
+        // the body read the values of the current iteration and not the ones
+        // the locals held where the loop starts.
+        for (name, param) in carried.iter().zip(&head_params) {
+            self.env.insert(name.clone(), param.name.clone());
+        }
         let cond = self.condition(condition, script)?;
         self.terminate(Terminator::Br {
             cond,

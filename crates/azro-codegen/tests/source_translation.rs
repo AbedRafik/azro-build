@@ -1,11 +1,14 @@
-//! The translation of the native entry on the corpus, without LLVM (card
-//! AZ-0137): every accepted case translates to a module the verifier of the
-//! Typed IR accepts, and every refused case is refused with its construct
-//! and its position.
+//! The translation of the native entry on the corpus, without LLVM (the
+//! native entry, slice R1): every accepted case translates to a module the
+//! verifier of the Typed IR accepts, and every refused case is refused with
+//! its construct and its position.
 
 mod common;
 
+use std::collections::HashSet;
+
 use azro_ir::verify::verify_module;
+use azro_ir::{BinaryOp, Block, Function, Label, Op, Terminator, ValueId};
 
 use common::source::{self, ACCEPTED, REFUSED};
 
@@ -67,6 +70,206 @@ fn a_while_loop_carries_the_locals_its_body_assigns() {
         .expect("the head of the loop");
     assert_eq!(head.params.len(), 2, "{:?}", head.params);
     assert_eq!(module.functions.len(), 1);
+}
+
+/// The `while` loop of the module body of `case`, on the Typed IR: the
+/// module body, the index of the header (the block with parameters whose
+/// terminator is a `br`) and the index of the body (the block of the `then`
+/// edge of the header).
+struct WhileLoop {
+    function: Function,
+    header: usize,
+    inner: usize,
+}
+
+fn while_loop_of(case: &str) -> WhileLoop {
+    let module = translated(case).unwrap_or_else(|diagnostics| panic!("{case}: {diagnostics:?}"));
+    let function = module
+        .functions
+        .into_iter()
+        .find(|function| function.name.as_str() == "module")
+        .expect("the module body");
+    let header = function
+        .blocks
+        .iter()
+        .position(|block| !block.params.is_empty() && matches!(block.term, Terminator::Br { .. }))
+        .unwrap_or_else(|| panic!("{case}: no header of a `while` loop"));
+    let Terminator::Br { then_edge, .. } = &function.blocks[header].term else {
+        unreachable!("the header ends with a `br`");
+    };
+    let inner = function
+        .blocks
+        .iter()
+        .position(|block| block.label == then_edge.target)
+        .unwrap_or_else(|| panic!("{case}: no body of the `while` loop"));
+    WhileLoop {
+        function,
+        header,
+        inner,
+    }
+}
+
+impl WhileLoop {
+    fn header(&self) -> &Block {
+        &self.function.blocks[self.header]
+    }
+
+    fn inner(&self) -> &Block {
+        &self.function.blocks[self.inner]
+    }
+
+    /// The parameters of the header, which carry the locals the body assigns.
+    fn header_parameters(&self) -> HashSet<&ValueId> {
+        self.header()
+            .params
+            .iter()
+            .map(|param| &param.name)
+            .collect()
+    }
+
+    /// The values the entry block defines with a `const.int`: the ones the
+    /// locals held before the loop.
+    fn entry_constants(&self) -> HashSet<&ValueId> {
+        self.function.blocks[0]
+            .instrs
+            .iter()
+            .filter(|instruction| matches!(instruction.op, Op::ConstInt(_)))
+            .filter_map(|instruction| instruction.result.as_ref())
+            .collect()
+    }
+}
+
+/// The operands of the binary operation that defines `value` in `block`.
+fn operands<'i>(block: &'i Block, value: &ValueId) -> (&'i ValueId, &'i ValueId) {
+    let instruction = block
+        .instrs
+        .iter()
+        .find(|instruction| instruction.result.as_ref() == Some(value))
+        .unwrap_or_else(|| panic!("nothing in {} defines {value}", block.label));
+    let Op::Binary { lhs, rhs, .. } = &instruction.op else {
+        panic!(
+            "{value} is not defined by a binary operation: {:?}",
+            instruction.op
+        );
+    };
+    (lhs, rhs)
+}
+
+/// The edges of the terminator of `block`: the label of each target and the
+/// arguments given to it.
+fn edges(block: &Block) -> Vec<(&Label, &[ValueId])> {
+    match &block.term {
+        Terminator::Jump { target, args, .. } => vec![(target, args)],
+        Terminator::Br {
+            then_edge,
+            else_edge,
+            ..
+        } => vec![
+            (&then_edge.target, &then_edge.args),
+            (&else_edge.target, &else_edge.args),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn the_condition_of_a_while_loop_reads_a_parameter_of_its_header() {
+    // `while i < 5`: the header receives `i` as a parameter, and the
+    // comparison reads it. On the `0` the entry block defined, the condition
+    // would stay true forever and the program would never end.
+    let loopy = while_loop_of("while_loop");
+    let Terminator::Br { cond, .. } = &loopy.header().term else {
+        unreachable!("the header ends with a `br`");
+    };
+    let (lhs, _) = operands(loopy.header(), cond);
+    let parameters = loopy.header_parameters();
+    assert!(
+        parameters.contains(lhs),
+        "the condition reads {lhs}, not one of the parameters of the header {parameters:?}"
+    );
+    assert!(
+        !loopy.entry_constants().contains(lhs),
+        "the condition reads {lhs}, a constant of the entry block"
+    );
+}
+
+#[test]
+fn the_additions_of_the_body_of_a_while_loop_read_a_parameter_of_the_header() {
+    // `total = total + i` and `i = i + 1` (`i += 1` in `while_break_continue`)
+    // read the values of the current iteration. On the constants of the
+    // entry block they would give `0 + 0` and `0 + 1` at every iteration.
+    for case in ["while_loop", "while_break_continue"] {
+        let loopy = while_loop_of(case);
+        let parameters = loopy.header_parameters();
+        let constants = loopy.entry_constants();
+        let additions: Vec<&ValueId> = loopy
+            .inner()
+            .instrs
+            .iter()
+            .filter(|instruction| {
+                matches!(
+                    instruction.op,
+                    Op::Binary {
+                        op: BinaryOp::IAdd,
+                        ..
+                    }
+                )
+            })
+            .filter_map(|instruction| instruction.result.as_ref())
+            .collect();
+        assert!(!additions.is_empty(), "{case}: the body adds");
+        for addition in additions {
+            let (lhs, rhs) = operands(loopy.inner(), addition);
+            assert!(
+                parameters.contains(lhs) || parameters.contains(rhs),
+                "{case}: {addition} adds {lhs} and {rhs}, not a parameter of the header {parameters:?}"
+            );
+            for operand in [lhs, rhs] {
+                assert!(
+                    !constants.contains(operand),
+                    "{case}: {addition} adds {operand}, a constant of the entry block"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_edges_of_a_while_loop_pass_the_values_of_the_current_iteration() {
+    // The end of the body and `continue` edge to the header, `break` to the
+    // exit, which is the `else` edge of the header. Only the edge that
+    // enters the loop, from the entry block, gives the constants the locals
+    // held before it: every other edge to the header or to the exit gives a
+    // parameter of the header or a value computed after it.
+    for case in ["while_loop", "while_break_continue"] {
+        let loopy = while_loop_of(case);
+        let header = loopy.header().label.clone();
+        let exit = match &loopy.header().term {
+            Terminator::Br { else_edge, .. } => else_edge.target.clone(),
+            _ => unreachable!("the header ends with a `br`"),
+        };
+        let constants = loopy.entry_constants();
+        let mut back_edges = 0;
+        for (index, block) in loopy.function.blocks.iter().enumerate() {
+            for (target, args) in edges(block) {
+                if *target != header && *target != exit {
+                    continue;
+                }
+                if index == 0 && *target == header {
+                    continue;
+                }
+                for arg in args {
+                    assert!(
+                        !constants.contains(arg),
+                        "{case}: the edge of {} to {target} gives {arg}, a constant of the entry block",
+                        block.label
+                    );
+                }
+                back_edges += usize::from(*target == header);
+            }
+        }
+        assert!(back_edges >= 1, "{case}: no edge returns to the header");
+    }
 }
 
 #[test]
