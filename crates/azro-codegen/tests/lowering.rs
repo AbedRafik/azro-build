@@ -1040,3 +1040,83 @@ fn the_shifts_the_null_value_and_a_str_result_lower() {
         "no undefined value:\n{text}"
     );
 }
+
+/// Slice R1c: `itrue_div` tests the divisor (`icmp eq` with 0), raises
+/// `AZ_ERR_DIV_BY_ZERO` through R7 on the edge of a zero divisor, then
+/// converts both ints (`sitofp`, the `as f64` of the interpreter) and divides
+/// two doubles: two conversions and one `fdiv` per row, never an `sdiv`.
+#[test]
+fn the_true_division_of_two_ints_converts_both_operands_and_divides_doubles() {
+    let _guard = lock();
+    let text = text_of(&fixture("int_true_division"));
+    assert_eq!(text.matches("sitofp i64 ").count(), 10, "{text}");
+    assert_eq!(text.matches("fdiv double").count(), 5, "{text}");
+    assert_eq!(text.matches("icmp eq i64").count(), 5, "{text}");
+    assert_eq!(
+        text.matches("call i32 @azro_err_raise(ptr %0, i32 1)")
+            .count(),
+        5,
+        "{text}"
+    );
+    assert!(
+        !text.contains("sdiv") && !text.contains("azro_num_floor_div_i64"),
+        "{text}"
+    );
+}
+
+/// `? 1 / 0`: the zero divisor raises `division by zero` through R7 and the
+/// error return follows; the division is on the other edge.
+#[test]
+fn the_true_division_by_zero_raises_division_by_zero_through_r7() {
+    let _guard = lock();
+    let text = text_of(&fixture("int_true_div_by_zero"));
+    assert_eq!(
+        text.matches("call i32 @azro_err_raise(ptr %0, i32 1)")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(text.matches("fdiv double").count(), 1, "{text}");
+}
+
+/// The smallest int divided by -1: both operands are converted before the
+/// division, so the quotient is the double above the range of the ints.
+#[test]
+fn the_smallest_int_divided_by_minus_one_is_converted_before_the_division() {
+    let _guard = lock();
+    let text = text_of(&fixture("int_min_true_div_by_minus_one"));
+    assert_eq!(text.matches("sitofp i64 ").count(), 2, "{text}");
+    assert!(text.contains("fdiv double"), "{text}");
+}
+
+/// `i2f`, `fmod` and `fdiv`: the modulo floors its quotient with the intrinsic
+/// `llvm.floor.f64` and raises `AZ_ERR_MOD_BY_ZERO` (code 3) on a zero
+/// divisor; the float division raises `AZ_ERR_DIV_BY_ZERO` (code 1); the
+/// divisor of a float operation is tested with `fcmp oeq`.
+#[test]
+fn the_float_modulo_floors_its_quotient_and_the_float_division_tests_the_divisor() {
+    let _guard = lock();
+    let text = text_of(&fixture("float_modulo"));
+    assert!(
+        text.contains("declare double @llvm.floor.f64(double)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("call double @llvm.floor.f64(double "),
+        "{text}"
+    );
+    assert_eq!(text.matches("fcmp oeq double").count(), 2, "{text}");
+    assert_eq!(text.matches("sitofp i64 ").count(), 3, "{text}");
+    assert_eq!(
+        text.matches("call i32 @azro_err_raise(ptr %0, i32 3)")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("call i32 @azro_err_raise(ptr %0, i32 1)")
+            .count(),
+        2,
+        "{text}"
+    );
+}

@@ -111,6 +111,15 @@ case!(
 case!(int_mod_by_zero_compiles_from_source, "int_mod_by_zero");
 case!(int_modulo_compiles_from_source, "int_modulo");
 case!(
+    int_min_true_div_by_minus_one_compiles_from_source,
+    "int_min_true_div_by_minus_one"
+);
+case!(
+    int_true_div_by_zero_compiles_from_source,
+    "int_true_div_by_zero"
+);
+case!(int_true_division_compiles_from_source, "int_true_division");
+case!(
     int_negative_values_compiles_from_source,
     "int_negative_values"
 );
@@ -145,7 +154,7 @@ case!(syntax_repeat_compiles_from_source, "syntax_repeat");
 /// The list of [`ACCEPTED`] is the complement of the refused cases.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 31);
+    assert_eq!(ACCEPTED.len(), 34);
 }
 
 macro_rules! refused {
@@ -170,16 +179,11 @@ refused!(
     "int_hex_prefix_is_not_a_literal",
     "which is neither a parameter nor a local"
 );
-refused!(
-    the_true_division_is_refused,
-    "int_true_division",
-    "the operator `/`"
-);
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
 refused!(
-    the_true_division_assignment_is_refused,
+    the_concatenation_of_strings_is_refused,
     "syntax_augmented_assignment",
-    "the operator `/`"
+    "concatenation of strings"
 );
 refused!(a_class_is_refused, "syntax_class", "a class");
 refused!(an_import_is_refused, "syntax_import", "an import");

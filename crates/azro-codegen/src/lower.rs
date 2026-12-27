@@ -48,16 +48,27 @@
 //! argument). `box` makes it the box `AZVK_FLOAT` of 3.3, whose payload is the
 //! bit pattern of the double (`bitcast`), and R3 prints it with the text of
 //! the interpreter: `2.5`, and one fraction digit for a whole float (`4.0`).
-//! The float text is produced by the runtime only. The float arithmetic, the
-//! float comparisons and the truthiness of a float are outside the slice.
+//! The float text is produced by the runtime only.
+//!
+//! The true division (slice R1c): `itrue_div` on two `i64` tests the divisor
+//! (`icmp eq` with 0), and a zero divisor takes an edge of its own where the
+//! lowering raises `AZ_ERR_DIV_BY_ZERO` through R7 and makes the error
+//! return; otherwise both operands are converted with `sitofp` (the `as f64`
+//! of the interpreter) and divided with `fdiv`. `i2f` is that `sitofp`. `fdiv`
+//! on two doubles tests the divisor with `fcmp oeq` with zero (which a
+//! negative zero satisfies and a NaN does not, as `== 0.0` in the interpreter)
+//! and raises the same code. `fmod` raises `AZ_ERR_MOD_BY_ZERO` the same way,
+//! then computes `a - b * floor(a / b)` with the intrinsic `llvm.floor.f64`,
+//! the modulo of the interpreter (never the IEEE `frem`, whose remainder is
+//! truncated). The other float arithmetic, the float comparisons and the
+//! truthiness of a float are outside the slice.
 
 use std::collections::{HashMap, HashSet};
 
 use azro_ir::{
-    BinaryOp, Block, Function, Instruction, Kind, Label, Module as IrModule, Op, Terminator, Type,
-    UnaryOp, ValueId,
+    BinaryOp, Block, ErrorCode, Function, Instruction, Kind, Label, Module as IrModule, Op,
+    Terminator, Type, UnaryOp, ValueId,
 };
-use inkwell::IntPredicate;
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::{Builder, BuilderError};
 use inkwell::context::Context;
@@ -69,6 +80,7 @@ use inkwell::values::{
     AggregateValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FloatValue, FunctionValue,
     InstructionValue, IntValue, PhiValue, PointerValue, StructValue, ValueKind,
 };
+use inkwell::{FloatPredicate, IntPredicate};
 
 use crate::LoweringError;
 use crate::abi;
@@ -177,6 +189,8 @@ struct Abi<'ctx> {
     floor_div: FunctionValue<'ctx>,
     rem: FunctionValue<'ctx>,
     raise: FunctionValue<'ctx>,
+    /// The intrinsic `llvm.floor.f64`, for `fmod`.
+    floor: FunctionValue<'ctx>,
 }
 
 impl<'ctx> Abi<'ctx> {
@@ -257,6 +271,11 @@ impl<'ctx> Abi<'ctx> {
             Self::fn_type(&void, &[ptr.into(), i32.into()], Some(i32.into())),
             None,
         );
+        let floor = module.add_function(
+            abi::LLVM_FLOOR_F64,
+            Self::fn_type(&void, &[f64.into()], Some(f64.into())),
+            None,
+        );
         Self {
             i1,
             i8,
@@ -270,6 +289,7 @@ impl<'ctx> Abi<'ctx> {
             floor_div,
             rem,
             raise,
+            floor,
         }
     }
 
@@ -725,6 +745,60 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?;
         self.builder.position_at_end(continuation);
         Ok(())
+    }
+
+    /// The error edge of a condition the lowering tests itself: `br` to a
+    /// fresh block that raises `code` through R7 and makes the error return,
+    /// otherwise to a fresh continuation block where the builder continues.
+    fn branch_on_condition(
+        &mut self,
+        failed: IntValue<'ctx>,
+        code: ErrorCode,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let raise_block = self
+            .context
+            .append_basic_block(self.value, &self.fresh_name("raise"));
+        let continuation = self
+            .context
+            .append_basic_block(self.value, &self.fresh_name("ok"));
+        self.builder
+            .build_conditional_branch(failed, raise_block, continuation)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(raise_block);
+        let code_value = self.abi.i32.const_int(abi::error_code(code) as u64, true);
+        let ctx = self.ctx();
+        self.builder
+            .build_call(self.abi.raise, &[ctx.into(), code_value.into()], "")
+            .map_err(|error| self.llvm(position, error))?;
+        self.return_error(position)?;
+        self.builder.position_at_end(continuation);
+        Ok(())
+    }
+
+    /// `i2f`: the `int` as a `double`, rounded to nearest as the `as f64`
+    /// of the interpreter converts (ABI 3.1: `float` is `f64`).
+    fn to_float(
+        &self,
+        int: IntValue<'ctx>,
+        name: &str,
+        position: &str,
+    ) -> Result<FloatValue<'ctx>, LoweringError> {
+        self.builder
+            .build_signed_int_to_float(int, self.abi.f64, name)
+            .map_err(|error| self.llvm(position, error))
+    }
+
+    /// The `double` a call returned (`llvm.floor.f64`).
+    fn float_of_call(
+        &self,
+        call: CallSiteValue<'ctx>,
+        position: &str,
+    ) -> Result<FloatValue<'ctx>, LoweringError> {
+        match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::FloatValue(value)) => Ok(value),
+            _ => Err(self.internal(position, "a call did not return its double")),
+        }
     }
 
     /// The error edge after `pending_error` is read (4.10, 5.4).
@@ -1238,6 +1312,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                             .map_err(|error| self.llvm(position, error))?,
                     ),
                 ),
+                (UnaryOp::I2F, Val::Int(int)) => {
+                    let converted = self.to_float(int, &name, position)?;
+                    define(self, Val::Float(converted))
+                }
                 (op, _) => {
                     return Err(unsupported(
                         position,
@@ -1324,6 +1402,73 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     }
                     (BinaryOp::IMod, Val::Int(l), Val::Int(r)) => {
                         self.integer_service(self.abi.rem, l, r, &name, position)?
+                    }
+                    // The true division of two ints: a zero divisor raises
+                    // `division by zero` (R7), then the two `sitofp` and the
+                    // `fdiv` of the interpreter's `a as f64 / b as f64`.
+                    (BinaryOp::ITrueDiv, Val::Int(l), Val::Int(r)) => {
+                        let zero = self
+                            .builder
+                            .build_int_compare(IntPredicate::EQ, r, self.abi.i64.const_zero(), "")
+                            .map_err(|error| self.llvm(position, error))?;
+                        self.branch_on_condition(zero, ErrorCode::DivByZero, position)?;
+                        let left = self.to_float(l, "", position)?;
+                        let right = self.to_float(r, "", position)?;
+                        Val::Float(
+                            self.builder
+                                .build_float_div(left, right, &name)
+                                .map_err(|error| self.llvm(position, error))?,
+                        )
+                    }
+                    // The division of two floats: `b == 0.0` raises.
+                    (BinaryOp::FDiv, Val::Float(l), Val::Float(r)) => {
+                        let zero = self
+                            .builder
+                            .build_float_compare(
+                                FloatPredicate::OEQ,
+                                r,
+                                self.abi.f64.const_zero(),
+                                "",
+                            )
+                            .map_err(|error| self.llvm(position, error))?;
+                        self.branch_on_condition(zero, ErrorCode::DivByZero, position)?;
+                        Val::Float(
+                            self.builder
+                                .build_float_div(l, r, &name)
+                                .map_err(|error| self.llvm(position, error))?,
+                        )
+                    }
+                    // The modulo of the interpreter: `a - b * floor(a / b)`,
+                    // and `b == 0.0` raises `modulo by zero`.
+                    (BinaryOp::FMod, Val::Float(l), Val::Float(r)) => {
+                        let zero = self
+                            .builder
+                            .build_float_compare(
+                                FloatPredicate::OEQ,
+                                r,
+                                self.abi.f64.const_zero(),
+                                "",
+                            )
+                            .map_err(|error| self.llvm(position, error))?;
+                        self.branch_on_condition(zero, ErrorCode::ModByZero, position)?;
+                        let quotient = self
+                            .builder
+                            .build_float_div(l, r, "")
+                            .map_err(|error| self.llvm(position, error))?;
+                        let call = self
+                            .builder
+                            .build_call(self.abi.floor, &[quotient.into()], "")
+                            .map_err(|error| self.llvm(position, error))?;
+                        let floored = self.float_of_call(call, position)?;
+                        let product = self
+                            .builder
+                            .build_float_mul(r, floored, "")
+                            .map_err(|error| self.llvm(position, error))?;
+                        Val::Float(
+                            self.builder
+                                .build_float_sub(l, product, &name)
+                                .map_err(|error| self.llvm(position, error))?,
+                        )
                     }
                     // The shifts of the interpreter: wrapping to the left,
                     // arithmetic to the right. A count outside `0..=63`

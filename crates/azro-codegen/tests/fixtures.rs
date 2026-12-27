@@ -42,7 +42,7 @@ fn every_corpus_case_of_the_subset_has_its_files_and_expectations() {
         corpus_cases += 1;
     }
     assert_eq!(
-        corpus_cases, 22,
+        corpus_cases, 25,
         "the slice_str_literal and stack_overflow fixtures have no corpus case"
     );
 }

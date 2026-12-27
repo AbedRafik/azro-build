@@ -359,3 +359,117 @@ fn not_is_a_comparison_of_the_condition_with_false() {
         assert!(!text.contains(" = bne "), "`not` is not `bne`:\n{text}");
     }
 }
+
+/// A program written for a rule, translated through the native entry.
+fn program(
+    source: &str,
+) -> Result<azro_ir::Module, Vec<azro_verify_pipeline::TranslationDiagnostic>> {
+    let ast = azro_parser::parse(source).expect("the program parses");
+    azro_verify_pipeline::translate_module(&ast, "program", source)
+}
+
+/// The text of a program the native entry admits, verified by the Typed IR.
+fn admitted(source: &str) -> String {
+    let module = program(source).unwrap_or_else(|diagnostics| panic!("refused: {diagnostics:?}"));
+    azro_ir::verify::verify_module(&module).unwrap_or_else(|report| panic!("{report}"));
+    azro_ir::printer::print_module(&module)
+}
+
+/// The rules of slice R1c on the corpus: the true division of two ints is
+/// `itrue_div`, and the smallest int divided by -1 is admitted.
+#[test]
+fn the_rules_of_slice_r1c_translate_and_verify() {
+    for (case, instruction) in [
+        ("int_true_division", "itrue_div"),
+        ("int_min_true_div_by_minus_one", "itrue_div"),
+        ("int_true_div_by_zero", "itrue_div"),
+    ] {
+        let module = common::source::translated(case)
+            .unwrap_or_else(|diagnostics| panic!("{case}: {diagnostics:?}"));
+        azro_ir::verify::verify_module(&module).unwrap_or_else(|report| panic!("{case}: {report}"));
+        let text = azro_ir::printer::print_module(&module);
+        assert!(
+            text.contains(instruction),
+            "{case} has no `{instruction}`:\n{text}"
+        );
+    }
+}
+
+/// `/` between two ints gives a `float`: five `itrue_div`, one per line, no
+/// integer division and no float constant; the function has its `err` block.
+#[test]
+fn the_true_division_of_two_ints_is_one_itrue_div_per_line_and_a_float_result() {
+    let text = admitted(&common::source::source_of("int_true_division"));
+    assert_eq!(text.matches(" = itrue_div ").count(), 5, "{text}");
+    assert!(
+        !text.contains("ifloor_div") && !text.contains("const.float"),
+        "{text}"
+    );
+    assert!(
+        text.trim_end().ends_with("ret_err") || text.contains("ret_err"),
+        "{text}"
+    );
+}
+
+/// The augmented numeric operators of the case `syntax_augmented_assignment`,
+/// on its first ten lines: `+=`, `-=` and `*=` on an `int`, `/=` whose new
+/// value is a `float` and `%=` on that `float` (an `i2f` and an `fmod`).
+#[test]
+fn the_augmented_numeric_assignments_are_the_operations_of_their_operands() {
+    let text = admitted("x = 1\nx += 2\n? x\nx -= 1\n? x\nx *= 6\n? x\nx /= 4\n? x\nx %= 2\n? x\n");
+    for (row, count) in [
+        (" = iadd ", 1),
+        (" = isub ", 1),
+        (" = imul ", 1),
+        (" = itrue_div ", 1),
+        (" = i2f ", 1),
+        (" = fmod ", 1),
+    ] {
+        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
+    }
+}
+
+/// `/` and `%` on floats (or a float and an int) are `fdiv` and `fmod` on the
+/// `i2f` of each int operand; `%` on two ints stays `imod`.
+#[test]
+fn the_division_and_the_modulo_on_floats_are_fdiv_and_fmod() {
+    let text = admitted("a = 10 / 4\n? a / 2\n? a % 2\n? 7.5 % 2.5\n? 7 % 2\n");
+    for (row, count) in [
+        (" = fdiv ", 2),
+        (" = fmod ", 2),
+        (" = i2f ", 1),
+        (" = imod ", 1),
+    ] {
+        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
+    }
+}
+
+/// The concatenation of strings with `+=` is refused by name: the reason the
+/// case `syntax_augmented_assignment` stays out of the accepted cases.
+#[test]
+fn the_concatenation_of_strings_is_refused_by_name() {
+    let diagnostics =
+        program("s = \"ab\"\ns += \"cd\"\n? s\n").expect_err("the concatenation is refused");
+    assert!(
+        diagnostics[0].message.contains("concatenation of strings"),
+        "{diagnostics:?}"
+    );
+    assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
+}
+
+/// The float arithmetic other than `/` and `%` stays refused, with the
+/// operator and the `float` named.
+#[test]
+fn the_other_float_arithmetic_is_refused_with_the_operator_and_the_float() {
+    for source in [
+        "a = 10 / 4\n? a + 1\n",
+        "a = 10 / 4\n? a * 2\n",
+        "a = 10 / 4\n? a < 1\n",
+    ] {
+        let diagnostics = program(source).expect_err("refused");
+        assert!(
+            diagnostics[0].message.contains("on a `float`"),
+            "{diagnostics:?}"
+        );
+    }
+}

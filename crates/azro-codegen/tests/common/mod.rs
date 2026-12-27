@@ -430,6 +430,13 @@ pub fn fixtures() -> Vec<(&'static str, Module)> {
         ("int_min_mod_by_minus_one", int_min_mod_by_minus_one()),
         ("int_mod_by_zero", int_mod_by_zero()),
         ("int_modulo", int_modulo()),
+        (
+            "int_min_true_div_by_minus_one",
+            int_min_true_div_by_minus_one(),
+        ),
+        ("int_true_div_by_zero", int_true_div_by_zero()),
+        ("int_true_division", int_true_division()),
+        ("float_modulo", float_modulo()),
         ("int_negative_values", int_negative_values()),
         ("int_wrap_add", int_wrap_add()),
         ("int_wrap_mul", int_wrap_mul()),
@@ -711,6 +718,64 @@ fn int_min_mod_by_minus_one() -> Module {
     f.imod(&small, &neg_one);
     f.ret(None);
     module("int_min_mod_by_minus_one", vec![f.finish()])
+}
+
+/// `int_true_division.az`: `/` on two ints is `itrue_div`, one row per line,
+/// and its result is a `float` that `?` boxes and prints.
+fn int_true_division() -> Module {
+    let mut f = body();
+    let lines: [(i64, i64); 5] = [(10, 4), (10, 2), (7, 2), (-7, 2), (0, 3)];
+    for (lhs, rhs) in lines {
+        let l = f.cint(lhs);
+        let r = f.cint(rhs);
+        let quotient = f.binary(BinaryOp::ITrueDiv, &l, &r);
+        f.print_float(&quotient);
+    }
+    f.ret(None);
+    module("int_true_division", vec![f.finish()])
+}
+
+/// `int_true_div_by_zero.az`: `? 1 / 0` ends the program on the error edge.
+fn int_true_div_by_zero() -> Module {
+    let mut f = body();
+    let one = f.cint(1);
+    let zero = f.cint(0);
+    f.binary(BinaryOp::ITrueDiv, &one, &zero);
+    f.ret(None);
+    module("int_true_div_by_zero", vec![f.finish()])
+}
+
+/// `int_min_true_div_by_minus_one.az`: the smallest int divided by -1 is the
+/// double `9223372036854775808.0`, exactly representable.
+fn int_min_true_div_by_minus_one() -> Module {
+    let mut f = body();
+    let small = smallest_int(&mut f);
+    let neg_one = f.cint(-1);
+    let quotient = f.binary(BinaryOp::ITrueDiv, &small, &neg_one);
+    f.print_float(&quotient);
+    f.ret(None);
+    module("int_min_true_div_by_minus_one", vec![f.finish()])
+}
+
+/// The float operations of slice R1c: `x = 12 / 4` then `x %= 2` is an
+/// `i2f` and an `fmod` (`3.0`, then `1.0`), and `7.5 / 2.5` is an `fdiv`
+/// (`3.0`).
+fn float_modulo() -> Module {
+    let mut f = body();
+    let twelve = f.cint(12);
+    let four = f.cint(4);
+    let quotient = f.binary(BinaryOp::ITrueDiv, &twelve, &four);
+    f.print_float(&quotient);
+    let two = f.cint(2);
+    let two_float = f.unary(UnaryOp::I2F, &two);
+    let remainder = f.binary(BinaryOp::FMod, &quotient, &two_float);
+    f.print_float(&remainder);
+    let l = f.cfloat(7.5);
+    let r = f.cfloat(2.5);
+    let divided = f.binary(BinaryOp::FDiv, &l, &r);
+    f.print_float(&divided);
+    f.ret(None);
+    module("float_modulo", vec![f.finish()])
 }
 
 /// `bindings_assign.az`: a binding is one SSA value; a plain assignment
@@ -1103,6 +1168,15 @@ const PRINT_VALUE_KINDS: &str = "# The print service on a str, an int, a bool an
      ? 2.5\n\
      ? 4.0\n";
 
+/// `float_modulo.az` (slice R1c): the true division, the float modulo and the
+/// float division, as the interpreter prints them.
+const FLOAT_MODULO: &str = "# The float operations of the true division slice.\n\
+     x = 12 / 4\n\
+     ? x\n\
+     x %= 2\n\
+     ? x\n\
+     ? 7.5 / 2.5\n";
+
 /// The fixtures without a file in the corpus; `None` for every other name.
 /// `stack_overflow` is not here: its program cannot be run live, and its
 /// expectation is a constant of `differential.rs`.
@@ -1115,6 +1189,10 @@ pub fn recorded_case(name: &str) -> Option<RecordedCase> {
         "slice_str_literal" => Some(RecordedCase {
             program: SLICE_STR_LITERAL,
             stdout: b"\xC3\xA9l\nllo\noll\xC3\xA9h\nol\n\n",
+        }),
+        "float_modulo" => Some(RecordedCase {
+            program: FLOAT_MODULO,
+            stdout: b"3.0\n1.0\n3.0\n",
         }),
         _ => None,
     }

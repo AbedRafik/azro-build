@@ -105,24 +105,12 @@ const REFUSED_L0: &[(&str, &str)] = &[
         "a literal outside the range of int: a lex error, so no module",
     ),
     (
-        "int_min_true_div_by_minus_one",
-        "`/` is the true division, a float operation outside the slice",
-    ),
-    (
-        "int_true_div_by_zero",
-        "`/` is the true division, a float operation outside the slice",
-    ),
-    (
-        "int_true_division",
-        "`/` is the true division, a float operation outside the slice",
-    ),
-    (
         "syntax_async_await",
         "`async` and `await` are outside the slice",
     ),
     (
         "syntax_augmented_assignment",
-        "`/=` is the true division, a float operation outside the slice",
+        "the concatenation of strings with `+=`, outside the slice",
     ),
     ("syntax_class", CLASSES),
     ("syntax_closure", FUNCTIONS_AS_VALUES),

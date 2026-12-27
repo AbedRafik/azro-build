@@ -108,6 +108,27 @@
 //!   does. A function that returns a value on a path and none on another has
 //!   the result `dynamic`: the path without a value returns the null box.
 //!
+//! Slice R1c (floats and the true division) adds the rules below.
+//!
+//! - `/` is the true division. On two `int` operands it is `itrue_div`, whose
+//!   result is a `float`: the backend converts both operands as the
+//!   interpreter's `as f64` does and divides the two doubles; a zero divisor
+//!   raises `arithmetic error: division by zero`. On any other pair of an
+//!   `int` and a `float` each `int` operand becomes a `float` through `i2f`
+//!   and the operation is `fdiv`; the divisor zero raises the same error.
+//! - `%` on a pair that has a `float` operand is `fmod` on the `i2f` of each
+//!   `int` operand: the interpreter's modulo (`a - b * floor(a / b)`); a zero
+//!   divisor raises `arithmetic error: modulo by zero`. `%` on two ints stays
+//!   `imod`.
+//! - An augmented assignment `x op= v` is the operation `x op v` on the value
+//!   of `x`, so `+=`, `-=` and `*=` on an `int`, `/=` (whose new value is a
+//!   `float`) and `%=` on a `float` follow the rules above. The concatenation
+//!   of two strings with `+` or `+=` is outside the subset and is refused by
+//!   name.
+//! - The float arithmetic other than `/` and `%` (`+`, `-`, `*`, `**`), the
+//!   comparisons of floats and the unary `-` of a float stay outside the
+//!   subset: a refusal names the operator and the `float`.
+//!
 //! The literal `none` written as the value printed by `?`, and the value of
 //! `print(...)`, stay refused: the native entry has no source construct for
 //! the null box other than a call of a function that returns nothing.
@@ -140,11 +161,22 @@ fn raises(op: &Op) -> bool {
         Op::Call { .. } | Op::Print { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
-            BinaryOp::IShl | BinaryOp::IShr | BinaryOp::IFloorDiv | BinaryOp::IMod
+            BinaryOp::IShl
+                | BinaryOp::IShr
+                | BinaryOp::ITrueDiv
+                | BinaryOp::IFloorDiv
+                | BinaryOp::IMod
+                | BinaryOp::FDiv
+                | BinaryOp::FFloorDiv
+                | BinaryOp::FMod
         ),
         _ => false,
     }
 }
+
+/// Names the concatenation of two strings with `+`, which the native entry
+/// refuses by name (slice R1c).
+const STR_CONCATENATION: &str = "a concatenation of strings with the operator `+`";
 
 /// The constant of a literal the print service accepts and the fragment
 /// does not: a `float`, a `bool`, a `str` and the null value. An integer
@@ -805,7 +837,10 @@ fn value_type(op: &Op) -> Type {
         Op::ConstBool(_) => Type::Bool,
         Op::ConstStr(_) => Type::Str,
         Op::ConstNone => Type::None,
-        Op::Unary { .. } => Type::Int,
+        Op::Unary { op, .. } => match op {
+            IrUnaryOp::I2F | IrUnaryOp::FNeg => Type::Float,
+            _ => Type::Int,
+        },
         Op::Binary { op, .. } => match op {
             BinaryOp::IEq
             | BinaryOp::INe
@@ -814,7 +849,22 @@ fn value_type(op: &Op) -> Type {
             | BinaryOp::IGt
             | BinaryOp::IGe
             | BinaryOp::BEq
-            | BinaryOp::BNe => Type::Bool,
+            | BinaryOp::BNe
+            | BinaryOp::FEq
+            | BinaryOp::FNe
+            | BinaryOp::FLt
+            | BinaryOp::FLe
+            | BinaryOp::FGt
+            | BinaryOp::FGe => Type::Bool,
+            // The rows whose result is a `float`: the true division of two
+            // ints and the arithmetic on floats.
+            BinaryOp::ITrueDiv
+            | BinaryOp::FAdd
+            | BinaryOp::FSub
+            | BinaryOp::FMul
+            | BinaryOp::FDiv
+            | BinaryOp::FFloorDiv
+            | BinaryOp::FMod => Type::Float,
             _ => Type::Int,
         },
         Op::Call { .. } => Type::Dynamic,
@@ -1959,6 +2009,29 @@ impl<'a> Builder<'a> {
         Ok(value)
     }
 
+    /// An operand of `/` or `%` on floats: an `int` becomes one with `i2f`
+    /// (the conversion `as f64` of the interpreter), a `float` stays.
+    fn as_float(&mut self, operand: &ValueId, span: Span) -> Result<ValueId, Outside> {
+        match self.type_of(operand) {
+            Type::Float => Ok(operand.clone()),
+            Type::Int => Ok(self.compute(
+                "t",
+                Op::Unary {
+                    op: IrUnaryOp::I2F,
+                    operand: operand.clone(),
+                },
+                span,
+            )),
+            ty => Err(Outside::new(
+                &format!(
+                    "an operand that is {}, where the operator takes an `int` or a `float`",
+                    describe_type(&ty)
+                ),
+                span,
+            )),
+        }
+    }
+
     fn binary(
         &mut self,
         op: BinOp,
@@ -1967,6 +2040,45 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Result<ValueId, Outside> {
         let op_ast = op;
+        // The native entry (slice R1c): `/` is the true division and `%` on
+        // floats is the modulo of the interpreter. Two ints divide through
+        // `itrue_div`; otherwise each operand becomes a `float`. A value whose
+        // type is open waits for the settled pass, like the integer operators.
+        if self.executable() && !self.unknown.contains(&lhs) && !self.unknown.contains(&rhs) {
+            let lty = self.type_of(&lhs);
+            let rty = self.type_of(&rhs);
+            let numeric = |ty: &Type| matches!(ty, Type::Int | Type::Float);
+            if matches!(op, BinOp::Add) && lty == Type::Str && rty == Type::Str {
+                return Err(Outside::new(STR_CONCATENATION, span));
+            }
+            let on_floats = matches!(op, BinOp::Div | BinOp::Mod)
+                && numeric(&lty)
+                && numeric(&rty)
+                && !(matches!(op, BinOp::Mod) && lty == Type::Int && rty == Type::Int);
+            if on_floats {
+                let both_ints = lty == Type::Int && rty == Type::Int;
+                let (lhs, rhs) = if both_ints {
+                    (lhs, rhs)
+                } else {
+                    (self.as_float(&lhs, span)?, self.as_float(&rhs, span)?)
+                };
+                let ir_op = match (op, both_ints) {
+                    (BinOp::Div, true) => BinaryOp::ITrueDiv,
+                    (BinOp::Div, false) => BinaryOp::FDiv,
+                    (_, false) => BinaryOp::FMod,
+                    (_, true) => unreachable!("the modulo of two ints is `imod`"),
+                };
+                return Ok(self.compute(
+                    "t",
+                    Op::Binary {
+                        op: ir_op,
+                        lhs,
+                        rhs,
+                    },
+                    span,
+                ));
+            }
+        }
         let op = match binary_op(op) {
             Some(op) => Some(op),
             // The native entry lowers the bitwise operators and the shifts too.
@@ -1974,7 +2086,8 @@ impl<'a> Builder<'a> {
             None => None,
         }
         .ok_or_else(|| Outside::new(&format!("the operator `{}`", crate::op_name(op)), span))?;
-        // The native entry lowers the integer operators only.
+        // The native entry lowers the integer operators on ints only; the
+        // operators on floats went through the rules above.
         if self.executable() {
             for operand in [&lhs, &rhs] {
                 let ty = self.type_of(operand);
