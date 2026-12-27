@@ -667,7 +667,7 @@ fn a_float_constant_is_a_double_boxed_with_its_bit_pattern_and_printed() {
 /// result. A function that prints raises, so `@echo` has its error return.
 fn float_boundaries() -> azro_ir::Module {
     let mut echo = FnBuilder::new("echo", &[("x", Type::Float)], Type::Float);
-    let x = value_of("x");
+    let x = ValueId::new("x".to_owned());
     echo.jump("next", &[&x]);
     let next = echo.block("next", &[("y", Type::Float)]);
     echo.print_float(&next[0]);
@@ -688,10 +688,11 @@ fn float_boundaries() -> azro_ir::Module {
 fn a_float_crosses_the_boundaries_as_a_double() {
     let _guard = lock();
     let text = text_of(&float_boundaries());
+    let echo = abi::mangle_function("m", "echo");
 
     // The signature: the parameter and the result are `double`s.
     assert!(
-        text.contains("define internal double @azro_fn_1_m_4_echo(ptr %0, double %"),
+        text.contains(&format!("define internal double @{echo}(ptr %0, double %")),
         "the function takes and returns a double:\n{text}"
     );
     // The edge to the block: one `phi` of `double` for its parameter.
@@ -701,7 +702,7 @@ fn a_float_crosses_the_boundaries_as_a_double() {
     );
     // The call: the constant is the argument and the result is a `double`.
     assert!(
-        text.contains("call double @azro_fn_1_m_4_echo(ptr %0, double "),
+        text.contains(&format!("call double @{echo}(ptr %0, double ")),
         "the call passes a double:\n{text}"
     );
     // The returns: the block parameter on the normal path, `0.0` on the
@@ -714,7 +715,7 @@ fn a_float_crosses_the_boundaries_as_a_double() {
     let error_return = text
         .lines()
         .find(|line| line.trim_start().starts_with("ret double 0"))
-        .expect("the error return of @echo:\n{text}");
+        .unwrap_or_else(|| panic!("the error return of @{echo}:\n{text}"));
     assert!(
         has_double(error_return, "0.000000e+00", 0.0),
         "the error return returns 0.0:\n{text}"
