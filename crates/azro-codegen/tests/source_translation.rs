@@ -301,3 +301,30 @@ fn a_call_is_written_with_the_result_of_its_callee() {
         assert_eq!(function.result, result, "{name}");
     }
 }
+
+/// The rules of slice R1b, each read on a case of the corpus the native entry
+/// refused before: the translation admits the construct, the verifier admits
+/// the module, and the Typed IR holds the instruction the rule emits.
+#[test]
+fn the_rules_of_slice_r1b_translate_and_verify() {
+    for (case, instruction) in [
+        ("logic_and_or_not", "bne"),
+        ("logic_values", "truthy"),
+        ("syntax_bitwise_operators", "ishl"),
+        ("syntax_unless", "br"),
+        ("syntax_until", "br"),
+        ("syntax_repeat", "ilt"),
+        ("syntax_conditional_expression", "const.str"),
+        ("if_elif_else", "const.str"),
+        ("fn_return", "call @early"),
+    ] {
+        let module = common::source::translated(case)
+            .unwrap_or_else(|diagnostics| panic!("{case}: {diagnostics:?}"));
+        azro_ir::verify::verify_module(&module).unwrap_or_else(|report| panic!("{case}: {report}"));
+        let text = azro_ir::printer::print_module(&module);
+        assert!(
+            text.contains(instruction),
+            "{case} has no `{instruction}`:\n{text}"
+        );
+    }
+}
