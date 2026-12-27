@@ -53,6 +53,62 @@
 //! The statements that follow a `return` in the same list are dead code and
 //! are not translated. The last expression of the body of a function is its
 //! implicit return.
+//!
+//! # The native entry
+//!
+//! [`translate_entry`] translates a function of the file for the native
+//! compiler, in the Typed IR the backend lowers (slice R1): `while` with
+//! `break` and `continue` in the shape of the fixtures `while_loop` and
+//! `while_break_continue`, and `and` and `or` as the short-circuit edge of
+//! the fixture `logic_short_circuit`. Slice R1b adds the rules below; each
+//! reuses a shape the backend lowers already, so that no new instruction of
+//! the Typed IR is needed.
+//!
+//! - A `str` literal is a value: a `const.str` that is bound to a name,
+//!   returned, passed to a function or chosen by a branch. Where it crosses
+//!   a block edge or a function boundary the backend carries its box
+//!   (`AZVK_STR_STATIC`, ABI 3.3), so a block parameter, a parameter, an
+//!   argument or a returned value of type `str` is admitted by the verifier
+//!   and lowered as a box. The truthiness of a `str`, its comparisons and
+//!   its operations stay outside the subset: a condition still is an `int`
+//!   or a `bool`.
+//! - `not x` is `bne` of the condition of `x` and `false`: `x` itself when
+//!   it is a `bool`, its `truthy` when it is an `int` (the verifier admits
+//!   `bnot` on an `int` only, so the negation of a bool is a comparison).
+//! - `&`, `|` and `^` on two `int` operands are `band`, `bor` and `bxor`;
+//!   `~x` on an `int` is `bnot`; `<<` and `>>` are `ishl` and `ishr`. The
+//!   backend lowers a shift whose count is a constant in `0..=63`, the range
+//!   the interpreter accepts (`shift count must be in 0..64`); a shift whose
+//!   count the backend cannot decide is refused by the lowering, never
+//!   miscompiled.
+//! - `unless cond: body else: other` is the `if` chain with the two edges of
+//!   its header swapped: the body is the `else` edge of the condition.
+//! - `until cond: body` is the `while` shape with the two edges of the
+//!   header swapped: the body runs while the condition is false.
+//! - `repeat count: body` is the `while` shape over a counter. The count is
+//!   evaluated once, before the loop, and must be an `int` (the interpreter
+//!   refuses another type: `repeat count must be int`). The counter is the
+//!   first parameter of the header; it starts at 0, the body runs while the
+//!   counter is below the count (so a negative count runs nothing, as the
+//!   interpreter's `0..n` does), and the first value the body computes is
+//!   the counter of the next iteration: `continue` and the end of the body
+//!   pass it back to the header. A name the body assigns is carried as for
+//!   `while`.
+//! - `a if cond else b` evaluates the condition, then one arm only, as the
+//!   interpreter does. The value is the scalar of the common type of the
+//!   arms when they have one, and a box of the union of their two types
+//!   otherwise, as for `and` and `or`: each arm passes its value to the
+//!   block that merges them.
+//! - A call of a function whose result is `none` (`return` without a value,
+//!   or a body that ends without a value) is written `call @f(..) -> none`
+//!   and its value is the null value, which the backend boxes as
+//!   `AZVK_NONE` and the print service prints as `null`, as the interpreter
+//!   does. A function that returns a value on a path and none on another has
+//!   the result `dynamic`: the path without a value returns the null box.
+//!
+//! The literal `none` written as the value printed by `?`, and the value of
+//! `print(...)`, stay refused: the native entry has no source construct for
+//! the null box other than a call of a function that returns nothing.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

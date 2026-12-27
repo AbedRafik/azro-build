@@ -857,8 +857,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(())
     }
 
-    /// The parameters of the function, bound in `body` before the first IR
-    /// instruction; a `bool` parameter arrives as one byte (4.1).
     /// The null value: the box `AZVK_NONE` of 3.3, which R3 prints as `null`.
     fn none_box(&self) -> StructValue<'ctx> {
         self.abi.value.const_named_struct(&[
@@ -903,6 +901,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
     }
 
+    /// The parameters of the function, bound in `body` before the first IR
+    /// instruction; a `bool` parameter arrives as one byte (4.1).
     fn lower_parameters(&mut self) -> Result<(), LoweringError> {
         self.builder.position_at_end(self.blocks["entry"]);
         for (index, param) in self.ir.params.iter().enumerate() {
@@ -1331,8 +1331,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     // runtime of this slice does not implement it, so the
                     // count is decided here and must be a constant.
                     (op @ (BinaryOp::IShl | BinaryOp::IShr), Val::Int(l), Val::Int(r)) => {
-                        let count = match r.get_zero_extended_constant() {
-                            Some(count) if count <= 63 => count,
+                        // A negative count reads as a large unsigned value.
+                        match r.get_zero_extended_constant() {
+                            Some(count) if count <= 63 => {}
                             _ => {
                                 return Err(unsupported(
                                     position,
@@ -1340,9 +1341,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                                     SHIFT_COUNT,
                                 ));
                             }
-                        };
-
-                        let _ = count;
+                        }
                         if matches!(op, BinaryOp::IShl) {
                             Val::Int(
                                 self.builder

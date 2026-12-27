@@ -799,9 +799,30 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
     let count = f.cint(64);
     f.binary(BinaryOp::IShl, &one, &count);
     f.ret(None);
+    let CodegenError::Lowering(LoweringError::Unsupported {
+        position,
+        instruction,
+        reason,
+    }) = refused(&module("m", vec![f.finish()]), &options)
+    else {
+        panic!("a shift of 64 must be refused by the lowering");
+    };
+    assert_eq!(
+        position, "@module/entry/2",
+        "the shift is the third instruction"
+    );
+    assert_eq!(instruction, "ishl on int and int");
+    assert!(reason.contains("0..=63"), "{reason}");
+
+    // A negative count reads as a large unsigned value: refused as well.
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let one = f.cint(1);
+    let count = f.cint(-1);
+    f.binary(BinaryOp::IShr, &one, &count);
+    f.ret(None);
     assert_refused(
         refused(&module("m", vec![f.finish()]), &options),
-        "a shift whose count is not a constant",
+        "ishr on int and int",
         "@module/entry/2",
     );
 
@@ -883,6 +904,7 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
 
 /// The truthiness of a `str` stays outside the slice (a `str` crosses a
 /// boundary as its box: see `the_shifts_the_null_value_and_a_str_result_lower`).
+#[test]
 fn the_truthiness_of_a_str_is_refused() {
     let _guard = lock();
     let options = options("refused-str", Optimization::None);
@@ -978,14 +1000,17 @@ fn the_shifts_the_null_value_and_a_str_result_lower() {
     let mut f = FnBuilder::new("module", &[], Type::None);
     let one = f.cint(1);
     let four = f.cint(4);
-    f.print_int(&f.binary(BinaryOp::IShl, &one, &four));
+    let shifted = f.binary(BinaryOp::IShl, &one, &four);
+    f.print_int(&shifted);
     let negative = f.cint(-16);
     let two = f.cint(2);
-    f.print_int(&f.binary(BinaryOp::IShr, &negative, &two));
+    let shifted = f.binary(BinaryOp::IShr, &negative, &two);
+    f.print_int(&shifted);
     let none = f.cnone();
     let boxed = f.boxed(&none, Type::Dynamic);
     f.print(&boxed);
-    f.print_str(&f.call("f", &[], Type::Str));
+    let text = f.call("f", &[], Type::Str);
+    f.print_str(&text);
     f.ret(None);
     let text = text_of(&module("m", vec![g.finish(), f.finish()]));
     let f_name = abi::mangle_function("m", "f");
