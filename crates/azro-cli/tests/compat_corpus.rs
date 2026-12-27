@@ -10,7 +10,8 @@
 //!
 //! The test starts the real `azroc run <program>` binary for every case, with `NO_COLOR=1`, and
 //! compares the result with the recorded expectation. The corpus files are read when the test
-//! runs; nothing from the corpus is embedded in the test binary.
+//! runs; nothing from the corpus is embedded in the test binary. The cases in [`MODULE_CASES`]
+//! are the exception: their files stay, but they are not run.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,6 +24,22 @@ const LAYERS: [&str; 2] = ["L0", "L1"];
 const PROGRAM_EXTENSION: &str = "az";
 const OUTPUT_EXTENSION: &str = "out";
 const STATUS_EXTENSION: &str = "status";
+
+/// The cases whose program imports a module of the standard library of the
+/// interpreter. The library is retired (decision D0032, slice R4): its crate
+/// is gone and `import <module>` fails as an unknown module, so these cases
+/// can no longer run here. Their files stay in the corpus, where the native
+/// suite of `azro-codegen` inventories them and refuses an import.
+const MODULE_CASES: [&str; 8] = [
+    "L0/syntax_import",
+    "L0/syntax_pipeline",
+    "L1/list_filter",
+    "L1/list_filter_predicate_error",
+    "L1/list_map",
+    "L1/list_map_callee_error",
+    "L1/list_map_not_callable",
+    "L1/syntax_list_append",
+];
 
 /// What a case expects from its program, read from `<name>.status`.
 enum Expectation {
@@ -201,6 +218,7 @@ fn compat_corpus_matches_interpreter() {
     let root = corpus_dir();
     let mut failures = Vec::new();
     let mut checked = 0;
+    let mut skipped = 0;
 
     for layer in LAYERS {
         let dir = root.join(layer);
@@ -237,6 +255,10 @@ fn compat_corpus_matches_interpreter() {
             if !complete {
                 continue;
             }
+            if MODULE_CASES.contains(&case.as_str()) {
+                skipped += 1;
+                continue;
+            }
 
             let expectation = match read_expectation(&status) {
                 Ok(expectation) => expectation,
@@ -260,11 +282,22 @@ fn compat_corpus_matches_interpreter() {
         }
     }
 
+    // Every excluded case is still in the corpus: a list that names a case
+    // which is gone or was renamed would exclude nothing and hide it.
+    if skipped != MODULE_CASES.len() {
+        failures.push(format!(
+            "{} case(s) of MODULE_CASES were skipped, but the list names {}",
+            skipped,
+            MODULE_CASES.len()
+        ));
+    }
+
     if !failures.is_empty() {
         panic!(
-            "{} compat corpus failure(s); {} case(s) were run:\n  {}",
+            "{} compat corpus failure(s); {} case(s) were run, {} skipped:\n  {}",
             failures.len(),
             checked,
+            skipped,
             failures.join("\n  ")
         );
     }

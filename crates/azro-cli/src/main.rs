@@ -79,12 +79,11 @@ enum Command {
     Lex { file: PathBuf },
     /// Print the syntax tree of a script file
     Ast { file: PathBuf },
-    /// Print the version, the license and the standard library
+    /// Print the version, the license and the repository
     Info,
 }
 
 fn main() {
-    register_std();
     install_native_loader_hook();
     let cli = parse_cli();
     NATIVE_LOAD_ASSUME_YES.store(cli.yes, Ordering::Relaxed);
@@ -156,10 +155,6 @@ fn clap_failure(error: clap::Error, color: ColorChoice) -> ! {
 fn write(text: &str, stream: &mut dyn Write) -> std::io::Result<()> {
     stream.write_all(text.as_bytes())?;
     stream.flush()
-}
-
-fn register_std() {
-    azro_std::register_all();
 }
 
 /// Install the native-module loader hook so `import <native_pkg>` works
@@ -342,7 +337,6 @@ fn cmd_run(path: &Path, streams: &Streams) -> Result<(), Failure> {
     let handle = std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || -> Result<(), azro_interpreter::RuntimeError> {
-            azro_std::register_all();
             let mut interp = Interpreter::new();
             interp.script_dir = script_dir.clone();
             if let Some(directory) = script_dir {
@@ -440,7 +434,7 @@ fn cmd_ast(path: &Path, streams: &Streams) -> Result<(), Failure> {
 /// `azroc info`: what the commands of clap do not say. The commands are
 /// those of clap: `azroc --help` lists them, `azro --help` those of the
 /// package manager; they are not listed again here, where the list would go
-/// stale. The modules of the standard library are listed nowhere else.
+/// stale.
 fn cmd_info(streams: &Streams) {
     println!(
         "{}",
@@ -452,11 +446,6 @@ fn cmd_info(streams: &Streams) {
     println!("License      Apache-2.0 / CC BY 4.0");
     println!("Author       Abed Rafik");
     println!("Repository   https://github.com/AbedRafik/azro-lang");
-    println!();
-    println!("{}", streams.results.heading("Standard library"));
-    println!(
-        "18 modules: math, string, list, dict, io, time, random, json, os, crypto, fs, regex, terminal, process, env, set, base64, uuid"
-    );
     println!();
     println!("{}", streams.results.heading("Commands"));
     println!(

@@ -444,37 +444,30 @@ fn the_help_and_the_help_of_every_subcommand_go_to_the_output_stream() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `info` names the version, the license, the author and the repository, then
+/// says where the commands are. It lists no module: the standard library of
+/// the interpreter is retired (decision D0032), and the native suite inventories
+/// what a program imports.
 #[test]
-fn info_prints_the_version_the_license_and_the_standard_library() {
+fn info_prints_the_version_the_license_and_the_repository() {
     let dir = temp_dir("info");
     let outcome = azroc(&dir, &["info"], &[], None);
     assert_eq!(outcome.code, 0, "{outcome:?}");
     assert!(outcome.stderr.is_empty(), "{outcome:?}");
-    assert!(outcome.stdout.starts_with("azro lang v"), "{outcome:?}");
-    for text in [
-        "Apache-2.0 / CC BY 4.0",
-        "Abed Rafik",
-        "https://github.com/AbedRafik/azro-lang",
-        "Standard library",
-        "18 modules: math, string, list, dict, io, time",
-        "base64, uuid",
-        "Commands",
-        "Run `azroc --help` for the commands of the toolchain and `azro --help` for those of the package manager.",
-    ] {
-        assert!(
-            outcome.stdout.contains(text),
-            "{text:?}: {:?}",
-            outcome.stdout
-        );
-    }
-    // No list of commands written by hand, no line of dashes, no escape sequence.
-    assert!(!outcome.stdout.contains("───"), "{:?}", outcome.stdout);
-    assert!(
-        !outcome.stdout.contains("azro syntax"),
-        "{:?}",
-        outcome.stdout
+    assert_eq!(
+        outcome.stdout,
+        concat!(
+            "azro lang v",
+            env!("AZRO_BUILD_VERSION"),
+            "\n\n",
+            "License      Apache-2.0 / CC BY 4.0\n",
+            "Author       Abed Rafik\n",
+            "Repository   https://github.com/AbedRafik/azro-lang\n\n",
+            "Commands\n",
+            "Run `azroc --help` for the commands of the toolchain and `azro --help` for those of the package manager.\n",
+        ),
+        "{outcome:?}"
     );
-    assert!(!outcome.stdout.contains(ESCAPE), "{:?}", outcome.stdout);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -514,16 +507,34 @@ fn without_a_subcommand_azroc_prints_its_help_and_exits_with_the_usage_code() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// An `exit` of the program keeps its code: it is neither a success nor a
-/// failure of the command.
+/// The standard library of the interpreter is retired (decision D0032): the
+/// import of one of its modules is the import of a module that nothing
+/// defines. The interpreter answers with the diagnostic of a name that is not
+/// defined, on the error stream with the code of an error. It never panics:
+/// an abort of the host would end with another code and other text.
 #[test]
-fn an_exit_of_the_program_keeps_its_code() {
-    let dir = temp_dir("exit");
-    let exit = write(&dir, "exit.az", "import process\nprocess.exit(3)\n");
-    let outcome = azroc(&dir, &["run", &exit], &[], None);
-    assert_eq!(outcome.code, 3, "{outcome:?}");
+fn an_import_of_a_retired_module_is_an_unknown_module() {
+    let dir = temp_dir("unknown-module");
+    // The file is not named after the module: a file `math.az` next to the
+    // program would be the module, found by the local import resolution.
+    let import = write(&dir, "unknown_module.az", "import math\n");
+    let outcome = azroc(&dir, &["run", &import], &[], None);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
-    assert!(outcome.stderr.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome.stderr,
+        "error: name `module math` is not defined\n  in unknown_module.az\n  → check the spelling of `module math`, or define it before its first use\n"
+    );
+
+    // The other spelling of the import fails the same way.
+    let from = write(&dir, "from_unknown_module.az", "from math import pi\n");
+    let outcome = azroc(&dir, &["run", &from], &[], None);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome.stderr,
+        "error: name `module math` is not defined\n  in from_unknown_module.az\n  → check the spelling of `module math`, or define it before its first use\n"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

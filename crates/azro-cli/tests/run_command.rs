@@ -30,99 +30,31 @@ fn run_azro(script: &Path) -> Output {
         .expect("azroc should run the test script")
 }
 
-#[test]
-fn azro_exposes_the_script_directory_and_private_file_writer() {
-    let directory = temp_dir("private-file");
-    let script = write_script(
-        &directory,
-        "private_file.az",
-        r#"
-import io
-import os
-
-token_path = os.path_join(__script_dir__, "private.token")
-io.write_private_file(token_path, "test-token-not-a-real-secret")
-? __script_dir__
-"#,
+/// Checks that the program printed its script directory once. The runner resolves the path of
+/// the script before it defines `__script_dir__`, so the directory is resolved here as well.
+fn assert_script_directory(stdout: &[u8], directory: &Path) {
+    let stdout = String::from_utf8_lossy(stdout);
+    let resolved = fs::canonicalize(directory).expect("temporary directory should be resolved");
+    assert_eq!(
+        Path::new(stdout.trim()),
+        resolved.as_path(),
+        "the program must print the directory of its script and nothing else"
     );
+}
+
+#[test]
+fn azroc_exposes_the_script_directory() {
+    let directory = temp_dir("script-directory");
+    let script = write_script(&directory, "script_directory.az", "? __script_dir__\n");
 
     let output = run_azro(&script);
     assert!(
         output.status.success(),
-        "private file helper should run.\nstdout:\n{}\nstderr:\n{}",
+        "the program should print the directory of its script.\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-
-    let saved = directory.join("private.token");
-    assert!(
-        saved.is_file(),
-        "token must be saved beside the Azro script"
-    );
-    assert_eq!(
-        fs::read_to_string(&saved).expect("saved token should be readable"),
-        "test-token-not-a-real-secret"
-    );
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&saved)
-            .expect("token metadata should be readable")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "Unix token files must be owner-only");
-    }
-
-    fs::remove_dir_all(directory).expect("temporary directory should be removed");
-}
-
-#[test]
-fn terminal_color_respects_no_color_and_force_color() {
-    let directory = temp_dir("colors");
-    let script = write_script(
-        &directory,
-        "terminal.az",
-        r#"
-import terminal
-
-terminal.clear()
-? terminal.supports_color()
-? terminal.bold(terminal.color("green", "OK"))
-"#,
-    );
-
-    let no_color = Command::new(env!("CARGO_BIN_EXE_azroc"))
-        .arg("run")
-        .arg(&script)
-        .env("NO_COLOR", "1")
-        .env("FORCE_COLOR", "1")
-        .output()
-        .expect("azroc should run with NO_COLOR");
-    assert!(no_color.status.success());
-    let plain = String::from_utf8_lossy(&no_color.stdout);
-    assert!(plain.contains("false"));
-    assert!(plain.contains("OK"));
-    assert!(
-        !plain.contains('\x1b'),
-        "NO_COLOR must override FORCE_COLOR and remove ANSI escapes"
-    );
-
-    let forced = Command::new(env!("CARGO_BIN_EXE_azroc"))
-        .arg("run")
-        .arg(&script)
-        .env_remove("NO_COLOR")
-        .env("FORCE_COLOR", "1")
-        .output()
-        .expect("azroc should run with FORCE_COLOR");
-    assert!(forced.status.success());
-    let colored = String::from_utf8_lossy(&forced.stdout);
-    assert!(colored.contains("true"));
-    assert!(
-        colored.contains('\x1b'),
-        "FORCE_COLOR must enable ANSI output even when stdout is piped"
-    );
+    assert_script_directory(&output.stdout, &directory);
 
     fs::remove_dir_all(directory).expect("temporary directory should be removed");
 }
@@ -130,18 +62,7 @@ terminal.clear()
 #[test]
 fn azro_runner_also_exposes_the_script_directory() {
     let directory = temp_dir("azro-runner");
-    let script = write_script(
-        &directory,
-        "azro_runner.az",
-        r#"
-import io
-import os
-
-token_path = os.path_join(__script_dir__, "runner.token")
-io.write_private_file(token_path, "azro-runner-test")
-? __script_dir__
-"#,
-    );
+    let script = write_script(&directory, "azro_runner.az", "? __script_dir__\n");
 
     let output = Command::new(env!("CARGO_BIN_EXE_azro"))
         .arg("run")
@@ -155,11 +76,7 @@ io.write_private_file(token_path, "azro-runner-test")
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        fs::read_to_string(directory.join("runner.token"))
-            .expect("azro runner should save beside the script"),
-        "azro-runner-test"
-    );
+    assert_script_directory(&output.stdout, &directory);
 
     fs::remove_dir_all(directory).expect("temporary directory should be removed");
 }

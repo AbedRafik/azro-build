@@ -30,7 +30,6 @@ azro-lexer = { path = "../azro-lexer" }
 azro-parser = { path = "../azro-parser" }
 azro-diagnostics = { path = "../azro-diagnostics" }
 azro-interpreter = { path = "../azro-interpreter" }
-azro-std = { path = "../azro-std" }
 azro-pkg = { path = "../azro-pkg" }
 azro-syntax = { path = "../azro-syntax" }
 azro-analysis = { path = "../azro-analysis" }
