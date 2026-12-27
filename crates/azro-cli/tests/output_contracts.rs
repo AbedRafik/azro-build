@@ -330,7 +330,7 @@ fn color_always_writes_the_sequences_on_a_pipe() {
     assert!(
         outcome
             .stdout
-            .contains("\x1b[1mUsage:\x1b[0m azroc [OPTIONS] [COMMAND]"),
+            .contains("\x1b[1mUsage:\x1b[0m azroc [OPTIONS] <COMMAND>"),
         "{outcome:?}"
     );
     assert!(
@@ -358,12 +358,12 @@ fn a_usage_error_exits_2_on_the_error_stream_only() {
         "{outcome:?}"
     );
     assert!(
-        outcome.stderr.contains("Usage: azroc [OPTIONS] [COMMAND]"),
+        outcome.stderr.contains("Usage: azroc [OPTIONS] <COMMAND>"),
         "{outcome:?}"
     );
     assert_eq!(
         outcome.stderr,
-        "error: unexpected argument '--bogus' found\n\nUsage: azroc [OPTIONS] [COMMAND]\n  → run `azroc --help` to read the usage\n"
+        "error: unexpected argument '--bogus' found\n\nUsage: azroc [OPTIONS] <COMMAND>\n  → run `azroc --help` to read the usage\n"
     );
     // Inside a subcommand, the next step names the help of that subcommand.
     let outcome = azroc(&dir, &["run", "--bogus", &good], &[], None);
@@ -400,7 +400,7 @@ fn the_help_and_the_help_of_every_subcommand_go_to_the_output_stream() {
     assert!(
         outcome
             .stdout
-            .starts_with("azro language toolchain\n\nUsage: azroc [OPTIONS] [COMMAND]\n"),
+            .starts_with("azro language toolchain\n\nUsage: azroc [OPTIONS] <COMMAND>\n"),
         "{}",
         outcome.stdout
     );
@@ -413,9 +413,7 @@ fn the_help_and_the_help_of_every_subcommand_go_to_the_output_stream() {
         "{}",
         outcome.stdout
     );
-    for subcommand in [
-        "run", "repl", "check", "verify", "lex", "ast", "info", "build",
-    ] {
+    for subcommand in ["run", "build", "check", "verify", "lex", "ast", "info"] {
         let outcome = azroc(&dir, &[subcommand, "--help"], &[], None);
         assert_eq!(outcome.code, 0, "{subcommand}: {outcome:?}");
         assert!(outcome.stderr.is_empty(), "{subcommand}: {outcome:?}");
@@ -480,33 +478,38 @@ fn info_prints_the_version_the_license_and_the_standard_library() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Without a subcommand there is nothing to do: `azroc` answers the help of
+/// clap on the error stream, with the code of a command line without
+/// arguments, the one of a usage error. A global option alone is not a
+/// subcommand: clap then says that one is required.
 #[test]
-fn a_piped_repl_reports_its_errors_on_the_error_stream() {
-    let dir = temp_dir("repl");
-    let outcome = azroc(&dir, &["repl"], &[], Some("1 < 2 < 3\nnope\n"));
-    assert_eq!(outcome.code, 0, "{outcome:?}");
-    // The banner and the goodbye stay on the output stream; the errors do not.
-    assert!(outcome.stdout.contains("Goodbye!"), "{outcome:?}");
-    assert!(!outcome.stdout.contains("error"), "{outcome:?}");
+fn without_a_subcommand_azroc_prints_its_help_and_exits_with_the_usage_code() {
+    let dir = temp_dir("no-subcommand");
+    let outcome = azroc(&dir, &[], &[], None);
+    assert_eq!(outcome.code, 2, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
     assert!(
         outcome
             .stderr
-            .contains("error: parse error: 1:7: chained comparison"),
+            .starts_with("azro language toolchain\n\nUsage: azroc [OPTIONS] <COMMAND>\n"),
         "{outcome:?}"
     );
+    for subcommand in ["run", "build", "check", "verify", "lex", "ast", "info"] {
+        assert!(
+            outcome.stderr.contains(&format!("  {subcommand} ")),
+            "{subcommand}: {outcome:?}"
+        );
+        assert!(!outcome.stderr.contains("repl"), "{outcome:?}");
+    }
+    assert!(!outcome.stderr.contains(ESCAPE), "{outcome:?}");
+
+    let outcome = azroc(&dir, &["--color", "never"], &[], None);
+    assert_eq!(outcome.code, 2, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
     assert!(
-        outcome.stderr.contains("  1 < 2 < 3\n        ^\n"),
+        outcome.stderr.contains("requires a subcommand"),
         "{outcome:?}"
     );
-    assert!(
-        outcome.stderr.contains(
-            "error: runtime error: name `nope` is not defined\n  → check the spelling of `nope`, or define it before its first use"
-        ),
-        "{outcome:?}"
-    );
-    // One arrow per failure.
-    assert_eq!(outcome.stderr.matches('→').count(), 2, "{outcome:?}");
-    assert!(!outcome.stdout.contains(ESCAPE), "{outcome:?}");
     assert!(!outcome.stderr.contains(ESCAPE), "{outcome:?}");
     let _ = fs::remove_dir_all(&dir);
 }

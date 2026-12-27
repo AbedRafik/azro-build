@@ -126,11 +126,12 @@ pub enum Role {
     Warning,
     /// What succeeded: `OK`, `PASS`.
     Success,
-    /// What guides: the next step after `→`, the values of the REPL, `note:`.
+    /// What guides: the next step after `→`, `note:`.
     Accent,
     /// What structures: the titles and the headers of the help.
     Heading,
-    /// What stays at the margin: the hints of the REPL, `Goodbye!`.
+    /// What stays at the margin: the marks, the versions and the hints of the
+    /// package manager.
     Secondary,
 }
 
@@ -210,7 +211,7 @@ impl Styles {
         self.paint(Role::Success, text)
     }
 
-    /// The next step after `→`, a value of the REPL, `note:`.
+    /// The next step after `→`, `note:`.
     pub fn accent(&self, text: &str) -> String {
         self.paint(Role::Accent, text)
     }

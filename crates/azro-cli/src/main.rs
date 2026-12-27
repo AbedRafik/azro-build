@@ -3,12 +3,11 @@ mod native_consent;
 
 use azro_cli::{report, term};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use azro_interpreter::{Interpreter, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 
 use azro_diagnostics::AzroError;
 use report::Failure;
@@ -39,7 +38,11 @@ impl Streams {
     name = "azroc",
     version = env!("AZRO_BUILD_VERSION"),
     author = "Abed Rafik",
-    about = "azro language toolchain"
+    about = "azro language toolchain",
+    // Without a subcommand there is nothing to do: clap prints its help
+    // and exits with its code of a command line without arguments.
+    arg_required_else_help = true,
+    subcommand_required = true
 )]
 struct Cli {
     /// Skip native-module confirmation prompts; security warnings remain visible.
@@ -54,7 +57,7 @@ struct Cli {
     )]
     color: ColorChoice,
     #[command(subcommand)]
-    command: Option<Command>,
+    command: Command,
 }
 
 #[derive(Subcommand)]
@@ -68,8 +71,6 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Read a program line by line, from a pipe when the input is not a terminal
-    Repl,
     /// Parse and verify a script file without running it
     Check { file: PathBuf },
     /// Print the verdict of the verification of a file
@@ -89,14 +90,13 @@ fn main() {
     NATIVE_LOAD_ASSUME_YES.store(cli.yes, Ordering::Relaxed);
     let streams = Streams::new(cli.color);
     let result = match cli.command {
-        None | Some(Command::Repl) => cmd_repl(&streams),
-        Some(Command::Run { file }) => cmd_run(&file, &streams),
-        Some(Command::Build { file, output }) => cmd_build(&file, output.as_deref(), &streams),
-        Some(Command::Check { file }) => cmd_check(&file, &streams),
-        Some(Command::Verify { file }) => cmd_verify(&file, &streams),
-        Some(Command::Lex { file }) => cmd_lex(&file, &streams),
-        Some(Command::Ast { file }) => cmd_ast(&file, &streams),
-        Some(Command::Info) => {
+        Command::Run { file } => cmd_run(&file, &streams),
+        Command::Build { file, output } => cmd_build(&file, output.as_deref(), &streams),
+        Command::Check { file } => cmd_check(&file, &streams),
+        Command::Verify { file } => cmd_verify(&file, &streams),
+        Command::Lex { file } => cmd_lex(&file, &streams),
+        Command::Ast { file } => cmd_ast(&file, &streams),
+        Command::Info => {
             cmd_info(&streams);
             Ok(())
         }
@@ -462,196 +462,4 @@ fn cmd_info(streams: &Streams) {
     println!(
         "Run `azroc --help` for the commands of the toolchain and `azro --help` for those of the package manager."
     );
-}
-
-/// Stack of the thread that evaluates REPL input, in bytes. The interpreter
-/// allows 1000 nested calls and needs far more stack than the main thread
-/// has; with less, deep recursion aborts the process instead of reporting the
-/// language's recursion error.
-const REPL_STACK_SIZE: usize = 256 * 1024 * 1024;
-
-/// What the interpreter thread reports for one REPL input.
-enum ReplReply {
-    /// The input ran. `Some` holds the value of a trailing expression, ready
-    /// to print; `None` means there is nothing to print.
-    Evaluated(Option<String>),
-    /// The input does not parse.
-    ParseError(AzroError),
-    /// The input failed at run time.
-    RuntimeError(azro_interpreter::RuntimeError),
-    /// The program asked to exit the process with this code.
-    Exit(i32),
-}
-
-/// Own the interpreter and evaluate every input received on `requests`,
-/// reporting each outcome on `replies`. The interpreter is created here and
-/// never leaves: its scopes use `Rc`, which cannot move between threads, and
-/// this thread's stack is large enough for the interpreter's recursion limit.
-fn repl_interpreter_thread(requests: Receiver<String>, replies: Sender<ReplReply>) {
-    azro_std::register_all();
-    let mut interp = Interpreter::new();
-    while let Ok(src) = requests.recv() {
-        let reply = match azro_parser::parse(&src) {
-            Err(e) => ReplReply::ParseError(e),
-            Ok(mut module) => match eval_repl_input(&mut interp, &mut module) {
-                Ok(value) => ReplReply::Evaluated(value),
-                Err(azro_interpreter::RuntimeError::ProcessExit { code }) => ReplReply::Exit(code),
-                Err(e) => ReplReply::RuntimeError(e),
-            },
-        };
-        if replies.send(reply).is_err() {
-            break;
-        }
-    }
-}
-
-/// Run one parsed REPL input exactly once. Every statement but a trailing
-/// expression goes through the module executor. A trailing expression is
-/// taken out of the module and evaluated by the expression evaluator, which
-/// returns its value, so it is not run once as a statement and a second time
-/// for its value.
-fn eval_repl_input(
-    interp: &mut Interpreter,
-    module: &mut azro_ast::Module,
-) -> Result<Option<String>, azro_interpreter::RuntimeError> {
-    let trailing = match module.stmts.pop() {
-        Some(azro_ast::Stmt {
-            node: azro_ast::StmtKind::Expr(expr),
-            ..
-        }) => Some(expr),
-        Some(stmt) => {
-            module.stmts.push(stmt);
-            None
-        }
-        None => None,
-    };
-    interp.exec_module(module)?;
-    let value = match trailing {
-        Some(expr) => interp.eval_expr(&expr, &interp.globals.clone())?,
-        None => return Ok(None),
-    };
-    Ok(match value {
-        Value::None => None,
-        value => Some(value.to_string()),
-    })
-}
-
-/// The prompt of a session: empty when the input is not a terminal. A REPL
-/// that reads a pipe prints neither a prompt nor the echo of its input: its
-/// output is the values of its inputs and nothing else. Without this rule the
-/// output of a piped session depended on `TERM` (rustyline prints the prompt
-/// when the terminal is `dumb` and nothing when it is unset), and a test of the
-/// output could pass or fail on the environment of the run.
-///
-/// The line editor writes the prompt on the output stream, and nothing can
-/// tell it otherwise: the prompt takes the decision of color of that stream.
-fn repl_prompt(buffer: &str, interactive: bool, results: &term::Styles) -> String {
-    if !interactive {
-        return String::new();
-    }
-    if buffer.is_empty() {
-        results.heading(">>> ")
-    } else {
-        results.secondary("... ")
-    }
-}
-
-/// One line of input: from the line editor of a terminal, or from the input
-/// stream of a pipe. `Ok(None)` is the end of the input.
-fn repl_read_line(
-    rl: &mut rustyline::DefaultEditor,
-    prompt: &str,
-    interactive: bool,
-) -> Result<Option<String>, Failure> {
-    if !interactive {
-        let mut line = String::new();
-        let read = std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|error| report::other(format!("read the input: {error}")))?;
-        if read == 0 {
-            return Ok(None);
-        }
-        return Ok(Some(line.trim_end_matches(['\n', '\r']).to_owned()));
-    }
-    match rl.readline(prompt) {
-        Ok(line) => Ok(Some(line)),
-        Err(rustyline::error::ReadlineError::Eof) => {
-            println!();
-            Ok(None)
-        }
-        Err(rustyline::error::ReadlineError::Interrupted) => Ok(Some(String::new())),
-        Err(error) => Err(report::other(error.to_string())),
-    }
-}
-
-fn cmd_repl(streams: &Streams) -> Result<(), Failure> {
-    println!(
-        "{}",
-        streams
-            .results
-            .heading(&format!("azro {} — REPL", env!("AZRO_BUILD_VERSION")))
-    );
-    println!(
-        "{}",
-        streams.results.secondary("Type 'exit' or Ctrl-D to quit.")
-    );
-    println!();
-    let interactive = std::io::stdin().is_terminal();
-    let mut rl =
-        rustyline::DefaultEditor::new().map_err(|error| report::other(error.to_string()))?;
-    // This thread keeps the line editor. The interpreter lives on a thread
-    // with a large stack and receives each input over a channel.
-    let (request_tx, request_rx) = mpsc::channel::<String>();
-    let (reply_tx, reply_rx) = mpsc::channel::<ReplReply>();
-    std::thread::Builder::new()
-        .stack_size(REPL_STACK_SIZE)
-        .spawn(move || repl_interpreter_thread(request_rx, reply_tx))
-        .map_err(report::cannot_spawn)?;
-    let mut buf = String::new();
-    loop {
-        let prompt = repl_prompt(&buf, interactive, &streams.results);
-        let line = match repl_read_line(&mut rl, &prompt, interactive)? {
-            Some(line) => line,
-            None => break,
-        };
-        if line.trim() == "exit" || line.trim() == "quit" {
-            break;
-        }
-        if line.trim_end().ends_with(':') {
-            if interactive {
-                let _ = rl.add_history_entry(&line);
-            }
-            buf.push_str(&line);
-            buf.push('\n');
-            continue;
-        }
-        if interactive {
-            let _ = rl.add_history_entry(&line);
-        }
-        buf.push_str(&line);
-        buf.push('\n');
-        let src = buf.clone();
-        buf.clear();
-        request_tx
-            .send(src.clone())
-            .map_err(|_| report::thread_panicked("REPL interpreter thread"))?;
-        match reply_rx.recv() {
-            Ok(ReplReply::Evaluated(Some(value))) => {
-                println!("{}", streams.results.accent(&value))
-            }
-            Ok(ReplReply::Evaluated(None)) => {}
-            Ok(ReplReply::ParseError(error)) => eprintln!(
-                "{}",
-                report::repl_syntax_error(&src, &error).render(&streams.diagnostics)
-            ),
-            Ok(ReplReply::RuntimeError(error)) => eprintln!(
-                "{}",
-                report::repl_runtime_error(&error).render(&streams.diagnostics)
-            ),
-            Ok(ReplReply::Exit(code)) => std::process::exit(code),
-            Err(_) => return Err(report::thread_panicked("REPL interpreter thread")),
-        }
-    }
-    println!("{}", streams.results.secondary("Goodbye!"));
-    Ok(())
 }

@@ -235,19 +235,6 @@ pub fn syntax_error_as(
         .with_next_step(syntax_next_step(program, error, path, command))
 }
 
-/// An error of the lexer or of the parser on one input of the REPL: there
-/// is no file, and the source line is the input itself.
-pub fn repl_syntax_error(src: &str, error: &AzroError) -> Failure {
-    let (loc, hint) = location_and_hint(error);
-    Failure::new(error.to_string())
-        .with_excerpt(source_excerpt(
-            src,
-            loc,
-            span_len(line_at(src, loc), loc.column, hint),
-        ))
-        .with_next_step("correct the input under the caret and send it again")
-}
-
 /// A verified file that the verification refuses: the report of the
 /// pipeline is printed before this error.
 pub fn verification_refused(path: &Path, reason: &str, consequence: &str) -> Failure {
@@ -315,19 +302,12 @@ pub fn other(what: impl Into<String>) -> Failure {
 /// A runtime error of the program `path`: the interpreter reports no
 /// position, so the file is what is known.
 pub fn runtime_error(path: &Path, error: &RuntimeError) -> Failure {
-    runtime_failure("", error).at(path.display().to_string())
+    runtime_failure(error).at(path.display().to_string())
 }
 
-/// A runtime error of one input of the REPL: there is no file, and the
-/// first line keeps the kind `runtime error` the REPL always reported.
-pub fn repl_runtime_error(error: &RuntimeError) -> Failure {
-    runtime_failure("runtime error: ", error)
-}
-
-/// The failure of a runtime error; `prefix` names its kind when the
-/// message does not.
-fn runtime_failure(prefix: &str, error: &RuntimeError) -> Failure {
-    let failure = Failure::new(format!("{prefix}{error}"));
+/// The failure of a runtime error.
+fn runtime_failure(error: &RuntimeError) -> Failure {
+    let failure = Failure::new(error.to_string());
     if let RuntimeError::TypeError { msg } = error
         && let Some((cause, next_step)) = native_refusal(msg)
     {
@@ -609,15 +589,6 @@ mod tests {
                 .ends_with("→ use an index from 0 to 2: the value has 3 elements"),
             "{}",
             index.next_step
-        );
-        // The REPL names the kind `runtime error`, as it always did, and
-        // has no file to place it in.
-        let repl = repl_runtime_error(&RuntimeError::UndefinedName {
-            name: "nope".to_owned(),
-        });
-        assert_eq!(
-            repl.render(&plain_styles()),
-            "error: runtime error: name `nope` is not defined\n  → check the spelling of `nope`, or define it before its first use"
         );
     }
 
