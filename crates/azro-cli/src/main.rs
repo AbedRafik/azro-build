@@ -455,7 +455,7 @@ fn cmd_info(streams: &Streams) {
     println!();
     println!("{}", streams.results.heading("Standard library"));
     println!(
-        "21 modules: math, string, list, dict, io, time, random, json, os, api, keyboard, mouse, crypto, fs, regex, terminal, process, env, set, base64, uuid"
+        "18 modules: math, string, list, dict, io, time, random, json, os, crypto, fs, regex, terminal, process, env, set, base64, uuid"
     );
     println!();
     println!("{}", streams.results.heading("Commands"));

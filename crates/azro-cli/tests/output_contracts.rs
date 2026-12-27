@@ -458,7 +458,7 @@ fn info_prints_the_version_the_license_and_the_standard_library() {
         "Abed Rafik",
         "https://github.com/AbedRafik/azro-lang",
         "Standard library",
-        "21 modules: math, string, list, dict, io, time",
+        "18 modules: math, string, list, dict, io, time",
         "base64, uuid",
         "Commands",
         "Run `azroc --help` for the commands of the toolchain and `azro --help` for those of the package manager.",

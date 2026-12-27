@@ -88,8 +88,7 @@ pub const CANONICAL_OPERATORS: &[&str] = &[
 ];
 
 pub const CANONICAL_STDLIB: &[&str] = &[
-    "math", "string", "list", "dict", "io", "time", "random", "json", "os", "api", "keyboard",
-    "mouse",
+    "math", "string", "list", "dict", "io", "time", "random", "json", "os",
 ];
 
 // =========================================================================

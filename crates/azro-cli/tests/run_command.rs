@@ -9,7 +9,7 @@ fn temp_dir(label: &str) -> PathBuf {
         .expect("system clock should be after Unix epoch")
         .as_nanos();
     let path = std::env::temp_dir().join(format!(
-        "azro-market-watch-{label}-{}-{nonce}",
+        "azro-run-command-{label}-{}-{nonce}",
         std::process::id()
     ));
     fs::create_dir_all(&path).expect("temporary directory should be created");
@@ -26,39 +26,8 @@ fn run_azro(script: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_azroc"))
         .arg("run")
         .arg(script)
-        .env_remove("FINNHUB_TOKEN")
         .output()
         .expect("azroc should run the test script")
-}
-
-#[test]
-fn market_watch_prompts_for_a_token_on_first_run_without_network_access() {
-    let directory = temp_dir("first-run");
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/projects/market_watch/main.az");
-    let script = directory.join("main.az");
-    fs::copy(source, &script).expect("Market Watch source should be copied");
-
-    let output = run_azro(&script);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    assert!(
-        output.status.success(),
-        "Market Watch should exit cleanly when stdin is closed.\nstdout:\n{}\nstderr:\n{}",
-        stdout,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        stdout.contains("FIRST-TIME SETUP") && stdout.contains("No token was entered"),
-        "Expected a first-run token prompt and a clean EOF message, got:\n{}",
-        stdout
-    );
-    assert!(
-        !directory.join("market_watch.token").exists(),
-        "An empty token must never be saved"
-    );
-
-    fs::remove_dir_all(directory).expect("temporary directory should be removed");
 }
 
 #[test]
@@ -71,7 +40,7 @@ fn azro_exposes_the_script_directory_and_private_file_writer() {
 import io
 import os
 
-token_path = os.path_join(__script_dir__, "market_watch.token")
+token_path = os.path_join(__script_dir__, "private.token")
 io.write_private_file(token_path, "test-token-not-a-real-secret")
 ? __script_dir__
 "#,
@@ -85,7 +54,7 @@ io.write_private_file(token_path, "test-token-not-a-real-secret")
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let saved = directory.join("market_watch.token");
+    let saved = directory.join("private.token");
     assert!(
         saved.is_file(),
         "token must be saved beside the Azro script"
