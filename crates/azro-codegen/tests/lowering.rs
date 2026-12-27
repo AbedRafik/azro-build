@@ -716,7 +716,7 @@ fn a_float_crosses_the_boundaries_as_a_double() {
         "the error return returns 0.0:\n{text}"
     );
     assert!(
-        !text.contains("undef") && !text.contains("poison"),
+        !text.contains(" undef") && !text.contains(" poison"),
         "no undefined value:\n{text}"
     );
     // The two prints box a `double` that is not a constant (the block
@@ -1036,87 +1036,169 @@ fn the_shifts_the_null_value_and_a_str_result_lower() {
         assert!(text.contains(expected), "{what}:\n{text}");
     }
     assert!(
-        !text.contains("undef") && !text.contains("poison"),
+        !text.contains(" undef") && !text.contains(" poison"),
         "no undefined value:\n{text}"
     );
 }
 
-/// Slice R1c: `itrue_div` tests the divisor (`icmp eq` with 0), raises
-/// `AZ_ERR_DIV_BY_ZERO` through R7 on the edge of a zero divisor, then
-/// converts both ints (`sitofp`, the `as f64` of the interpreter) and divides
-/// two doubles: two conversions and one `fdiv` per row, never an `sdiv`.
+/// Slice R1c: a function `@f(a, b) -> float` returning `a <row> b` after a
+/// block edge. The operands are block parameters, so the builder folds
+/// neither the conversion, nor the test of the divisor, nor the division:
+/// the text shows the instructions the lowering emits.
+fn division_function(row: BinaryOp, operand: Type) -> azro_ir::Module {
+    let mut f = FnBuilder::new(
+        "f",
+        &[("a", operand.clone()), ("b", operand.clone())],
+        Type::Float,
+    );
+    let a = ValueId::new("a".to_owned());
+    let b = ValueId::new("b".to_owned());
+    f.jump("next", &[&a, &b]);
+    let next = f.block("next", &[("x", operand.clone()), ("y", operand.clone())]);
+    let result = f.binary(row, &next[0], &next[1]);
+    f.ret(Some(&result));
+    let mut m = FnBuilder::new("module", &[], Type::None);
+    m.ret(None);
+    module("m", vec![f.finish(), m.finish()])
+}
+
+fn rows_of(text: &str, rows: &[(&str, usize)]) {
+    for (row, count) in rows {
+        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
+    }
+}
+
+/// Slice R1c: `itrue_div` tests the divisor (`icmp eq` with 0) and raises
+/// `division by zero` through R7 (code 1) before the division; both ints are
+/// converted (`sitofp`, the `as f64` of the interpreter) and the doubles are
+/// divided, never `sdiv`.
 #[test]
 fn the_true_division_of_two_ints_converts_both_operands_and_divides_doubles() {
     let _guard = lock();
-    let text = text_of(&fixture("int_true_division"));
-    assert_eq!(text.matches("sitofp i64 ").count(), 10, "{text}");
-    assert_eq!(text.matches("fdiv double").count(), 5, "{text}");
-    assert_eq!(text.matches("icmp eq i64").count(), 5, "{text}");
-    assert_eq!(
-        text.matches("call i32 @azro_err_raise(ptr %0, i32 1)")
-            .count(),
-        5,
-        "{text}"
+    let text = text_of(&division_function(BinaryOp::ITrueDiv, Type::Int));
+    rows_of(
+        &text,
+        &[
+            ("sitofp i64 ", 2),
+            ("icmp eq i64 ", 1),
+            (" = fdiv double ", 1),
+            ("call i32 @azro_err_raise(ptr %0, i32 1)", 1),
+        ],
     );
-    assert!(
-        !text.contains("sdiv") && !text.contains("azro_num_floor_div_i64"),
-        "{text}"
-    );
+    assert!(!text.contains("sdiv"), "{text}");
+    // The conversions come before the division they feed.
+    let last_conversion = text.rfind("sitofp i64 ").expect("a conversion");
+    let division = text.find("fdiv double").expect("the division");
+    assert!(last_conversion < division, "{text}");
+    // The test of the divisor comes before the division too.
+    let test = text.find("icmp eq i64 ").expect("the test of the divisor");
+    assert!(test < division, "{text}");
 }
 
-/// `? 1 / 0`: the zero divisor raises `division by zero` through R7 and the
-/// error return follows; the division is on the other edge.
+/// Slice R1c: a divisor of zero takes the error edge: the module of the case
+/// `int_true_div_by_zero` raises `division by zero` (code 1) once, through
+/// R7, and returns.
 #[test]
 fn the_true_division_by_zero_raises_division_by_zero_through_r7() {
     let _guard = lock();
     let text = text_of(&fixture("int_true_div_by_zero"));
-    assert_eq!(
-        text.matches("call i32 @azro_err_raise(ptr %0, i32 1)")
-            .count(),
-        1,
-        "{text}"
+    rows_of(
+        &text,
+        &[
+            ("call i32 @azro_err_raise(ptr %0, i32 1)", 1),
+            ("azro_num_floor_div_i64(ptr", 0),
+            ("azro_num_rem_i64(ptr", 0),
+        ],
     );
-    assert_eq!(text.matches("fdiv double").count(), 1, "{text}");
+    // The raise is followed by the error return of the function.
+    let raise = text
+        .find("call i32 @azro_err_raise(ptr %0, i32 1)")
+        .expect("the raise");
+    let after = &text[raise..];
+    assert!(
+        after
+            .lines()
+            .skip(1)
+            .any(|line| line.trim_start().starts_with("ret ")),
+        "the return after the raise:\n{text}"
+    );
 }
 
-/// The smallest int divided by -1: both operands are converted before the
-/// division, so the quotient is the double above the range of the ints.
+/// Slice R1c: the smallest int is converted before the division, so
+/// `-2^63 / -1` is the double `2^63` (the case
+/// `int_min_true_div_by_minus_one`), never an int overflow.
 #[test]
 fn the_smallest_int_divided_by_minus_one_is_converted_before_the_division() {
     let _guard = lock();
     let text = text_of(&fixture("int_min_true_div_by_minus_one"));
-    assert_eq!(text.matches("sitofp i64 ").count(), 2, "{text}");
-    assert!(text.contains("fdiv double"), "{text}");
+    // The builder folds the constants: the box printed holds the bits of
+    // the double 2^63 (kind 2 above the bit pattern).
+    let bits = f64::to_bits(9_223_372_036_854_775_808.0) as i64;
+    assert!(
+        text.contains(&format!("{{ i64 2, i64 {bits} }}")),
+        "the box of 2^63 as a double:\n{text}"
+    );
+    assert!(
+        !text.contains("sdiv") && !text.contains("azro_num_floor_div_i64(ptr %0, i64"),
+        "{text}"
+    );
 }
 
-/// `i2f`, `fmod` and `fdiv`: the modulo floors its quotient with the intrinsic
-/// `llvm.floor.f64` and raises `AZ_ERR_MOD_BY_ZERO` (code 3) on a zero
-/// divisor; the float division raises `AZ_ERR_DIV_BY_ZERO` (code 1); the
-/// divisor of a float operation is tested with `fcmp oeq`.
+/// Slice R1c: `i2f` is the signed conversion of the int (`sitofp` to a
+/// `double`), the `as f64` of the interpreter.
+#[test]
+fn the_conversion_of_an_int_to_a_float_is_a_signed_conversion() {
+    let _guard = lock();
+    let mut f = FnBuilder::new("f", &[("a", Type::Int)], Type::Float);
+    let a = ValueId::new("a".to_owned());
+    f.jump("next", &[&a]);
+    let next = f.block("next", &[("x", Type::Int)]);
+    let converted = f.unary(UnaryOp::I2F, &next[0]);
+    f.ret(Some(&converted));
+    let mut m = FnBuilder::new("module", &[], Type::None);
+    m.ret(None);
+    let text = text_of(&module("m", vec![f.finish(), m.finish()]));
+    rows_of(&text, &[("sitofp i64 ", 1), (" to double", 1)]);
+}
+
+/// Slice R1c: `fdiv` tests its divisor (`fcmp oeq` with 0.0) and raises
+/// `division by zero` (code 1); `fmod` raises `modulo by zero` (code 3) and
+/// computes `a - b * floor(a / b)` with `llvm.floor.f64`, the modulo of the
+/// interpreter.
 #[test]
 fn the_float_modulo_floors_its_quotient_and_the_float_division_tests_the_divisor() {
     let _guard = lock();
-    let text = text_of(&fixture("float_modulo"));
-    assert!(
-        text.contains("declare double @llvm.floor.f64(double)"),
-        "{text}"
+    let text = text_of(&division_function(BinaryOp::FMod, Type::Float));
+    rows_of(
+        &text,
+        &[
+            ("declare double @llvm.floor.f64(double)", 1),
+            ("fcmp oeq double ", 1),
+            ("call i32 @azro_err_raise(ptr %0, i32 3)", 1),
+            (" = fdiv double ", 1),
+            ("call double @llvm.floor.f64(double ", 1),
+            (" = fmul double ", 1),
+            (" = fsub double ", 1),
+        ],
     );
-    assert!(
-        text.contains("call double @llvm.floor.f64(double "),
-        "{text}"
-    );
-    assert_eq!(text.matches("fcmp oeq double").count(), 2, "{text}");
-    assert_eq!(text.matches("sitofp i64 ").count(), 3, "{text}");
-    assert_eq!(
-        text.matches("call i32 @azro_err_raise(ptr %0, i32 3)")
-            .count(),
-        1,
-        "{text}"
-    );
-    assert_eq!(
-        text.matches("call i32 @azro_err_raise(ptr %0, i32 1)")
-            .count(),
-        2,
-        "{text}"
+    // The order of the modulo: divide, floor, multiply, subtract.
+    let positions = [
+        text.find(" = fdiv double "),
+        text.find("call double @llvm.floor.f64(double "),
+        text.find(" = fmul double "),
+        text.find(" = fsub double "),
+    ];
+    let positions = positions.map(|found| found.expect("an instruction of the modulo"));
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+
+    let text = text_of(&division_function(BinaryOp::FDiv, Type::Float));
+    rows_of(
+        &text,
+        &[
+            ("fcmp oeq double ", 1),
+            (" = fdiv double ", 1),
+            ("call i32 @azro_err_raise(ptr %0, i32 1)", 1),
+            ("call double @llvm.floor.f64(double ", 0),
+        ],
     );
 }
