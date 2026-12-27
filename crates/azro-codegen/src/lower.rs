@@ -88,7 +88,13 @@ fn unsupported(
 /// The reason a type is outside the slice.
 fn type_reason(ty: &Type) -> Option<&'static str> {
     match ty {
-        Type::Int | Type::Bool | Type::None | Type::Float | Type::Dynamic | Type::Union(_) => None,
+        Type::Int
+        | Type::Bool
+        | Type::None
+        | Type::Float
+        | Type::Str
+        | Type::Dynamic
+        | Type::Union(_) => None,
         Type::Function => Some("function values are outside the slice"),
     }
 }
@@ -955,9 +961,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 ),
             ));
         }
-        for (phi, arg) in phis.iter().zip(args) {
+        for (index, arg) in args.iter().enumerate() {
             let value = self.edge_value(self.value(arg)?, position)?;
-            phi.add_incoming(&[(&value, predecessor)]);
+            self.phis[target.as_str()][index].add_incoming(&[(&value, predecessor)]);
         }
         Ok(())
     }
@@ -1325,16 +1331,17 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     // runtime of this slice does not implement it, so the
                     // count is decided here and must be a constant.
                     (op @ (BinaryOp::IShl | BinaryOp::IShr), Val::Int(l), Val::Int(r)) => {
-                        let count = r
-                            .get_zero_extended_constant()
-                            .filter(|count| *count <= 63)
-                            .ok_or_else(|| {
-                                unsupported(
+                        let count = match r.get_zero_extended_constant() {
+                            Some(count) if count <= 63 => count,
+                            _ => {
+                                return Err(unsupported(
                                     position,
                                     format!("{op} on {} and {}", self.ty(lhs)?, self.ty(rhs)?),
                                     SHIFT_COUNT,
-                                )
-                            })?;
+                                ));
+                            }
+                        };
+
                         let _ = count;
                         if matches!(op, BinaryOp::IShl) {
                             Val::Int(
