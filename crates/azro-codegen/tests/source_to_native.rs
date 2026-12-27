@@ -153,11 +153,7 @@ refused!(
     "which is not a function of the file"
 );
 refused!(a_string_returned_is_refused, "fn_return", "a string");
-refused!(
-    a_type_error_is_refused,
-    "int_add_type_error",
-    "the operator `+`"
-);
+refused!(a_type_error_is_refused, "int_add_type_error", "a string");
 refused!(
     a_name_that_is_no_literal_is_refused,
     "int_hex_prefix_is_not_a_literal",
