@@ -610,28 +610,23 @@ fn a_float_constant_is_a_double_boxed_with_its_bit_pattern_and_printed() {
     let _guard = lock();
     let text = text_of(&printed_floats(&[2.5, 4.0]));
 
-    // ABI 3.1: the constants are `double`s and keep their value.
-    assert!(
-        has_double(&text, "2.500000e+00", 2.5),
-        "the constant 2.5:\n{text}"
-    );
-    assert!(
-        has_double(&text, "4.000000e+00", 4.0),
-        "the constant 4.0:\n{text}"
-    );
-
     // ABI 3.3: the box `AZVK_FLOAT`, stored in the slot of the print: the
     // kind byte alone in `meta`, and the bit pattern of the double in the
-    // payload, through a `bitcast` the builder folds on the constant.
-    assert!(
-        text.matches("store %azro.value { i64 2, i64 bitcast (double ")
-            .count()
-            == 2,
-        "the box of each float:\n{text}"
-    );
-    assert!(
-        text.matches(" to i64) }, ptr %print.slot.").count() == 2,
-        "the payload is the bits of the double:\n{text}"
+    // payload. The lowering bitcasts the `double` to `i64`; on a constant
+    // LLVM folds that cast into the integer of the bits (4612811918334230528
+    // is the pattern of 2.5), never into the integer value of the number.
+    let box_of = |number: f64| {
+        format!(
+            "store %azro.value {{ i64 2, i64 {} }}, ptr %print.slot.",
+            number.to_bits()
+        )
+    };
+    assert!(text.contains(&box_of(2.5)), "the box of 2.5:\n{text}");
+    assert!(text.contains(&box_of(4.0)), "the box of 4.0:\n{text}");
+    assert_eq!(
+        text.matches("store %azro.value { i64 2, i64 ").count(),
+        2,
+        "one float box per print:\n{text}"
     );
 
     // R3 prints each box: the call with the context and the slot, then the
