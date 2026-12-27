@@ -55,7 +55,7 @@
 //! implicit return.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use azro_ast::{
     AssignTarget, BinOp, ContractKind, Expr, ExprKind, FnDef, Span, Stmt, StmtKind, TypeExpr,
@@ -112,6 +112,10 @@ pub struct Translated {
     /// The type of every parameter and every local of the function, by
     /// name: the type of the value the name holds where the body ends.
     pub locals: BTreeMap<String, Type>,
+    /// Whether the result of the function is still open: a `return` gives a
+    /// call of a function whose own result is not settled (the native entry
+    /// [`translate_entry`]). The result is then provisional.
+    pub result_open: bool,
 }
 
 /// Checks the signature of `def` and returns its parameters of the IR: every
@@ -214,9 +218,56 @@ pub fn translate_function(
     callees: &[(String, usize)],
     lines: &Lines,
 ) -> Result<Translated, Outside> {
+    translate_in(def, span, params, callees, None, false, lines)
+}
+
+/// Translates `def` for the native entry (card AZ-0137): `callees` lists the
+/// functions of the file, and `results` the result type of each one,
+/// which every call writes. A `while` loop, `break`, `continue` and `and` and
+/// `or` are translated; a construct outside the subset is refused. While
+/// `provisional`, a call of a function whose result `results` does not hold
+/// yet gives a value whose type is open ([`Translated::result_open`]).
+pub fn translate_entry(
+    def: &FnDef,
+    span: Span,
+    params: Vec<Param>,
+    callees: &[(String, usize)],
+    results: &HashMap<String, Type>,
+    provisional: bool,
+    lines: &Lines,
+) -> Result<Translated, Outside> {
+    translate_in(
+        def,
+        span,
+        params,
+        callees,
+        Some(results),
+        provisional,
+        lines,
+    )
+}
+
+fn translate_in(
+    def: &FnDef,
+    span: Span,
+    params: Vec<Param>,
+    callees: &[(String, usize)],
+    results: Option<&HashMap<String, Type>>,
+    provisional: bool,
+    lines: &Lines,
+) -> Result<Translated, Outside> {
     let mut script = Script::default();
     let at = lines.position(span.start);
-    let mut builder = Builder::new(lines, def, &params, callees, &mut script, at);
+    let mut builder = Builder::new(
+        lines,
+        def,
+        &params,
+        callees,
+        results,
+        provisional,
+        &mut script,
+        at,
+    );
     builder.stmts(&def.body, &mut script)?;
     // Whether the body can end without a `return`.
     let falls_off = !builder.dead;
@@ -234,6 +285,7 @@ pub fn translate_function(
     }
     let returned = std::mem::take(&mut builder.returned);
     let returned_none = builder.returned_none;
+    let returned_unknown = builder.returned_unknown;
     let at_return = std::mem::take(&mut builder.at_return);
     let locals = builder.locals();
     let mut function = builder.finish(def, params);
@@ -243,12 +295,17 @@ pub fn translate_function(
     } else {
         return_bare(&mut function);
     }
-    let ownership = ownership_body(&def.name, &script, lines.position(span.end));
+    // The ownership facts are those of the verification; the native entry
+    // decides none.
+    let empty = Script::default();
+    let used_script = if results.is_some() { &empty } else { &script };
+    let ownership = ownership_body(&def.name, used_script, lines.position(span.end));
     Ok(Translated {
         function,
         ownership,
         at_return,
         locals,
+        result_open: returned.is_empty() && returned_unknown && !returned_none,
     })
 }
 
@@ -358,6 +415,122 @@ pub fn describe_stmt(stmt: &Stmt) -> String {
         | StmtKind::Pass => "a statement outside the fragment",
     }
     .to_owned()
+}
+
+/// Names the construct of a statement of the top level of a file that the
+/// native entry refuses before translating anything. `None` for a statement
+/// the translation of the module body decides (`while` included) and for a
+/// function definition, which is a function of the module.
+pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
+    match &stmt.node {
+        StmtKind::FnDef(_)
+        | StmtKind::Let { .. }
+        | StmtKind::Assign { .. }
+        | StmtKind::AugAssign { .. }
+        | StmtKind::Return(_)
+        | StmtKind::Expr(_)
+        | StmtKind::If { .. }
+        | StmtKind::While { .. }
+        | StmtKind::Pass => None,
+        StmtKind::Import { .. } | StmtKind::FromImport { .. } | StmtKind::Export { .. } => {
+            Some("an import or an export".to_owned())
+        }
+        StmtKind::ClassDef(_) => Some("a class definition".to_owned()),
+        _ => Some(describe_stmt(stmt)),
+    }
+}
+
+/// A type as a refusal names it.
+fn describe_type(ty: &Type) -> String {
+    match ty {
+        Type::Int => "an `int`".to_owned(),
+        Type::Float => "a `float`".to_owned(),
+        Type::Bool => "a `bool`".to_owned(),
+        Type::Str => "a `str`".to_owned(),
+        Type::None => "the null value".to_owned(),
+        Type::Function => "a function".to_owned(),
+        Type::Dynamic => "a boxed value".to_owned(),
+        Type::Union(_) => "a value of several possible types".to_owned(),
+    }
+}
+
+/// The union of the operand types of `and` or `or`, in the table order of
+/// R2. The operands are scalars of the slice; a box has no union.
+fn union_of(types: &[Type]) -> Result<Type, Outside> {
+    let mut members = Vec::new();
+    for candidate in [
+        Type::Int,
+        Type::Float,
+        Type::Bool,
+        Type::Str,
+        Type::None,
+        Type::Function,
+    ] {
+        if types.contains(&candidate) {
+            members.push(candidate);
+        }
+    }
+    if members.len() != types.len() {
+        return Err(Outside::new(
+            "a logical operator on a boxed value",
+            Span::new(0, 0),
+        ));
+    }
+    Ok(Type::Union(members))
+}
+
+/// The names a list of statements assigns: the targets of `let`, of an
+/// assignment and of an augmented assignment, in the arms of its `if`
+/// statements and in the bodies of its loops. A `while` loop carries them
+/// across its iterations.
+fn assigned_in(list: &[Stmt]) -> BTreeSet<String> {
+    fn walk(list: &[Stmt], names: &mut BTreeSet<String>) {
+        for stmt in list {
+            match &stmt.node {
+                StmtKind::Let { name, .. } => {
+                    names.insert(name.clone());
+                }
+                StmtKind::Assign {
+                    target: AssignTarget::Name(name),
+                    ..
+                } => {
+                    names.insert(name.clone());
+                }
+                StmtKind::AugAssign { target, .. } => {
+                    names.insert(target.clone());
+                }
+                StmtKind::If {
+                    then_body,
+                    elif_clauses,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, names);
+                    for (_, body) in elif_clauses {
+                        walk(body, names);
+                    }
+                    if let Some(body) = else_body {
+                        walk(body, names);
+                    }
+                }
+                StmtKind::While { body, .. } => walk(body, names),
+                _ => {}
+            }
+        }
+    }
+    let mut names = BTreeSet::new();
+    walk(list, &mut names);
+    names
+}
+
+/// The statements a `while` loop of the native entry is translating: its
+/// edges and the locals it carries.
+struct Loop {
+    head: Label,
+    head_params: Vec<Param>,
+    exit: Label,
+    exit_params: Vec<Param>,
+    carried: Vec<String>,
 }
 
 /// Names the construct of an expression outside the fragment.
@@ -591,14 +764,29 @@ struct Builder<'a> {
     /// Whether a raising instruction was emitted: the function then has an
     /// `err` block.
     raising: bool,
+    /// The native entry: the result type of every function defined before
+    /// this one, which each call writes. `None` for the verification.
+    results: Option<&'a HashMap<String, Type>>,
+    /// The native entry, while the results of the file are being settled: a
+    /// call of a function whose result is not known yet is open, not refused.
+    provisional: bool,
+    /// The values whose type is open (see `provisional`).
+    unknown: HashSet<ValueId>,
+    /// The `while` loops being translated, innermost last.
+    loops: Vec<Loop>,
+    /// Whether a `return` gave a value whose type is open.
+    returned_unknown: bool,
 }
 
 impl<'a> Builder<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         lines: &'a Lines,
         def: &FnDef,
         params: &[Param],
         callees: &[(String, usize)],
+        results: Option<&'a HashMap<String, Type>>,
+        provisional: bool,
         script: &mut Script,
         at: Position,
     ) -> Self {
@@ -632,7 +820,341 @@ impl<'a> Builder<'a> {
                 .any(|clause| matches!(clause.kind, ContractKind::Ensures)),
             callees: callees.to_vec(),
             raising: false,
+            results,
+            provisional,
+            unknown: HashSet::new(),
+            loops: Vec::new(),
+            returned_unknown: false,
         }
+    }
+
+    /// Whether the function is translated for the native entry.
+    fn executable(&self) -> bool {
+        self.results.is_some()
+    }
+
+    /// `%v = op -> ty`: a value whose result type is written (R1).
+    fn compute_typed(&mut self, prefix: &str, op: Op, ty: Type, span: Span) -> ValueId {
+        let value = self.fresh_value(prefix);
+        self.types.insert(value.clone(), ty.clone());
+        self.emit(Some(value.clone()), Some(ty), op, span);
+        value
+    }
+
+    /// A call of a function whose result is not settled: its type is open.
+    fn compute_open(&mut self, prefix: &str, op: Op, span: Span) -> ValueId {
+        let value = self.compute(prefix, op, span);
+        self.unknown.insert(value.clone());
+        value
+    }
+
+    /// Whether `value` is a box already.
+    fn is_box(&self, value: &ValueId) -> bool {
+        matches!(self.type_of(value), Type::Dynamic | Type::Union(_))
+    }
+
+    /// The condition of a control-flow construct of the native entry: a
+    /// `bool` as is, an `int` through `truthy`, as the interpreter decides
+    /// truthiness; a value of another type is outside the subset.
+    fn condition(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        let value = self.expr(expr, script)?;
+        // The verification keeps the value of the condition as it is.
+        if self.results.is_none() {
+            return Ok(value);
+        }
+        self.condition_of(value, expr.span)
+    }
+
+    /// The parameters that carry `carried` across a `while` loop, typed as
+    /// the values they hold where the loop starts.
+    fn carried_params(
+        &mut self,
+        carried: &[String],
+        before: &HashMap<String, ValueId>,
+    ) -> Result<Vec<Param>, Outside> {
+        let mut params = Vec::new();
+        for name in carried {
+            let ty = match self.type_of(&before[name]) {
+                Type::Int | Type::Bool => self.type_of(&before[name]),
+                Type::Dynamic if self.provisional => Type::Int,
+                ty => {
+                    return Err(Outside::new(
+                        &format!(
+                            "the local `{name}`, which the loop assigns and which holds {}",
+                            describe_type(&ty)
+                        ),
+                        Span::new(0, 0),
+                    ));
+                }
+            };
+            let value = self.fresh_value(&format!("{name}."));
+            self.types.insert(value.clone(), ty.clone());
+            params.push(Param { name: value, ty });
+        }
+        Ok(params)
+    }
+
+    /// The values of `carried` in `env`, as the arguments of an edge to a
+    /// block whose parameters they are.
+    fn carried_args(&mut self, carried: &[String], env: &HashMap<String, ValueId>) -> Vec<ValueId> {
+        carried.iter().map(|name| env[name].clone()).collect()
+    }
+
+    /// The arguments of an edge to the block of a loop whose parameters are
+    /// `params`: the values the carried names hold here, each of the type
+    /// of its parameter.
+    fn loop_args(&mut self, carried: &[String], params: &[Param]) -> Result<Vec<ValueId>, Outside> {
+        let mut args = Vec::new();
+        for (name, param) in carried.iter().zip(params) {
+            let value = self.env[name].clone();
+            if !self.unknown.contains(&value) && self.type_of(&value) != param.ty {
+                return Err(Outside::new(
+                    &format!(
+                        "the local `{name}`, which the body of the `while` assigns a value of another type"
+                    ),
+                    Span::new(0, 0),
+                ));
+            }
+            args.push(value);
+        }
+        Ok(args)
+    }
+
+    /// `while cond: body` with `break` and `continue` (the native entry), in
+    /// the shape of the fixtures `while_loop` and `while_break_continue`:
+    /// `head` receives the locals the body assigns, decides, and edges to
+    /// `body` or to `exit` with the same locals; `continue` and the end of
+    /// the body edge to `head`, `break` to `exit`. A local defined in the
+    /// body lives in the body only.
+    fn while_loop(
+        &mut self,
+        condition: &Expr,
+        body: &[Stmt],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let carried: Vec<String> = assigned_in(body)
+            .into_iter()
+            .filter(|name| self.env.contains_key(name))
+            .collect();
+        let before = self.env.clone();
+        let loc = self.lines.loc(span.start);
+        let head = self.fresh_label();
+        let body_label = self.fresh_label();
+        let exit = self.fresh_label();
+        let head_params = self.carried_params(&carried, &before)?;
+        let exit_params = self.carried_params(&carried, &before)?;
+        let args = self.carried_args(&carried, &before);
+        self.terminate(Terminator::Jump {
+            target: head.clone(),
+            args,
+            loc,
+        });
+        self.start(head.clone());
+        self.current.params = head_params.clone();
+        let cond = self.condition(condition, script)?;
+        self.terminate(Terminator::Br {
+            cond,
+            then_edge: Edge {
+                target: body_label.clone(),
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: exit.clone(),
+                args: head_params.iter().map(|param| param.name.clone()).collect(),
+            },
+            loc,
+        });
+        self.loops.push(Loop {
+            head: head.clone(),
+            head_params: head_params.clone(),
+            exit: exit.clone(),
+            exit_params,
+            carried: carried.clone(),
+        });
+        let exit_after = self
+            .loops
+            .last()
+            .map(|loopy| loopy.exit_params.clone())
+            .expect("the loop was pushed");
+        self.start(body_label);
+        self.stmts(body, script)?;
+        if !self.dead {
+            let args = self.loop_args(&carried, &head_params)?;
+            self.terminate(Terminator::Jump {
+                target: head.clone(),
+                args,
+                loc,
+            });
+        }
+        self.loops.pop();
+        self.start(exit);
+        self.current.params = exit_after;
+        self.env = before;
+        for (index, name) in carried.iter().enumerate() {
+            self.env
+                .insert(name.clone(), self.current.params[index].name.clone());
+        }
+        Ok(())
+    }
+
+    /// `break` or `continue` of the innermost `while` loop.
+    fn leave_loop(&mut self, break_: bool, span: Span) -> Result<(), Outside> {
+        let Some(loopy) = self.loops.last() else {
+            return Err(Outside::new(
+                if break_ {
+                    "a `break` outside a loop"
+                } else {
+                    "a `continue` outside a loop"
+                },
+                span,
+            ));
+        };
+        let (target, params) = if break_ {
+            (loopy.exit.clone(), loopy.exit_params.clone())
+        } else {
+            (loopy.head.clone(), loopy.head_params.clone())
+        };
+        let carried = loopy.carried.clone();
+        let args = self.loop_args(&carried, &params)?;
+        self.terminate(Terminator::Jump {
+            target,
+            args,
+            loc: self.lines.loc(span.start),
+        });
+        self.dead = true;
+        Ok(())
+    }
+
+    /// `a and b` or `a or b` (the native entry): the left operand decides,
+    /// and the right one is evaluated only when it gives the result, as the
+    /// interpreter does. The value is one of the operands: the scalar of
+    /// their common type when they have one, and a box of the union of
+    /// their two types otherwise (the fixture `logic_short_circuit`).
+    fn logical(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let lhs = self.expr(left, script)?;
+        let cond = self.condition_of(lhs.clone(), left.span)?;
+        let at = self.lines.position(span.start);
+        let loc = self.lines.loc(span.start);
+        let cond_local = self.fresh_name(".cond");
+        script.local(&cond_local, at);
+        let right_label = self.fresh_label();
+        let short_label = self.fresh_label();
+        let end = self.fresh_label();
+        let (then_label, else_label) = if matches!(op, BinOp::And) {
+            (right_label.clone(), short_label.clone())
+        } else {
+            (short_label.clone(), right_label.clone())
+        };
+        self.terminate(Terminator::Br {
+            cond,
+            then_edge: Edge {
+                target: then_label,
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: else_label,
+                args: Vec::new(),
+            },
+            loc,
+        });
+        let before = self.env.clone();
+        let mark = script.mark();
+        self.start(right_label);
+        let rhs = self.expr(right, script)?;
+        let lhs_unknown = self.unknown.contains(&lhs);
+        let rhs_unknown = self.unknown.contains(&rhs);
+        let lhs_ty = self.type_of(&lhs);
+        let rhs_ty = self.type_of(&rhs);
+        let same = !lhs_unknown && !rhs_unknown && lhs_ty == rhs_ty;
+        let ty = if same {
+            lhs_ty.clone()
+        } else if lhs_unknown || rhs_unknown {
+            Type::Dynamic
+        } else {
+            union_of(&[lhs_ty.clone(), rhs_ty.clone()]).map_err(|mut outside| {
+                outside.span = span;
+                outside
+            })?
+        };
+        let right_arg = if same {
+            rhs.clone()
+        } else {
+            self.boxed_as(&rhs, ty.clone(), right.span)
+        };
+        let after_right = self.fresh_label();
+        let right_tail = self.take(after_right);
+        let right_events = script.cut(mark);
+        self.start(short_label);
+        let short_arg = if same {
+            lhs.clone()
+        } else {
+            self.boxed_as(&lhs, ty.clone(), left.span)
+        };
+        let after_short = self.fresh_label();
+        let short_tail = self.take(after_short);
+        let short_events = script.cut(mark);
+        let value = self.fresh_value("v");
+        self.types.insert(value.clone(), ty.clone());
+        if lhs_unknown || rhs_unknown {
+            self.unknown.insert(value.clone());
+        }
+        let jump = |args| Terminator::Jump {
+            target: end.clone(),
+            args,
+            loc,
+        };
+        self.close(right_tail, jump(vec![right_arg]));
+        self.close(short_tail, jump(vec![short_arg]));
+        self.start(end);
+        self.current.params = vec![Param {
+            name: value.clone(),
+            ty,
+        }];
+        self.env = before;
+        script.branch(&cond_local, right_events, short_events, Vec::new(), at);
+        Ok(value)
+    }
+
+    fn condition_of(&mut self, value: ValueId, span: Span) -> Result<ValueId, Outside> {
+        match self.type_of(&value) {
+            Type::Bool => Ok(value),
+            Type::Int => {
+                Ok(self.compute_typed("t", Op::Truthy { operand: value }, Type::Bool, span))
+            }
+            Type::Dynamic if self.unknown.contains(&value) => {
+                // Open in a provisional pass; the final pass decides.
+                Ok(self.compute_typed("t", Op::Truthy { operand: value }, Type::Bool, span))
+            }
+            ty => Err(Outside::new(
+                &format!(
+                    "a condition that is {}, where a condition is an `int` or a `bool`",
+                    describe_type(&ty)
+                ),
+                span,
+            )),
+        }
+    }
+
+    fn boxed_as(&mut self, value: &ValueId, ty: Type, span: Span) -> ValueId {
+        let boxed = self.fresh_value("t");
+        self.types.insert(boxed.clone(), ty.clone());
+        self.emit(
+            Some(boxed.clone()),
+            Some(ty),
+            Op::Box {
+                operand: value.clone(),
+            },
+            span,
+        );
+        boxed
     }
 
     fn is_parameter(&self, name: &str) -> bool {
@@ -838,7 +1360,9 @@ impl<'a> Builder<'a> {
                 let AssignTarget::Name(name) = target else {
                     return Err(Outside::new("an assignment to an index or a field", span));
                 };
-                if !self.env.contains_key(name) {
+                // The native entry defines a name nothing defined yet, as the
+                // interpreter does (`x = 1` at the top level of a file).
+                if !self.env.contains_key(name) && !self.executable() {
                     return Err(Outside::new(
                         &format!("an assignment to `{name}`, which is not a local of the function"),
                         span,
@@ -887,6 +1411,11 @@ impl<'a> Builder<'a> {
                 span,
                 script,
             ),
+            StmtKind::While { condition, body } if self.executable() => {
+                self.while_loop(condition, body, span, script)
+            }
+            StmtKind::Break if self.executable() => self.leave_loop(true, span),
+            StmtKind::Continue if self.executable() => self.leave_loop(false, span),
             _ => Err(Outside::new(&describe_stmt(stmt), span)),
         }
     }
@@ -905,12 +1434,22 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
+        // `return print(x)` returns the null value (PRN-1): the print is
+        // emitted, and the native entry has no constant for the value.
+        let printed = match expr {
+            Some(expr) if self.executable() && self.print_call(expr).is_some() => {
+                let args = self.print_call(expr).expect("a call of `print`");
+                self.print(expr, args, script)?;
+                true
+            }
+            _ => false,
+        };
         let value = match expr {
-            Some(expr) => Some(self.expr(expr, script)?),
-            None => None,
+            Some(expr) if !printed => Some(self.expr(expr, script)?),
+            _ => None,
         };
         let at = self.lines.position(span.start);
-        match expr.map(|expr| &expr.node) {
+        match expr.filter(|_| !printed).map(|expr| &expr.node) {
             Some(ExprKind::Name(name)) => script.return_(Some(name), at),
             Some(_) => {
                 let temp = self.fresh_name(".ret");
@@ -920,6 +1459,7 @@ impl<'a> Builder<'a> {
             None => script.return_(None, at),
         }
         match &value {
+            Some(value) if self.unknown.contains(value) => self.returned_unknown = true,
             Some(value) => self.returned.push(self.type_of(value)),
             None => self.returned_none = true,
         }
@@ -941,7 +1481,7 @@ impl<'a> Builder<'a> {
         span: Span,
         script: &mut Script,
     ) -> Result<(), Outside> {
-        let cond = self.expr(condition, script)?;
+        let cond = self.condition(condition, script)?;
         let at = self.lines.position(span.start);
         let loc = self.lines.loc(span.start);
         let cond_local = self.fresh_name(".cond");
@@ -970,6 +1510,7 @@ impl<'a> Builder<'a> {
         let next = self.fresh_label();
         let then_tail = self.take(next);
         let then_events = script.cut(mark);
+        let then_dead = self.dead;
 
         self.start(else_label);
         let else_result = match elifs.split_first() {
@@ -983,6 +1524,7 @@ impl<'a> Builder<'a> {
         let next = self.fresh_label();
         let else_tail = self.take(next);
         let else_events = script.cut(mark);
+        let else_dead = self.dead;
 
         then_result?;
         else_result?;
@@ -1029,13 +1571,22 @@ impl<'a> Builder<'a> {
             args,
             loc,
         };
-        self.close(then_tail, jump(then_args));
-        self.close(else_tail, jump(else_args));
+        // The native entry: when every arm returns, no edge reaches the
+        // merge; the arms are left as they ended, and the function does not
+        // end without a `return`.
+        let all_dead = then_dead && else_dead && self.executable();
+        if !all_dead {
+            self.close(then_tail, jump(then_args));
+            self.close(else_tail, jump(else_args));
+        }
         self.start(merge);
         self.current.params = params;
         let merged_names: Vec<String> = merged.iter().map(|(name, _)| name.clone()).collect();
         for (name, value) in merged {
             self.env.insert(name, value);
+        }
+        if all_dead {
+            self.dead = true;
         }
         script.branch(&cond_local, then_events, else_events, merged_names, at);
         Ok(())
@@ -1048,8 +1599,25 @@ impl<'a> Builder<'a> {
         rhs: ValueId,
         span: Span,
     ) -> Result<ValueId, Outside> {
+        let op_ast = op;
         let op = binary_op(op)
             .ok_or_else(|| Outside::new(&format!("the operator `{}`", crate::op_name(op)), span))?;
+        // The native entry lowers the integer operators only.
+        if self.executable() {
+            for operand in [&lhs, &rhs] {
+                let ty = self.type_of(operand);
+                if ty != Type::Int && !self.unknown.contains(operand) {
+                    return Err(Outside::new(
+                        &format!(
+                            "the operator `{}` on {}",
+                            crate::op_name(op_ast),
+                            describe_type(&ty)
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
         Ok(self.compute("t", Op::Binary { op, lhs, rhs }, span))
     }
 
@@ -1075,12 +1643,20 @@ impl<'a> Builder<'a> {
             ));
         }
         if let Some(args) = self.print_call(expr) {
-            // The value of `print(...)` is the null value (PRN-1).
+            // The value of `print(...)` is the null value (PRN-1), which the
+            // native entry has no constant for.
+            if self.executable() {
+                return Err(Outside::new(
+                    &format!("the value of `{PRINT}(...)`, which is the null value"),
+                    expr.span,
+                ));
+            }
             self.print(expr, args, script)?;
             return Ok(self.compute("k", Op::ConstNone, expr.span));
         }
         // A function of another file, or no function at all, stays in the
         // model as a call to an unknown callee: the analysis answers UNKNOWN.
+        // The native entry calls the functions of the file only.
         match self.callees.iter().find(|(callee, _)| callee == name) {
             Some((_, arity)) if *arity == args.len() => {}
             Some((_, arity)) => {
@@ -1093,20 +1669,35 @@ impl<'a> Builder<'a> {
                     expr.span,
                 ));
             }
+            None if self.executable() => {
+                return Err(Outside::new(
+                    &format!("a call of `{name}`, which is not a function of the file"),
+                    expr.span,
+                ));
+            }
             None => {}
         }
         let mut values = Vec::new();
         for arg in args {
             values.push(self.expr(arg, script)?);
         }
-        Ok(self.compute(
-            "t",
-            Op::Call {
-                callee: FnName::new(name.clone()),
-                args: values,
+        let call = Op::Call {
+            callee: FnName::new(name.clone()),
+            args: values,
+        };
+        Ok(match self.results {
+            Some(results) => match results.get(name).cloned() {
+                Some(ty) => self.compute_typed("t", call, ty, expr.span),
+                None if self.provisional => self.compute_open("t", call, expr.span),
+                None => {
+                    return Err(Outside::new(
+                        &format!("the result of `{name}`, which no `return` of the file states"),
+                        expr.span,
+                    ));
+                }
             },
-            expr.span,
-        ))
+            None => self.compute("t", call, expr.span),
+        })
     }
 
     /// The arguments of `expr` when it is a call of the built-in `print`
@@ -1151,10 +1742,16 @@ impl<'a> Builder<'a> {
             ));
         };
         let value = match print_literal(arg) {
+            Some(Op::ConstNone) if self.executable() => {
+                return Err(Outside::new(
+                    "the value `none`, which the native entry does not print",
+                    arg.span,
+                ));
+            }
             Some(op) => self.compute("k", op, arg.span),
             None => self.expr(arg, script)?,
         };
-        let boxed = if self.type_of(&value) == Type::Dynamic {
+        let boxed = if self.is_box(&value) {
             value
         } else {
             self.boxed(&value, arg.span)
@@ -1167,6 +1764,9 @@ impl<'a> Builder<'a> {
         let span = expr.span;
         match &expr.node {
             ExprKind::Int(value) => Ok(self.compute("k", Op::ConstInt(*value), span)),
+            ExprKind::Bool(value) if self.executable() => {
+                Ok(self.compute("k", Op::ConstBool(*value), span))
+            }
             ExprKind::Name(name) => self.name(name, span, script),
             ExprKind::UnaryOp {
                 op: UnaryOp::Neg,
@@ -1189,6 +1789,11 @@ impl<'a> Builder<'a> {
                     },
                     span,
                 ))
+            }
+            ExprKind::BinOp { left, op, right }
+                if self.executable() && matches!(op, BinOp::And | BinOp::Or) =>
+            {
+                self.logical(*op, left, right, span, script)
             }
             ExprKind::BinOp { left, op, right } => {
                 let lhs = self.expr(left, script)?;

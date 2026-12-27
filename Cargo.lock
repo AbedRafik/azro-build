@@ -106,6 +106,8 @@ dependencies = [
  "azro-interpreter",
  "azro-ir",
  "azro-opt",
+ "azro-parser",
+ "azro-verify-pipeline",
  "inkwell",
 ]
 
@@ -229,11 +231,13 @@ version = "0.1.0"
 dependencies = [
  "azro-analysis",
  "azro-ast",
+ "azro-codegen",
  "azro-diagnostics",
  "azro-interpreter",
  "azro-lexer",
  "azro-parser",
  "azro-pkg",
+ "azro-runtime",
  "azro-std",
  "azro-syntax",
  "azro-verify-pipeline",

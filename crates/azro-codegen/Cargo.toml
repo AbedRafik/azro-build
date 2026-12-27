@@ -18,6 +18,8 @@ llvm23-1 = ["dep:inkwell", "dep:azro-opt"]
 [dependencies]
 inkwell = { version = "=0.11.0", features = ["llvm23-1"], optional = true }
 azro-ir = { path = "../azro-ir" }
+azro-parser = { path = "../azro-parser" }
+azro-verify-pipeline = { path = "../azro-verify-pipeline" }
 azro-opt = { path = "../azro-opt", optional = true }
 
 [dev-dependencies]

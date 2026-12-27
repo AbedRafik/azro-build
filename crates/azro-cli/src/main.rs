@@ -61,6 +61,13 @@ struct Cli {
 enum Command {
     /// Run a script file; a verified file is verified before it runs
     Run { file: PathBuf },
+    /// Compile a script file to a native executable (LLVM 23.1)
+    Build {
+        file: PathBuf,
+        /// Where to write the executable; by default next to the source
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Read a program line by line, from a pipe when the input is not a terminal
     Repl,
     /// Parse and verify a script file without running it
@@ -84,6 +91,7 @@ fn main() {
     let result = match cli.command {
         None | Some(Command::Repl) => cmd_repl(&streams),
         Some(Command::Run { file }) => cmd_run(&file, &streams),
+        Some(Command::Build { file, output }) => cmd_build(&file, output.as_deref(), &streams),
         Some(Command::Check { file }) => cmd_check(&file, &streams),
         Some(Command::Verify { file }) => cmd_verify(&file, &streams),
         Some(Command::Lex { file }) => cmd_lex(&file, &streams),
@@ -309,6 +317,16 @@ fn cmd_run(path: &Path, streams: &Streams) -> Result<(), Failure> {
         print_report(&report, false);
         return Err(refusal(path, &report, "the file is not executed"));
     }
+    // The native entry (card AZ-0137), when `azroc` is built with LLVM: an
+    // ordinary file is compiled and runs natively. A file outside the subset
+    // is refused with its construct; the interpreter is never the fallback.
+    #[cfg(feature = "llvm23-1")]
+    if !report.is_verified() {
+        return match azro_cli::native::run(path, &src, &module) {
+            Ok(code) => std::process::exit(code),
+            Err(failure) => Err(failure),
+        };
+    }
     if azro_ast::uses_async_await(&module) {
         eprintln!(
             "{} async/await is currently sequential — no concurrency.",
@@ -343,6 +361,13 @@ fn cmd_run(path: &Path, streams: &Streams) -> Result<(), Failure> {
         Ok(Err(error)) => Err(report::runtime_error(path, &error)),
         Err(_) => Err(report::thread_panicked("execution thread")),
     }
+}
+
+fn cmd_build(path: &Path, output: Option<&Path>, streams: &Streams) -> Result<(), Failure> {
+    let src = read_source_with_profile(path, streams)?;
+    let output = azro_cli::native::build(path, &src, output)?;
+    println!("{} {}", streams.results.success("built"), output.display());
+    Ok(())
 }
 
 /// The verification pipeline on one parsed file, under the single Full edition. The

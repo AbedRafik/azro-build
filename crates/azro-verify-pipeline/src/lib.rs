@@ -14,17 +14,18 @@ pub mod clauses;
 pub mod lines;
 pub mod translate;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use azro_analysis::paths::AtReturn;
 use azro_analysis::{
     Edition, FileVerdict, Finding, FunctionInput, ParameterFacts, Profile, VerifiedFile,
     verify_file,
 };
-use azro_ast::{BinOp, Module, Span, VerifyProfile};
+use azro_ast::{BinOp, FnDef, Module, Span, Stmt, StmtKind, VerifyProfile};
+use azro_ir::{Function, Type};
 
 use lines::Lines;
-use translate::{check_signature, implicit_parameters, stub, translate_function};
+use translate::{check_signature, implicit_parameters, stub, translate_entry, translate_function};
 
 /// A construct outside the fragment that the translation decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +297,171 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
         artifact_permitted,
         unsafe_contracts,
     }
+}
+
+/// The name of the function of the Typed IR that holds the statements of the
+/// top level of a file: the module body, `@module`.
+pub const MODULE_BODY: &str = "module";
+
+/// Translates an ordinary file (one without `@verify`) into the Typed IR its
+/// native executable is lowered from (card AZ-0137, the native entry).
+///
+/// `module` is the parsed file and `source` the text it was parsed from: the
+/// spans of the AST are byte offsets in that text. `name` names the module of
+/// the IR. Every function of the file goes through
+/// [`translate::check_signature`] and the translation of its body, which
+/// [`verify_module`] uses as well, in the mode of the native entry: a `while`
+/// loop with `break` and `continue`, `and` and `or`, and a call of a function
+/// defined before it, written with the result of that function. The
+/// statements of the top level are the module body `@module`, the last
+/// function as the fixtures of the backend are. A construct outside the
+/// subset gives one diagnostic per function that holds one, with the
+/// function, the construct and its position, and no function is produced for
+/// it: the result is then `Err` with the diagnostics. A verified file is
+/// refused: the verification decides it. The function takes shared
+/// references only and writes no file.
+pub fn translate_module(
+    module: &Module,
+    name: &str,
+    source: &str,
+) -> Result<azro_ir::Module, Vec<TranslationDiagnostic>> {
+    let lines = Lines::new(source);
+    let mut diagnostics = Vec::new();
+    let at_file = |construct: &str, span: Span| {
+        TranslationDiagnostic::new(MODULE_BODY, Outside::new(construct, span), &lines)
+    };
+    if module.verification().is_verified {
+        return Err(vec![at_file(
+            "a verified file (a `@verify` directive), which the native entry does not translate",
+            Span::new(0, 0),
+        )]);
+    }
+    let mut defs: Vec<&FnDef> = Vec::new();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut body: Vec<Stmt> = Vec::new();
+    for stmt in &module.stmts {
+        match &stmt.node {
+            StmtKind::FnDef(def) => {
+                let at = |construct: &str| {
+                    TranslationDiagnostic::new(
+                        &def.name,
+                        Outside::new(construct, stmt.span),
+                        &lines,
+                    )
+                };
+                if def.is_async {
+                    diagnostics.push(at("an `async` function"));
+                }
+                if def.name == MODULE_BODY {
+                    diagnostics.push(at(
+                        "a function named `module`, which is the name of the module body",
+                    ));
+                }
+                if !def.contracts.is_empty() {
+                    diagnostics.push(at(
+                        "a contract clause, which the native entry does not translate",
+                    ));
+                }
+                if def.mem_explicit.is_some() {
+                    diagnostics.push(at("the `mem explicit` policy"));
+                }
+                defs.push(def);
+                spans.push(stmt.span);
+            }
+            _ => {
+                if let Some(construct) = translate::describe_top_level(stmt) {
+                    diagnostics.push(at_file(&construct, stmt.span));
+                }
+                body.push(stmt.clone());
+            }
+        }
+    }
+    // The result of a function is the type its `return` statements give, and
+    // a call writes the result of its callee: the results are settled by
+    // iteration, the last pass refusing a result that stayed open.
+    let mut results: HashMap<String, Type> = HashMap::new();
+    let mut functions: Vec<Function> = Vec::new();
+    for pass in 0..=defs.len() + 1 {
+        let settled = pass == defs.len() + 1;
+        let mut next = HashMap::new();
+        functions.clear();
+        for (index, def) in defs.iter().enumerate() {
+            // Every function of the file is a callee: a function calls itself
+            // and the functions defined after it (mutual recursion).
+            let callees: Vec<(String, usize)> = defs
+                .iter()
+                .map(|defined| (defined.name.clone(), defined.params.len()))
+                .collect();
+            let translated = check_signature(def, spans[index]).and_then(|params| {
+                translate_entry(
+                    def,
+                    spans[index],
+                    params,
+                    &callees,
+                    &results,
+                    !settled,
+                    &lines,
+                )
+            });
+            match translated {
+                Ok(translated) => {
+                    if !translated.result_open {
+                        next.insert(def.name.clone(), translated.function.result.clone());
+                    }
+                    functions.push(translated.function);
+                }
+                Err(outside) => {
+                    if settled {
+                        diagnostics.push(TranslationDiagnostic::new(&def.name, outside, &lines));
+                    }
+                    if let Some(ty) = results.get(&def.name) {
+                        next.insert(def.name.clone(), ty.clone());
+                    }
+                }
+            }
+        }
+        results = next;
+    }
+    let callees: Vec<(String, usize)> = defs
+        .iter()
+        .map(|def| (def.name.clone(), def.params.len()))
+        .collect();
+    let module_def = FnDef {
+        name: MODULE_BODY.to_owned(),
+        params: Vec::new(),
+        return_ty: None,
+        body,
+        is_async: false,
+        mem_explicit: None,
+        contracts: Vec::new(),
+    };
+    let module_span = Span::new(0, source.len());
+    match translate_entry(
+        &module_def,
+        module_span,
+        Vec::new(),
+        &callees,
+        &results,
+        false,
+        &lines,
+    ) {
+        Ok(translated) if translated.function.result == Type::None => {
+            functions.push(translated.function);
+        }
+        Ok(_) => diagnostics.push(at_file(
+            "a `return` with a value at the top level of the file",
+            Span::new(0, 0),
+        )),
+        Err(outside) => diagnostics.push(TranslationDiagnostic::new(MODULE_BODY, outside, &lines)),
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    Ok(azro_ir::Module {
+        name: name.to_owned(),
+        slots: Vec::new(),
+        functions,
+    })
 }
 
 /// The name of an operator of the AST, as the surface syntax writes it.

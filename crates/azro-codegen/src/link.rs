@@ -23,7 +23,9 @@ pub const RUNTIME_STATICLIB_STEM: &str = "libazro_runtime";
 /// Locates the static library cargo built for `azro-runtime` when the crate is
 /// a dev-dependency of the running test: `AZRO_RUNTIME_STATICLIB` when set,
 /// else the newest `libazro_runtime-<hash>.a` under the cargo build directory
-/// of the runtime, four levels above the running executable.
+/// of the runtime, searched under `<target>/<profile>/` and
+/// `<target>/<profile>/build/azro-runtime/*/out/`, relative to the running
+/// executable (`azroc build` and `azroc run` find it the same way).
 pub fn locate_runtime_staticlib() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("AZRO_RUNTIME_STATICLIB") {
         let path = PathBuf::from(path);
@@ -36,31 +38,40 @@ pub fn locate_runtime_staticlib() -> Result<PathBuf, String> {
         ));
     }
     let exe = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
-    let profile_dir = exe
-        .ancestors()
-        .nth(5)
-        .ok_or_else(|| format!("unexpected test executable location {}", exe.display()))?;
-    let dir = profile_dir.join(RUNTIME_STATICLIB_DIR);
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    let entries = std::fs::read_dir(&dir)
-        .map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("read_dir: {error}"))?;
-        let out = entry.path().join("out");
-        let Ok(files) = std::fs::read_dir(&out) else {
+    let mut consider = |path: &std::path::Path| {
+        let is_lib = path.extension().is_some_and(|extension| extension == "a")
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.strip_prefix(RUNTIME_STATICLIB_STEM))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        if is_lib {
+            let modified = std::fs::metadata(path).and_then(|meta| meta.modified());
+            candidates.push((
+                modified.unwrap_or(std::time::UNIX_EPOCH),
+                path.to_path_buf(),
+            ));
+        }
+    };
+    // `<target>/<profile>/` and `<target>/<profile>/build/azro-runtime/*/out/`,
+    // relative to the running executable: a test of the workspace, or the
+    // `azroc` a build produced.
+    for profile_dir in exe.ancestors().skip(1).take(6) {
+        if let Ok(files) = std::fs::read_dir(profile_dir) {
+            for file in files.flatten() {
+                consider(&file.path());
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(profile_dir.join(RUNTIME_STATICLIB_DIR)) else {
             continue;
         };
-        for file in files.flatten() {
-            let path = file.path();
-            let is_lib = path.extension().is_some_and(|extension| extension == "a")
-                && path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .and_then(|stem| stem.strip_prefix(RUNTIME_STATICLIB_STEM))
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
-            if is_lib {
-                let modified = file.metadata().and_then(|meta| meta.modified());
-                candidates.push((modified.unwrap_or(std::time::UNIX_EPOCH), path));
+        for entry in entries.flatten() {
+            let Ok(files) = std::fs::read_dir(entry.path().join("out")) else {
+                continue;
+            };
+            for file in files.flatten() {
+                consider(&file.path());
             }
         }
     }
@@ -68,7 +79,7 @@ pub fn locate_runtime_staticlib() -> Result<PathBuf, String> {
     candidates
         .pop()
         .map(|(_, path)| path)
-        .ok_or_else(|| format!("no {RUNTIME_STATICLIB_STEM}-*.a under {}", dir.display()))
+        .ok_or_else(|| format!("no {RUNTIME_STATICLIB_STEM}*.a near {}", exe.display()))
 }
 
 /// A failure of [`link_executable`].

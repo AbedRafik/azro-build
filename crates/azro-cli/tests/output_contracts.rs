@@ -413,7 +413,9 @@ fn the_help_and_the_help_of_every_subcommand_go_to_the_output_stream() {
         "{}",
         outcome.stdout
     );
-    for subcommand in ["run", "repl", "check", "verify", "lex", "ast", "info"] {
+    for subcommand in [
+        "run", "repl", "check", "verify", "lex", "ast", "info", "build",
+    ] {
         let outcome = azroc(&dir, &[subcommand, "--help"], &[], None);
         assert_eq!(outcome.code, 0, "{subcommand}: {outcome:?}");
         assert!(outcome.stderr.is_empty(), "{subcommand}: {outcome:?}");

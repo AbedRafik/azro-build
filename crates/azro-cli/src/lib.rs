@@ -4,5 +4,6 @@
 //! and `azro` take them from here, so both speak with one wording and one
 //! decision of color per stream.
 
+pub mod native;
 pub mod report;
 pub mod term;

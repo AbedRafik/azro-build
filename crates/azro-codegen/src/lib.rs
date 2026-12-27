@@ -247,3 +247,51 @@ mod stub_tests {
         assert!(supported_subset().contains("int"));
     }
 }
+
+/// The error of [`compile_source`].
+#[derive(Debug)]
+pub enum SourceError {
+    /// The lexer or the parser refuses the text: the message of the diagnostic.
+    Parse(String),
+    /// A construct outside the subset the native entry translates, one
+    /// diagnostic per function that holds one.
+    Translate(Vec<azro_verify_pipeline::TranslationDiagnostic>),
+    /// The lowering or LLVM refuses the module.
+    Codegen(CodegenError),
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(message) => write!(f, "parse error: {message}"),
+            Self::Translate(diagnostics) => {
+                let first = &diagnostics[0];
+                write!(
+                    f,
+                    "{}:{}: {}: {}",
+                    first.line, first.column, first.function, first.message
+                )
+            }
+            Self::Codegen(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// Compiles Azro source text to an object (card AZ-0137, the native entry):
+/// the text is parsed with [`azro_parser::parse`], translated into the Typed
+/// IR with [`azro_verify_pipeline::translate_module`] and lowered with
+/// [`compile_slice`] under `options`; `name` names the module. A parse error
+/// or a construct outside the subset is reported before LLVM is needed;
+/// only a module that reaches LLVM meets [`CodegenError::LlvmNotCompiledIn`]
+/// when the feature `llvm23-1` is off.
+pub fn compile_source(
+    source: &str,
+    name: &str,
+    options: &CompileOptions,
+) -> Result<CompiledSlice, SourceError> {
+    let module =
+        azro_parser::parse(source).map_err(|error| SourceError::Parse(error.to_string()))?;
+    let module = azro_verify_pipeline::translate_module(&module, name, source)
+        .map_err(SourceError::Translate)?;
+    compile_slice(&module, options).map_err(SourceError::Codegen)
+}
