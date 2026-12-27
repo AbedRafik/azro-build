@@ -1064,7 +1064,7 @@ fn division_function(row: BinaryOp, operand: Type) -> azro_ir::Module {
 
 fn rows_of(text: &str, rows: &[(&str, usize)]) {
     for (row, count) in rows {
-        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
+        assert_eq!(text.matches(row).count(), *count, "`{row}` in:\n{text}");
     }
 }
 
