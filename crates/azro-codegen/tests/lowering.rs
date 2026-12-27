@@ -1097,7 +1097,7 @@ fn the_true_division_of_two_ints_converts_both_operands_and_divides_doubles() {
 
 /// Slice R1c: a divisor of zero takes the error edge: the module of the case
 /// `int_true_div_by_zero` raises `division by zero` (code 1) once, through
-/// R7, and returns.
+/// R7, and returns; the true division calls neither R5 nor R6.
 #[test]
 fn the_true_division_by_zero_raises_division_by_zero_through_r7() {
     let _guard = lock();
@@ -1106,8 +1106,10 @@ fn the_true_division_by_zero_raises_division_by_zero_through_r7() {
         &text,
         &[
             ("call i32 @azro_err_raise(ptr %0, i32 1)", 1),
-            ("azro_num_floor_div_i64(ptr", 0),
-            ("azro_num_rem_i64(ptr", 0),
+            // The call form: the module declares R5 and R6 whatever the
+            // program uses, so a bare symbol would also count a declaration.
+            ("call i32 @azro_num_floor_div_i64(ptr", 0),
+            ("call i32 @azro_num_rem_i64(ptr", 0),
         ],
     );
     // The raise is followed by the error return of the function.
