@@ -514,6 +514,37 @@ fn without_a_subcommand_azroc_prints_its_help_and_exits_with_the_usage_code() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The standard library of the interpreter is retired (decision D0032): the
+/// import of one of its modules is the import of a module that nothing
+/// defines. The interpreter answers with the diagnostic of a name that is not
+/// defined, on the error stream with the code of an error. It never panics:
+/// an abort of the host would end with another code and other text.
+#[test]
+fn an_import_of_a_retired_module_is_an_unknown_module() {
+    let dir = temp_dir("unknown-module");
+    // The file is not named after the module: a file `math.az` next to the
+    // program would be the module, found by the local import resolution.
+    let import = write(&dir, "unknown_module.az", "import math\n");
+    let outcome = azroc(&dir, &["run", &import], &[], None);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome.stderr,
+        "error: name `module math` is not defined\n  in unknown_module.az\n  → check the spelling of `module math`, or define it before its first use\n"
+    );
+
+    // The other spelling of the import fails the same way.
+    let from = write(&dir, "from_unknown_module.az", "from math import pi\n");
+    let outcome = azroc(&dir, &["run", &from], &[], None);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome.stderr,
+        "error: name `module math` is not defined\n  in from_unknown_module.az\n  → check the spelling of `module math`, or define it before its first use\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_syntax_profile_that_cannot_be_applied_is_one_failure() {
     let dir = temp_dir("profile");

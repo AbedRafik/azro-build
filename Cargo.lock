@@ -166,17 +166,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "azro-std"
-version = "0.1.0"
-dependencies = [
- "azro-ast",
- "azro-diagnostics",
- "azro-interpreter",
- "libc",
- "windows-sys",
-]
-
-[[package]]
 name = "azro-syntax"
 version = "0.1.0"
 
@@ -209,7 +198,6 @@ dependencies = [
  "azro-parser",
  "azro-pkg",
  "azro-runtime",
- "azro-std",
  "azro-syntax",
  "azro-verify-pipeline",
  "clap",

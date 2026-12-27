@@ -243,7 +243,6 @@ enum SyntaxAction {
 }
 
 fn main() {
-    azro_std::register_all();
     install_native_loader_hook();
     let cli = parse_cli();
     NATIVE_LOAD_ASSUME_YES.store(cli.yes, Ordering::Relaxed);
@@ -3542,7 +3541,6 @@ fn cmd_run(path: &Path, streams: &Streams) -> Result<(), CommandFailure> {
     let handle = std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || -> Result<(), azro_interpreter::RuntimeError> {
-            azro_std::register_all();
             let mut interp = Interpreter::new();
             interp.script_dir = script_dir.clone();
             if let Some(directory) = script_dir {

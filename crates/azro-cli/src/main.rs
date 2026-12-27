@@ -84,7 +84,6 @@ enum Command {
 }
 
 fn main() {
-    register_std();
     install_native_loader_hook();
     let cli = parse_cli();
     NATIVE_LOAD_ASSUME_YES.store(cli.yes, Ordering::Relaxed);
@@ -156,10 +155,6 @@ fn clap_failure(error: clap::Error, color: ColorChoice) -> ! {
 fn write(text: &str, stream: &mut dyn Write) -> std::io::Result<()> {
     stream.write_all(text.as_bytes())?;
     stream.flush()
-}
-
-fn register_std() {
-    azro_std::register_all();
 }
 
 /// Install the native-module loader hook so `import <native_pkg>` works
@@ -342,7 +337,6 @@ fn cmd_run(path: &Path, streams: &Streams) -> Result<(), Failure> {
     let handle = std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || -> Result<(), azro_interpreter::RuntimeError> {
-            azro_std::register_all();
             let mut interp = Interpreter::new();
             interp.script_dir = script_dir.clone();
             if let Some(directory) = script_dir {
