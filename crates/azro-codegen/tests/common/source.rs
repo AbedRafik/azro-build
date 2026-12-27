@@ -1,4 +1,4 @@
-//! The native entry from source text, without LLVM (card AZ-0137): the
+//! The native entry from source text, without LLVM (slice R1): the
 //! translation of the cases of the corpus into the Typed IR, its verifier and
 //! the refusals of the translation.
 

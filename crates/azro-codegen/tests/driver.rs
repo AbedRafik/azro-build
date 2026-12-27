@@ -75,9 +75,8 @@ fn the_driver_compiles_links_and_records_the_transaction() {
     assert!(evidence.contains("\"verdict\":\"PASS\""), "{evidence}");
     assert!(evidence.contains("\"run_kind\":\"compile\""), "{evidence}");
     let executable = report.executable.expect("the executable");
-    let output = std::process::Command::new(&executable)
-        .output()
-        .expect("the program runs");
+    let output =
+        common::run_program(&executable, common::PROGRAM_LIMIT_SECONDS).expect("the program runs");
     assert!(
         output.status.success(),
         "{}",

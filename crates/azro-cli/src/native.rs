@@ -1,4 +1,4 @@
-//! The native entry of `azroc` (card AZ-0137): [`build`] compiles a file to a
+//! The native entry of `azroc` (slice R1): [`build`] compiles a file to a
 //! native executable, and [`run`], when the feature `llvm23-1` is on,
 //! compiles an ordinary file to a temporary executable and runs it in place
 //! of the interpreter. A file outside the subset the native entry translates

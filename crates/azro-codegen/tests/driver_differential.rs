@@ -29,13 +29,12 @@ mod common;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 
 use azro_codegen::driver::{DriverOptions, PhaseId, PhaseStatus, PipelineReport, drive};
 use azro_interpreter::ProgramError;
 use azro_ir::Module;
-use common::{Expectation, corpus_dir, fixtures, read_case};
+use common::{Expectation, PROGRAM_LIMIT_SECONDS, corpus_dir, fixtures, read_case, run_program};
 
 /// LLVM's target initialisation is not a per-context service: the tests of
 /// this binary take this lock so that they do not initialise it concurrently.
@@ -60,13 +59,6 @@ fn artifacts_dir() -> PathBuf {
         .nth(4)
         .expect("the profile directory")
         .join("azro-driver")
-}
-
-fn run(program: &Path) -> std::io::Result<std::process::Output> {
-    Command::new(program)
-        .env("NO_COLOR", "1")
-        .env_remove("CLICOLOR_FORCE")
-        .output()
 }
 
 /// The live interpreter's error on `source`: the text `azroc run` prints
@@ -171,7 +163,7 @@ fn build(module: &Module, options: DriverOptions) -> Result<(Outcome, PipelineRe
             );
         return Err(format!("no executable: {stopped}"));
     };
-    let output = run(&executable)
+    let output = run_program(&executable, PROGRAM_LIMIT_SECONDS)
         .map_err(|error| format!("cannot run {}: {error}", executable.display()))?;
     let status = output.status.code();
     let outcome = Outcome {

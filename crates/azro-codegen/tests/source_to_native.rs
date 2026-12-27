@@ -1,20 +1,19 @@
-//! The native entry on Azro source text (card AZ-0137, `llvm23-1`): each
+//! The native entry on Azro source text (slice R1, `llvm23-1`): each
 //! accepted case of the L0 corpus is compiled from its source text, linked
-//! with the runtime static library and run; its stdout and its exit status
-//! are compared with the `.out` and the `.status` the corpus records, as
-//! `differential.rs` compares the fixtures. A refused case is refused by the
-//! translation, with the construct and its position, and nothing is
-//! compiled.
+//! with the runtime static library and run, under the limit every native
+//! program has; its stdout and its exit status are compared with the `.out`
+//! and the `.status` the corpus records, as `differential.rs` compares the
+//! fixtures. A refused case is refused by the translation, with the
+//! construct and its position, and nothing is compiled.
 
 #![cfg(feature = "llvm23-1")]
 
 mod common;
 
-use std::process::Command;
-
 use azro_codegen::compile_source;
 use azro_codegen::link::{link_executable, locate_runtime_staticlib};
 use common::source::{self, ACCEPTED, REFUSED};
+use common::{PROGRAM_LIMIT_SECONDS, run_program};
 
 /// Compiles `case` from its source text, links it and runs it.
 fn native(case: &str) -> std::process::Output {
@@ -25,10 +24,8 @@ fn native(case: &str) -> std::process::Output {
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
     link_executable(&compiled.object_path, &runtime, &program)
         .unwrap_or_else(|error| panic!("{case}: the link failed: {error:?}"));
-    Command::new(&program)
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("the program runs")
+    run_program(&program, PROGRAM_LIMIT_SECONDS)
+        .unwrap_or_else(|error| panic!("{case}: the program does not run: {error}"))
 }
 
 /// Compiles and runs `case`, then compares with its recording: the exact

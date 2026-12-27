@@ -304,7 +304,7 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
 pub const MODULE_BODY: &str = "module";
 
 /// Translates an ordinary file (one without `@verify`) into the Typed IR its
-/// native executable is lowered from (card AZ-0137, the native entry).
+/// native executable is lowered from (the native entry, slice R1).
 ///
 /// `module` is the parsed file and `source` the text it was parsed from: the
 /// spans of the AST are byte offsets in that text. `name` names the module of

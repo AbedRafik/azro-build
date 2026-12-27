@@ -14,13 +14,12 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 use azro_codegen::link::{self, locate_runtime_staticlib};
 use azro_codegen::{CompileOptions, Optimization, compile_slice};
 use azro_interpreter::ProgramError;
-use common::{Expectation, fixtures, read_case};
+use common::{Expectation, PROGRAM_LIMIT_SECONDS, fixtures, read_case, run_program};
 
 /// The interpreter's recorded result of `fn r(n) { r(n + 1) }; r(0)`
 /// (SEMANTICS_SLICE0 RET-6; RUNTIME_ABI 10.3, X18): no corpus case exists.
@@ -33,13 +32,6 @@ fn artifacts_dir() -> PathBuf {
         .nth(4)
         .expect("the profile directory")
         .join("azro-slice0")
-}
-
-fn run(program: &Path) -> std::io::Result<std::process::Output> {
-    Command::new(program)
-        .env("NO_COLOR", "1")
-        .env_remove("CLICOLOR_FORCE")
-        .output()
 }
 
 /// The stack of the thread the live interpreter runs on: the 64 MiB that
@@ -102,7 +94,7 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
             failures.push(format!("{name}: {error}"));
             continue;
         }
-        let output = match run(&program) {
+        let output = match run_program(&program, PROGRAM_LIMIT_SECONDS) {
             Ok(output) => output,
             Err(error) => {
                 failures.push(format!("{name}: cannot run {}: {error}", program.display()));

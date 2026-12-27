@@ -317,7 +317,7 @@ fn cmd_run(path: &Path, streams: &Streams) -> Result<(), Failure> {
         print_report(&report, false);
         return Err(refusal(path, &report, "the file is not executed"));
     }
-    // The native entry (card AZ-0137), when `azroc` is built with LLVM: an
+    // The native entry (slice R1), when `azroc` is built with LLVM: an
     // ordinary file is compiled and runs natively. A file outside the subset
     // is refused with its construct; the interpreter is never the fallback.
     #[cfg(feature = "llvm23-1")]

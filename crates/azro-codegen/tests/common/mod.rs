@@ -19,7 +19,11 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use azro_ir::{
     BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Module, Op, Param, SlotDecl,
@@ -1124,6 +1128,81 @@ pub fn corpus_dir() -> PathBuf {
         .join("tests")
         .join("compat")
         .join("L0")
+}
+
+/// The limit [`run_program`] gives a native program: a program still running
+/// after that many seconds is killed and fails its test.
+pub const PROGRAM_LIMIT_SECONDS: u64 = 60;
+
+/// Runs the native `program` with a limit of `seconds`, as `Command::output`
+/// would run it without one: the exit status, stdout and stderr. The stdout
+/// and the stderr are piped and read on two threads, so that a full pipe
+/// cannot block the program, and the program is waited for by polling. When
+/// it has not ended at the limit it is killed, waited for, and the test
+/// fails with the program and the limit, instead of waiting forever (a
+/// program whose condition never turns false ran the feature job of the
+/// build to its timeout). The program prints without color: `NO_COLOR` is
+/// set and `CLICOLOR_FORCE` removed. A program that cannot be started or
+/// waited for is an error, as it is for `output`.
+pub fn run_program(program: &Path, seconds: u64) -> std::io::Result<Output> {
+    /// The time between two polls of the program.
+    const POLL: Duration = Duration::from_millis(20);
+
+    let mut child = Command::new(program)
+        .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR_FORCE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .expect("the stdout of the program is piped"),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .expect("the stderr of the program is piped"),
+    );
+    let limit = Duration::from_secs(seconds);
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => thread::sleep(POLL),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "{}: still running at the limit of {seconds} s, killed",
+                    program.display()
+                );
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().expect("the thread reading stdout"),
+        stderr: stderr.join().expect("the thread reading stderr"),
+    })
+}
+
+/// Reads a pipe of a program to its end on a thread: the bytes the program
+/// wrote, once the pipe closed.
+fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    })
 }
 
 fn without_carriage_returns(bytes: &[u8]) -> Vec<u8> {

@@ -1,8 +1,9 @@
 //! `azroc build` and the native `azroc run` through the library of the
-//! commands (card AZ-0137): a build produces a runnable executable with the
-//! output the corpus records, a run exits with the recorded status and
-//! output, a run of a refused file is a refusal and never runs the
-//! interpreter, and a build asked of an `azroc` without LLVM is refused.
+//! commands (the native entry, slice R1): a build produces a runnable
+//! executable with the output the corpus records, a run exits with the
+//! recorded status and output, a run of a refused file is a refusal and never
+//! runs the interpreter, and a build asked of an `azroc` without LLVM is
+//! refused.
 
 use std::path::{Path, PathBuf};
 

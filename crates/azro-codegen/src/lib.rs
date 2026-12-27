@@ -277,7 +277,7 @@ impl std::fmt::Display for SourceError {
     }
 }
 
-/// Compiles Azro source text to an object (card AZ-0137, the native entry):
+/// Compiles Azro source text to an object (the native entry, slice R1):
 /// the text is parsed with [`azro_parser::parse`], translated into the Typed
 /// IR with [`azro_verify_pipeline::translate_module`] and lowered with
 /// [`compile_slice`] under `options`; `name` names the module. A parse error
