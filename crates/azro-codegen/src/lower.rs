@@ -11,6 +11,7 @@
 //! | Typed IR | LLVM |
 //! |---|---|
 //! | `int`, `bool` inside a function | `i64`, `i1` |
+//! | `float` inside a function and at a function boundary | `double` |
 //! | a box (`dynamic`, `union`) | `%azro.value = { i64, i64 }`, by value |
 //! | `bool` at a function boundary | one byte: `zext i1 to i8` out, `icmp ne i8 %p, 0` in |
 //! | `@f(%a: int, %b: bool) -> R` | `<R> azro_fn_<module>_<f>(ptr %ctx, i64, i8)`, internal linkage |
@@ -33,6 +34,14 @@
 //! root and no barrier: generated code reads the bytes of the constant only
 //! (M7), and nothing is allocated. The pair stays inside the expression that
 //! holds it: a `str` parameter, result or block parameter is refused.
+//!
+//! A float constant (AZ-0065) is an LLVM `double` constant (ABI 3.1: `float`
+//! is `f64`, copied by value, also as a parameter, a result and a block
+//! argument). `box` makes it the box `AZVK_FLOAT` of 3.3, whose payload is the
+//! bit pattern of the double (`bitcast`), and R3 prints it with the text of
+//! the interpreter: `2.5`, and one fraction digit for a whole float (`4.0`).
+//! The float text is produced by the runtime only. The float arithmetic, the
+//! float comparisons and the truthiness of a float are outside the slice.
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,11 +55,11 @@ use inkwell::builder::{Builder, BuilderError};
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::types::{
-    BasicMetadataTypeEnum, BasicTypeEnum, FunctionType, IntType, StructType, VoidType,
+    BasicMetadataTypeEnum, BasicTypeEnum, FloatType, FunctionType, IntType, StructType, VoidType,
 };
 use inkwell::values::{
-    AggregateValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, InstructionValue,
-    IntValue, PhiValue, PointerValue, StructValue, ValueKind,
+    AggregateValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FloatValue, FunctionValue,
+    InstructionValue, IntValue, PhiValue, PointerValue, StructValue, ValueKind,
 };
 
 use crate::LoweringError;
@@ -71,8 +80,7 @@ fn unsupported(
 /// The reason a type is outside the slice.
 fn type_reason(ty: &Type) -> Option<&'static str> {
     match ty {
-        Type::Int | Type::Bool | Type::None | Type::Dynamic | Type::Union(_) => None,
-        Type::Float => Some("float values are outside the slice"),
+        Type::Int | Type::Bool | Type::None | Type::Float | Type::Dynamic | Type::Union(_) => None,
         Type::Str => Some("a str parameter, result or block parameter is outside the slice"),
         Type::Function => Some("function values are outside the slice"),
     }
@@ -99,11 +107,15 @@ fn terminator_text(terminator: &Terminator) -> String {
         .map_or_else(|| line.trim().to_owned(), |(text, _)| text.to_owned())
 }
 
-/// A lowered value: an `i64` int, an `i1` bool, a box or a `str`.
+/// A lowered value: an `i64` int, an `i1` bool, a `double` float, a box or a
+/// `str`.
 #[derive(Debug, Clone, Copy)]
 enum Val<'ctx> {
     Int(IntValue<'ctx>),
     Bool(IntValue<'ctx>),
+    /// A `float`: an LLVM `double`, the scalar form of ABI 3.1 inside a
+    /// function and at every boundary.
+    Float(FloatValue<'ctx>),
     Box(StructValue<'ctx>),
     /// The borrowed pair of a `str` constant (ABI 3.2): the address of the
     /// first byte in a private constant of the module, and its byte length.
@@ -119,6 +131,7 @@ impl<'ctx> Val<'ctx> {
     fn basic(self) -> Option<BasicValueEnum<'ctx>> {
         match self {
             Self::Int(value) | Self::Bool(value) => Some(BasicValueEnum::IntValue(value)),
+            Self::Float(value) => Some(BasicValueEnum::FloatValue(value)),
             Self::Box(value) => Some(BasicValueEnum::StructValue(value)),
             Self::Str { .. } => None,
         }
@@ -129,13 +142,15 @@ impl<'ctx> Val<'ctx> {
         match self {
             Self::Int(_) => Type::Int,
             Self::Bool(_) => Type::Bool,
+            Self::Float(_) => Type::Float,
             Self::Box(_) => Type::Dynamic,
             Self::Str { .. } => Type::Str,
         }
     }
 
-    /// The value at a function boundary: a `bool` becomes one byte; `None`
-    /// for a `str`, which no boundary of this slice carries ([`STR_CROSSING`]).
+    /// The value at a function boundary: a `bool` becomes one byte and a
+    /// `float` stays a `double` (ABI 4.1); `None` for a `str`, which no
+    /// boundary of this slice carries ([`STR_CROSSING`]).
     fn boundary(
         self,
         abi: &Abi<'ctx>,
@@ -146,6 +161,7 @@ impl<'ctx> Val<'ctx> {
                 builder.build_int_z_extend(value, abi.i8, "")?,
             )),
             Self::Int(value) => Some(BasicValueEnum::IntValue(value)),
+            Self::Float(value) => Some(BasicValueEnum::FloatValue(value)),
             Self::Box(value) => Some(BasicValueEnum::StructValue(value)),
             Self::Str { .. } => None,
         })
@@ -159,6 +175,7 @@ struct Abi<'ctx> {
     i8: IntType<'ctx>,
     i32: IntType<'ctx>,
     i64: IntType<'ctx>,
+    f64: FloatType<'ctx>,
     void: VoidType<'ctx>,
     value: StructType<'ctx>,
     thread: StructType<'ctx>,
@@ -191,14 +208,13 @@ impl<'ctx> Abi<'ctx> {
             params.iter().map(|ty| (*ty).into()).collect();
         match result {
             Some(BasicTypeEnum::IntType(int)) => int.fn_type(&params, false),
+            // A float result or parameter is a `double` (ABI 4.1).
+            Some(BasicTypeEnum::FloatType(float)) => float.fn_type(&params, false),
             Some(BasicTypeEnum::StructType(struct_)) => struct_.fn_type(&params, false),
             Some(BasicTypeEnum::PointerType(pointer)) => pointer.fn_type(&params, false),
             Some(BasicTypeEnum::ArrayType(array)) => array.fn_type(&params, false),
             Some(BasicTypeEnum::VectorType(vector)) => vector.fn_type(&params, false),
             Some(BasicTypeEnum::ScalableVectorType(vector)) => vector.fn_type(&params, false),
-            Some(BasicTypeEnum::FloatType(_)) => {
-                unreachable!("float results are outside the slice")
-            }
             None => void.fn_type(&params, false),
         }
     }
@@ -210,6 +226,7 @@ impl<'ctx> Abi<'ctx> {
         let i8 = context.i8_type();
         let i32 = context.i32_type();
         let i64 = context.i64_type();
+        let f64 = context.f64_type();
         let void = context.void_type();
         let ptr = context.ptr_type(inkwell::AddressSpace::default());
         let value = Self::struct_type(context, "azro.value", &[i64.into(), i64.into()]);
@@ -251,6 +268,7 @@ impl<'ctx> Abi<'ctx> {
             i8,
             i32,
             i64,
+            f64,
             void,
             value,
             thread,
@@ -266,6 +284,7 @@ impl<'ctx> Abi<'ctx> {
         match ty {
             Type::Int => Ok(Some(self.i64.into())),
             Type::Bool => Ok(Some(self.i1.into())),
+            Type::Float => Ok(Some(self.f64.into())),
             Type::Dynamic | Type::Union(_) => Ok(Some(self.value.into())),
             Type::None => Ok(None),
             other => Err(type_reason(other).expect("a type outside the slice has a reason")),
@@ -642,6 +661,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Type::None => None,
             Type::Int => Some(BasicValueEnum::IntValue(self.abi.i64.const_zero())),
             Type::Bool => Some(BasicValueEnum::IntValue(self.abi.i8.const_zero())),
+            // ABI 4.1: the zero of a float result is `0.0`.
+            Type::Float => Some(BasicValueEnum::FloatValue(self.abi.f64.const_zero())),
             Type::Dynamic | Type::Union(_) => {
                 Some(BasicValueEnum::StructValue(self.abi.value.const_zero()))
             }
@@ -858,6 +879,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                         .map_err(|error| self.llvm(format!("@{}", self.ir.name.as_str()), error))?,
                 ),
                 (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
+                (Type::Float, BasicValueEnum::FloatValue(float)) => Val::Float(float),
                 (Type::Dynamic | Type::Union(_), BasicValueEnum::StructValue(struct_)) => {
                     Val::Box(struct_)
                 }
@@ -924,6 +946,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             let lowered = match (param.ty.clone(), value) {
                 (Type::Bool, BasicValueEnum::IntValue(int)) => Val::Bool(int),
                 (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
+                (Type::Float, BasicValueEnum::FloatValue(float)) => Val::Float(float),
                 (Type::Dynamic | Type::Union(_), BasicValueEnum::StructValue(struct_)) => {
                     Val::Box(struct_)
                 }
@@ -941,6 +964,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// the second field (3.3); built from the zero box, never from `undef`.
     /// A `str` is the box `AZVK_STR_STATIC`: the byte length above the kind
     /// byte in `meta`, the address of the first byte in the second field.
+    /// A `float` is the box `AZVK_FLOAT`: nothing above the kind byte, and
+    /// the bit pattern of the `double` in the second field (3.3), which the
+    /// runtime reads back with `f64::from_bits`; R3 builds the text from it.
     fn box_value(
         &mut self,
         operand: Val<'ctx>,
@@ -951,6 +977,15 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Val::Int(value) => (
                 self.abi.i64.const_int(abi::kind_code(Kind::Int), false),
                 value,
+            ),
+            Val::Float(value) => (
+                self.abi.i64.const_int(abi::kind_code(Kind::Float), false),
+                // `bitcast` reinterprets the 64 bits: the payload is the
+                // pattern of the double, never its integer value.
+                self.builder
+                    .build_bit_cast(value, self.abi.i64, "")
+                    .map_err(build)?
+                    .into_int_value(),
             ),
             Val::Bool(value) => (
                 self.abi.i64.const_int(abi::kind_code(Kind::Bool), false),
@@ -1078,7 +1113,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let value = self.string_constant(text.as_str());
                 define(self, value);
             }
-            Op::ConstFloat(_) | Op::ConstNone => {
+            // ABI 3.1: the constant is the `double` of the same value; LLVM
+            // keeps its bits, also for a NaN or an infinity.
+            Op::ConstFloat(number) => define(self, Val::Float(self.abi.f64.const_float(*number))),
+            Op::ConstNone => {
                 return Err(unsupported(
                     position,
                     instruction_text(instruction),
@@ -1130,6 +1168,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                             position,
                             instruction_text(instruction),
                             "truthiness of a str is outside the slice",
+                        ));
+                    }
+                    Val::Float(_) => {
+                        return Err(unsupported(
+                            position,
+                            instruction_text(instruction),
+                            "truthiness of a float is outside the slice",
                         ));
                     }
                 };
@@ -1286,6 +1331,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     (Type::None, ValueKind::Instruction(_)) => None,
                     (Type::Int, ValueKind::Basic(BasicValueEnum::IntValue(int))) => {
                         Some(Val::Int(int))
+                    }
+                    (Type::Float, ValueKind::Basic(BasicValueEnum::FloatValue(float))) => {
+                        Some(Val::Float(float))
                     }
                     (Type::Bool, ValueKind::Basic(BasicValueEnum::IntValue(byte))) => {
                         Some(Val::Bool(

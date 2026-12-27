@@ -161,6 +161,11 @@ impl FnBuilder {
         self.instruction(Op::ConstFloat(number), None, None)
     }
 
+    /// `%r = const.none`: the null value, which the backend does not lower.
+    pub fn cnone(&mut self) -> ValueId {
+        self.instruction(Op::ConstNone, None, None)
+    }
+
     /// `%r = const.str "<text>"`, without a written result type: the text is
     /// the slice of a literal the frontend folds (LANG-10), already in its
     /// final form.
@@ -378,6 +383,12 @@ impl FnBuilder {
 
     /// `? expr` for a bool: box it and print it.
     pub fn print_bool(&mut self, value: &ValueId) {
+        let boxed = self.boxed(value, Type::Dynamic);
+        self.print(&boxed);
+    }
+
+    /// `? expr` for a float: box it and print it, inside one expression.
+    pub fn print_float(&mut self, value: &ValueId) {
         let boxed = self.boxed(value, Type::Dynamic);
         self.print(&boxed);
     }
@@ -996,12 +1007,14 @@ fn slice_str_literal() -> Module {
 }
 
 /// `print_value_kinds.az`: the print service of the ABI (`TYPED_IR.md`, 4.10;
-/// `TYPE_MODEL.md`, T27 step 6) on a `str`, an int and a bool. `? "héllo"`,
-/// `? 42` and `? true` are each one `box` of the value then one `print`, as
-/// the frontend emits them for a `?` (`azro-verify-pipeline`, `translate.rs`).
-/// A float and the null value are the two other value kinds of the slice
-/// (TYPE_MODEL T-1); the backend lowers neither today, so the fixture does
-/// not print them. The bytes of `héllo` are in UTF-8: 6 bytes.
+/// `TYPE_MODEL.md`, T27 step 6) on a `str`, an int, a bool and a `float`.
+/// `? "héllo"`, `? 42`, `? true`, `? 2.5` and `? 4.0` are each one `box` of
+/// the value then one `print`, as the frontend emits them for a `?`
+/// (`azro-verify-pipeline`, `translate.rs`). The two floats cover the rule
+/// of the interpreter: `2.5` prints as it is written and a whole float gets
+/// one fraction digit (`4.0`). The null value is the one value kind of the
+/// slice (TYPE_MODEL T-1) the backend does not lower, so the fixture does
+/// not print it. The bytes of `héllo` are in UTF-8: 6 bytes.
 fn print_value_kinds() -> Module {
     let mut f = body();
     let text = f.cstr("héllo");
@@ -1010,6 +1023,10 @@ fn print_value_kinds() -> Module {
     f.print_int(&number);
     let flag = f.cbool(true);
     f.print_bool(&flag);
+    let fraction = f.cfloat(2.5);
+    f.print_float(&fraction);
+    let whole = f.cfloat(4.0);
+    f.print_float(&whole);
     f.ret(None);
     module("print_value_kinds", vec![f.finish()])
 }
@@ -1075,10 +1092,12 @@ const SLICE_STR_LITERAL: &str = "# A slice of a `str` literal with literal bound
      ? \"\"[1:]\n";
 
 /// `print_value_kinds.az`.
-const PRINT_VALUE_KINDS: &str = "# The print service on a str, an int and a bool.\n\
+const PRINT_VALUE_KINDS: &str = "# The print service on a str, an int, a bool and a float.\n\
      ? \"héllo\"\n\
      ? 42\n\
-     ? true\n";
+     ? true\n\
+     ? 2.5\n\
+     ? 4.0\n";
 
 /// The fixtures without a file in the corpus; `None` for every other name.
 /// `stack_overflow` is not here: its program cannot be run live, and its
@@ -1087,7 +1106,7 @@ pub fn recorded_case(name: &str) -> Option<RecordedCase> {
     match name {
         "print_value_kinds" => Some(RecordedCase {
             program: PRINT_VALUE_KINDS,
-            stdout: b"h\xC3\xA9llo\n42\ntrue\n",
+            stdout: b"h\xC3\xA9llo\n42\ntrue\n2.5\n4.0\n",
         }),
         "slice_str_literal" => Some(RecordedCase {
             program: SLICE_STR_LITERAL,

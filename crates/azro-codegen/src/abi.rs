@@ -34,10 +34,11 @@ pub const THREAD_CALL_DEPTH: u32 = 2;
 pub const THREAD_MAX_CALL_DEPTH: u32 = 3;
 
 /// The slice-0 subset this backend lowers, as a sentence for diagnostics.
-pub const SLICE_SUBSET: &str = "int and bool constants and bindings, boxing into a box, \
+pub const SLICE_SUBSET: &str = "int and bool constants and bindings, a float constant as a double \
+     (boxed and printed, also passed to and returned by a function), boxing into a box, \
      a str constant boxed and printed inside one expression, print, \
      wrapping int + - * & | ^ ~, int // and % with their errors, int and bool comparisons, \
-     truthiness of int and bool, calls and returns of static int/bool/none functions, \
+     truthiness of int and bool, calls and returns of static int/float/bool/none functions, \
      jump, br and the error return";
 
 /// The prefix of the name of the private constant holding the bytes of a
@@ -133,6 +134,9 @@ mod tests {
     fn kinds_and_codes_follow_the_tables() {
         assert_eq!(kind_code(Kind::Invalid), 0);
         assert_eq!(kind_code(Kind::Int), 1);
+        // `AZVK_FLOAT` (3.3): the kind the lowering writes above the bit
+        // pattern of the double, which `azro_runtime::kind::FLOAT` names 2.
+        assert_eq!(kind_code(Kind::Float), 2);
         assert_eq!(kind_code(Kind::Bool), 3);
         assert_eq!(kind_code(Kind::NativeFunction), 10);
         assert_eq!(kind_code(Kind::Str), 17);

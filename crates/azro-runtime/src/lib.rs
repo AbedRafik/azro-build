@@ -910,6 +910,42 @@ mod tests {
         );
     }
 
+    /// The text of a float box for the values the interpreter printed on the
+    /// floats of `print_value_kinds` and on a probe of literals (AZ-0065):
+    /// `2.5` and `-2.5` as they are, one fraction digit for a whole float
+    /// (`4.0`, `3.0`, `100.0`, `1e21`), the sign of a negative zero kept.
+    /// The box is the one the lowering builds: the kind byte alone in
+    /// `meta`, the bit pattern of the double in `payload` (3.3).
+    #[test]
+    fn a_float_box_prints_the_text_of_the_interpreter() {
+        let samples: [(f64, &str); 9] = [
+            (2.5, "2.5"),
+            (4.0, "4.0"),
+            (-2.5, "-2.5"),
+            (-0.0, "-0.0"),
+            (1e21, "1000000000000000000000.0"),
+            (0.1, "0.1"),
+            (100.0, "100.0"),
+            (3.0, "3.0"),
+            (0.015, "0.015"),
+        ];
+        let mut ctx = thread();
+        for (number, text) in samples {
+            let value = AzroValue {
+                meta: u64::from(kind::FLOAT),
+                payload: number.to_bits(),
+            };
+            assert_eq!(
+                format_box(&value).ok(),
+                Some(text.as_bytes().to_vec()),
+                "{number}"
+            );
+            // SAFETY: `ctx` is live and owned by this test; the box is local.
+            assert_eq!(unsafe { azro_io_print_value(&mut *ctx, &value) }, err::OK);
+            assert_eq!(ctx.pending_error, 0);
+        }
+    }
+
     #[test]
     fn write_bytes_reports_output_errors_and_writes_the_text() {
         let mut ctx = thread();

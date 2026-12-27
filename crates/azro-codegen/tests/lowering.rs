@@ -584,6 +584,160 @@ fn the_same_literal_is_one_constant_and_the_empty_literal_has_no_byte() {
     );
 }
 
+/// The module body which prints each float of `numbers`, every one inside one
+/// expression: `const.float`, `box` to `dynamic`, `print`.
+fn printed_floats(numbers: &[f64]) -> azro_ir::Module {
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    for number in numbers {
+        let value = f.cfloat(*number);
+        f.print_float(&value);
+    }
+    f.ret(None);
+    module("floats", vec![f.finish()])
+}
+
+/// Whether `text` holds the `double` constant of `value`: LLVM writes the
+/// decimal that reads back as the same value (`2.500000e+00`, `decimal`) or,
+/// failing that, the 64 bits of the value in hex.
+fn has_double(text: &str, decimal: &str, value: f64) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains(&decimal.to_ascii_lowercase())
+        || lower.contains(&format!("0x{:016x}", value.to_bits()))
+}
+
+#[test]
+fn a_float_constant_is_a_double_boxed_with_its_bit_pattern_and_printed() {
+    let _guard = lock();
+    let text = text_of(&printed_floats(&[2.5, 4.0]));
+
+    // ABI 3.1: the constants are `double`s and keep their value.
+    assert!(
+        has_double(&text, "2.500000e+00", 2.5),
+        "the constant 2.5:\n{text}"
+    );
+    assert!(
+        has_double(&text, "4.000000e+00", 4.0),
+        "the constant 4.0:\n{text}"
+    );
+
+    // ABI 3.3: the box `AZVK_FLOAT`, stored in the slot of the print: the
+    // kind byte alone in `meta`, and the bit pattern of the double in the
+    // payload, through a `bitcast` the builder folds on the constant.
+    assert!(
+        text.matches("store %azro.value { i64 2, i64 bitcast (double ")
+            .count()
+            == 2,
+        "the box of each float:\n{text}"
+    );
+    assert!(
+        text.matches(" to i64) }, ptr %print.slot.").count() == 2,
+        "the payload is the bits of the double:\n{text}"
+    );
+
+    // R3 prints each box: the call with the context and the slot, then the
+    // test of its status. No conversion and no second service: the runtime
+    // builds the text from the bits.
+    assert!(
+        text.contains("declare i32 @azro_io_print_value(ptr, ptr)"),
+        "R3 is declared:\n{text}"
+    );
+    assert_eq!(
+        text.matches("call i32 @azro_io_print_value(ptr %0, ptr %print.slot.")
+            .count(),
+        2,
+        "one call of R3 per float:\n{text}"
+    );
+    assert_eq!(
+        text.matches(" = icmp ne i32 ").count(),
+        2,
+        "the status of each call is tested:\n{text}"
+    );
+    assert!(
+        !text.contains("azro_io_write(")
+            && !text.contains("fpext")
+            && !text.contains("fptrunc")
+            && !text.contains("fptoui")
+            && !text.contains("sitofp"),
+        "the double is neither converted nor written by another service:\n{text}"
+    );
+}
+
+/// `fn @echo(x: float) -> float` passes its parameter to a block, prints it
+/// and returns it; the module body calls it with a constant and prints the
+/// result. A function that prints raises, so `@echo` has its error return.
+fn float_boundaries() -> azro_ir::Module {
+    let mut echo = FnBuilder::new("echo", &[("x", Type::Float)], Type::Float);
+    let x = value_of("x");
+    echo.jump("next", &[&x]);
+    let next = echo.block("next", &[("y", Type::Float)]);
+    echo.print_float(&next[0]);
+    echo.ret(Some(&next[0]));
+    let echo = echo.finish();
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let value = f.cfloat(2.5);
+    let echoed = f.call("echo", &[&value], Type::Float);
+    f.print_float(&echoed);
+    f.ret(None);
+    module("m", vec![echo, f.finish()])
+}
+
+/// A float is the scalar `double` of ABI 4.1 wherever its type says `float`:
+/// a parameter, a block argument, an argument and the result of a call, and
+/// the value returned; the error return returns `0.0`.
+#[test]
+fn a_float_crosses_the_boundaries_as_a_double() {
+    let _guard = lock();
+    let text = text_of(&float_boundaries());
+
+    // The signature: the parameter and the result are `double`s.
+    assert!(
+        text.contains("define internal double @azro_fn_1_m_4_echo(ptr %0, double %"),
+        "the function takes and returns a double:\n{text}"
+    );
+    // The edge to the block: one `phi` of `double` for its parameter.
+    assert!(
+        text.contains("phi double [ "),
+        "the block parameter is a phi of double:\n{text}"
+    );
+    // The call: the constant is the argument and the result is a `double`.
+    assert!(
+        text.contains("call double @azro_fn_1_m_4_echo(ptr %0, double "),
+        "the call passes a double:\n{text}"
+    );
+    // The returns: the block parameter on the normal path, `0.0` on the
+    // error return (ABI 4.1), never `undef` or `poison`.
+    assert!(
+        text.lines()
+            .any(|line| line.trim_start().starts_with("ret double %")),
+        "the normal return:\n{text}"
+    );
+    let error_return = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("ret double 0"))
+        .expect("the error return of @echo:\n{text}");
+    assert!(
+        has_double(error_return, "0.000000e+00", 0.0),
+        "the error return returns 0.0:\n{text}"
+    );
+    assert!(
+        !text.contains("undef") && !text.contains("poison"),
+        "no undefined value:\n{text}"
+    );
+    // The two prints box a `double` that is not a constant (the block
+    // parameter and the result of the call): the `bitcast` is an instruction
+    // on the named value, where the constant of the module body folded.
+    assert_eq!(
+        text.matches("bitcast double %").count(),
+        2,
+        "the box of a float value bitcasts it:\n{text}"
+    );
+    assert_eq!(
+        text.matches("call i32 @azro_io_print_value(").count(),
+        2,
+        "one print in @echo and one in the module body:\n{text}"
+    );
+}
+
 #[test]
 fn the_default_pipeline_runs_and_keeps_the_module_verified() {
     let _guard = lock();
@@ -641,15 +795,39 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
     let _guard = lock();
     let options = options("refused", Optimization::None);
 
-    // A constant outside the slice: the second instruction of the block.
+    // A constant outside the slice: the null constant, the second
+    // instruction of the block (`const.float` lowers: see
+    // `a_float_constant_is_a_double_boxed_with_its_bit_pattern_and_printed`).
     let mut f = FnBuilder::new("module", &[], Type::None);
     f.cint(1);
-    f.cfloat(2.5);
+    f.cnone();
     f.ret(None);
     assert_refused(
         refused(&module("m", vec![f.finish()]), &options),
-        "const.float",
+        "const.none",
         "@module/entry/1",
+    );
+
+    // A float is lowered as a constant, boxed and printed; its truthiness
+    // (`fcmp une`) and the float arithmetic stay outside the slice.
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let value = f.cfloat(2.5);
+    f.truthy(&value);
+    f.ret(None);
+    assert_refused(
+        refused(&module("m", vec![f.finish()]), &options),
+        "truthy",
+        "@module/entry/1",
+    );
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let left = f.cfloat(2.5);
+    let right = f.cfloat(0.5);
+    f.binary(BinaryOp::FAdd, &left, &right);
+    f.ret(None);
+    assert_refused(
+        refused(&module("m", vec![f.finish()]), &options),
+        "fadd",
+        "@module/entry/2",
     );
 
     // `ipow` with the result `int` passes the verifier (V10: the exponent is
@@ -696,12 +874,14 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
         "@module/entry/2",
     );
 
-    // A parameter of a type outside the slice: the position is the function.
-    let mut g = FnBuilder::new("f", &[("a", Type::Float)], Type::None);
+    // A parameter of a type outside the slice: the position is the function
+    // (a `float` parameter is a `double`: see
+    // `a_float_crosses_the_boundaries_as_a_double`).
+    let mut g = FnBuilder::new("f", &[("p", Type::Function)], Type::None);
     g.ret(None);
     assert_refused(
         refused(&module("m", vec![g.finish()]), &options),
-        "parameter %a of type float",
+        "parameter %p of type function",
         "@f",
     );
 

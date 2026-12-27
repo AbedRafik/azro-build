@@ -48,17 +48,20 @@ fn every_corpus_case_of_the_subset_has_its_files_and_expectations() {
 }
 
 /// The program recorded for a fixture without a corpus case is a program the
-/// interpreter runs to its end.
+/// interpreter runs to its end, with one printed line per `?` line.
 #[test]
-fn the_recorded_program_runs_on_the_interpreter() {
-    let case = recorded_case("slice_str_literal").expect("the recorded case");
-    assert_eq!(
-        case.program
-            .lines()
-            .filter(|line| line.starts_with("? "))
-            .count(),
-        case.stdout.iter().filter(|byte| **byte == b'\n').count(),
-        "one printed line per `?` line"
-    );
-    azro_interpreter::run(case.program).expect("the interpreter runs the program");
+fn the_recorded_programs_run_on_the_interpreter() {
+    for name in ["slice_str_literal", "print_value_kinds"] {
+        let case = recorded_case(name).unwrap_or_else(|| panic!("the recorded case {name}"));
+        assert_eq!(
+            case.program
+                .lines()
+                .filter(|line| line.starts_with("? "))
+                .count(),
+            case.stdout.iter().filter(|byte| **byte == b'\n').count(),
+            "{name}: one printed line per `?` line"
+        );
+        azro_interpreter::run(case.program)
+            .unwrap_or_else(|error| panic!("{name}: the interpreter runs the program: {error}"));
+    }
 }

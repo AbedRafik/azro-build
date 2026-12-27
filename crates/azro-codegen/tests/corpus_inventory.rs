@@ -24,8 +24,7 @@ use std::path::{Path, PathBuf};
 use common::{corpus_dir, fixtures};
 
 const STRINGS: &str = "string values outside one printed literal: `const.str` is lowered boxed and printed inside one expression; a str bound, returned, passed, looped on or printed through the `call @print` of the frontend is outside the slice";
-const FLOATS: &str =
-    "float constants and operations (`const.float`, the float arithmetic): outside the slice";
+const FLOATS: &str = "the float arithmetic, the conversions and the comparisons of a float are outside the slice (`const.float` is lowered as a double, boxed and printed: see `print_value_kinds`; `float_literals` only prints constants and waits for a fixture)";
 const LISTS: &str = "a list literal and the operations on lists are outside the slice";
 const DICTS: &str = "dict literals and the operations on dicts are outside the slice";
 const TYPE_ERROR: &str = "a static type error: the program has no well-typed module";
