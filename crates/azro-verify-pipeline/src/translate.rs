@@ -72,9 +72,11 @@
 //!   and lowered as a box. The truthiness of a `str`, its comparisons and
 //!   its operations stay outside the subset: a condition still is an `int`
 //!   or a `bool`.
-//! - `not x` is `bne` of the condition of `x` and `false`: `x` itself when
-//!   it is a `bool`, its `truthy` when it is an `int` (the verifier admits
-//!   `bnot` on an `int` only, so the negation of a bool is a comparison).
+//! - `not x` is the negation of the truthiness of `x`, a `bool`:
+//!   `beq` of the condition of `x` and `false`, where the condition is `x`
+//!   itself when it is a `bool` and its `truthy` when it is an `int` (the
+//!   verifier admits `bnot` on an `int` only, so the negation of a bool is a
+//!   comparison with `false`).
 //! - `&`, `|` and `^` on two `int` operands are `band`, `bor` and `bxor`;
 //!   `~x` on an `int` is `bnot`; `<<` and `>>` are `ishl` and `ishr`. The
 //!   backend lowers a shift whose count is a constant in `0..=63`, the range
@@ -2142,8 +2144,9 @@ impl<'a> Builder<'a> {
             ExprKind::Str(text) if self.executable() => {
                 Ok(self.compute("k", Op::ConstStr(text.clone()), span))
             }
-            // `not x` decides the truthiness of `x`: `bne` of the condition
-            // and `false` (the verifier gives `bnot` an `int` operand only).
+            // `not x` is the negation of the truthiness of `x`: `beq` of the
+            // condition and `false` (the verifier gives `bnot` an `int`
+            // operand only, so the negation of a bool is a comparison).
             ExprKind::UnaryOp {
                 op: UnaryOp::Not,
                 operand,
@@ -2154,7 +2157,7 @@ impl<'a> Builder<'a> {
                 Ok(self.compute(
                     "t",
                     Op::Binary {
-                        op: BinaryOp::BNe,
+                        op: BinaryOp::BEq,
                         lhs: truth,
                         rhs: no,
                     },

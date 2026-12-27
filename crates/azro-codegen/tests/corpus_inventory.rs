@@ -40,11 +40,11 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
     ),
     (
         "logic_and_or_not",
-        "accepted from source by the native entry (slice R1b): `not` is `bne` of the truthiness and `false`; the driver waits for a hand-built fixture",
+        "accepted from source by the native entry (slice R1b): `not` is `beq` of the truthiness and `false`; the driver waits for a hand-built fixture",
     ),
     (
         "logic_values",
-        "accepted from source by the native entry (slice R1b): `not` is `bne` of the truthiness and `false`; the driver waits for a hand-built fixture",
+        "accepted from source by the native entry (slice R1b): `not` is `beq` of the truthiness and `false`; the driver waits for a hand-built fixture",
     ),
     (
         "syntax_bitwise_operators",
