@@ -79,7 +79,7 @@ enum Command {
     Lex { file: PathBuf },
     /// Print the syntax tree of a script file
     Ast { file: PathBuf },
-    /// Print the version, the license and the standard library
+    /// Print the version, the license and the repository
     Info,
 }
 
@@ -434,7 +434,7 @@ fn cmd_ast(path: &Path, streams: &Streams) -> Result<(), Failure> {
 /// `azroc info`: what the commands of clap do not say. The commands are
 /// those of clap: `azroc --help` lists them, `azro --help` those of the
 /// package manager; they are not listed again here, where the list would go
-/// stale. The modules of the standard library are listed nowhere else.
+/// stale.
 fn cmd_info(streams: &Streams) {
     println!(
         "{}",
@@ -446,11 +446,6 @@ fn cmd_info(streams: &Streams) {
     println!("License      Apache-2.0 / CC BY 4.0");
     println!("Author       Abed Rafik");
     println!("Repository   https://github.com/AbedRafik/azro-lang");
-    println!();
-    println!("{}", streams.results.heading("Standard library"));
-    println!(
-        "18 modules: math, string, list, dict, io, time, random, json, os, crypto, fs, regex, terminal, process, env, set, base64, uuid"
-    );
     println!();
     println!("{}", streams.results.heading("Commands"));
     println!(

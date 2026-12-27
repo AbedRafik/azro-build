@@ -444,37 +444,30 @@ fn the_help_and_the_help_of_every_subcommand_go_to_the_output_stream() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `info` names the version, the license, the author and the repository, then
+/// says where the commands are. It lists no module: the standard library of
+/// the interpreter is retired (decision D0032), and the native suite inventories
+/// what a program imports.
 #[test]
-fn info_prints_the_version_the_license_and_the_standard_library() {
+fn info_prints_the_version_the_license_and_the_repository() {
     let dir = temp_dir("info");
     let outcome = azroc(&dir, &["info"], &[], None);
     assert_eq!(outcome.code, 0, "{outcome:?}");
     assert!(outcome.stderr.is_empty(), "{outcome:?}");
-    assert!(outcome.stdout.starts_with("azro lang v"), "{outcome:?}");
-    for text in [
-        "Apache-2.0 / CC BY 4.0",
-        "Abed Rafik",
-        "https://github.com/AbedRafik/azro-lang",
-        "Standard library",
-        "18 modules: math, string, list, dict, io, time",
-        "base64, uuid",
-        "Commands",
-        "Run `azroc --help` for the commands of the toolchain and `azro --help` for those of the package manager.",
-    ] {
-        assert!(
-            outcome.stdout.contains(text),
-            "{text:?}: {:?}",
-            outcome.stdout
-        );
-    }
-    // No list of commands written by hand, no line of dashes, no escape sequence.
-    assert!(!outcome.stdout.contains("───"), "{:?}", outcome.stdout);
-    assert!(
-        !outcome.stdout.contains("azro syntax"),
-        "{:?}",
-        outcome.stdout
+    assert_eq!(
+        outcome.stdout,
+        concat!(
+            "azro lang v",
+            env!("AZRO_BUILD_VERSION"),
+            "\n\n",
+            "License      Apache-2.0 / CC BY 4.0\n",
+            "Author       Abed Rafik\n",
+            "Repository   https://github.com/AbedRafik/azro-lang\n\n",
+            "Commands\n",
+            "Run `azroc --help` for the commands of the toolchain and `azro --help` for those of the package manager.\n",
+        ),
+        "{outcome:?}"
     );
-    assert!(!outcome.stdout.contains(ESCAPE), "{:?}", outcome.stdout);
     let _ = fs::remove_dir_all(&dir);
 }
 
