@@ -1,7 +1,8 @@
 # Destination-owned build workflow of the azro-build mirror. It builds only the
 # code in this checkout with a pinned toolchain on standard GitHub-hosted runners.
 # The workflow validates task-owned agent branches with Linux and Windows tests,
-# plus the LLVM 23.1 feature build (Inkwell 0.11.0, llvm-sys 231) on Linux.
+# plus the LLVM 23.1 feature tests on Linux: the backend (Inkwell 0.11.0,
+# llvm-sys 231) and the native commands of `azroc` behind the feature `llvm23-1`.
 # Agent branches receive the same required validation jobs before code promotion.
 name: build
 on:
@@ -80,7 +81,7 @@ jobs:
         if: always()
         run: cargo test --workspace --release --locked
   llvm-feature:
-    name: Linux LLVM 23.1 feature build of azro-codegen
+    name: Linux LLVM 23.1 feature tests of azro-codegen and azroc
     # The apt suite below is the one for Ubuntu 24.04 (noble), so the image is pinned.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -122,3 +123,20 @@ jobs:
       - name: Feature clippy
         if: always()
         run: cargo clippy -p azro-codegen --all-targets --features llvm23-1 --locked -- -D warnings
+      - name: Native command tests
+        # The tests of `azroc build` and of the native `azroc run`, gated by the feature
+        # `llvm23-1` of `azroc`. The legacy tests of the interpreter route stay in the
+        # Linux and Windows jobs, which build without the feature.
+        run: cargo test -p azroc --features llvm23-1 --locked --test build_command -- --nocapture
+      - name: Native command clippy
+        if: always()
+        run: cargo clippy -p azroc --all-targets --features llvm23-1 --locked -- -D warnings
+      - name: Summary of the native tests
+        if: always()
+        run: |
+          {
+            echo "## Native tests proven on LLVM $("$LLVM_SYS_231_PREFIX/bin/llvm-config" --version)"
+            echo
+            echo "- \`azro-codegen\` with the feature \`llvm23-1\`: $(cargo test -p azro-codegen --features llvm23-1 --locked -- --list 2>/dev/null | grep -c ': test$') tests"
+            echo "- \`azroc\`, the native commands (\`build_command\`): $(cargo test -p azroc --features llvm23-1 --locked --test build_command -- --list 2>/dev/null | grep -c ': test$') tests"
+          } >> "$GITHUB_STEP_SUMMARY"
