@@ -1741,8 +1741,6 @@ entry = "main.az"
                     r#"# {} — azro application
 # Run with: azro run main.az
 
-import io
-
 fn main()
     ? "Welcome to {}!"
     ? "This is an azro application."
@@ -2298,7 +2296,7 @@ fn repeat_str(s, n = 3)
 
 # Example using pipeline operator
 fn process_list(items)
-    items |> list.sum
+    items |> sum
 
 # Mark functions as exported (public API)
 export greet

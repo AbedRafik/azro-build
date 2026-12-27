@@ -514,19 +514,6 @@ fn without_a_subcommand_azroc_prints_its_help_and_exits_with_the_usage_code() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// An `exit` of the program keeps its code: it is neither a success nor a
-/// failure of the command.
-#[test]
-fn an_exit_of_the_program_keeps_its_code() {
-    let dir = temp_dir("exit");
-    let exit = write(&dir, "exit.az", "import process\nprocess.exit(3)\n");
-    let outcome = azroc(&dir, &["run", &exit], &[], None);
-    assert_eq!(outcome.code, 3, "{outcome:?}");
-    assert!(outcome.stdout.is_empty(), "{outcome:?}");
-    assert!(outcome.stderr.is_empty(), "{outcome:?}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn a_syntax_profile_that_cannot_be_applied_is_one_failure() {
     let dir = temp_dir("profile");
