@@ -12,7 +12,7 @@ mod common;
 
 use azro_codegen::compile_source;
 use azro_codegen::link::{link_executable, locate_runtime_staticlib};
-use common::source::{self, ACCEPTED, REFUSED};
+use common::source::{self, ACCEPTED};
 use common::{PROGRAM_LIMIT_SECONDS, run_program};
 
 /// Compiles `case` from its source text, links it and runs it.
