@@ -1262,10 +1262,12 @@ fn the_power_of_two_floats_calls_the_pow_intrinsic() {
         ],
     );
     // The one call of a runtime service is R7 in the depth bracket of the
-    // function: `fpow` raises nothing itself.
-    assert!(
-        !text.contains("azro_num_") && !text.contains("azro_io_"),
-        "{text}"
+    // function: `fpow` raises nothing itself. R3, R5 and R6 are declared
+    // whatever the program uses (the call form is counted, never the bare
+    // symbol a declaration matches).
+    rows_of(
+        &text,
+        &[("call i32 @azro_num_", 0), ("call i32 @azro_io_", 0)],
     );
 }
 
@@ -1357,10 +1359,15 @@ fn the_power_of_an_int_by_a_constant_exponent_is_a_wrapping_loop() {
             ("ret i64 0", 1),
         ],
     );
-    assert!(
-        !text.contains("sdiv") && !text.contains("nsw") && !text.contains("nuw"),
-        "{text}"
-    );
+    // No `sdiv`; the products carry no `nsw` or `nuw` (the `nuw` of a struct
+    // `getelementptr` is LLVM's own and is not one of them).
+    assert!(!text.contains("sdiv"), "{text}");
+    for operation in text.lines().filter(|line| line.contains(" = mul i64 ")) {
+        assert!(
+            operation.contains(" = mul i64 %"),
+            "a product carries a flag: {operation}\n{text}"
+        );
+    }
     // The loop returns to its header: the back edge of the body.
     assert!(
         text.contains("br label %pow.head."),
