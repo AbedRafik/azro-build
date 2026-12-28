@@ -8,13 +8,18 @@
 //! hand as the typed frontend will build them for the corpus subset of slice
 //! 0 (AZ-0023). A case is accepted when it has a fixture, or accepted from
 //! source when the native entry translates it ([`SOURCE_ONLY_L0`] and
-//! [`SOURCE_ONLY_L1`], which `source_to_native.rs` runs); every other case
-//! is refused, for what its source holds: an instruction, a type or a
-//! construct outside the subset [`azro_codegen::abi::SLICE_SUBSET`], or a
-//! program that has no well-typed module at all (a parse, a lex error or a
-//! static type error). The reason is the rule of `src/lower.rs` or of the
-//! translation that refuses the construct, or the stage that stops the
-//! program.
+//! [`SOURCE_ONLY_L1`], which `source_to_native.rs` runs); [`ADMITTED_L0`]
+//! holds a case the translation admits although the corpus records another
+//! run; every other case is refused.
+//!
+//! A refused case carries one [`Reason`]: the construct the diagnostic of
+//! the native entry names today (the rule of `src/lower.rs` or of the
+//! translation that refuses it, or the stage that stops the program: the
+//! lexer, the parser, a static error), what lifts the refusal, and the
+//! position of that diagnostic. One test per reason binds the record to the
+//! diagnostic the native entry produces, on the cases of the corpus and on
+//! a program written for the construct: a diagnostic that moves or changes
+//! fails the test of its reason, so the record follows the compiler.
 //!
 //! The lists are data for the growth of the compiled surface (AZ-0066): a
 //! new case of the corpus must be added to one of them.
@@ -24,6 +29,9 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use azro_codegen::SourceError;
+
+use common::source;
 use common::{corpus_dir, fixtures};
 
 /// The cases of L0 the native entry compiles from source (slice R1b) and the
@@ -113,168 +121,341 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
     ),
 ];
 
-const STRINGS_BUILT: &str = "a string built or read at run time (a concatenation, a repetition, an interpolation, an index, a slice, a loop on the characters, a method): the runtime of this slice has no heap and creates no string; it waits for the managed heap (AZ-0066, AZ-0099)";
-const STRING_LEX_ERROR: &str =
-    "a lex error in an escape of a string literal: the lexer refuses the program before Typed IR";
-const STRING_BUILTINS: &str = "`ord(x)` and the interpolation: no service of the runtime computes `ord`, and the runtime has no heap for the string the interpolation builds";
-const ANNOTATIONS: &str =
-    "a type annotation other than `int` (`string`, `int?`): outside the slice";
-const CONVERSIONS: &str = "the conversions `int(..)`, `str(..)` and `type(..)` are outside the slice: no service of the runtime composes their result or their error (`float(x)` of an int or of a string literal translates, slice R1d)";
-const LISTS: &str = "a list literal and the operations on lists are outside the slice";
-const DICTS: &str = "dict literals and the operations on dicts are outside the slice";
-const TYPE_ERROR: &str = "a static type error: the program has no well-typed module";
-const PARSE_ERROR: &str = "a parse error: the parser refuses the program before Typed IR";
-const CLASSES: &str =
-    "a class and its instances go through the dynamic operations, outside the slice";
-const FUNCTIONS_AS_VALUES: &str = "a function used as a value goes through the dynamic call and function-local slots, outside the slice";
-const RAISE_TRY: &str =
-    "`raise` and `try` need R10 and R14, not part of the minimal runtime of this slice";
-const RANGE: &str = "the range literal: no Typed IR instruction and no lowering rule at this commit (card AZ-0064: the compiled lane is not touched; the lowering belongs to ABI v2, AZ-0066)";
+/// The L0 cases the translation admits although the corpus records another
+/// run: nothing refuses them before LLVM, so they are neither refused nor
+/// run against their recording.
+pub const ADMITTED_L0: &[(&str, &str)] = &[(
+    "fn_call_before_definition",
+    "admitted by the translation: every function of the file is a callee, so the call resolves to the function declared later in the file; the recording holds the run of the interpreter, which resolved the name in source order, and the native entry does not reproduce it",
+)];
+
+/// The stage of the native entry that refuses a case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// The translation: a construct outside its subset or a static error
+    /// ([`SourceError::Translate`]).
+    Translate,
+    /// The lexer or the parser, before the translation ([`SourceError::Parse`]).
+    Parse,
+}
+
+/// Why the native entry refuses a case today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reason {
+    /// The refusal: the construct, then what lifts it.
+    pub text: &'static str,
+    /// The words of the diagnostic that name the construct.
+    pub construct: &'static str,
+    /// The stage that refuses the program.
+    pub stage: Stage,
+}
+
+impl Reason {
+    const fn translated(text: &'static str, construct: &'static str) -> Self {
+        Self {
+            text,
+            construct,
+            stage: Stage::Translate,
+        }
+    }
+
+    const fn parsed(text: &'static str, construct: &'static str) -> Self {
+        Self {
+            text,
+            construct,
+            stage: Stage::Parse,
+        }
+    }
+}
+
+// The static errors of the new contract and the programs the lexer or the
+// parser refuses: no slice lifts them.
+
+pub const ARITY: Reason = Reason::translated(
+    "a call of a function of the file with another number of arguments than its declaration: a static error of the new contract, since a call of Typed IR carries the arity of its declaration (the recorded run is the error the interpreter raised); no slice lifts it",
+    "which takes",
+);
+pub const UNDEFINED_FUNCTION: Reason = Reason::translated(
+    "a call of a name that is no function of the file: a static error of the new contract (the built-in functions are another reason, `BUILT_IN`); no slice lifts it",
+    "which is not a function of the file",
+);
+pub const UNDEFINED_NAME: Reason = Reason::translated(
+    "a name that is neither a parameter nor a local of the function: `0xFF` reads as the integer `0` and the name `xFF`, since the lexer has no base prefix; a static error of the new contract; no slice lifts it",
+    "which is neither a parameter nor a local",
+);
+pub const PLUS_ON_STR: Reason = Reason::translated(
+    "the operator `+` on a `str` with an operand of another type (`1 + \"1\"`, `\"a\" + 1`): a static error of the new contract, since no conversion joins an `int` and a `str` (the concatenation of two `str` values waits for the heap, `STRING_CONCATENATION`); no slice lifts it",
+    "the operator `+` on a `str`",
+);
+pub const EQ_ON_BOOL_AND_INT: Reason = Reason::translated(
+    "the operator `==` on a `bool` with an `int` operand: a static error of the new contract; no slice lifts it",
+    "the operator `==` on a `bool`",
+);
+pub const FOR_OVER_INT: Reason = Reason::translated(
+    "a `for` loop over an `int`: refused today for the loop; an `int` is not iterable, a static error of the new contract once a slice translates the loop; no slice lifts the program",
+    "a `for` loop",
+);
+pub const SLICE_OF_INT: Reason = Reason::translated(
+    "a slice of an `int`: refused today for the slice; an `int` does not support slicing, a static error of the new contract once a slice translates; no slice lifts the program",
+    "a slice",
+);
+pub const INT_LITERAL_OUT_OF_RANGE: Reason = Reason::parsed(
+    "an integer literal outside the range of `int`: the lexer refuses it before the parser (the smallest int is written `-9223372036854775807 - 1`); no slice lifts it",
+    "invalid numeric literal",
+);
+pub const STRING_ESCAPE: Reason = Reason::parsed(
+    "an escape of a string literal that names no character (above U+10FFFF, a surrogate, a digit that is not hexadecimal, too few digits): the lexer refuses it before the parser; no slice lifts it",
+    "escape `",
+);
+pub const REMOVED_KEYWORD: Reason = Reason::parsed(
+    "a keyword that left the language (`def`, `True`, `False`, `none`, `None`): the parser refuses it; no slice lifts it",
+    "left the language",
+);
+pub const REMOVED_PARAMETERS: Reason = Reason::parsed(
+    "a function whose parameters are not written between parentheses: the parser refuses it; no slice lifts it",
+    "invalid function parameters",
+);
+pub const PARSE_ADJACENT_LITERALS: Reason = Reason::parsed(
+    "two string literals written one after the other: the parser refuses them, since the language does not join them; no slice lifts it",
+    "adjacent string literals",
+);
+pub const PARSE_CHAINED_COMPARISON: Reason = Reason::parsed(
+    "a comparison with three operands (`a < b < c`): the parser refuses it; no slice lifts it",
+    "chained comparison",
+);
+pub const PARSE_TYPE_DECLARATION: Reason = Reason::parsed(
+    "`type` followed by a name: the parser refuses it, since a declaration of a type is not part of the language; no slice lifts it",
+    "`type` followed by a name",
+);
+
+// The constructs the translation refuses today and a slice or a capability
+// of the runtime lifts.
+
+pub const ASYNC_AWAIT: Reason = Reason::translated(
+    "an `async` function and `await`: outside the subset of the translation; no slice lifts it",
+    "an `async` function",
+);
+pub const STRING_CONCATENATION: Reason = Reason::translated(
+    "the concatenation of strings with `+` or `+=`: it builds a string at run time; it waits for the managed heap (AZ-0099)",
+    "concatenation of strings",
+);
+pub const CLASS: Reason = Reason::translated(
+    "a class definition, its constructor, its instances and its methods: the translation has no rule for them; no slice lifts it",
+    "a class definition",
+);
+pub const LAMBDA: Reason = Reason::translated(
+    "a lambda, a function as a value: it waits for the dynamic call and the function-local slots; no slice lifts it",
+    "a lambda",
+);
+pub const CALL_OF_A_LOCAL: Reason = Reason::translated(
+    "a call of a local of the function (a function bound to a name): the dynamic call; no slice lifts it",
+    "which is a local of the function",
+);
+pub const DEFAULT_ARGUMENT: Reason = Reason::translated(
+    "a parameter with a default value, and a call that names its arguments: the translation has no rule for them; no slice lifts it",
+    "which has a default value",
+);
+pub const IMPORT: Reason = Reason::translated(
+    "an import or an export: the translation admits one file and no module; it waits for the import of a module; no slice lifts it",
+    "an import or an export",
+);
+pub const NONE_VALUE: Reason = Reason::translated(
+    "the value `none`, written `null`: it waits for `const.none` and the nullable types; no slice lifts it",
+    "the value `none`",
+);
+pub const MATCH: Reason = Reason::translated(
+    "a `match` statement: the translation has no rule for it; no slice lifts it",
+    "a `match` statement",
+);
+pub const NESTED_FUNCTION: Reason = Reason::translated(
+    "a nested function definition, which reads the local of the enclosing function: it waits for the function-local slots; no slice lifts it",
+    "a nested function definition",
+);
+pub const ANNOTATION: Reason = Reason::translated(
+    "a type annotation other than `int` (`string`, `int?`): the translation admits `int` only; it waits for the annotated types, a `str` value and a nullable type; no slice lifts it",
+    "a type annotation other than `int`",
+);
+pub const LIST: Reason = Reason::translated(
+    "a list literal and the operations on lists: they allocate at run time; they wait for the managed heap (AZ-0099)",
+    "a list",
+);
+pub const DICT: Reason = Reason::translated(
+    "a dict literal and the operations on dicts: they allocate at run time; they wait for the managed heap (AZ-0099)",
+    "a dict",
+);
+pub const TUPLE: Reason = Reason::translated(
+    "a tuple literal and the operations on tuples: they allocate at run time; they wait for the managed heap (AZ-0099)",
+    "a tuple",
+);
+pub const DESTRUCTURING: Reason = Reason::translated(
+    "a destructuring `let` of a list, a tuple or a dict: the translation has no rule for it; it waits for the managed heap (AZ-0099) and for the rule; no slice lifts it",
+    "a destructuring `let`",
+);
+pub const FOR_RANGE: Reason = Reason::translated(
+    "a `for` loop over `range(..)`: refused today for the loop; it waits for the lowering of the range literal (AZ-0066, ABI v2) and for the loop over it",
+    "a `for` loop",
+);
+pub const FOR_COLLECTION: Reason = Reason::translated(
+    "a `for` loop over a list, a dict, a string or a tuple: refused today for the loop; it waits for the managed heap (AZ-0099) and for the loop over a collection",
+    "a `for` loop",
+);
+pub const RANGE: Reason = Reason::translated(
+    "the range literal `a..b`: no Typed IR instruction and no lowering rule at this commit; the lowering belongs to ABI v2 (AZ-0066)",
+    "a range",
+);
+pub const STRING_INDEX: Reason = Reason::translated(
+    "an index of a `str` value: it reads a character at run time and builds a string; it waits for the managed heap (AZ-0099)",
+    "an index",
+);
+pub const STRING_SLICE: Reason = Reason::translated(
+    "a slice of a `str` value whose bounds are not both literals: it builds a string at run time; it waits for the managed heap (AZ-0099)",
+    "a slice",
+);
+pub const STRING_INTERPOLATION: Reason = Reason::translated(
+    "an interpolated string: it builds a string at run time; it waits for the managed heap (AZ-0099)",
+    "an interpolated string",
+);
+pub const METHOD_CALL: Reason = Reason::translated(
+    "a call of a method, a call whose callee is not a name: it waits for the dynamic call on a value and, for the methods of a `str`, the managed heap (AZ-0099); no slice lifts it",
+    "a call whose callee is not a name",
+);
+pub const BUILT_IN: Reason = Reason::translated(
+    "a call of a built-in function (`int`, `ord`, `len`) that is no function of the file: no service of the runtime answers it (`float(x)` of an int or of a string literal translates); it waits for the built-in services of the runtime; no slice lifts it",
+    "which is not a function of the file",
+);
+pub const TRY: Reason = Reason::translated(
+    "a `try` statement and a `raise` statement: they need the error services R10 and R14 of the runtime, not part of the minimal runtime; no slice lifts it",
+    "a `try` statement",
+);
+pub const EQ_ON_BOOL: Reason = Reason::translated(
+    "the operator `==` (and `!=`) on two `bool` values: the translation lowers the comparison operators on two `int` values only; no slice lifts it (the case then meets a list, `LIST`)",
+    "the operator `==` on a `bool`",
+);
+
+/// A refused case: its name, its reason and the position (line and column,
+/// from 1) of the diagnostic of today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    pub name: &'static str,
+    pub reason: &'static Reason,
+    pub line: u32,
+    pub column: u32,
+}
+
+const fn refused(name: &'static str, reason: &'static Reason, line: u32, column: u32) -> Refused {
+    Refused {
+        name,
+        reason,
+        line,
+        column,
+    }
+}
 
 /// The L0 cases the driver refuses, with the reason.
-const REFUSED_L0: &[(&str, &str)] = &[
-    (
-        "fn_arity_error",
-        "the interpreter raises `wrong number of arguments` at run time; a static call of Typed IR carries the arity of its declaration, so this program has no module",
-    ),
-    (
-        "fn_call_before_definition",
-        "calls a function before its definition: a name not defined yet, so no well-typed module",
-    ),
-    (
-        "fn_call_undefined",
-        "calls a function that is never defined: no well-typed module",
-    ),
-    ("int_add_type_error", TYPE_ERROR),
-    (
-        "int_hex_prefix_is_not_a_literal",
-        "a hex prefix that is not a literal: the program fails before Typed IR",
-    ),
-    (
-        "int_literal_out_of_range",
-        "a literal outside the range of int: a lex error, so no module",
-    ),
-    (
+const REFUSED_L0: &[Refused] = &[
+    refused("fn_arity_error", &ARITY, 7, 3),
+    refused("fn_call_undefined", &UNDEFINED_FUNCTION, 2, 3),
+    refused("int_add_type_error", &PLUS_ON_STR, 2, 3),
+    refused("int_hex_prefix_is_not_a_literal", &UNDEFINED_NAME, 3, 4),
+    refused("int_literal_out_of_range", &INT_LITERAL_OUT_OF_RANGE, 2, 3),
+    refused(
         "int_min_literal_out_of_range",
-        "a literal outside the range of int: a lex error, so no module",
+        &INT_LITERAL_OUT_OF_RANGE,
+        3,
+        4,
     ),
-    (
-        "syntax_async_await",
-        "`async` and `await` are outside the slice",
-    ),
-    (
-        "syntax_augmented_assignment",
-        "the concatenation of strings with `+=`, outside the slice",
-    ),
-    ("syntax_class", CLASSES),
-    ("syntax_closure", FUNCTIONS_AS_VALUES),
-    ("syntax_first_class_functions", FUNCTIONS_AS_VALUES),
-    (
+    refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
+    refused("syntax_augmented_assignment", &STRING_CONCATENATION, 14, 1),
+    refused("syntax_class", &CLASS, 2, 1),
+    refused("syntax_closure", &LAMBDA, 3, 12),
+    refused("syntax_first_class_functions", &CALL_OF_A_LOCAL, 5, 12),
+    refused(
         "syntax_fn_default_and_named_arguments",
-        "a call that omits a default argument or names its arguments: no lowering rule, outside the slice",
+        &DEFAULT_ARGUMENT,
+        2,
+        1,
     ),
-    (
-        "syntax_import",
-        "`import` and the modules it names are outside the slice",
-    ),
-    ("syntax_inheritance", CLASSES),
-    ("syntax_lambda", FUNCTIONS_AS_VALUES),
-    (
-        "syntax_logical_operator_values",
-        "string and null constants with `and`, `or`, `not`: dynamic operations outside the slice",
-    ),
-    ("syntax_match_literal", "`match` is outside the slice"),
-    (
-        "syntax_membership_and_identity",
-        "`in` and `is` need lists and the dynamic operations, outside the slice",
-    ),
-    (
-        "syntax_nested_functions",
-        "a nested function reads the local of the enclosing function: a function-local slot, outside the slice",
-    ),
-    (
-        "syntax_null_coalesce",
-        "`??` needs null: `const.none` is outside the slice",
-    ),
-    (
-        "syntax_pipeline",
-        "`import`, a list literal, a lambda and the pipeline: function values and lists, outside the slice",
-    ),
-    ("syntax_type_annotations", ANNOTATIONS),
+    refused("syntax_import", &IMPORT, 2, 1),
+    refused("syntax_inheritance", &CLASS, 2, 1),
+    refused("syntax_lambda", &LAMBDA, 2, 10),
+    refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
+    refused("syntax_match_literal", &MATCH, 3, 5),
+    refused("syntax_membership_and_identity", &LIST, 2, 8),
+    refused("syntax_nested_functions", &NESTED_FUNCTION, 4, 5),
+    refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
+    refused("syntax_pipeline", &IMPORT, 2, 1),
+    refused("syntax_type_annotations", &ANNOTATION, 3, 1),
 ];
 
 /// The L1 cases the driver refuses, with the reason.
-const REFUSED_L1: &[(&str, &str)] = &[
-    ("bool_eq_int_type_error", TYPE_ERROR),
-    ("booleans", LISTS),
-    ("dict_missing_key", DICTS),
-    ("dict_multi_key_lookups", DICTS),
-    ("dicts", DICTS),
-    ("for_dict", DICTS),
-    ("for_list", LISTS),
-    ("for_not_iterable", TYPE_ERROR),
-    ("for_range", RANGE),
-    ("for_string", STRINGS_BUILT),
-    ("for_tuple", "tuples are outside the slice"),
-    ("list_filter", LISTS),
-    ("list_filter_predicate_error", LISTS),
-    ("list_index_out_of_range", LISTS),
-    ("list_index_type_error", LISTS),
-    ("list_map", LISTS),
-    ("list_map_callee_error", LISTS),
-    ("list_map_not_callable", LISTS),
-    ("lists", LISTS),
-    ("null_eq_type_error", TYPE_ERROR),
-    ("null_value", "`null` needs `const.none`, outside the slice"),
-    ("parse_adjacent_literals", PARSE_ERROR),
-    ("parse_chained_comparison", PARSE_ERROR),
-    ("parse_type_before_name", PARSE_ERROR),
-    ("range_literal", RANGE),
-    ("range_literal_empty", RANGE),
-    ("range_literal_max_int", RANGE),
-    ("range_literal_size_limit", RANGE),
-    ("range_literal_type_error", RANGE),
-    ("removed_def", "a removed keyword: a parse error"),
-    ("removed_false", "a removed keyword: a parse error"),
-    ("removed_fn_without_parens", PARSE_ERROR),
-    ("removed_none", "a removed keyword: a parse error"),
-    (
-        "removed_none_capitalised",
-        "a removed keyword: a parse error",
-    ),
-    ("removed_params_without_parens", PARSE_ERROR),
-    ("removed_true", "a removed keyword: a parse error"),
-    ("slice_bound_type_error", LISTS),
-    ("slice_empty", LISTS),
-    ("slice_list", LISTS),
-    ("slice_operand_type_error", LISTS),
-    ("slice_step_zero", LISTS),
-    ("slice_string", STRINGS_BUILT),
-    ("string_add_type_error", TYPE_ERROR),
-    ("string_concat_repeat", STRINGS_BUILT),
-    ("string_escape_above_range", STRING_LEX_ERROR),
-    ("string_escape_forms", STRING_BUILTINS),
-    ("string_escape_non_hex_digit", STRING_LEX_ERROR),
-    ("string_escape_short_digits", STRING_LEX_ERROR),
-    ("string_escape_surrogate", STRING_LEX_ERROR),
-    ("string_index", STRINGS_BUILT),
-    ("string_interpolation", STRINGS_BUILT),
-    ("syntax_destructure_dict", DICTS),
-    ("syntax_destructure_list", LISTS),
-    ("syntax_dict_attribute_access", DICTS),
-    ("syntax_list_append", LISTS),
-    ("syntax_multiline_brackets", LISTS),
-    ("syntax_multiline_string", STRINGS_BUILT),
-    ("syntax_raise_try_finally", RAISE_TRY),
-    ("syntax_range_step", RANGE),
-    ("syntax_rest_destructure", LISTS),
-    ("syntax_string_methods", STRINGS_BUILT),
-    ("syntax_type_and_conversion", CONVERSIONS),
-    ("try_catch_runtime_error", RAISE_TRY),
-    ("try_catch_uncaught_error", RAISE_TRY),
-    ("tuple_eq_type_error", TYPE_ERROR),
-    ("tuple_index_out_of_range", "tuples are outside the slice"),
-    ("tuples", "tuples are outside the slice"),
+const REFUSED_L1: &[Refused] = &[
+    refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
+    refused("booleans", &EQ_ON_BOOL, 10, 3),
+    refused("dict_missing_key", &DICT, 2, 5),
+    refused("dict_multi_key_lookups", &DICT, 3, 10),
+    refused("dicts", &DICT, 4, 10),
+    refused("for_dict", &FOR_COLLECTION, 5, 1),
+    refused("for_list", &FOR_COLLECTION, 3, 1),
+    refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
+    refused("for_range", &FOR_RANGE, 2, 1),
+    refused("for_string", &FOR_COLLECTION, 2, 1),
+    refused("for_tuple", &FOR_COLLECTION, 2, 1),
+    refused("list_filter", &IMPORT, 4, 1),
+    refused("list_filter_predicate_error", &IMPORT, 3, 1),
+    refused("list_index_out_of_range", &LIST, 2, 8),
+    refused("list_index_type_error", &LIST, 2, 8),
+    refused("list_map", &IMPORT, 4, 1),
+    refused("list_map_callee_error", &IMPORT, 3, 1),
+    refused("list_map_not_callable", &IMPORT, 3, 1),
+    refused("lists", &LIST, 3, 8),
+    refused("null_eq_type_error", &NONE_VALUE, 2, 3),
+    refused("null_value", &NONE_VALUE, 3, 3),
+    refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
+    refused("parse_chained_comparison", &PARSE_CHAINED_COMPARISON, 1, 9),
+    refused("parse_type_before_name", &PARSE_TYPE_DECLARATION, 1, 6),
+    refused("range_literal", &RANGE, 5, 3),
+    refused("range_literal_empty", &RANGE, 4, 3),
+    refused("range_literal_max_int", &RANGE, 3, 3),
+    refused("range_literal_size_limit", &RANGE, 3, 3),
+    refused("range_literal_type_error", &RANGE, 4, 3),
+    refused("removed_def", &REMOVED_KEYWORD, 1, 1),
+    refused("removed_false", &REMOVED_KEYWORD, 1, 7),
+    refused("removed_fn_without_parens", &REMOVED_PARAMETERS, 1, 8),
+    refused("removed_none", &REMOVED_KEYWORD, 1, 7),
+    refused("removed_none_capitalised", &REMOVED_KEYWORD, 1, 7),
+    refused("removed_params_without_parens", &REMOVED_PARAMETERS, 1, 8),
+    refused("removed_true", &REMOVED_KEYWORD, 1, 7),
+    refused("slice_bound_type_error", &LIST, 3, 6),
+    refused("slice_empty", &LIST, 4, 6),
+    refused("slice_list", &LIST, 4, 6),
+    refused("slice_operand_type_error", &SLICE_OF_INT, 3, 3),
+    refused("slice_step_zero", &LIST, 3, 6),
+    refused("slice_string", &STRING_SLICE, 4, 3),
+    refused("string_add_type_error", &PLUS_ON_STR, 2, 3),
+    refused("string_concat_repeat", &STRING_CONCATENATION, 2, 3),
+    refused("string_escape_above_range", &STRING_ESCAPE, 3, 4),
+    refused("string_escape_forms", &BUILT_IN, 3, 3),
+    refused("string_escape_non_hex_digit", &STRING_ESCAPE, 3, 4),
+    refused("string_escape_short_digits", &STRING_ESCAPE, 3, 4),
+    refused("string_escape_surrogate", &STRING_ESCAPE, 3, 4),
+    refused("string_index", &STRING_INDEX, 3, 3),
+    refused("string_interpolation", &STRING_INTERPOLATION, 5, 3),
+    refused("syntax_destructure_dict", &DESTRUCTURING, 2, 1),
+    refused("syntax_destructure_list", &DESTRUCTURING, 2, 1),
+    refused("syntax_dict_attribute_access", &DICT, 2, 9),
+    refused("syntax_list_append", &IMPORT, 2, 1),
+    refused("syntax_multiline_brackets", &LIST, 2, 10),
+    refused("syntax_multiline_string", &BUILT_IN, 6, 3),
+    refused("syntax_raise_try_finally", &TRY, 6, 1),
+    refused("syntax_range_step", &FOR_RANGE, 2, 1),
+    refused("syntax_rest_destructure", &DESTRUCTURING, 2, 1),
+    refused("syntax_string_methods", &METHOD_CALL, 2, 3),
+    refused("syntax_type_and_conversion", &BUILT_IN, 2, 3),
+    refused("try_catch_runtime_error", &TRY, 3, 1),
+    refused("try_catch_uncaught_error", &TRY, 3, 1),
+    refused("tuple_eq_type_error", &TUPLE, 2, 3),
+    refused("tuple_index_out_of_range", &TUPLE, 2, 5),
+    refused("tuples", &TUPLE, 3, 5),
 ];
 
 /// `crates/azro-cli/tests/compat/L1`, the next to the directory of L0.
@@ -303,20 +484,31 @@ fn names<'a>(list: &[(&'a str, &'a str)]) -> BTreeSet<&'a str> {
     set
 }
 
+fn refused_names(list: &[Refused]) -> BTreeSet<&str> {
+    let set: BTreeSet<&str> = list.iter().map(|case| case.name).collect();
+    assert_eq!(
+        set.len(),
+        list.len(),
+        "a case is listed twice in the inventory"
+    );
+    set
+}
+
 #[test]
 fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
     let l0 = cases(&corpus_dir());
     let l1 = cases(&l1_dir());
     let accepted: BTreeSet<&str> = fixtures().iter().map(|(name, _)| *name).collect();
-    let refused_l0 = names(REFUSED_L0);
-    let refused_l1 = names(REFUSED_L1);
+    let refused_l0 = refused_names(REFUSED_L0);
+    let refused_l1 = refused_names(REFUSED_L1);
     let source_only = names(SOURCE_ONLY_L0);
     let source_only_l1 = names(SOURCE_ONLY_L1);
+    let admitted = names(ADMITTED_L0);
     let accepted_cases = accepted.iter().filter(|name| l0.contains(**name)).count();
     assert_eq!(
-        refused_l0.len() + source_only.len(),
+        refused_l0.len() + source_only.len() + admitted.len(),
         l0.len() - accepted_cases,
-        "L0: every case without a fixture is refused or accepted from source"
+        "L0: every case without a fixture is refused, admitted or accepted from source"
     );
     assert_eq!(
         refused_l1.len() + source_only_l1.len(),
@@ -324,16 +516,24 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
         "L1: every case is refused or accepted from source"
     );
 
-    for (name, _) in REFUSED_L0 {
-        assert!(l0.contains(*name), "{name} is not a case of L0");
-        assert!(!accepted.contains(*name), "{name} has a fixture");
-    }
     for (name, _) in SOURCE_ONLY_L0 {
         assert!(l0.contains(*name), "{name} is not a case of L0");
         assert!(!accepted.contains(*name), "{name} has a fixture");
         assert!(
             !refused_l0.contains(*name),
             "{name} is refused and accepted from source"
+        );
+    }
+    for (name, _) in ADMITTED_L0 {
+        assert!(l0.contains(*name), "{name} is not a case of L0");
+        assert!(!accepted.contains(*name), "{name} has a fixture");
+        assert!(
+            !refused_l0.contains(*name),
+            "{name} is refused and admitted"
+        );
+        assert!(
+            !source_only.contains(*name),
+            "{name} is accepted from source and admitted"
         );
     }
     for (name, _) in SOURCE_ONLY_L1 {
@@ -344,9 +544,13 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
             "{name} is refused and accepted from source"
         );
     }
-    for (name, _) in REFUSED_L1 {
-        assert!(l1.contains(*name), "{name} is not a case of L1");
-        assert!(!accepted.contains(*name), "{name} has a fixture");
+    for case in REFUSED_L0 {
+        assert!(l0.contains(case.name), "{} is not a case of L0", case.name);
+        assert!(!accepted.contains(case.name), "{} has a fixture", case.name);
+    }
+    for case in REFUSED_L1 {
+        assert!(l1.contains(case.name), "{} is not a case of L1", case.name);
+        assert!(!accepted.contains(case.name), "{} has a fixture", case.name);
     }
     for (dir, other) in [(&l0, &refused_l1), (&l1, &refused_l0)] {
         for case in dir {
@@ -354,7 +558,8 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
                 + usize::from(refused_l0.contains(case.as_str()))
                 + usize::from(refused_l1.contains(case.as_str()))
                 + usize::from(source_only.contains(case.as_str()))
-                + usize::from(source_only_l1.contains(case.as_str()));
+                + usize::from(source_only_l1.contains(case.as_str()))
+                + usize::from(admitted.contains(case.as_str()));
             assert_eq!(count, 1, "{case} is classified {count} times");
             assert!(
                 !other.contains(case.as_str()),
@@ -363,10 +568,9 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
         }
     }
     for (list, dir) in [
-        (REFUSED_L0, &l0),
-        (REFUSED_L1, &l1),
         (SOURCE_ONLY_L0, &l0),
         (SOURCE_ONLY_L1, &l1),
+        (ADMITTED_L0, &l0),
     ] {
         for (name, reason) in list {
             assert!(dir.contains(*name), "{name} is not a case of the corpus");
@@ -376,12 +580,28 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
             );
         }
     }
+    for (list, dir) in [(REFUSED_L0, &l0), (REFUSED_L1, &l1)] {
+        for case in list {
+            assert!(
+                dir.contains(case.name),
+                "{} is not a case of the corpus",
+                case.name
+            );
+            assert!(
+                case.reason.text.len() > 20,
+                "{}: its reason must name the rule or the stage: {:?}",
+                case.name,
+                case.reason.text
+            );
+        }
+    }
     println!(
-        "accepted {} ({} cases of L0 and the fixtures `slice_str_literal` and `stack_overflow`, which have no corpus case); refused {} of L0 and {} of L1; accepted from source {} of L0 and {} of L1",
+        "accepted {} ({} cases of L0 and the fixtures `slice_str_literal` and `stack_overflow`, which have no corpus case); refused {} of L0 and {} of L1; admitted {} of L0; accepted from source {} of L0 and {} of L1",
         accepted.len(),
         accepted_cases,
         refused_l0.len(),
         refused_l1.len(),
+        admitted.len(),
         source_only.len(),
         source_only_l1.len()
     );
@@ -392,22 +612,235 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
 #[test]
 fn the_refused_cases_group_by_their_cause() {
     let mut causes: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for list in [REFUSED_L0, REFUSED_L1] {
-        for (name, reason) in list {
-            causes.entry(reason).or_default().push(name);
-        }
+    for case in REFUSED_L0.iter().chain(REFUSED_L1) {
+        causes.entry(case.reason.text).or_default().push(case.name);
     }
     for (reason, cases) in &causes {
         assert!(!cases.is_empty());
         println!("{} case(s): {reason} ({})", cases.len(), cases.join(", "));
     }
-    assert!(
-        causes.contains_key(RANGE),
-        "the range literal is inventoried"
-    );
+    // The range literal and its loops: seven cases, each refused for a
+    // construct that waits for the lowering of the range literal.
+    let range_and_loops = [
+        "for_range",
+        "range_literal",
+        "range_literal_empty",
+        "range_literal_max_int",
+        "range_literal_size_limit",
+        "range_literal_type_error",
+        "syntax_range_step",
+    ];
+    let mut found = 0;
+    for case in REFUSED_L0.iter().chain(REFUSED_L1) {
+        if range_and_loops.contains(&case.name) {
+            found += 1;
+            assert!(
+                case.reason.text.contains("range literal") && case.reason.text.contains("AZ-0066"),
+                "{}: {}",
+                case.name,
+                case.reason.text
+            );
+        }
+    }
+    assert_eq!(found, 7, "the range literal and its loops");
+}
+
+/// Every reason names what lifts it: a card, or that no slice does.
+#[test]
+fn every_reason_names_what_lifts_it() {
+    for reason in BOUND {
+        assert!(
+            reason.text.contains("AZ-0066")
+                || reason.text.contains("AZ-0099")
+                || reason.text.contains("no slice lifts"),
+            "{}",
+            reason.text
+        );
+    }
+}
+
+/// Every reason of the inventory has its test below, and every test its
+/// reason.
+#[test]
+fn every_reason_of_the_inventory_is_bound_by_a_test() {
+    let used: BTreeSet<&str> = REFUSED_L0
+        .iter()
+        .chain(REFUSED_L1)
+        .map(|case| case.reason.text)
+        .collect();
+    let bound: BTreeSet<&str> = BOUND.iter().map(|reason| reason.text).collect();
     assert_eq!(
-        causes.get(RANGE).map_or(0, |cases| cases.len()),
-        7,
-        "the range literal and its loops"
+        used, bound,
+        "a reason without its test, or a test without a case"
     );
+}
+
+/// Every case that carries `reason` is refused by the native entry as
+/// recorded: by the stage of the reason, with a diagnostic that names the
+/// construct of the reason at the recorded position, and nothing produced.
+fn every_case_of_the_class_is_refused_as_recorded(reason: &Reason) {
+    let mut count = 0;
+    for (list, dir) in [(REFUSED_L0, corpus_dir()), (REFUSED_L1, l1_dir())] {
+        for case in list.iter().filter(|case| case.reason == reason) {
+            count += 1;
+            let error = source::refused(&dir, case.name);
+            match reason.stage {
+                Stage::Translate => {
+                    let SourceError::Translate(diagnostics) = &error else {
+                        panic!("{}: refused by another stage: {error}", case.name);
+                    };
+                    assert!(
+                        diagnostics.iter().any(|diagnostic| {
+                            diagnostic.message.contains(reason.construct)
+                                && diagnostic.line == case.line
+                                && diagnostic.column == case.column
+                        }),
+                        "{}: no diagnostic names {:?} at {}:{}: {:?}",
+                        case.name,
+                        reason.construct,
+                        case.line,
+                        case.column,
+                        diagnostics
+                    );
+                }
+                Stage::Parse => {
+                    let SourceError::Parse(message) = &error else {
+                        panic!("{}: refused by another stage: {error}", case.name);
+                    };
+                    assert!(
+                        message.contains(reason.construct)
+                            && message.contains(&format!("{}:{}: ", case.line, case.column)),
+                        "{}: {message:?} does not name {:?} at {}:{}",
+                        case.name,
+                        reason.construct,
+                        case.line,
+                        case.column
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        count > 0,
+        "no case of the inventory carries this reason: {}",
+        reason.text
+    );
+}
+
+/// The program `program` (named `tag`) is refused with the construct of
+/// `reason` at `line` and `column`.
+fn the_construct_is_refused_with_its_position(
+    reason: &Reason,
+    tag: &str,
+    program: &str,
+    line: u32,
+    column: u32,
+) {
+    match reason.stage {
+        Stage::Translate => {
+            source::refused_by_the_translation(program, tag, reason.construct, line, column);
+        }
+        Stage::Parse => {
+            source::refused_by_the_parser(program, tag, reason.construct, line, column);
+        }
+    }
+}
+
+/// One test per reason: the cases of the class are refused as recorded, and
+/// a program written for the construct is refused with its construct and its
+/// position, as `a_for_loop_is_refused_with_its_construct_and_its_position`.
+macro_rules! reason {
+    ($($name:ident => $reason:ident, $tag:literal, [$($program:literal, $line:literal, $column:literal),* $(,)?];)*) => {
+        /// Every reason of the inventory, in the order of its tests.
+        const BOUND: &[&Reason] = &[$(&$reason),*];
+        $(
+            #[test]
+            fn $name() {
+                every_case_of_the_class_is_refused_as_recorded(&$reason);
+                $(
+                    the_construct_is_refused_with_its_position(&$reason, $tag, $program, $line, $column);
+                )*
+            }
+        )*
+    };
+}
+
+reason! {
+    a_call_with_a_wrong_number_of_arguments_is_refused => ARITY, "arity", ["fn add(a, b)\n    a + b\n? add(2)\n", 3, 3];
+    a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3];
+    a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];
+    the_operator_plus_on_a_str_is_refused => PLUS_ON_STR, "plus_on_str", ["? 1 + \"1\"\n", 1, 3, "? \"a\" + 1\n", 1, 3];
+    the_operator_eq_on_a_bool_and_an_int_is_refused => EQ_ON_BOOL_AND_INT, "eq_on_bool_and_int", ["? true == 1\n", 1, 3];
+    the_operator_eq_on_two_bools_is_refused => EQ_ON_BOOL, "eq_on_bool", ["? true == true\n", 1, 3];
+    a_for_loop_over_an_int_is_refused => FOR_OVER_INT, "for_over_int", ["for x in 5\n    ? x\n", 1, 1];
+    a_slice_of_an_int_is_refused => SLICE_OF_INT, "slice_of_int", ["? 5[0:1]\n", 1, 3];
+    an_integer_literal_out_of_range_is_refused_by_the_lexer => INT_LITERAL_OUT_OF_RANGE, "int_out_of_range", ["? 9223372036854775808\n", 1, 3, "? -9223372036854775808\n", 1, 4];
+    an_invalid_escape_is_refused_by_the_lexer => STRING_ESCAPE, "string_escape", ["? \"\\x4G\"\n", 1, 4];
+    a_removed_keyword_is_refused_by_the_parser => REMOVED_KEYWORD, "removed_keyword", ["def add(a, b)\n    a + b\n", 1, 1];
+    a_function_without_parentheses_is_refused_by_the_parser => REMOVED_PARAMETERS, "removed_parameters", ["fn zero\n    return 0\n", 1, 8];
+    adjacent_string_literals_are_refused_by_the_parser => PARSE_ADJACENT_LITERALS, "adjacent_literals", ["? \"a\" \"b\"\n", 1, 7];
+    a_chained_comparison_is_refused_by_the_parser => PARSE_CHAINED_COMPARISON, "chained_comparison", ["? 1 < 2 < 3\n", 1, 9];
+    a_declaration_of_a_type_is_refused_by_the_parser => PARSE_TYPE_DECLARATION, "type_declaration", ["type Pair = 3\n", 1, 6];
+    an_async_function_is_refused => ASYNC_AWAIT, "async_await", ["async fn answer()\n    return 42\n", 1, 1];
+    the_concatenation_of_strings_is_refused => STRING_CONCATENATION, "string_concatenation", ["s = \"ab\"\n? s + \"cd\"\n", 2, 3, "s = \"ab\"\ns += \"cd\"\n", 2, 1];
+    a_class_definition_is_refused => CLASS, "class", ["class Point\n    fn sum(self)\n        return 1\n", 1, 1];
+    a_lambda_is_refused => LAMBDA, "lambda", ["double = x => x * 2\n", 1, 10];
+    a_call_of_a_local_is_refused => CALL_OF_A_LOCAL, "call_of_a_local", ["fn apply(f, x)\n    return f(x)\n", 2, 12];
+    a_parameter_with_a_default_value_is_refused => DEFAULT_ARGUMENT, "default_argument", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n", 1, 1];
+    an_import_is_refused => IMPORT, "import", ["import math\n", 1, 1, "from math import sqrt\n", 1, 1];
+    the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];
+    a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
+    a_nested_function_definition_is_refused => NESTED_FUNCTION, "nested_function", ["fn outer()\n    base = 10\n    fn inner()\n        return base\n    return inner()\n", 3, 5];
+    a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
+    a_list_is_refused_with_its_construct_and_its_position => LIST, "list", ["? [1, 2]\n", 1, 3];
+    a_dict_is_refused => DICT, "dict", ["? {\"a\": 1}\n", 1, 3];
+    a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
+    a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [a, b] = [10, 20]\n", 1, 1, "let {name} = {\"name\": \"Ada\"}\n", 1, 1];
+    a_for_loop_over_a_range_is_refused => FOR_RANGE, "for_over_range", ["for i in range(3)\n    ? i\n", 1, 1];
+    a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for x in [1, 2]\n    ? x\n", 1, 1];
+    a_range_literal_is_refused => RANGE, "range", ["? 1..5\n", 1, 3];
+    an_index_of_a_str_is_refused => STRING_INDEX, "string_index", ["s = \"abc\"\n? s[0]\n", 2, 3];
+    a_slice_of_a_str_is_refused => STRING_SLICE, "string_slice", ["s = \"abc\"\n? s[1:3]\n", 2, 3];
+    an_interpolated_string_is_refused => STRING_INTERPOLATION, "interpolation", ["name = \"x\"\n? $\"a $name\"\n", 2, 3];
+    a_call_of_a_method_is_refused => METHOD_CALL, "method_call", ["? \"abc\".upper()\n", 1, 3];
+    a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? int(\"12\")\n", 1, 3, "? ord(\"a\")\n", 1, 3, "? len(\"abc\")\n", 1, 3];
+    a_try_statement_is_refused => TRY, "try", ["try\n    ? 1 // 0\ncatch e\n    ? \"caught\"\n", 1, 1];
+}
+
+/// The refusals inside a case of the corpus that no case is refused for
+/// first, each with its construct and its position.
+#[test]
+fn the_other_constructs_of_a_case_are_refused_with_their_position() {
+    source::refused_by_the_translation(
+        "fn run()\n    let v = await answer()\n    return v\n",
+        "await",
+        "an `await`",
+        2,
+        13,
+    );
+    source::refused_by_the_translation(
+        "fn check(n)\n    raise \"negative\"\n",
+        "raise",
+        "a `raise` statement",
+        2,
+        5,
+    );
+    source::refused_by_the_translation(
+        "fn greet(name)\n    return name\n? greet(name = \"Ann\")\n",
+        "keyword_arguments",
+        "a call with keyword arguments",
+        3,
+        3,
+    );
+}
+
+/// The case of [`ADMITTED_L0`] translates to a module the verifier of the
+/// Typed IR accepts: nothing refuses it before LLVM.
+#[test]
+fn a_call_of_a_function_declared_later_in_the_file_is_admitted_by_the_translation() {
+    for (name, _) in ADMITTED_L0 {
+        let module = source::translated(name)
+            .unwrap_or_else(|diagnostics| panic!("{name}: refused: {diagnostics:?}"));
+        azro_ir::verify::verify_module(&module).unwrap_or_else(|report| panic!("{name}: {report}"));
+    }
 }

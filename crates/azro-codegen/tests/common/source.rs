@@ -2,7 +2,7 @@
 //! translation of the cases of the corpus into the Typed IR, its verifier and
 //! the refusals of the translation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use azro_codegen::{CompileOptions, Optimization, SourceError, compile_source};
 
@@ -151,25 +151,77 @@ pub fn refusal(case: &str, construct: &str) {
     assert_eq!(produced, 0, "{case}: files were produced");
 }
 
-/// A `for` loop, outside the file-level fragment, is refused with its
-/// construct and its position.
-pub fn for_loop_is_refused() {
-    let source = "i = 0\nfor x in [1, 2]\n    ? x\n";
-    let options = options("for_loop");
-    let error = compile_source(source, "for_loop", &options).expect_err("the loop is refused");
+/// The files the compilation of `tag` produced under its directory of
+/// artifacts.
+fn produced(tag: &str) -> usize {
+    std::fs::read_dir(out_dir(tag))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+/// The case `name` of `dir` is refused by the native entry before LLVM: its
+/// error. A case that is not refused, or that produced a file, fails.
+pub fn refused(dir: &Path, name: &str) -> SourceError {
+    let source = std::fs::read_to_string(dir.join(format!("{name}.az")))
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    let error = compile_source(&source, name, &options(name)).expect_err("the case is refused");
+    assert!(
+        matches!(error, SourceError::Parse(_) | SourceError::Translate(_)),
+        "{name}: not refused before LLVM: {error}"
+    );
+    assert_eq!(produced(name), 0, "{name}: files were produced");
+    error
+}
+
+/// The program `source`, named `tag`, is refused by the translation: its
+/// first diagnostic names `construct` at `line` and `column` (from 1), and
+/// nothing is produced.
+pub fn refused_by_the_translation(
+    source: &str,
+    tag: &str,
+    construct: &str,
+    line: u32,
+    column: u32,
+) {
+    let error = compile_source(source, tag, &options(tag)).expect_err("the program is refused");
     let SourceError::Translate(diagnostics) = &error else {
-        panic!("expected a translation refusal, got {error}");
+        panic!("{tag}: expected a refusal of the translation, got {error}");
     };
     let first = &diagnostics[0];
     assert!(
-        first.message.contains("`for` loop") && first.line == 2 && first.column == 1,
-        "{first:?}"
+        first.message.contains(construct) && first.line == line && first.column == column,
+        "{tag}: {}:{}: {} does not name {construct:?} at {line}:{column}",
+        first.line,
+        first.column,
+        first.message
     );
-    assert_eq!(
-        std::fs::read_dir(out_dir("for_loop"))
-            .map(|e| e.count())
-            .unwrap_or(0),
-        0
+    assert_eq!(produced(tag), 0, "{tag}: files were produced");
+}
+
+/// The program `source`, named `tag`, is refused by the lexer or the parser,
+/// before the translation: its message names `construct` and the position
+/// `line`:`column` (from 1), and nothing is produced.
+pub fn refused_by_the_parser(source: &str, tag: &str, construct: &str, line: u32, column: u32) {
+    let error = compile_source(source, tag, &options(tag)).expect_err("the program is refused");
+    let SourceError::Parse(message) = &error else {
+        panic!("{tag}: expected a refusal of the lexer or the parser, got {error}");
+    };
+    assert!(
+        message.contains(construct) && message.contains(&format!("{line}:{column}: ")),
+        "{tag}: {message:?} does not name {construct:?} at {line}:{column}"
+    );
+    assert_eq!(produced(tag), 0, "{tag}: files were produced");
+}
+
+/// A `for` loop, outside the file-level fragment, is refused with its
+/// construct and its position.
+pub fn for_loop_is_refused() {
+    refused_by_the_translation(
+        "i = 0\nfor x in [1, 2]\n    ? x\n",
+        "for_loop",
+        "`for` loop",
+        2,
+        1,
     );
 }
 
