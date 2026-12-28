@@ -1,9 +1,26 @@
 //! The commands `verify`, `check` and `run` of `azroc` on a verified file
-//! (decisions D0022, D0023 and D0026). Every test runs the binary.
+//! (decisions D0022, D0023 and D0026). Every test runs the binary. The
+//! verification gate comes first on both builds: a file it refuses is never
+//! executed. A file it admits goes to the native entry (slice R5): with the
+//! feature `llvm23-1` the native entry translates an ordinary file and runs
+//! it, and refuses a verified file, which is outside its subset; without the
+//! feature nothing runs (`LLVM_NOT_COMPILED_IN`).
 
+mod common;
+
+use common::{NEXT_STEP, outside};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Whether the binary runs programs: the feature `llvm23-1`.
+const NATIVE: bool = cfg!(feature = "llvm23-1");
+
+/// The construct of the refusal of a verified file by the native entry: it
+/// translates none (a verified file and a contract clause are outside its
+/// subset), at 1:1.
+const VERIFIED: &str =
+    "a verified file (a `@verify` directive), which the native entry does not translate";
 
 /// Runs `azroc` with `args`: whether it succeeded, its output, its error.
 fn azroc(args: &[&str]) -> (bool, String, String) {
@@ -132,8 +149,40 @@ fn an_ordinary_file_and_a_file_that_holds_exit_zero() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `azroc run <file>` for a file the verification gate admits: the native
+/// entry decides when the binary runs programs, otherwise nothing runs.
+/// Returns whether it succeeded, its output and its error.
+fn run_admitted(file: &str, expected_output: &str) -> (bool, String, String) {
+    let (ok, out, err) = azroc(&["run", file]);
+    if NATIVE {
+        assert!(ok, "`run` exits 0: {err}");
+        assert_eq!(out, expected_output, "the program prints its lines");
+    } else {
+        assert!(!ok, "`run` without LLVM exits 1: {out}{err}");
+        assert!(out.is_empty(), "nothing is executed: {out}");
+        assert!(err.starts_with(&common::llvm()), "{err}");
+    }
+    (ok, out, err)
+}
+
+/// A verified file the gate admits: the native entry translates none, so
+/// `run` refuses it with the construct at 1:1 and nothing runs; without LLVM
+/// nothing runs either.
+fn run_refuses_a_verified_file(file: &str) {
+    let (ok, out, err) = azroc(&["run", file]);
+    assert!(!ok, "nothing runs: {out}{err}");
+    assert!(out.is_empty(), "{out}");
+    let expected = if NATIVE {
+        outside("the top level of the file", VERIFIED, file, 1, 1)
+    } else {
+        common::llvm()
+    };
+    assert!(err.starts_with(&expected), "{err}");
+    assert!(err.ends_with(NEXT_STEP), "{err}");
+}
+
 #[test]
-fn run_executes_a_verified_file_whose_contract_holds_and_an_ordinary_file_as_before() {
+fn run_hands_a_verified_file_the_gate_admits_and_its_ordinary_twin_to_the_native_entry() {
     let dir = temp_dir("runs");
     let verified = example();
     let text = fs::read_to_string(&verified).expect("the example is read");
@@ -142,17 +191,16 @@ fn run_executes_a_verified_file_whose_contract_holds_and_an_ordinary_file_as_bef
         "a verified file: {text}"
     );
 
-    // The example holds: its verification passes, and `run` executes it.
+    // The example holds: its verification passes. The native entry translates
+    // no verified file: `run` refuses it, with the construct at 1:1, and
+    // nothing runs.
     let (ok, out, _) = azroc(&["verify", &verified]);
     assert!(ok, "{out}");
     assert!(out.trim_end().ends_with("PASS"), "then PASS: {out}");
-    let (ok, out, err) = azroc(&["run", &verified]);
-    assert!(ok, "the example runs: {err}");
-    let expected = "100\n0\n3\n";
-    assert_eq!(out, expected, "the program prints its three lines");
+    run_refuses_a_verified_file(&verified);
 
     // Without its directive and its clauses, the file is an ordinary file: the
-    // same program.
+    // same program, translated by the native entry.
     let plain: String = text
         .lines()
         .filter(|line| {
@@ -167,18 +215,14 @@ fn run_executes_a_verified_file_whose_contract_holds_and_an_ordinary_file_as_bef
     let (ok, out, _) = azroc(&["verify", &ordinary]);
     assert!(ok, "{out}");
     assert!(out.contains("no verification obligation"), "{out}");
-    let (ok, runs, err) = azroc(&["run", &ordinary]);
-    assert!(ok, "the ordinary file runs: {err}");
-    assert_eq!(runs, expected);
+    run_admitted(&ordinary, "100\n0\n3\n");
 
-    // An ordinary file that divides: `run` prints the true division.
+    // An ordinary file that divides: the true division.
     let divide = write(&dir, "divide.az", ORDINARY);
-    let (ok, out, err) = azroc(&["run", &divide]);
-    assert!(ok, "{err}");
-    assert_eq!(out, "3.5\n");
     let (ok, out, _) = azroc(&["check", &divide]);
     assert!(ok, "{out}");
     assert!(out.contains("OK"), "{out}");
+    run_admitted(&divide, "3.5\n");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -369,9 +413,8 @@ fn an_unsafe_contract_alone_makes_the_file_a_verified_file() {
     let (ok, out, _) = azroc(&["verify", &file]);
     assert!(ok, "{out}");
     assert!(out.trim_end().ends_with("PASS"), "then PASS: {out}");
-    let (ok, out, err) = azroc(&["run", &file]);
-    assert!(ok, "the file holds and runs: {err}");
-    assert_eq!(out, "1\n", "the program prints its line");
+    // A verified file: the native entry translates none, `run` refuses it.
+    run_refuses_a_verified_file(&file);
     let (ok, out, _) = azroc(&["check", &file]);
     assert!(ok, "{out}");
     assert!(out.contains("OK"), "{out}");

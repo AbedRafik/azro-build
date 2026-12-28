@@ -1,19 +1,16 @@
 // azro lang CLI
-mod native_consent;
 
 use azro_cli::{report, term};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use azro_interpreter::{Interpreter, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
-
+use azro_cli::native::{
+    parse_for_verification, print_report, read_source, refusal, refused, run_file, verify_parsed,
+};
 use azro_diagnostics::AzroError;
 use report::Failure;
 use term::ColorChoice;
-
-static NATIVE_LOAD_ASSUME_YES: AtomicBool = AtomicBool::new(false);
 
 /// The two streams of the program, each with its own decision of color: the
 /// output stream carries the results, the error stream the diagnostics and
@@ -45,9 +42,6 @@ impl Streams {
     subcommand_required = true
 )]
 struct Cli {
-    /// Skip native-module confirmation prompts; security warnings remain visible.
-    #[arg(short = 'y', long = "yes", global = true)]
-    yes: bool,
     /// Color the output: auto (on a terminal only), always or never
     #[arg(
         long = "color",
@@ -62,7 +56,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a script file; a verified file is verified before it runs
+    /// Run a file through the native entry; a verified file is verified before it runs
     Run { file: PathBuf },
     /// Compile a script file to a native executable (LLVM 23.1)
     Build {
@@ -84,12 +78,10 @@ enum Command {
 }
 
 fn main() {
-    install_native_loader_hook();
     let cli = parse_cli();
-    NATIVE_LOAD_ASSUME_YES.store(cli.yes, Ordering::Relaxed);
     let streams = Streams::new(cli.color);
     let result = match cli.command {
-        Command::Run { file } => cmd_run(&file, &streams),
+        Command::Run { file } => cmd_run(&file),
         Command::Build { file, output } => cmd_build(&file, output.as_deref(), &streams),
         Command::Check { file } => cmd_check(&file, &streams),
         Command::Verify { file } => cmd_verify(&file, &streams),
@@ -157,187 +149,13 @@ fn write(text: &str, stream: &mut dyn Write) -> std::io::Result<()> {
     stream.flush()
 }
 
-/// Install the native-module loader hook so `import <native_pkg>` works
-/// for packages installed under `~/.azro/packages/<name>/` with a
-/// `[native]` section.
-///
-/// The interpreter cannot depend on `azro-pkg` directly (cyclic dep), so
-/// we register a function pointer here that bridges the two crates.
-fn install_native_loader_hook() {
-    fn hook(
-        _pkg_dir: &std::path::Path,
-        _lib_path: &std::path::Path,
-        _entry_symbol: &str,
-        module_name: &str,
-    ) -> Result<String, String> {
-        // Resolve the canonical installed path again at the load boundary.
-        // Do not trust paths or metadata supplied by the interpreter's
-        // lightweight manifest parser.
-        let pkg_dir = azro_pkg::installed_package_dir(module_name)?;
-        let meta = azro_pkg::read_package_meta(&pkg_dir)?;
-        if meta.name != module_name {
-            return Err(format!(
-                "installed package name mismatch: requested '{}', manifest declares '{}'",
-                module_name, meta.name
-            ));
-        }
-        if meta.kind == azro_pkg::PackageKind::Az {
-            return Err(format!("package '{}' is not a native module", module_name));
-        }
-        let library_path = azro_pkg::checked_native_library_path(&pkg_dir, &meta)?;
-        native_consent::confirm_native_module_load(
-            module_name,
-            &library_path,
-            NATIVE_LOAD_ASSUME_YES.load(Ordering::Relaxed),
-        )?;
-        // SAFETY: the user approved loading this native library (or supplied -y).
-        // This is consent UX only; the library still has host-process privileges.
-        unsafe { azro_pkg::load_native_module(&pkg_dir, &meta) }
-    }
-    azro_interpreter::set_native_loader_hook(hook);
-}
-
-/// Read a source file as written: the lexer and the parser receive the text
-/// of the file, whatever files lie in its directory.
-fn read_source(path: &Path) -> Result<String, Failure> {
-    azro_pkg::read_source_file_bounded(path)
-        .map_err(|message| report::unreadable_file(report::FileRefusal::of_path(path), &message))
-}
-
-/// Parses a file for `run`, `check` and `verify`, and reports the error
-/// E-VFY-DIRECTIVE (decision D0023): a `requires` or `ensures` clause of a
-/// file that carries no `@verify` directive. The directive is what applies
-/// the verification to the entire file, so the clause requires it. `lex` and
-/// `ast` do not come here: they show such a file.
-fn parse_for_verification(
-    src: &str,
-    path: &Path,
-    command: &str,
-) -> Result<azro_ast::Module, Failure> {
-    let module = azro_parser::parse(src)
-        .map_err(|error| report::syntax_error(path, src, &error, command))?;
-    let Some(azro_ast::VerificationCause::Contract {
-        fn_name,
-        clause,
-        clause_span,
-        ..
-    }) = module.clause_without_directive()
-    else {
-        return Ok(module);
-    };
-    let (article, clause) = match clause {
-        azro_ast::ContractKind::Requires => ("a", "requires"),
-        azro_ast::ContractKind::Ensures => ("an", "ensures"),
-        // The query reports a `requires` or an `ensures` clause only.
-        azro_ast::ContractKind::UnsafeContract => ("an", "unsafe contract"),
-    };
-    Err(report::clause_without_directive(
-        path,
-        src,
-        azro_diagnostics::offset_to_location(src, clause_span.start),
-        clause.chars().count(),
-        article,
-        clause,
-        &fn_name,
-    ))
-}
-
-/// Why the verification refuses a verified file: a required obligation is
-/// not PROVEN, or the translation reports a construct outside the verified
-/// fragment. A translation diagnostic refuses the file by itself, even
-/// when every translated obligation is PROVEN.
-fn reason(report: &azro_verify_pipeline::FileReport) -> &'static str {
-    if report.diagnostics.is_empty() {
-        "a required obligation is not proved"
-    } else {
-        "a required obligation is not proved or the translation reports a construct outside the verified fragment"
-    }
-}
-
-/// Whether the verification refuses a verified file (decisions D0022 and
-/// D0026). `run`, `check` and `verify` agree on this answer.
-fn refused(report: &azro_verify_pipeline::FileReport) -> bool {
-    report.is_verified() && (!report.artifact_permitted || !report.diagnostics.is_empty())
-}
-
-/// The error of `run` and `check` on a verified file that the verification
-/// refuses. `consequence` ends the message: what the command refuses. The
-/// report of the pipeline is printed before it.
-fn refusal(path: &Path, report: &azro_verify_pipeline::FileReport, consequence: &str) -> Failure {
-    report::verification_refused(path, reason(report), consequence)
-}
-
-/// The lines of the report of the verification, on the output stream
-/// (`check`, `verify`) or on the error stream (`run`): the output stream is
-/// the program's.
-fn print_report(report: &azro_verify_pipeline::FileReport, on_stdout: bool) {
-    for line in report.describe() {
-        let line = azro_pkg::sanitize_terminal_text(&line, 4096);
-        if on_stdout {
-            println!("{line}");
-        } else {
-            eprintln!("{line}");
-        }
-    }
-}
-
-fn cmd_run(path: &Path, streams: &Streams) -> Result<(), Failure> {
-    let src = read_source(path)?;
-    // The program is parsed once, here. The error of the lexer or of the parser keeps its own
-    // kind (`lex error` or `parse error`), as with `azroc check`: it is not a run-time error.
-    let module = parse_for_verification(&src, path, "run")?;
-    // A verified file is verified before it runs (decision D0022): `run` and
-    // `check` agree on it. An ordinary file receives no obligation and runs as
-    // before. The report goes to the error stream: the output stream is the
-    // program's.
-    let report = verify_parsed(&module, &src);
-    if refused(&report) {
-        print_report(&report, false);
-        return Err(refusal(path, &report, "the file is not executed"));
-    }
-    // The native entry (slice R1), when `azroc` is built with LLVM: an
-    // ordinary file is compiled and runs natively. A file outside the subset
-    // is refused with its construct; the interpreter is never the fallback.
-    #[cfg(feature = "llvm23-1")]
-    if !report.is_verified() {
-        return match azro_cli::native::run(path, &src, &module) {
-            Ok(code) => std::process::exit(code),
-            Err(failure) => Err(failure),
-        };
-    }
-    if azro_ast::uses_async_await(&module) {
-        eprintln!(
-            "{} async/await is currently sequential — no concurrency.",
-            streams.diagnostics.warning("warning:")
-        );
-    }
-    // Get the script's directory for local import resolution
-    let script_dir = path
-        .canonicalize()
-        .ok()
-        .and_then(|resolved| resolved.parent().map(|parent| parent.to_path_buf()))
-        .or_else(|| path.parent().map(|parent| parent.to_path_buf()));
-    let handle = std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || -> Result<(), azro_interpreter::RuntimeError> {
-            let mut interp = Interpreter::new();
-            interp.script_dir = script_dir.clone();
-            if let Some(directory) = script_dir {
-                interp.globals.define(
-                    "__script_dir__",
-                    Value::Str(directory.to_string_lossy().into_owned()),
-                );
-            }
-            interp.exec_module(&module)
-        })
-        .map_err(report::cannot_spawn)?;
-
-    match handle.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(azro_interpreter::RuntimeError::ProcessExit { code })) => std::process::exit(code),
-        Ok(Err(error)) => Err(report::runtime_error(path, &error)),
-        Err(_) => Err(report::thread_panicked("execution thread")),
-    }
+/// `azroc run`: the route of the native entry, shared with `azro run`
+/// through the library (the verification gate, then the native run, or a
+/// refusal and nothing executed). The exit code of a program that runs
+/// natively is its own.
+fn cmd_run(path: &Path) -> Result<(), Failure> {
+    let code = run_file(path, "azroc")?;
+    std::process::exit(code);
 }
 
 fn cmd_build(path: &Path, output: Option<&Path>, streams: &Streams) -> Result<(), Failure> {
@@ -347,17 +165,9 @@ fn cmd_build(path: &Path, output: Option<&Path>, streams: &Streams) -> Result<()
     Ok(())
 }
 
-/// The verification pipeline on one parsed file, under the single Full edition. The
-/// source is the text the module was parsed from: the spans of the AST are
-/// byte offsets in it.
-fn verify_parsed(module: &azro_ast::Module, src: &str) -> azro_verify_pipeline::FileReport {
-    let edition = azro_analysis::Edition::open_default();
-    azro_verify_pipeline::verify_module(module, &edition, src)
-}
-
 fn cmd_check(path: &Path, streams: &Streams) -> Result<(), Failure> {
     let src = read_source(path)?;
-    let module = parse_for_verification(&src, path, "check")?;
+    let module = parse_for_verification(&src, path, "azroc", "check")?;
     // An ordinary file is untouched. A verified file must permit an artifact:
     // an obligation that fails or stays unknown, or a translation diagnostic
     // (decision D0026), fails its check, as it refuses its execution by `run`.
@@ -377,7 +187,7 @@ fn cmd_check(path: &Path, streams: &Streams) -> Result<(), Failure> {
 /// E-VFY-DIRECTIVE (exit 1).
 fn cmd_verify(path: &Path, streams: &Streams) -> Result<(), Failure> {
     let src = read_source(path)?;
-    let module = parse_for_verification(&src, path, "verify")?;
+    let module = parse_for_verification(&src, path, "azroc", "verify")?;
     let report = verify_parsed(&module, &src);
     if !report.is_verified() {
         println!(

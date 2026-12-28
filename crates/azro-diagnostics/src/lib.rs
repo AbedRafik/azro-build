@@ -161,8 +161,6 @@ pub enum RuntimeError {
     InstructionLimitExceeded { limit: u64 },
     #[error("operation failed: {msg}")]
     OperationFailed { msg: String },
-    #[error("process requested exit with code {code}")]
-    ProcessExit { code: i32 },
     #[error("break")]
     Break,
     #[error("continue")]

@@ -1,82 +1,163 @@
+//! `azroc run` and `azro run`: one route for the two binaries, through the
+//! library (slice R5: the interpreter is retired). With the feature
+//! `llvm23-1` every file the verification gate admits goes through the native
+//! entry: a file of the subset runs and its exit code is its own, a file
+//! outside the subset is refused with its construct and its position and
+//! nothing runs. Without the feature nothing runs: the refusal
+//! `LLVM_NOT_COMPILED_IN`.
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
 
-fn temp_dir(label: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock should be after Unix epoch")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "azro-run-command-{label}-{}-{nonce}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&path).expect("temporary directory should be created");
-    path
+/// The text of the output stream, with the line ends of Windows read as
+/// those of the mirror.
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\r', "")
 }
 
-fn write_script(directory: &Path, name: &str, source: &str) -> PathBuf {
-    let path = directory.join(name);
-    fs::write(&path, source).expect("Azro test script should be written");
-    path
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("azro-run-command-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("the temporary directory is created");
+    dir
 }
 
-fn run_azro(script: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_azroc"))
-        .arg("run")
-        .arg(script)
-        .output()
-        .expect("azroc should run the test script")
+fn source(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("compat")
+        .join("L0")
+        .join(format!("{name}.az"));
+    fs::read_to_string(&path).expect("the corpus case")
 }
 
-/// Checks that the program printed its script directory once. The runner resolves the path of
-/// the script before it defines `__script_dir__`, so the directory is resolved here as well.
-fn assert_script_directory(stdout: &[u8], directory: &Path) {
-    let stdout = String::from_utf8_lossy(stdout);
-    let resolved = fs::canonicalize(directory).expect("temporary directory should be resolved");
-    assert_eq!(
-        Path::new(stdout.trim()),
-        resolved.as_path(),
-        "the program must print the directory of its script and nothing else"
-    );
+/// `azroc run <file>` and `azro run <file>`, each with piped streams.
+fn both_run(file: &Path) -> [Output; 2] {
+    [env!("CARGO_BIN_EXE_azroc"), env!("CARGO_BIN_EXE_azro")].map(|program| {
+        Command::new(program)
+            .arg("run")
+            .arg(file)
+            .stdin(Stdio::null())
+            .output()
+            .expect("the program runs")
+    })
 }
 
-#[test]
-fn azroc_exposes_the_script_directory() {
-    let directory = temp_dir("script-directory");
-    let script = write_script(&directory, "script_directory.az", "? __script_dir__\n");
+#[cfg(not(feature = "llvm23-1"))]
+mod without_llvm {
+    use super::*;
 
-    let output = run_azro(&script);
-    assert!(
-        output.status.success(),
-        "the program should print the directory of its script.\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_script_directory(&output.stdout, &directory);
-
-    fs::remove_dir_all(directory).expect("temporary directory should be removed");
+    /// Nothing runs without LLVM, from either binary: the refusal names the
+    /// feature to rebuild with, and no hint proposes an `azroc` built without
+    /// it.
+    #[test]
+    fn run_refuses_without_llvm_support_from_both_binaries() {
+        let dir = temp_dir("without-llvm");
+        let program = dir.join("while_loop.az");
+        fs::write(&program, source("while_loop")).expect("the program is written");
+        for output in both_run(&program) {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let stderr = text(&output.stderr);
+            assert!(
+                stderr.contains("error: LLVM support is not compiled in"),
+                "{stderr}"
+            );
+            assert!(
+                stderr.ends_with("→ rebuild with `--features llvm23-1`\n"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("built without"), "{stderr}");
+            assert!(!stderr.contains('\x1b'), "{stderr:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
-#[test]
-fn azro_runner_also_exposes_the_script_directory() {
-    let directory = temp_dir("azro-runner");
-    let script = write_script(&directory, "azro_runner.az", "? __script_dir__\n");
+#[cfg(feature = "llvm23-1")]
+mod with_llvm {
+    use super::*;
 
-    let output = Command::new(env!("CARGO_BIN_EXE_azro"))
-        .arg("run")
-        .arg(&script)
-        .output()
-        .expect("azro should run the test script");
+    fn native_run(name: &str, expected_stdout: &str, expected_code: i32) {
+        let dir = temp_dir(name);
+        let program = dir.join(format!("{name}.az"));
+        fs::write(&program, source(name)).expect("the program is written");
+        for output in both_run(&program) {
+            assert_eq!(text(&output.stdout), expected_stdout, "{output:?}");
+            assert_eq!(output.status.code(), Some(expected_code), "{output:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-    assert!(
-        output.status.success(),
-        "azro runner should expose __script_dir__.\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_script_directory(&output.stdout, &directory);
+    /// A file of the subset runs natively from either binary: the recorded
+    /// output of the corpus, the exit code 0.
+    #[test]
+    fn a_file_of_the_subset_runs_natively_from_both_binaries() {
+        native_run("while_loop", "5\n10\n", 0);
+    }
 
-    fs::remove_dir_all(directory).expect("temporary directory should be removed");
+    /// The exit code of a program that runs natively is its own: the recorded
+    /// error of the corpus, exit 1, nothing on the output stream.
+    #[test]
+    fn the_exit_code_of_a_failing_program_is_its_own() {
+        let dir = temp_dir("div");
+        let program = dir.join("int_div_by_zero.az");
+        fs::write(&program, source("int_div_by_zero")).expect("the program is written");
+        for output in both_run(&program) {
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(
+                text(&output.stderr).contains("arithmetic error: division by zero"),
+                "{output:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file outside the subset is refused with the construct and its
+    /// position, from either binary: nothing runs.
+    #[test]
+    fn a_file_outside_the_subset_is_refused_with_its_construct() {
+        let dir = temp_dir("for");
+        let program = dir.join("for.az");
+        fs::write(&program, "for x in [1, 2]\n    ? x\n").expect("the program is written");
+        for output in both_run(&program) {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let stderr = text(&output.stderr);
+            assert!(
+                stderr.contains("a `for` loop in the top level of the file, which is outside the subset the native compiler builds"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("  in for.az:1:1\n"), "{stderr}");
+            assert_eq!(stderr.matches('→').count(), 1, "{stderr}");
+            assert!(
+                stderr.ends_with("→ remove the construct, then rerun the command\n"),
+                "{stderr}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A verified file the gate refuses is not executed, by either binary:
+    /// the two commands share the gate.
+    #[test]
+    fn a_verified_file_the_verification_refuses_is_not_executed_by_either_binary() {
+        let dir = temp_dir("refused");
+        let program = dir.join("false.az");
+        fs::write(
+            &program,
+            "@verify contracts\n\nfn inc(x: int) -> int\n    requires x < 1000\n    ensures result == x + 2\n    x + 1\n\n? inc(1)\n",
+        )
+        .expect("the program is written");
+        for output in both_run(&program) {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let stderr = text(&output.stderr);
+            assert!(stderr.contains("VIOLATION"), "{stderr}");
+            assert!(stderr.contains("the file is not executed"), "{stderr}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

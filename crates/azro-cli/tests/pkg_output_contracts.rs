@@ -3,8 +3,14 @@
 //! results on the output stream, the diagnostics on the error stream, the
 //! exit codes (0, 1 and 2 for a usage error), and one decision of color per
 //! stream. Every test works in its own directory, with its own empty
-//! directory of packages, and never touches the network.
+//! directory of packages, and never touches the network. `azro run` is the
+//! route of `azroc run` (slice R5): with the feature `llvm23-1` a program of
+//! the subset runs natively and a file outside it is refused with its
+//! construct; without the feature nothing runs (`LLVM_NOT_COMPILED_IN`).
 
+mod common;
+
+use common::{NEXT_STEP, outside};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -126,6 +132,29 @@ fn azro(root: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Outcome
 /// Writes `source` under `name` where the commands run.
 fn write(root: &Path, name: &str, source: &str) {
     fs::write(root.join("work").join(name), source).expect("the file is written");
+}
+
+/// Whether the binary runs programs: the feature `llvm23-1`.
+const NATIVE: bool = cfg!(feature = "llvm23-1");
+
+/// `azro run <file>` of a program the native entry translates: `output` on
+/// the output stream, exit 0, no notice. Without the feature nothing runs:
+/// the refusal of the build and an empty output stream.
+fn runs_or_refused(root: &Path, work: &Path, file: &str, output: &str) {
+    let outcome = azro(root, work, &["run", file], &[]);
+    if NATIVE {
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        assert_eq!(outcome.stdout, output, "{outcome:?}");
+        assert!(outcome.stderr.is_empty(), "{outcome:?}");
+    } else {
+        assert_eq!(outcome.code, 1, "{outcome:?}");
+        assert!(outcome.stdout.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.stderr,
+            format!("{}{NEXT_STEP}", common::llvm()),
+            "{outcome:?}"
+        );
+    }
 }
 
 #[test]
@@ -391,7 +420,7 @@ fn a_name_the_package_system_refuses_stops_before_any_download() {
 }
 
 #[test]
-fn run_reports_a_lexical_error_and_a_runtime_error_like_azroc() {
+fn run_reports_a_lexical_error_a_refused_name_and_a_program_like_azroc() {
     let root = site("run");
     let work = root.join("work");
     write(&root, "lex.az", "x = 1 $ 2\n");
@@ -416,38 +445,39 @@ fn run_reports_a_lexical_error_and_a_runtime_error_like_azroc() {
         "{outcome:?}"
     );
 
+    // A name nothing defines: the native entry refuses the file with the
+    // construct and its position, and nothing runs.
     write(&root, "runtime.az", "nope\n");
     let outcome = azro(&root, &work, &["run", "runtime.az"], &[]);
     assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
-    assert!(
-        outcome
-            .stderr
-            .starts_with("error: name `nope` is not defined\n  in runtime.az\n"),
-        "{outcome:?}"
-    );
-    assert!(
-        outcome
-            .stderr
-            .ends_with("→ check the spelling of `nope`, or define it before its first use\n"),
-        "{outcome:?}"
-    );
+    let expected = if NATIVE {
+        outside(
+            "the top level of the file",
+            "`nope`, which is neither a parameter nor a local of the function",
+            "runtime.az",
+            1,
+            1,
+        )
+    } else {
+        common::llvm()
+    };
+    assert!(outcome.stderr.starts_with(&expected), "{outcome:?}");
+    assert!(outcome.stderr.ends_with(NEXT_STEP), "{outcome:?}");
+    assert_eq!(outcome.stderr.matches('→').count(), 1, "{outcome:?}");
 
-    // A program that runs writes its result on the output stream.
+    // A program of the subset writes its result on the output stream.
     write(&root, "good.az", "print(1 + 1)\n");
-    let outcome = azro(&root, &work, &["run", "good.az"], &[]);
-    assert_eq!(outcome.code, 0, "{outcome:?}");
-    assert!(outcome.stderr.is_empty(), "{outcome:?}");
-    assert_eq!(outcome.stdout, "2\n", "{outcome:?}");
+    runs_or_refused(&root, &work, "good.az", "2\n");
     let _ = fs::remove_dir_all(&root);
 }
 
 /// The syntax profiles are retired: `azro run` reads a source as written,
 /// whatever file lies in its directory. The file that once rewrote the
 /// keywords of a source and the file that once stopped the command are not
-/// read any more: the program runs and the error stream carries no notice. A
-/// keyword of a profile is no longer translated: a source written with it is
-/// lexed as written, and the parser reports it.
+/// read any more: the command answers as it does without them, and the error
+/// stream carries no notice. A keyword of a profile is no longer translated:
+/// a source written with it is lexed as written, and the parser reports it.
 #[test]
 fn run_reads_the_source_as_written_whatever_file_lies_in_its_directory() {
     let root = site("profile-file");
@@ -461,10 +491,7 @@ fn run_reads_the_source_as_written_whatever_file_lies_in_its_directory() {
         "version = 1\nenabled = true\nname = \"Python-style\"\ncanonical = false\n\n[keywords]\nfn = [\"def\"]\nlet = [\"var\"]\n",
     )
     .expect("the profile is written");
-    let outcome = azro(&root, &work, &["run", "main.az"], &[]);
-    assert_eq!(outcome.code, 0, "{outcome:?}");
-    assert_eq!(outcome.stdout, "42\n", "{outcome:?}");
-    assert_eq!(outcome.stderr, "", "{outcome:?}");
+    runs_or_refused(&root, &work, "main.az", "42\n");
 
     // A profile of a version the loader did not support once stopped the
     // command: it is not read either.
@@ -473,10 +500,7 @@ fn run_reads_the_source_as_written_whatever_file_lies_in_its_directory() {
         "version = 2\nenabled = true\nname = \"later\"\n",
     )
     .expect("the profile is written");
-    let outcome = azro(&root, &work, &["run", "main.az"], &[]);
-    assert_eq!(outcome.code, 0, "{outcome:?}");
-    assert_eq!(outcome.stdout, "42\n", "{outcome:?}");
-    assert_eq!(outcome.stderr, "", "{outcome:?}");
+    runs_or_refused(&root, &work, "main.az", "42\n");
 
     // A keyword of a profile is no longer translated: a source written with
     // the alias is lexed as written, and the parser reports it.

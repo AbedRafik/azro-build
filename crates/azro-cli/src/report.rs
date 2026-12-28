@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use azro_diagnostics::{AzroError, LexError, Location, ParseError, RuntimeError, source_excerpt};
+use azro_diagnostics::{AzroError, LexError, Location, ParseError, source_excerpt};
 
 use crate::term::{NEXT_STEP, Styles, plain};
 
@@ -199,7 +199,7 @@ pub fn unreadable_file(refusal: Option<FileRefusal>, message: &str) -> Failure {
 /// The next step of a message which carries no error of the system.
 fn next_step_of_text(message: &str) -> String {
     if message.contains("exceeds the configured") {
-        "move part of the file into a module and import it: the file is above the string limit of the interpreter"
+        "move part of the file into a module and import it: the file is above the limit of the size of a source"
             .to_owned()
     } else if message.contains("valid UTF-8") {
         "save the file as UTF-8 text".to_owned()
@@ -269,62 +269,12 @@ pub fn clause_without_directive(
     ))
 }
 
-/// The interpreter cannot start its thread.
-pub fn cannot_spawn(error: std::io::Error) -> Failure {
-    Failure::new(format!("spawn: {error}")).with_next_step(
-        "close other programs and rerun the command: the system refuses a new thread",
-    )
-}
-
-/// A thread of the interpreter ended without an answer.
-pub fn thread_panicked(what: &str) -> Failure {
-    Failure::new(format!("{what} panicked")).with_next_step(
-        "rerun the command; if it fails again, report the problem with the source file",
-    )
-}
-
 /// A failure of what surrounds the program (the line editor, the input of a
 /// pipe) that names its own cause; the next step is to start again.
 pub fn other(what: impl Into<String>) -> Failure {
     Failure::new(what).with_next_step(
         "rerun the command; if it fails again, report the problem with the source file",
     )
-}
-
-/// A runtime error of the program `path`: the interpreter reports no
-/// position, so the file is what is known.
-pub fn runtime_error(path: &Path, error: &RuntimeError) -> Failure {
-    runtime_failure(error).at(path.display().to_string())
-}
-
-/// The failure of a runtime error.
-fn runtime_failure(error: &RuntimeError) -> Failure {
-    let failure = Failure::new(error.to_string());
-    if let RuntimeError::TypeError { msg } = error
-        && let Some((cause, next_step)) = native_refusal(msg)
-    {
-        return failure.with_cause(cause).with_next_step(next_step);
-    }
-    failure.with_next_step(runtime_next_step(error))
-}
-
-/// The cause and the next step of the refusal of a native module. The
-/// interpreter hands the refusal over as a type error whose text is the
-/// message of the confirmation (`native_consent.rs`).
-fn native_refusal(message: &str) -> Option<(String, String)> {
-    if message.starts_with("refusing to load native module") {
-        Some((
-            "the confirmation prompt cannot be shown: the input and the error stream are not both a terminal".to_owned(),
-            "review the package and its source named in the warning above, then rerun with --yes to load it".to_owned(),
-        ))
-    } else if message.contains("was not loaded (approval not given)") {
-        Some((
-            "the answer at the confirmation prompt was not `y`".to_owned(),
-            "rerun the command and answer `y` at the prompt, or pass --yes".to_owned(),
-        ))
-    } else {
-        None
-    }
 }
 
 /// What to do next about an error of the lexer or of the parser.
@@ -350,39 +300,6 @@ fn syntax_next_step(program: &str, error: &AzroError, path: &Path, command: &str
             "correct the file under the caret, then rerun `{program} {command} {}`",
             path.display()
         ),
-    }
-}
-
-/// What to do next about a runtime error, from its kind.
-fn runtime_next_step(error: &RuntimeError) -> String {
-    use RuntimeError::*;
-    match error {
-        UndefinedName { name } => {
-            format!("check the spelling of `{name}`, or define it before its first use")
-        }
-        TypeError { .. } => "check the types of the values of the failing expression with `type(...)`".to_owned(),
-        ValueError { .. } => "check the value named in the message and how it was built".to_owned(),
-        ArithmeticError { msg } if msg.contains("zero") => "check that the divisor is not zero".to_owned(),
-        ArithmeticError { .. } => "check the operands of the operation: the result leaves the range of the integers".to_owned(),
-        IndexOutOfRange { len, .. } => {
-            if *len == 0 {
-                "fill the value before the access: it is empty".to_owned()
-            } else {
-                format!("use an index from 0 to {}: the value has {len} elements", len - 1)
-            }
-        }
-        KeyNotFound { key } => format!("check the key `{key}`, or add it to the dictionary before the access"),
-        AttributeNotFound { attr, .. } => format!("check the spelling of `{attr}`: this type has no such attribute"),
-        NotCallable { name } => format!("call a function in place of `{name}`, which is not callable"),
-        WrongArgCount { expected, got } => format!("pass {expected} argument{} to the function: the call has {got}", if *expected == 1 { "" } else { "s" }),
-        StackOverflow { max } => format!("check that the recursive calls reach a case that returns before {max} nested calls"),
-        AssertionError { .. } => "check the condition of the assertion and the values it compares".to_owned(),
-        TimeLimitExceeded { secs } => format!("check that the loops of the program end well before {secs} seconds"),
-        SizeLimitExceeded { limit } => format!("reduce the size of what the program builds: the limit is {limit}"),
-        InstructionLimitExceeded { limit } => format!("reduce the work of the loops: the limit is {limit} instructions"),
-        OperationFailed { .. } => "check the operation and its arguments named in the message".to_owned(),
-        SyntaxError { .. } => "correct the syntax error named in the message: it is in an interpolated text or an imported file".to_owned(),
-        ProcessExit { .. } | Break | Continue | Return => "rerun the command; if it fails again, report the problem with the source file".to_owned(),
     }
 }
 
@@ -560,31 +477,6 @@ mod tests {
     }
 
     #[test]
-    fn a_runtime_error_says_what_where_and_what_to_do() {
-        let failure = runtime_error(
-            Path::new("a.az"),
-            &RuntimeError::UndefinedName {
-                name: "nope".to_owned(),
-            },
-        );
-        assert_eq!(
-            failure.render(&plain_styles()),
-            "error: name `nope` is not defined\n  in a.az\n  → check the spelling of `nope`, or define it before its first use"
-        );
-        let index = runtime_error(
-            Path::new("a.az"),
-            &RuntimeError::IndexOutOfRange { index: 3, len: 3 },
-        );
-        assert!(
-            index
-                .render(&plain_styles())
-                .ends_with("→ use an index from 0 to 2: the value has 3 elements"),
-            "{}",
-            index.next_step
-        );
-    }
-
-    #[test]
     fn a_syntax_error_shows_the_line_and_the_caret() {
         let failure = syntax_error(
             Path::new("bad.az"),
@@ -633,43 +525,14 @@ mod tests {
 
     #[test]
     fn every_piece_is_sanitized() {
-        let failure = runtime_error(
-            Path::new("a\u{1b}[0mb.az"),
-            &RuntimeError::UndefinedName {
-                name: "a\u{1b}[0mb\nc".to_owned(),
-            },
-        )
-        .with_next_step("a\u{202e}b".to_owned());
+        let failure = Failure::new("a\u{1b}[0mb\nc")
+            .at("a\u{1b}[0mb.az")
+            .with_next_step("a\u{202e}b");
         let rendered = failure.render(&plain_styles());
         assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
         assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
         // Three lines: the failure, the place, the next step.
         assert_eq!(rendered.lines().count(), 3, "{rendered:?}");
-    }
-
-    #[test]
-    fn the_refusal_of_a_native_module_says_its_cause() {
-        let failure = runtime_error(
-            Path::new("a.az"),
-            &RuntimeError::TypeError {
-                msg: "refusing to load native module 'm' without visible interactive approval; review the package and rerun with -y/--yes to proceed (the warning remains visible)".to_owned(),
-            },
-        );
-        let rendered = failure.render(&plain_styles());
-        assert!(
-            rendered.contains("the confirmation prompt cannot be shown"),
-            "{rendered}"
-        );
-        assert!(rendered.ends_with("→ review the package and its source named in the warning above, then rerun with --yes to load it"), "{rendered}");
-        // A type error that is not a refusal keeps the next step of its kind.
-        let failure = runtime_error(
-            Path::new("a.az"),
-            &RuntimeError::TypeError {
-                msg: "expected int, got float".to_owned(),
-            },
-        );
-        assert!(failure.cause.is_none());
-        assert!(failure.next_step.contains("type(...)"));
     }
 
     #[test]

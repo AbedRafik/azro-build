@@ -2,8 +2,13 @@
 //! streams: the results on the output stream, the diagnostics on the error
 //! stream, the exit codes, and one decision of color: piped, no byte 0x1B
 //! whatever the environment says, unless `--color always` asks for the
-//! sequences.
+//! sequences. `azroc run` goes through the native entry (slice R5): with the
+//! feature `llvm23-1` a file it refuses names its construct and its position,
+//! without the feature nothing runs (`LLVM_NOT_COMPILED_IN`).
 
+mod common;
+
+use common::{NEXT_STEP, outside};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +28,9 @@ const COLOR_VARIABLES: [&str; 6] = [
 
 /// The first byte of every escape sequence.
 const ESCAPE: char = '\x1b';
+
+/// Whether the binary runs programs: the feature `llvm23-1`.
+const NATIVE: bool = cfg!(feature = "llvm23-1");
 
 /// What one run of the program left on its streams, and how it ended.
 #[derive(Debug)]
@@ -132,14 +140,31 @@ fn a_success_writes_its_result_on_the_output_stream_only() {
 #[test]
 fn a_failing_command_writes_plain_text_on_the_error_stream_only() {
     let dir = temp_dir("failure");
+    // A name nothing defines: the native entry refuses the file with the
+    // construct and its position, and nothing runs.
     let runtime = write(&dir, "runtime.az", "nope\n");
+    let refused = azroc(&dir, &["run", &runtime], &[], None);
+    assert_eq!(refused.code, 1, "{refused:?}");
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    let expected = if NATIVE {
+        outside(
+            "the top level of the file",
+            "`nope`, which is neither a parameter nor a local of the function",
+            &runtime,
+            1,
+            1,
+        )
+    } else {
+        common::llvm()
+    };
+    assert!(refused.stderr.starts_with(&expected), "{refused:?}");
+    assert!(refused.stderr.ends_with(NEXT_STEP), "{refused:?}");
+    // The refusal of a program is plain text too, one arrow.
+    assert!(!refused.stderr.contains(ESCAPE), "{refused:?}");
+    assert_eq!(refused.stderr.matches('→').count(), 1, "{refused:?}");
+    // The text of the system after the colon is its own: the contract
+    // stops where the system speaks.
     let cases = [
-        (
-            vec!["run", &runtime],
-            "error: name `nope` is not defined\n  in runtime.az\n",
-        ),
-        // The text of the system after the colon is its own: the contract
-        // stops where the system speaks.
         (vec!["run", "missing.az"], "error: cannot open missing.az:"),
         (
             vec!["check", "missing.az"],
@@ -158,14 +183,6 @@ fn a_failing_command_writes_plain_text_on_the_error_stream_only() {
         assert!(outcome.stderr.contains(".az"), "{outcome:?}");
         assert_eq!(outcome.stderr.matches('→').count(), 1, "{outcome:?}");
     }
-    // The next step of a name that is not defined.
-    let outcome = azroc(&dir, &["run", &runtime], &[], None);
-    assert!(
-        outcome
-            .stderr
-            .ends_with("→ check the spelling of `nope`, or define it before its first use\n"),
-        "{outcome:?}"
-    );
     // The next step of a missing file names the directory of the run.
     let outcome = azroc(&dir, &["run", "missing.az"], &[], None);
     // The next step is chosen from what the system says of the file: each of
@@ -507,34 +524,52 @@ fn without_a_subcommand_azroc_prints_its_help_and_exits_with_the_usage_code() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The standard library of the interpreter is retired (decision D0032): the
-/// import of one of its modules is the import of a module that nothing
-/// defines. The interpreter answers with the diagnostic of a name that is not
-/// defined, on the error stream with the code of an error. It never panics:
-/// an abort of the host would end with another code and other text.
+/// The standard library of the interpreter is retired (decision D0032) and
+/// the interpreter with it (slice R5): the import of a module is outside the
+/// subset the native entry translates, and nothing resolves it. `azroc run`
+/// refuses the file on the error stream with the code of an error, and never
+/// panics: an abort of the host would end with another code and other text.
 #[test]
-fn an_import_of_a_retired_module_is_an_unknown_module() {
+fn an_import_is_refused_by_the_native_entry() {
     let dir = temp_dir("unknown-module");
     // The file is not named after the module: a file `math.az` next to the
-    // program would be the module, found by the local import resolution.
+    // program would be the module, found by a local import resolution.
     let import = write(&dir, "unknown_module.az", "import math\n");
     let outcome = azroc(&dir, &["run", &import], &[], None);
     assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
-    assert_eq!(
-        outcome.stderr,
-        "error: name `module math` is not defined\n  in unknown_module.az\n  → check the spelling of `module math`, or define it before its first use\n"
-    );
+    let expected = if NATIVE {
+        outside(
+            "the top level of the file",
+            "an import or an export",
+            &import,
+            1,
+            1,
+        )
+    } else {
+        common::llvm()
+    };
+    assert!(outcome.stderr.starts_with(&expected), "{outcome:?}");
+    assert!(outcome.stderr.ends_with(NEXT_STEP), "{outcome:?}");
 
-    // The other spelling of the import fails the same way.
+    // The other spelling of the import is refused the same way.
     let from = write(&dir, "from_unknown_module.az", "from math import pi\n");
     let outcome = azroc(&dir, &["run", &from], &[], None);
     assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
-    assert_eq!(
-        outcome.stderr,
-        "error: name `module math` is not defined\n  in from_unknown_module.az\n  → check the spelling of `module math`, or define it before its first use\n"
-    );
+    let expected = if NATIVE {
+        outside(
+            "the top level of the file",
+            "an import or an export",
+            &from,
+            1,
+            1,
+        )
+    } else {
+        common::llvm()
+    };
+    assert!(outcome.stderr.starts_with(&expected), "{outcome:?}");
+    assert!(outcome.stderr.ends_with(NEXT_STEP), "{outcome:?}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -557,8 +592,24 @@ fn a_source_is_read_as_written_whatever_file_lies_in_its_directory() {
         "version = 1\nenabled = true\nname = \"Python-style\"\ncanonical = false\n\n[keywords]\nfn = [\"def\"]\nlet = [\"var\"]\n",
     )
     .expect("the profile is written");
+    // The program runs natively: `42`, the error stream empty. Without LLVM
+    // `run` refuses and nothing runs; the two other commands answer the same
+    // on both builds.
+    let outcome = azroc(&dir, &["run", &program], &[], None);
+    if NATIVE {
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        assert_eq!(outcome.stdout, "42\n", "{outcome:?}");
+        assert!(outcome.stderr.is_empty(), "{outcome:?}");
+    } else {
+        assert_eq!(outcome.code, 1, "{outcome:?}");
+        assert!(outcome.stdout.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.stderr,
+            format!("{}{NEXT_STEP}", common::llvm()),
+            "{outcome:?}"
+        );
+    }
     let cases = [
-        (vec!["run", &program], "42\n".to_owned()),
         (vec!["check", &program], format!("OK {program}\n")),
         (
             vec!["verify", &program],
@@ -586,7 +637,10 @@ fn a_source_is_read_as_written_whatever_file_lies_in_its_directory() {
         "version = 2\nenabled = true\nname = \"later\"\n",
     )
     .expect("the profile is written");
-    for command in ["run", "check", "lex"] {
+    let run = azroc(&dir, &["run", &program], &[], None);
+    assert_eq!(run.code, i32::from(!NATIVE), "{run:?}");
+    assert_eq!(run.stdout, if NATIVE { "42\n" } else { "" }, "{run:?}");
+    for command in ["check", "lex"] {
         let outcome = azroc(&dir, &[command, &program], &[], None);
         assert_eq!(outcome.code, 0, "{command}: {outcome:?}");
         assert!(outcome.stderr.is_empty(), "{command}: {outcome:?}");
