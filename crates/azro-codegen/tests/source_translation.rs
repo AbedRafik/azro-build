@@ -642,3 +642,112 @@ fn the_augmented_assignments_on_a_float_are_the_operations_of_their_operands() {
         assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
     }
 }
+
+/// The rules of slice R1e on the corpus: `string_comparisons` translates,
+/// the verifier admits the module, and the Typed IR holds the six rows.
+#[test]
+fn the_rules_of_slice_r1e_translate_and_verify() {
+    let module = common::source::translated("string_comparisons")
+        .unwrap_or_else(|diagnostics| panic!("string_comparisons: {diagnostics:?}"));
+    azro_ir::verify::verify_module(&module)
+        .unwrap_or_else(|report| panic!("string_comparisons: {report}"));
+    let text = azro_ir::printer::print_module(&module);
+    for (row, count) in [
+        (" = seq ", 2),
+        (" = sne ", 1),
+        (" = slt ", 3),
+        (" = sle ", 1),
+        (" = sgt ", 1),
+        (" = sge ", 1),
+    ] {
+        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
+    }
+}
+
+/// `== != < <= > >=` on two `str` operands are `seq sne slt sle sgt sge`:
+/// two literals, two bindings, a literal and a binding; the result is a
+/// `bool` the print boxes. Nothing is converted: a comparison of a `str`
+/// with an `int` is refused by name, on either side, and so are `in`, `is`.
+#[test]
+fn the_comparisons_of_two_str_values_are_the_six_rows() {
+    let text = admitted(
+        "? \"ab\" == \"cd\"\n? \"ab\" != \"cd\"\n? \"ab\" < \"cd\"\n? \"ab\" <= \"cd\"\n\
+         ? \"ab\" > \"cd\"\n? \"ab\" >= \"cd\"\n",
+    );
+    for (row, count) in [
+        (" = seq ", 1),
+        (" = sne ", 1),
+        (" = slt ", 1),
+        (" = sle ", 1),
+        (" = sgt ", 1),
+        (" = sge ", 1),
+    ] {
+        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
+    }
+    assert!(
+        !text.contains("ieq") && !text.contains("feq") && !text.contains("i2f"),
+        "{text}"
+    );
+    let text = admitted("a = \"ab\"\nb = \"cd\"\n? a == b\n? a == \"ab\"\n");
+    assert_eq!(text.matches(" = seq ").count(), 2, "{text}");
+    assert_eq!(text.matches(" = const.str ").count(), 3, "{text}");
+    for (source, construct) in [
+        ("? \"a\" == 1\n", "the operator `==` on a `str`"),
+        ("? 1 == \"a\"\n", "the operator `==` on a `str`"),
+        ("? 1 <= \"a\"\n", "the operator `<=` on a `str`"),
+        ("? \"a\" != 2.5\n", "the operator `!=` on a `str`"),
+        ("? \"a\" < true\n", "the operator `<` on a `str`"),
+        ("? \"a\" in \"abc\"\n", "the operator `in`"),
+    ] {
+        let diagnostics = program(source).expect_err("refused");
+        assert!(
+            diagnostics[0].message.contains(construct),
+            "{source:?}: {:?} does not name {construct:?}",
+            diagnostics[0].message
+        );
+    }
+}
+
+/// The bound value, the block parameter a branch chooses and the returned
+/// value are compared as `str` operands: `b3(%v: str)` and `call -> str`
+/// feed `seq`; the three literals of the conditional are one block parameter.
+#[test]
+fn the_bound_the_chosen_and_the_returned_str_compare() {
+    let text = admitted("a = \"ab\"\nd = \"ab\" if 1 == 1 else \"x\"\n? d == a\n");
+    assert!(text.contains(": str)"), "{text}");
+    assert_eq!(text.matches(" = seq ").count(), 1, "{text}");
+    let text = admitted(
+        "fn pick(n)\n    if n\n        return \"zed\"\n    return \"abc\"\n? pick(0) < pick(1)\n",
+    );
+    assert!(text.contains("call @pick(%k1) -> str"), "{text}");
+    assert_eq!(text.matches(" = slt ").count(), 1, "{text}");
+    assert!(text.contains("fn @pick(%n.p: int) -> str {"), "{text}");
+}
+
+/// A string built at run time is refused by name, with the heap as the
+/// reason: the concatenation with `+` and with `+=`, the repetition with
+/// `*`, the interpolation, an index and a slice; the cases that build one
+/// are refused with the construct of the first one.
+#[test]
+fn a_string_built_at_run_time_is_refused_by_name() {
+    let diagnostics = program("s = \"ab\"\n? s + \"cd\"\n").expect_err("refused");
+    assert!(
+        diagnostics[0].message.contains("concatenation of strings")
+            && diagnostics[0].message.contains("no heap"),
+        "{diagnostics:?}"
+    );
+    for (source, construct) in [
+        ("s = \"ab\"\ns += \"cd\"\n", "concatenation of strings"),
+        ("? \"ab\" * 3\n", "the operator `*` on a `str`"),
+        ("name = \"x\"\n? $\"a $name\"\n", "an interpolated string"),
+        ("s = \"abc\"\n? s[0]\n", "an index"),
+        ("s = \"abc\"\n? s[1:3]\n", "a slice"),
+    ] {
+        let diagnostics = program(source).expect_err("refused");
+        assert!(
+            diagnostics[0].message.contains(construct),
+            "{source:?}: {:?} does not name {construct:?}",
+            diagnostics[0].message
+        );
+    }
+}

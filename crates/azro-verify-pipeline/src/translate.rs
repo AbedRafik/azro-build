@@ -69,9 +69,9 @@
 //!   a block edge or a function boundary the backend carries its box
 //!   (`AZVK_STR_STATIC`, ABI 3.3), so a block parameter, a parameter, an
 //!   argument or a returned value of type `str` is admitted by the verifier
-//!   and lowered as a box. The truthiness of a `str`, its comparisons and
-//!   its operations stay outside the subset: a condition still is an `int`
-//!   or a `bool`.
+//!   and lowered as a box. The truthiness of a `str` and its operations
+//!   stay outside the subset (its comparisons arrived with slice R1e below):
+//!   a condition still is an `int` or a `bool`.
 //! - `not x` is the negation of the truthiness of `x`, a `bool`:
 //!   `beq` of the condition of `x` and `false`, where the condition is `x`
 //!   itself when it is a `bool` and its `truthy` when it is an `int` (the
@@ -164,6 +164,18 @@
 //!   operators on a `float` stay outside the subset: a refusal names the
 //!   `float`.
 //!
+//! Slice R1e (the comparison of strings) adds the rule below.
+//!
+//! - `==`, `!=`, `<`, `<=`, `>` and `>=` on two operands of type `str` (a
+//!   literal, a binding, a value a branch chooses, a returned value) are
+//!   `seq`, `sne`, `slt`, `sle`, `sgt` and `sge`: the lexicographic order of
+//!   the UTF-8 bytes, which is the order of the code points, a prefix being
+//!   less than its extension, as the interpreter compares two `str` values.
+//!   A comparison of a `str` with a value of another type is refused by name.
+//!   A string built at run time (the concatenation, the repetition, the
+//!   interpolation, an index, a slice) stays refused: the runtime of this
+//!   slice has no heap.
+//!
 //! The literal `none` written as the value printed by `?`, and the value of
 //! `print(...)`, stay refused: the native entry has no source construct for
 //! the null box other than a call of a function that returns nothing.
@@ -211,7 +223,7 @@ fn raises(op: &Op) -> bool {
 
 /// Names the concatenation of two strings with `+`, which the native entry
 /// refuses by name (slice R1c).
-const STR_CONCATENATION: &str = "a concatenation of strings with the operator `+`";
+const STR_CONCATENATION: &str = "a concatenation of strings with the operator `+`: the runtime of this slice has no heap and builds no string at run time";
 
 /// The conversion of the interpreter the native entry translates (slice
 /// R1d): `float(x)` of an `int` value or of a string literal.
@@ -870,6 +882,20 @@ fn binary_op(op: BinOp) -> Option<BinaryOp> {
     }
 }
 
+/// The six comparisons of two `str` operands (slice R1e): `seq`, `sne`, `slt`,
+/// `sle`, `sgt` and `sge`, on the lexicographic order of the bytes.
+fn string_comparison(op: BinOp) -> Option<BinaryOp> {
+    match op {
+        BinOp::Eq => Some(BinaryOp::SEq),
+        BinOp::Ne => Some(BinaryOp::SNe),
+        BinOp::Lt => Some(BinaryOp::SLt),
+        BinOp::Le => Some(BinaryOp::SLe),
+        BinOp::Gt => Some(BinaryOp::SGt),
+        BinOp::Ge => Some(BinaryOp::SGe),
+        _ => None,
+    }
+}
+
 /// The bitwise operators and the shifts of the native entry, on `int`
 /// operands only: `&`, `|`, `^`, `<<` and `>>`. The verification keeps to
 /// the arithmetic fragment above.
@@ -913,7 +939,13 @@ fn value_type(op: &Op) -> Type {
             | BinaryOp::FLt
             | BinaryOp::FLe
             | BinaryOp::FGt
-            | BinaryOp::FGe => Type::Bool,
+            | BinaryOp::FGe
+            | BinaryOp::SEq
+            | BinaryOp::SNe
+            | BinaryOp::SLt
+            | BinaryOp::SLe
+            | BinaryOp::SGt
+            | BinaryOp::SGe => Type::Bool,
             // The rows whose result is a `float`: the true division of two
             // ints and the arithmetic on floats.
             BinaryOp::ITrueDiv
@@ -2214,6 +2246,15 @@ impl<'a> Builder<'a> {
             let numeric = |ty: &Type| matches!(ty, Type::Int | Type::Float);
             if matches!(op, BinOp::Add) && lty == Type::Str && rty == Type::Str {
                 return Err(Outside::new(STR_CONCATENATION, span));
+            }
+            // Slice R1e: the six comparisons on two `str` operands are the
+            // string comparisons of the Typed IR; a `str` with a value of
+            // another type falls through to the refusal by name.
+            if lty == Type::Str
+                && rty == Type::Str
+                && let Some(row) = string_comparison(op)
+            {
+                return Ok(self.compute("t", Op::Binary { op: row, lhs, rhs }, span));
             }
             if matches!(op, BinOp::Pow) && lty == Type::Int && rty == Type::Int {
                 return self.int_power(lhs, rhs, span);

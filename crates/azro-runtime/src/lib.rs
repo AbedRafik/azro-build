@@ -6,7 +6,9 @@
 //! R3 and R4, the integer services R5 and R6, the error path R7, R8 and R9,
 //! and the process entry of 6.5. R10 to R16 are not implemented: the lowering
 //! of this slice emits no call to them, and a generated object that references
-//! one fails to link with an undefined symbol.
+//! one fails to link with an undefined symbol. R17, the comparison of two
+//! static strings, is a service the listing of 6.2 does not hold yet (slice
+//! R1e); it takes its number after the sixteen that the design reserves.
 //!
 //! Nothing here creates a managed heap object: there is no GC and no heap.
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
@@ -400,12 +402,17 @@ fn write_stdout(ctx: *mut AzroThread, bytes: &[u8]) -> i32 {
 fn guarded(ctx: *mut AzroThread, service: &str, body: impl FnOnce() -> i32) -> i32 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(status) => status,
-        Err(_) => set_error(
-            ctx,
-            err::INTERNAL,
-            internal(format_args!("panic in {service}")),
-        ),
+        Err(_) => panicked(ctx, service),
     }
+}
+
+/// Records, as code 7 with the name of `service`, a panic caught in it (4.2).
+fn panicked(ctx: *mut AzroThread, service: &str) -> i32 {
+    set_error(
+        ctx,
+        err::INTERNAL,
+        internal(format_args!("panic in {service}")),
+    )
 }
 
 /// R1: `azro_thread_t* azro_rt_init(int32_t abi_version)`.
@@ -575,6 +582,60 @@ pub unsafe extern "C" fn azro_err_raise(ctx: *mut AzroThread, code: i32) -> i32 
             ),
         }
     })
+}
+
+/// The order of two byte strings as R17 defines it: the lexicographic order of
+/// their bytes (the order of the code points of two valid UTF-8 strings), a
+/// proper prefix being less than its extension; `-1`, 0 or 1. This is the
+/// order of `str` values in the interpreter, with no allocation.
+fn order_of_bytes(left: &[u8], right: &[u8]) -> i64 {
+    match left.cmp(right) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+/// R17: `int64_t azro_str_cmp_static(azro_thread_t* ctx, const uint8_t* a, uint64_t a_len, const uint8_t* b, uint64_t b_len)`.
+///
+/// Compares two static strings (3.2) by their borrowed pair of address and
+/// byte length and returns their lexicographic order, `-1` when `a` is less
+/// than `b`, 0 when they are equal and 1 otherwise. The unit is the byte, so
+/// for two valid UTF-8 strings it is also the order of the code points, and a
+/// proper prefix is less than its extension. The service never fails: it
+/// writes no error and leaves `pending_error` unchanged, so generated code
+/// reads the order without a test (the row of the Typed IR raises nothing).
+/// It reads `ctx` only if a panic is caught in it (4.2): the order is then 0
+/// and code 7 is recorded, which the next failing step or the end of the
+/// program reports. Nothing is allocated and no pointer is kept (3.2).
+///
+/// # Safety
+///
+/// `a` and `b` must be valid for `a_len` and `b_len` bytes for the duration
+/// of the call; generated code passes the bytes of its static storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_str_cmp_static(
+    ctx: *mut AzroThread,
+    a: *const u8,
+    a_len: u64,
+    b: *const u8,
+    b_len: u64,
+) -> i64 {
+    let order = || {
+        // SAFETY: the bytes of a slice-0 string live in the executable's
+        // static storage for the whole process (3.2); their address and
+        // length are borrowed here and nothing is kept.
+        let left = unsafe { std::slice::from_raw_parts(a, a_len as usize) };
+        let right = unsafe { std::slice::from_raw_parts(b, b_len as usize) };
+        order_of_bytes(left, right)
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(order)) {
+        Ok(order) => order,
+        Err(_) => {
+            panicked(ctx, "azro_str_cmp_static");
+            0
+        }
+    }
 }
 
 /// R8: `void azro_rt_fail(azro_thread_t* ctx)`; never returns.
@@ -972,5 +1033,100 @@ mod tests {
             sanitize_terminal_text("name `y` is not defined\n", 4096),
             "name `y` is not defined"
         );
+    }
+
+    /// R17 on the pairs the corpus case `string_comparisons` records, on the
+    /// empty string, on prefixes, on bytes above 127 (the order is unsigned:
+    /// that of the code points), on an embedded zero byte and on two long
+    /// strings: the order of two `str` values in the interpreter, `-1`, 0 or
+    /// 1; `pending_error` stays 0.
+    #[test]
+    fn string_comparison_orders_two_static_strings_like_the_interpreter() {
+        let long = "abcdefghij".repeat(20);
+        let mut ctx = thread();
+        // SAFETY: `ctx` is live and owned by this test; each text is a `str`
+        // whose bytes stay valid for the call, as the bytes of the static
+        // storage of an executable do.
+        unsafe {
+            for (left, right) in [
+                ("ab", "ab"),
+                ("ab", "cd"),
+                ("cd", "ab"),
+                ("apple", "banana"),
+                ("banana", "apple"),
+                ("Z", "a"),
+                ("a", "Z"),
+                ("abc", "abc"),
+                ("b", "a"),
+                ("a", ""),
+                ("", ""),
+                ("", "a"),
+                ("ab", "abc"),
+                ("abc", "ab"),
+                ("é", "z"),
+                ("z", "é"),
+                ("é", "f"),
+                ("\u{10FFFF}", "\u{FFFD}"),
+                ("ab\0", "ab"),
+                ("ab\0c", "ab\0"),
+                (long.as_str(), long.as_str()),
+                (long.as_str(), format!("{long}b").as_str()),
+            ] {
+                let expected = match left.cmp(right) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                assert_eq!(order_of_bytes(left.as_bytes(), right.as_bytes()), expected);
+                let order = azro_str_cmp_static(
+                    &mut *ctx,
+                    left.as_ptr(),
+                    left.len() as u64,
+                    right.as_ptr(),
+                    right.len() as u64,
+                );
+                assert_eq!(order, expected, "{left:?} and {right:?}");
+                assert_eq!(ctx.pending_error, 0);
+            }
+        }
+    }
+
+    /// The comparison through the borrowed pair of a box `AZVK_STR_STATIC`
+    /// (3.3): the length above the kind byte in `meta`, the address in
+    /// `payload`, as R3 reads them.
+    #[test]
+    fn string_comparison_reads_the_pair_of_a_box() {
+        let text = b"azro";
+        let string = boxed(kind::STR_STATIC, text.len() as u64, text.as_ptr() as u64);
+        let other = b"azrp";
+        let other_box = boxed(kind::STR_STATIC, other.len() as u64, other.as_ptr() as u64);
+        let mut ctx = thread();
+        // SAFETY: `ctx` is live and owned by this test; the two boxes point
+        // to bytes that stay valid for the calls.
+        unsafe {
+            let address = |value: &AzroValue| value.payload as *const u8;
+            let length = |value: &AzroValue| (value.meta >> 8) as usize;
+            assert_eq!(
+                azro_str_cmp_static(
+                    &mut *ctx,
+                    address(&string),
+                    length(&string) as u64,
+                    address(&other_box),
+                    length(&other_box) as u64
+                ),
+                -1
+            );
+            assert_eq!(
+                azro_str_cmp_static(
+                    &mut *ctx,
+                    address(&string),
+                    length(&string) as u64,
+                    address(&string),
+                    length(&string) as u64
+                ),
+                0
+            );
+            assert_eq!(ctx.pending_error, 0);
+        }
     }
 }

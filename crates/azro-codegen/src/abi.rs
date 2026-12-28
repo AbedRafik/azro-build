@@ -22,6 +22,11 @@ pub const R5_FLOOR_DIV_I64: &str = "azro_num_floor_div_i64";
 pub const R6_REM_I64: &str = "azro_num_rem_i64";
 /// R7, raise an error the lowering detects itself.
 pub const R7_RAISE: &str = "azro_err_raise";
+/// R17, the lexicographic comparison of two static strings by their borrowed
+/// pair of address and byte length: `-1`, 0 or 1 in an `i64`. It is numbered
+/// after the sixteen services the design of the ABI reserves (6.2 does not
+/// list it yet).
+pub const R17_STR_CMP_STATIC: &str = "azro_str_cmp_static";
 /// The LLVM intrinsic of the floor of a `double`, for `fmod` and
 /// `ffloor_div`: the modulo and the floor division of the interpreter floor
 /// the quotient (`a - b * floor(a / b)`, `floor(a / b)`).
@@ -56,7 +61,8 @@ pub const SLICE_SUBSET: &str = "int and bool constants and bindings, a float con
      IEEE semantics (nan differs from everything, itself included), the conversion float(x) of \
      an int or of a string literal, \
      the augmented assignments += -= *= /= %= on numbers, \
-     int and bool comparisons, \
+     int, bool and str comparisons (two str values by the lexicographic order of their UTF-8 \
+     bytes, a prefix less than its extension, through the comparison of two static strings), \
      truthiness of int and bool, not of a bool, calls and returns of static \
      int/float/bool/str/none functions, if, unless and the conditional expression, while, \
      until and repeat with break and continue (the branches and the loops lower as the \
@@ -179,8 +185,9 @@ mod tests {
     /// The sentence names every row the backend lowers: the ones of the first
     /// slices, the ones the native entry added (a `str` that crosses an
     /// edge or a boundary, the null value, `not`, the shifts, the three loop
-    /// forms) and the floats of slice R1d, so that a diagnostic which quotes
-    /// it does not understate what compiles.
+    /// forms), the floats of slice R1d and the comparison of two `str` values
+    /// of slice R1e, so that a diagnostic which quotes it does not understate
+    /// what compiles.
     #[test]
     fn the_subset_names_the_rows_the_backend_lowers() {
         for row in [
@@ -200,11 +207,23 @@ mod tests {
             "the comparisons < <= > >= == != of floats",
             "nan differs from everything, itself included",
             "the conversion float(x) of an int or of a string literal",
+            "int, bool and str comparisons (two str values by the lexicographic order of their UTF-8 bytes",
         ] {
             assert!(
                 SLICE_SUBSET.contains(row),
                 "the subset does not name {row:?}"
             );
         }
+    }
+
+    /// The names of the runtime services the lowering calls are the C names
+    /// of the module of the runtime: a renamed service fails to link.
+    #[test]
+    fn the_services_are_named_as_the_runtime_exports_them() {
+        assert_eq!(R3_PRINT_VALUE, "azro_io_print_value");
+        assert_eq!(R5_FLOOR_DIV_I64, "azro_num_floor_div_i64");
+        assert_eq!(R6_REM_I64, "azro_num_rem_i64");
+        assert_eq!(R7_RAISE, "azro_err_raise");
+        assert_eq!(R17_STR_CMP_STATIC, "azro_str_cmp_static");
     }
 }

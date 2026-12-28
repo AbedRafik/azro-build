@@ -1399,3 +1399,113 @@ fn power_function(exponent: i64) -> azro_ir::Module {
     m.ret(None);
     module("m", vec![f.finish(), m.finish()])
 }
+
+/// Slice R1e: a function `@f(a: str, b: str) -> bool` comparing its two
+/// parameters, each the box `AZVK_STR_STATIC` it received, after a block
+/// edge. The borrowed pair is read from each box: `extractvalue` of `meta`
+/// and of `payload`, `lshr` by 8 for the length, `inttoptr` for the address;
+/// one call of R17 with the context and the two pairs; `icmp` with 0; no
+/// status test, no error edge, no service but R17 and the raise of the
+/// depth bracket.
+#[test]
+fn the_str_comparisons_of_two_boxes_call_the_string_comparison_service() {
+    let _guard = lock();
+    for (row, predicate) in [
+        (BinaryOp::SEq, "eq"),
+        (BinaryOp::SNe, "ne"),
+        (BinaryOp::SLt, "slt"),
+        (BinaryOp::SLe, "sle"),
+        (BinaryOp::SGt, "sgt"),
+        (BinaryOp::SGe, "sge"),
+    ] {
+        let mut f = FnBuilder::new("f", &[("a", Type::Str), ("b", Type::Str)], Type::Bool);
+        let a = ValueId::new("a".to_owned());
+        let b = ValueId::new("b".to_owned());
+        f.jump("next", &[&a, &b]);
+        let next = f.block("next", &[("x", Type::Str), ("y", Type::Str)]);
+        let compared = f.binary(row, &next[0], &next[1]);
+        f.ret(Some(&compared));
+        let mut m = FnBuilder::new("module", &[], Type::None);
+        m.ret(None);
+        let text = text_of(&module("m", vec![f.finish(), m.finish()]));
+        rows_of(
+            &text,
+            &[
+                (
+                    "declare i64 @azro_str_cmp_static(ptr, ptr, i64, ptr, i64)",
+                    1,
+                ),
+                ("call i64 @azro_str_cmp_static(ptr %0, ptr ", 1),
+                (&format!(" = icmp {predicate} i64 "), 1),
+                (" = extractvalue i64 ", 4),
+                (" = lshr i64 ", 2),
+                (" = inttoptr i64 ", 2),
+                ("call i32 @azro_err_raise(ptr %0, i32 5)", 1),
+                ("call ", 2),
+            ],
+        );
+        assert!(
+            !text.contains("b_err"),
+            "the comparison raises nothing:\n{text}"
+        );
+    }
+}
+
+/// Slice R1e: two literals compared in the module body pass the constants
+/// of the module to R17 with their lengths: `@azro.str.<n>` and 2; the
+/// comparison is not folded, and the module body has no error block.
+#[test]
+fn two_literals_are_compared_through_r17_with_their_constants() {
+    let _guard = lock();
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let left = f.cstr("ab");
+    let right = f.cstr("cd");
+    let compared = f.binary(BinaryOp::SLt, &left, &right);
+    f.print_bool(&compared);
+    let text = text_of(&module("m", vec![f.finish()]));
+    rows_of(
+        &text,
+        &[
+            (
+                "call i64 @azro_str_cmp_static(ptr %0, ptr @azro.str.1, i64 2, ptr @azro.str.2, i64 2)",
+                1,
+            ),
+            (" = icmp slt i64 ", 1),
+        ],
+    );
+    assert!(
+        text.contains("store %azro.value { i64 3, i64 "),
+        "the bool of the comparison is boxed:\n{text}"
+    );
+}
+
+/// Slice R1e: a `str` parameter of a function compared with a literal reads
+/// the parameter's box and passes the constant of the literal; the
+/// comparison does not raise, so a function whose only service call is R17
+/// has no error block.
+#[test]
+fn a_box_and_a_literal_compare_without_an_error_block() {
+    let _guard = lock();
+    let mut f = FnBuilder::new("f", &[("s", Type::Str)], Type::Bool);
+    let s = ValueId::new("s".to_owned());
+    let lit = f.cstr("ab");
+    let compared = f.binary(BinaryOp::SEq, &s, &lit);
+    f.ret(Some(&compared));
+    let mut m = FnBuilder::new("module", &[], Type::None);
+    m.ret(None);
+    let text = text_of(&module("m", vec![f.finish(), m.finish()]));
+    rows_of(
+        &text,
+        &[
+            (" = icmp eq i64 ", 1),
+            (" = extractvalue i64 ", 2),
+            (" = lshr i64 ", 1),
+            (" = inttoptr i64 ", 1),
+        ],
+    );
+    assert!(
+        text.contains("call i64 @azro_str_cmp_static(ptr %0, ptr "),
+        "{text}"
+    );
+    assert!(!text.contains("b_err"), "{text}");
+}

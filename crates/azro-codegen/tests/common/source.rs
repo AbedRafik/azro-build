@@ -48,7 +48,7 @@ pub const ACCEPTED: &[&str] = &[
 ];
 
 /// The L1 cases the native entry compiles from source (slice R1d: the
-/// floats); [`dir_of`] reads them from `L1`.
+/// floats; slice R1e: the strings compared and printed); [`dir_of`] reads them from `L1`.
 pub const ACCEPTED_L1: &[&str] = &[
     "float_arithmetic",
     "float_div_by_zero",
@@ -56,6 +56,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     "float_int_comparisons",
     "float_literals",
     "float_nan_comparisons",
+    "string_comparisons",
+    "string_literals",
+    "syntax_string_escapes",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -75,6 +78,10 @@ pub const REFUSED: &[(&str, &str)] = &[
     ("syntax_lambda", ""),
     ("syntax_match_literal", "`match`"),
     ("syntax_nested_functions", "a nested function definition"),
+    (
+        "syntax_type_annotations",
+        "a type annotation other than `int`",
+    ),
 ];
 
 /// The directory of the corpus holding `case`: `L1` for a case of

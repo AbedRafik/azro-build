@@ -83,6 +83,50 @@ fn the_conversion_and_the_augmented_assignments_on_a_float_run_natively() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+/// Slice R1e: the comparisons of two `str` values run natively: two
+/// bindings, a literal against a binding, a prefix, the empty string, a value
+/// a branch chooses (a block parameter, its box), a returned value (its
+/// box) and two calls with a literal and a binding: `==`, `!=`, `<`, `<=`,
+/// `>` and `>=` follow the lexicographic order of the bytes.
+#[test]
+fn the_comparisons_of_two_str_values_run_natively() {
+    let output = native_source(
+        "a = \"abc\"\nb = \"abd\"\nc = \"ab\"\ne = \"\"\nd = \"ab\" if 1 == 1 else \"x\"\n\
+         ? a == \"abc\"\n? a == b\n? a != b\n? a < b\n? a <= \"abc\"\n? b > a\n? a >= b\n\
+         ? c < a\n? a > c\n? d == \"ab\"\n? e == \"\"\n? e < a\n\
+         ? a != \"abc\"\n? c <= \"ab\"\n",
+        "str_comparisons",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    assert_eq!(
+        stdout,
+        "true\nfalse\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// Slice R1e: a returned `str` (a box that crosses a function boundary) and
+/// a binding compare with a literal and with each other, inside a function
+/// and at the top level.
+#[test]
+fn a_returned_str_compares_natively() {
+    let output = native_source(
+        "fn pick(n)\n    if n\n        return \"zed\"\n    return \"abc\"\n? pick(0) == \"abc\"\n\
+         ? pick(1) > \"abc\"\n? pick(0) < pick(1)\n? pick(0) != pick(1)\n",
+        "str_returned",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    assert_eq!(
+        stdout,
+        "true\ntrue\ntrue\ntrue\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
 /// Compiles and runs `case`, then compares with its recording: the exact
 /// stdout; status 0 for a program that ends, and for a failing one status 1
 /// with the recorded error on stderr.
@@ -218,12 +262,21 @@ case!(
     float_nan_comparisons_compiles_from_source,
     "float_nan_comparisons"
 );
+case!(
+    string_comparisons_compiles_from_source,
+    "string_comparisons"
+);
+case!(string_literals_compiles_from_source, "string_literals");
+case!(
+    syntax_string_escapes_compiles_from_source,
+    "syntax_string_escapes"
+);
 
 /// The list of [`ACCEPTED`] is the complement of the refused cases.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 35);
-    assert_eq!(source::ACCEPTED_L1.len(), 6);
+    assert_eq!(source::ACCEPTED_L1.len(), 9);
 }
 
 macro_rules! refused {

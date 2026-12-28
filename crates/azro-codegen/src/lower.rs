@@ -25,6 +25,7 @@
 //! | `ifloor_div`, `imod` | R5 and R6; the status is tested before the result is read |
 //! | `ieq .. ige`, `beq bne`, `truthy` | `icmp` |
 //! | `feq fne flt fle fgt fge` | `fcmp oeq une olt ole ogt oge` on `double` |
+//! | `seq sne slt sle sgt sge` | R17 on the (address, byte length) of each `str`, then `icmp` with 0 |
 //! | `call @f` | `call azro_fn_...`, then `load i32 pending_error` and `icmp ne 0` |
 //! | `print %v` | the box stored to an entry-block slot, then R3, the status tested |
 //! | `raise C` | R7, then the error return |
@@ -77,6 +78,19 @@
 //! exponent is a constant of at least 0) is the wrapping power of the
 //! interpreter by squaring, a loop whose every product wraps; `ipow` to a
 //! `union(int, float)` needs a box and stays outside the slice.
+//!
+//! The comparison of two strings (slice R1e): `seq`, `sne`, `slt`, `sle`,
+//! `sgt` and `sge` call R17, `azro_str_cmp_static`, with the borrowed pair
+//! (address, byte length) of each operand (ABI 3.2): a literal holds it, and
+//! a `str` that crossed a block edge or a function boundary is read from its
+//! box `AZVK_STR_STATIC` (ABI 3.3), the length above the kind byte in `meta`
+//! and the address in `payload`. R17 returns the lexicographic order of the
+//! bytes, `-1`, 0 or 1 (the order of the code points of two valid UTF-8
+//! strings; a prefix is less than its extension), and the operation is that
+//! order compared with 0: `icmp eq`, `ne`, `slt`, `sle`, `sgt` or `sge`. The
+//! service never fails and the rows raise nothing: no error edge, no test
+//! after the call, no allocation. A comparison of two literals is not folded
+//! here: it runs like any other, which keeps the lowering one to one.
 
 use std::collections::{HashMap, HashSet};
 
@@ -204,6 +218,9 @@ struct Abi<'ctx> {
     floor_div: FunctionValue<'ctx>,
     rem: FunctionValue<'ctx>,
     raise: FunctionValue<'ctx>,
+    /// R17, the lexicographic comparison of two static strings, returning
+    /// the order as an `i64`.
+    str_cmp: FunctionValue<'ctx>,
     /// The intrinsic `llvm.floor.f64`, for `fmod` and `ffloor_div`.
     floor: FunctionValue<'ctx>,
     /// The intrinsic `llvm.pow.f64`, for `fpow`.
@@ -288,6 +305,17 @@ impl<'ctx> Abi<'ctx> {
             Self::fn_type(&void, &[ptr.into(), i32.into()], Some(i32.into())),
             None,
         );
+        // R17: `int64_t azro_str_cmp_static(azro_thread_t* ctx, const uint8_t* a,
+        // uint64_t a_len, const uint8_t* b, uint64_t b_len)`.
+        let str_cmp = module.add_function(
+            abi::R17_STR_CMP_STATIC,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), ptr.into(), i64.into()],
+                Some(i64.into()),
+            ),
+            None,
+        );
         let floor = module.add_function(
             abi::LLVM_FLOOR_F64,
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),
@@ -311,6 +339,7 @@ impl<'ctx> Abi<'ctx> {
             floor_div,
             rem,
             raise,
+            str_cmp,
             floor,
             pow,
         }
@@ -1544,6 +1573,26 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     (BinaryOp::FGe, Val::Float(l), Val::Float(r)) => {
                         self.float_compare(FloatPredicate::OGE, l, r, &name, position)?
                     }
+                    // Slice R1e: the six comparisons on two `str` operands are
+                    // the order R17 returns, compared with 0.
+                    (BinaryOp::SEq, l, r) => {
+                        self.string_compare(IntPredicate::EQ, l, r, &name, position)?
+                    }
+                    (BinaryOp::SNe, l, r) => {
+                        self.string_compare(IntPredicate::NE, l, r, &name, position)?
+                    }
+                    (BinaryOp::SLt, l, r) => {
+                        self.string_compare(IntPredicate::SLT, l, r, &name, position)?
+                    }
+                    (BinaryOp::SLe, l, r) => {
+                        self.string_compare(IntPredicate::SLE, l, r, &name, position)?
+                    }
+                    (BinaryOp::SGt, l, r) => {
+                        self.string_compare(IntPredicate::SGT, l, r, &name, position)?
+                    }
+                    (BinaryOp::SGe, l, r) => {
+                        self.string_compare(IntPredicate::SGE, l, r, &name, position)?
+                    }
                     // `ipow` to an int (V10: a constant exponent of at least
                     // 0): the wrapping power by squaring. The written type
                     // decides: a union needs a box and is refused below.
@@ -1830,6 +1879,99 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         remaining.add_incoming(&[(&halved, body)]);
         self.builder.position_at_end(exit);
         Ok(result.as_basic_value().into_int_value())
+    }
+
+    /// `seq sne slt sle sgt sge` on two `str` operands (slice R1e): R17 reads
+    /// the borrowed pair of each and returns the lexicographic order of their
+    /// UTF-8 bytes, `-1`, 0 or 1, as the interpreter compares two `str`
+    /// values (a prefix is less than its extension); the operation is that
+    /// order compared with 0. The service never fails and the rows raise
+    /// nothing: no error edge and no test after the call.
+    fn string_compare(
+        &mut self,
+        predicate: IntPredicate,
+        lhs: Val<'ctx>,
+        rhs: Val<'ctx>,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let (left, left_len) = self.str_parts(lhs, position)?;
+        let (right, right_len) = self.str_parts(rhs, position)?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.str_cmp,
+                &[
+                    self.ctx().into(),
+                    left.into(),
+                    left_len.into(),
+                    right.into(),
+                    right_len.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let order = match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(order)) => order,
+            _ => {
+                return Err(
+                    self.internal(position, "azro_str_cmp_static did not return its i64 order")
+                );
+            }
+        };
+        self.compare(predicate, order, self.abi.i64.const_zero(), name, position)
+    }
+
+    /// The borrowed pair of a `str` operand (ABI 3.2): the address of its
+    /// first byte and its byte length. A literal holds them; a `str` that
+    /// crossed a block edge or a function boundary is the box
+    /// `AZVK_STR_STATIC` (ABI 3.3), read here without a kind test: the
+    /// verifier gave the operand the type `str`, and only that box carries
+    /// it. The length is above the kind byte in `meta`, the address in
+    /// `payload`.
+    fn str_parts(
+        &self,
+        operand: Val<'ctx>,
+        position: &str,
+    ) -> Result<(PointerValue<'ctx>, IntValue<'ctx>), LoweringError> {
+        let build = |error: BuilderError| self.llvm(position, error);
+        let Val::Box(boxed) = operand else {
+            return match operand {
+                Val::Str { data, len } => Ok((data, len)),
+                _ => Err(self.internal(
+                    position,
+                    "an operand is not a str where the verifier admitted str",
+                )),
+            };
+        };
+        let meta = self
+            .builder
+            .build_extract_value(boxed, 0, "")
+            .map_err(build)?
+            .into_int_value();
+        let len = self
+            .builder
+            .build_right_shift(
+                meta,
+                self.abi.i64.const_int(abi::STR_STATIC_LEN_SHIFT, false),
+                false,
+                "",
+            )
+            .map_err(build)?;
+        let address = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(build)?
+            .into_int_value();
+        let data = self
+            .builder
+            .build_int_to_ptr(
+                address,
+                self.context.ptr_type(inkwell::AddressSpace::default()),
+                "",
+            )
+            .map_err(build)?;
+        Ok((data, len))
     }
 
     fn lower_terminator(

@@ -72,7 +72,7 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the
-/// floats) and the driver does not run yet: each waits for a hand-built
+/// floats; slice R1e: the strings compared and printed) and the driver does not run yet: each waits for a hand-built
 /// fixture.
 pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
     (
@@ -99,9 +99,26 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "float_nan_comparisons",
         "accepted from source by the native entry (slice R1d): `float(\"nan\")` folds to a constant and the comparisons follow IEEE; the driver waits for a hand-built fixture",
     ),
+    (
+        "string_comparisons",
+        "accepted from source by the native entry (slice R1e): the six comparisons of two `str` values are the order R17 returns; the driver waits for a hand-built fixture",
+    ),
+    (
+        "string_literals",
+        "accepted from source by the native entry (slice R1e): each line prints one literal through `const.str`, `box` and R3; the driver waits for a hand-built fixture",
+    ),
+    (
+        "syntax_string_escapes",
+        "accepted from source by the native entry (slice R1e): each line prints one literal with its escapes through `const.str`, `box` and R3; the driver waits for a hand-built fixture",
+    ),
 ];
 
-const STRINGS: &str = "string values outside one printed literal: `const.str` is lowered boxed and printed inside one expression; a str bound, returned, passed, looped on or printed through the `call @print` of the frontend is outside the slice";
+const STRINGS_BUILT: &str = "a string built or read at run time (a concatenation, a repetition, an interpolation, an index, a slice, a loop on the characters, a method): the runtime of this slice has no heap and creates no string; it waits for the managed heap (AZ-0066, AZ-0099)";
+const STRING_LEX_ERROR: &str =
+    "a lex error in an escape of a string literal: the lexer refuses the program before Typed IR";
+const STRING_BUILTINS: &str = "`ord(x)` and the interpolation: no service of the runtime computes `ord`, and the runtime has no heap for the string the interpolation builds";
+const ANNOTATIONS: &str =
+    "a type annotation other than `int` (`string`, `int?`): outside the slice";
 const CONVERSIONS: &str = "the conversions `int(..)`, `str(..)` and `type(..)` are outside the slice: no service of the runtime composes their result or their error (`float(x)` of an int or of a string literal translates, slice R1d)";
 const LISTS: &str = "a list literal and the operations on lists are outside the slice";
 const DICTS: &str = "dict literals and the operations on dicts are outside the slice";
@@ -183,7 +200,7 @@ const REFUSED_L0: &[(&str, &str)] = &[
         "syntax_pipeline",
         "`import`, a list literal, a lambda and the pipeline: function values and lists, outside the slice",
     ),
-    ("syntax_type_annotations", STRINGS),
+    ("syntax_type_annotations", ANNOTATIONS),
 ];
 
 /// The L1 cases the driver refuses, with the reason.
@@ -197,7 +214,7 @@ const REFUSED_L1: &[(&str, &str)] = &[
     ("for_list", LISTS),
     ("for_not_iterable", TYPE_ERROR),
     ("for_range", RANGE),
-    ("for_string", STRINGS),
+    ("for_string", STRINGS_BUILT),
     ("for_tuple", "tuples are outside the slice"),
     ("list_filter", LISTS),
     ("list_filter_predicate_error", LISTS),
@@ -232,29 +249,26 @@ const REFUSED_L1: &[(&str, &str)] = &[
     ("slice_list", LISTS),
     ("slice_operand_type_error", LISTS),
     ("slice_step_zero", LISTS),
-    ("slice_string", STRINGS),
+    ("slice_string", STRINGS_BUILT),
     ("string_add_type_error", TYPE_ERROR),
-    ("string_comparisons", STRINGS),
-    ("string_concat_repeat", STRINGS),
-    ("string_escape_above_range", STRINGS),
-    ("string_escape_forms", STRINGS),
-    ("string_escape_non_hex_digit", STRINGS),
-    ("string_escape_short_digits", STRINGS),
-    ("string_escape_surrogate", STRINGS),
-    ("string_index", STRINGS),
-    ("string_interpolation", STRINGS),
-    ("string_literals", STRINGS),
+    ("string_concat_repeat", STRINGS_BUILT),
+    ("string_escape_above_range", STRING_LEX_ERROR),
+    ("string_escape_forms", STRING_BUILTINS),
+    ("string_escape_non_hex_digit", STRING_LEX_ERROR),
+    ("string_escape_short_digits", STRING_LEX_ERROR),
+    ("string_escape_surrogate", STRING_LEX_ERROR),
+    ("string_index", STRINGS_BUILT),
+    ("string_interpolation", STRINGS_BUILT),
     ("syntax_destructure_dict", DICTS),
     ("syntax_destructure_list", LISTS),
     ("syntax_dict_attribute_access", DICTS),
     ("syntax_list_append", LISTS),
     ("syntax_multiline_brackets", LISTS),
-    ("syntax_multiline_string", STRINGS),
+    ("syntax_multiline_string", STRINGS_BUILT),
     ("syntax_raise_try_finally", RAISE_TRY),
     ("syntax_range_step", RANGE),
     ("syntax_rest_destructure", LISTS),
-    ("syntax_string_escapes", STRINGS),
-    ("syntax_string_methods", STRINGS),
+    ("syntax_string_methods", STRINGS_BUILT),
     ("syntax_type_and_conversion", CONVERSIONS),
     ("try_catch_runtime_error", RAISE_TRY),
     ("try_catch_uncaught_error", RAISE_TRY),
