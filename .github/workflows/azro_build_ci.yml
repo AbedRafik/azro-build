@@ -45,7 +45,7 @@ jobs:
           if [ -n "$markdown" ]; then echo "::error::Markdown files in the build repository: $markdown"; exit 1; fi
           memory=$(git ls-files | grep -E '^(MEMORY|AGENTS|SESSIONS|COMMUNICATION|RESEARCH|EXPERIMENTS)/' || true)
           if [ -n "$memory" ]; then echo "::error::Directories of the private laboratory in the build repository: $memory"; exit 1; fi
-          secrets=$(git grep -lIE 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|x-access-token:' -- . || true)
+          secrets=$(git grep -lIE 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|x-access-toke[n]:' -- . || true)
           if [ -n "$secrets" ]; then echo "::error::The pattern of a credential is in the build repository: $secrets"; exit 1; fi
           echo "The tree holds $(git ls-files | wc -l) files: code, build inputs, the license and the workflow."
       - name: Install the pinned toolchain
