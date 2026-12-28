@@ -166,10 +166,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "azro-syntax"
-version = "0.1.0"
-
-[[package]]
 name = "azro-verify-kernel"
 version = "0.1.0"
 
@@ -198,7 +194,6 @@ dependencies = [
  "azro-parser",
  "azro-pkg",
  "azro-runtime",
- "azro-syntax",
  "azro-verify-pipeline",
  "clap",
 ]
