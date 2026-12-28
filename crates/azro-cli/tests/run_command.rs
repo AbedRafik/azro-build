@@ -130,7 +130,11 @@ mod with_llvm {
                 stderr.contains("a `for` loop in the top level of the file, which is outside the subset the native compiler builds"),
                 "{stderr}"
             );
-            assert!(stderr.contains("  in for.az:1:1\n"), "{stderr}");
+            // The place names the path as it was given to the command.
+            assert!(
+                stderr.contains(&format!("  in {}:1:1\n", program.display())),
+                "{stderr}"
+            );
             assert_eq!(stderr.matches('→').count(), 1, "{stderr}");
             assert!(
                 stderr.ends_with("→ remove the construct, then rerun the command\n"),
