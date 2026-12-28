@@ -22,9 +22,13 @@ pub const R5_FLOOR_DIV_I64: &str = "azro_num_floor_div_i64";
 pub const R6_REM_I64: &str = "azro_num_rem_i64";
 /// R7, raise an error the lowering detects itself.
 pub const R7_RAISE: &str = "azro_err_raise";
-/// The LLVM intrinsic of the floor of a `double`, for `fmod`: the modulo of
-/// the interpreter floors the quotient (`a - b * floor(a / b)`).
+/// The LLVM intrinsic of the floor of a `double`, for `fmod` and
+/// `ffloor_div`: the modulo and the floor division of the interpreter floor
+/// the quotient (`a - b * floor(a / b)`, `floor(a / b)`).
 pub const LLVM_FLOOR_F64: &str = "llvm.floor.f64";
+/// The LLVM intrinsic of the power of two `double`s, for `fpow`: the `powf`
+/// of the interpreter. An intrinsic needs no service of the runtime.
+pub const LLVM_POW_F64: &str = "llvm.pow.f64";
 
 /// `AZ_OK` (6.1).
 pub const AZ_OK: i32 = 0;
@@ -38,14 +42,21 @@ pub const THREAD_MAX_CALL_DEPTH: u32 = 3;
 
 /// The subset this backend lowers, as a sentence for diagnostics.
 pub const SLICE_SUBSET: &str = "int and bool constants and bindings, a float constant as a double \
-     (boxed and printed, also passed to and returned by a function), boxing into a box, \
+     (boxed and printed, also passed to and returned by a function, and bound as a value), \
+     boxing into a box, \
      a str constant as its box, printed inside one expression or crossing a block edge or a \
      function boundary (a block parameter, a parameter, an argument or a returned value), \
      the null value as its box, print, wrapping int + - * & | ^ ~, the shifts << and >> of a \
      constant count in 0..=63, int // and % with their errors, the true division / (int / int \
      as a float, float / and float % with an int operand converted to a float) with its \
-     division by zero and modulo by zero errors, the augmented assignments += -= *= /= %= on \
-     numbers, int and bool comparisons, \
+     division by zero and modulo by zero errors, \
+     the float arithmetic + - * // ** with an int operand converted to a float (// floors its \
+     quotient; ** on two ints is an int for a constant exponent of at least 0 and a float for a \
+     negative one), the unary - of a float, the comparisons < <= > >= == != of floats with their \
+     IEEE semantics (nan differs from everything, itself included), the conversion float(x) of \
+     an int or of a string literal, \
+     the augmented assignments += -= *= /= %= on numbers, \
+     int and bool comparisons, \
      truthiness of int and bool, not of a bool, calls and returns of static \
      int/float/bool/str/none functions, if, unless and the conditional expression, while, \
      until and repeat with break and continue (the branches and the loops lower as the \
@@ -166,10 +177,10 @@ mod tests {
     }
 
     /// The sentence names every row the backend lowers: the ones of the first
-    /// slices and the ones the native entry added (a `str` that crosses an
+    /// slices, the ones the native entry added (a `str` that crosses an
     /// edge or a boundary, the null value, `not`, the shifts, the three loop
-    /// forms), so that a diagnostic which quotes it does not understate
-    /// what compiles.
+    /// forms) and the floats of slice R1d, so that a diagnostic which quotes
+    /// it does not understate what compiles.
     #[test]
     fn the_subset_names_the_rows_the_backend_lowers() {
         for row in [
@@ -184,6 +195,11 @@ mod tests {
             "until and repeat with break and continue",
             "the true division / (int / int as a float",
             "the augmented assignments += -= *= /= %= on numbers",
+            "the float arithmetic + - * // ** with an int operand converted to a float",
+            "the unary - of a float",
+            "the comparisons < <= > >= == != of floats",
+            "nan differs from everything, itself included",
+            "the conversion float(x) of an int or of a string literal",
         ] {
             assert!(
                 SLICE_SUBSET.contains(row),

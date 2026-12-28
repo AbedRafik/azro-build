@@ -19,8 +19,12 @@
 //! | every other function entry | the call-depth bracket of 5.2 on `ctx`, exited on both returns |
 //! | `iadd isub imul`, `band bor bxor` | `add sub mul`, `and or xor` on `i64`, no `nsw`, no `nuw` |
 //! | `ineg`, `bnot` | `sub i64 0, %a`, `xor i64 %a, -1` |
+//! | `fneg`, `fadd fsub fmul` | `fneg`, `fadd fsub fmul` on `double`, no fast-math flag |
+//! | `fpow` | the intrinsic `llvm.pow.f64` on two `double`s |
+//! | `ipow -> int` | the wrapping power by squaring: a loop of `mul` and `select` on `i64` |
 //! | `ifloor_div`, `imod` | R5 and R6; the status is tested before the result is read |
 //! | `ieq .. ige`, `beq bne`, `truthy` | `icmp` |
+//! | `feq fne flt fle fgt fge` | `fcmp oeq une olt ole ogt oge` on `double` |
 //! | `call @f` | `call azro_fn_...`, then `load i32 pending_error` and `icmp ne 0` |
 //! | `print %v` | the box stored to an entry-block slot, then R3, the status tested |
 //! | `raise C` | R7, then the error return |
@@ -60,8 +64,19 @@
 //! and raises the same code. `fmod` raises `AZ_ERR_MOD_BY_ZERO` the same way,
 //! then computes `a - b * floor(a / b)` with the intrinsic `llvm.floor.f64`,
 //! the modulo of the interpreter (never the IEEE `frem`, whose remainder is
-//! truncated). The other float arithmetic, the float comparisons and the
-//! truthiness of a float are outside the slice.
+//! truncated). The truthiness of a float is outside the slice.
+//!
+//! The floats of slice R1d: `fneg` is `fneg`; `fadd`, `fsub` and `fmul` are
+//! the `double` operations, no fast-math flag; `fpow` calls the intrinsic
+//! `llvm.pow.f64` (the `powf` of the interpreter, no service of the runtime);
+//! `ffloor_div` tests its divisor like `fdiv` (`b == 0.0` raises `division
+//! by zero`), divides and floors with `llvm.floor.f64`. The comparisons
+//! `feq fne flt fle fgt fge` are `fcmp oeq une olt ole ogt oge`: the ordered
+//! predicates, false on a NaN, and `une` for `!=`, true on a NaN, as the
+//! interpreter's `==` and `!=` on doubles are. `ipow` to an `int` (V10: the
+//! exponent is a constant of at least 0) is the wrapping power of the
+//! interpreter by squaring, a loop whose every product wraps; `ipow` to a
+//! `union(int, float)` needs a box and stays outside the slice.
 
 use std::collections::{HashMap, HashSet};
 
@@ -189,8 +204,10 @@ struct Abi<'ctx> {
     floor_div: FunctionValue<'ctx>,
     rem: FunctionValue<'ctx>,
     raise: FunctionValue<'ctx>,
-    /// The intrinsic `llvm.floor.f64`, for `fmod`.
+    /// The intrinsic `llvm.floor.f64`, for `fmod` and `ffloor_div`.
     floor: FunctionValue<'ctx>,
+    /// The intrinsic `llvm.pow.f64`, for `fpow`.
+    pow: FunctionValue<'ctx>,
 }
 
 impl<'ctx> Abi<'ctx> {
@@ -276,6 +293,11 @@ impl<'ctx> Abi<'ctx> {
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),
             None,
         );
+        let pow = module.add_function(
+            abi::LLVM_POW_F64,
+            Self::fn_type(&void, &[f64.into(), f64.into()], Some(f64.into())),
+            None,
+        );
         Self {
             i1,
             i8,
@@ -290,6 +312,7 @@ impl<'ctx> Abi<'ctx> {
             rem,
             raise,
             floor,
+            pow,
         }
     }
 
@@ -1316,6 +1339,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     let converted = self.to_float(int, &name, position)?;
                     define(self, Val::Float(converted))
                 }
+                // The unary `-` of a float (slice R1d): `fneg` flips the sign
+                // bit, as the interpreter's `-f` does.
+                (UnaryOp::FNeg, Val::Float(float)) => define(
+                    self,
+                    Val::Float(
+                        self.builder
+                            .build_float_neg(float, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                ),
                 (op, _) => {
                     return Err(unsupported(
                         position,
@@ -1422,16 +1455,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     }
                     // The division of two floats: `b == 0.0` raises.
                     (BinaryOp::FDiv, Val::Float(l), Val::Float(r)) => {
-                        let zero = self
-                            .builder
-                            .build_float_compare(
-                                FloatPredicate::OEQ,
-                                r,
-                                self.abi.f64.const_zero(),
-                                "",
-                            )
-                            .map_err(|error| self.llvm(position, error))?;
-                        self.branch_on_condition(zero, ErrorCode::DivByZero, position)?;
+                        self.float_division(r, ErrorCode::DivByZero, position)?;
                         Val::Float(
                             self.builder
                                 .build_float_div(l, r, &name)
@@ -1441,16 +1465,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     // The modulo of the interpreter: `a - b * floor(a / b)`,
                     // and `b == 0.0` raises `modulo by zero`.
                     (BinaryOp::FMod, Val::Float(l), Val::Float(r)) => {
-                        let zero = self
-                            .builder
-                            .build_float_compare(
-                                FloatPredicate::OEQ,
-                                r,
-                                self.abi.f64.const_zero(),
-                                "",
-                            )
-                            .map_err(|error| self.llvm(position, error))?;
-                        self.branch_on_condition(zero, ErrorCode::ModByZero, position)?;
+                        self.float_division(r, ErrorCode::ModByZero, position)?;
                         let quotient = self
                             .builder
                             .build_float_div(l, r, "")
@@ -1469,6 +1484,83 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                                 .build_float_sub(l, product, &name)
                                 .map_err(|error| self.llvm(position, error))?,
                         )
+                    }
+                    // Slice R1d: the float arithmetic on `double`s, no flag.
+                    (BinaryOp::FAdd, Val::Float(l), Val::Float(r)) => Val::Float(
+                        self.builder
+                            .build_float_add(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::FSub, Val::Float(l), Val::Float(r)) => Val::Float(
+                        self.builder
+                            .build_float_sub(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    (BinaryOp::FMul, Val::Float(l), Val::Float(r)) => Val::Float(
+                        self.builder
+                            .build_float_mul(l, r, &name)
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
+                    // The power of the interpreter, `a.powf(b)`: the intrinsic
+                    // `llvm.pow.f64`, never a service of the runtime.
+                    (BinaryOp::FPow, Val::Float(l), Val::Float(r)) => {
+                        let call = self
+                            .builder
+                            .build_call(self.abi.pow, &[l.into(), r.into()], &name)
+                            .map_err(|error| self.llvm(position, error))?;
+                        Val::Float(self.float_of_call(call, position)?)
+                    }
+                    // The floor division of the interpreter: `b == 0.0` raises
+                    // `division by zero`, then `floor(a / b)`.
+                    (BinaryOp::FFloorDiv, Val::Float(l), Val::Float(r)) => {
+                        self.float_division(r, ErrorCode::DivByZero, position)?;
+                        let quotient = self
+                            .builder
+                            .build_float_div(l, r, "")
+                            .map_err(|error| self.llvm(position, error))?;
+                        let call = self
+                            .builder
+                            .build_call(self.abi.floor, &[quotient.into()], &name)
+                            .map_err(|error| self.llvm(position, error))?;
+                        Val::Float(self.float_of_call(call, position)?)
+                    }
+                    // The IEEE comparisons: an ordered predicate is false on a
+                    // NaN; `!=` is `une`, true on a NaN (`!(a == b)`).
+                    (BinaryOp::FEq, Val::Float(l), Val::Float(r)) => {
+                        self.float_compare(FloatPredicate::OEQ, l, r, &name, position)?
+                    }
+                    (BinaryOp::FNe, Val::Float(l), Val::Float(r)) => {
+                        self.float_compare(FloatPredicate::UNE, l, r, &name, position)?
+                    }
+                    (BinaryOp::FLt, Val::Float(l), Val::Float(r)) => {
+                        self.float_compare(FloatPredicate::OLT, l, r, &name, position)?
+                    }
+                    (BinaryOp::FLe, Val::Float(l), Val::Float(r)) => {
+                        self.float_compare(FloatPredicate::OLE, l, r, &name, position)?
+                    }
+                    (BinaryOp::FGt, Val::Float(l), Val::Float(r)) => {
+                        self.float_compare(FloatPredicate::OGT, l, r, &name, position)?
+                    }
+                    (BinaryOp::FGe, Val::Float(l), Val::Float(r)) => {
+                        self.float_compare(FloatPredicate::OGE, l, r, &name, position)?
+                    }
+                    // `ipow` to an int (V10: a constant exponent of at least
+                    // 0): the wrapping power by squaring. The written type
+                    // decides: a union needs a box and is refused below.
+                    (BinaryOp::IPow, Val::Int(l), Val::Int(r))
+                        if instruction.ty.as_ref() == Some(&Type::Int) =>
+                    {
+                        let exponent = match r.get_sign_extended_constant() {
+                            Some(exponent) if exponent >= 0 => exponent,
+                            _ => {
+                                return Err(unsupported(
+                                    position,
+                                    format!("ipow on {} and {}", self.ty(lhs)?, self.ty(rhs)?),
+                                    "ipow to an int needs a constant exponent of at least 0 (V10)",
+                                ));
+                            }
+                        };
+                        Val::Int(self.integer_power(l, exponent, position)?)
                     }
                     // The shifts of the interpreter: wrapping to the left,
                     // arithmetic to the right. A count outside `0..=63`
@@ -1608,6 +1700,136 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 .build_int_compare(predicate, lhs, rhs, name)
                 .map_err(|error| self.llvm(position, error))?,
         ))
+    }
+
+    /// The test of a float divisor (`fdiv`, `ffloor_div`, `fmod`): `fcmp oeq`
+    /// with zero, which a negative zero satisfies and a NaN does not, as
+    /// `== 0.0` in the interpreter; a zero divisor takes an edge of its own
+    /// that raises `code` through R7 and makes the error return.
+    fn float_division(
+        &mut self,
+        divisor: FloatValue<'ctx>,
+        code: ErrorCode,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let zero = self
+            .builder
+            .build_float_compare(FloatPredicate::OEQ, divisor, self.abi.f64.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        self.branch_on_condition(zero, code, position)
+    }
+
+    /// `feq`, `fne`, `flt`, `fle`, `fgt` or `fge` on two `double`s: the
+    /// predicate is the ordered one the row names (slice R1d).
+    fn float_compare(
+        &mut self,
+        predicate: FloatPredicate,
+        lhs: FloatValue<'ctx>,
+        rhs: FloatValue<'ctx>,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        Ok(Val::Bool(
+            self.builder
+                .build_float_compare(predicate, lhs, rhs, name)
+                .map_err(|error| self.llvm(position, error))?,
+        ))
+    }
+
+    /// `ipow` to an `int`: the wrapping power of the interpreter
+    /// (`wrapping_pow_i64`), by squaring, every product wrapping. The
+    /// exponent is a constant of at least 0 (V10), so the loop ends: the
+    /// header holds the running result, the factor and the exponent that
+    /// remains; the body multiplies the result by the factor when the lowest
+    /// bit of the exponent is set, halves the exponent and squares the
+    /// factor. An exponent of 0 is 1 without a loop.
+    fn integer_power(
+        &mut self,
+        base: IntValue<'ctx>,
+        exponent: i64,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        let i64 = self.abi.i64;
+        let one = i64.const_int(1, false);
+        if exponent == 0 {
+            return Ok(one);
+        }
+        let from = self
+            .builder
+            .get_insert_block()
+            .expect("a block is being lowered");
+        // The names first: the closure below holds `self` shared.
+        let names = [
+            self.fresh_name("pow.head."),
+            self.fresh_name("pow.body."),
+            self.fresh_name("pow.exit."),
+            self.fresh_name("pow.result."),
+            self.fresh_name("pow.factor."),
+            self.fresh_name("pow.exponent."),
+        ];
+        let build = |error: BuilderError| self.llvm(position, error);
+        let head = self.context.append_basic_block(self.value, &names[0]);
+        let body = self.context.append_basic_block(self.value, &names[1]);
+        let exit = self.context.append_basic_block(self.value, &names[2]);
+        self.builder
+            .build_unconditional_branch(head)
+            .map_err(build)?;
+        self.builder.position_at_end(head);
+        let result = self.builder.build_phi(i64, &names[3]).map_err(build)?;
+        let factor = self.builder.build_phi(i64, &names[4]).map_err(build)?;
+        let remaining = self.builder.build_phi(i64, &names[5]).map_err(build)?;
+        result.add_incoming(&[(&one, from)]);
+        factor.add_incoming(&[(&base, from)]);
+        remaining.add_incoming(&[(&i64.const_int(exponent as u64, false), from)]);
+        let exponent_left = remaining.as_basic_value().into_int_value();
+        let more = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                exponent_left,
+                i64.const_zero(),
+                "pow.more",
+            )
+            .map_err(build)?;
+        self.builder
+            .build_conditional_branch(more, body, exit)
+            .map_err(build)?;
+        self.builder.position_at_end(body);
+        let current = result.as_basic_value().into_int_value();
+        let squared_base = factor.as_basic_value().into_int_value();
+        let lowest = self
+            .builder
+            .build_and(exponent_left, one, "pow.lowest")
+            .map_err(build)?;
+        let set = self
+            .builder
+            .build_int_compare(IntPredicate::NE, lowest, i64.const_zero(), "pow.set")
+            .map_err(build)?;
+        let product = self
+            .builder
+            .build_int_mul(current, squared_base, "pow.product")
+            .map_err(build)?;
+        let result_next = self
+            .builder
+            .build_select(set, product, current, "pow.result.next")
+            .map_err(build)?
+            .into_int_value();
+        let halved = self
+            .builder
+            .build_right_shift(exponent_left, one, false, "pow.halved")
+            .map_err(build)?;
+        let squared = self
+            .builder
+            .build_int_mul(squared_base, squared_base, "pow.squared")
+            .map_err(build)?;
+        self.builder
+            .build_unconditional_branch(head)
+            .map_err(build)?;
+        result.add_incoming(&[(&result_next, body)]);
+        factor.add_incoming(&[(&squared, body)]);
+        remaining.add_incoming(&[(&halved, body)]);
+        self.builder.position_at_end(exit);
+        Ok(result.as_basic_value().into_int_value())
     }
 
     fn lower_terminator(
