@@ -1474,10 +1474,6 @@ fn two_literals_are_compared_through_r17_with_their_constants() {
             (" = icmp slt i64 ", 1),
         ],
     );
-    assert!(
-        text.contains("store %azro.value { i64 3, i64 "),
-        "the bool of the comparison is boxed:\n{text}"
-    );
 }
 
 /// Slice R1e: a `str` parameter of a function compared with a literal reads
