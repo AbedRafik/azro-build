@@ -1437,7 +1437,7 @@ fn the_str_comparisons_of_two_boxes_call_the_string_comparison_service() {
                 ),
                 ("call i64 @azro_str_cmp_static(ptr %0, ptr ", 1),
                 (&format!(" = icmp {predicate} i64 "), 1),
-                (" = extractvalue i64 ", 4),
+                (" = extractvalue %azro.value ", 4),
                 (" = lshr i64 ", 2),
                 (" = inttoptr i64 ", 2),
                 ("call i32 @azro_err_raise(ptr %0, i32 5)", 1),
@@ -1462,6 +1462,7 @@ fn two_literals_are_compared_through_r17_with_their_constants() {
     let right = f.cstr("cd");
     let compared = f.binary(BinaryOp::SLt, &left, &right);
     f.print_bool(&compared);
+    f.ret(None);
     let text = text_of(&module("m", vec![f.finish()]));
     rows_of(
         &text,
@@ -1498,7 +1499,7 @@ fn a_box_and_a_literal_compare_without_an_error_block() {
         &text,
         &[
             (" = icmp eq i64 ", 1),
-            (" = extractvalue i64 ", 2),
+            (" = extractvalue %azro.value ", 2),
             (" = lshr i64 ", 1),
             (" = inttoptr i64 ", 1),
         ],
