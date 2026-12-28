@@ -1,26 +1,22 @@
-//! The commands `verify`, `check` and `run` of `azroc` on a verified file
-//! (decisions D0022, D0023 and D0026). Every test runs the binary. The
-//! verification gate comes first on both builds: a file it refuses is never
-//! executed. A file it admits goes to the native entry (slice R5): with the
-//! feature `llvm23-1` the native entry translates an ordinary file and runs
-//! it, and refuses a verified file, which is outside its subset; without the
-//! feature nothing runs (`LLVM_NOT_COMPILED_IN`).
+//! The commands `verify`, `check`, `run` and `build` of `azroc` on a verified
+//! file (decisions D0022, D0023 and D0026). Every test runs the binary. The
+//! verification gate comes first on every route: a file it refuses is never
+//! executed and never built. A file it admits goes to the native entry, which
+//! erases its proof evidence and translates it as its ordinary twin (slice
+//! R5): with the feature `llvm23-1` the program runs, and `build` produces
+//! its executable; without the feature nothing runs (`LLVM_NOT_COMPILED_IN`).
 
+// Of the texts of `common`, this target uses the refusal of the build
+// without LLVM only: a file the gate admits is refused by nothing else.
+#[allow(dead_code)]
 mod common;
 
-use common::{NEXT_STEP, outside};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Whether the binary runs programs: the feature `llvm23-1`.
 const NATIVE: bool = cfg!(feature = "llvm23-1");
-
-/// The construct of the refusal of a verified file by the native entry: it
-/// translates none (a verified file and a contract clause are outside its
-/// subset), at 1:1.
-const VERIFIED: &str =
-    "a verified file (a `@verify` directive), which the native entry does not translate";
 
 /// Runs `azroc` with `args`: whether it succeeded, its output, its error.
 fn azroc(args: &[&str]) -> (bool, String, String) {
@@ -165,24 +161,11 @@ fn run_admitted(file: &str, expected_output: &str) -> (bool, String, String) {
     (ok, out, err)
 }
 
-/// A verified file the gate admits: the native entry translates none, so
-/// `run` refuses it with the construct at 1:1 and nothing runs; without LLVM
-/// nothing runs either.
-fn run_refuses_a_verified_file(file: &str) {
-    let (ok, out, err) = azroc(&["run", file]);
-    assert!(!ok, "nothing runs: {out}{err}");
-    assert!(out.is_empty(), "{out}");
-    let expected = if NATIVE {
-        outside("the top level of the file", VERIFIED, file, 1, 1)
-    } else {
-        common::llvm()
-    };
-    assert!(err.starts_with(&expected), "{err}");
-    assert!(err.ends_with(NEXT_STEP), "{err}");
-}
+/// The recorded output of the example of the verification: `100`, `0`, `3`.
+const EXAMPLE_OUTPUT: &str = "100\n0\n3\n";
 
 #[test]
-fn run_hands_a_verified_file_the_gate_admits_and_its_ordinary_twin_to_the_native_entry() {
+fn run_runs_a_verified_file_the_gate_admits_as_its_ordinary_twin() {
     let dir = temp_dir("runs");
     let verified = example();
     let text = fs::read_to_string(&verified).expect("the example is read");
@@ -191,31 +174,22 @@ fn run_hands_a_verified_file_the_gate_admits_and_its_ordinary_twin_to_the_native
         "a verified file: {text}"
     );
 
-    // The example holds: its verification passes. The native entry translates
-    // no verified file: `run` refuses it, with the construct at 1:1, and
-    // nothing runs.
+    // The example holds: its verification passes. The native entry erases
+    // its proof evidence and translates it: the program runs and prints its
+    // lines.
     let (ok, out, _) = azroc(&["verify", &verified]);
     assert!(ok, "{out}");
     assert!(out.trim_end().ends_with("PASS"), "then PASS: {out}");
-    run_refuses_a_verified_file(&verified);
+    run_admitted(&verified, EXAMPLE_OUTPUT);
 
     // Without its directive and its clauses, the file is an ordinary file: the
-    // same program, translated by the native entry.
-    let plain: String = text
-        .lines()
-        .filter(|line| {
-            let line = line.trim_start();
-            !line.starts_with("@verify")
-                && !line.starts_with("requires ")
-                && !line.starts_with("ensures ")
-        })
-        .map(|line| format!("{line}\n"))
-        .collect();
+    // same program, with the same output.
+    let plain = plain_twin(&text);
     let ordinary = write(&dir, "ordinary.az", &plain);
     let (ok, out, _) = azroc(&["verify", &ordinary]);
     assert!(ok, "{out}");
     assert!(out.contains("no verification obligation"), "{out}");
-    run_admitted(&ordinary, "100\n0\n3\n");
+    run_admitted(&ordinary, EXAMPLE_OUTPUT);
 
     // An ordinary file that divides: the true division.
     let divide = write(&dir, "divide.az", ORDINARY);
@@ -224,6 +198,94 @@ fn run_hands_a_verified_file_the_gate_admits_and_its_ordinary_twin_to_the_native
     assert!(out.contains("OK"), "{out}");
     run_admitted(&divide, "3.5\n");
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The ordinary twin of a verified text: the lines of the directive and of
+/// the clauses removed, every other line kept.
+fn plain_twin(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("@verify")
+                && !line.starts_with("requires ")
+                && !line.starts_with("ensures ")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+#[cfg(feature = "llvm23-1")]
+mod native_build {
+    use super::*;
+
+    /// The text of the output stream, without the carriage returns of
+    /// Windows.
+    fn text(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).replace('\r', "")
+    }
+
+    /// `azroc build <file>` builds a verified file the gate admits through the
+    /// same route as `run`: the verification, the erasure, the translation.
+    /// The executable is the one of the ordinary twin of the file.
+    #[test]
+    fn build_of_a_verified_file_the_gate_admits_is_the_executable_of_its_twin() {
+        let dir = temp_dir("build-verified");
+        let source = fs::read_to_string(example()).expect("the example is read");
+        let file = write(&dir, "verified.az", &source);
+        let (ok, out, err) = azroc(&["build", &file]);
+        assert!(ok, "`build` exits 0: {out}{err}");
+        let program = dir.join("verified");
+        let outcome = Command::new(&program)
+            .output()
+            .unwrap_or_else(|error| panic!("{:?} runs: {error}", program));
+        assert_eq!(text(&outcome.stdout), EXAMPLE_OUTPUT, "{outcome:?}");
+        assert!(outcome.status.success(), "{outcome:?}");
+
+        // The ordinary twin: the same executable.
+        let twin = write(&dir, "ordinary.az", &plain_twin(&source));
+        let (ok, out, err) = azroc(&["build", &twin]);
+        assert!(ok, "`build` exits 0: {out}{err}");
+        let program = dir.join("ordinary");
+        let outcome = Command::new(&program)
+            .output()
+            .unwrap_or_else(|error| panic!("{:?} runs: {error}", program));
+        assert_eq!(text(&outcome.stdout), EXAMPLE_OUTPUT, "{outcome:?}");
+        assert!(outcome.status.success(), "{outcome:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A verified file the gate refuses blocks the artifact of `build`: the
+    /// command fails, nothing is written, whatever the obligation that fails.
+    #[test]
+    fn build_of_a_verified_file_the_gate_refuses_writes_no_artifact() {
+        let dir = temp_dir("build-refused");
+        for (name, body) in [("false", FALSE), ("unknown", UNKNOWN), ("outside", OUTSIDE)] {
+            let file = write(&dir, &format!("{name}.az"), &format!("{DIRECTIVE}{body}"));
+            let (ok, out, err) = azroc(&["build", &file]);
+            assert!(!ok, "`build` of {name} exits 1: {out}{err}");
+            assert!(out.is_empty(), "nothing is built: {out}");
+            assert!(
+                err.contains("a verified file the verification refuses"),
+                "the refusal names the verification: {err}"
+            );
+            assert!(
+                !dir.join(name).exists(),
+                "no executable is written for {name}"
+            );
+        }
+        // The directive and the clauses removed, the third file is an
+        // ordinary file the native entry builds: the `while` loop was
+        // outside the verified fragment only.
+        let plain = write(
+            &dir,
+            "plain.az",
+            &plain_twin(&format!("{DIRECTIVE}{OUTSIDE}")),
+        );
+        let (ok, out, err) = azroc(&["build", &plain]);
+        assert!(ok, "`build` of the plain file exits 0: {out}{err}");
+        assert!(dir.join("plain").exists(), "the executable is written");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -413,8 +475,9 @@ fn an_unsafe_contract_alone_makes_the_file_a_verified_file() {
     let (ok, out, _) = azroc(&["verify", &file]);
     assert!(ok, "{out}");
     assert!(out.trim_end().ends_with("PASS"), "then PASS: {out}");
-    // A verified file: the native entry translates none, `run` refuses it.
-    run_refuses_a_verified_file(&file);
+    // A verified file the gate admits: its clause is erased with the
+    // directive of no file, and the program runs.
+    run_admitted(&file, "1\n");
     let (ok, out, _) = azroc(&["check", &file]);
     assert!(ok, "{out}");
     assert!(out.contains("OK"), "{out}");
