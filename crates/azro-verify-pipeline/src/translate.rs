@@ -126,8 +126,43 @@
 //!   of two strings with `+` or `+=` is outside the subset and is refused by
 //!   name.
 //! - The float arithmetic other than `/` and `%` (`+`, `-`, `*`, `**`), the
-//!   comparisons of floats and the unary `-` of a float stay outside the
-//!   subset: a refusal names the operator and the `float`.
+//!   comparisons of floats and the unary `-` of a float stayed outside the
+//!   subset until slice R1d, whose rules follow.
+//!
+//! Slice R1d (the floats through the native entry) adds the rules below; the
+//! recorded cases of the corpus decide every value.
+//!
+//! - A float literal is a value of the native entry: a `const.float` bound,
+//!   returned, passed or chosen by a branch, as an `int` literal is. The
+//!   unary `-` of a float literal is folded to its `const.float`, as the one
+//!   of an `int` literal is; the unary `-` of a float value is `fneg`.
+//! - `+`, `-`, `*`, `//` and `**` on two `int` operands are the integer
+//!   operations (`ifloor_div` included); on a pair with a `float` operand
+//!   each `int` operand becomes a `float` through `i2f` and the operation is
+//!   `fadd`, `fsub`, `fmul`, `ffloor_div` or `fpow`. `ffloor_div` is the floor
+//!   of the quotient, `(a / b).floor()`, and raises `division by zero` on a
+//!   zero divisor like `fdiv`; `fpow` is the `powf` of the interpreter.
+//! - `**` on two `int` operands follows the interpreter: a negative exponent
+//!   gives a `float` (`fpow` on the converted operands); otherwise the result
+//!   is an `int`, the wrapping power `wrapping_pow_i64`, which the verifier
+//!   admits as `ipow -> int` only for a constant exponent of at least 0 (V10).
+//!   So `a ** 10` is `ipow -> int`, `2 ** 10` and `2 ** 3 ** 2` fold to their
+//!   `const.int`, and two ints whose exponent is not a constant are refused
+//!   by name: their result is an `int` or a `float` at run time, a box.
+//! - `<`, `<=`, `>`, `>=`, `==` and `!=` on two `float` operands, or a
+//!   `float` and an `int` (converted), are `flt`, `fle`, `fgt`, `fge`, `feq`
+//!   and `fne`: the IEEE comparisons, where `nan` differs from everything,
+//!   itself included.
+//! - `float(x)` is the conversion of the interpreter: of an `int` value its
+//!   `i2f`, of a `float` the value itself, of a string literal the `const.float`
+//!   of the number the literal names (parsed as the interpreter does, `nan`
+//!   and `inf` included); a literal that names no number, a call without an
+//!   argument or with several, and the conversion of any other value are
+//!   refused by name. `int(x)`, `str(x)` and `type(x)` stay outside the
+//!   subset: no service of the runtime composes their result or their error.
+//! - The truthiness of a `float` (a condition, `not`) and the bitwise
+//!   operators on a `float` stay outside the subset: a refusal names the
+//!   `float`.
 //!
 //! The literal `none` written as the value printed by `?`, and the value of
 //! `print(...)`, stay refused: the native entry has no source construct for
@@ -177,6 +212,29 @@ fn raises(op: &Op) -> bool {
 /// Names the concatenation of two strings with `+`, which the native entry
 /// refuses by name (slice R1c).
 const STR_CONCATENATION: &str = "a concatenation of strings with the operator `+`";
+
+/// The conversion of the interpreter the native entry translates (slice
+/// R1d): `float(x)` of an `int` value or of a string literal.
+const FLOAT_CONVERSION: &str = "float";
+
+/// The power of an `int` base by a constant exponent of at least 0, as the
+/// interpreter computes it (`wrapping_pow_i64`): by squaring, every product
+/// wrapping. The lowering of `ipow` emits the same loop.
+fn wrapping_pow(base: i64, exponent: u64) -> i64 {
+    let mut exponent = exponent;
+    let mut factor = base;
+    let mut result = 1i64;
+    while exponent != 0 {
+        if exponent & 1 == 1 {
+            result = result.wrapping_mul(factor);
+        }
+        exponent >>= 1;
+        if exponent != 0 {
+            factor = factor.wrapping_mul(factor);
+        }
+    }
+    result
+}
 
 /// The constant of a literal the print service accepts and the fragment
 /// does not: a `float`, a `bool`, a `str` and the null value. An integer
@@ -862,6 +920,7 @@ fn value_type(op: &Op) -> Type {
             | BinaryOp::FAdd
             | BinaryOp::FSub
             | BinaryOp::FMul
+            | BinaryOp::FPow
             | BinaryOp::FDiv
             | BinaryOp::FFloorDiv
             | BinaryOp::FMod => Type::Float,
@@ -926,6 +985,10 @@ struct Builder<'a> {
     loops: Vec<Loop>,
     /// Whether a `return` gave a value whose type is open.
     returned_unknown: bool,
+    /// The value of every `const.int` of the function, by value: the
+    /// native entry decides the result type of `**` on two ints from the
+    /// constant exponent (slice R1d).
+    constants: HashMap<ValueId, i64>,
 }
 
 impl<'a> Builder<'a> {
@@ -975,6 +1038,7 @@ impl<'a> Builder<'a> {
             unknown: HashSet::new(),
             loops: Vec::new(),
             returned_unknown: false,
+            constants: HashMap::new(),
         }
     }
 
@@ -1486,6 +1550,9 @@ impl<'a> Builder<'a> {
     fn compute(&mut self, prefix: &str, op: Op, span: Span) -> ValueId {
         let value = self.fresh_value(prefix);
         self.types.insert(value.clone(), value_type(&op));
+        if let Op::ConstInt(number) = op {
+            self.constants.insert(value.clone(), number);
+        }
         self.emit(Some(value.clone()), None, op, span);
         value
     }
@@ -2009,8 +2076,9 @@ impl<'a> Builder<'a> {
         Ok(value)
     }
 
-    /// An operand of `/` or `%` on floats: an `int` becomes one with `i2f`
-    /// (the conversion `as f64` of the interpreter), a `float` stays.
+    /// An operand of an arithmetic operation or a comparison on floats: an
+    /// `int` becomes one with `i2f` (the conversion `as f64` of the
+    /// interpreter), a `float` stays.
     fn as_float(&mut self, operand: &ValueId, span: Span) -> Result<ValueId, Outside> {
         match self.type_of(operand) {
             Type::Float => Ok(operand.clone()),
@@ -2032,6 +2100,100 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `a ** b` on two `int` operands (slice R1d), as the interpreter decides
+    /// it: a negative exponent gives the `float` `powf(a, b)`; otherwise the
+    /// result is the wrapping power, an `int`. The verifier admits
+    /// `ipow -> int` only for a constant exponent of at least 0 (V10), so two
+    /// constants fold to their `const.int` and an exponent that is not a
+    /// constant is refused by name.
+    fn int_power(&mut self, lhs: ValueId, rhs: ValueId, span: Span) -> Result<ValueId, Outside> {
+        let base = self.constants.get(&lhs).copied();
+        let exponent = self.constants.get(&rhs).copied();
+        match (base, exponent) {
+            (Some(base), Some(exponent)) if exponent >= 0 => {
+                Ok(self.compute("k", Op::ConstInt(wrapping_pow(base, exponent as u64)), span))
+            }
+            (_, Some(exponent)) if exponent < 0 => {
+                let lhs = self.as_float(&lhs, span)?;
+                let rhs = self.as_float(&rhs, span)?;
+                Ok(self.compute(
+                    "t",
+                    Op::Binary {
+                        op: BinaryOp::FPow,
+                        lhs,
+                        rhs,
+                    },
+                    span,
+                ))
+            }
+            (_, Some(_)) => Ok(self.compute_typed(
+                "t",
+                Op::Binary {
+                    op: BinaryOp::IPow,
+                    lhs,
+                    rhs,
+                },
+                Type::Int,
+                span,
+            )),
+            _ => Err(Outside::new(
+                "the operator `**` on two ints whose exponent is not a constant: its result is an `int` or a `float`",
+                span,
+            )),
+        }
+    }
+
+    /// `float(x)`, the conversion of the interpreter (slice R1d): of a string
+    /// literal the `const.float` of the number it names, parsed as the
+    /// interpreter parses it; of an `int` value its `i2f`; of a `float` the
+    /// value itself. Anything else is refused by name.
+    fn float_conversion(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let [arg] = args else {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{FLOAT_CONVERSION}` with {} arguments, where the conversion takes one",
+                    args.len()
+                ),
+                span,
+            ));
+        };
+        if let ExprKind::Str(text) = &arg.node {
+            return match text.trim().parse::<f64>() {
+                Ok(value) => Ok(self.compute("k", Op::ConstFloat(value), span)),
+                Err(_) => Err(Outside::new(
+                    &format!(
+                        "the conversion by `{FLOAT_CONVERSION}` of the string {text:?}, which names no number"
+                    ),
+                    span,
+                )),
+            };
+        }
+        let value = self.expr(arg, script)?;
+        match self.type_of(&value) {
+            Type::Float => Ok(value),
+            Type::Int => Ok(self.compute(
+                "t",
+                Op::Unary {
+                    op: IrUnaryOp::I2F,
+                    operand: value,
+                },
+                span,
+            )),
+            ty => Err(Outside::new(
+                &format!(
+                    "the conversion by `{FLOAT_CONVERSION}` of {}",
+                    describe_type(&ty)
+                ),
+                span,
+            )),
+        }
+    }
+
     fn binary(
         &mut self,
         op: BinOp,
@@ -2040,10 +2202,12 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Result<ValueId, Outside> {
         let op_ast = op;
-        // The native entry (slice R1c): `/` is the true division and `%` on
-        // floats is the modulo of the interpreter. Two ints divide through
-        // `itrue_div`; otherwise each operand becomes a `float`. A value whose
-        // type is open waits for the settled pass, like the integer operators.
+        // The native entry (slices R1c and R1d): `/` is the true division and
+        // a float operand makes the arithmetic and the comparisons operations
+        // on floats. Two ints divide through `itrue_div` and take their power
+        // through `int_power`; otherwise each operand becomes a `float`. A
+        // value whose type is open waits for the settled pass, like the
+        // integer operators.
         if self.executable() && !self.unknown.contains(&lhs) && !self.unknown.contains(&rhs) {
             let lty = self.type_of(&lhs);
             let rty = self.type_of(&rhs);
@@ -2051,27 +2215,44 @@ impl<'a> Builder<'a> {
             if matches!(op, BinOp::Add) && lty == Type::Str && rty == Type::Str {
                 return Err(Outside::new(STR_CONCATENATION, span));
             }
-            let on_floats = matches!(op, BinOp::Div | BinOp::Mod)
-                && numeric(&lty)
-                && numeric(&rty)
-                && !(matches!(op, BinOp::Mod) && lty == Type::Int && rty == Type::Int);
-            if on_floats {
-                let both_ints = lty == Type::Int && rty == Type::Int;
-                let (lhs, rhs) = if both_ints {
-                    (lhs, rhs)
-                } else {
-                    (self.as_float(&lhs, span)?, self.as_float(&rhs, span)?)
-                };
-                let ir_op = match (op, both_ints) {
-                    (BinOp::Div, true) => BinaryOp::ITrueDiv,
-                    (BinOp::Div, false) => BinaryOp::FDiv,
-                    (_, false) => BinaryOp::FMod,
-                    (_, true) => unreachable!("the modulo of two ints is `imod`"),
-                };
+            if matches!(op, BinOp::Pow) && lty == Type::Int && rty == Type::Int {
+                return self.int_power(lhs, rhs, span);
+            }
+            let float_op = match op {
+                BinOp::Add => Some(BinaryOp::FAdd),
+                BinOp::Sub => Some(BinaryOp::FSub),
+                BinOp::Mul => Some(BinaryOp::FMul),
+                BinOp::Div => Some(BinaryOp::FDiv),
+                BinOp::FloorDiv => Some(BinaryOp::FFloorDiv),
+                BinOp::Mod => Some(BinaryOp::FMod),
+                BinOp::Pow => Some(BinaryOp::FPow),
+                BinOp::Eq => Some(BinaryOp::FEq),
+                BinOp::Ne => Some(BinaryOp::FNe),
+                BinOp::Lt => Some(BinaryOp::FLt),
+                BinOp::Le => Some(BinaryOp::FLe),
+                BinOp::Gt => Some(BinaryOp::FGt),
+                BinOp::Ge => Some(BinaryOp::FGe),
+                _ => None,
+            };
+            let both_ints = lty == Type::Int && rty == Type::Int;
+            if let Some(ir_op) = float_op.filter(|_| numeric(&lty) && numeric(&rty) && !both_ints) {
+                let lhs = self.as_float(&lhs, span)?;
+                let rhs = self.as_float(&rhs, span)?;
                 return Ok(self.compute(
                     "t",
                     Op::Binary {
                         op: ir_op,
+                        lhs,
+                        rhs,
+                    },
+                    span,
+                ));
+            }
+            if matches!(op, BinOp::Div) && both_ints {
+                return Ok(self.compute(
+                    "t",
+                    Op::Binary {
+                        op: BinaryOp::ITrueDiv,
                         lhs,
                         rhs,
                     },
@@ -2138,6 +2319,11 @@ impl<'a> Builder<'a> {
             }
             self.print(expr, args, script)?;
             return Ok(self.compute("k", Op::ConstNone, expr.span));
+        }
+        // `float(x)` is the conversion of the interpreter when no function of
+        // the file is named `float` (slice R1d).
+        if self.executable() && name == FLOAT_CONVERSION && !self.is_function_of_file(name) {
+            return self.float_conversion(args, expr.span, script);
         }
         // A function of another file, or no function at all, stays in the
         // model as a call to an unknown callee: the analysis answers UNKNOWN.
@@ -2249,6 +2435,11 @@ impl<'a> Builder<'a> {
         let span = expr.span;
         match &expr.node {
             ExprKind::Int(value) => Ok(self.compute("k", Op::ConstInt(*value), span)),
+            // A float literal is a value of the native entry (slice R1d), as
+            // an int literal is; the verification keeps to its fragment.
+            ExprKind::Float(value) if self.executable() => {
+                Ok(self.compute("k", Op::ConstFloat(*value), span))
+            }
             ExprKind::Bool(value) if self.executable() => {
                 Ok(self.compute("k", Op::ConstBool(*value), span))
             }
@@ -2308,23 +2499,24 @@ impl<'a> Builder<'a> {
                 op: UnaryOp::Neg,
                 operand,
             } => {
-                // The negation of a literal is a literal, when it fits.
-                let literal = match operand.node {
-                    ExprKind::Int(value) => value.checked_neg(),
+                // The negation of a literal is a literal, when it fits: an
+                // int of the fragment, a float of the native entry.
+                let literal = match (&operand.node, self.executable()) {
+                    (ExprKind::Int(value), _) => value.checked_neg().map(Op::ConstInt),
+                    (ExprKind::Float(value), true) => Some(Op::ConstFloat(-*value)),
                     _ => None,
                 };
-                if let Some(value) = literal {
-                    return Ok(self.compute("k", Op::ConstInt(value), span));
+                if let Some(literal) = literal {
+                    return Ok(self.compute("k", literal, span));
                 }
                 let operand = self.expr(operand, script)?;
-                Ok(self.compute(
-                    "t",
-                    Op::Unary {
-                        op: IrUnaryOp::INeg,
-                        operand,
-                    },
-                    span,
-                ))
+                // The unary `-` of a float value is `fneg` (slice R1d).
+                let op = if self.executable() && self.type_of(&operand) == Type::Float {
+                    IrUnaryOp::FNeg
+                } else {
+                    IrUnaryOp::INeg
+                };
+                Ok(self.compute("t", Op::Unary { op, operand }, span))
             }
             ExprKind::BinOp { left, op, right }
                 if self.executable() && matches!(op, BinOp::And | BinOp::Or) =>
