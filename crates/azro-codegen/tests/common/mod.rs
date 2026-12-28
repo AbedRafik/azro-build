@@ -4,10 +4,10 @@
 //!
 //! Shared by the tests of `azro-codegen` in both configurations: without
 //! LLVM every fixture must pass the structural verifier; with the
-//! `llvm23-1` feature each one lowers, compiles, links and must print what
-//! the interpreter printed (the `.out` and `.status` files of AZ-0013, or
-//! the output recorded by [`recorded_case`] for a fixture without a file in
-//! the corpus).
+//! `llvm23-1` feature each one lowers, compiles, links and must reproduce
+//! the recorded run of the program (the `.out` and `.status` files of
+//! AZ-0013, or the recording of [`recorded_case`] for a fixture without a
+//! file in the corpus).
 //!
 //! What the fixtures assume of the frontend, for the subset only: a binding
 //! defined on every path is one SSA value per version (T16, no slot); a
@@ -405,11 +405,11 @@ impl FnBuilder {
 }
 
 /// The fixtures: one module per corpus case of the subset, in corpus order,
-/// plus `print_value_kinds`, `slice_str_literal`, `stack_overflow`,
-/// `while_break_continue` and `while_loop`, which have no corpus case (the
-/// program and the output of the interpreter of the first two are recorded
-/// by [`recorded_case`]; the expectation of `stack_overflow` is the
-/// interpreter's OBSERVED X18 of RUNTIME_ABI 10.3 and RET-6).
+/// plus `print_value_kinds`, `slice_str_literal`, `float_modulo` and
+/// `stack_overflow`, which have no corpus case (the program and the recorded
+/// output of the first three are held by [`recorded_case`]; the expectation
+/// of `stack_overflow` is the recorded error RET-6 of RUNTIME_ABI 10.3, X18,
+/// [`STACK_OVERFLOW_ERROR`]).
 pub fn fixtures() -> Vec<(&'static str, Module)> {
     vec![
         ("bindings_assign", bindings_assign()),
@@ -1140,9 +1140,9 @@ pub struct Case {
 }
 
 /// A fixture whose case is not a file of the corpus (the corpus belongs to
-/// `azro-cli`): the program the fixture stands for and what the interpreter
-/// printed on it, so that the differential tests compare the compiled program
-/// with the interpreter as they do for a corpus case.
+/// `azro-cli`): the program the fixture stands for and its recorded standard
+/// output, so that the differential tests compare the compiled program with
+/// a recorded run as they do for a corpus case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedCase {
     /// The program, as `<name>.az` would hold it.
@@ -1195,6 +1195,33 @@ pub fn recorded_case(name: &str) -> Option<RecordedCase> {
             stdout: b"3.0\n1.0\n3.0\n",
         }),
         _ => None,
+    }
+}
+
+/// The recorded result of `fn r(n) { r(n + 1) }; r(0)` (SEMANTICS_SLICE0
+/// RET-6; RUNTIME_ABI 10.3, X18): no corpus case exists. The runtime prints
+/// it after `error: ` with the default maximum call depth (`azro-runtime`,
+/// code 5).
+pub const STACK_OVERFLOW_ERROR: &str = "stack overflow: max depth 1000";
+
+/// The complete text of the error a `.status` file records, as the runtime
+/// prints it after `error: ` (R8): the corpus keeps the kind of the
+/// diagnostic for two of the four arithmetic errors (`arithmetic error:
+/// division by zero`, `arithmetic error: modulo by zero`) and leaves it out
+/// for the two others (`integer division overflow`, `integer modulo
+/// overflow`), while the runtime prints `arithmetic error: ` before the
+/// message of its four arithmetic codes (6.1). The stack overflow is the
+/// recorded [`STACK_OVERFLOW_ERROR`]. A recorded text this function does not
+/// know fails the test that meets it: its expectation is added here, never
+/// guessed.
+pub fn runtime_error_text(recorded: &str) -> &'static str {
+    match recorded {
+        "arithmetic error: division by zero" => "arithmetic error: division by zero",
+        "integer division overflow" => "arithmetic error: integer division overflow",
+        "arithmetic error: modulo by zero" => "arithmetic error: modulo by zero",
+        "integer modulo overflow" => "arithmetic error: integer modulo overflow",
+        STACK_OVERFLOW_ERROR => STACK_OVERFLOW_ERROR,
+        other => panic!("no complete error text is recorded for {other:?}"),
     }
 }
 
