@@ -1,10 +1,12 @@
 //! The differential comparison of the first slice (`llvm23-1`): each fixture
 //! lowers, compiles with the default LLVM pipeline, links with the runtime
-//! static library and runs; its stdout and its error are compared with the
-//! interpreter's recorded behaviour on the same program (the `.out` and
-//! `.status` files of the corpus, which `azro-cli`'s `compat_corpus.rs`
-//! checks against the live `azroc run`), and, for a failing program, with
-//! the live interpreter's error text raised in this process.
+//! static library and runs; its stdout, its exit status and its error are
+//! compared with the recorded run of the same program: the `.out` and
+//! `.status` files of the corpus, or the recording of [`common::recorded_case`]
+//! for a fixture without a file in the corpus. A failing program prints on
+//! stderr the complete text of its error after `error: `, as the runtime
+//! composes it ([`common::runtime_error_text`]); the `.status` file leaves
+//! the kind of the diagnostic out for some errors.
 //!
 //! Artifacts stay under `<profile dir>/azro-slice0/<case>/` (`<case>.o`,
 //! `<case>.before.ll`, `<case>.after.ll`, `program`) so that the run on the
@@ -18,12 +20,10 @@ use std::path::PathBuf;
 
 use azro_codegen::link::{self, locate_runtime_staticlib};
 use azro_codegen::{CompileOptions, Optimization, compile_slice};
-use azro_interpreter::ProgramError;
-use common::{Expectation, PROGRAM_LIMIT_SECONDS, fixtures, read_case, run_program};
-
-/// The interpreter's recorded result of `fn r(n) { r(n + 1) }; r(0)`
-/// (SEMANTICS_SLICE0 RET-6; RUNTIME_ABI 10.3, X18): no corpus case exists.
-const STACK_OVERFLOW_ERROR: &str = "stack overflow: max depth 1000";
+use common::{
+    Expectation, PROGRAM_LIMIT_SECONDS, STACK_OVERFLOW_ERROR, fixtures, read_case, recorded_case,
+    run_program, runtime_error_text,
+};
 
 /// `<profile dir>/azro-slice0`: four levels above the test executable.
 fn artifacts_dir() -> PathBuf {
@@ -34,33 +34,8 @@ fn artifacts_dir() -> PathBuf {
         .join("azro-slice0")
 }
 
-/// The stack of the thread the live interpreter runs on: the 64 MiB that
-/// `azroc run` gives the interpreter thread (RET-8). A libtest thread has
-/// 2 MiB by default, and at recursion depth 200 the interpreter overflows
-/// 8 MiB and succeeds on 16 MiB, so `fn_recursion_depth_200` aborted the
-/// test thread while the same program passes through `azroc run`.
-const INTERPRETER_STACK_BYTES: usize = 64 * 1024 * 1024;
-
-/// The live interpreter's error on `source`: the text `azroc run` prints
-/// after `error:`, or `None` when the program succeeds. The interpreter runs
-/// on a thread of the stack the CLI gives it; only the error text leaves the
-/// thread.
-fn interpreter_error(source: &str) -> Option<String> {
-    let source = source.to_owned();
-    std::thread::Builder::new()
-        .stack_size(INTERPRETER_STACK_BYTES)
-        .spawn(move || match azro_interpreter::run(&source) {
-            Err(ProgramError::Runtime(error)) => Some(error.to_string()),
-            Err(ProgramError::Syntax(error)) => Some(format!("type error: {error}")),
-            Ok(_) => None,
-        })
-        .expect("the interpreter thread")
-        .join()
-        .expect("the interpreter does not panic")
-}
-
 #[test]
-fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
+fn the_compiled_programs_reproduce_the_recorded_runs_on_the_corpus_subset() {
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
     let corpus = common::corpus_dir();
     let artifacts = artifacts_dir();
@@ -106,21 +81,13 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
         let stdout = output.stdout.clone();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-        // The interpreter's expectation: the corpus files, RET-6 for the
-        // program without a corpus case, or, for a case recorded in `common`
-        // (the corpus is not written by this crate), the output the
-        // interpreter gave. The live interpreter runs the same source in this
-        // process, on the 64 MiB thread `azroc run` gives it (RET-8); the
-        // stack overflow alone is not run live, since its expected error is
-        // the recorded RET-6 text.
-        let (expected_stdout, expected_error, live_error) = if name == "stack_overflow" {
-            (Vec::new(), Some(STACK_OVERFLOW_ERROR.to_owned()), None)
-        } else if let Some(recorded) = common::recorded_case(name) {
-            (
-                recorded.stdout.to_vec(),
-                None,
-                interpreter_error(recorded.program),
-            )
+        // The recorded run: the corpus files, RET-6 for the program without
+        // a corpus case, or the recording of `common` for a case the corpus
+        // does not hold (the recorded program ends with status 0).
+        let (expected_stdout, expected_error) = if name == "stack_overflow" {
+            (Vec::new(), Some(STACK_OVERFLOW_ERROR.to_owned()))
+        } else if let Some(recorded) = recorded_case(name) {
+            (recorded.stdout.to_vec(), None)
         } else {
             let case = match read_case(&corpus, name) {
                 Ok(case) => case,
@@ -129,34 +96,27 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
                     continue;
                 }
             };
-            let source = match std::fs::read_to_string(&case.program) {
-                Ok(source) => source,
-                Err(error) => {
-                    failures.push(format!("{name}: {}: {error}", case.program.display()));
-                    continue;
-                }
-            };
             let expected_error = match &case.expectation {
                 Expectation::Ok => None,
                 Expectation::Error(text) => Some(text.clone()),
             };
-            (case.stdout, expected_error, interpreter_error(&source))
+            (case.stdout, expected_error)
         };
 
         let mut mismatches: Vec<String> = Vec::new();
         if stdout != expected_stdout {
             mismatches.push(format!(
-                "stdout differs: compiled {:?}, interpreter {:?}",
+                "stdout differs: compiled {:?}, recorded {:?}",
                 String::from_utf8_lossy(&stdout),
                 String::from_utf8_lossy(&expected_stdout)
             ));
         }
-        match (&expected_error, &live_error) {
-            (None, None) if status == Some(0) => {}
-            (None, live) => mismatches.push(format!(
-                "expected success (status 0), got status {status:?}, stderr {stderr:?}, interpreter error {live:?}"
+        match &expected_error {
+            None if status == Some(0) => {}
+            None => mismatches.push(format!(
+                "expected success (status 0), got status {status:?}, stderr {stderr:?}"
             )),
-            (Some(text), live) => {
+            Some(text) => {
                 if status != Some(1) {
                     mismatches.push(format!("expected exit status 1, got {status:?}"));
                 }
@@ -167,20 +127,11 @@ fn the_compiled_programs_match_the_interpreter_on_the_corpus_subset() {
                 if !stderr.contains(text) {
                     mismatches.push(format!("stderr {stderr:?} does not contain {text:?}"));
                 }
-                if let Some(live) = live {
-                    // `azroc run` prints `error: ` and the error of the
-                    // interpreter; the compiled program prints the same line.
-                    let line = format!("error: {live}");
-                    if !stderr.contains(&line) {
-                        mismatches.push(format!(
-                            "stderr {stderr:?} does not contain {line:?}"
-                        ));
-                    }
-                    if !live.contains(text) {
-                        mismatches.push(format!(
-                            "the corpus records {text:?}, the live interpreter raises {live:?}"
-                        ));
-                    }
+                // The compiled program prints `error: ` and the complete
+                // text of the error, as the runtime composes it.
+                let line = format!("error: {}", runtime_error_text(text));
+                if !stderr.contains(&line) {
+                    mismatches.push(format!("stderr {stderr:?} does not contain {line:?}"));
                 }
             }
         }

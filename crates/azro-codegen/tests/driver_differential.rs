@@ -1,10 +1,12 @@
 //! The differential comparison of the AOT pipeline end to end (`llvm23-1`,
 //! card AZ-0107, item 2). Every case the driver accepts, the fixtures of
-//! [`common::fixtures`], runs three times: as the live interpreter, as the
-//! executable the driver builds WITHOUT the transaction of the Verified
-//! Optimization Layer, and as the executable it builds WITH it. The exit
-//! status and the standard output of the three runs must agree; a
-//! difference fails the test naming the case and the three results.
+//! [`common::fixtures`], has a recorded run (the `.out` and `.status` files
+//! of its corpus case, or the recording of [`common::recorded_case`]) and
+//! runs twice: as the executable the driver builds WITHOUT the transaction
+//! of the Verified Optimization Layer, and as the executable it builds WITH
+//! it. The exit status and the standard output of the two runs must agree
+//! with the recorded run and with each other; a difference fails the test
+//! naming the case and the three results.
 //!
 //! The two builds differ in the transaction only: both run `default<O2>`. A
 //! witness build, with neither the transaction nor the LLVM pipeline, runs
@@ -14,11 +16,9 @@
 //! missing evidence record or a transaction applied where none is
 //! registered is a failure of the case.
 //!
-//! The interpreter's standard output is its recorded run on the corpus case
-//! (`.out`, checked against the live `azroc run` by `compat_corpus.rs` of
-//! `azro-cli`); the live interpreter runs the same source in this process
-//! for the exit status and the error text (`differential.rs` tells why its
-//! output cannot be captured here).
+//! The standard error of a failing binary holds the text of the `.status`
+//! file and the complete text of the error as the runtime prints it
+//! (`differential.rs`).
 //!
 //! Artifacts stay under `<profile dir>/azro-driver/<case>/` (the IR files,
 //! the object, the executable and `evidence.json` of every build).
@@ -32,9 +32,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use azro_codegen::driver::{DriverOptions, PhaseId, PhaseStatus, PipelineReport, drive};
-use azro_interpreter::ProgramError;
 use azro_ir::Module;
-use common::{Expectation, PROGRAM_LIMIT_SECONDS, corpus_dir, fixtures, read_case, run_program};
+use common::{
+    Expectation, PROGRAM_LIMIT_SECONDS, STACK_OVERFLOW_ERROR, corpus_dir, fixtures, read_case,
+    recorded_case, run_program, runtime_error_text,
+};
 
 /// LLVM's target initialisation is not a per-context service: the tests of
 /// this binary take this lock so that they do not initialise it concurrently.
@@ -44,14 +46,6 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     LLVM.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The interpreter's recorded result of `fn r(n) { r(n + 1) }; r(0)`
-/// (SEMANTICS_SLICE0 RET-6; RUNTIME_ABI 10.3, X18): no corpus case exists.
-const STACK_OVERFLOW_ERROR: &str = "stack overflow: max depth 1000";
-
-/// The stack of the thread the live interpreter runs on: the 64 MiB that
-/// `azroc run` gives the interpreter thread (RET-8).
-const INTERPRETER_STACK_BYTES: usize = 64 * 1024 * 1024;
-
 /// `<profile dir>/azro-driver`: four levels above the test executable.
 fn artifacts_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("the test executable");
@@ -59,22 +53,6 @@ fn artifacts_dir() -> PathBuf {
         .nth(4)
         .expect("the profile directory")
         .join("azro-driver")
-}
-
-/// The live interpreter's error on `source`: the text `azroc run` prints
-/// after `error:`, or `None` when the program succeeds (see `differential.rs`).
-fn interpreter_error(source: &str) -> Option<String> {
-    let source = source.to_owned();
-    std::thread::Builder::new()
-        .stack_size(INTERPRETER_STACK_BYTES)
-        .spawn(move || match azro_interpreter::run(&source) {
-            Err(ProgramError::Runtime(error)) => Some(error.to_string()),
-            Err(ProgramError::Syntax(error)) => Some(format!("type error: {error}")),
-            Ok(_) => None,
-        })
-        .expect("the interpreter thread")
-        .join()
-        .expect("the interpreter does not panic")
 }
 
 /// One run of a case: its exit status, its standard output and, for a
@@ -104,48 +82,42 @@ impl fmt::Display for Outcome {
     }
 }
 
-/// The interpreter on a case: its outcome, the error text the corpus
-/// records and the error the live interpreter raised.
-fn interpreter_outcome(
-    corpus: &Path,
-    name: &str,
-) -> Result<(Outcome, Option<String>, Option<String>), String> {
+/// The recorded run of a case: its outcome, and the text of the error its
+/// `.status` file records (`None` for a program that ends). A case the corpus
+/// does not hold ends with status 0 ([`common::recorded_case`]).
+fn recorded_outcome(corpus: &Path, name: &str) -> Result<(Outcome, Option<String>), String> {
     if name == "stack_overflow" {
-        let error = Some(STACK_OVERFLOW_ERROR.to_owned());
+        let error = STACK_OVERFLOW_ERROR.to_owned();
         let outcome = Outcome {
             status: Some(1),
             stdout: Vec::new(),
-            error: error.clone(),
+            error: Some(error.clone()),
         };
-        return Ok((outcome, error, None));
+        return Ok((outcome, Some(error)));
     }
-    if let Some(recorded) = common::recorded_case(name) {
+    if let Some(recorded) = recorded_case(name) {
         // A case recorded in `common` (the corpus is not written by this
-        // crate): the output the interpreter gave, and the error of the live
-        // interpreter on the program.
-        let live_error = interpreter_error(recorded.program);
+        // crate): the recorded output of a program that ends with status 0.
         let outcome = Outcome {
-            status: Some(i32::from(live_error.is_some())),
+            status: Some(0),
             stdout: recorded.stdout.to_vec(),
-            error: live_error.clone(),
+            error: None,
         };
-        return Ok((outcome, None, live_error));
+        return Ok((outcome, None));
     }
     let case = read_case(corpus, name)?;
-    let source = std::fs::read_to_string(&case.program)
-        .map_err(|error| format!("{}: {error}", case.program.display()))?;
     let corpus_error = match &case.expectation {
         Expectation::Ok => None,
         Expectation::Error(text) => Some(text.clone()),
     };
-    let live_error = interpreter_error(&source);
-    let error = live_error.clone().or_else(|| corpus_error.clone());
+    // The complete text of the error, as the runtime prints it.
+    let error = corpus_error.as_deref().map(runtime_error_text);
     let outcome = Outcome {
         status: Some(i32::from(error.is_some())),
         stdout: case.stdout,
-        error,
+        error: error.map(str::to_owned),
     };
-    Ok((outcome, corpus_error, live_error))
+    Ok((outcome, corpus_error))
 }
 
 /// Drives the module with `options`, runs the executable and returns how
@@ -244,7 +216,7 @@ fn show(label: &str, outcome: &Outcome) -> String {
 }
 
 #[test]
-fn every_accepted_case_agrees_between_the_interpreter_and_both_binaries() {
+fn every_accepted_case_agrees_between_its_recorded_run_and_both_binaries() {
     let _guard = lock();
     let corpus = corpus_dir();
     let artifacts = artifacts_dir();
@@ -261,8 +233,8 @@ fn every_accepted_case_agrees_between_the_interpreter_and_both_binaries() {
 
     for (name, module) in fixtures() {
         let out_dir = artifacts.join(name);
-        let (interpreter, corpus_error, live_error) = match interpreter_outcome(&corpus, name) {
-            Ok(interpreter) => interpreter,
+        let (recorded, corpus_error) = match recorded_outcome(&corpus, name) {
+            Ok(recorded) => recorded,
             Err(error) => {
                 failures.push(format!("{name}: {error}"));
                 continue;
@@ -306,12 +278,12 @@ fn every_accepted_case_agrees_between_the_interpreter_and_both_binaries() {
         let mut mismatches: Vec<String> = Vec::new();
         for (run, other, run_label, other_label) in [
             (
-                &interpreter,
+                &recorded,
                 &without,
-                "interpreter",
+                "the recorded run",
                 "without the transaction",
             ),
-            (&interpreter, &with, "interpreter", "with the transaction"),
+            (&recorded, &with, "the recorded run", "with the transaction"),
             (
                 &without,
                 &with,
@@ -328,9 +300,11 @@ fn every_accepted_case_agrees_between_the_interpreter_and_both_binaries() {
             }
         }
         // The rule of the corpus (`compat_corpus.rs` of `azro-cli`): the
-        // standard error contains the text of the `.status` file; the live
-        // interpreter must raise the same error (see `differential.rs`).
+        // standard error of a failing binary contains the text of the
+        // `.status` file, and the complete text of the error as the runtime
+        // prints it (see `differential.rs`).
         if let Some(text) = &corpus_error {
+            let line = format!("error: {}", runtime_error_text(text));
             for (label, outcome) in [
                 ("without the transaction", &without),
                 ("with the transaction", &with),
@@ -341,22 +315,12 @@ fn every_accepted_case_agrees_between_the_interpreter_and_both_binaries() {
                             "{label}: stderr {stderr:?} does not contain {text:?}"
                         ));
                     }
-                    if let Some(live) = &live_error {
-                        let line = format!("error: {live}");
-                        if !stderr.contains(&line) {
-                            mismatches.push(format!(
-                                "{label}: stderr {stderr:?} does not contain {line:?}"
-                            ));
-                        }
+                    if !stderr.contains(&line) {
+                        mismatches.push(format!(
+                            "{label}: stderr {stderr:?} does not contain {line:?}"
+                        ));
                     }
                 }
-            }
-            if let Some(live) = &live_error
-                && !live.contains(text)
-            {
-                mismatches.push(format!(
-                    "the corpus records {text:?}, the live interpreter raises {live:?}"
-                ));
             }
         }
 
@@ -369,7 +333,7 @@ fn every_accepted_case_agrees_between_the_interpreter_and_both_binaries() {
             .as_ref()
             .map_or_else(|_| "not built".to_owned(), |built| built.0.to_string());
         println!(
-            "case {name}: interpreter ({interpreter}), without the transaction ({without}; {}), with the transaction ({with}; verdict {}, {}), witness ({witness}){}",
+            "case {name}: the recorded run ({recorded}), without the transaction ({without}; {}), with the transaction ({with}; verdict {}, {}), witness ({witness}){}",
             detail(&without_report),
             verdict(&with_report),
             detail(&with_report),
@@ -381,7 +345,7 @@ fn every_accepted_case_agrees_between_the_interpreter_and_both_binaries() {
         );
         if !mismatches.is_empty() {
             let results = [
-                show("interpreter", &interpreter),
+                show("the recorded run", &recorded),
                 show("without the transaction", &without),
                 show("with the transaction", &with),
                 witness.as_str().to_owned(),
