@@ -131,8 +131,8 @@ fn write(root: &Path, name: &str, source: &str) {
 #[test]
 fn a_piped_stream_has_no_escape_sequence_whatever_the_environment() {
     // Every kind of answer: a help, a list, an empty search, a failure of a
-    // package, of a file and of a profile, a usage error, a guide.
-    let cases: [Case; 13] = [
+    // package, of a file, a usage error, a guide.
+    let cases: [Case; 10] = [
         (&["--help"], &[]),
         (&["list"], &[("CLICOLOR_FORCE", "1")]),
         (&["registry"], &[("FORCE_COLOR", "1")]),
@@ -145,10 +145,7 @@ fn a_piped_stream_has_no_escape_sequence_whatever_the_environment() {
         (&["remove", "missing"], &[]),
         (&["run", "missing.az"], &[("FORCE_COLOR", "1")]),
         (&["--bogus"], &[("CLICOLOR_FORCE", "1")]),
-        (&["syntax", "validate"], &[]),
-        (&["syntax", "info"], &[("COLORTERM", "truecolor")]),
         (&["upgrade"], &[("TERM", "xterm-256color")]),
-        (&["syntax", "init", "--template", "arabic"], &[]),
     ];
     for (index, (args, env)) in cases.iter().enumerate() {
         let root = site(&format!("piped-{index}"));
@@ -197,10 +194,8 @@ fn a_usage_error_exits_2_with_its_diagnostic_on_the_error_stream_only() {
     let cases = [
         (vec!["--bogus"], "azro --help"),
         (vec!["add", "--bogus"], "azro add --help"),
-        (
-            vec!["syntax", "init", "--template", "arabic"],
-            "azro syntax init --help",
-        ),
+        // A command that left the program is a usage error, like an unknown option.
+        (vec!["syntax", "info"], "azro --help"),
         (vec!["--color", "sometimes", "list"], "azro --help"),
     ];
     for (args, help) in cases {
@@ -338,7 +333,7 @@ fn a_result_is_on_the_output_stream_and_the_program_exits_0() {
 }
 
 #[test]
-fn the_long_help_keeps_the_hints_of_add_and_the_templates_of_syntax_init() {
+fn the_long_help_keeps_the_hints_of_add_and_the_help_lists_every_command() {
     let root = site("help");
     let work = root.join("work");
     let add = azro(&root, &work, &["add", "--help"], &[]);
@@ -353,21 +348,12 @@ fn the_long_help_keeps_the_hints_of_add_and_the_templates_of_syntax_init() {
     ] {
         assert!(add.stdout.contains(hint), "{hint}: {add:?}");
     }
-    let init = azro(&root, &work, &["syntax", "init", "--help"], &[]);
-    assert_eq!(init.code, 0, "{init:?}");
-    assert!(init.stderr.is_empty(), "{init:?}");
-    for template in ["hindi", "python", "blank"] {
-        assert!(init.stdout.contains(template), "{template}: {init:?}");
-    }
-    assert!(
-        init.stdout.contains("azro syntax init --template hindi"),
-        "{init:?}"
-    );
-    // The surface did not change: every command is still there.
+    // Every command is listed, with the two options of the program.
     let help = azro(&root, &work, &["--help"], &[]);
+    assert_eq!(help.code, 0, "{help:?}");
     for command in [
         "add", "remove", "update", "upgrade", "search", "list", "registry", "info", "new", "init",
-        "verify", "publish", "native", "syntax", "run",
+        "verify", "publish", "native", "run",
     ] {
         assert!(help.stdout.contains(command), "{command}: {help:?}");
     }
@@ -456,6 +442,55 @@ fn run_reports_a_lexical_error_and_a_runtime_error_like_azroc() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The syntax profiles are retired: `azro run` reads a source as written,
+/// whatever file lies in its directory. The file that once rewrote the
+/// keywords of a source and the file that once stopped the command are not
+/// read any more: the program runs and the error stream carries no notice. A
+/// keyword of a profile is no longer translated: a source written with it is
+/// lexed as written, and the parser reports it.
+#[test]
+fn run_reads_the_source_as_written_whatever_file_lies_in_its_directory() {
+    let root = site("profile-file");
+    let work = root.join("work");
+    // A program, and the same written with the keyword of the profile.
+    let source = |keyword: &str| format!("{keyword} double(x)\n    x * 2\nprint(double(21))\n");
+    write(&root, "main.az", &source("fn"));
+    // A profile that once replaced `def` by `fn` and printed a note.
+    fs::write(
+        work.join("syntax.toml"),
+        "version = 1\nenabled = true\nname = \"Python-style\"\ncanonical = false\n\n[keywords]\nfn = [\"def\"]\nlet = [\"var\"]\n",
+    )
+    .expect("the profile is written");
+    let outcome = azro(&root, &work, &["run", "main.az"], &[]);
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert_eq!(outcome.stdout, "42\n", "{outcome:?}");
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+
+    // A profile of a version the loader did not support once stopped the
+    // command: it is not read either.
+    fs::write(
+        work.join("syntax.toml"),
+        "version = 2\nenabled = true\nname = \"later\"\n",
+    )
+    .expect("the profile is written");
+    let outcome = azro(&root, &work, &["run", "main.az"], &[]);
+    assert_eq!(outcome.code, 0, "{outcome:?}");
+    assert_eq!(outcome.stdout, "42\n", "{outcome:?}");
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+
+    // A keyword of a profile is no longer translated: a source written with
+    // the alias is lexed as written, and the parser reports it.
+    write(&root, "aliased.az", &source("def"));
+    let outcome = azro(&root, &work, &["run", "aliased.az"], &[]);
+    assert_eq!(outcome.code, 1, "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert!(
+        outcome.stderr.starts_with("error: parse error: ") && outcome.stderr.contains("`def`"),
+        "{outcome:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn verify_keeps_its_checks_on_the_output_stream_and_reports_the_failure_on_the_error_stream() {
     let root = site("verify");
@@ -524,60 +559,6 @@ fn verify_keeps_its_checks_on_the_output_stream_and_reports_the_failure_on_the_e
     );
     assert_eq!(twice.stderr.matches('→').count(), 1, "{twice:?}");
     let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn syntax_init_validate_and_info_are_results_and_a_second_init_is_a_failure() {
-    let root = site("syntax");
-    let work = root.join("work");
-    let created = azro(
-        &root,
-        &work,
-        &["syntax", "init", "--template", "hindi"],
-        &[],
-    );
-    assert_eq!(created.code, 0, "{created:?}");
-    assert!(created.stderr.is_empty(), "{created:?}");
-    assert!(
-        created
-            .stdout
-            .contains("created syntax.toml (template: hindi)"),
-        "{created:?}"
-    );
-    assert!(work.join("syntax.toml").is_file(), "the profile is written");
-    let validated = azro(&root, &work, &["syntax", "validate"], &[]);
-    assert_eq!(validated.code, 0, "{validated:?}");
-    assert!(validated.stderr.is_empty(), "{validated:?}");
-    assert!(
-        validated.stdout.contains("syntax profile is valid"),
-        "{validated:?}"
-    );
-    let info = azro(&root, &work, &["syntax", "info"], &[]);
-    assert_eq!(info.code, 0, "{info:?}");
-    assert!(info.stdout.contains("Keyword aliases"), "{info:?}");
-
-    // Without a profile, the commands say where they looked and how to get one.
-    let bare = site("syntax-bare");
-    let bare_work = bare.join("work");
-    let outcome = azro(&bare, &bare_work, &["syntax", "validate"], &[]);
-    assert_eq!(outcome.code, 1, "{outcome:?}");
-    assert!(
-        outcome
-            .stderr
-            .contains(&format!("  in {}", bare_work.display())),
-        "{outcome:?}"
-    );
-    assert!(
-        outcome
-            .stderr
-            .ends_with("→ run `azro syntax init --template hindi` to create one, or run the command in the directory of the profile\n"),
-        "{outcome:?}"
-    );
-    let again = azro(&root, &work, &["syntax", "init"], &[]);
-    assert_eq!(again.code, 1, "{again:?}");
-    assert!(again.stderr.contains("already exists"), "{again:?}");
-    let _ = fs::remove_dir_all(&root);
-    let _ = fs::remove_dir_all(&bare);
 }
 
 /// A package installed by the library under the directory of the packages of
@@ -1048,30 +1029,6 @@ fn remove_exits_0_and_the_package_is_gone() {
     // Once removed, the package is no longer installed.
     let info = azro(&root, &work, &["info", "kept"], &[]);
     assert_eq!(info.code, 1, "{info:?}");
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn syntax_init_with_an_unknown_template_exits_2_and_writes_nothing() {
-    // Kept by decision of the owner (2026-12-26): an unknown template is a
-    // usage error.
-    let root = site("unknown-template");
-    let work = root.join("work");
-    let outcome = azro(
-        &root,
-        &work,
-        &["syntax", "init", "--template", "arabic"],
-        &[],
-    );
-    assert_eq!(outcome.code, 2, "{outcome:?}");
-    assert!(outcome.stdout.is_empty(), "{outcome:?}");
-    assert!(
-        outcome
-            .stderr
-            .ends_with("→ run `azro syntax init --help` to read the usage\n"),
-        "{outcome:?}"
-    );
-    assert!(!work.join("syntax.toml").exists(), "nothing is written");
     let _ = fs::remove_dir_all(&root);
 }
 

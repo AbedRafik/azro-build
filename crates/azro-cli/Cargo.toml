@@ -31,7 +31,6 @@ azro-parser = { path = "../azro-parser" }
 azro-diagnostics = { path = "../azro-diagnostics" }
 azro-interpreter = { path = "../azro-interpreter" }
 azro-pkg = { path = "../azro-pkg" }
-azro-syntax = { path = "../azro-syntax" }
 azro-analysis = { path = "../azro-analysis" }
 azro-verify-pipeline = { path = "../azro-verify-pipeline" }
 azro-codegen = { path = "../azro-codegen", optional = true }

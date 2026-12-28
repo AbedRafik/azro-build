@@ -538,25 +538,69 @@ fn an_import_of_a_retired_module_is_an_unknown_module() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The syntax profiles are retired: a source is read as written, whatever file
+/// lies in its directory. The file that once rewrote the keywords of a source
+/// and the file that once made every command fail are not read any more: the
+/// commands answer as they do without them, and the error stream carries no
+/// notice. A keyword of a profile is no longer translated: a source written
+/// with it is lexed as written, and the parser reports it.
 #[test]
-fn a_syntax_profile_that_cannot_be_applied_is_one_failure() {
-    let dir = temp_dir("profile");
-    let good = write(&dir, "good.az", "x = 1\n");
-    // A profile of a version the loader does not support.
+fn a_source_is_read_as_written_whatever_file_lies_in_its_directory() {
+    let dir = temp_dir("profile-file");
+    // A program, and the same written with the keyword of the profile.
+    let source = |keyword: &str| format!("{keyword} double(x)\n    x * 2\nprint(double(21))\n");
+    let program = write(&dir, "main.az", &source("fn"));
+    // A profile that once replaced `def` by `fn` and printed a note on the
+    // error stream of every command.
+    fs::write(
+        dir.join("syntax.toml"),
+        "version = 1\nenabled = true\nname = \"Python-style\"\ncanonical = false\n\n[keywords]\nfn = [\"def\"]\nlet = [\"var\"]\n",
+    )
+    .expect("the profile is written");
+    let cases = [
+        (vec!["run", &program], "42\n".to_owned()),
+        (vec!["check", &program], format!("OK {program}\n")),
+        (
+            vec!["verify", &program],
+            format!("OK {program} carries no verification obligation\n"),
+        ),
+    ];
+    for (args, stdout) in cases {
+        let outcome = azroc(&dir, &args, &[], None);
+        assert_eq!(outcome.code, 0, "{args:?}: {outcome:?}");
+        assert_eq!(outcome.stdout, stdout, "{args:?}: {outcome:?}");
+        assert!(outcome.stderr.is_empty(), "{args:?}: {outcome:?}");
+    }
+    // `lex` and `ast` show the source as written, without a notice.
+    for command in ["lex", "ast"] {
+        let outcome = azroc(&dir, &[command, &program], &[], None);
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        assert!(!outcome.stdout.is_empty(), "{outcome:?}");
+        assert!(outcome.stderr.is_empty(), "{outcome:?}");
+    }
+
+    // A profile of a version the loader did not support once made every
+    // command fail: it is not read either.
     fs::write(
         dir.join("syntax.toml"),
         "version = 2\nenabled = true\nname = \"later\"\n",
     )
     .expect("the profile is written");
-    let outcome = azroc(&dir, &["check", &good], &[], None);
+    for command in ["run", "check", "lex"] {
+        let outcome = azroc(&dir, &[command, &program], &[], None);
+        assert_eq!(outcome.code, 0, "{command}: {outcome:?}");
+        assert!(outcome.stderr.is_empty(), "{command}: {outcome:?}");
+    }
+
+    // A keyword of a profile is no longer translated: a source written with
+    // the alias is lexed as written, and the parser reports it.
+    let aliased = write(&dir, "aliased.az", &source("def"));
+    let outcome = azroc(&dir, &["run", &aliased], &[], None);
     assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
     assert!(
-        outcome.stderr.starts_with("error: syntax profile error: "),
+        outcome.stderr.starts_with("error: parse error: ") && outcome.stderr.contains("`def`"),
         "{outcome:?}"
     );
-    assert!(outcome.stderr.contains("syntax.toml"), "{outcome:?}");
-    assert_eq!(outcome.stderr.matches('→').count(), 1, "{outcome:?}");
-    assert!(!outcome.stderr.contains(ESCAPE), "{outcome:?}");
     let _ = fs::remove_dir_all(&dir);
 }

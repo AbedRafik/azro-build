@@ -6,7 +6,6 @@ members = [
     "crates/azro-diagnostics",
     "crates/azro-interpreter",
     "crates/azro-pkg",
-    "crates/azro-syntax",
     "crates/azro-cli",
     "crates/azro-codegen",
     "crates/azro-opt",
