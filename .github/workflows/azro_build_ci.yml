@@ -140,10 +140,11 @@ jobs:
         if: always()
         run: cargo clippy -p azro-codegen --all-targets --features llvm23-1 --locked -- -D warnings
       - name: Native command tests
-        # The tests of `azroc build` and of the native `azroc run`, gated by the feature
-        # `llvm23-1` of `azroc`. The legacy tests of the interpreter route stay in the
-        # Linux and Windows jobs, which build without the feature.
-        run: cargo test -p azroc --features llvm23-1 --locked --test build_command -- --nocapture
+        # The whole suite of `azroc` with the feature `llvm23-1`: the native commands
+        # (`azroc build`, `azroc run` through the native entry) and every test gated by the
+        # feature, which compiles and runs a program. Without the feature the same suite runs
+        # in the Linux and Windows jobs, where the gated tests are compiled out.
+        run: cargo test -p azroc --features llvm23-1 --locked -- --nocapture
       - name: Native command clippy
         if: always()
         run: cargo clippy -p azroc --all-targets --features llvm23-1 --locked -- -D warnings
