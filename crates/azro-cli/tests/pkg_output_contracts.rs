@@ -140,8 +140,25 @@ const NATIVE: bool = cfg!(feature = "llvm23-1");
 /// `azro run <file>` of a program the native entry translates: `output` on
 /// the output stream, exit 0, no notice. Without the feature nothing runs:
 /// the refusal of the build and an empty output stream.
+///
+/// The program under test is a copy (`bin/azro.exe`), and the native entry
+/// looks for the runtime static library next to the running executable: the
+/// copy is given the library of the build through `AZRO_RUNTIME_STATICLIB`,
+/// as the refusal of a program without it says.
 fn runs_or_refused(root: &Path, work: &Path, file: &str, output: &str) {
+    #[cfg(not(feature = "llvm23-1"))]
     let outcome = azro(root, work, &["run", file], &[]);
+    #[cfg(feature = "llvm23-1")]
+    let outcome = {
+        let library = azro_codegen::link::locate_runtime_staticlib()
+            .expect("the runtime static library of the build");
+        azro(
+            root,
+            work,
+            &["run", file],
+            &[("AZRO_RUNTIME_STATICLIB", &library.display().to_string())],
+        )
+    };
     if NATIVE {
         assert_eq!(outcome.code, 0, "{outcome:?}");
         assert_eq!(outcome.stdout, output, "{outcome:?}");
