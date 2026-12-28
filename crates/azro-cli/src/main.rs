@@ -93,8 +93,8 @@ fn main() {
         Command::Build { file, output } => cmd_build(&file, output.as_deref(), &streams),
         Command::Check { file } => cmd_check(&file, &streams),
         Command::Verify { file } => cmd_verify(&file, &streams),
-        Command::Lex { file } => cmd_lex(&file, &streams),
-        Command::Ast { file } => cmd_ast(&file, &streams),
+        Command::Lex { file } => cmd_lex(&file),
+        Command::Ast { file } => cmd_ast(&file),
         Command::Info => {
             cmd_info(&streams);
             Ok(())
@@ -197,28 +197,11 @@ fn install_native_loader_hook() {
     azro_interpreter::set_native_loader_hook(hook);
 }
 
-/// Read a source file and apply syntax profile translation (if any profile
-/// is discovered in the current working directory).
-fn read_source_with_profile(path: &Path, streams: &Streams) -> Result<String, Failure> {
-    let raw = azro_pkg::read_source_file_bounded(path)
-        .map_err(|message| report::unreadable_file(report::FileRefusal::of_path(path), &message))?;
-    // Discover syntax profile in the current working directory.
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    match azro_syntax::load_for_dir(&cwd) {
-        Ok(table) => {
-            if table.is_canonical {
-                Ok(raw)
-            } else {
-                eprintln!(
-                    "{} applying syntax profile '{}'",
-                    streams.diagnostics.accent("note:"),
-                    azro_pkg::sanitize_terminal_text(&table.profile_name, 240)
-                );
-                Ok(table.to_canonical(&raw))
-            }
-        }
-        Err(message) => Err(report::profile_error(&message)),
-    }
+/// Read a source file as written: the lexer and the parser receive the text
+/// of the file, whatever files lie in its directory.
+fn read_source(path: &Path) -> Result<String, Failure> {
+    azro_pkg::read_source_file_bounded(path)
+        .map_err(|message| report::unreadable_file(report::FileRefusal::of_path(path), &message))
 }
 
 /// Parses a file for `run`, `check` and `verify`, and reports the error
@@ -299,7 +282,7 @@ fn print_report(report: &azro_verify_pipeline::FileReport, on_stdout: bool) {
 }
 
 fn cmd_run(path: &Path, streams: &Streams) -> Result<(), Failure> {
-    let src = read_source_with_profile(path, streams)?;
+    let src = read_source(path)?;
     // The program is parsed once, here. The error of the lexer or of the parser keeps its own
     // kind (`lex error` or `parse error`), as with `azroc check`: it is not a run-time error.
     let module = parse_for_verification(&src, path, "run")?;
@@ -358,7 +341,7 @@ fn cmd_run(path: &Path, streams: &Streams) -> Result<(), Failure> {
 }
 
 fn cmd_build(path: &Path, output: Option<&Path>, streams: &Streams) -> Result<(), Failure> {
-    let src = read_source_with_profile(path, streams)?;
+    let src = read_source(path)?;
     let output = azro_cli::native::build(path, &src, output)?;
     println!("{} {}", streams.results.success("built"), output.display());
     Ok(())
@@ -373,7 +356,7 @@ fn verify_parsed(module: &azro_ast::Module, src: &str) -> azro_verify_pipeline::
 }
 
 fn cmd_check(path: &Path, streams: &Streams) -> Result<(), Failure> {
-    let src = read_source_with_profile(path, streams)?;
+    let src = read_source(path)?;
     let module = parse_for_verification(&src, path, "check")?;
     // An ordinary file is untouched. A verified file must permit an artifact:
     // an obligation that fails or stays unknown, or a translation diagnostic
@@ -393,7 +376,7 @@ fn cmd_check(path: &Path, streams: &Streams) -> Result<(), Failure> {
 /// that carries a contract clause without the directive is the error
 /// E-VFY-DIRECTIVE (exit 1).
 fn cmd_verify(path: &Path, streams: &Streams) -> Result<(), Failure> {
-    let src = read_source_with_profile(path, streams)?;
+    let src = read_source(path)?;
     let module = parse_for_verification(&src, path, "verify")?;
     let report = verify_parsed(&module, &src);
     if !report.is_verified() {
@@ -413,8 +396,8 @@ fn cmd_verify(path: &Path, streams: &Streams) -> Result<(), Failure> {
     std::process::exit(report::EXIT_FAILURE);
 }
 
-fn cmd_lex(path: &Path, streams: &Streams) -> Result<(), Failure> {
-    let src = read_source_with_profile(path, streams)?;
+fn cmd_lex(path: &Path) -> Result<(), Failure> {
+    let src = read_source(path)?;
     let tokens = azro_lexer::lex(&src)
         .map_err(|error| report::syntax_error(path, &src, &AzroError::Lex(error), "lex"))?;
     for tok in tokens {
@@ -423,8 +406,8 @@ fn cmd_lex(path: &Path, streams: &Streams) -> Result<(), Failure> {
     Ok(())
 }
 
-fn cmd_ast(path: &Path, streams: &Streams) -> Result<(), Failure> {
-    let src = read_source_with_profile(path, streams)?;
+fn cmd_ast(path: &Path) -> Result<(), Failure> {
+    let src = read_source(path)?;
     let module = azro_parser::parse(&src)
         .map_err(|error| report::syntax_error(path, &src, &error, "ast"))?;
     println!("{module:#?}");
