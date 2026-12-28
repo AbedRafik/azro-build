@@ -827,7 +827,7 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
     );
 
     // A float is lowered as a constant, boxed and printed; its truthiness
-    // (`fcmp une`) and the float arithmetic stay outside the slice.
+    // (`fcmp une`) stays outside the slice.
     let mut f = FnBuilder::new("module", &[], Type::None);
     let value = f.cfloat(2.5);
     f.truthy(&value);
@@ -837,27 +837,24 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
         "truthy",
         "@module/entry/1",
     );
-    let mut f = FnBuilder::new("module", &[], Type::None);
-    let left = f.cfloat(2.5);
-    let right = f.cfloat(0.5);
-    f.binary(BinaryOp::FAdd, &left, &right);
-    f.ret(None);
-    assert_refused(
-        refused(&module("m", vec![f.finish()]), &options),
-        "fadd",
-        "@module/entry/2",
-    );
 
-    // `ipow` with the result `int` passes the verifier (V10: the exponent is
-    // a constant of at least 0) and is refused by the lowering.
+    // `ipow` with the result `union(int, float)` passes the verifier (R1: a
+    // row of `ipow`) and is refused by the lowering: its result is a box,
+    // outside the slice (the result `int` lowers: see
+    // `the_power_of_an_int_by_a_constant_exponent_is_a_wrapping_loop`).
     let mut f = FnBuilder::new("module", &[], Type::None);
     let base = f.cint(1);
     let exponent = f.cint(2);
-    f.binary_typed(BinaryOp::IPow, &base, &exponent, Some(Type::Int));
+    f.binary_typed(
+        BinaryOp::IPow,
+        &base,
+        &exponent,
+        Some(Type::Union(vec![Type::Int, Type::Float])),
+    );
     f.ret(None);
     assert_refused(
         refused(&module("m", vec![f.finish()]), &options),
-        "ipow",
+        "ipow on int and int",
         "@module/entry/2",
     );
 
@@ -1203,4 +1200,195 @@ fn the_float_modulo_floors_its_quotient_and_the_float_division_tests_the_divisor
             ("call double @llvm.floor.f64(double ", 0),
         ],
     );
+}
+
+/// Slice R1d: a function `@f(a: float) -> float` that negates its parameter
+/// and combines it with itself: the operands are block parameters, so the
+/// builder folds nothing. `fneg`, `fadd`, `fsub` and `fmul` on `double`s,
+/// no fast-math flag, no integer operation and no service.
+#[test]
+fn the_float_arithmetic_and_the_unary_minus_lower_without_a_flag() {
+    let _guard = lock();
+    let mut f = FnBuilder::new("f", &[("a", Type::Float)], Type::Float);
+    let a = ValueId::new("a".to_owned());
+    f.jump("next", &[&a]);
+    let next = f.block("next", &[("x", Type::Float)]);
+    let negated = f.unary(UnaryOp::FNeg, &next[0]);
+    let sum = f.binary(BinaryOp::FAdd, &negated, &next[0]);
+    let difference = f.binary(BinaryOp::FSub, &sum, &next[0]);
+    let product = f.binary(BinaryOp::FMul, &difference, &next[0]);
+    f.ret(Some(&product));
+    let mut m = FnBuilder::new("module", &[], Type::None);
+    m.ret(None);
+    let text = text_of(&module("m", vec![f.finish(), m.finish()]));
+    rows_of(
+        &text,
+        &[
+            (" = fneg double ", 1),
+            (" = fadd double ", 1),
+            (" = fsub double ", 1),
+            (" = fmul double ", 1),
+            // The one call is the raise of the depth bracket of `@f`.
+            ("call i32 @azro_err_raise(ptr %0, i32 5)", 1),
+            ("call ", 1),
+        ],
+    );
+    for opcode in ["fneg", "fadd", "fsub", "fmul"] {
+        let operation = text
+            .lines()
+            .find(|line| line.contains(&format!(" = {opcode} double ")))
+            .unwrap_or_else(|| panic!("no {opcode}:\n{text}"));
+        // The operands follow the type at once: no `nnan`, `ninf`, `nsz`,
+        // `arcp`, `contract`, `afn`, `reassoc` or `fast` between them.
+        assert!(
+            operation.contains(" double %"),
+            "{opcode} carries a flag: {operation}\n{text}"
+        );
+    }
+}
+
+/// Slice R1d: `fpow` is the intrinsic `llvm.pow.f64`: declared with two
+/// `double`s and a `double`, called once, never a service of the runtime.
+#[test]
+fn the_power_of_two_floats_calls_the_pow_intrinsic() {
+    let _guard = lock();
+    let text = text_of(&division_function(BinaryOp::FPow, Type::Float));
+    rows_of(
+        &text,
+        &[
+            ("declare double @llvm.pow.f64(double, double)", 1),
+            ("call double @llvm.pow.f64(double ", 1),
+            ("call i32 @", 1),
+        ],
+    );
+    // The one call of a runtime service is R7 in the depth bracket of the
+    // function: `fpow` raises nothing itself.
+    assert!(
+        !text.contains("azro_num_") && !text.contains("azro_io_"),
+        "{text}"
+    );
+}
+
+/// Slice R1d: `ffloor_div` tests its divisor (`fcmp oeq` with 0.0) and raises
+/// `division by zero` (code 1), then divides and floors the quotient with
+/// `llvm.floor.f64`: `floor(a / b)`.
+#[test]
+fn the_floor_division_of_two_floats_floors_the_quotient_and_tests_the_divisor() {
+    let _guard = lock();
+    let text = text_of(&division_function(BinaryOp::FFloorDiv, Type::Float));
+    rows_of(
+        &text,
+        &[
+            ("declare double @llvm.floor.f64(double)", 1),
+            ("fcmp oeq double ", 1),
+            ("call i32 @azro_err_raise(ptr %0, i32 1)", 1),
+            (" = fdiv double ", 1),
+            ("call double @llvm.floor.f64(double ", 1),
+        ],
+    );
+    let positions = [
+        text.find("fcmp oeq double ").expect("the test"),
+        text.find(" = fdiv double ").expect("the division"),
+        text.find("call double @llvm.floor.f64(double ")
+            .expect("the floor"),
+    ];
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+    assert!(!text.contains(" = fsub double "), "not the modulo:\n{text}");
+}
+
+/// Slice R1d: the comparisons of two floats are the ordered predicates, false
+/// on a NaN; `fne` is `une`, true on a NaN, never `one`, which a NaN would
+/// make false.
+#[test]
+fn the_float_comparisons_use_the_ordered_predicates() {
+    let _guard = lock();
+    for (row, predicate) in [
+        (BinaryOp::FEq, "oeq"),
+        (BinaryOp::FNe, "une"),
+        (BinaryOp::FLt, "olt"),
+        (BinaryOp::FLe, "ole"),
+        (BinaryOp::FGt, "ogt"),
+        (BinaryOp::FGe, "oge"),
+    ] {
+        let mut f = FnBuilder::new("f", &[("a", Type::Float), ("b", Type::Float)], Type::Bool);
+        let a = ValueId::new("a".to_owned());
+        let b = ValueId::new("b".to_owned());
+        f.jump("next", &[&a, &b]);
+        let next = f.block("next", &[("x", Type::Float), ("y", Type::Float)]);
+        let compared = f.binary(row, &next[0], &next[1]);
+        f.ret(Some(&compared));
+        let mut m = FnBuilder::new("module", &[], Type::None);
+        m.ret(None);
+        let text = text_of(&module("m", vec![f.finish(), m.finish()]));
+        rows_of(
+            &text,
+            &[
+                (&format!(" = fcmp {predicate} double "), 1),
+                (" = fcmp ", 1),
+                ("call ", 1),
+            ],
+        );
+    }
+}
+
+/// Slice R1d: `ipow -> int` with a constant exponent is the wrapping power
+/// of the interpreter by squaring: a loop whose header holds the result, the
+/// factor and the exponent that remains as `phi` nodes, a body of `and`,
+/// `icmp`, `mul` and `select`, and an exit; no `sdiv`, no service, no flag.
+#[test]
+fn the_power_of_an_int_by_a_constant_exponent_is_a_wrapping_loop() {
+    let _guard = lock();
+    let text = text_of(&power_function(3));
+    rows_of(
+        &text,
+        &[
+            // The parameter of `next` and the three values of the header.
+            ("phi i64 ", 4),
+            ("phi i64 [ 1, ", 1),
+            ("phi i64 [ 3, ", 1),
+            (" = and i64 ", 1),
+            (" = icmp ne i64 ", 2),
+            (" = mul i64 ", 2),
+            (" = select i1 ", 1),
+            (" = lshr i64 ", 1),
+            // The one call is the raise of the depth bracket of `@f`.
+            ("call i32 @azro_err_raise(ptr %0, i32 5)", 1),
+            ("call ", 1),
+            ("ret i64 0", 1),
+        ],
+    );
+    assert!(
+        !text.contains("sdiv") && !text.contains("nsw") && !text.contains("nuw"),
+        "{text}"
+    );
+    // The loop returns to its header: the back edge of the body.
+    assert!(
+        text.contains("br label %pow.head."),
+        "the back edge of the loop:\n{text}"
+    );
+    // The LLVM verifier accepts the loop: one incoming value per predecessor
+    // of the header, a `phi` first in it.
+    let context = Context::create();
+    let lowered = lower_module(&context, &power_function(3)).expect("lowers");
+    lowered.verify().unwrap_or_else(|message| {
+        panic!(
+            "the LLVM verifier rejected the loop: {}",
+            message.to_string()
+        )
+    });
+}
+
+/// `fn @f(a: int) -> int` returning `a ** <exponent> -> int` after a block
+/// edge: the base is a block parameter, so nothing folds.
+fn power_function(exponent: i64) -> azro_ir::Module {
+    let mut f = FnBuilder::new("f", &[("a", Type::Int)], Type::Int);
+    let a = ValueId::new("a".to_owned());
+    f.jump("next", &[&a]);
+    let next = f.block("next", &[("x", Type::Int)]);
+    let n = f.cint(exponent);
+    let power = f.binary_typed(BinaryOp::IPow, &next[0], &n, Some(Type::Int));
+    f.ret(Some(&power));
+    let mut m = FnBuilder::new("module", &[], Type::None);
+    m.ret(None);
+    module("m", vec![f.finish(), m.finish()])
 }

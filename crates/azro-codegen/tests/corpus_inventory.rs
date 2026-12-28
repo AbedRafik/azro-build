@@ -6,12 +6,15 @@
 //! The driver takes a module of Typed IR, never Azro source. Today the only
 //! modules that reach it are the fixtures of [`common::fixtures`], built by
 //! hand as the typed frontend will build them for the corpus subset of slice
-//! 0 (AZ-0023). A case is accepted when it has a fixture; every other case
+//! 0 (AZ-0023). A case is accepted when it has a fixture, or accepted from
+//! source when the native entry translates it ([`SOURCE_ONLY_L0`] and
+//! [`SOURCE_ONLY_L1`], which `source_to_native.rs` runs); every other case
 //! is refused, for what its source holds: an instruction, a type or a
 //! construct outside the subset [`azro_codegen::abi::SLICE_SUBSET`], or a
 //! program that has no well-typed module at all (a parse, a lex error or a
-//! static type error). The reason is the rule of `src/lower.rs` that refuses
-//! the construct, or the stage that stops the program.
+//! static type error). The reason is the rule of `src/lower.rs` or of the
+//! translation that refuses the construct, or the stage that stops the
+//! program.
 //!
 //! The lists are data for the growth of the compiled surface (AZ-0066): a
 //! new case of the corpus must be added to one of them.
@@ -62,10 +65,44 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "syntax_repeat",
         "accepted from source by the native entry (slice R1b): `repeat` translates to the `while` shape over a counter; the driver waits for a hand-built fixture",
     ),
+    (
+        "syntax_power",
+        "accepted from source by the native entry (slice R1d): `**` on two ints is the wrapping power for a constant exponent and a float for a negative one; the driver waits for a hand-built fixture",
+    ),
+];
+
+/// The cases of L1 the native entry compiles from source (slice R1d: the
+/// floats) and the driver does not run yet: each waits for a hand-built
+/// fixture.
+pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
+    (
+        "float_arithmetic",
+        "accepted from source by the native entry (slice R1d): the float arithmetic converts an int operand; the driver waits for a hand-built fixture",
+    ),
+    (
+        "float_div_by_zero",
+        "accepted from source by the native entry (slice R1d): a zero float divisor raises `division by zero` through R7; the driver waits for a hand-built fixture",
+    ),
+    (
+        "float_infinity",
+        "accepted from source by the native entry (slice R1d): an overflow of a float multiplication gives an infinity, printed `inf`; the driver waits for a hand-built fixture",
+    ),
+    (
+        "float_int_comparisons",
+        "accepted from source by the native entry (slice R1d): an int operand compares as a float; the driver waits for a hand-built fixture",
+    ),
+    (
+        "float_literals",
+        "accepted from source by the native entry (slice R1d): a float literal is a `const.float` value; the driver waits for a hand-built fixture",
+    ),
+    (
+        "float_nan_comparisons",
+        "accepted from source by the native entry (slice R1d): `float(\"nan\")` folds to a constant and the comparisons follow IEEE; the driver waits for a hand-built fixture",
+    ),
 ];
 
 const STRINGS: &str = "string values outside one printed literal: `const.str` is lowered boxed and printed inside one expression; a str bound, returned, passed, looped on or printed through the `call @print` of the frontend is outside the slice";
-const FLOATS: &str = "the float arithmetic, the conversions and the comparisons of a float are outside the slice (`const.float` is lowered as a double, boxed and printed: see `print_value_kinds`; `float_literals` only prints constants and waits for a fixture)";
+const CONVERSIONS: &str = "the conversions `int(..)`, `str(..)` and `type(..)` are outside the slice: no service of the runtime composes their result or their error (`float(x)` of an int or of a string literal translates, slice R1d)";
 const LISTS: &str = "a list literal and the operations on lists are outside the slice";
 const DICTS: &str = "dict literals and the operations on dicts are outside the slice";
 const TYPE_ERROR: &str = "a static type error: the program has no well-typed module";
@@ -146,7 +183,6 @@ const REFUSED_L0: &[(&str, &str)] = &[
         "syntax_pipeline",
         "`import`, a list literal, a lambda and the pipeline: function values and lists, outside the slice",
     ),
-    ("syntax_power", "`**` is `ipow`, outside the slice"),
     ("syntax_type_annotations", STRINGS),
 ];
 
@@ -157,12 +193,6 @@ const REFUSED_L1: &[(&str, &str)] = &[
     ("dict_missing_key", DICTS),
     ("dict_multi_key_lookups", DICTS),
     ("dicts", DICTS),
-    ("float_arithmetic", FLOATS),
-    ("float_div_by_zero", FLOATS),
-    ("float_infinity", FLOATS),
-    ("float_int_comparisons", FLOATS),
-    ("float_literals", FLOATS),
-    ("float_nan_comparisons", FLOATS),
     ("for_dict", DICTS),
     ("for_list", LISTS),
     ("for_not_iterable", TYPE_ERROR),
@@ -225,7 +255,7 @@ const REFUSED_L1: &[(&str, &str)] = &[
     ("syntax_rest_destructure", LISTS),
     ("syntax_string_escapes", STRINGS),
     ("syntax_string_methods", STRINGS),
-    ("syntax_type_and_conversion", FLOATS),
+    ("syntax_type_and_conversion", CONVERSIONS),
     ("try_catch_runtime_error", RAISE_TRY),
     ("try_catch_uncaught_error", RAISE_TRY),
     ("tuple_eq_type_error", TYPE_ERROR),
@@ -267,13 +297,18 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
     let refused_l0 = names(REFUSED_L0);
     let refused_l1 = names(REFUSED_L1);
     let source_only = names(SOURCE_ONLY_L0);
+    let source_only_l1 = names(SOURCE_ONLY_L1);
     let accepted_cases = accepted.iter().filter(|name| l0.contains(**name)).count();
     assert_eq!(
         refused_l0.len() + source_only.len(),
         l0.len() - accepted_cases,
         "L0: every case without a fixture is refused or accepted from source"
     );
-    assert_eq!(refused_l1.len(), l1.len(), "L1: every case is refused");
+    assert_eq!(
+        refused_l1.len() + source_only_l1.len(),
+        l1.len(),
+        "L1: every case is refused or accepted from source"
+    );
 
     for (name, _) in REFUSED_L0 {
         assert!(l0.contains(*name), "{name} is not a case of L0");
@@ -287,6 +322,14 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
             "{name} is refused and accepted from source"
         );
     }
+    for (name, _) in SOURCE_ONLY_L1 {
+        assert!(l1.contains(*name), "{name} is not a case of L1");
+        assert!(!accepted.contains(*name), "{name} has a fixture");
+        assert!(
+            !refused_l1.contains(*name),
+            "{name} is refused and accepted from source"
+        );
+    }
     for (name, _) in REFUSED_L1 {
         assert!(l1.contains(*name), "{name} is not a case of L1");
         assert!(!accepted.contains(*name), "{name} has a fixture");
@@ -296,7 +339,8 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
             let count = usize::from(accepted.contains(case.as_str()))
                 + usize::from(refused_l0.contains(case.as_str()))
                 + usize::from(refused_l1.contains(case.as_str()))
-                + usize::from(source_only.contains(case.as_str()));
+                + usize::from(source_only.contains(case.as_str()))
+                + usize::from(source_only_l1.contains(case.as_str()));
             assert_eq!(count, 1, "{case} is classified {count} times");
             assert!(
                 !other.contains(case.as_str()),
@@ -304,7 +348,12 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
             );
         }
     }
-    for (list, dir) in [(REFUSED_L0, &l0), (REFUSED_L1, &l1)] {
+    for (list, dir) in [
+        (REFUSED_L0, &l0),
+        (REFUSED_L1, &l1),
+        (SOURCE_ONLY_L0, &l0),
+        (SOURCE_ONLY_L1, &l1),
+    ] {
         for (name, reason) in list {
             assert!(dir.contains(*name), "{name} is not a case of the corpus");
             assert!(
@@ -314,11 +363,13 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
         }
     }
     println!(
-        "accepted {} ({} cases of L0 and the fixtures `slice_str_literal` and `stack_overflow`, which have no corpus case); refused {} of L0 and {} of L1",
+        "accepted {} ({} cases of L0 and the fixtures `slice_str_literal` and `stack_overflow`, which have no corpus case); refused {} of L0 and {} of L1; accepted from source {} of L0 and {} of L1",
         accepted.len(),
         accepted_cases,
         refused_l0.len(),
-        refused_l1.len()
+        refused_l1.len(),
+        source_only.len(),
+        source_only_l1.len()
     );
 }
 

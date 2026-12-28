@@ -1,10 +1,11 @@
 //! The native entry on Azro source text (slice R1, `llvm23-1`): each
-//! accepted case of the L0 corpus is compiled from its source text, linked
-//! with the runtime static library and run, under the limit every native
-//! program has; its stdout and its exit status are compared with the `.out`
-//! and the `.status` the corpus records, as `differential.rs` compares the
-//! fixtures. A refused case is refused by the translation, with the
-//! construct and its position, and nothing is compiled.
+//! accepted case of the corpus (L0, and the float cases of L1 since slice
+//! R1d) is compiled from its source text, linked with the runtime static
+//! library and run, under the limit every native program has; its stdout
+//! and its exit status are compared with the `.out` and the `.status` the
+//! corpus records, as `differential.rs` compares the fixtures. A refused
+//! case is refused by the translation, with the construct and its
+//! position, and nothing is compiled.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -28,11 +29,65 @@ fn native(case: &str) -> std::process::Output {
         .unwrap_or_else(|error| panic!("{case}: the program does not run: {error}"))
 }
 
+/// Compiles `source` (the text of a program with no corpus case, named
+/// `tag`), links it and runs it.
+fn native_source(source: &str, tag: &str) -> std::process::Output {
+    let options = source::options(tag);
+    let program = options.out_dir.join("program");
+    let compiled = compile_source(source, tag, &options)
+        .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    link_executable(&compiled.object_path, &runtime, &program)
+        .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
+    run_program(&program, PROGRAM_LIMIT_SECONDS)
+        .unwrap_or_else(|error| panic!("{tag}: the program does not run: {error}"))
+}
+
+/// Slice R1d: `a ** n` on an int that is not a constant (a parameter) is
+/// the wrapping power by squaring, run natively: `2 ** 10`, `2 ** 0`,
+/// `-(2 ** 3)`, the overflow of `2 ** 63` and of `2 ** 64`, `2 ** -1` as a
+/// float, and `(-2) ** 3`.
+#[test]
+fn the_power_of_an_int_by_a_constant_exponent_runs_natively() {
+    let output = native_source(
+        "fn powers(a)\n    ? a ** 10\n    ? a ** 0\n    ? -a ** 3\n    ? a ** 63\n    ? a ** 64\n    ? a ** -1\n    ? (-a) ** 3\npowers(2)\n",
+        "power_loop",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    assert_eq!(
+        stdout,
+        "1024\n1\n-8\n-9223372036854775808\n0\n0.5\n-8\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// Slice R1d: the conversion `float(x)`, the unary minus and the augmented
+/// assignments on a float run natively: `float(3)`, `float("1.5")`,
+/// `float("inf")`, then `x += 1`, `x *= 2`, `x = -(x // 3)`, `x = x ** 2`
+/// and `x -= 0.5`.
+#[test]
+fn the_conversion_and_the_augmented_assignments_on_a_float_run_natively() {
+    let output = native_source(
+        "? float(3)\n? float(\"1.5\")\n? float(\"inf\")\nx = 10 / 4\nx += 1\n? x\nx *= 2\n? x\nx = -(x // 3)\n? x\nx = x ** 2\n? x\nx -= 0.5\n? x\n",
+        "float_conversion",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    assert_eq!(
+        stdout,
+        "3.0\n1.5\ninf\n3.5\n7.0\n-2.0\n4.0\n3.5\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
 /// Compiles and runs `case`, then compares with its recording: the exact
 /// stdout; status 0 for a program that ends, and for a failing one status 1
 /// with the recorded error on stderr.
 fn check(case: &str) {
-    let dir = common::corpus_dir();
+    let dir = source::dir_of(case);
     let expected = std::fs::read_to_string(dir.join(format!("{case}.out")))
         .unwrap_or_else(|error| panic!("{case}: {error}"))
         .replace('\r', "");
@@ -150,11 +205,25 @@ case!(
 case!(syntax_unless_compiles_from_source, "syntax_unless");
 case!(syntax_until_compiles_from_source, "syntax_until");
 case!(syntax_repeat_compiles_from_source, "syntax_repeat");
+case!(syntax_power_compiles_from_source, "syntax_power");
+case!(float_literals_compiles_from_source, "float_literals");
+case!(float_arithmetic_compiles_from_source, "float_arithmetic");
+case!(float_div_by_zero_compiles_from_source, "float_div_by_zero");
+case!(float_infinity_compiles_from_source, "float_infinity");
+case!(
+    float_int_comparisons_compiles_from_source,
+    "float_int_comparisons"
+);
+case!(
+    float_nan_comparisons_compiles_from_source,
+    "float_nan_comparisons"
+);
 
 /// The list of [`ACCEPTED`] is the complement of the refused cases.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 34);
+    assert_eq!(ACCEPTED.len(), 35);
+    assert_eq!(source::ACCEPTED_L1.len(), 6);
 }
 
 macro_rules! refused {
@@ -193,11 +262,6 @@ refused!(
     a_nested_function_is_refused,
     "syntax_nested_functions",
     "a nested function definition"
-);
-refused!(
-    the_power_operator_is_refused,
-    "syntax_power",
-    "the operator `**`"
 );
 
 #[test]

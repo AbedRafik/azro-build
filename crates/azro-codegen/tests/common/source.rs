@@ -39,11 +39,23 @@ pub const ACCEPTED: &[&str] = &[
     "logic_values",
     "syntax_bitwise_operators",
     "syntax_conditional_expression",
+    "syntax_power",
     "syntax_repeat",
     "syntax_unless",
     "syntax_until",
     "while_break_continue",
     "while_loop",
+];
+
+/// The L1 cases the native entry compiles from source (slice R1d: the
+/// floats); [`dir_of`] reads them from `L1`.
+pub const ACCEPTED_L1: &[&str] = &[
+    "float_arithmetic",
+    "float_div_by_zero",
+    "float_infinity",
+    "float_int_comparisons",
+    "float_literals",
+    "float_nan_comparisons",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -63,11 +75,19 @@ pub const REFUSED: &[(&str, &str)] = &[
     ("syntax_lambda", ""),
     ("syntax_match_literal", "`match`"),
     ("syntax_nested_functions", "a nested function definition"),
-    ("syntax_power", "the operator `**`"),
 ];
 
+/// The directory of the corpus holding `case`: `L1` for a case of
+/// [`ACCEPTED_L1`], `L0` otherwise.
+pub fn dir_of(case: &str) -> PathBuf {
+    match ACCEPTED_L1.contains(&case) {
+        true => corpus_dir().with_file_name("L1"),
+        false => corpus_dir(),
+    }
+}
+
 pub fn source_of(case: &str) -> String {
-    std::fs::read_to_string(corpus_dir().join(format!("{case}.az")))
+    std::fs::read_to_string(dir_of(case).join(format!("{case}.az")))
         .unwrap_or_else(|error| panic!("{case}: {error}"))
 }
 
