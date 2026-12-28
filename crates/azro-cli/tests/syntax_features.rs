@@ -1,27 +1,16 @@
-// Integration test: verify individual syntax features work as expected.
+//! The syntax features of the language through `azroc run` (slice R5: the
+//! interpreter is retired). With the feature `llvm23-1` a program of the
+//! subset the native entry translates runs natively; a program outside the
+//! subset is refused with the construct and its position, and nothing runs.
+//! Without the feature nothing runs: `LLVM_NOT_COMPILED_IN`.
 
+mod common;
+
+use common::{NEXT_STEP, outside};
 use std::path::PathBuf;
-use std::process::Command;
 
-fn azroc_binary() -> PathBuf {
-    // Cargo sets `CARGO_BIN_EXE_<name>` to the absolute path of the binary it
-    // built for this test, in debug and release builds and on every platform,
-    // so the lookup does not depend on the target directory layout.
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_azroc") {
-        return PathBuf::from(path);
-    }
-    let paths = [
-        PathBuf::from("target/release/azroc"),
-        PathBuf::from("../target/release/azroc"),
-        PathBuf::from("../../target/release/azroc"),
-    ];
-    for p in &paths {
-        if p.exists() {
-            return p.clone();
-        }
-    }
-    panic!("azroc binary not found; run `cargo build --release` first");
-}
+/// Whether the binary runs programs: the feature `llvm23-1`.
+const NATIVE: bool = cfg!(feature = "llvm23-1");
 
 /// Dedent a multi-line string: find the minimum indentation of non-empty
 /// lines and remove it from all lines. This lets test source strings be
@@ -50,15 +39,16 @@ fn dedent(src: &str) -> String {
     out.trim().to_string()
 }
 
-fn run_src(src: &str) -> (String, String, bool) {
+/// Writes `src` dedented to a temporary `.az` file and runs it with
+/// `azroc run`: the file, its output, its error and whether it succeeded.
+fn run_src(src: &str) -> (PathBuf, String, String, bool) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let id = COUNTER.fetch_add(1, Ordering::SeqCst);
     let tmp = std::env::temp_dir().join(format!("azro_test_{}_{}.az", std::process::id(), id));
-    let dedented = dedent(src);
-    std::fs::write(&tmp, &dedented).unwrap();
+    std::fs::write(&tmp, dedent(src)).unwrap();
 
-    let output = Command::new(azroc_binary())
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_azroc"))
         .arg("run")
         .arg(&tmp)
         .output()
@@ -68,173 +58,223 @@ fn run_src(src: &str) -> (String, String, bool) {
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let success = output.status.success();
-    (stdout, stderr, success)
+    (tmp, stdout, stderr, output.status.success())
 }
 
-#[test]
-fn test_print_shorthand() {
-    let (out, _err, ok) = run_src("? \"hello\"");
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "hello");
+/// The program is outside the subset: `azroc run` exits 1, nothing runs, and
+/// the refusal names `construct` in `function` at its position (with the
+/// feature) or the build (without).
+fn refused(src: &str, function: &str, construct: &str, line: u32, column: u32) {
+    let (file, out, err, ok) = run_src(src);
+    assert!(!ok, "{src}\n{err}");
+    assert!(out.is_empty(), "{src}\n{out}");
+    let name = file.display().to_string();
+    let expected = if NATIVE {
+        outside(function, construct, &name, line, column)
+    } else {
+        common::llvm()
+    };
+    assert!(err.starts_with(&expected), "{src}\n{err}");
+    assert!(err.ends_with(NEXT_STEP), "{src}\n{err}");
+    assert_eq!(err.matches('→').count(), 1, "{src}\n{err}");
 }
 
-#[test]
-fn test_implicit_return() {
-    let (out, _err, ok) = run_src(
-        r#"
-        fn square(n)
-            n * n
-        ? square(5)
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "25");
+#[cfg(feature = "llvm23-1")]
+mod in_the_subset {
+    use super::*;
+
+    /// The program of the subset runs natively: its output, exit 0, no
+    /// error.
+    fn runs(src: &str, expected: &str) {
+        let (_, out, err, ok) = run_src(src);
+        assert!(ok, "stderr: {err}");
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn test_print_shorthand() {
+        runs("? \"hello\"", "hello\n");
+    }
+
+    #[test]
+    fn test_implicit_return() {
+        runs(
+            r#"
+            fn square(n)
+                n * n
+            ? square(5)
+        "#,
+            "25\n",
+        );
+    }
+
+    #[test]
+    fn test_optional_colons() {
+        runs(
+            r#"
+            if true
+                ? "no colon needed"
+        "#,
+            "no colon needed\n",
+        );
+    }
 }
 
-#[test]
-fn test_optional_colons() {
-    let (out, _err, ok) = run_src(
-        r#"
-        if true
-            ? "no colon needed"
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "no colon needed");
-}
+mod outside_the_subset {
+    use super::*;
 
-#[test]
-fn test_pipeline_operator() {
-    let (out, _err, ok) = run_src(
-        r#"
-        fn double(x)
-            x * 2
-        fn add_one(x)
-            x + 1
-        let result = 5 |> double |> add_one
-        ? result
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "11");
-}
+    #[test]
+    fn test_pipeline_operator() {
+        refused(
+            r#"
+            fn double(x)
+                x * 2
+            fn add_one(x)
+                x + 1
+            let result = 5 |> double |> add_one
+            ? result
+        "#,
+            "the top level of the file",
+            "a pipeline",
+            5,
+            14,
+        );
+    }
 
-#[test]
-fn test_null_coalesce() {
-    let (out, _err, ok) = run_src(
-        r#"
-        let x = null
-        let y = x ?? "default"
-        ? y
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "default");
-}
+    #[test]
+    fn test_null_coalesce() {
+        refused(
+            r#"
+            let x = null
+            let y = x ?? "default"
+            ? y
+        "#,
+            "the top level of the file",
+            "the value `none`",
+            1,
+            9,
+        );
+    }
 
-#[test]
-fn test_list_destructuring() {
-    let (out, _err, ok) = run_src(
-        r#"
-        let [a, b, c] = [10, 20, 30]
-        ? $"$a $b $c"
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "10 20 30");
-}
+    #[test]
+    fn test_list_destructuring() {
+        refused(
+            r#"
+            let [a, b, c] = [10, 20, 30]
+            ? $"$a $b $c"
+        "#,
+            "the top level of the file",
+            "a destructuring `let`",
+            1,
+            1,
+        );
+    }
 
-#[test]
-fn test_dict_destructuring() {
-    let (out, _err, ok) = run_src(
-        r#"
-        let {name, age} = {"name": "Alice", "age": 30}
-        ? $"$name is $age"
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "Alice is 30");
-}
+    #[test]
+    fn test_dict_destructuring() {
+        refused(
+            r#"
+            let {name, age} = {"name": "Alice", "age": 30}
+            ? $"$name is $age"
+        "#,
+            "the top level of the file",
+            "a destructuring `let`",
+            1,
+            1,
+        );
+    }
 
-#[test]
-fn test_string_interpolation() {
-    let (out, _err, ok) = run_src(
-        r#"
-        let name = "world"
-        let x = 42
-        ? $"Hello, $name! x = $x"
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "Hello, world! x = 42");
-}
+    #[test]
+    fn test_string_interpolation() {
+        refused(
+            r#"
+            let name = "world"
+            let x = 42
+            ? $"Hello, $name! x = $x"
+        "#,
+            "the top level of the file",
+            "an interpolated string",
+            3,
+            3,
+        );
+    }
 
-#[test]
-fn test_expr_interpolation() {
-    let (out, _err, ok) = run_src(
-        r#"
-        let nums = [1, 2, 3]
-        ? $"sum: ${1 + 2 + 3}, len: ${len(nums)}"
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "sum: 6, len: 3");
-}
+    #[test]
+    fn test_expr_interpolation() {
+        refused(
+            r#"
+            let nums = [1, 2, 3]
+            ? $"sum: ${1 + 2 + 3}, len: ${len(nums)}"
+        "#,
+            "the top level of the file",
+            "a list",
+            1,
+            12,
+        );
+    }
 
-/// The parameters of a function go between parentheses, also when there is
-/// none (card AZ-0049): the spellings `fn greet name` and `fn greet` left the
-/// language; their rejection is frozen by `removed_spellings.rs` and by the
-/// corpus. The function itself keeps its behaviour.
-#[test]
-fn test_parameters_between_parentheses() {
-    let (out, _err, ok) = run_src(
-        r#"
-        fn greet(name)
-            $"Hello, $name!"
-        ? greet("World")
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "Hello, World!");
-}
+    /// The parameters of a function go between parentheses, also when there is
+    /// none (card AZ-0049): the spellings `fn greet name` and `fn greet` left the
+    /// language; their rejection is frozen by `removed_spellings.rs`. The
+    /// function body holds an interpolated string: the refusal names it, in
+    /// the function, at its position.
+    #[test]
+    fn test_parameters_between_parentheses() {
+        refused(
+            r#"
+            fn greet(name)
+                $"Hello, $name!"
+            ? greet("World")
+        "#,
+            "the function `greet`",
+            "an interpolated string",
+            2,
+            5,
+        );
+    }
 
-#[test]
-fn test_match_statement() {
-    let (out, _err, ok) = run_src(
-        r#"
-        let status = 200
-        match status
-            200
-                ? "OK"
-            404
-                ? "Not Found"
-            else
-                ? "Unknown"
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    assert_eq!(out.trim(), "OK");
-}
+    #[test]
+    fn test_match_statement() {
+        refused(
+            r#"
+            let status = 200
+            match status
+                200
+                    ? "OK"
+                404
+                    ? "Not Found"
+                else
+                    ? "Unknown"
+        "#,
+            "the top level of the file",
+            "a `match` statement",
+            2,
+            1,
+        );
+    }
 
-#[test]
-fn test_unless_until_repeat() {
-    let (out, _err, ok) = run_src(
-        r#"
-        let x = 5
-        unless x > 100
-            ? "small"
+    /// The interpolated string of the `until` loop is the first construct the
+    /// native entry refuses (the `unless` before it translates).
+    #[test]
+    fn test_unless_until_repeat() {
+        refused(
+            r#"
+            let x = 5
+            unless x > 100
+                ? "small"
 
-        let i = 0
-        until i >= 3
-            ? $"i=$i"
-            i += 1
+            let i = 0
+            until i >= 3
+                ? $"i=$i"
+                i += 1
 
-        repeat 2
-            ? "rep"
-    "#,
-    );
-    assert!(ok, "stderr: {}", _err);
-    let lines: Vec<&str> = out.trim().lines().collect();
-    assert_eq!(lines, vec!["small", "i=0", "i=1", "i=2", "rep", "rep"]);
+            repeat 2
+                ? "rep"
+        "#,
+            "the top level of the file",
+            "an interpolated string",
+            7,
+            7,
+        );
+    }
 }

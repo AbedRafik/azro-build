@@ -14,14 +14,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use azro_interpreter::{Interpreter, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The name of the program as the user types it, whatever the name of its
 /// file (`azro.exe` on Windows).
 const PROGRAM: &str = "azro";
 
-static NATIVE_LOAD_ASSUME_YES: AtomicBool = AtomicBool::new(false);
+static NATIVE_BUILD_ASSUME_YES: AtomicBool = AtomicBool::new(false);
 
 /// The two streams of the program, each with its own decision of color: the
 /// output stream carries the results, the error stream the diagnostics and
@@ -98,7 +97,7 @@ impl From<Failure> for CommandFailure {
     about = "azro package manager and runner"
 )]
 struct Cli {
-    /// Skip native-module confirmation prompts; security warnings remain visible.
+    /// Skip the confirmation prompt of a native package build; its security warning remains visible.
     #[arg(short = 'y', long = "yes", global = true)]
     yes: bool,
     /// Color the output: auto (on a terminal only), always or never
@@ -170,7 +169,7 @@ enum Command {
     Publish,
 
     // ─────────────────── Native extensions ───────────────────
-    /// Build / load / list native (Rust/C) extensions
+    /// Build / list native (Rust/C) extensions
     Native {
         #[command(subcommand)]
         action: NativeAction,
@@ -189,19 +188,13 @@ enum NativeAction {
         #[arg(long)]
         debug: bool,
     },
-    /// Manually load (register) an installed native module without running a script
-    Load {
-        /// Package name (must be installed under ~/.azro/packages/<name>/)
-        package: String,
-    },
     /// List installed native packages
     List,
 }
 
 fn main() {
-    install_native_loader_hook();
     let cli = parse_cli();
-    NATIVE_LOAD_ASSUME_YES.store(cli.yes, Ordering::Relaxed);
+    NATIVE_BUILD_ASSUME_YES.store(cli.yes, Ordering::Relaxed);
     let streams = Streams::new(cli.color);
     let result = match cli.command {
         Command::Add { package, name } => cmd_add(&package, name, &streams),
@@ -221,7 +214,7 @@ fn main() {
         Command::Verify => cmd_verify(&streams),
         Command::Publish => cmd_publish(&streams),
         Command::Native { action } => cmd_native(action, &streams),
-        Command::Run { file } => cmd_run(&file, &streams),
+        Command::Run { file } => cmd_run(&file),
     };
     if let Err(failure) = result {
         eprintln!("{}", failure.report.render(&streams.diagnostics));
@@ -422,53 +415,13 @@ fn native_failure(message: &str, package_dir: &Path) -> Failure {
     }
 }
 
-/// A native module was not loaded, or not built, because the approval was
-/// not given.
+/// A native package was not built because the approval was not given.
 fn consent_failure(message: &str, action: &str) -> Failure {
     Failure::new(message.to_owned())
         .with_cause("a native module runs with the rights of this user: it is loaded only after a visible approval")
         .with_next_step(format!(
             "review the package, then rerun the command with `--yes` to {action} it"
         ))
-}
-
-/// Install the native-module loader hook so `import <native_pkg>` works
-/// for packages installed under `~/.azro/packages/<name>/` with a
-/// `[native]` section. See `azro-cli/src/main.rs` for the same install.
-fn install_native_loader_hook() {
-    fn hook(
-        _pkg_dir: &std::path::Path,
-        _lib_path: &std::path::Path,
-        _entry_symbol: &str,
-        module_name: &str,
-    ) -> Result<String, String> {
-        // Resolve the canonical installed path again at the load boundary.
-        // Do not trust paths or metadata supplied by the interpreter's
-        // lightweight manifest parser.
-        let pkg_dir = azro_pkg::installed_package_dir(module_name)?;
-        let meta = azro_pkg::read_package_meta(&pkg_dir)?;
-        if meta.name != module_name {
-            return Err(format!(
-                "installed package name mismatch: requested '{}', manifest declares '{}'",
-                module_name, meta.name
-            ));
-        }
-        if meta.kind == azro_pkg::PackageKind::Az {
-            return Err(format!("package '{}' is not a native module", module_name));
-        }
-        let library_path = azro_pkg::checked_native_library_path(&pkg_dir, &meta)?;
-        native_consent::confirm_native_module_load(
-            module_name,
-            &library_path,
-            NATIVE_LOAD_ASSUME_YES.load(Ordering::Relaxed),
-        )?;
-        // Use the exact metadata snapshot that was checked and shown to the
-        // user before approval. Do not re-read package.toml after consent.
-        // SAFETY: the user approved this native module (or supplied -y).
-        // This is consent UX only; the library still has host-process privileges.
-        unsafe { azro_pkg::load_native_module(&pkg_dir, &meta) }
-    }
-    azro_interpreter::set_native_loader_hook(hook);
 }
 
 // =========================================================================
@@ -1717,9 +1670,9 @@ Apache-2.0
                     r#"# azro package: {name} (native extension in Rust)
 #
 # This package is implemented in Rust and compiled to a shared library
-# that azro loads via FFI. Use this template for performance-critical
-# libraries (image processing, math, parsing) where the tree-walking
-# interpreter would be too slow.
+# inside `native/`: `azro native build` builds it with Cargo and `azro verify`
+# checks that the library is there. Use this template for a library
+# implemented in Rust.
 
 name = "{name}"
 version = "0.1.0"
@@ -1779,10 +1732,9 @@ A native azro extension written in Rust.
 ## Why native?
 
 When a library does heavy compute (image processing, math, parsing,
-crypto, signal processing), azro's tree-walking interpreter can be
-10-100x slower than compiled Rust. The native extension template
-lets you write the hot loop in Rust and call it from azro with zero
-boilerplate.
+crypto, signal processing), the hot loop belongs in a compiled language.
+The native extension template lets you write it in Rust, built as a
+shared library inside the package.
 
 ## Build
 
@@ -2506,7 +2458,6 @@ fn install_built_native_library(
 fn cmd_native(action: NativeAction, streams: &Streams) -> Result<(), CommandFailure> {
     match action {
         NativeAction::Build { debug } => cmd_native_build(debug, streams),
-        NativeAction::Load { package } => cmd_native_load(&package, streams),
         NativeAction::List => cmd_native_list(streams),
     }
 }
@@ -2739,7 +2690,7 @@ fn cmd_native_build(debug: bool, streams: &Streams) -> Result<(), CommandFailure
         &meta.name,
         &cwd,
         (!meta.repository.trim().is_empty()).then_some(meta.repository.as_str()),
-        NATIVE_LOAD_ASSUME_YES.load(Ordering::Relaxed),
+        NATIVE_BUILD_ASSUME_YES.load(Ordering::Relaxed),
     )
     .map_err(|message| consent_failure(&message, "build"))?;
 
@@ -2883,52 +2834,6 @@ fn at(mut failure: CommandFailure, place: String) -> CommandFailure {
     failure
 }
 
-/// `azro native load <package>` — manually load (register) an installed
-/// native module without running a script. Useful for debugging.
-fn cmd_native_load(package_name: &str, streams: &Streams) -> Result<(), CommandFailure> {
-    install_native_loader_hook();
-    let package_dir = package(azro_pkg::installed_package_dir(package_name))?;
-    let manifest = package_dir.join("package.toml");
-    let meta = package(azro_pkg::read_package_meta(&package_dir))
-        .map_err(|failure| at(failure, manifest.display().to_string()))?;
-    if meta.name != package_name {
-        return Err(Failure::new(format!(
-            "installed package name mismatch: requested '{}', manifest declares '{}'",
-            safe(package_name, 128),
-            safe(&meta.name, 128)
-        ))
-        .at(manifest.display().to_string())
-        .with_next_step("correct `name` in package.toml, or install the package again")
-        .into());
-    }
-    if meta.kind == azro_pkg::PackageKind::Az {
-        return Err(Failure::new(format!(
-            "package '{}' is not a native module",
-            safe(package_name, 128)
-        ))
-        .at(manifest.display().to_string())
-        .with_next_step("run `azro native list` to see the installed native packages")
-        .into());
-    }
-    let library_path = azro_pkg::checked_native_library_path(&package_dir, &meta)
-        .map_err(|message| native_failure(&message, &package_dir))?;
-    native_consent::confirm_native_module_load(
-        package_name,
-        &library_path,
-        NATIVE_LOAD_ASSUME_YES.load(Ordering::Relaxed),
-    )
-    .map_err(|message| consent_failure(&message, "load"))?;
-    // SAFETY: the user approved loading this native library (or supplied -y).
-    // This is consent UX only; the library still has host-process privileges.
-    let message = unsafe { azro_pkg::load_native_module(&package_dir, &meta) }.map_err(|message| {
-        Failure::new(message)
-            .at(library_path.display().to_string())
-            .with_next_step("run `azro verify` in the directory of the package to check the library, or install the package again with `azro add`")
-    })?;
-    println!("{} {message}", streams.results.success("✓"));
-    Ok(())
-}
-
 /// `azro native list` — list installed packages that have a `[native]` section.
 fn cmd_native_list(streams: &Streams) -> Result<(), CommandFailure> {
     let pkgs_dir = azro_pkg::packages_dir();
@@ -3006,49 +2911,15 @@ fn cmd_native_list(streams: &Streams) -> Result<(), CommandFailure> {
 }
 
 // =========================================================================
-// Run — execute an Azro source file
+// Run — a file through the native entry
 // =========================================================================
 
-fn cmd_run(path: &Path, streams: &Streams) -> Result<(), CommandFailure> {
-    // The source is read as written: the lexer and the parser receive the text
-    // of the file, whatever files lie in its directory.
-    let src = azro_pkg::read_source_file_bounded(path)
-        .map_err(|message| report::unreadable_file(report::FileRefusal::of_path(path), &message))?;
-
-    // The program is parsed once, here. The error of the lexer or of the parser keeps its own
-    // kind (`lex error` or `parse error`): it is not a run-time error.
-    let module = azro_parser::parse(&src)
-        .map_err(|error| report::syntax_error_as(PROGRAM, path, &src, &error, "run"))?;
-    if azro_ast::uses_async_await(&module) {
-        streams.warn("async/await is currently sequential: no concurrency runs");
-    }
-
-    let script_dir = path
-        .canonicalize()
-        .ok()
-        .and_then(|resolved| resolved.parent().map(|parent| parent.to_path_buf()))
-        .or_else(|| path.parent().map(|parent| parent.to_path_buf()));
-    let handle = std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || -> Result<(), azro_interpreter::RuntimeError> {
-            let mut interp = Interpreter::new();
-            interp.script_dir = script_dir.clone();
-            if let Some(directory) = script_dir {
-                interp.globals.define(
-                    "__script_dir__",
-                    Value::Str(directory.to_string_lossy().into_owned()),
-                );
-            }
-            interp.exec_module(&module)
-        })
-        .map_err(report::cannot_spawn)?;
-
-    match handle.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(azro_interpreter::RuntimeError::ProcessExit { code })) => std::process::exit(code),
-        Ok(Err(error)) => Err(report::runtime_error(path, &error).into()),
-        Err(_) => Err(report::thread_panicked("execution thread").into()),
-    }
+/// `azro run`: the route of `azroc run`, shared through the library (the
+/// verification gate, then the native run, or a refusal and nothing
+/// executed). The exit code of a program that runs natively is its own.
+fn cmd_run(path: &Path) -> Result<(), CommandFailure> {
+    let code = azro_cli::native::run_file(path, PROGRAM)?;
+    std::process::exit(code);
 }
 
 #[cfg(test)]

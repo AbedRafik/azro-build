@@ -4,8 +4,8 @@
 //! program, a forged claim is refused and a limit stops without installing.
 //!
 //! No evaluator of `azro_ir::Module` can be used by a test of this crate: the
-//! one of `azro-loopnest` is private to its own tests, and `azro-interpreter`
-//! would add a dependency edge. The equivalence of the installed candidate is
+//! one of `azro-loopnest` is private to its own tests, and no other crate of
+//! the workspace holds one. The equivalence of the installed candidate is
 //! bound by a helper local to this file (a small evaluator of the control flow
 //! and of the arithmetic the fixtures use) and by the bounded comparison of
 //! `azro-loopnest` on small inputs. Both are evidence on these inputs, not a

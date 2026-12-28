@@ -4,7 +4,6 @@ members = [
     "crates/azro-lexer",
     "crates/azro-parser",
     "crates/azro-diagnostics",
-    "crates/azro-interpreter",
     "crates/azro-pkg",
     "crates/azro-cli",
     "crates/azro-codegen",
@@ -32,6 +31,5 @@ repository = "https://github.com/AbedRafik/azro-lang"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 colored = "3"
-libloading = "0.9"
 unicode-ident = "1"
 libc = "0.2"

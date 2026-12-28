@@ -1,10 +1,14 @@
 //! The native entry of `azroc` (slice R1): [`build`] compiles a file to a
-//! native executable, and [`run`], when the feature `llvm23-1` is on,
-//! compiles an ordinary file to a temporary executable and runs it in place
-//! of the interpreter. A file outside the subset the native entry translates
-//! is refused, with the construct and its position; the interpreter is never
-//! the fallback. Without the feature every build is refused by
-//! [`LLVM_NOT_COMPILED_IN`] and `azroc run` keeps the interpreter.
+//! native executable, and [`run_file`] is the route of `azroc run` and of
+//! `azro run`: the file is parsed (a contract clause that requires the
+//! directive `@verify` is the error E-VFY-DIRECTIVE, decision D0023), a
+//! verified file is verified before anything runs (D0022 and D0026: a file the
+//! verification refuses is not executed), then every file the gate admits goes
+//! to [`run`], which compiles it to a temporary executable and runs it. A
+//! file outside the subset the native entry translates is refused, with the
+//! construct and its position; the interpreter is never a route (slice R5).
+//! Without the feature `llvm23-1` every build and every run is refused by
+//! [`LLVM_NOT_COMPILED_IN`] and nothing runs.
 
 use std::path::{Path, PathBuf};
 #[cfg(feature = "llvm23-1")]
@@ -12,10 +16,134 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::report::{self, Failure};
 use azro_ast::Module;
+use azro_verify_pipeline::FileReport;
 
-/// The refusal of a build asked of an `azroc` built without LLVM.
+/// The refusal of a build or of a run asked of an `azroc` built without LLVM.
 pub const LLVM_NOT_COMPILED_IN: &str =
     "LLVM support is not compiled in: rebuild azroc with the cargo feature `llvm23-1`";
+
+/// The step that needs LLVM, or its refusal without it: nothing is built and
+/// nothing runs.
+#[cfg(not(feature = "llvm23-1"))]
+fn not_compiled_in() -> Failure {
+    Failure::new(LLVM_NOT_COMPILED_IN).with_next_step("rebuild with `--features llvm23-1`")
+}
+
+/// Read a source file as written: the lexer and the parser receive the text
+/// of the file, whatever files lie in its directory.
+pub fn read_source(path: &Path) -> Result<String, Failure> {
+    azro_pkg::read_source_file_bounded(path)
+        .map_err(|message| report::unreadable_file(report::FileRefusal::of_path(path), &message))
+}
+
+/// Parses a file for `run`, `check` and `verify`, and reports the error
+/// E-VFY-DIRECTIVE (decision D0023): a `requires` or `ensures` clause of a
+/// file that carries no `@verify` directive. The directive is what applies
+/// the verification to the entire file, so the clause requires it. `lex` and
+/// `ast` do not come here: they show such a file. `program` names the program
+/// and `command` the command of the next step of a syntax error.
+pub fn parse_for_verification(
+    src: &str,
+    path: &Path,
+    program: &str,
+    command: &str,
+) -> Result<Module, Failure> {
+    let module = azro_parser::parse(src)
+        .map_err(|error| report::syntax_error_as(program, path, src, &error, command))?;
+    let Some(azro_ast::VerificationCause::Contract {
+        fn_name,
+        clause,
+        clause_span,
+        ..
+    }) = module.clause_without_directive()
+    else {
+        return Ok(module);
+    };
+    let (article, clause) = match clause {
+        azro_ast::ContractKind::Requires => ("a", "requires"),
+        azro_ast::ContractKind::Ensures => ("an", "ensures"),
+        // The query reports a `requires` or an `ensures` clause only.
+        azro_ast::ContractKind::UnsafeContract => ("an", "unsafe contract"),
+    };
+    Err(report::clause_without_directive(
+        path,
+        src,
+        azro_diagnostics::offset_to_location(src, clause_span.start),
+        clause.chars().count(),
+        article,
+        clause,
+        &fn_name,
+    ))
+}
+
+/// The verification pipeline on one parsed file, under the single Full
+/// edition. The source is the text the module was parsed from: the spans of
+/// the AST are byte offsets in it.
+pub fn verify_parsed(module: &Module, src: &str) -> FileReport {
+    let edition = azro_analysis::Edition::open_default();
+    azro_verify_pipeline::verify_module(module, &edition, src)
+}
+
+/// Why the verification refuses a verified file: a required obligation is
+/// not PROVEN, or the translation reports a construct outside the verified
+/// fragment. A translation diagnostic refuses the file by itself, even
+/// when every translated obligation is PROVEN.
+pub fn reason(report: &FileReport) -> &'static str {
+    if report.diagnostics.is_empty() {
+        "a required obligation is not proved"
+    } else {
+        "a required obligation is not proved or the translation reports a construct outside the verified fragment"
+    }
+}
+
+/// Whether the verification refuses a verified file (decisions D0022 and
+/// D0026). `run`, `check` and `verify` agree on this answer.
+pub fn refused(report: &FileReport) -> bool {
+    report.is_verified() && (!report.artifact_permitted || !report.diagnostics.is_empty())
+}
+
+/// The error of `run` and `check` on a verified file that the verification
+/// refuses. `consequence` ends the message: what the command refuses. The
+/// report of the pipeline is printed before it.
+pub fn refusal(path: &Path, report: &FileReport, consequence: &str) -> Failure {
+    report::verification_refused(path, reason(report), consequence)
+}
+
+/// The lines of the report of the verification, on the output stream
+/// (`check`, `verify`) or on the error stream (`run`): the output stream is
+/// the program's.
+pub fn print_report(report: &FileReport, on_stdout: bool) {
+    for line in report.describe() {
+        let line = azro_pkg::sanitize_terminal_text(&line, 4096);
+        if on_stdout {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// The route of `azroc run` and of `azro run`, one implementation for the two
+/// binaries: `input` is read as written, parsed (E-VFY-DIRECTIVE) and
+/// verified; a verified file the verification refuses is not executed; every
+/// other file goes to the native entry, whose exit status is returned: the
+/// exit code of a program that runs is its own. `program` names the program of
+/// the next step of a syntax error.
+pub fn run_file(input: &Path, program: &str) -> Result<i32, Failure> {
+    let src = read_source(input)?;
+    // The program is parsed once, here. The error of the lexer or of the parser keeps its own
+    // kind (`lex error` or `parse error`), as with `azroc check`: it is not a run-time error.
+    let module = parse_for_verification(&src, input, program, "run")?;
+    // A verified file is verified before it runs (decision D0022): `run` and
+    // `check` agree on it. An ordinary file receives no obligation. The
+    // report goes to the error stream: the output stream is the program's.
+    let report = verify_parsed(&module, &src);
+    if refused(&report) {
+        print_report(&report, false);
+        return Err(refusal(input, &report, "the file is not executed"));
+    }
+    run(input, &src, &module)
+}
 
 /// Where [`build`] writes the executable of `input` when no path is given:
 /// next to the source, named after it without `.az` (`dir/prog.az` gives
@@ -47,11 +175,15 @@ pub fn outside(
             "{} in {function}, which is outside the subset the native compiler builds",
             first.message
         ),
-        place: Some(format!("{}:{}:{}", input.display(), first.line, first.column)),
+        place: Some(format!(
+            "{}:{}:{}",
+            input.display(),
+            first.line,
+            first.column
+        )),
         excerpt: None,
         cause: None,
-        next_step: "remove the construct, or run the file with an `azroc` built without the feature `llvm23-1`"
-            .to_owned(),
+        next_step: "remove the construct, then rerun the command".to_owned(),
     }
 }
 
@@ -99,9 +231,7 @@ pub fn build(input: &Path, source: &str, output: Option<&Path>) -> Result<PathBu
 /// The step that needs LLVM, or its refusal without it.
 #[cfg(not(feature = "llvm23-1"))]
 fn compile(_: &Path, _: &str, _: &Module, _: Option<&Path>) -> Result<PathBuf, Failure> {
-    Err(Failure::new(LLVM_NOT_COMPILED_IN).with_next_step(
-        "rebuild with `--features llvm23-1`, or run the file with `azroc run`".to_owned(),
-    ))
+    Err(not_compiled_in())
 }
 
 #[cfg(feature = "llvm23-1")]
@@ -130,14 +260,15 @@ fn compile(
             input.display()
         ))
     })?;
-    let runtime =
-        azro_codegen::link::locate_runtime_staticlib().map_err(|message| {
-            Failure::new(format!("the runtime library of the native entry is not found: {message}"))
-            .with_next_step(
-                "set `AZRO_RUNTIME_STATICLIB` to the path of the static library `libazro_runtime.a`"
-                    .to_owned(),
-            )
-        })?;
+    let runtime = azro_codegen::link::locate_runtime_staticlib().map_err(|message| {
+        Failure::new(format!(
+            "the runtime library of the native entry is not found: {message}"
+        ))
+        .with_next_step(
+            "set `AZRO_RUNTIME_STATICLIB` to the path of the static library `libazro_runtime.a`"
+                .to_owned(),
+        )
+    })?;
     azro_codegen::link::link_executable(&compiled.object_path, &runtime, &output)
         .map_err(|error| Failure::new(format!("cannot link {}: {error:?}", output.display())))?;
     let _ = std::fs::remove_dir_all(&work);
@@ -156,10 +287,10 @@ pub fn compile_to_temp(input: &Path, source: &str, module: &Module) -> Result<Pa
     Ok(program)
 }
 
-/// Runs the parsed ordinary file `input` natively: compiles it to a
-/// temporary executable, which is removed afterwards, runs it with the
-/// standard streams of this process and returns its exit status. A file
-/// outside the subset is refused and nothing runs.
+/// Runs the parsed file `input` natively: compiles it to a temporary
+/// executable, which is removed afterwards, runs it with the standard streams
+/// of this process and returns its exit status. A file outside the subset
+/// is refused and nothing runs.
 #[cfg(feature = "llvm23-1")]
 pub fn run(input: &Path, source: &str, module: &Module) -> Result<i32, Failure> {
     let program = compile_to_temp(input, source, module)?;
@@ -170,4 +301,11 @@ pub fn run(input: &Path, source: &str, module: &Module) -> Result<i32, Failure> 
         let _ = std::fs::remove_dir_all(dir);
     }
     Ok(status?.code().unwrap_or(report::EXIT_FAILURE))
+}
+
+/// The run of a file asked of an `azroc` built without LLVM: refused, and
+/// nothing runs.
+#[cfg(not(feature = "llvm23-1"))]
+pub fn run(_: &Path, _: &str, _: &Module) -> Result<i32, Failure> {
+    Err(not_compiled_in())
 }

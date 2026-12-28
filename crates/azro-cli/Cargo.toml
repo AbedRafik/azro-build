@@ -21,7 +21,7 @@ name = "azro"
 path = "src/pkg.rs"
 
 [features]
-# The native entry (`azroc build`, and `azroc run` of an ordinary file): LLVM 23.1 through `azro-codegen`.
+# The native entry (`azroc build`, `azroc run`, `azro run`): LLVM 23.1 through `azro-codegen`.
 llvm23-1 = ["dep:azro-codegen", "azro-codegen?/llvm23-1"]
 
 [dependencies]
@@ -29,7 +29,6 @@ azro-ast = { path = "../azro-ast" }
 azro-lexer = { path = "../azro-lexer" }
 azro-parser = { path = "../azro-parser" }
 azro-diagnostics = { path = "../azro-diagnostics" }
-azro-interpreter = { path = "../azro-interpreter" }
 azro-pkg = { path = "../azro-pkg" }
 azro-analysis = { path = "../azro-analysis" }
 azro-verify-pipeline = { path = "../azro-verify-pipeline" }
