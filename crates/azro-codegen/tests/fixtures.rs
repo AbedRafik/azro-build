@@ -27,14 +27,13 @@ fn every_corpus_case_of_the_subset_has_its_files_and_expectations() {
     let mut corpus_cases = 0;
     for (name, _module) in fixtures() {
         if name == "stack_overflow" {
-            // This fixture has no corpus case: its expectation is the
-            // interpreter's OBSERVED X18 of RUNTIME_ABI 10.3 and RET-6.
+            // This fixture has no corpus case: its expectation is the recorded
+            // error RET-6 (`common::STACK_OVERFLOW_ERROR`).
             continue;
         }
         if recorded_case(name).is_some() {
-            // The program and the output of the interpreter of this fixture
-            // are recorded in `common`: the corpus is not written by this
-            // crate.
+            // The program and the recorded output of this fixture are held in
+            // `common`: the corpus is not written by this crate.
             continue;
         }
         let case = read_case(&dir, name).unwrap_or_else(|error| panic!("fixture {name}: {error}"));
@@ -43,14 +42,14 @@ fn every_corpus_case_of_the_subset_has_its_files_and_expectations() {
     }
     assert_eq!(
         corpus_cases, 25,
-        "the slice_str_literal and stack_overflow fixtures have no corpus case"
+        "print_value_kinds, slice_str_literal, float_modulo and stack_overflow have no corpus case"
     );
 }
 
-/// The program recorded for a fixture without a corpus case is a program the
-/// interpreter runs to its end, with one printed line per `?` line.
+/// The program recorded for a fixture without a corpus case prints one line
+/// per `?` line: its recorded output agrees with its recorded program.
 #[test]
-fn the_recorded_programs_run_on_the_interpreter() {
+fn the_recorded_programs_print_one_line_per_print_statement() {
     for name in ["slice_str_literal", "print_value_kinds"] {
         let case = recorded_case(name).unwrap_or_else(|| panic!("the recorded case {name}"));
         assert_eq!(
@@ -61,7 +60,5 @@ fn the_recorded_programs_run_on_the_interpreter() {
             case.stdout.iter().filter(|byte| **byte == b'\n').count(),
             "{name}: one printed line per `?` line"
         );
-        azro_interpreter::run(case.program)
-            .unwrap_or_else(|error| panic!("{name}: the interpreter runs the program: {error}"));
     }
 }

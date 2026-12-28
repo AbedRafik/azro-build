@@ -75,7 +75,6 @@ version = "0.1.0"
 name = "azro-codegen"
 version = "0.1.0"
 dependencies = [
- "azro-interpreter",
  "azro-ir",
  "azro-opt",
  "azro-parser",
