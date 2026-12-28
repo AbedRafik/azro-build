@@ -1,4 +1,4 @@
-// azro — package manager + syntax profile manager + runner for azro lang
+// azro — package manager and runner for azro lang
 //
 // The results go to the output stream; the notes, the warnings and the
 // failures go to the error stream. Both speak through the roles of `term`
@@ -90,23 +90,12 @@ impl From<Failure> for CommandFailure {
     }
 }
 
-impl CommandFailure {
-    /// A usage error: the exit code is 2, as for every usage error of
-    /// `azroc`.
-    fn usage(report: Failure) -> Self {
-        Self {
-            report: Box::new(report),
-            code: EXIT_USAGE,
-        }
-    }
-}
-
 #[derive(Parser)]
 #[command(
     name = "azro",
     version = env!("AZRO_BUILD_VERSION"),
     author = "Abed Rafik",
-    about = "azro package manager, syntax profile manager, and runner"
+    about = "azro package manager and runner"
 )]
 struct Cli {
     /// Skip native-module confirmation prompts; security warnings remain visible.
@@ -187,15 +176,8 @@ enum Command {
         action: NativeAction,
     },
 
-    // ─────────────────── Syntax profiles ───────────────────
-    /// Manage syntax profiles (init / apply / validate / info)
-    Syntax {
-        #[command(subcommand)]
-        action: SyntaxAction,
-    },
-
     // ─────────────────── Execution ───────────────────
-    /// Run an Azro source file (with syntax profile discovery)
+    /// Run an Azro source file
     Run { file: PathBuf },
 }
 
@@ -214,32 +196,6 @@ enum NativeAction {
     },
     /// List installed native packages
     List,
-}
-
-#[derive(Subcommand)]
-enum SyntaxAction {
-    /// Create a new syntax.toml in the current directory
-    #[command(
-        long_about = "Create a new syntax profile (syntax.toml) in the current directory, from a template.",
-        after_long_help = "Templates:\n  hindi     the Hindi profile (Devanagari)\n  python    the Python-style profile\n  blank     a profile without aliases, to write your own\n\nExamples:\n  azro syntax init --template hindi\n  azro syntax init --template python\n  azro syntax init"
-    )]
-    Init {
-        /// Profile template to use: hindi, python, or blank
-        #[arg(long, default_value = "blank")]
-        template: String,
-        /// Output filename (default: syntax.toml)
-        #[arg(long)]
-        output: Option<String>,
-    },
-    /// Rewrite source files in the profile's preferred form
-    Apply {
-        /// File to rewrite, or "*" to rewrite all .az files in the current directory
-        target: String,
-    },
-    /// Validate the current syntax.toml
-    Validate,
-    /// Display loaded syntax information
-    Info,
 }
 
 fn main() {
@@ -265,7 +221,6 @@ fn main() {
         Command::Verify => cmd_verify(&streams),
         Command::Publish => cmd_publish(&streams),
         Command::Native { action } => cmd_native(action, &streams),
-        Command::Syntax { action } => cmd_syntax(action, &streams),
         Command::Run { file } => cmd_run(&file, &streams),
     };
     if let Err(failure) = result {
@@ -475,24 +430,6 @@ fn consent_failure(message: &str, action: &str) -> Failure {
         .with_next_step(format!(
             "review the package, then rerun the command with `--yes` to {action} it"
         ))
-}
-
-/// A failure about the syntax profile: the message says what, the profile
-/// is where.
-fn profile_failure(message: &str, path: Option<&Path>) -> Failure {
-    let failure = report::profile_error(message);
-    match path {
-        Some(path) => failure.at(path.display().to_string()),
-        None => failure,
-    }
-}
-
-/// No syntax profile was found for the current directory.
-fn no_profile(cwd: &Path) -> Failure {
-    Failure::new("no syntax.toml found for the current directory")
-        .at(cwd.display().to_string())
-        .with_cause("a syntax profile is looked up in the current directory and in the directories above it")
-        .with_next_step("run `azro syntax init --template hindi` to create one, or run the command in the directory of the profile")
 }
 
 /// Install the native-module loader hook so `import <native_pkg>` works
@@ -3069,461 +3006,14 @@ fn cmd_native_list(streams: &Streams) -> Result<(), CommandFailure> {
 }
 
 // =========================================================================
-// Syntax profile management
-// =========================================================================
-
-fn cmd_syntax(action: SyntaxAction, streams: &Streams) -> Result<(), CommandFailure> {
-    match action {
-        SyntaxAction::Init { template, output } => cmd_syntax_init(&template, output, streams),
-        SyntaxAction::Apply { target } => cmd_syntax_apply(&target, streams),
-        SyntaxAction::Validate => cmd_syntax_validate(streams),
-        SyntaxAction::Info => cmd_syntax_info(streams),
-    }
-}
-
-fn cmd_syntax_init(
-    template: &str,
-    output: Option<String>,
-    streams: &Streams,
-) -> Result<(), CommandFailure> {
-    let filename = output.unwrap_or_else(|| "syntax.toml".into());
-    let path = PathBuf::from(&filename);
-
-    if path.exists() {
-        return Err(Failure::new(format!(
-            "syntax profile '{}' already exists",
-            safe(&filename, 240)
-        ))
-        .at(path.display().to_string())
-        .with_cause("`azro syntax init` does not overwrite a profile")
-        .with_next_step("edit that file, or choose another name with `--output`")
-        .into());
-    }
-
-    let content = match template {
-        "hindi" => azro_syntax::HINDI_PROFILE_TEMPLATE,
-        "python" => azro_syntax::PYTHON_PROFILE_TEMPLATE,
-        "blank" | "custom" | "" => azro_syntax::BLANK_PROFILE_TEMPLATE,
-        other => {
-            // A template that does not exist is a usage error: the templates
-            // are read in the help of the command.
-            return Err(CommandFailure::usage(
-                Failure::new(format!("unknown template '{}'", safe(other, 64)))
-                    .with_cause("the templates are hindi, python and blank")
-                    .with_next_step("run `azro syntax init --help` to read the usage"),
-            ));
-        }
-    };
-
-    fs::write(&path, content).map_err(|error| cannot_write(&filename, error))?;
-
-    println!(
-        "{} created {} (template: {})",
-        streams.results.success("✓"),
-        streams.results.heading(&safe(&filename, 240)),
-        safe(template, 64)
-    );
-    println!();
-    println!("Edit the file to customize your syntax, then run:");
-    println!(
-        "  {} — verify the profile is valid",
-        streams.results.accent("azro syntax validate")
-    );
-    println!(
-        "  {} — rewrite source files in the profile's preferred form",
-        streams.results.accent("azro syntax apply main.az")
-    );
-    println!(
-        "  {} — run a program (the profile is auto-discovered)",
-        streams.results.accent("azro run main.az")
-    );
-
-    Ok(())
-}
-
-static SYNTAX_REWRITE_TEMP_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Replace a regular source file without writing through a symlink or hard link.
-fn atomic_rewrite_source(path: &Path, content: &str) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("cannot inspect {}: {}", path.display(), error))?;
-    if !metadata.file_type().is_file() {
-        return Err(format!(
-            "refusing to rewrite non-regular or symlink path: {}",
-            path.display()
-        ));
-    }
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| format!("source path has no file name: {}", path.display()))?;
-    let (temporary_path, mut temporary_file) = loop {
-        let id = SYNTAX_REWRITE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut name = std::ffi::OsString::from(".");
-        name.push(file_name);
-        name.push(format!(".azro-rewrite-{}-{}.tmp", std::process::id(), id));
-        let candidate = parent.join(name);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("cannot create rewrite staging file: {}", error)),
-        }
-    };
-
-    let write_result = temporary_file
-        .write_all(content.as_bytes())
-        .and_then(|_| temporary_file.sync_all())
-        .and_then(|_| temporary_file.set_permissions(metadata.permissions()));
-    drop(temporary_file);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(format!("cannot stage rewritten source: {}", error));
-    }
-
-    #[cfg(windows)]
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(format!("cannot replace source file: {}", error));
-        }
-    }
-
-    if let Err(error) = fs::rename(&temporary_path, path) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(format!("cannot atomically replace source file: {}", error));
-    }
-    Ok(())
-}
-
-/// The syntax profile that applies to `cwd`: where it is and what it
-/// rewrites. `None` when no profile is found.
-fn load_table(cwd: &Path) -> Result<Option<(PathBuf, azro_syntax::SyntaxTable)>, CommandFailure> {
-    let Some(path) =
-        azro_syntax::discover(cwd).map_err(|message| profile_failure(&message, None))?
-    else {
-        return Ok(None);
-    };
-    let profile = azro_syntax::load_profile(&path)
-        .map_err(|message| profile_failure(&message, Some(&path)))?;
-    if !profile.enabled {
-        return Err(Failure::new(format!(
-            "syntax profile '{}' is disabled (enabled = false)",
-            safe(&path.display().to_string(), 240)
-        ))
-        .at(path.display().to_string())
-        .with_next_step("set `enabled = true` in the profile, then rerun the command")
-        .into());
-    }
-    if let Err(errors) = azro_syntax::validate_profile(&profile) {
-        return Err(invalid_profile(
-            &path,
-            errors.iter().map(|error| error.message.as_str()),
-        ));
-    }
-    Ok(Some((
-        path,
-        azro_syntax::SyntaxTable::from_profile(&profile),
-    )))
-}
-
-/// A profile that fails its validation: its errors are the cause.
-fn invalid_profile<'a>(path: &Path, messages: impl IntoIterator<Item = &'a str>) -> CommandFailure {
-    let messages: Vec<&str> = messages.into_iter().collect();
-    let shown: Vec<String> = messages
-        .iter()
-        .take(3)
-        .map(|message| safe(message, 200))
-        .collect();
-    let mut cause = shown.join("; ");
-    if messages.len() > shown.len() {
-        cause.push_str(&format!("; and {} more", messages.len() - shown.len()));
-    }
-    Failure::new(format!(
-        "syntax profile is invalid: {} validation error(s)",
-        messages.len()
-    ))
-    .at(path.display().to_string())
-    .with_cause(cause)
-    .with_next_step("correct the profile, then rerun `azro syntax validate`")
-    .into()
-}
-
-/// One file the profile could not rewrite: its report goes to the error
-/// stream and the other files are still processed.
-fn refused_file(file: &Path, what: &str, error: &str, next_step: &str, streams: &Streams) {
-    eprintln!(
-        "{}",
-        Failure::new(format!("{what}: {error}"))
-            .at(file.display().to_string())
-            .with_next_step(next_step)
-            .render(&streams.diagnostics)
-    );
-}
-
-fn cmd_syntax_apply(target: &str, streams: &Streams) -> Result<(), CommandFailure> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let Some((profile_path, table)) = load_table(&cwd)? else {
-        return Err(no_profile(&cwd).into());
-    };
-
-    if table.is_canonical {
-        return Err(Failure::new("the syntax profile is canonical: there is nothing to apply")
-            .at(profile_path.display().to_string())
-            .with_next_step("run `azro syntax init --template hindi` to create a profile that rewrites the keywords")
-            .into());
-    }
-
-    let files: Vec<PathBuf> = if target == "*" {
-        let mut collected = Vec::new();
-        let entries = fs::read_dir(&cwd).map_err(|error| {
-            system_failure(
-                FileRefusal::of_error(&error),
-                &format!("cannot read the directory '{}': {error}", cwd.display()),
-            )
-        })?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(ext) = path.extension()
-                && ext == "az"
-            {
-                collected.push(path);
-            }
-        }
-        collected.sort();
-        collected
-    } else {
-        vec![PathBuf::from(target)]
-    };
-
-    if files.is_empty() {
-        println!("No .az files to apply.");
-        return Ok(());
-    }
-
-    streams.note(&format!(
-        "applying the syntax profile '{}' to {} file(s)",
-        safe(&table.profile_name, 240),
-        files.len()
-    ));
-    println!();
-
-    let mut total_conversions = 0usize;
-    let regular = "give a regular file of Azro source, not a symbolic link or a directory";
-    let readable = "check that the file is a regular file of UTF-8 text this user can read";
-    let writable = "check that this user can write in the directory of the file, and that the file is a regular file";
-    for file in &files {
-        match fs::symlink_metadata(file) {
-            Ok(metadata) if metadata.file_type().is_file() => {}
-            Ok(_) => {
-                refused_file(
-                    file,
-                    "refusing to rewrite the source",
-                    "it is not a regular file",
-                    regular,
-                    streams,
-                );
-                continue;
-            }
-            Err(error) => {
-                refused_file(
-                    file,
-                    "cannot inspect the source",
-                    &error.to_string(),
-                    readable,
-                    streams,
-                );
-                continue;
-            }
-        }
-        let raw = match azro_pkg::read_source_file_bounded(file) {
-            Ok(source) => source,
-            Err(error) => {
-                refused_file(file, "cannot read the source", &error, readable, streams);
-                continue;
-            }
-        };
-        let rewritten = table.to_profile(&raw);
-        if raw == rewritten {
-            streams.muted(&format!(
-                "{} (no changes)",
-                safe(&file.display().to_string(), 240)
-            ));
-            continue;
-        }
-        let conversions = count_token_changes(&raw, &rewritten);
-        total_conversions += conversions;
-        match atomic_rewrite_source(file, &rewritten) {
-            Ok(()) => streams.ok(&format!(
-                "{} ({conversions} conversions)",
-                safe(&file.display().to_string(), 240)
-            )),
-            Err(error) => refused_file(
-                file,
-                "cannot safely rewrite the source",
-                &error,
-                writable,
-                streams,
-            ),
-        }
-    }
-
-    println!();
-    println!(
-        "{} {total_conversions} total conversion(s) across {} file(s)",
-        streams.results.success("✓"),
-        files.len()
-    );
-    Ok(())
-}
-
-fn count_token_changes(original: &str, rewritten: &str) -> usize {
-    let orig_tokens: Vec<&str> = original.split_whitespace().collect();
-    let new_tokens: Vec<&str> = rewritten.split_whitespace().collect();
-    let mut changes = 0;
-    let n = orig_tokens.len().max(new_tokens.len());
-    for i in 0..n {
-        let a = orig_tokens.get(i).copied().unwrap_or("");
-        let b = new_tokens.get(i).copied().unwrap_or("");
-        if a != b {
-            changes += 1;
-        }
-    }
-    changes
-}
-
-fn cmd_syntax_validate(streams: &Streams) -> Result<(), CommandFailure> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let Some(path) =
-        azro_syntax::discover(&cwd).map_err(|message| profile_failure(&message, None))?
-    else {
-        return Err(no_profile(&cwd).into());
-    };
-    let profile = azro_syntax::load_profile(&path)
-        .map_err(|message| profile_failure(&message, Some(&path)))?;
-
-    println!(
-        "{}",
-        streams.results.heading(&format!(
-            "Syntax profile {}",
-            safe(&path.display().to_string(), 240)
-        ))
-    );
-    println!("  name:        {}", safe(&profile.name, 240));
-    println!("  description: {}", safe(&profile.description, 400));
-    println!("  author:      {}", safe(&profile.author, 240));
-    println!("  version:     {}", profile.version);
-    println!("  enabled:     {}", profile.enabled);
-    println!("  canonical:   {}", profile.canonical);
-    println!("  keywords:    {} entries", profile.keywords.len());
-    println!("  operators:   {} entries", profile.operators.len());
-    println!("  stdlib:      {} entries", profile.stdlib.len());
-    println!("  language:    {} entries", profile.language.len());
-    println!();
-
-    match azro_syntax::validate_profile(&profile) {
-        Ok(()) => {
-            println!("{} syntax profile is valid", streams.results.success("✓"));
-            Ok(())
-        }
-        Err(errors) => {
-            for error in &errors {
-                eprintln!(
-                    "  {} {}",
-                    streams.diagnostics.error("✗"),
-                    safe(&error.message, 400)
-                );
-            }
-            Err(invalid_profile(
-                &path,
-                errors.iter().map(|error| error.message.as_str()),
-            ))
-        }
-    }
-}
-
-fn cmd_syntax_info(streams: &Streams) -> Result<(), CommandFailure> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let table =
-        azro_syntax::load_for_dir(&cwd).map_err(|message| profile_failure(&message, None))?;
-
-    println!("{}", streams.results.heading("Azro syntax profile"));
-    println!("  name:        {}", safe(&table.profile_name, 240));
-    println!("  description: {}", safe(&table.profile_description, 400));
-    println!("  author:      {}", safe(&table.profile_author, 240));
-    println!("  canonical:   {}", table.is_canonical);
-    println!("  aliases:     {}", table.alias_count());
-
-    if table.is_canonical {
-        println!();
-        println!("Using canonical Azro syntax: no profile is loaded.");
-        println!(
-            "To create a profile, run: {}",
-            streams.results.accent("azro syntax init --template hindi")
-        );
-        return Ok(());
-    }
-
-    let keywords = table.keyword_entries();
-    if !keywords.is_empty() {
-        println!();
-        println!("Keyword aliases ({}):", keywords.len());
-        for (canonical, preferred) in &keywords {
-            println!(
-                "  {} = {}",
-                streams.results.secondary(&safe(canonical, 128)),
-                streams.results.heading(&safe(preferred, 128))
-            );
-        }
-    }
-
-    let stdlib = table.stdlib_entries();
-    if !stdlib.is_empty() {
-        println!("Stdlib aliases ({}):", stdlib.len());
-        for (canonical, preferred) in &stdlib {
-            println!(
-                "  {} = {}",
-                streams.results.secondary(&safe(canonical, 128)),
-                streams.results.heading(&safe(preferred, 128))
-            );
-        }
-    }
-
-    Ok(())
-}
-
-// =========================================================================
-// Run — execute an Azro source file with syntax profile discovery
+// Run — execute an Azro source file
 // =========================================================================
 
 fn cmd_run(path: &Path, streams: &Streams) -> Result<(), CommandFailure> {
-    let raw = azro_pkg::read_source_file_bounded(path)
+    // The source is read as written: the lexer and the parser receive the text
+    // of the file, whatever files lie in its directory.
+    let src = azro_pkg::read_source_file_bounded(path)
         .map_err(|message| report::unreadable_file(report::FileRefusal::of_path(path), &message))?;
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let table =
-        azro_syntax::load_for_dir(&cwd).map_err(|message| profile_failure(&message, None))?;
-    let src = if table.is_canonical {
-        raw
-    } else {
-        streams.note(&format!(
-            "applying the syntax profile '{}'",
-            safe(&table.profile_name, 240)
-        ));
-        table.to_canonical(&raw)
-    };
 
     // The program is parsed once, here. The error of the lexer or of the parser keeps its own
     // kind (`lex error` or `parse error`): it is not a run-time error.
@@ -3707,64 +3197,5 @@ mod native_build_artifact_tests {
             b"do not modify"
         );
         fs::remove_dir_all(root).expect("cleanup");
-    }
-}
-
-#[cfg(test)]
-mod syntax_apply_file_security_tests {
-    use super::atomic_rewrite_source;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
-    fn test_dir() -> PathBuf {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("azro-syntax-rewrite-{}-{}", std::process::id(), id));
-        std::fs::create_dir(&path).expect("create test directory");
-        path
-    }
-
-    #[test]
-    fn atomically_rewrites_regular_files() {
-        let root = test_dir();
-        let file = root.join("main.az");
-        std::fs::write(&file, "old").unwrap();
-        atomic_rewrite_source(&file, "new").unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn replaces_symlink_entry_without_modifying_its_target() {
-        use std::os::unix::fs::symlink;
-        let root = test_dir();
-        let target = root.join("outside.txt");
-        let link = root.join("linked.az");
-        std::fs::write(&target, "sensitive original").unwrap();
-        symlink(&target, &link).unwrap();
-
-        assert!(atomic_rewrite_source(&link, "rewritten").is_err());
-        assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
-            "sensitive original"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn replacement_does_not_modify_other_hard_links() {
-        let root = test_dir();
-        let file = root.join("main.az");
-        let other_link = root.join("other.txt");
-        std::fs::write(&file, "original").unwrap();
-        std::fs::hard_link(&file, &other_link).unwrap();
-        atomic_rewrite_source(&file, "updated").unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "updated");
-        assert_eq!(std::fs::read_to_string(&other_link).unwrap(), "original");
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

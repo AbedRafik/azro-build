@@ -269,14 +269,6 @@ pub fn clause_without_directive(
     ))
 }
 
-/// A syntax profile that cannot be applied: `message` is the message of the
-/// loader; it names the file of the profile.
-pub fn profile_error(message: &str) -> Failure {
-    Failure::new(format!("syntax profile error: {message}")).with_next_step(
-        "correct the syntax profile named above, then rerun the command; `azro syntax validate` says what is wrong in it",
-    )
-}
-
 /// The interpreter cannot start its thread.
 pub fn cannot_spawn(error: std::io::Error) -> Failure {
     Failure::new(format!("spawn: {error}")).with_next_step(
@@ -778,13 +770,6 @@ mod tests {
 
     #[test]
     fn the_other_failures_have_one_next_step() {
-        assert!(
-            profile_error(
-                "invalid syntax profile 'syntax.toml': unsupported syntax profile version 2"
-            )
-            .next_step
-            .contains("azro syntax validate")
-        );
         assert!(
             verification_refused(
                 Path::new("a.az"),
