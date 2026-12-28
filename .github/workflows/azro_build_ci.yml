@@ -32,6 +32,22 @@ jobs:
       - name: Check out the snapshot
         shell: bash
         run: git clone --no-tags --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_WORKSPACE"
+      - name: Public boundary of the build repository
+        # The repository is public: it holds code, build inputs, the license and
+        # this workflow only. A Markdown file, a directory of the private laboratory
+        # or the pattern of a credential in the tree turns the run red before
+        # anything is built, and a red run is never promoted. Only the names of the
+        # files are printed, never a matching line.
+        shell: bash
+        run: |
+          set -euo pipefail
+          markdown=$(git ls-files '*.md' '*.markdown' | grep -vE '^(LICENSE|NOTICE)' || true)
+          if [ -n "$markdown" ]; then echo "::error::Markdown files in the build repository: $markdown"; exit 1; fi
+          memory=$(git ls-files | grep -E '^(MEMORY|AGENTS|SESSIONS|COMMUNICATION|RESEARCH|EXPERIMENTS)/' || true)
+          if [ -n "$memory" ]; then echo "::error::Directories of the private laboratory in the build repository: $memory"; exit 1; fi
+          secrets=$(git grep -lIE 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|x-access-token:' -- . || true)
+          if [ -n "$secrets" ]; then echo "::error::The pattern of a credential is in the build repository: $secrets"; exit 1; fi
+          echo "The tree holds $(git ls-files | wc -l) files: code, build inputs, the license and the workflow."
       - name: Install the pinned toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
