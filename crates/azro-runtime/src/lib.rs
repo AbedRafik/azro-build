@@ -20,14 +20,17 @@
 //! the managed heap lives in [`heap`], which R1 starts, R2 stops and R18 is
 //! the first service to allocate from.
 //!
-//! The services of the explicit domain (decision D-05) live in [`explicit`]:
-//! they are Rust services beside the ABI services and add no C symbol.
+//! R20 and R21 are the services of the explicit domain (decision D-05,
+//! AZ-0145 slice 1): the allocation and the release of a block of host
+//! memory, never of the managed heap. The Rust services of the domain live
+//! in [`explicit`]; these two alone cross the boundary of generated code.
 
 pub mod explicit;
 pub mod heap;
 
 use std::ffi::c_void;
 use std::io::Write;
+use std::ptr::NonNull;
 
 use azro_diagnostics::RuntimeError;
 use explicit::rooted::RootStructure;
@@ -881,6 +884,132 @@ pub unsafe extern "C" fn azro_rt_release_handle(ctx: *mut AzroThread, handle: u6
             Err(error) => error.code(),
         }
     })
+}
+
+/// The text of the code 14 for arguments R20 or R21 refuse: a negative size
+/// or alignment, or an allocator other than the host allocator.
+fn unsupported_block(size: i64, align: i64, allocator: i32) -> String {
+    format!(
+        "unsupported explicit block: size {size}, alignment {align}, allocator {allocator}: \
+         the size and the alignment are not negative and the allocator is the host allocator alone (0)"
+    )
+}
+
+/// R20: `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
+/// int64_t size, int64_t align, int32_t allocator)`.
+///
+/// Allocates `size` bytes placed at a multiple of `align` through the host
+/// allocator (`allocator` 0, the only one of the first slice) and writes the
+/// address to `*out` on `AZ_OK` only; the memory is not initialized, generated
+/// code stores the value into the block. The block is host memory: the
+/// service creates no managed object and never collects (M3). The layout is
+/// built by `BlockLayout::new`: an alignment that is not a power of two is
+/// `AZ_ERR_INTERNAL` with the detail of the domain, a size that overflows
+/// `isize` once rounded up is `AZ_ERR_SIZE_LIMIT` (13), an exhausted host
+/// memory is `AZ_ERR_OUT_OF_MEMORY` (15, `memory error: out of memory`). A
+/// negative size or alignment and an allocator other than 0 are
+/// `AZ_ERR_UNSUPPORTED` (14): the compiler of this slice emits none. A panic
+/// caught in the service records `AZ_ERR_INTERNAL`.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `out` is a caller-owned
+/// pointer slot, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_mem_block_alloc(
+    ctx: *mut AzroThread,
+    out: *mut *mut c_void,
+    size: i64,
+    align: i64,
+    allocator: i32,
+) -> i32 {
+    guarded(ctx, "azro_mem_block_alloc", || {
+        if size < 0 || align < 0 || allocator != explicit::block::HOST_ALLOCATOR {
+            return set_error(
+                ctx,
+                err::UNSUPPORTED,
+                unsupported_block(size, align, allocator),
+            );
+        }
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_mem_block_alloc received a null out pointer"
+                )),
+            );
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        match explicit::block::raw_alloc(unsafe { &mut *ctx }, size as usize, align as usize) {
+            Ok(pointer) => {
+                // SAFETY: `out` is the caller's pointer slot.
+                unsafe { *out = pointer.as_ptr().cast() };
+                err::OK
+            }
+            Err(status) => status.code(),
+        }
+    })
+}
+
+/// R21: `void azro_mem_block_release(azro_thread_t* ctx, void* address,
+/// int64_t size, int64_t align, int32_t allocator)`.
+///
+/// Returns the memory of one live block to its allocator; the layout is the
+/// one R20 allocated with, recomputed from the type by the caller (the
+/// invariant of one layout per owner local). The service frees memory only:
+/// the release of the value is done by the instructions that precede the
+/// call, and for an owner of pure memory there is nothing to release but the
+/// memory. A size of zero frees nothing. It allocates nothing and never
+/// collects (M3). It returns no status: generated code tests nothing after
+/// its call. A refused argument, an allocator other than 0, or a null
+/// address records its code in `ctx`, which the next failing step or the end
+/// of the program reports (6.5); a panic caught in the service records
+/// `AZ_ERR_INTERNAL`.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `address` is the pointer
+/// R20 returned for exactly the layout of `size` and `align`, and it was not
+/// released yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_mem_block_release(
+    ctx: *mut AzroThread,
+    address: *mut c_void,
+    size: i64,
+    align: i64,
+    allocator: i32,
+) {
+    guarded(ctx, "azro_mem_block_release", || {
+        if size < 0 || align < 0 || allocator != explicit::block::HOST_ALLOCATOR {
+            return set_error(
+                ctx,
+                err::UNSUPPORTED,
+                unsupported_block(size, align, allocator),
+            );
+        }
+        let Some(address) = NonNull::new(address.cast::<u8>()) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_mem_block_release received a null address"
+                )),
+            );
+        };
+        // SAFETY: the caller guarantees that `address` is the pointer R20
+        // returned for exactly this layout, not released yet.
+        if let Err(status) =
+            unsafe { explicit::block::raw_release(address, size as usize, align as usize) }
+        {
+            return set_error(
+                ctx,
+                status.code(),
+                status.detail(format_args!("{size} bytes with alignment {align}")),
+            );
+        }
+        err::OK
+    });
 }
 
 /// R8: `void azro_rt_fail(azro_thread_t* ctx)`; never returns.

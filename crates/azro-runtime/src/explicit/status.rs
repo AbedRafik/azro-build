@@ -6,10 +6,14 @@
 //! status: nothing unwinds through a generated frame (4.2).
 //!
 //! Code 13 `AZ_ERR_SIZE_LIMIT` keeps the text the ABI fixes for it,
-//! `size limit exceeded: <limit>`. Version 1 of the ABI fixes no code for the
-//! other failures of this domain (section 8 leaves the code of an exhausted
-//! memory open), so they are code 7 `AZ_ERR_INTERNAL` with a detail written
-//! here. The explicit-domain services carry no verifier state (proposal 5.2).
+//! `size limit exceeded: <limit>`. Since AZ-0145 (slice 1) an exhausted host
+//! memory is the code 15 `AZ_ERR_OUT_OF_MEMORY` of the ABI, with the text of
+//! its row, `memory error: out of memory`: the same code the managed heap
+//! raises (R18), for the memory of the explicit domain (R20). The other
+//! failures of this domain have no code of their own (section 8 leaves the
+//! code of a layout error open), so they are code 7 `AZ_ERR_INTERNAL` with a
+//! detail written here. The explicit-domain services carry no verifier state
+//! (proposal 5.2).
 
 use std::fmt::{Arguments, Display};
 
@@ -53,6 +57,7 @@ impl Status {
         match self {
             Self::Ok => err::OK,
             Self::SizeLimit => err::SIZE_LIMIT,
+            Self::OutOfMemory => err::OUT_OF_MEMORY,
             _ => err::INTERNAL,
         }
     }
@@ -63,7 +68,7 @@ impl Status {
             Self::Ok => "",
             Self::Layout => "internal error: invalid explicit layout: ",
             Self::SizeLimit => "size limit exceeded: ",
-            Self::OutOfMemory => "internal error: explicit allocation failed: ",
+            Self::OutOfMemory => "memory error: out of memory",
             Self::UnknownHandle => "internal error: unknown explicit handle: ",
             Self::WrongThread => "internal error: thread-affine handle used from another thread: ",
             Self::Category => "internal error: operation refused for the category of the handle: ",
@@ -72,10 +77,15 @@ impl Status {
         }
     }
 
-    /// The whole text R8 prints for a failure of this status.
+    /// The whole text R8 prints for a failure of this status. The text of an
+    /// exhausted memory is the one the ABI fixes for the code 15, without a
+    /// detail: the detail the service composed is not written.
     pub fn detail(self, what: impl Display) -> String {
         if self == Status::Ok {
             return String::new();
+        }
+        if self == Status::OutOfMemory {
+            return self.prefix().to_owned();
         }
         format!("{}{what}", self.prefix())
     }
@@ -135,7 +145,6 @@ mod tests {
         }
         for status in [
             Status::Layout,
-            Status::OutOfMemory,
             Status::UnknownHandle,
             Status::WrongThread,
             Status::Category,
@@ -145,5 +154,27 @@ mod tests {
             assert_eq!(status.code(), err::INTERNAL);
             assert!(status.detail("d").starts_with("internal error: "));
         }
+    }
+
+    /// AZ-0145 (A5): an exhausted host memory is the code 15 of the ABI,
+    /// `memory error: out of memory`, the text of its row and the one the
+    /// managed heap writes; no detail of the service is appended.
+    #[test]
+    fn an_exhausted_host_memory_is_the_code_15_with_the_text_of_its_row() {
+        assert_eq!(err::OUT_OF_MEMORY, 15);
+        assert_eq!(Status::OutOfMemory.code(), err::OUT_OF_MEMORY);
+        assert_eq!(
+            Status::OutOfMemory.detail("8 bytes with alignment 8"),
+            "memory error: out of memory"
+        );
+        let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        let status = fail(
+            &mut ctx,
+            Status::OutOfMemory,
+            format_args!("8 bytes with alignment 8"),
+        );
+        assert_eq!(status, Status::OutOfMemory);
+        assert_eq!(ctx.pending_error, 15);
+        assert_eq!(ctx.text, "memory error: out of memory");
     }
 }

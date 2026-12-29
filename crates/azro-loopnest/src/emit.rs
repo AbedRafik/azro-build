@@ -533,7 +533,12 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         | DynTruthy { operand }
         | Unary { operand, .. }
         | DynUnop { operand, .. }
-        | Print { operand } => vec![operand],
+        | Print { operand }
+        // The explicit domain (AZ-0145, `EXPLICIT_DOMAIN_WIRING_PLAN.md`): one operand each.
+        | MemBlockAlloc { value: operand, .. }
+        | MemBlockBorrow { owner: operand }
+        | MemBlockRead { pointer: operand }
+        | MemBlockRelease { owner: operand } => vec![operand],
         StoreBox { operand, .. } => vec![operand],
         LoadLocal { .. } => Vec::new(),
         Binary { lhs, rhs, .. } | DynBinop { lhs, rhs, .. } => vec![lhs, rhs],

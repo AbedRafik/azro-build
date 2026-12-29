@@ -22,7 +22,13 @@ pub mod driver;
 pub mod link;
 #[cfg(feature = "llvm23-1")]
 pub mod lower;
+/// The plan of the releases of a `mem explicit` function, free of LLVM
+/// (AZ-0145, slice 1).
+pub mod release_plan;
 mod smoke;
+
+pub use azro_verify_pipeline::ExplicitFunction;
+pub use release_plan::{PlanError, ReleasePlan};
 
 pub use smoke::{SmokeError, SmokeModule, emit_smoke_module};
 
@@ -201,19 +207,38 @@ pub fn supported_subset() -> &'static str {
 /// pipeline of `options`, verifies it again and writes the object and the
 /// two textual IR files into `options.out_dir`.
 ///
+/// The module comes alone: a function that holds a form of the explicit
+/// memory domain is refused, since its releases need the tables of the
+/// ownership analysis ([`compile_slice_with_releases`] lowers a module with
+/// them).
+///
 /// With the `llvm23-1` feature off nothing is written and the result is
 /// [`CodegenError::LlvmNotCompiledIn`].
 pub fn compile_slice(
     module: &azro_ir::Module,
     options: &CompileOptions,
 ) -> Result<CompiledSlice, CodegenError> {
+    compile_slice_with_releases(module, &Default::default(), options)
+}
+
+/// [`compile_slice`] with the publication of each `mem explicit` function of
+/// `module` ([`azro_verify_pipeline::translate_module_with_ownership`]): the
+/// side tables of the ownership analysis of its body and the correspondence
+/// with the IR, from which the plan of its releases is built and lowered
+/// (AZ-0145, slice 1). A function that holds a form of the domain and has no
+/// publication is refused before LLVM builds anything.
+pub fn compile_slice_with_releases(
+    module: &azro_ir::Module,
+    explicit: &std::collections::BTreeMap<String, ExplicitFunction>,
+    options: &CompileOptions,
+) -> Result<CompiledSlice, CodegenError> {
     #[cfg(feature = "llvm23-1")]
     {
-        compile::compile_slice(module, options)
+        compile::compile_slice_observed(module, explicit, options, &mut |_, _| {})
     }
     #[cfg(not(feature = "llvm23-1"))]
     {
-        let _ = (module, options);
+        let _ = (module, explicit, options);
         Err(CodegenError::LlvmNotCompiledIn)
     }
 }
@@ -256,6 +281,10 @@ pub enum SourceError {
     /// A construct outside the subset the native entry translates, one
     /// diagnostic per function that holds one.
     Translate(Vec<azro_verify_pipeline::TranslationDiagnostic>),
+    /// The ownership analysis refused a `mem explicit` function of the file
+    /// (AZ-0145, A3): the function and its diagnostics, each with its
+    /// position. Nothing is compiled for the file.
+    Ownership(azro_verify_pipeline::OwnershipRefusal),
     /// The lowering or LLVM refuses the module.
     Codegen(CodegenError),
 }
@@ -272,18 +301,34 @@ impl std::fmt::Display for SourceError {
                     first.line, first.column, first.function, first.message
                 )
             }
+            Self::Ownership(refusal) => {
+                let first = &refusal.diagnostics[0];
+                write!(
+                    f,
+                    "{}:{}: {}: {} {}",
+                    first.position.line,
+                    first.position.column,
+                    refusal.function,
+                    first.kind,
+                    first.message
+                )
+            }
             Self::Codegen(error) => write!(f, "{error}"),
         }
     }
 }
 
+impl std::error::Error for SourceError {}
+
 /// Compiles Azro source text to an object (the native entry, slice R1):
 /// the text is parsed with [`azro_parser::parse`], translated into the Typed
-/// IR with [`azro_verify_pipeline::translate_module`] and lowered with
-/// [`compile_slice`] under `options`; `name` names the module. A parse error
-/// or a construct outside the subset is reported before LLVM is needed;
-/// only a module that reaches LLVM meets [`CodegenError::LlvmNotCompiledIn`]
-/// when the feature `llvm23-1` is off.
+/// IR with [`azro_verify_pipeline::translate_module_with_ownership`] and
+/// lowered with [`compile_slice_with_releases`] under `options`; `name`
+/// names the module. A parse error, a construct outside the subset or a
+/// `mem explicit` function the ownership analysis refuses is reported before
+/// LLVM is needed ([`SourceError::Ownership`] carries its diagnostics, each
+/// with its position); only a module that reaches LLVM meets
+/// [`CodegenError::LlvmNotCompiledIn`] when the feature `llvm23-1` is off.
 pub fn compile_source(
     source: &str,
     name: &str,
@@ -291,7 +336,13 @@ pub fn compile_source(
 ) -> Result<CompiledSlice, SourceError> {
     let module =
         azro_parser::parse(source).map_err(|error| SourceError::Parse(error.to_string()))?;
-    let module = azro_verify_pipeline::translate_module(&module, name, source)
-        .map_err(SourceError::Translate)?;
-    compile_slice(&module, options).map_err(SourceError::Codegen)
+    let translated = azro_verify_pipeline::translate_module_with_ownership(&module, name, source)
+        .map_err(|error| match error {
+        azro_verify_pipeline::TranslateError::Outside(diagnostics) => {
+            SourceError::Translate(diagnostics)
+        }
+        azro_verify_pipeline::TranslateError::Ownership(refusal) => SourceError::Ownership(refusal),
+    })?;
+    compile_slice_with_releases(&translated.module, &translated.explicit, options)
+        .map_err(SourceError::Codegen)
 }

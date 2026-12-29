@@ -4,14 +4,17 @@
 //! use on each path, at a last-use site, and an exit or an assignment
 //! releases it only when it still holds a value there.
 //!
-//! A release point is lowered as the release of today, one call to the
-//! service that releases the block (it runs `drop_in_place` on the value,
-//! nothing for an owner of pure memory, then one `deallocate`), under the
-//! mode the ownership analysis published for the leaf:
+//! A release point is lowered as one call to the release service of the ABI,
+//! R21 `azro_mem_block_release(ctx, address, size, align, allocator)` (AZ-0145,
+//! slice 1), which frees the memory of the block and nothing else: for an
+//! owner of pure memory there is nothing to release but the memory. The
+//! layout is recomputed from the element type of the owner, the one the
+//! translation fixed for its local (A5: one layout per owner local), under
+//! the mode the ownership analysis published for the leaf:
 //!
 //! | Mode | LLVM IR |
 //! |---|---|
-//! | `Always` | `%p = load ptr, ptr %owner` and `call void @release(ptr %p)`; then `store i8 0, ptr %flag_f` when the leaf has a drop flag |
+//! | `Always` | `%p = load ptr, ptr %owner` and `call void @azro_mem_block_release(ptr %ctx, ptr %p, i64 size, i64 align, i32 0)`; then `store i8 0, ptr %flag_f` when the leaf has a drop flag |
 //! | `IfFlag` | `%flag = load i8, ptr %flag_f`; `%set = icmp ne i8 %flag, 0`; `br %set, %release, %after`; in `%release`: the two instructions of `Always`, then `store i8 0, ptr %flag_f` and `br %after` |
 //!
 //! On a path that reaches an `IfFlag` point without an allocation the flag
@@ -36,11 +39,10 @@
 //! program that releases nothing implicitly has no release point, so the
 //! lowering emits nothing for it.
 //!
-//! The module depends on Inkwell and on the standard library alone, so that
-//! it can be included where the builder of the explicit domain lowers a
-//! function: it names no type of `azro-ownership`. The builder does not
-//! exist yet (NOGC section 1.1); until it declares the module, the tests of
-//! `tests/last_use_release.rs` include this file by its path.
+//! The module imports the `ReleaseMode` of `azro-ownership` (AZ-0145, D-W8):
+//! one definition of the modes serves the analysis and the lowering. It
+//! depends on Inkwell and is declared by `lower.rs` behind the `llvm23-1`
+//! feature.
 
 use inkwell::IntPredicate;
 use inkwell::basic_block::BasicBlock;
@@ -49,34 +51,35 @@ use inkwell::context::Context;
 use inkwell::types::IntType;
 use inkwell::values::{FunctionValue, PointerValue};
 
-/// How a release point is released, as the ownership analysis publishes it
-/// (`ReleaseMode` of `azro-ownership`, mirrored here).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReleaseMode {
-    /// The owner holds a value on every path that reaches the point.
-    Always,
-    /// The owner holds a value on some paths only: the release runs when the
-    /// drop flag of the leaf is set.
-    IfFlag,
-}
+pub use azro_ownership::ReleaseMode;
 
-/// One leaf released at a release point: the frame slot of its owner and
-/// the drop flag of the leaf when it has one.
+/// One leaf released at a release point: the frame slot of its owner, the
+/// drop flag of the leaf when it has one, and the layout of the block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Leaf<'ctx> {
-    /// The frame slot of the owner (an `alloca` of `ptr`): the block.
+    /// The frame slot of the owner local (an `alloca` of `ptr`): the address
+    /// of its block, which every allocation into the local stored here (A2:
+    /// one slot per owner local).
     pub owner: PointerValue<'ctx>,
     /// The index of the drop flag of the leaf in [`ReleaseContext::flags`],
     /// when the leaf has one. Every release of the leaf clears it.
     pub flag: Option<usize>,
+    /// The size in bytes of the block of the owner: one element of its type.
+    pub size: i64,
+    /// The alignment of the block.
+    pub align: i64,
 }
 
 /// What the lowering of a release point needs for one function.
 pub struct ReleaseContext<'ctx> {
-    /// The service that releases a block: `void (ptr)`. It runs
-    /// `drop_in_place` on the value, nothing for an owner of pure memory,
-    /// and one `deallocate`: the release of today, as one call.
+    /// The service that releases a block: `void (ptr, ptr, i64, i64, i32)`,
+    /// R21. It frees the memory of the block and nothing else.
     pub release: FunctionValue<'ctx>,
+    /// The thread state, the first argument of every service.
+    pub ctx: PointerValue<'ctx>,
+    /// The allocator the block was allocated through: the host allocator,
+    /// `0`, the only one of the first slice.
+    pub allocator: i32,
     /// The type of a pointer in the module, the type of the block of an
     /// owner.
     pub pointer_type: inkwell::types::PointerType<'ctx>,
@@ -160,6 +163,8 @@ pub fn lower_releases<'ctx>(
                     owner: leaf.owner,
                     always: false,
                     flags: Vec::new(),
+                    size: leaf.size,
+                    align: leaf.align,
                 });
                 groups
                     .last_mut()
@@ -176,7 +181,7 @@ pub fn lower_releases<'ctx>(
     for (index, group) in groups.iter().enumerate() {
         let prefix = format!("{prefix}{index}.");
         if group.always {
-            emit_release(builder, release_context, group.owner)?;
+            emit_release(builder, release_context, group)?;
             clear_flags(builder, release_context, &group.flags)?;
             continue;
         }
@@ -215,7 +220,7 @@ pub fn lower_releases<'ctx>(
             }
         }
         builder.position_at_end(release);
-        emit_release(builder, release_context, group.owner)?;
+        emit_release(builder, release_context, group)?;
         clear_flags(builder, release_context, &group.flags)?;
         builder.build_unconditional_branch(after)?;
         builder.position_at_end(after);
@@ -231,6 +236,9 @@ struct Group<'ctx> {
     always: bool,
     /// The drop flags of the leaves, each once, in the order of the entries.
     flags: Vec<usize>,
+    /// The layout of the block of the owner, the same for its entries (A5).
+    size: i64,
+    align: i64,
 }
 
 fn flag_slot<'ctx>(
@@ -244,15 +252,28 @@ fn flag_slot<'ctx>(
     })
 }
 
-/// The release of today: the block of the owner, then one call to the
-/// service that releases it.
+/// The release of a block: the address in the slot of the owner, then one
+/// call to R21 with the layout of the owner and the allocator.
 fn emit_release<'ctx>(
     builder: &Builder<'ctx>,
     release_context: &ReleaseContext<'ctx>,
-    owner: PointerValue<'ctx>,
+    group: &Group<'ctx>,
 ) -> Result<(), ReleaseError> {
-    let block = builder.build_load(release_context.pointer_type, owner, "block")?;
-    builder.build_call(release_context.release, &[block.into()], "")?;
+    let pointer = builder.build_load(release_context.pointer_type, group.owner, "block")?;
+    let context = release_context.flag_type.get_context();
+    let i64 = context.i64_type();
+    let i32 = context.i32_type();
+    builder.build_call(
+        release_context.release,
+        &[
+            release_context.ctx.into(),
+            pointer.into(),
+            i64.const_int(group.size as u64, false).into(),
+            i64.const_int(group.align as u64, false).into(),
+            i32.const_int(release_context.allocator as u64, true).into(),
+        ],
+        "",
+    )?;
     Ok(())
 }
 

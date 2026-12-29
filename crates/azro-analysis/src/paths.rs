@@ -689,6 +689,12 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::Print { .. } => None,
         Op::DynBinop { .. } => Some(Sym::Tainted("dyn.binop".to_owned())),
         Op::DynUnop { .. } => Some(Sym::Tainted("dyn.unop".to_owned())),
+        // The explicit domain (AZ-0145, `EXPLICIT_DOMAIN_WIRING_PLAN.md`): its forms are
+        // opaque here, as `box` is; the analysis decides nothing about a block of the host.
+        Op::MemBlockAlloc { .. } | Op::MemBlockBorrow { .. } | Op::MemBlockRead { .. } => {
+            Some(Sym::Tainted("mem.*".to_owned()))
+        }
+        Op::MemBlockRelease { .. } => None,
     };
     put(path, instr, value);
 }

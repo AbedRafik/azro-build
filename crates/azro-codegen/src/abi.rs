@@ -55,6 +55,33 @@ pub const R19_RELEASE_HANDLE: &str = "azro_rt_release_handle";
 pub const R18_DECLARE: &str = "declare i32 @azro_str_concat(ptr, ptr, ptr, ptr)";
 /// The LLVM declaration of R19, as the lowering emits it (6.2).
 pub const R19_DECLARE: &str = "declare i32 @azro_rt_release_handle(ptr, i64)";
+/// R20, the allocation of an explicit block (AZ-0145, slice 1):
+/// `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
+/// int64_t size, int64_t align, int32_t allocator)`. It allocates `size`
+/// bytes at a multiple of `align` through the host allocator (`0`, the only
+/// one of the first slice), writes the address to `out` on `AZ_OK` only and
+/// does not initialize the memory. It allocates host memory and creates no
+/// managed object (M3). Its failures: the error 13 over `isize::MAX`, the
+/// error 15 on an exhausted host memory, the error 14 for an argument it
+/// does not admit, the error 7 for a panic caught in it.
+pub const R20_MEM_BLOCK_ALLOC: &str = "azro_mem_block_alloc";
+/// R21, the release of an explicit block (AZ-0145, slice 1): `void
+/// azro_mem_block_release(azro_thread_t* ctx, void* address, int64_t size,
+/// int64_t align, int32_t allocator)`. It returns the memory of one live
+/// block to its allocator and frees nothing else; the layout is the one R20
+/// allocated with, recomputed from the type. It returns no status: generated
+/// code tests nothing after its call, as after R17.
+pub const R21_MEM_BLOCK_RELEASE: &str = "azro_mem_block_release";
+/// The LLVM declaration of R20, as the lowering emits it (6.2).
+pub const R20_DECLARE: &str = "declare i32 @azro_mem_block_alloc(ptr, ptr, i64, i64, i32)";
+/// The LLVM declaration of R21, as the lowering emits it (6.2).
+pub const R21_DECLARE: &str = "declare void @azro_mem_block_release(ptr, ptr, i64, i64, i32)";
+/// The host allocator, the only one the first slice of the explicit domain
+/// admits: the allocator number `0` of R20 and R21.
+pub const HOST_ALLOCATOR: i32 = 0;
+/// The size in bytes of one element of an explicit block of the first slice:
+/// `int` and `float` are 8 bytes.
+pub const ELEMENT_SIZE: i64 = 8;
 /// The handle that names no slot: the `payload` of a box of kind `AZVK_STR`
 /// before the concatenation that fills it ran, and the value every handle
 /// slot of a frame starts from, so that an exit releases nothing for a
@@ -99,6 +126,11 @@ pub const SLICE_SUBSET: &str = "int and bool constants and bindings, a float con
      the concatenation of two strings with + and += (each operand a static string or a managed \
      one; the result is a managed string behind a handle, it prints through print, is released \
      on every exit of the function and does not cross a function boundary), \
+     the explicit memory domain inside a `mem explicit` function (own v = alloc int(v) or \
+     alloc float(v) through R20, the shared borrow &v and the read *v or *r, release(v) through \
+     R21, the owners released exactly once at the sites of the ownership analysis, under a drop \
+     flag where a branch initialized them; a value of the domain does not cross a function \
+     boundary, is never boxed and a loop is refused inside such a function), \
      truthiness of int and bool, not of a bool, calls and returns of static \
      int/float/bool/str/none functions, if, unless and the conditional expression, while, \
      until and repeat with break and continue (the branches and the loops lower as the \
@@ -152,6 +184,9 @@ pub const fn error_code(code: ErrorCode) -> i32 {
         ErrorCode::WrongArgCount => 12,
         ErrorCode::SizeLimit => 13,
         ErrorCode::Unsupported => 14,
+        // AZ-0145 (D-W7 a): the out-of-memory code of the managed heap is
+        // the one of an exhausted host memory of the explicit domain (R20).
+        ErrorCode::OutOfMemory => 15,
     }
 }
 
@@ -378,6 +413,8 @@ mod tests {
             "int, bool and str comparisons (two str values by the lexicographic order of their UTF-8 bytes",
             "the concatenation of two strings with + and += (each operand a static string or a managed one",
             "is released on every exit of the function and does not cross a function boundary",
+            "the explicit memory domain inside a `mem explicit` function (own v = alloc int(v) or",
+            "a value of the domain does not cross a function boundary, is never boxed and a loop is refused inside such a function",
         ] {
             assert!(
                 SLICE_SUBSET.contains(row),
@@ -402,6 +439,19 @@ mod tests {
             "declare i32 @azro_str_concat(ptr, ptr, ptr, ptr)"
         );
         assert_eq!(R19_DECLARE, "declare i32 @azro_rt_release_handle(ptr, i64)");
+        // The explicit domain (AZ-0145): R20 and R21, the next two free numbers.
+        assert_eq!(R20_MEM_BLOCK_ALLOC, "azro_mem_block_alloc");
+        assert_eq!(R21_MEM_BLOCK_RELEASE, "azro_mem_block_release");
+        assert_eq!(
+            R20_DECLARE,
+            "declare i32 @azro_mem_block_alloc(ptr, ptr, i64, i64, i32)"
+        );
+        assert_eq!(
+            R21_DECLARE,
+            "declare void @azro_mem_block_release(ptr, ptr, i64, i64, i32)"
+        );
+        assert_eq!(HOST_ALLOCATOR, 0);
+        assert_eq!(error_code(ErrorCode::OutOfMemory), 15);
         assert_eq!(NO_HANDLE, 0);
         assert_eq!(kind_code(Kind::Str), 17);
     }

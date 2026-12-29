@@ -49,6 +49,24 @@ impl Lines {
         let (line, column) = self.line_column(offset);
         Position::new(line, column)
     }
+
+    /// The byte `offset` of a line and a column (both from 1), the inverse of
+    /// [`Self::line_column`]: the position of an ownership diagnostic names
+    /// the byte it is at. A line past the last one is the end of the text.
+    pub fn offset(&self, line: usize, column: usize) -> usize {
+        let Some(&start) = self.starts.get(line.saturating_sub(1)) else {
+            return self.source.len();
+        };
+        let line_end = self
+            .starts
+            .get(line)
+            .map_or(self.source.len(), |&next| next);
+        let wanted = column.saturating_sub(1);
+        self.source[start..line_end]
+            .char_indices()
+            .nth(wanted)
+            .map_or(line_end, |(offset, _)| start + offset)
+    }
 }
 
 #[cfg(test)]
@@ -63,5 +81,23 @@ mod tests {
         assert_eq!(lines.line_column(20), (2, 1));
         assert_eq!(lines.line_column(24), (2, 5));
         assert_eq!(lines.line_column(10_000), (3, 1));
+    }
+
+    /// The inverse of `line_column`, also on a line that holds a character
+    /// of several bytes (the column counts characters). A position is always
+    /// at a character boundary: the start of a token or the end of a span.
+    #[test]
+    fn the_offset_of_a_position_is_the_inverse() {
+        let text = "fn f() -> int:\n    ? \"héllo\"\n";
+        let lines = Lines::new(text);
+        let mut offset = 0;
+        for character in text.chars() {
+            let (line, column) = lines.line_column(offset);
+            assert_eq!(lines.offset(line, column), offset, "{offset}");
+            offset += character.len_utf8();
+        }
+        let (line, column) = lines.line_column(text.len());
+        assert_eq!(lines.offset(line, column), text.len());
+        assert_eq!(lines.offset(99, 1), text.len());
     }
 }

@@ -30,10 +30,13 @@ use azro_analysis::{
     verify_file,
 };
 use azro_ast::{BinOp, FnDef, Module, Span, Stmt, StmtKind, VerifyProfile};
-use azro_ir::{Function, Type};
+use azro_ir::{Function, Type, ValueId};
+use azro_ownership::Analysis;
 
 use lines::Lines;
-use translate::{check_signature, implicit_parameters, stub, translate_entry, translate_function};
+use translate::{
+    Refusal, check_signature, implicit_parameters, stub, translate_entry_with, translate_function,
+};
 
 /// How many times the gate ([`verify_module`]) ran in this process. The tests
 /// of the single verification read it: a route that verified a file twice
@@ -96,6 +99,167 @@ impl TranslationDiagnostic {
     /// `line:column`.
     pub fn position(&self) -> String {
         format!("{}:{}", self.line, self.column)
+    }
+}
+
+/// A point of the Typed IR of a function: its block and the index of an
+/// instruction. An index equal to the number of instructions of the block
+/// names the entry of its terminator.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IrPoint {
+    /// The label of the block.
+    pub block: String,
+    pub index: usize,
+}
+
+/// One statement of a `mem explicit` function: its span in the source, as
+/// the positions of its first and last bytes, and its two points in the Typed
+/// IR, `at`, where its first instruction lies, and `after`, the point that
+/// follows its last instruction (AZ-0145, A1). A statement that ends the flow
+/// (`return`) has the entry of the terminator it reached as its `after` point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementPoint {
+    /// The position of the first byte of the statement.
+    pub start: azro_ownership::Position,
+    /// The position after the last byte of the statement.
+    pub end: azro_ownership::Position,
+    pub at: IrPoint,
+    pub after: IrPoint,
+}
+
+impl StatementPoint {
+    /// Whether the position falls inside the statement: at or after its
+    /// first byte and before the one after its last.
+    pub fn contains(&self, position: azro_ownership::Position) -> bool {
+        self.start <= position && position < self.end
+    }
+}
+
+/// An owner local of a `mem explicit` function: one frame slot of the
+/// lowering holds the address of its block, whatever the allocation that
+/// filled it (AZ-0145, A2 and A5: one slot and one layout per owner local).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerLocal {
+    /// The name of the local, as the tables of the ownership analysis name it.
+    pub name: String,
+    /// The element type of its block: `int` or `float` in the first slice.
+    pub element: Type,
+    /// The alignment of every allocation into the local.
+    pub align: u32,
+    /// The values of the Typed IR bound to the local: the result of each
+    /// allocation into it and the parameter of a block where two bindings
+    /// merge. Each is stored into the slot of the local where it is defined.
+    pub values: Vec<ValueId>,
+}
+
+/// What the translation of a `mem explicit` function publishes beside its
+/// Typed IR: the verdict of the ownership analysis on its body and the
+/// correspondence between the positions of that analysis and the points of
+/// the IR (AZ-0145, sections 1.4 and 3.2, A1).
+#[derive(Debug)]
+pub struct ExplicitFunction {
+    /// The name of the function.
+    pub name: String,
+    /// The side tables of the analysis; its diagnostics are empty, since a
+    /// function the analysis refuses is not published ([`OwnershipRefusal`]).
+    pub analysis: Analysis,
+    /// The statements of the body, in the order of the walk; a position is
+    /// resolved to the smallest statement whose span holds it.
+    pub statements: Vec<StatementPoint>,
+    /// The point after the last statement of the body: the entry of the
+    /// terminator that ends the function when it falls off its end.
+    pub end: IrPoint,
+    /// The owner locals, in the order of their declaration.
+    pub owners: Vec<OwnerLocal>,
+}
+
+/// The refusal of the ownership analysis: the diagnostics of one `mem
+/// explicit` function the analysis did not accept (AZ-0145, A3). The function
+/// is not translated further and no artifact is produced for the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnershipRefusal {
+    /// The name of the function.
+    pub function: String,
+    /// The diagnostics, in the order of the positions.
+    pub diagnostics: Vec<azro_ownership::Diagnostic>,
+}
+
+impl OwnershipRefusal {
+    /// The diagnostics in the form of the proposal (section 7), separated by
+    /// blank lines, each naming `file`.
+    pub fn render(&self, file: &str) -> String {
+        self.diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.render(file))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// The function and its diagnostics as one line each, without a file.
+    pub fn describe(&self) -> Vec<String> {
+        self.diagnostics
+            .iter()
+            .map(|diagnostic| {
+                format!(
+                    "{} {}: {}",
+                    self.function, diagnostic.position, diagnostic.message
+                )
+            })
+            .collect()
+    }
+}
+
+/// What the translation of a file publishes for the native compiler: its
+/// Typed IR and, for each `mem explicit` function, the verdict of the
+/// ownership analysis with the correspondence the lowering reads.
+#[derive(Debug)]
+pub struct TranslatedModule {
+    /// The Typed IR of the file.
+    pub module: azro_ir::Module,
+    /// Each `mem explicit` function of the file, by name.
+    pub explicit: BTreeMap<String, ExplicitFunction>,
+}
+
+impl TranslatedModule {
+    /// The publication of the `mem explicit` function `name`, if the file
+    /// holds one.
+    pub fn explicit_of(&self, name: &str) -> Option<&ExplicitFunction> {
+        self.explicit.get(name)
+    }
+}
+
+/// Why the native entry refuses a file: a construct outside the subset, one
+/// diagnostic per function that holds one, or a `mem explicit` function the
+/// ownership analysis refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranslateError {
+    /// Constructs outside the subset the native entry translates.
+    Outside(Vec<TranslationDiagnostic>),
+    /// The ownership analysis refused a function of the explicit domain.
+    Ownership(OwnershipRefusal),
+}
+
+impl TranslateError {
+    /// The diagnostics of the translation: those of [`Self::Outside`], or one
+    /// per ownership diagnostic of [`Self::Ownership`], at its position.
+    pub fn diagnostics(&self, lines: &Lines) -> Vec<TranslationDiagnostic> {
+        match self {
+            Self::Outside(diagnostics) => diagnostics.clone(),
+            Self::Ownership(refusal) => refusal
+                .diagnostics
+                .iter()
+                .map(|diagnostic| {
+                    let offset = lines.offset(diagnostic.position.line, diagnostic.position.column);
+                    TranslationDiagnostic {
+                        function: refusal.function.clone(),
+                        span: Span::new(offset, offset),
+                        line: diagnostic.position.line as u32,
+                        column: diagnostic.position.column as u32,
+                        message: diagnostic.message.clone(),
+                    }
+                })
+                .collect(),
+        }
     }
 }
 
@@ -389,20 +553,44 @@ fn erased_admitted<'a>(
 /// produced for it: the result is then `Err` with the diagnostics. A contract
 /// clause that reaches the translation is a clause without the directive
 /// (the error E-VFY-DIRECTIVE of decision D0023), which no verification
-/// erased: it is refused the same way. The function takes shared references
-/// only and writes no file.
+/// erased: it is refused the same way. A `mem explicit` function is
+/// translated as [`translate_module_with_ownership`] describes; the
+/// diagnostics of the ownership analysis are returned here as diagnostics of
+/// the translation, one per ownership diagnostic, at its position. The
+/// function takes shared references only and writes no file.
 pub fn translate_module(
     module: &Module,
     name: &str,
     source: &str,
 ) -> Result<azro_ir::Module, Vec<TranslationDiagnostic>> {
     let lines = Lines::new(source);
+    translate_module_with_ownership(module, name, source)
+        .map(|translated| translated.module)
+        .map_err(|error| error.diagnostics(&lines))
+}
+
+/// Translates a file as [`translate_module`] does and publishes, beside its
+/// Typed IR, what the lowering of a `mem explicit` function needs (AZ-0145,
+/// slice 1): the side tables of the ownership analysis of each such function
+/// and the correspondence between the positions of the tables and the points
+/// of the IR. The analysis runs here, at the end of the translation of the
+/// function, and a function it refuses refuses the file with
+/// [`TranslateError::Ownership`]: no artifact is produced for it. A construct
+/// outside the subset is [`TranslateError::Outside`], as before. The lowering
+/// never runs the analysis: it reads the tables ([`ExplicitFunction`]).
+pub fn translate_module_with_ownership(
+    module: &Module,
+    name: &str,
+    source: &str,
+) -> Result<TranslatedModule, TranslateError> {
+    let lines = Lines::new(source);
     let module: Cow<'_, Module> = if module.verification().is_verified {
         // The gate, before anything is translated or erased. The commands
         // verify with the edition they open; the same edition decides here.
         let edition = Edition::open_default();
         let report = verify_module(module, &edition, source);
-        erased_admitted(module, &report).map_err(|diagnostic| vec![diagnostic])?
+        erased_admitted(module, &report)
+            .map_err(|diagnostic| TranslateError::Outside(vec![diagnostic]))?
     } else {
         Cow::Borrowed(module)
     };
@@ -438,6 +626,8 @@ pub fn translate_admitted(
         Cow::Borrowed(module)
     };
     translate_plain(&module, name, source, &lines)
+        .map_err(|error| error.diagnostics(&lines))
+        .map(|translated| translated.module)
 }
 
 /// The translation of a file that carries no proof evidence: an ordinary
@@ -448,11 +638,33 @@ fn translate_plain(
     name: &str,
     source: &str,
     lines: &Lines,
-) -> Result<azro_ir::Module, Vec<TranslationDiagnostic>> {
+) -> Result<TranslatedModule, TranslateError> {
     let mut diagnostics = Vec::new();
     let at_file = |construct: &str, span: Span| {
         TranslationDiagnostic::new(MODULE_BODY, Outside::new(construct, span), lines)
     };
+    // The block form of the modifier (D-W10; AZ-0145, section 3.6 rule 1):
+    // the statements of a `mem explicit` block lie in the list that contains
+    // the block, so the block is refused here by its span, before anything is
+    // translated as automatic code.
+    for block in &module.mem_explicit_blocks {
+        let function = module
+            .functions()
+            .iter()
+            .find(|function| {
+                function.span.start <= block.span.start && block.span.end <= function.span.end
+            })
+            .map_or(MODULE_BODY, |function| function.def.name.as_str());
+        diagnostics.push(TranslationDiagnostic::new(
+            function,
+            Outside::new(
+                "a `mem explicit` block: the modifier applies to a function (`fn f() mem explicit`); \
+                 a block is refused until a later card reads it",
+                block.span,
+            ),
+            lines,
+        ));
+    }
     let mut defs: Vec<&FnDef> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
     let mut body: Vec<Stmt> = Vec::new();
@@ -478,9 +690,9 @@ fn translate_plain(
                         "a contract clause without the directive `@verify` (the error E-VFY-DIRECTIVE)",
                     ));
                 }
-                if def.mem_explicit.is_some() {
-                    diagnostics.push(at("the `mem explicit` policy"));
-                }
+                // A `mem explicit` function is translated with its body kept
+                // and its ownership analysed (AZ-0145, slice 1); an `async`
+                // function under the modifier is refused above as `async`.
                 defs.push(def);
                 spans.push(stmt.span);
             }
@@ -497,10 +709,12 @@ fn translate_plain(
     // iteration, the last pass refusing a result that stayed open.
     let mut results: HashMap<String, Type> = HashMap::new();
     let mut functions: Vec<Function> = Vec::new();
+    let mut explicit: BTreeMap<String, ExplicitFunction> = BTreeMap::new();
     for pass in 0..=defs.len() + 1 {
         let settled = pass == defs.len() + 1;
         let mut next = HashMap::new();
         functions.clear();
+        explicit.clear();
         for (index, def) in defs.iter().enumerate() {
             // Every function of the file is a callee: a function calls itself
             // and the functions defined after it (mutual recursion).
@@ -508,32 +722,43 @@ fn translate_plain(
                 .iter()
                 .map(|defined| (defined.name.clone(), defined.params.len()))
                 .collect();
-            let translated = check_signature(def, spans[index]).and_then(|params| {
-                translate_entry(
-                    def,
-                    spans[index],
-                    params,
-                    &callees,
-                    &results,
-                    !settled,
-                    lines,
-                )
-            });
+            let translated = check_signature(def, spans[index])
+                .map_err(Refusal::Outside)
+                .and_then(|params| {
+                    translate_entry_with(
+                        def,
+                        spans[index],
+                        params,
+                        &callees,
+                        &results,
+                        !settled,
+                        lines,
+                        def.mem_explicit.is_some(),
+                    )
+                });
             match translated {
                 Ok(translated) => {
                     if !translated.result_open {
                         next.insert(def.name.clone(), translated.function.result.clone());
                     }
+                    if let Some(published) = translated.explicit {
+                        explicit.insert(def.name.clone(), published);
+                    }
                     functions.push(translated.function);
                 }
-                Err(outside) => {
-                    if settled {
-                        diagnostics.push(TranslationDiagnostic::new(&def.name, outside, lines));
+                Err(refusal) => match refusal {
+                    Refusal::Outside(outside) => {
+                        if settled {
+                            diagnostics.push(TranslationDiagnostic::new(&def.name, outside, lines));
+                        }
+                        if let Some(ty) = results.get(&def.name) {
+                            next.insert(def.name.clone(), ty.clone());
+                        }
                     }
-                    if let Some(ty) = results.get(&def.name) {
-                        next.insert(def.name.clone(), ty.clone());
+                    Refusal::Ownership(refusal) => {
+                        return Err(TranslateError::Ownership(refusal));
                     }
-                }
+                },
             }
         }
         results = next;
@@ -547,12 +772,12 @@ fn translate_plain(
         params: Vec::new(),
         return_ty: None,
         body,
-        is_async: false,
         mem_explicit: None,
+        is_async: false,
         contracts: Vec::new(),
     };
     let module_span = Span::new(0, source.len());
-    match translate_entry(
+    match translate_entry_with(
         &module_def,
         module_span,
         Vec::new(),
@@ -560,6 +785,7 @@ fn translate_plain(
         &results,
         false,
         lines,
+        false,
     ) {
         Ok(translated) if translated.function.result == Type::None => {
             functions.push(translated.function);
@@ -568,15 +794,21 @@ fn translate_plain(
             "a `return` with a value at the top level of the file",
             Span::new(0, 0),
         )),
-        Err(outside) => diagnostics.push(TranslationDiagnostic::new(MODULE_BODY, outside, lines)),
+        Err(Refusal::Outside(outside)) => {
+            diagnostics.push(TranslationDiagnostic::new(MODULE_BODY, outside, lines));
+        }
+        Err(Refusal::Ownership(_)) => unreachable!("the module body is never under the modifier"),
     }
     if !diagnostics.is_empty() {
-        return Err(diagnostics);
+        return Err(TranslateError::Outside(diagnostics));
     }
-    Ok(azro_ir::Module {
-        name: name.to_owned(),
-        slots: Vec::new(),
-        functions,
+    Ok(TranslatedModule {
+        module: azro_ir::Module {
+            name: name.to_owned(),
+            slots: Vec::new(),
+            functions,
+        },
+        explicit,
     })
 }
 

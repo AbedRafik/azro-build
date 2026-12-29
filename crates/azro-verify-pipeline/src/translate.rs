@@ -182,6 +182,31 @@
 //! The literal `none` written as the value printed by `?`, and the value of
 //! `print(...)`, stay refused: the native entry has no source construct for
 //! the null box other than a call of a function that returns nothing.
+//!
+//! # The explicit memory domain (AZ-0145, slice 1)
+//!
+//! A function declared `fn f(..) mem explicit` translates with the forms of
+//! the domain (`docs/architecture/EXPLICIT_DOMAIN_WIRING_PLAN.md`, sections 2
+//! and 4.1): `own o = alloc int(21)` and `o = alloc int(2)` are
+//! `mem.block.alloc`, `own o` declares an owner local, `&o` is
+//! `mem.block.borrow`, `*o` and `*r` are `mem.block.read`, and `release(o)`
+//! is `mem.block.release`; the types `own<T, A>` and `ref<T>` are written on
+//! their values (V11) and never cross a function boundary (V12). The body
+//! also becomes the ownership facts of `azro-ownership`: the analysis runs
+//! in [`translate_entry_with`], a function it refuses is a
+//! [`Refusal::Ownership`] with the positions of its diagnostics, and a
+//! function it accepts is published as an [`ExplicitFunction`]
+//! (crate::ExplicitFunction): the analysis, the span of every statement with
+//! its two points in the Typed IR (A1), and the owner locals with the values
+//! bound to each (A2), which the backend needs to lower the releases.
+//!
+//! The forms outside an explicit function are refused by name (E-MEM-EXIT),
+//! and inside one: the `mem explicit` block, a managed allocation, a move
+//! between owners (A4), a loop (the facts of the slice are straight-line,
+//! and a release site inside a loop would not be sound), an alignment other
+//! than the default of 8, an element other than `int` or `float`, and every
+//! use of a value of the domain outside the forms above (an argument, a
+//! returned value, a printed value, a condition).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -191,13 +216,53 @@ use azro_ast::{
     UnaryOp,
 };
 use azro_ir::{
-    BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, OperatorCode, Param,
-    Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
+    BLOCK_ALIGN, BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, OperatorCode,
+    Param, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
 };
 use azro_ownership::{Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Position};
 
 use crate::Outside;
 use crate::lines::Lines;
+
+/// Why the translation of a function stops: a construct outside the subset,
+/// or, for a `mem explicit` function only, a diagnostic of the ownership
+/// analysis (AZ-0145, A3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// A construct the translation does not decide.
+    Outside(Outside),
+    /// The ownership analysis refused the body of the function.
+    Ownership(crate::OwnershipRefusal),
+}
+
+impl From<Outside> for Refusal {
+    fn from(outside: Outside) -> Self {
+        Self::Outside(outside)
+    }
+}
+
+impl From<crate::OwnershipRefusal> for Refusal {
+    fn from(refusal: crate::OwnershipRefusal) -> Self {
+        Self::Ownership(refusal)
+    }
+}
+
+/// The identifier of the refusal of an explicit form outside a `mem explicit`
+/// function (proposal, line 37).
+const MEM_EXIT: &str = "E-MEM-EXIT";
+
+/// The name of the release of the explicit domain: a call of that name
+/// inside a `mem explicit` function, recognised as `print` is (AZ-0145,
+/// section 1.4, item 1).
+const RELEASE: &str = "release";
+
+/// The refusal of an explicit form outside a `mem explicit` function.
+fn mem_exit(construct: &str, span: Span) -> Outside {
+    Outside::new(
+        &format!("{construct} outside a `mem explicit` function ({MEM_EXIT})"),
+        span,
+    )
+}
 
 /// The one built-in of the slice, the print service of the ABI (TYPE_MODEL,
 /// T27 step 6): an instruction of the Typed IR, never a function of a module.
@@ -209,6 +274,8 @@ const PRINT: &str = "print";
 fn raises(op: &Op) -> bool {
     match op {
         Op::Call { .. } | Op::Print { .. } => true,
+        // R20 returns a status: a failed allocation takes the error edge.
+        Op::MemBlockAlloc { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -275,12 +342,46 @@ pub struct Translated {
     /// call of a function whose own result is not settled (the native entry
     /// [`translate_entry`]). The result is then provisional.
     pub result_open: bool,
+    /// For a `mem explicit` function translated for the native entry: the
+    /// side tables of the ownership analysis of its body and the
+    /// correspondence the lowering reads (AZ-0145, slice 1); `None` for every
+    /// other function and for the verification.
+    pub explicit: Option<crate::ExplicitFunction>,
+}
+
+/// Whether a written type is a type of the explicit domain, `own<T, A>` or
+/// `ref<T>`, and how a refusal names it.
+fn explicit_type(ty: &TypeExpr) -> Option<&'static str> {
+    match ty {
+        TypeExpr::Generic { base, .. } if base == "own" => Some("an owner `own<T, A>`"),
+        TypeExpr::Generic { base, .. } if base == "ref" => Some("a reference `ref<T>`"),
+        _ => None,
+    }
+}
+
+/// A written type as the source shows it, for a diagnostic.
+fn type_text(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Name(name) => name.clone(),
+        TypeExpr::Generic { base, args } => format!(
+            "{base}<{}>",
+            args.iter().map(type_text).collect::<Vec<_>>().join(", ")
+        ),
+        TypeExpr::Optional(inner) => format!("{}?", type_text(inner)),
+        TypeExpr::Fn { params, ret } => format!(
+            "({}) -> {}",
+            params.iter().map(type_text).collect::<Vec<_>>().join(", "),
+            type_text(ret)
+        ),
+    }
 }
 
 /// Checks the signature of `def` and returns its parameters of the IR: every
 /// parameter is annotated `int` or has no annotation (decision D0025), has
 /// no default value, and the return type is `int` or absent. A parameter
-/// annotated with another type takes the function out of the fragment.
+/// annotated with another type takes the function out of the fragment; an
+/// owner or a reference of the explicit domain never crosses a function
+/// boundary (AZ-0145, section 3.6, rule 3).
 pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
     let returns_int = match &def.return_ty {
         None => true,
@@ -288,7 +389,16 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
         Some(_) => false,
     };
     if !returns_int {
-        return Err(Outside::new("a return type other than `int`", span));
+        let explicit = def.return_ty.as_ref().and_then(explicit_type);
+        return Err(Outside::new(
+            &match explicit {
+                Some(what) => format!(
+                    "a return type other than `int`: {what} of the explicit memory domain, which does not cross a function boundary"
+                ),
+                None => "a return type other than `int`".to_owned(),
+            },
+            span,
+        ));
     }
     def.params
         .iter()
@@ -299,11 +409,19 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                 Some(_) => false,
             };
             if !typed {
+                let explicit = param.ty.as_ref().and_then(explicit_type);
                 return Err(Outside::new(
-                    &format!(
-                        "the parameter `{}`, which is annotated with a type other than `int`",
-                        param.name
-                    ),
+                    &match explicit {
+                        Some(what) => format!(
+                            "the parameter `{}`, annotated with {what} of the explicit memory domain, \
+                             which does not cross a function boundary",
+                            param.name
+                        ),
+                        None => format!(
+                            "the parameter `{}`, which is annotated with a type other than `int`",
+                            param.name
+                        ),
+                    },
                     span,
                 ));
             }
@@ -377,7 +495,12 @@ pub fn translate_function(
     callees: &[(String, usize)],
     lines: &Lines,
 ) -> Result<Translated, Outside> {
-    translate_in(def, span, params, callees, None, false, lines)
+    translate_in(def, span, params, callees, None, false, lines, false).map_err(|refusal| {
+        match refusal {
+            Refusal::Outside(outside) => outside,
+            Refusal::Ownership(_) => unreachable!("the verification runs no ownership analysis"),
+        }
+    })
 }
 
 /// Translates `def` for the native entry (slice R1): `callees` lists the
@@ -395,6 +518,38 @@ pub fn translate_entry(
     provisional: bool,
     lines: &Lines,
 ) -> Result<Translated, Outside> {
+    translate_entry_with(
+        def,
+        span,
+        params,
+        callees,
+        results,
+        provisional,
+        lines,
+        false,
+    )
+    .map_err(|refusal| match refusal {
+        Refusal::Outside(outside) => outside,
+        Refusal::Ownership(_) => unreachable!("an ordinary function runs no ownership analysis"),
+    })
+}
+
+/// [`translate_entry`] with the memory policy of the function decided by the
+/// caller: `explicit` is `def.mem_explicit.is_some()`. A `mem explicit`
+/// function keeps its body, is translated with the forms of the explicit
+/// domain (AZ-0145, slice 1) and has its ownership analysed at the end of the
+/// translation; the analysis refusing it is [`Refusal::Ownership`].
+#[allow(clippy::too_many_arguments)]
+pub fn translate_entry_with(
+    def: &FnDef,
+    span: Span,
+    params: Vec<Param>,
+    callees: &[(String, usize)],
+    results: &HashMap<String, Type>,
+    provisional: bool,
+    lines: &Lines,
+    explicit: bool,
+) -> Result<Translated, Refusal> {
     translate_in(
         def,
         span,
@@ -403,9 +558,11 @@ pub fn translate_entry(
         Some(results),
         provisional,
         lines,
+        explicit,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn translate_in(
     def: &FnDef,
     span: Span,
@@ -414,7 +571,14 @@ fn translate_in(
     results: Option<&HashMap<String, Type>>,
     provisional: bool,
     lines: &Lines,
-) -> Result<Translated, Outside> {
+    explicit: bool,
+) -> Result<Translated, Refusal> {
+    if explicit && results.is_none() {
+        return Err(Refusal::Outside(Outside::new(
+            "a `mem explicit` function: the verification of a file that holds one waits for a later slice",
+            span,
+        )));
+    }
     let mut script = Script::default();
     let at = lines.position(span.start);
     let mut builder = Builder::new(
@@ -426,16 +590,20 @@ fn translate_in(
         provisional,
         &mut script,
         at,
+        explicit,
     );
-    builder.stmts(&def.body, &mut script)?;
+    builder
+        .stmts(&def.body, &mut script)
+        .map_err(Refusal::Outside)?;
     // Whether the body can end without a `return`.
     let falls_off = !builder.dead;
+    let end = builder.point();
     if falls_off {
         if builder.result_required {
-            return Err(Outside::new(
+            return Err(Refusal::Outside(Outside::new(
                 "a path that reaches the end of the function without returning a value, in a function that has an `ensures` clause",
                 span,
-            ));
+            )));
         }
         let loc = lines.loc(span.end);
         builder.record_return();
@@ -447,6 +615,10 @@ fn translate_in(
     let returned_unknown = builder.returned_unknown;
     let at_return = std::mem::take(&mut builder.at_return);
     let locals = builder.locals();
+    // What an explicit function publishes is taken before the builder ends
+    // (A1 and A2).
+    let statements = std::mem::take(&mut builder.statements);
+    let owners = std::mem::take(&mut builder.owners);
     let mut function = builder.finish(def, params);
     function.result = function_result(def, &returned, returned_none, falls_off);
     if function.result != Type::None {
@@ -455,16 +627,41 @@ fn translate_in(
         return_bare(&mut function);
     }
     // The ownership facts are those of the verification; the native entry
-    // decides none.
+    // decides none, except for a `mem explicit` function, whose body is kept
+    // and analysed (AZ-0145, section 1.4, item 3).
     let empty = Script::default();
-    let used_script = if results.is_some() { &empty } else { &script };
-    let ownership = ownership_body(&def.name, used_script, lines.position(span.end));
+    let used_script = if results.is_some() && !explicit {
+        &empty
+    } else {
+        &script
+    };
+    let end_position = lines.position(span.end);
+    let ownership = ownership_body(&def.name, used_script, end_position);
+    let published = if explicit {
+        let analysis = azro_ownership::analyze(&ownership);
+        if !analysis.is_accepted() {
+            return Err(Refusal::Ownership(crate::OwnershipRefusal {
+                function: def.name.clone(),
+                diagnostics: analysis.diagnostics,
+            }));
+        }
+        Some(crate::ExplicitFunction {
+            name: def.name.clone(),
+            analysis,
+            statements,
+            end,
+            owners,
+        })
+    } else {
+        None
+    };
     Ok(Translated {
         function,
         ownership,
         at_return,
         locals,
         result_open: returned.is_empty() && returned_unknown && !returned_none,
+        explicit: published,
     })
 }
 
@@ -546,6 +743,18 @@ fn return_bare(function: &mut Function) {
     }
 }
 
+/// The name of a statement that declares or initializes an owner of the
+/// explicit domain, as a refusal of the verification names it.
+fn explicit_statement(stmt: &Stmt) -> &'static str {
+    match &stmt.node {
+        StmtKind::OwnAlloc { .. } => {
+            "`own name = alloc T(v)`, an owner of the explicit memory domain"
+        }
+        StmtKind::OwnDecl { .. } => "`own name`, an owner declared and not initialized",
+        _ => unreachable!("an owner declaration"),
+    }
+}
+
 /// Names the construct of a statement outside the fragment.
 pub fn describe_stmt(stmt: &Stmt) -> String {
     match &stmt.node {
@@ -565,6 +774,9 @@ pub fn describe_stmt(stmt: &Stmt) -> String {
         StmtKind::ClassDef(_) => "a class definition inside a function",
         StmtKind::FnDef(_) => "a nested function definition",
         StmtKind::LetDestruct { .. } => "a destructuring `let`",
+        // The owners of the explicit domain (AZ-0145): the verification of a
+        // function that holds one waits for a later slice.
+        StmtKind::OwnAlloc { .. } | StmtKind::OwnDecl { .. } => explicit_statement(stmt),
         StmtKind::Let { .. }
         | StmtKind::Assign { .. }
         | StmtKind::AugAssign { .. }
@@ -596,6 +808,12 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
             Some("an import or an export".to_owned())
         }
         StmtKind::ClassDef(_) => Some("a class definition".to_owned()),
+        // An owner at the top level of the file: outside a `mem explicit`
+        // function, as in any ordinary function (E-MEM-EXIT).
+        StmtKind::OwnAlloc { .. } | StmtKind::OwnDecl { .. } => Some(format!(
+            "{}, outside a `mem explicit` function ({MEM_EXIT})",
+            explicit_statement(stmt)
+        )),
         _ => Some(describe_stmt(stmt)),
     }
 }
@@ -611,6 +829,24 @@ fn describe_type(ty: &Type) -> String {
         Type::Function => "a function".to_owned(),
         Type::Dynamic => "a boxed value".to_owned(),
         Type::Union(_) => "a value of several possible types".to_owned(),
+        Type::Own { element, .. } => {
+            format!("an owner `{ty}` of the explicit memory domain, which holds a `{element}`")
+        }
+        Type::Ref { element } => {
+            format!(
+                "a reference `{ty}` into an owner of the explicit memory domain, which holds a `{element}`"
+            )
+        }
+    }
+}
+
+/// The name of an expression of the explicit domain, as a refusal names it.
+fn describe_explicit_expr(expr: &Expr) -> &'static str {
+    match &expr.node {
+        ExprKind::Alloc { .. } => "`alloc T(v)`, an allocation of the explicit memory domain",
+        ExprKind::Borrow { .. } => "`&p`, a borrow of the explicit memory domain",
+        ExprKind::Deref(_) => "`*p`, a read of the explicit memory domain",
+        _ => unreachable!("an expression of the explicit domain"),
     }
 }
 
@@ -762,6 +998,15 @@ pub fn describe_expr(expr: &Expr) -> String {
         ExprKind::Pipeline { .. } => "a pipeline",
         ExprKind::NullCoalesce { .. } => "a null-coalescing expression",
         ExprKind::Int(_) => "an integer literal",
+        // The forms of the explicit domain (AZ-0145): the translation decides
+        // them itself, with the identifier E-MEM-EXIT outside a `mem explicit`
+        // function; a clause never holds one.
+        ExprKind::Alloc { .. } | ExprKind::Borrow { .. } | ExprKind::Deref(_) => {
+            return format!(
+                "{}, outside a `mem explicit` function ({MEM_EXIT})",
+                describe_explicit_expr(expr)
+            );
+        }
     }
     .to_owned()
 }
@@ -1023,6 +1268,20 @@ struct Builder<'a> {
     /// native entry decides the result type of `**` on two ints from the
     /// constant exponent (slice R1d).
     constants: HashMap<ValueId, i64>,
+    /// The function is under the `mem explicit` modifier (AZ-0145, slice 1):
+    /// its forms translate, its body is kept as ownership facts and analysed.
+    explicit: bool,
+    /// The owner locals of an explicit function, in the order of their
+    /// declaration (A2: one frame slot per owner local).
+    owners: Vec<crate::OwnerLocal>,
+    /// The reference locals of an explicit function, by name: the locals a
+    /// `let r = &o` or a copy of a reference bound.
+    references: HashSet<String>,
+    /// The statements of an explicit function with their two points (A1).
+    statements: Vec<crate::StatementPoint>,
+    /// The entry of the terminator of the block the last `terminate` closed:
+    /// the `after` point of a statement that ends the flow.
+    last_exit: Option<crate::IrPoint>,
 }
 
 impl<'a> Builder<'a> {
@@ -1036,6 +1295,7 @@ impl<'a> Builder<'a> {
         provisional: bool,
         script: &mut Script,
         at: Position,
+        explicit: bool,
     ) -> Self {
         let mut env = HashMap::new();
         let mut types = HashMap::new();
@@ -1074,6 +1334,61 @@ impl<'a> Builder<'a> {
             loops: Vec::new(),
             returned_unknown: false,
             constants: HashMap::new(),
+            explicit,
+            owners: Vec::new(),
+            references: HashSet::new(),
+            statements: Vec::new(),
+            last_exit: None,
+        }
+    }
+
+    /// The point the next instruction of the open block has.
+    fn point(&self) -> crate::IrPoint {
+        crate::IrPoint {
+            block: self.current.label.as_str().to_owned(),
+            index: self.current.instrs.len(),
+        }
+    }
+
+    /// The index of the owner local `name`, when the function declared one.
+    fn owner_index(&self, name: &str) -> Option<usize> {
+        self.owners.iter().position(|owner| owner.name == name)
+    }
+
+    /// Whether `name` is an owner local of the function.
+    fn is_owner(&self, name: &str) -> bool {
+        self.owner_index(name).is_some()
+    }
+
+    /// Whether `name` is a local bound to a value of the explicit domain: an
+    /// owner, or a reference.
+    fn is_explicit_local(&self, name: &str) -> bool {
+        self.is_owner(name) || self.references.contains(name)
+    }
+
+    /// The element type of an allocation `alloc T(v)`: `int` or `float`, the
+    /// two element types of the first slice (V11). Anything else is refused
+    /// by name, as is a written alignment, which waits for its slice.
+    fn element_type(ty: &TypeExpr, align: Option<u32>, span: Span) -> Result<Type, Outside> {
+        if let Some(align) = align {
+            return Err(Outside::new(
+                &format!(
+                    "the alignment `align {align}` of an allocation of the explicit memory domain, \
+                     which waits for a later slice (E-MEM-LAYOUT)"
+                ),
+                span,
+            ));
+        }
+        match ty {
+            TypeExpr::Name(name) if name == "int" => Ok(Type::Int),
+            TypeExpr::Name(name) if name == "float" => Ok(Type::Float),
+            _ => Err(Outside::new(
+                &format!(
+                    "an explicit block of `{}`, where the first slice admits `int` and `float`",
+                    type_text(ty)
+                ),
+                span,
+            )),
         }
     }
 
@@ -1658,8 +1973,10 @@ impl<'a> Builder<'a> {
     }
 
     /// Ends the open block with `term`; the next statements go to a block no
-    /// edge reaches.
+    /// edge reaches. The entry of the terminator is remembered: it is the
+    /// `after` point of the statement that ends the flow (A1).
     fn terminate(&mut self, term: Terminator) {
+        self.last_exit = Some(self.point());
         let next = self.fresh_label();
         let pending = self.take(next);
         self.close(pending, term);
@@ -1706,22 +2023,390 @@ impl<'a> Builder<'a> {
             if self.dead {
                 return Ok(());
             }
-            match &stmt.node {
-                StmtKind::Pass => {}
-                // The parser turns the implicit return into a `return`; a bare
-                // expression that remains is evaluated and its value dropped.
-                StmtKind::Expr(expr) => {
-                    // The print service whose value is dropped is the
-                    // statement of the listings: the instruction alone.
-                    if let Some(args) = self.print_call(expr) {
-                        self.print(expr, args, script)?;
-                    } else {
-                        self.expr(expr, script)?;
-                    }
-                }
-                _ => self.stmt(stmt, script)?,
+            let at = self.point();
+            self.one_statement(stmt, script)?;
+            // A1: the two points of the statement, for the correspondence
+            // with the positions of the ownership tables.
+            if self.explicit {
+                let after = match &self.last_exit {
+                    Some(exit) if self.dead => exit.clone(),
+                    _ => self.point(),
+                };
+                self.statements.push(crate::StatementPoint {
+                    start: self.lines.position(stmt.span.start),
+                    end: self.lines.position(stmt.span.end),
+                    at,
+                    after,
+                });
             }
         }
+        Ok(())
+    }
+
+    fn one_statement(&mut self, stmt: &Stmt, script: &mut Script) -> Result<(), Outside> {
+        match &stmt.node {
+            StmtKind::Pass => {}
+            // The parser turns the implicit return into a `return`; a bare
+            // expression that remains is evaluated and its value dropped.
+            StmtKind::Expr(expr) => {
+                // The print service whose value is dropped is the
+                // statement of the listings: the instruction alone.
+                if let Some(args) = self.print_call(expr) {
+                    self.print(expr, args, script)?;
+                } else if let Some(place) = self.release_call(expr) {
+                    self.release(stmt.span, place, script)?;
+                } else {
+                    self.expr(expr, script)?;
+                }
+            }
+            _ => self.stmt(stmt, script)?,
+        }
+        Ok(())
+    }
+
+    /// The one argument of `expr` when it is the explicit release
+    /// `release(o)`: a call of the name `release` that no parameter, no local
+    /// and no function of the file binds, with one positional argument
+    /// (AZ-0145, section 1.4: the release is recognised by its name, as
+    /// `print` is). `None` in an ordinary function, where the name is a call.
+    fn release_call<'e>(&self, expr: &'e Expr) -> Option<&'e Expr> {
+        if !self.explicit {
+            return None;
+        }
+        let ExprKind::Call {
+            callee,
+            args,
+            kwargs,
+        } = &expr.node
+        else {
+            return None;
+        };
+        let ExprKind::Name(name) = &callee.node else {
+            return None;
+        };
+        (kwargs.is_empty()
+            && name == RELEASE
+            && !self.env.contains_key(name)
+            && !self.is_function_of_file(name)
+            && args.len() == 1)
+            .then_some(&args[0])
+    }
+
+    /// `release(o)`: the explicit release of an owner (R21 at run time). The
+    /// argument is an owner local that holds a value here; the instruction
+    /// defines no value and raises nothing. In the facts the release moves
+    /// the value out of the owner, so a later use is refused by the analysis.
+    fn release(&mut self, span: Span, place: &Expr, script: &mut Script) -> Result<(), Outside> {
+        let ExprKind::Name(name) = &place.node else {
+            return Err(Outside::new(
+                "`release(v)` with an argument that is not the name of an owner",
+                place.span,
+            ));
+        };
+        if !self.is_owner(name) {
+            return Err(Outside::new(
+                &format!("`release({name})`, where `{name}` is not an owner declared with `own`"),
+                place.span,
+            ));
+        }
+        let owner = self.owner_value(name, place.span, script)?;
+        self.emit(None, None, Op::MemBlockRelease { owner }, span);
+        script.release(name, self.lines.position(span.start));
+        Ok(())
+    }
+
+    /// The value of the owner local `name`, which must hold one on every
+    /// path that reaches `span`: a use of an owner that a branch initialized
+    /// only on some paths is refused here, by name and with the position
+    /// (A2: such a local has no value of the IR after the join). The read
+    /// is recorded in the facts.
+    fn owner_value(
+        &mut self,
+        name: &str,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let Some(value) = self.env.get(name).cloned() else {
+            return Err(Outside::new(
+                &format!(
+                    "a use of the owner `{name}`, which is not initialized on every path that reaches it"
+                ),
+                span,
+            ));
+        };
+        script.read(name, self.lines.position(span.start));
+        Ok(value)
+    }
+
+    /// Declares the owner local `name` (AZ-0145, A2): the local has one frame
+    /// slot and one layout, whose element type is `element` when the source
+    /// wrote it, and is fixed by the first allocation into it otherwise. In
+    /// the facts the local is an owner of pure memory, not initialized.
+    fn declare_owner(
+        &mut self,
+        name: &str,
+        element: Option<Type>,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        if self.is_parameter(name) {
+            return Err(Outside::new(
+                &format!("an owner `{name}` that shadows the parameter `{name}`"),
+                span,
+            ));
+        }
+        if self.is_owner(name) {
+            return Err(Outside::new(
+                &format!("the owner `{name}`, which is declared already"),
+                span,
+            ));
+        }
+        if self.env.contains_key(name) {
+            return Err(Outside::new(
+                &format!(
+                    "the owner `{name}`, which names a local of the function already: \
+                     an owner is declared by its first `own`"
+                ),
+                span,
+            ));
+        }
+        self.owners.push(crate::OwnerLocal {
+            name: name.to_owned(),
+            element: element.unwrap_or(Type::Int),
+            align: BLOCK_ALIGN,
+            values: Vec::new(),
+        });
+        script.owner(name, self.lines.position(span.start));
+        Ok(())
+    }
+
+    /// The value of `expr`, which initializes a block whose element type is
+    /// `element`: the value must be of that type, as the verifier requires of
+    /// `mem.block.alloc` (V11); a conversion is not invented.
+    fn element_value(
+        &mut self,
+        expr: &Expr,
+        element: &Type,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let value = self.expr(expr, script)?;
+        let ty = self.type_of(&value);
+        if &ty != element {
+            return Err(Outside::new(
+                &format!(
+                    "the value of an explicit block of `{element}`, which is {}",
+                    describe_type(&ty)
+                ),
+                span,
+            ));
+        }
+        Ok(value)
+    }
+
+    /// `own o = alloc T(v)` or `o = alloc T(v)`: one allocation through R20,
+    /// whose result is bound to the owner local `o`. The layout of `o` is
+    /// fixed by its first allocation: a second allocation of another element
+    /// type is refused (A5, one layout per owner local, since the release
+    /// recomputes the layout from the type). In the facts the statement is
+    /// an initialization of the owner, which the analysis reads as releasing
+    /// any value it held before.
+    fn bind_owner(
+        &mut self,
+        name: &str,
+        value: ValueId,
+        element: Type,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let index = self.owner_index(name).expect("an owner local");
+        let owner = &self.owners[index];
+        if owner.element != element || owner.align != BLOCK_ALIGN {
+            let held = owner.element.clone();
+            return Err(Outside::new(
+                &format!(
+                    "an explicit block of `{element}` into the owner `{name}`, which holds `{held}`: \
+                     one layout per owner (the release recomputes the layout from the type)"
+                ),
+                span,
+            ));
+        }
+        let result = self.compute_typed(
+            "o",
+            Op::MemBlockAlloc {
+                value,
+                align: BLOCK_ALIGN,
+            },
+            Type::Own {
+                element: Box::new(element),
+                align: BLOCK_ALIGN,
+            },
+            span,
+        );
+        self.env.insert(name.to_owned(), result.clone());
+        self.owners[index].values.push(result);
+        script.init(name, self.lines.position(span.start));
+        Ok(())
+    }
+
+    /// `r = &o`, `let r = &o`: the shared borrow of the owner `o` (rule 3 of
+    /// the proposal); the reference is the address of the block of `o`, no
+    /// service is called. `r` becomes a reference local, declared in the
+    /// facts as a shared reference; a local that holds another kind of value
+    /// is refused.
+    fn borrow_into(
+        &mut self,
+        name: &str,
+        place: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let ExprKind::Name(owner) = &place.node else {
+            return Err(Outside::new(
+                "a borrow `&p` of a place that is not the name of an owner: the first slice borrows an owner by its name",
+                place.span,
+            ));
+        };
+        if !self.is_owner(owner) {
+            return Err(Outside::new(
+                &format!(
+                    "a borrow `&{owner}`, where `{owner}` is not an owner declared with `own`"
+                ),
+                place.span,
+            ));
+        }
+        let value = self.owner_value(owner, place.span, script)?;
+        let Type::Own { element, .. } = self.type_of(&value) else {
+            unreachable!("the value of an owner local has the type of an owner");
+        };
+        let result = self.compute_typed(
+            "r",
+            Op::MemBlockBorrow { owner: value },
+            Type::Ref { element },
+            span,
+        );
+        let at = self.lines.position(span.start);
+        if self.declare_reference(name, span)? {
+            script.ref_local(name, at);
+        }
+        self.env.insert(name.to_owned(), result);
+        script.borrow(name, owner, at);
+        Ok(())
+    }
+
+    /// `s = r` for a reference `r`: the copy of the holder of a loan, which
+    /// keeps the owner of `r` live as long as `s` is. `s` becomes a reference
+    /// local.
+    fn copy_reference(
+        &mut self,
+        name: &str,
+        source: &str,
+        value: ValueId,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let at = self.lines.position(span.start);
+        if self.declare_reference(name, span)? {
+            script.ref_local(name, at);
+        }
+        self.env.insert(name.to_owned(), value);
+        script.copy(name, source, at);
+        Ok(())
+    }
+
+    /// The local `name` receives a reference: it is declared as a reference
+    /// local when it is new, and must be one when it exists. Returns whether
+    /// it is new, so that the caller declares it in the facts.
+    fn declare_reference(&mut self, name: &str, span: Span) -> Result<bool, Outside> {
+        if self.is_parameter(name) {
+            return Err(Outside::new(
+                &format!("a reference `{name}` that shadows the parameter `{name}`"),
+                span,
+            ));
+        }
+        if self.is_owner(name) {
+            return Err(Outside::new(
+                &format!("a reference assigned to the owner `{name}`"),
+                span,
+            ));
+        }
+        if !self.references.insert(name.to_owned()) {
+            return Ok(false);
+        }
+        if self.env.contains_key(name) {
+            self.references.remove(name);
+            return Err(Outside::new(
+                &format!(
+                    "a reference assigned to `{name}`, which holds a value that is not a reference"
+                ),
+                span,
+            ));
+        }
+        Ok(true)
+    }
+
+    /// `let name [: int] = value` (AZ-0145: with the forms of the explicit
+    /// domain, inside a `mem explicit` function only).
+    fn let_binding(
+        &mut self,
+        name: &str,
+        value: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let at = self.lines.position(span.start);
+        if self.explicit && self.is_owner(name) {
+            return Err(Outside::new(
+                &format!("a `let` that rebinds the owner `{name}`"),
+                span,
+            ));
+        }
+        match &value.node {
+            ExprKind::Alloc { .. } => {
+                return Err(if self.explicit {
+                    Outside::new(
+                        "`alloc T(v)` outside the initialization of an owner (`own o = alloc T(v)` or `o = alloc T(v)`)",
+                        value.span,
+                    )
+                } else {
+                    mem_exit(describe_explicit_expr(value), value.span)
+                });
+            }
+            ExprKind::Borrow { place } => {
+                if !self.explicit {
+                    return Err(mem_exit(describe_explicit_expr(value), value.span));
+                }
+                return self.borrow_into(name, place, value.span, script);
+            }
+            // A4: an owner is never copied into another local; the IR has no
+            // form for a move between owners and the slot of the target
+            // would be released without having been written.
+            ExprKind::Name(source) if self.explicit && self.is_owner(source) => {
+                return Err(Outside::new(
+                    &format!(
+                        "the owner `{source}` read as a value into `{name}`: an owner is moved \
+                         between owners by no form of this slice (a move between owners is refused)"
+                    ),
+                    value.span,
+                ));
+            }
+            ExprKind::Name(source) if self.explicit && self.references.contains(source) => {
+                let value = self.env[source].clone();
+                return self.copy_reference(name, source, value, span, script);
+            }
+            _ => {}
+        }
+        let bound = self.expr(value, script)?;
+        if self.explicit && self.references.contains(name) {
+            return Err(Outside::new(
+                &format!(
+                    "a value that is not a reference bound to `{name}`, which is a reference local"
+                ),
+                span,
+            ));
+        }
+        self.env.insert(name.to_owned(), bound);
+        script.local(name, at);
         Ok(())
     }
 
@@ -1729,6 +2414,28 @@ impl<'a> Builder<'a> {
         let span = stmt.span;
         let at = self.lines.position(span.start);
         match &stmt.node {
+            StmtKind::OwnAlloc {
+                name,
+                ty,
+                value,
+                align,
+            } if self.explicit => {
+                let element = Self::element_type(ty, *align, span)?;
+                let value = self.element_value(value, &element, span, script)?;
+                self.declare_owner(name, Some(element.clone()), span, script)?;
+                self.bind_owner(name, value, element, span, script)
+            }
+            StmtKind::OwnDecl { name, ty } if self.explicit => {
+                let element = match ty {
+                    None => None,
+                    Some(written) => Some(Self::element_type(written, None, span)?),
+                };
+                self.declare_owner(name, element, span, script)
+            }
+            // An owner outside a `mem explicit` function: E-MEM-EXIT.
+            StmtKind::OwnAlloc { .. } | StmtKind::OwnDecl { .. } => {
+                Err(mem_exit(explicit_statement(stmt), span))
+            }
             StmtKind::Let { name, ty, value } => {
                 if self.is_parameter(name) {
                     return Err(Outside::new(
@@ -1737,10 +2444,7 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 check_type(ty, span)?;
-                let value = self.expr(value, script)?;
-                self.env.insert(name.clone(), value);
-                script.local(name, at);
-                Ok(())
+                self.let_binding(name, value, span, script)
             }
             StmtKind::Assign { target, value } => {
                 let AssignTarget::Name(name) = target else {
@@ -1754,16 +2458,78 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
-                // A parameter is assigned as a local is (decision D0024):
-                // its name then names the new value on the paths that follow.
-                if let ExprKind::Name(source) = &value.node {
-                    let source_value = self.name(source, value.span, script)?;
-                    self.env.insert(name.clone(), source_value);
-                    script.copy(name, source, at);
-                } else {
-                    let value = self.expr(value, script)?;
-                    self.env.insert(name.clone(), value);
-                    script.write(name, at);
+                match &value.node {
+                    // The explicit domain (AZ-0145): an allocation into an
+                    // owner declared alone, a borrow into a reference.
+                    ExprKind::Alloc {
+                        ty,
+                        value: init,
+                        align,
+                    } => {
+                        if !self.explicit {
+                            return Err(mem_exit(describe_explicit_expr(value), value.span));
+                        }
+                        let element = Self::element_type(ty, *align, value.span)?;
+                        let init = self.element_value(init, &element, value.span, script)?;
+                        if !self.is_owner(name) {
+                            return Err(Outside::new(
+                                &format!(
+                                    "an allocation into `{name}`, which is not an owner declared with `own`"
+                                ),
+                                span,
+                            ));
+                        }
+                        return self.bind_owner(name, init, element, span, script);
+                    }
+                    ExprKind::Borrow { place } => {
+                        if !self.explicit {
+                            return Err(mem_exit(describe_explicit_expr(value), value.span));
+                        }
+                        return self.borrow_into(name, place, span, script);
+                    }
+                    // A parameter is assigned as a local is (decision D0024):
+                    // its name then names the new value on the paths that follow.
+                    ExprKind::Name(source) => {
+                        // A4: a move between owners is refused by name.
+                        if self.explicit && self.is_owner(source) {
+                            return Err(Outside::new(
+                                &format!(
+                                    "a move of the owner `{source}` into `{name}`: a move between owners \
+                                     is refused in this slice (the Typed IR has no form for it, and the \
+                                     slot of `{name}` would be released without having been written)"
+                                ),
+                                span,
+                            ));
+                        }
+                        if self.explicit && self.references.contains(source) {
+                            let value = self.env[source].clone();
+                            return self.copy_reference(name, source, value, span, script);
+                        }
+                        let source_value = self.name(source, value.span, script)?;
+                        if self.explicit && self.references.contains(name) {
+                            return Err(Outside::new(
+                                &format!(
+                                    "a value that is not a reference assigned to `{name}`, which is a reference local"
+                                ),
+                                span,
+                            ));
+                        }
+                        self.env.insert(name.clone(), source_value);
+                        script.copy(name, source, at);
+                    }
+                    _ => {
+                        let value = self.expr(value, script)?;
+                        if self.explicit && self.references.contains(name) {
+                            return Err(Outside::new(
+                                &format!(
+                                    "a value that is not a reference assigned to `{name}`, which is a reference local"
+                                ),
+                                span,
+                            ));
+                        }
+                        self.env.insert(name.clone(), value);
+                        script.write(name, at);
+                    }
                 }
                 Ok(())
             }
@@ -1798,6 +2564,23 @@ impl<'a> Builder<'a> {
                 script,
                 false,
             ),
+            // AZ-0145, section 3.6 rule 8: the ownership facts of the native
+            // entry are straight-line until a later slice records a loop as
+            // the builder's `loop_`, so a loop inside an explicit function is
+            // refused by name: a release placed from those facts could land
+            // inside the body of the loop.
+            StmtKind::While { .. } | StmtKind::Until { .. } | StmtKind::Repeat { .. }
+                if self.explicit =>
+            {
+                Err(Outside::new(
+                    &format!(
+                        "{}, which the first slice refuses inside a `mem explicit` function: the \
+                         ownership facts of a loop wait for a later slice",
+                        describe_stmt(stmt)
+                    ),
+                    span,
+                ))
+            }
             StmtKind::While { condition, body } if self.executable() => self.loop_shape(
                 Head::Condition {
                     condition,
@@ -1864,7 +2647,23 @@ impl<'a> Builder<'a> {
             _ => false,
         };
         let value = match expr {
-            Some(expr) if !printed => Some(self.expr(expr, script)?),
+            Some(expr) if !printed => {
+                let value = self.expr(expr, script)?;
+                // A value of the explicit domain does not leave its function
+                // (V12): an owner or a reference returned is refused by name.
+                let ty = self.type_of(&value);
+                if ty.is_explicit() {
+                    return Err(Outside::new(
+                        &format!(
+                            "{}, returned: a value of the explicit memory domain does not cross a \
+                             function boundary",
+                            describe_type(&ty)
+                        ),
+                        expr.span,
+                    ));
+                }
+                Some(value)
+            }
             _ => None,
         };
         let at = self.lines.position(span.start);
@@ -1973,9 +2772,26 @@ impl<'a> Builder<'a> {
                     let value = self.fresh_value(&format!("{name}."));
                     // The parameter has the type of the two values when
                     // they agree, and `dynamic` otherwise.
-                    let ty = self.type_of(then_value);
-                    let ty = if ty == self.type_of(else_value) {
-                        ty
+                    let then_ty = self.type_of(then_value);
+                    let else_ty = self.type_of(else_value);
+                    // An owner or a reference of the explicit domain merges
+                    // with a value of its own type only: it never becomes a
+                    // box (V12).
+                    if self.explicit
+                        && then_ty != else_ty
+                        && (then_ty.is_explicit() || else_ty.is_explicit())
+                    {
+                        return Err(Outside::new(
+                            &format!(
+                                "the local `{name}`, which holds {} in one arm of the `if` and {} in the other",
+                                describe_type(&then_ty),
+                                describe_type(&else_ty)
+                            ),
+                            span,
+                        ));
+                    }
+                    let ty = if then_ty == else_ty {
+                        then_ty
                     } else {
                         Type::Dynamic
                     };
@@ -1986,8 +2802,19 @@ impl<'a> Builder<'a> {
                     self.types.insert(value.clone(), ty);
                     then_args.push(then_value.clone());
                     else_args.push(else_value.clone());
+                    // A2: a binding of an owner local is known to the lowering
+                    // by the values bound to the local, the merged one included.
+                    if let Some(index) = self.owner_index(&name) {
+                        self.owners[index].values.push(value.clone());
+                    }
                     merged.push((name, value));
                 }
+                // A2: an owner local bound in one arm only is neither refused
+                // nor merged. The frame slot of the owner keeps what the arm
+                // stored into it, and the releases the analysis placed under a
+                // drop flag read that slot; the local has no value of the IR
+                // after the join, so a use of it is refused where it is read.
+                (Some(_), None) | (None, Some(_)) if self.explicit && self.is_owner(&name) => {}
                 _ => {
                     return Err(Outside::new(
                         &format!("the local `{name}`, defined in one arm of an `if` only"),
@@ -2011,7 +2838,13 @@ impl<'a> Builder<'a> {
         }
         self.start(merge);
         self.current.params = params;
-        let merged_names: Vec<String> = merged.iter().map(|(name, _)| name.clone()).collect();
+        // The names the facts write at the join: the copied locals alone; an
+        // owner or a reference keeps what its arms did (AZ-0145).
+        let merged_names: Vec<String> = merged
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| !(self.explicit && self.is_explicit_local(name)))
+            .collect();
         for (name, value) in merged {
             self.env.insert(name, value);
         }
@@ -2409,6 +3242,14 @@ impl<'a> Builder<'a> {
             self.print(expr, args, script)?;
             return Ok(self.compute("k", Op::ConstNone, expr.span));
         }
+        // `release(o)` is a statement of the explicit domain: its value is
+        // none and nothing is translated for a use of it.
+        if self.release_call(expr).is_some() {
+            return Err(Outside::new(
+                "the value of `release(...)`, which is `none`: the release is a statement",
+                expr.span,
+            ));
+        }
         // `float(x)` is the conversion of the interpreter when no function of
         // the file is named `float` (slice R1d).
         if self.executable() && name == FLOAT_CONVERSION && !self.is_function_of_file(name) {
@@ -2439,7 +3280,21 @@ impl<'a> Builder<'a> {
         }
         let mut values = Vec::new();
         for arg in args {
-            values.push(self.expr(arg, script)?);
+            let value = self.expr(arg, script)?;
+            // AZ-0145, section 3.6, rule 4: an owner or a reference is no
+            // argument of a call in this slice.
+            let ty = self.type_of(&value);
+            if ty.is_explicit() {
+                return Err(Outside::new(
+                    &format!(
+                        "{}, as an argument of the call of `{name}`: a value of the explicit memory domain \
+                         does not cross a function boundary",
+                        describe_type(&ty)
+                    ),
+                    arg.span,
+                ));
+            }
+            values.push(value);
         }
         let call = Op::Call {
             callee: FnName::new(name.clone()),
@@ -2511,6 +3366,19 @@ impl<'a> Builder<'a> {
             Some(op) => self.compute("k", op, arg.span),
             None => self.expr(arg, script)?,
         };
+        // An owner or a reference of the explicit domain is never boxed
+        // (V12): the print is refused by name.
+        let ty = self.type_of(&value);
+        if ty.is_explicit() {
+            return Err(Outside::new(
+                &format!(
+                    "{}, printed: the print service prints a box, and a value of the explicit \
+                     memory domain never becomes one",
+                    describe_type(&ty)
+                ),
+                arg.span,
+            ));
+        }
         let boxed = if self.is_box(&value) {
             value
         } else {
@@ -2633,6 +3501,55 @@ impl<'a> Builder<'a> {
                     None => Err(Outside::new(&describe_expr(expr), span)),
                 }
             }
+            // `*o` or `*r` (AZ-0145, section 1.4): a read of the element of an
+            // owner, directly, or through a reference. The operand is the name
+            // of an owner or of a reference local; the read is a use of that
+            // local in the facts, through which the analysis places the
+            // release after the last use. The read raises nothing.
+            ExprKind::Deref(inner) if self.executable() => {
+                if !self.explicit {
+                    return Err(mem_exit(describe_explicit_expr(expr), span));
+                }
+                let ExprKind::Name(name) = &inner.node else {
+                    return Err(Outside::new(
+                        "`*p` where `p` is not the name of an owner or of a reference",
+                        inner.span,
+                    ));
+                };
+                let pointer = if self.is_owner(name) {
+                    self.owner_value(name, inner.span, script)?
+                } else if self.references.contains(name) {
+                    self.name(name, inner.span, script)?
+                } else {
+                    return Err(Outside::new(
+                        &format!(
+                            "`*{name}`, where `{name}` is neither an owner nor a reference of the explicit memory domain"
+                        ),
+                        inner.span,
+                    ));
+                };
+                let element = match self.type_of(&pointer) {
+                    Type::Own { element, .. } | Type::Ref { element } => *element,
+                    _ => unreachable!("a reference local holds a reference"),
+                };
+                Ok(self.compute_typed("t", Op::MemBlockRead { pointer }, element, span))
+            }
+            // A borrow and an allocation are written only as the value that
+            // binds a reference local or initializes an owner (D-W1); the
+            // statement decides them.
+            ExprKind::Borrow { .. } | ExprKind::Alloc { .. } if self.executable() => {
+                Err(if self.explicit {
+                    Outside::new(
+                        &format!(
+                            "{}, outside the binding of a reference local (`let r = &o`) or the initialization of an owner",
+                            describe_explicit_expr(expr)
+                        ),
+                        span,
+                    )
+                } else {
+                    mem_exit(describe_explicit_expr(expr), span)
+                })
+            }
             _ => Err(Outside::new(&describe_expr(expr), span)),
         }
     }
@@ -2672,6 +3589,34 @@ enum Event {
     },
     Return {
         value: Option<String>,
+        at: Position,
+    },
+    // The forms of the explicit domain (AZ-0145, section 1.4, item 3),
+    // replayed through the builder of `azro-ownership`.
+    /// `own o`: an owner declared, not initialized.
+    Owner {
+        name: String,
+        at: Position,
+    },
+    /// `own o = alloc T(v)` or `o = alloc T(v)`: the owner receives a block.
+    Init {
+        name: String,
+        at: Position,
+    },
+    /// `let r = &o` or `let s = r`: a reference local declared.
+    RefLocal {
+        name: String,
+        at: Position,
+    },
+    /// `r = &o`: the shared borrow of the owner.
+    Borrow {
+        result: String,
+        place: String,
+        at: Position,
+    },
+    /// `release(o)`.
+    Release {
+        name: String,
         at: Position,
     },
 }
@@ -2730,6 +3675,42 @@ impl Script {
     fn return_(&mut self, value: Option<&str>, at: Position) {
         self.events.push(Event::Return {
             value: value.map(str::to_owned),
+            at,
+        });
+    }
+
+    fn owner(&mut self, name: &str, at: Position) {
+        self.events.push(Event::Owner {
+            name: name.to_owned(),
+            at,
+        });
+    }
+
+    fn init(&mut self, name: &str, at: Position) {
+        self.events.push(Event::Init {
+            name: name.to_owned(),
+            at,
+        });
+    }
+
+    fn ref_local(&mut self, name: &str, at: Position) {
+        self.events.push(Event::RefLocal {
+            name: name.to_owned(),
+            at,
+        });
+    }
+
+    fn borrow(&mut self, result: &str, place: &str, at: Position) {
+        self.events.push(Event::Borrow {
+            result: result.to_owned(),
+            place: place.to_owned(),
+            at,
+        });
+    }
+
+    fn release(&mut self, name: &str, at: Position) {
+        self.events.push(Event::Release {
+            name: name.to_owned(),
             at,
         });
     }
@@ -2795,6 +3776,35 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
                     Operand::Place(place(local_id(locals, name)))
                 });
                 builder.return_(operand, *at);
+            }
+            // The explicit domain: an owner is a local of pure memory, its
+            // initialization an `Init`, a reference a shared reference local.
+            // A read of the owner itself (`*o`) is a `Read` of the local, as
+            // a use through a reference is a `Read` of the reference.
+            Event::Owner { name, at } => {
+                let id = builder.local(name, LocalKind::Owner, *at);
+                locals.borrow_mut().insert(name.clone(), id);
+            }
+            Event::Init { name, at } => {
+                let id = local_id(locals, name);
+                builder.init(place(id), *at);
+            }
+            Event::RefLocal { name, at } => {
+                let id = builder.local(name, LocalKind::SharedRef, *at);
+                locals.borrow_mut().insert(name.clone(), id);
+            }
+            Event::Borrow {
+                result,
+                place: owner,
+                at,
+            } => {
+                let result = local_id(locals, result);
+                let owner = local_id(locals, owner);
+                builder.shared_borrow(result, place(owner), *at);
+            }
+            Event::Release { name, at } => {
+                let id = local_id(locals, name);
+                builder.release(place(id), *at);
             }
             Event::Branch {
                 condition,
