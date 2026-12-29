@@ -1517,6 +1517,165 @@ fn v2_the_comparisons_of_strings_admit_a_box_of_a_string_on_either_operand() {
     }
 }
 
+/// A `dynamic` operand of the six comparisons of strings is admitted only
+/// when the string analysis of the function proves it a string box on every
+/// edge (AZ-0140; `strings::string_plan`): the result of a concatenation and
+/// a block parameter every edge into whose block passes a string box are
+/// admitted; the box of an integer, a parameter of the function and a block
+/// parameter with a mixed edge are refused, with the value, its definition
+/// and the rule.
+#[test]
+fn v2_a_dynamic_operand_of_a_comparison_of_strings_must_be_a_string_box_on_every_edge() {
+    use BinaryOp::*;
+    let rule = "a dynamic operand of a comparison of strings must be a string box on every edge";
+    for (op, name) in [
+        (SEq, "seq"),
+        (SNe, "sne"),
+        (SLt, "slt"),
+        (SLe, "sle"),
+        (SGt, "sgt"),
+        (SGe, "sge"),
+    ] {
+        // A concatenation result, and a block parameter every edge passes a
+        // string box (two boxes, or a box and a `str` value the edge boxes).
+        run(vec![
+            probe!(
+                format!("v2_{name}_accepts_a_concatenation_result"),
+                module_of(vec![simple(
+                    "f",
+                    Type::Bool,
+                    vec![
+                        cs("s", "a"),
+                        boxed("b", "s", Type::Dynamic),
+                        dyn_binop("c", OperatorCode::Add, "b", "b"),
+                        bin("r", op, "c", "s"),
+                    ],
+                    ret(Some("r"))
+                )]),
+                accept!()
+            ),
+            probe!(
+                format!("v2_{name}_accepts_a_block_parameter_every_edge_proves"),
+                module_of(vec![function(
+                    "f",
+                    vec![],
+                    Type::Bool,
+                    vec![],
+                    vec![
+                        block(
+                            "entry",
+                            vec![],
+                            vec![cs("s", "a"), boxed("b", "s", Type::Dynamic), cb("c", true),],
+                            br("c", "then", &[], "else", &[])
+                        ),
+                        block("then", vec![], vec![], jump("merge", &["b"])),
+                        block("else", vec![], vec![], jump("merge", &["s"])),
+                        block(
+                            "merge",
+                            params(&[("m", Type::Dynamic)]),
+                            vec![bin("r", op, "m", "s")],
+                            ret(Some("r"))
+                        ),
+                    ]
+                )]),
+                accept!()
+            ),
+            // The counterexample of VERIFY-27: the box of an integer.
+            probe!(
+                format!("v2_{name}_refuses_a_box_of_an_integer"),
+                module_of(vec![simple(
+                    "f",
+                    Type::Bool,
+                    vec![
+                        ci("one", 1),
+                        boxed("i", "one", Type::Dynamic),
+                        cs("s", "a"),
+                        bin("r", op, "i", "s"),
+                    ],
+                    ret(Some("r"))
+                )]),
+                reject!(
+                    "V2",
+                    "operand types",
+                    "@f/entry/3",
+                    format!(
+                        "needs a string box for operand 1: i is dynamic, defined by `box` at @f/entry/1; {rule}"
+                    )
+                )
+            ),
+            // A parameter of the function: nothing in the function proves
+            // what a caller passes.
+            probe!(
+                format!("v2_{name}_refuses_a_parameter_of_the_function"),
+                module_of(vec![function(
+                    "f",
+                    params(&[("x", Type::Dynamic)]),
+                    Type::Bool,
+                    vec![],
+                    vec![
+                        block(
+                            "entry",
+                            vec![],
+                            vec![cs("s", "a"), bin("r", op, "x", "s")],
+                            ret(Some("r"))
+                        ),
+                        err(),
+                    ]
+                )]),
+                reject!(
+                    "V2",
+                    "operand types",
+                    "@f/entry/1",
+                    format!("defined by a parameter of @f; {rule}")
+                )
+            ),
+            // A block parameter with a mixed edge: one edge passes a string
+            // box, the other the box of an integer.
+            probe!(
+                format!("v2_{name}_refuses_a_block_parameter_with_a_mixed_edge"),
+                module_of(vec![function(
+                    "f",
+                    vec![],
+                    Type::Bool,
+                    vec![],
+                    vec![
+                        block(
+                            "entry",
+                            vec![],
+                            vec![
+                                cs("s", "a"),
+                                boxed("b", "s", Type::Dynamic),
+                                ci("one", 1),
+                                boxed("i", "one", Type::Dynamic),
+                                cb("c", true),
+                            ],
+                            br("c", "then", &[], "else", &[])
+                        ),
+                        block("then", vec![], vec![], jump("merge", &["b"])),
+                        block("else", vec![], vec![], jump("merge", &["i"])),
+                        block(
+                            "merge",
+                            params(&[("m", Type::Dynamic)]),
+                            vec![bin("r", op, "m", "s")],
+                            ret(Some("r"))
+                        ),
+                        err(),
+                    ]
+                )]),
+                reject!(
+                    "V2",
+                    "operand types",
+                    "@f/merge/0",
+                    format!(
+                        "defined by the parameter of block merge, which an edge from block else reaches with a \
+                         value that is not a string box; {rule}"
+                    )
+                )
+            ),
+        ]);
+    }
+}
+
 #[test]
 fn v3_and_v8_cannot_fail_with_the_structures() {
     run(vec![

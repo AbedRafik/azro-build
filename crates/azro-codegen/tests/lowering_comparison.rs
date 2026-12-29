@@ -344,6 +344,72 @@ fn two_literals_compare_inline_through_memcmp() {
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
+/// The pair of VERIFY-31 (Q5): the left literal longer than the right one,
+/// so that a mutant passing the left length as the third argument of
+/// `memcmp` in the four order rows fails. `<`, `<=`, `>` and `>=` call
+/// `memcmp` on the shorter length, whichever operand is the shorter one:
+/// here `i64 2`, the length of the right literal. `==` and `!=` call it on
+/// the left length, `i64 3`, inside the block that a branch on the equality
+/// of the two lengths enters (decision (197) of the Director): where the
+/// lengths are equal the left length is the common length, and on these two
+/// constants the builder folds the equality to `false`, so the block is
+/// dead for this pair.
+#[test]
+fn two_literals_compare_inline_through_memcmp_right_shorter() {
+    fn memcmp(length: u8) -> String {
+        format!("call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 {length})")
+    }
+    let _guard = lock();
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let abc = f.cstr("abc");
+    let ab = f.cstr("ab");
+    six_comparisons(&mut f, &abc, &ab);
+    f.ret(None);
+    let ir = module("cmp_static_literals_pair", vec![f.finish()]);
+    let options = options("cmp_static_literals_pair", Optimization::None);
+    let compiled = compile_slice(&ir, &options).expect("the module lowers");
+    let text = &compiled.ir_before;
+    // The four order rows: the shorter length, the one of the right literal.
+    assert_eq!(count_text(text, &memcmp(2)), 4, "{text}");
+    // The two equality rows: the left length, and no other call.
+    assert_eq!(count_text(text, &memcmp(3)), 2, "{text}");
+    assert_eq!(count_text(text, "call i32 @memcmp("), 6, "{text}");
+    // The guard of the two calls on the left length: the branch on the
+    // equality of the lengths, folded to `false` on the constants 3 and 2,
+    // enters the block of the bytes. Checked structurally, whatever the
+    // printer writes between the two: the block of each call on the left
+    // length is the nearest label above it (a line at the first column; the
+    // printer adds the comment `; preds = ...` after the colon), and a
+    // branch of the module must have that block among its targets.
+    let guard = "br i1 false, label %str.bytes.";
+    assert_eq!(count_text(text, guard), 2, "{text}");
+    fn label(line: &str) -> Option<&str> {
+        let at_first_column = !line.starts_with([' ', '\t', ';']);
+        (at_first_column && line.contains(':')).then(|| line.split(':').next().unwrap_or_default())
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    for index in 0..lines.len() {
+        if !lines[index].contains(memcmp(3).as_str()) {
+            continue;
+        }
+        let Some(name) = (0..index).rev().find_map(|i| label(lines[i])) else {
+            panic!("the call on the left length is in no block:\n{text}");
+        };
+        let target = format!(", label %{name}");
+        let followed = format!("{target},");
+        let enters = |line: &&str| {
+            let line = line.trim_start();
+            line.starts_with("br i1 ")
+                && (line.contains(followed.as_str()) || line.ends_with(target.as_str()))
+        };
+        assert!(
+            lines.iter().any(enters),
+            "the call on the left length sits in no block that a branch enters (block {name}):\n{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
 /// The pairs of static strings the semantics test compares, each in both
 /// orders: pairs that differ in their length (a prefix and its extension,
 /// the empty string, an embedded zero byte), in their first byte (`Z` and
@@ -601,5 +667,35 @@ fn a_built_string_compares_inside_a_condition_of_a_function() {
     link_executable(&compiled.object_path, &runtime, &program).expect("the link");
     let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
     assert_runs(&output, "yes\n");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// A built string that crosses a block edge compares natively (AZ-0140): a
+/// conditional expression that chooses one, an `if` that assigns one in each
+/// arm and a loop that carries one; the translation marks the parameter of
+/// the block, the verifier admits the rows because every edge passes a string
+/// box, and the answers are those of R17.
+#[test]
+fn a_built_string_across_a_block_edge_compiles_from_source_and_runs_natively() {
+    let _guard = lock();
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let source = "s = \"a\" + \"b\"\nt = \"a\" + \"bc\"\n\
+                  d = s if 1 else t\n? d == \"ab\"\n? d == \"abc\"\n\
+                  if 1:\n    e = s\nelse:\n    e = \"xyz\"\n? e == \"ab\"\n? e < \"b\"\n\
+                  n = 0\nwhile n < 2:\n    s = s + \"c\"\n    n = n + 1\n\
+                  ? s == \"abcc\"\n? s < \"abcc\"\n? s > \"ab\"\n";
+    let options = source::options("cmp_source_edge");
+    let compiled = compile_source(source, "cmp_source_edge", &options)
+        .unwrap_or_else(|error| panic!("the source does not compile: {error}"));
+    let program = options.out_dir.join("program");
+    link_executable(&compiled.object_path, &runtime, &program)
+        .unwrap_or_else(|error| panic!("the link failed: {error:?}"));
+    let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+    assert_runs(&output, "true\nfalse\ntrue\ntrue\ntrue\nfalse\ntrue\n");
+    // Printed for the record: the CI runs the feature tests with `--nocapture`.
+    println!(
+        "the program across a block edge printed:\n{}",
+        stdout_of(&output)
+    );
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }

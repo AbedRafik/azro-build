@@ -708,4 +708,5 @@ pub struct Module {
 }
 
 pub mod printer;
+pub mod strings;
 pub mod verify;
