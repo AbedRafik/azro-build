@@ -1116,7 +1116,7 @@ fn v2_operand_types() {
                 "V2",
                 "operand types",
                 "@f/entry/2",
-                "seq needs str for operand 1 and got int"
+                "seq needs str or dynamic for operand 1 and got int"
             )
         ),
         probe!(
@@ -1448,6 +1448,73 @@ fn v2_operand_types() {
             accept!()
         ),
     ]);
+}
+
+/// The six comparisons of strings admit a box of a string on either operand
+/// (AZ-0140): a `str` value, a `dynamic` (the box the producer asserts to be
+/// a string box), and the four combinations, with the result `bool`; any
+/// other type is refused on either operand, alone and beside a `str`.
+#[test]
+fn v2_the_comparisons_of_strings_admit_a_box_of_a_string_on_either_operand() {
+    use BinaryOp::*;
+    for (op, name) in [
+        (SEq, "seq"),
+        (SNe, "sne"),
+        (SLt, "slt"),
+        (SLe, "sle"),
+        (SGt, "sgt"),
+        (SGe, "sge"),
+    ] {
+        // Two `str` values (`s`, `t`), two boxes (`b`, `c`): the row keeps
+        // its two `str` and admits a box on either operand, or on both.
+        for (a, b) in [("s", "t"), ("s", "b"), ("b", "s"), ("b", "c")] {
+            run(vec![probe!(
+                format!("v2_{name}_accepts_{a}_{b}"),
+                module_of(vec![plain(
+                    "f",
+                    Type::Bool,
+                    vec![
+                        cs("s", "a"),
+                        cs("t", "b"),
+                        boxed("b", "s", Type::Dynamic),
+                        boxed("c", "t", Type::Dynamic),
+                        bin("r", op, a, b),
+                    ],
+                    ret(Some("r"))
+                )]),
+                accept!()
+            )]);
+        }
+        // Any other type, on either operand and beside a `str`, is refused.
+        for (other, definition, ty) in [
+            ("i", ci("i", 1), "int"),
+            ("x", cf("x", 1.0), "float"),
+            ("t", cb("t", true), "bool"),
+            ("n", cn("n"), "none"),
+        ] {
+            for (operands, which) in [((other, "s"), 1), (("s", other), 2), ((other, other), 1)] {
+                run(vec![probe!(
+                    format!("v2_{name}_refuses_{ty}_{which}_{}", operands.1),
+                    module_of(vec![plain(
+                        "f",
+                        Type::Bool,
+                        vec![
+                            cs("s", "a"),
+                            definition.clone(),
+                            bin("r", op, operands.0, operands.1),
+                        ],
+                        ret(Some("r"))
+                    )]),
+                    reject!(
+                        "V2",
+                        "operand types",
+                        "@f/entry/2",
+                        format!("{name} needs str or dynamic for operand {which} and got {ty}")
+                    )
+                )]);
+            }
+        }
+    }
 }
 
 #[test]

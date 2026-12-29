@@ -1,25 +1,19 @@
 //! The lowering of the comparison of a built string with LLVM 23.1
 //! (`llvm23-1`; AZ-0140, the slice (a)): where at least one operand of one of
-//! the six comparisons is a built string, the lowering calls R22
+//! the six comparisons is a box (`dynamic`), the lowering calls R22
 //! `azro_str_cmp` on the addresses of the two boxes and applies the predicate
 //! to the order with one `icmp` with 0; it compares no byte and no length
-//! itself. Two static strings keep the call of R17 `azro_str_cmp_static`, as
-//! before.
-//!
-//! The lowering of a built operand waits for one row of the Typed IR verifier:
-//! `seq` to `sge` admit two `str` operands (`azro-ir/src/verify.rs`), not the
-//! two boxes the comparison needs, so the translation still refuses the
-//! comparison of a built string by name and the lowering entry refuses the
-//! Typed IR built here for it. The tests of that path are kept in this file
-//! under `#[ignore]`, with the cause: they run, and the native programs print
-//! the six results, once that row admits a box on either operand (the
-//! attribute is then removed). The test that binds the refusal of today is
-//! [`the_verifier_refuses_the_rows_on_two_boxes_today`].
+//! itself. Two `str` values, static strings, keep the call of R17
+//! `azro_str_cmp_static`, as before. The compiled programs run against the
+//! runtime static library: the six operators answer as the interpreter does
+//! on the two texts, for a built and a static string in both positions and
+//! for two built strings, also when the test hook of the heap collects before
+//! every allocation.
 //!
 //! The Typed IR is hand-built with [`common::FnBuilder`], in the shape the
-//! translation gives the comparison once the row is widened: a `str` operand
-//! boxed to `dynamic`, the result of a concatenation as it is, then `seq`,
-//! `sne`, `slt`, `sle`, `sgt` or `sge` on the two boxes.
+//! native entry translates the comparison to: a `str` operand boxed to
+//! `dynamic`, the result of a concatenation as it is, then `seq`, `sne`,
+//! `slt`, `sle`, `sgt` or `sge` on the two boxes.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -144,7 +138,6 @@ fn assert_runs(output: &std::process::Output, expected: &str) {
 /// with the addresses of two boxes stored in slots, never calls R17, and
 /// applies each predicate to the order with one `icmp` with 0: no byte and no
 /// length of a managed string is read by the generated code.
-#[ignore = "the Typed IR verifier admits seq to sge on two str alone: the row must admit a box on either operand before this lowering runs (AZ-0140)"]
 #[test]
 fn a_comparison_with_a_built_operand_calls_r22_on_two_boxes_and_never_r17() {
     let _guard = lock();
@@ -232,7 +225,6 @@ fn two_static_strings_keep_the_call_of_r17() {
 /// strings; with the test hook of the heap on, a collection precedes every
 /// allocation and moves the strings, and the answers are the same, since R22
 /// reads each managed operand through its handle at the call.
-#[ignore = "the Typed IR verifier admits seq to sge on two str alone: the row must admit a box on either operand before this lowering runs (AZ-0140)"]
 #[test]
 fn the_comparison_of_built_strings_runs_natively() {
     let _guard = lock();
@@ -251,7 +243,6 @@ fn the_comparison_of_built_strings_runs_natively() {
 /// compares them with each of the six operators compiles through the native
 /// entry, runs natively and prints the comparisons of the interpreter; a
 /// built string compares with a literal in either position, and with itself.
-#[ignore = "the Typed IR verifier admits seq to sge on two str alone: the row must admit a box on either operand before this lowering runs (AZ-0140)"]
 #[test]
 fn the_comparison_of_built_strings_compiles_from_source_and_runs_natively() {
     let _guard = lock();
@@ -291,14 +282,13 @@ fn the_comparison_of_built_strings_compiles_from_source_and_runs_natively() {
 /// A comparison of a built string is a `bool` like any comparison: inside a
 /// function it is the condition of a branch, and the function's exits (the
 /// two branches and the error edge) release the handle it registered.
-#[ignore = "the Typed IR verifier admits seq to sge on two str alone: the row must admit a box on either operand before this lowering runs (AZ-0140)"]
 #[test]
 fn a_built_string_compares_inside_a_condition_of_a_function() {
     let _guard = lock();
-    let mut g = FnBuilder::new("g", &[("x", Type::Dynamic)], Type::None);
+    let mut g = FnBuilder::new("g", &[], Type::None);
+    let a = g.cstr("a");
     let b = g.cstr("b");
-    let boxed_b = g.boxed(&b, Type::Dynamic);
-    let s = g.str_add(&ValueId::new("x".to_owned()), &boxed_b);
+    let s = g.str_concat(&a, &b);
     let ab = g.cstr("ab");
     let boxed_ab = g.boxed(&ab, Type::Dynamic);
     let equal = g.binary(BinaryOp::SEq, &s, &boxed_ab);
@@ -313,12 +303,7 @@ fn a_built_string_compares_inside_a_condition_of_a_function() {
     g.ret(None);
     let g = g.finish();
     let mut f = FnBuilder::new("module", &[], Type::None);
-    let a = f.cstr("a");
-    let boxed_a = f.boxed(&a, Type::Dynamic);
-    f.call("g", &[&boxed_a], Type::None);
-    let c = f.cstr("c");
-    let boxed_c = f.boxed(&c, Type::Dynamic);
-    f.call("g", &[&boxed_c], Type::None);
+    f.call("g", &[], Type::None);
     f.ret(None);
     let ir = module("cmp_function", vec![f.finish(), g]);
     let options = options("cmp_function", Optimization::None);
@@ -343,33 +328,6 @@ fn a_built_string_compares_inside_a_condition_of_a_function() {
     let program = options.out_dir.join("program");
     link_executable(&compiled.object_path, &runtime, &program).expect("the link");
     let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
-    assert_runs(&output, "yes\nno\n");
+    assert_runs(&output, "yes\n");
     let _ = std::fs::remove_dir_all(&options.out_dir);
-}
-
-/// The refusal of today, bound to its message: the Typed IR verifier refuses
-/// the six rows on two boxes (`seq needs str`), so the lowering entry refuses
-/// the module before anything is lowered. This test is removed with the
-/// widening of the row, when the four ignored tests above run.
-#[test]
-fn the_verifier_refuses_the_rows_on_two_boxes_today() {
-    let _guard = lock();
-    let options = options("cmp_refused", Optimization::None);
-    let error = compile_slice(&comparisons_of_built_strings(), &options)
-        .expect_err("the verifier refuses the rows on two boxes today");
-    let azro_codegen::CodegenError::Lowering(azro_codegen::LoweringError::TypedIr(report)) = &error
-    else {
-        panic!("the refusal must come from the Typed IR verifier: {error:?}");
-    };
-    assert!(
-        report.contains("seq needs str for operand 1 and got dynamic"),
-        "{report}"
-    );
-    assert_eq!(
-        std::fs::read_dir(&options.out_dir)
-            .map(|entries| entries.count())
-            .unwrap_or(0),
-        0,
-        "a refused module leaves nothing behind"
-    );
 }

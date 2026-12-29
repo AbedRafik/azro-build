@@ -491,31 +491,129 @@ fn a_string_built_at_run_time_otherwise_than_by_concatenation_is_refused_by_name
     }
 }
 
-/// A comparison of a built string is still refused by name: the lowering of
-/// the six rows on two string boxes is written (AZ-0140, R22), but the Typed
-/// IR verifier admits the rows on two `str` alone, so the translation keeps
-/// its refusal until that row admits a box on either operand.
+/// The comparison of a built string translates (AZ-0140): the six operators
+/// on two strings of which one is the result of a concatenation are the rows
+/// `seq` to `sge` on the two boxes, the `str` operand boxed first, as the
+/// concatenation boxes its operands; the result is a `bool` that a `print`
+/// and a condition take as they take a comparison of two `str` values; the
+/// module passes the verifier, whose row admits a box of a string on either
+/// operand. Two static strings keep the rows on the two `str` values.
 #[test]
-fn a_comparison_of_a_built_string_is_refused_by_name_until_the_verifier_admits_two_boxes() {
-    for (source, operator) in [
-        ("s = \"a\" + \"b\"\n? s == \"ab\"\n", "=="),
-        ("s = \"a\" + \"b\"\n? \"ab\" != s\n", "!="),
-        ("s = \"a\" + \"b\"\n? s < \"abc\"\n", "<"),
-        ("s = \"a\" + \"b\"\n? s >= s\n", ">="),
-    ] {
-        let diagnostics = program(source).expect_err("refused by name");
-        // The refusal names the first operand it meets: the built string (a
-        // boxed value) or the literal (a `str`).
-        assert!(
-            diagnostics[0]
-                .message
-                .contains(&format!("the operator `{operator}` on ")),
-            "{source:?}: {:?} does not name the operator",
-            diagnostics[0].message
-        );
-        assert_eq!(diagnostics[0].line, 2, "{source:?}");
-    }
-    // Two static strings compare as before.
-    let module = program("? \"ab\" == \"abc\"\n").expect("two static strings compare");
+fn the_comparison_of_a_built_string_translates_to_the_rows_on_two_boxes() {
+    use std::collections::HashMap;
+
+    let string_rows = [
+        BinaryOp::SEq,
+        BinaryOp::SNe,
+        BinaryOp::SLt,
+        BinaryOp::SLe,
+        BinaryOp::SGt,
+        BinaryOp::SGe,
+    ];
+    let source = "s = \"a\" + \"b\"\nt = \"a\" + \"bc\"\n\
+                  ? s == \"ab\"\nif s != \"x\"\n    ? \"abc\" < s\n\
+                  ? \"ab\" <= \"abc\"\n? s == t\n? s == s\n";
+    let module = program(source).expect("the comparison translates");
     azro_ir::verify::verify_module(&module).expect("the module passes the verifier");
+    let defs: HashMap<&str, &Op> = module.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .filter_map(|instruction| {
+            instruction
+                .result
+                .as_ref()
+                .map(|id| (id.as_str(), &instruction.op))
+        })
+        .collect();
+    let mut comparisons: Vec<(&BinaryOp, &str, &str)> = Vec::new();
+    let mut results: Vec<&str> = Vec::new();
+    for instruction in module.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+    {
+        if let Op::Binary { op, lhs, rhs } = &instruction.op
+            && string_rows.contains(op)
+        {
+            comparisons.push((op, lhs.as_str(), rhs.as_str()));
+            if let Some(id) = &instruction.result {
+                results.push(id.as_str());
+            }
+        }
+    }
+    assert_eq!(
+        comparisons.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(),
+        [
+            &BinaryOp::SEq,
+            &BinaryOp::SNe,
+            &BinaryOp::SLt,
+            &BinaryOp::SLe,
+            &BinaryOp::SEq,
+            &BinaryOp::SEq
+        ]
+    );
+    // The box of a literal: `box` of a `const.str`, as the concatenation
+    // boxes its operands.
+    let is_boxed_literal = |id: &str| {
+        matches!(
+            defs.get(id),
+            Some(Op::Box { operand }) if matches!(defs.get(operand.as_str()), Some(Op::ConstStr(_)))
+        )
+    };
+    let is_built = |id: &str| {
+        matches!(
+            defs.get(id),
+            Some(Op::DynBinop {
+                op: azro_ir::OperatorCode::Add,
+                ..
+            })
+        )
+    };
+    // The first three compare the built string with a literal, in both positions.
+    for (op, lhs, rhs) in &comparisons[..3] {
+        let (built, literal) = if is_built(lhs) {
+            (lhs, rhs)
+        } else {
+            (rhs, lhs)
+        };
+        assert!(is_built(built), "{op} on {built}: not the built string");
+        assert!(
+            is_boxed_literal(literal),
+            "{op} on {literal}: not a boxed literal"
+        );
+    }
+    // Two built strings: two boxes, no literal between them.
+    assert!(is_built(comparisons[4].1) && is_built(comparisons[4].2));
+    assert!(is_built(comparisons[5].1) && comparisons[5].2 == comparisons[5].1);
+    // Two static strings: the two `str` values, no box between them.
+    let (_, lhs, rhs) = comparisons[3];
+    assert!(matches!(defs.get(lhs), Some(Op::ConstStr(_))));
+    assert!(matches!(defs.get(rhs), Some(Op::ConstStr(_))));
+    // The row fixes the result type (`bool`; the instruction writes none):
+    // the condition of the `if` is a result itself, and a `print` takes one
+    // through its box.
+    let condition_of_the_if = module.functions[0]
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.term {
+            Terminator::Br { cond, .. } => Some(cond.as_str()),
+            _ => None,
+        })
+        .any(|cond| results.contains(&cond));
+    assert!(
+        condition_of_the_if,
+        "the `if` takes the result of a comparison"
+    );
+    let printed = module.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .any(|instruction| {
+            matches!(&instruction.op, Op::Box { operand } if results.contains(&operand.as_str()))
+        });
+    assert!(
+        printed,
+        "a `print` takes the result of a comparison, through its box"
+    );
 }
