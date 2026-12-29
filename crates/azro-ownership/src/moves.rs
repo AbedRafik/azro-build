@@ -6,12 +6,16 @@
 //! use, with one exception: a write into a part of an owner (`o.f = g()`,
 //! `write(o.f)`) is a use of the block of the owner, which must hold a value
 //! there, since the part has no storage of its own (rule D2 of decision
-//! D-AZ-0142-1). A release of a part of an owner (`release(o.f)`) is refused:
-//! an owner is released as a whole (AZ-0147). The checks read the three
-//! initialization dataflows at the entry of each point; they change nothing
-//! in the body.
+//! D-AZ-0142-1). A release takes a block away, and only an owner holds one,
+//! released as a whole: a release of a part of an owner (`release(o.f)`) is
+//! refused, and so is a release of a place that holds no block (a place
+//! through a reference, a copied local, a reference) (AZ-0147). The checks
+//! read the three initialization dataflows at the entry of each point; they
+//! change nothing in the body.
 
-use crate::access::{definition, place_name, statement_accesses, terminator_accesses};
+use crate::access::{
+    definition, holds_a_block, place_name, statement_accesses, terminator_accesses,
+};
 use crate::cfg::{Cfg, Point};
 use crate::dataflow::BitSet;
 use crate::diagnostics::{Diagnostic, DiagnosticKind};
@@ -104,25 +108,39 @@ pub fn check_moves(
             Some(kind) => statement_accesses(kind),
             None => terminator_accesses(&block.terminator.kind),
         };
-        // A release of a part of an owner is refused (AZ-0147): an owner is
-        // released as a whole, by `release(owner)` or by the release at its
-        // last use, and nothing releases a record in part. A part has no
-        // storage of its own outside the block of its owner, so there is
-        // nothing to release; the statement records no move and no release.
-        if let Some(StatementKind::Release { place }) = kind
-            && !place.is_plain_local()
-            && !place.through_reference()
-            && body.locals[place.base.0].kind.needs_release()
-        {
-            let owner = place_name(body, &Place::local(place.base));
+        // A release takes a block away, and only an owner holds one, released
+        // as a whole. A place that holds no block is refused with the cause
+        // named: a place through a reference (the storage belongs to the
+        // borrowed place), a copied local or a reference. A release of a part
+        // of an owner is refused too (AZ-0147): a part has no storage of its
+        // own outside the block of its owner, so there is nothing to release;
+        // the statement records no move and no release.
+        if let Some(StatementKind::Release { place }) = kind {
             let name = place_name(body, place);
-            result.diagnostics.push(Diagnostic::new(
-                DiagnosticKind::Access,
-                position,
-                name.clone(),
-                format!("release of a part of `{owner}`: `{name}` is released with `{owner}`"),
-            ));
-            continue;
+            if !holds_a_block(body, place) {
+                let cause = if place.through_reference() {
+                    "a place reached through a reference holds no block of its own".to_string()
+                } else {
+                    format!("`{name}` holds no block, only an owner is released")
+                };
+                result.diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::Access,
+                    position,
+                    name.clone(),
+                    format!("release of `{name}`: {cause}"),
+                ));
+                continue;
+            }
+            if !place.is_plain_local() {
+                let owner = place_name(body, &Place::local(place.base));
+                result.diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::Access,
+                    position,
+                    name.clone(),
+                    format!("release of a part of `{owner}`: `{name}` is released with `{owner}`"),
+                ));
+                continue;
+            }
         }
         if let Some(target) = kind.and_then(|kind| definition(kind)) {
             if let Some(path) = paths.get(&target) {
