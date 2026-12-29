@@ -1,7 +1,9 @@
 //! The entry point of the analysis: the side tables and the diagnostics of a
 //! function body.
 
-use crate::borrows::{Conflict, Loan, LoansAtPoint, analyze_borrows};
+use crate::borrows::{
+    Conflict, Loan, LoansAtPoint, ResultOrigins, analyze_borrows, result_origins,
+};
 use crate::cfg::{Cfg, Point};
 use crate::cleanup::{
     Cleanup, DropFlag, ImplicitRelease, LastUseRelease, analyze_cleanup, last_use_sites,
@@ -11,7 +13,7 @@ use crate::dataflow::{
     backward_fixpoint, forward_fixpoint,
 };
 use crate::diagnostics::Diagnostic;
-use crate::facts::Body;
+use crate::facts::{Body, Place};
 use crate::move_paths::MovePaths;
 use crate::moves::{InitState, MoveOut, check_moves, init_states};
 use std::collections::HashMap;
@@ -45,6 +47,10 @@ pub struct Analysis {
     /// The assignments that release the old value of their target, with the
     /// mode of that release.
     pub implicit_releases: Vec<ImplicitRelease>,
+    /// The places the value of each return may borrow (decision
+    /// D-AZ-0143-1), one entry per exit of kind `Return`, in the order of the
+    /// points.
+    pub result_origins: Vec<ResultOrigins>,
 }
 
 /// Analyses the body in two passes (rule R7 of decision D-AZ-0142-1).
@@ -68,6 +74,8 @@ pub fn analyze(body: &Body) -> Analysis {
     let live = backward_fixpoint(&cfg, &Liveness::new(body));
     let moves = check_moves(body, &cfg, &paths, &uninit, &ever, &maybe_init);
     let borrows = analyze_borrows(body, &cfg, &live, &moves.implicit_releases);
+    // The origins of the result at each return: a projection of the loans.
+    let origins = result_origins(body, &cfg, &borrows);
     // The last-use sites.
     let owner_live = backward_fixpoint(&cfg, &OwnerLiveness::new(body, &cfg, &borrows, &live));
     let sites = last_use_sites(body, &cfg, &paths, &owner_live, &uninit, &maybe_init);
@@ -115,6 +123,7 @@ pub fn analyze(body: &Body) -> Analysis {
         drop_flags: cleanup.drop_flags,
         last_use_releases: cleanup.last_use_releases,
         implicit_releases: cleanup.implicit_releases,
+        result_origins: origins,
     }
 }
 
@@ -148,5 +157,15 @@ impl Analysis {
             .iter()
             .filter(|cleanup| cleanup.exit == exit)
             .collect()
+    }
+
+    /// The places the value returned at `point` may borrow: empty when
+    /// `point` is not the terminator of a return, or when the value borrows
+    /// nothing.
+    pub fn origins_of(&self, point: Point) -> &[Place] {
+        self.result_origins
+            .iter()
+            .find(|origins| origins.point == point)
+            .map_or(&[], |origins| origins.origins.as_slice())
     }
 }

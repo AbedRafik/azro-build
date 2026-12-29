@@ -6,12 +6,17 @@
 //! reference, or a reference derived from it by a reborrow, is still live
 //! there: it ends after the last use of the reference. An access or a move
 //! that overlaps a loan in scope conflicts with it, unless both are shared.
+//! The loans in scope at a return give the origins of the value returned
+//! there ([`result_origins`]): a projection of these tables, which a caller
+//! will read (decision D-AZ-0143-1).
 
 use crate::access::{AccessKind, place_name, statement_accesses, terminator_accesses};
-use crate::cfg::{Cfg, Point};
+use crate::cfg::{Cfg, ExitKind, Point};
 use crate::dataflow::{BitSet, ForwardProblem, forward_fixpoint};
 use crate::diagnostics::{Diagnostic, DiagnosticKind, borrow_name};
-use crate::facts::{Body, BorrowKind, LocalId, Place, Position, Projection, StatementKind};
+use crate::facts::{
+    Body, BorrowKind, LocalId, Operand, Place, Position, Projection, StatementKind, TerminatorKind,
+};
 use std::collections::VecDeque;
 
 /// The index of a loan.
@@ -417,6 +422,160 @@ pub fn later_use_from(
     from: usize,
 ) -> Option<Position> {
     first_later_use(body, cfg, holders, from, false)
+}
+
+/// The origins of the value a return returns, at one exit of the function
+/// (decision D-AZ-0143-1, rule S2a-1 of
+/// `docs/architecture/EXPLICIT_RELEASE_AND_LOANS_REVISION.md`, section 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultOrigins {
+    /// The exit, always [`ExitKind::Return`]: the other three exits carry no
+    /// result and are not recorded.
+    pub exit: ExitKind,
+    /// The point of the exit: the terminator of the return.
+    pub point: Point,
+    /// The position of the return.
+    pub position: Position,
+    /// The places the returned value may borrow, each once, in the order of
+    /// the loans in scope at the exit. An origin `p.q`, where `p` is a
+    /// parameter, names the place `(*p).q`: a path into the referent of the
+    /// reference the caller passed, which the caller can relate to its own
+    /// loans (the part (b) of AZ-0143). An origin based on any other local
+    /// is a borrow that escapes its owner: the walk of the exits refuses it
+    /// with `E-MEM-ESCAPE`, and it is recorded here with its base so that a
+    /// diagnostic can name it. No origin: the returned value is not a
+    /// reference, or borrows nothing this function borrowed.
+    pub origins: Vec<Place>,
+}
+
+/// Whether `local` is a reference parameter: the reference the caller passed,
+/// which no loan of this function created.
+fn is_reference_parameter(body: &Body, local: LocalId) -> bool {
+    let local = &body.locals[local.0];
+    local.is_parameter && local.kind.is_reference()
+}
+
+/// Adds `place` to `places` unless it is there already.
+fn push_unique(places: &mut Vec<Place>, place: Place) {
+    if !places.contains(&place) {
+        places.push(place);
+    }
+}
+
+/// The places each loan borrows, as [`Loan::resolved`] with the root that
+/// `resolved` leaves empty. A loan that borrows through a reference parameter
+/// extends no loan of this function, so its parents are empty and so is
+/// `resolved`; the referent of the parameter has the parameter itself as its
+/// origin, and a reborrow of that loan borrows the path into it. The loop is
+/// the one that resolves the loans: a loop may create a parent after the loan
+/// derived from it in the order of the points.
+fn loan_origins(body: &Body, loans: &[Loan]) -> Vec<Vec<Place>> {
+    let mut origins: Vec<Vec<Place>> = vec![Vec::new(); loans.len()];
+    loop {
+        let mut changed = false;
+        for loan in loans {
+            let mut next = Vec::new();
+            if loan.place.through_reference() {
+                let tail = &loan.place.projections[1..];
+                for parent in &loan.parents {
+                    for place in &origins[parent.0] {
+                        push_unique(&mut next, place.clone().append(tail));
+                    }
+                }
+                if loan.parents.is_empty() && is_reference_parameter(body, loan.place.base) {
+                    push_unique(&mut next, Place::local(loan.place.base).append(tail));
+                }
+            } else {
+                next.push(loan.place.clone());
+            }
+            if next != origins[loan.id.0] {
+                origins[loan.id.0] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    origins
+}
+
+/// The places the reference `local` may hold at the point of index `index`
+/// points into: the origins of every loan in scope there whose reference
+/// `local` may hold, and, for a reference parameter, the parameter itself,
+/// since the reference the caller passed points into its own referent.
+fn reference_origins(
+    body: &Body,
+    borrows: &BorrowAnalysis,
+    loan_origins: &[Vec<Place>],
+    index: usize,
+    local: LocalId,
+) -> Vec<Place> {
+    let mut origins = Vec::new();
+    for loan in &borrows.scope_at[index] {
+        if borrows.holders[loan.0].contains(&local) {
+            for place in &loan_origins[loan.0] {
+                push_unique(&mut origins, place.clone());
+            }
+        }
+    }
+    if is_reference_parameter(body, local) {
+        push_unique(&mut origins, Place::local(local));
+    }
+    origins
+}
+
+/// The origins of the result at each exit of kind `Return` (rule S2a-1 of
+/// decision D-AZ-0143-1): a projection of the loans in scope at each return.
+/// It reads three tables the analysis computes and writes a fourth; it emits
+/// nothing, refuses nothing and accepts nothing by itself.
+///
+/// - `return r`, `r` a plain local: the places the reference `r` may hold
+///   points into.
+/// - `return &p.q` where `p.q` goes through no reference: the place itself.
+/// - `return &(*r).q`: the places the reference `r` may hold points into,
+///   each followed by the projections `q`.
+/// - A return of no value, or of a place that is not a plain local, which
+///   holds no reference (a reference is held by a plain local alone, rule L1
+///   of decision D-AZ-0142-1): no origin.
+///
+/// The entries are in the order of the points of the exits.
+pub fn result_origins(body: &Body, cfg: &Cfg, borrows: &BorrowAnalysis) -> Vec<ResultOrigins> {
+    let loan_origins = loan_origins(body, &borrows.loans);
+    let mut result = Vec::new();
+    for edge in &cfg.edges {
+        if edge.exit != Some(ExitKind::Return) {
+            continue;
+        }
+        let index = cfg.index_of(edge.from);
+        let block = &body.blocks[edge.from.block.0];
+        let origins = match &block.terminator.kind {
+            TerminatorKind::Return(Operand::Place(place)) if place.is_plain_local() => {
+                reference_origins(body, borrows, &loan_origins, index, place.base)
+            }
+            TerminatorKind::Return(Operand::Borrow { place, .. }) => {
+                if place.through_reference() {
+                    let tail = &place.projections[1..];
+                    let mut origins = Vec::new();
+                    for origin in reference_origins(body, borrows, &loan_origins, index, place.base)
+                    {
+                        push_unique(&mut origins, origin.append(tail));
+                    }
+                    origins
+                } else {
+                    vec![place.clone()]
+                }
+            }
+            _ => Vec::new(),
+        };
+        result.push(ResultOrigins {
+            exit: ExitKind::Return,
+            point: edge.from,
+            position: edge.position,
+            origins,
+        });
+    }
+    result
 }
 
 fn defines_local(body: &Body, point: Point, local: LocalId) -> bool {

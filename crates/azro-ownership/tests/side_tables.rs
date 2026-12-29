@@ -45,6 +45,7 @@ fn the_analysis_changes_nothing_in_the_body() {
     assert_eq!(analysis.loans_in_scope, again.loans_in_scope);
     assert_eq!(analysis.cleanup, again.cleanup);
     assert_eq!(analysis.drop_flags, again.drop_flags);
+    assert_eq!(analysis.result_origins, again.result_origins);
 }
 
 #[test]
