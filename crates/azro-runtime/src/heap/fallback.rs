@@ -2,9 +2,10 @@
 //!
 //! The heap fails closed: every entry refuses with [`HeapError::UnsupportedTarget`]
 //! and stores the error in the thread state it receives, so no caller can
-//! reach a collector that does not exist.
+//! reach a collector that does not exist. The one exception is the release of
+//! the handle that names no slot: there is nothing to release, on any target.
 
-use super::{HeapError, ManagedList, ManagedString};
+use super::{HeapError, ManagedList, ManagedString, NO_HANDLE, StringOperand};
 use crate::AzroThread;
 use crate::explicit::rooted::{ManagedRef, Rooted};
 
@@ -37,6 +38,34 @@ pub fn with_string_bytes<R>(
     _string: &Rooted<ManagedString>,
     _read: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn with_string_handle<R>(
+    ctx: &mut AzroThread,
+    _handle: u64,
+    _read: impl FnOnce(&[u8]) -> R,
+) -> Result<R, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Ends the root the handle names: nothing to release for the handle that
+/// names no slot; any other handle is refused, since no handle can be valid
+/// where no collector exists.
+pub fn release(ctx: &mut AzroThread, handle: u64) -> Result<(), HeapError> {
+    if handle == NO_HANDLE {
+        return Ok(());
+    }
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn concat(
+    ctx: &mut AzroThread,
+    _a: StringOperand<'_>,
+    _b: StringOperand<'_>,
+) -> Result<Rooted<ManagedString>, HeapError> {
     Err(fail(ctx))
 }
 

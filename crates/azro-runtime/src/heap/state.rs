@@ -12,7 +12,7 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,21 @@ static STATE: HeapState = HeapState {
     shut_down: Mutex::new(false),
 };
 
+/// The environment variable of the test hook of the heap: when it is set to
+/// a value other than `0`, every allocation is preceded by a forced
+/// collection. The runtime reads it once, at the first initialisation, and
+/// writes nothing: the error stream of a program stays that of the contract.
+pub const COLLECT_BEFORE_ALLOC_ENV: &str = "AZRO_HEAP_COLLECT_BEFORE_ALLOC";
+
+/// Whether the test hook is on: a collection before every allocation.
+static COLLECT_BEFORE_ALLOC: AtomicBool = AtomicBool::new(false);
+
+/// Whether every allocation is preceded by a forced collection (the test
+/// hook of the heap, see [`COLLECT_BEFORE_ALLOC_ENV`]).
+pub fn collect_before_alloc() -> bool {
+    COLLECT_BEFORE_ALLOC.load(Ordering::Relaxed)
+}
+
 thread_local! {
     /// Set when MMTk reports an allocation it could not satisfy on this
     /// thread, so that the entry which asked can tell it from a refusal.
@@ -101,6 +116,10 @@ pub(crate) fn mmtk() -> Result<&'static MMTK<AzroVM>, HeapError> {
 /// cannot hold is the error 15, never a request for more memory.
 pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
     let outcome = STATE.initialised.get_or_init(|| {
+        COLLECT_BEFORE_ALLOC.store(
+            std::env::var_os(COLLECT_BEFORE_ALLOC_ENV).is_some_and(|value| value != "0"),
+            Ordering::Relaxed,
+        );
         let mut builder = MMTKBuilder::new_no_env_vars();
         builder.options.plan.set(PlanSelector::LXR);
         builder

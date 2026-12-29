@@ -1,10 +1,12 @@
 //! The managed heap of the runtime: the binding of Azro to MMTk and its LXR
 //! plan, the layouts of its objects, its roots and its allocation path.
 //!
-//! This is the first slice of the heap: the runtime allocates two kinds of
-//! managed object (a string and a list container), roots them through handles,
-//! and the collector LXR reclaims them. Generated code reaches none of it yet;
-//! the ABI services of a later slice will.
+//! The runtime allocates two kinds of managed object (a string and a list
+//! container), roots them through handles, and the collector LXR reclaims
+//! them. Generated code reaches the string through the ABI services R18 (the
+//! concatenation), R19 (the release of a handle) and R3 (the print), which
+//! live in [`crate`] and call [`concat`], [`release`] and [`with_string_handle`]
+//! here: it never reads the bytes of a managed string itself (M7).
 //!
 //! The contracts:
 //!
@@ -48,18 +50,27 @@ mod state;
 pub use error::HeapError;
 #[cfg(not(all(unix, feature = "managed-heap")))]
 pub use fallback::{
-    bind, collect, initialize, is_live, load_slot, new_list, new_string, shutdown, store_slot,
-    unbind, with_string_bytes,
+    bind, collect, concat, initialize, is_live, load_slot, new_list, new_string, release, shutdown,
+    store_slot, unbind, with_string_bytes, with_string_handle,
 };
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use imp::{
-    bind, collect, initialize, is_live, load_slot, new_list, new_string, shutdown, store_slot,
-    unbind, with_string_bytes,
+    bind, collect, concat, initialize, is_live, load_slot, new_list, new_string, release, shutdown,
+    store_slot, unbind, with_string_bytes, with_string_handle,
 };
 
 /// Whether this build carries a managed heap: the feature is on and the
 /// target is one MMTk implements.
 pub const HEAP_SUPPORTED: bool = heap_supported();
+
+/// The environment variable of the test hook of the heap: when set, every
+/// allocation is preceded by a forced collection (read once, at the first
+/// initialisation; nothing is ever written).
+#[cfg(all(unix, feature = "managed-heap"))]
+pub use state::COLLECT_BEFORE_ALLOC_ENV;
+/// Whether the test hook of the heap is on. Off on a target without a heap.
+#[cfg(all(unix, feature = "managed-heap"))]
+pub use state::collect_before_alloc;
 
 /// The mutator context of a thread bound to the heap: the allocator state and
 /// the barrier of that thread, as MMTk defines them.
@@ -76,6 +87,29 @@ pub const fn heap_supported() -> bool {
 /// lazily and collects when the reserved pages reach it; an allocation the
 /// heap cannot hold is the error 15.
 pub const DEFAULT_HEAP_BYTES: usize = 256 * 1024 * 1024;
+
+/// The longest string of the language, in characters (RUNTIME_ABI.md 3.2,
+/// the interpreter's LIM-1): a concatenation whose result would be longer is
+/// the error 13, tested before anything is allocated.
+pub const STRING_CHAR_LIMIT: usize = 10_000_000;
+
+/// The bits of a handle that name no slot: the payload of an absent box of
+/// kind `AZVK_STR`. The release of this handle does nothing.
+pub const NO_HANDLE: u64 = 0;
+
+/// One operand of the concatenation: the bytes of a static string, borrowed
+/// for the call, or the bits of a handle to a managed string (M1). The
+/// service reads a handle again after the allocation, since the collection
+/// it may run moves the object the slot names.
+#[derive(Debug, Clone, Copy)]
+pub enum StringOperand<'a> {
+    /// A static string: its bytes live in the executable for the whole
+    /// process (ABI 3.2).
+    Static(&'a [u8]),
+    /// A managed string: the `payload` of its box of kind `AZVK_STR`, the
+    /// bits of a `RootHandle` of the calling thread.
+    Handle(u64),
+}
 
 /// The type a handle to a managed string names: `AZVK_STR` (17). A
 /// `Rooted<ManagedString>` carries the handle; the type itself has no value.

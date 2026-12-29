@@ -26,8 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use azro_ir::{
-    BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Module, Op, Param, SlotDecl,
-    SourceLoc, Terminator, Type, UnaryOp, ValueId,
+    BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Module, Op, OperatorCode, Param,
+    SlotDecl, SourceLoc, Terminator, Type, UnaryOp, ValueId,
 };
 
 /// The location of every instruction of the fixtures: a 1-based line and
@@ -329,6 +329,39 @@ impl FnBuilder {
             else_edge: edge(else_edge),
             loc: loc(),
         });
+    }
+
+    /// `%r = dyn.binop O %a, %b -> dynamic` (4.11): the function raises
+    /// (V6). On two string boxes with `AZOP_ADD` it is the concatenation the
+    /// lowering builds through R18 (AZ-0099, slice 3); any other form stays
+    /// outside the slice.
+    pub fn dyn_binop(&mut self, op: OperatorCode, lhs: &ValueId, rhs: &ValueId) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::DynBinop {
+                op,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+            },
+            None,
+            Some(Type::Dynamic),
+        )
+    }
+
+    /// `a + b` on two `str` values, as the typed frontend builds it: each
+    /// operand boxed to `dynamic`, then `dyn.binop AZOP_ADD` on the two
+    /// boxes; the result is a `dynamic` that is the box `AZVK_STR` of the
+    /// managed string.
+    pub fn str_concat(&mut self, lhs: &ValueId, rhs: &ValueId) -> ValueId {
+        let left = self.boxed(lhs, Type::Dynamic);
+        let right = self.boxed(rhs, Type::Dynamic);
+        self.str_add(&left, &right)
+    }
+
+    /// `a + b` on two boxes the lowering knows to be strings: a literal
+    /// boxed to `dynamic`, or the result of a concatenation (already a box).
+    pub fn str_add(&mut self, lhs: &ValueId, rhs: &ValueId) -> ValueId {
+        self.dyn_binop(OperatorCode::Add, lhs, rhs)
     }
 
     /// `ret %v`, or `ret` when the function returns `none`.
@@ -1250,16 +1283,30 @@ pub const PROGRAM_LIMIT_SECONDS: u64 = 60;
 /// set and `CLICOLOR_FORCE` removed. A program that cannot be started or
 /// waited for is an error, as it is for `output`.
 pub fn run_program(program: &Path, seconds: u64) -> std::io::Result<Output> {
+    run_program_with_env(program, seconds, &[])
+}
+
+/// Runs the native `program` as [`run_program`] does, with `env` added to
+/// its environment: the test hook of the managed heap, for one.
+pub fn run_program_with_env(
+    program: &Path,
+    seconds: u64,
+    env: &[(&str, &str)],
+) -> std::io::Result<Output> {
     /// The time between two polls of the program.
     const POLL: Duration = Duration::from_millis(20);
 
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .env("NO_COLOR", "1")
         .env_remove("CLICOLOR_FORCE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn()?;
     let stdout = drain(
         child
             .stdout

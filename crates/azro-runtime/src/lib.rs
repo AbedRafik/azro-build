@@ -8,12 +8,17 @@
 //! of this slice emits no call to them, and a generated object that references
 //! one fails to link with an undefined symbol. R17, the comparison of two
 //! static strings, is a service of the design (slice R1e): 6.2 lists its
-//! prototype and 6.3 describes it.
+//! prototype and 6.3 describes it. R18 and R19 are the services of the managed
+//! string (AZ-0099, slice 3): the concatenation of two string values, each a
+//! static string or a managed one, which builds the result on the managed
+//! heap and roots it in a handle; and the release of a handle, which generated
+//! code calls on every exit of a function (rule M5). R3 prints a managed
+//! string through its handle (rule M7).
 //!
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
-//! Rust type crosses the boundary (7). No service of version 1 creates a
-//! managed object (M3); the managed heap lives in [`heap`], which R1 starts
-//! and R2 stops.
+//! Rust type crosses the boundary (7). R1 to R17 create no managed object;
+//! the managed heap lives in [`heap`], which R1 starts, R2 stops and R18 is
+//! the first service to allocate from.
 //!
 //! The services of the explicit domain (decision D-05) live in [`explicit`]:
 //! they are Rust services beside the ABI services and add no C symbol.
@@ -66,9 +71,10 @@ pub mod kind {
     /// kind is produced; the number is the kind of the list container, an
     /// object of the managed heap ([`heap`]).
     pub const LIST: u8 = 6;
-    /// `AZVK_STR` (3.3): a rooted handle to a managed string. No box of this
-    /// kind is produced; the number is the kind of a managed string, an
-    /// object of the managed heap ([`heap::new_string`]).
+    /// `AZVK_STR` (3.3): a rooted handle to a managed string, in `payload`.
+    /// R18 produces it (the concatenation of two strings), R3 prints it and
+    /// R19 releases its handle on every exit of the function that built it;
+    /// the string itself is an object of the managed heap ([`heap`]).
     pub const STR: u8 = 17;
 }
 
@@ -90,8 +96,9 @@ pub mod err {
     pub const OUTPUT: i32 = 6;
     /// 7: `internal error: <detail>`.
     pub const INTERNAL: i32 = 7;
-    /// 13: `size limit exceeded: <limit>` (6.1). No service of version 1
-    /// raises it; the explicit domain raises it for a size that overflows.
+    /// 13: `size limit exceeded: <limit>` (6.1). R18 raises it for a string
+    /// longer than 10,000,000 characters (3.2); the explicit domain raises it
+    /// for a size that overflows.
     pub const SIZE_LIMIT: i32 = 13;
     /// 14: `unsupported in slice 0: <detail>` (6.1). The managed heap raises
     /// it on a target that has no collector.
@@ -528,14 +535,27 @@ pub unsafe extern "C" fn azro_rt_shutdown(ctx: *mut AzroThread) {
 pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const AzroValue) -> i32 {
     guarded(ctx, "azro_io_print_value", || {
         // SAFETY: `value` is borrowed, non-null and aligned for the call.
-        let Some(mut text) = (unsafe { value.as_ref() }).and_then(|box_| format_box(box_).ok())
-        else {
-            let kind = unsafe { value.as_ref() }.map_or(0, AzroValue::kind);
+        let Some(box_) = (unsafe { value.as_ref() }) else {
             return set_error(
                 ctx,
                 err::INTERNAL,
                 internal(format_args!(
-                    "azro_io_print_value received an invalid box of kind {kind}"
+                    "azro_io_print_value received an invalid box of kind 0"
+                )),
+            );
+        };
+        // A managed string is read through its handle, by the runtime alone
+        // (M7): its bytes are never an address generated code holds.
+        if box_.kind() == kind::STR {
+            return print_managed_string(ctx, box_);
+        }
+        let Some(mut text) = format_box(box_).ok() else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_io_print_value received an invalid box of kind {}",
+                    box_.kind()
                 )),
             );
         };
@@ -543,6 +563,32 @@ pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const
         text.push(b'\n');
         write_stdout(ctx, &text)
     })
+}
+
+/// R3 on a box of kind `AZVK_STR`: the bytes of the managed string through
+/// its handle, then the line. A handle that names no live string is an
+/// internal error: the compiler released a handle it still prints, or the
+/// box was never built by R18.
+fn print_managed_string(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
+    // SAFETY: `ctx` is a live thread state of this runtime (the contract of R3).
+    let text = heap::with_string_handle(unsafe { &mut *ctx }, value.payload, |bytes| {
+        // PRN-3: the value and a line.
+        let mut text = bytes.to_vec();
+        text.push(b'\n');
+        text
+    });
+    match text {
+        Ok(text) => write_stdout(ctx, &text),
+        Err(error) => set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "azro_io_print_value received a box of kind {} it cannot read: {}",
+                kind::STR,
+                error.text()
+            )),
+        ),
+    }
 }
 
 /// R4: `azro_status_t azro_io_write(azro_thread_t* ctx, const uint8_t* data, uint64_t len)`.
@@ -702,6 +748,118 @@ pub unsafe extern "C" fn azro_str_cmp_static(
             0
         }
     }
+}
+
+/// The operand of R18 that the box `value` holds: a static string (kind
+/// `AZVK_STR_STATIC`) by its borrowed bytes, or a managed string (kind
+/// `AZVK_STR`) by its handle; `None` for any other box, which generated code
+/// never passes to the concatenation.
+///
+/// # Safety
+///
+/// `value` must point to a box borrowed for the call whose `AZVK_STR_STATIC`
+/// bytes outlive the process's generated code (ABI 3.2: static storage).
+unsafe fn string_operand(value: *const AzroValue) -> Option<heap::StringOperand<'static>> {
+    // SAFETY: the caller guarantees that `value` points to a box for the call.
+    let value = unsafe { value.as_ref() }?;
+    match value.kind() {
+        kind::STR_STATIC => {
+            let len = (value.meta >> 8) as usize;
+            if len == 0 {
+                return Some(heap::StringOperand::Static(&[]));
+            }
+            // SAFETY: the bytes of a static string live in the executable's
+            // static storage for the whole process (3.2) and are borrowed.
+            Some(heap::StringOperand::Static(unsafe {
+                std::slice::from_raw_parts(value.payload as *const u8, len)
+            }))
+        }
+        kind::STR => Some(heap::StringOperand::Handle(value.payload)),
+        _ => None,
+    }
+}
+
+/// R18: `azro_status_t azro_str_concat(azro_thread_t* ctx, const azro_value_t* a, const azro_value_t* b, azro_value_t* out)`.
+///
+/// Builds the string `a` followed by `b` on the managed heap and roots it in
+/// a new handle slot of the thread: `*out` receives the box `AZVK_STR` whose
+/// `payload` is the handle, written only on `AZ_OK`. Each operand is a box of
+/// kind `AZVK_STR_STATIC` (its borrowed pair, 3.3) or of kind `AZVK_STR` (the
+/// handle of a managed string); generated code never reads the bytes of a
+/// managed operand itself (M7). The service may collect: the allocation runs
+/// every collection MMTk can before it answers the error 15, and it reads its
+/// managed operands through their handles again afterwards, since a pause
+/// moves them (M1, M2). A result longer than 10,000,000 characters is the
+/// error 13, tested before anything is allocated. Any other box is
+/// `AZ_ERR_INTERNAL`: the compiler called the wrong service. On a target
+/// without a managed heap the service raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `a` and `b` point to boxes
+/// borrowed for the call; `out` is a caller-owned 16-byte slot, written only
+/// on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_str_concat(
+    ctx: *mut AzroThread,
+    a: *const AzroValue,
+    b: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_str_concat", || {
+        // SAFETY: `a` and `b` point to boxes borrowed for the call.
+        let (Some(a), Some(b)) = (unsafe { string_operand(a) }, unsafe { string_operand(b) })
+        else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_str_concat received an operand that is not a string"
+                )),
+            );
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        match heap::concat(unsafe { &mut *ctx }, a, b) {
+            Ok(string) => {
+                let box_ = AzroValue {
+                    meta: u64::from(kind::STR),
+                    payload: string.handle().bits(),
+                };
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = box_ };
+                err::OK
+            }
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R19: `azro_status_t azro_rt_release_handle(azro_thread_t* ctx, uint64_t handle)`.
+///
+/// Ends the root the handle names: its slot leaves the root structure at the
+/// call, so the object is reachable no longer from it. Generated code calls
+/// it on every exit of a function that built a string (rule M5: the normal
+/// return, an early `return` and the error edge release the same handles).
+/// The handle that names no slot (zero) releases nothing and returns `AZ_OK`:
+/// a branch that did not run leaves the slot of its frame empty. A handle
+/// that names no live slot, because it was released or belongs to another
+/// thread, is `AZ_ERR_INTERNAL`: a root is released exactly once. The service
+/// allocates nothing and never collects. On a target without a managed heap
+/// a handle other than zero raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime, that of the thread whose
+/// root structure the handle names.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_rt_release_handle(ctx: *mut AzroThread, handle: u64) -> i32 {
+    guarded(ctx, "azro_rt_release_handle", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        match heap::release(unsafe { &mut *ctx }, handle) {
+            Ok(()) => err::OK,
+            Err(error) => error.code(),
+        }
+    })
 }
 
 /// R8: `void azro_rt_fail(azro_thread_t* ctx)`; never returns.
