@@ -129,6 +129,14 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         | Op::MemBlockBorrow { .. }
         | Op::MemBlockRead { .. }
         | Op::MemBlockRelease { .. } => "explicit-memory",
+        // The list forms (AZ-0099, slice 4b): operations on dynamic boxes that
+        // the services of the runtime answer, opaque to every transformation,
+        // as the dynamic operations are.
+        Op::ListNew { .. }
+        | Op::ListLen { .. }
+        | Op::ListGet { .. }
+        | Op::ListSet { .. }
+        | Op::ListAppend { .. } => "dynamic-operations",
     }
 }
 

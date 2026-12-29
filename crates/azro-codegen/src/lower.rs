@@ -2127,6 +2127,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let value = self.string_concat(result, lhs, rhs, &name, position)?;
                 define(self, value);
             }
+            // The list forms (AZ-0099, slice 4b) lower with the calls of
+            // R16 and R23 to R27 in the step 4 of the slice.
+            Op::ListNew { .. }
+            | Op::ListLen { .. }
+            | Op::ListGet { .. }
+            | Op::ListSet { .. }
+            | Op::ListAppend { .. } => {
+                return Err(unsupported(
+                    position,
+                    instruction_text(instruction),
+                    "the list forms are not lowered in this build of the slice",
+                ));
+            }
             Op::KindTest { .. }
             | Op::Unbox { .. }
             | Op::StoreBox { .. }

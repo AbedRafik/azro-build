@@ -411,6 +411,28 @@ pub enum Op {
     /// analysis places are not instructions of the IR; they are a side table
     /// the lowering reads.
     MemBlockRelease { owner: ValueId },
+    /// `list.new [%a, ...] -> dynamic`: builds a list whose elements are the
+    /// boxes `%a`, ... on the managed heap through R23 (AZ-0099, slice 4b);
+    /// the result is the box `AZVK_LIST` of a handle the function releases
+    /// on every exit. Raises: the error edge of a failed creation.
+    ListNew { elements: Vec<ValueId> },
+    /// `list.len %l -> int`: the number of elements of the list `%l`, a box,
+    /// through R24. Raises.
+    ListLen { list: ValueId },
+    /// `list.get %l, %i -> dynamic`: the element at the index `%i` of the
+    /// list `%l` through R25; an index whose type is not `int` is checked by
+    /// R16 first. Raises.
+    ListGet { list: ValueId, index: ValueId },
+    /// `list.set %l, %i, %v`: stores the box `%v` at the index `%i` of the
+    /// list `%l` through R26. Raises.
+    ListSet {
+        list: ValueId,
+        index: ValueId,
+        value: ValueId,
+    },
+    /// `list.append %l, %v`: appends the box `%v` to the list `%l` through
+    /// R27, which may grow the list. Raises.
+    ListAppend { list: ValueId, value: ValueId },
 }
 
 /// The opcodes with one operand.

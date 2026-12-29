@@ -713,7 +713,12 @@ impl<'a> Recognizer<'a> {
             Op::MemBlockAlloc { .. }
             | Op::MemBlockBorrow { .. }
             | Op::MemBlockRead { .. }
-            | Op::MemBlockRelease { .. } => Err(at!(Unsupported)),
+            | Op::MemBlockRelease { .. }
+            | Op::ListNew { .. }
+            | Op::ListLen { .. }
+            | Op::ListGet { .. }
+            | Op::ListSet { .. }
+            | Op::ListAppend { .. } => Err(at!(Unsupported)),
         }
     }
 

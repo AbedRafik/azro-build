@@ -35,6 +35,11 @@ const R3: (&str, &str) = ("R3", "source location");
 const R4: (&str, &str) = ("R4", "slot declarations");
 const R5: (&str, &str) = ("R5", "operand kinds");
 const R6: (&str, &str) = ("R6", "block structure");
+/// V13 (AZ-0099, slice 4b; the plan of the collections, section 4): the five
+/// list forms take a box for the list, for every element and for the stored
+/// value, and an index that is an `int`, a `bool` or a box; the lowering
+/// checks an index that is not an `int` through R16 before the service.
+const V13: (&str, &str) = ("V13", "list forms");
 
 /// A failure of the verifier.
 ///
@@ -112,6 +117,11 @@ pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
         explicit_forms(facts)?;
     }
     explicit_values(module, &facts)?;
+    // The list forms (AZ-0099, slice 4b), after the rules that typed their
+    // operands consistently.
+    for facts in &facts {
+        list_forms(facts)?;
+    }
     Ok(())
 }
 
@@ -252,6 +262,25 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::MemBlockRelease { owner: operand } => {
             vec![Use::numbered(operand, "operand", 1)]
         }
+        Op::ListNew { elements } => elements
+            .iter()
+            .enumerate()
+            .map(|(n, value)| Use::numbered(value, "element", n + 1))
+            .collect(),
+        Op::ListLen { list } => vec![Use::new(list, "the list")],
+        Op::ListGet { list, index } => vec![
+            Use::new(list, "the list"),
+            Use::numbered(index, "operand", 1),
+        ],
+        Op::ListSet { list, index, value } => vec![
+            Use::new(list, "the list"),
+            Use::numbered(index, "operand", 1),
+            Use::numbered(value, "operand", 2),
+        ],
+        Op::ListAppend { list, value } => vec![
+            Use::new(list, "the list"),
+            Use::numbered(value, "operand", 1),
+        ],
         Op::Binary { lhs, rhs, .. } | Op::DynBinop { lhs, rhs, .. } => {
             vec![
                 Use::numbered(lhs, "operand", 1),
@@ -355,6 +384,11 @@ fn op_name(op: &Op) -> String {
         Op::MemBlockBorrow { .. } => "mem.block.borrow",
         Op::MemBlockRead { .. } => "mem.block.read",
         Op::MemBlockRelease { .. } => "mem.block.release",
+        Op::ListNew { .. } => "list.new",
+        Op::ListLen { .. } => "list.len",
+        Op::ListGet { .. } => "list.get",
+        Op::ListSet { .. } => "list.set",
+        Op::ListAppend { .. } => "list.append",
         Op::Unary { op, .. } => return op.to_string(),
         Op::Binary { op, .. } => return op.to_string(),
     };
@@ -458,6 +492,11 @@ fn row_result(op: &Op) -> Option<Type> {
         // release has none (V11).
         Op::MemBlockAlloc { .. } | Op::MemBlockBorrow { .. } | Op::MemBlockRead { .. } => None,
         Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. } => None,
+        // The list forms (V13): a new list and a read element are boxes, the
+        // length is an `int`, a store and an append define nothing.
+        Op::ListNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
+        Op::ListLen { .. } => Some(Type::Int),
+        Op::ListSet { .. } | Op::ListAppend { .. } => None,
     }
 }
 
@@ -1020,6 +1059,12 @@ fn raises(op: &Op) -> bool {
         | Op::DynUnop { .. } => true,
         // R20 returns a status: a failed allocation takes the error edge.
         Op::MemBlockAlloc { .. } => true,
+        // The list services return a status (R23 to R27) and may fail.
+        Op::ListNew { .. }
+        | Op::ListLen { .. }
+        | Op::ListGet { .. }
+        | Op::ListSet { .. }
+        | Op::ListAppend { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -1309,24 +1354,30 @@ fn written_result_types(facts: &[FnFacts]) -> Result<(), VerifierError> {
                 // `store.box` and `print`.
                 let no_result = matches!(
                     instr.op,
-                    Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. }
+                    Op::StoreBox { .. }
+                        | Op::Print { .. }
+                        | Op::MemBlockRelease { .. }
+                        | Op::ListSet { .. }
+                        | Op::ListAppend { .. }
                 );
                 if instr.result.is_none() && !no_result {
                     let message = format!("{name} defines no value and its row has one");
                     return Err(failure(R1, position, message));
                 }
                 let message = match &instr.op {
-                    Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. } => {
-                        match (&instr.ty, &instr.result) {
-                            (Some(written), _) => Some(format!(
-                                "{name} writes the result type {written} and its row has no result"
-                            )),
-                            (None, Some(result)) => {
-                                Some(format!("{name} defines {result} and its row has no result"))
-                            }
-                            (None, None) => None,
+                    Op::StoreBox { .. }
+                    | Op::Print { .. }
+                    | Op::MemBlockRelease { .. }
+                    | Op::ListSet { .. }
+                    | Op::ListAppend { .. } => match (&instr.ty, &instr.result) {
+                        (Some(written), _) => Some(format!(
+                            "{name} writes the result type {written} and its row has no result"
+                        )),
+                        (None, Some(result)) => {
+                            Some(format!("{name} defines {result} and its row has no result"))
                         }
-                    }
+                        (None, None) => None,
+                    },
                     Op::Box { .. } => match &instr.ty {
                         None => Some(format!(
                             "{name} writes no result type; its row requires one after ->"
@@ -2004,4 +2055,80 @@ fn explicit_values(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierErr
         }
     }
     Ok(())
+}
+
+/// V13 (AZ-0099, slice 4b): the five list forms take a box for the list,
+/// for every element of a `list.new` and for the value of a `list.set` or a
+/// `list.append`; the index of a `list.get` or a `list.set` is an `int`, a
+/// `bool` or a box, which the lowering checks through R16 unless it is an
+/// `int`. An owner or a reference of the explicit domain never reaches them
+/// (V12 covers that through the uses).
+fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
+    let takes_box =
+        |facts: &FnFacts, u: Use<'_>, name: &str, position: &str| -> Result<(), VerifierError> {
+            match facts.type_of(u.value) {
+                Some(actual) if !is_box(actual) => Err(failure(
+                    V13,
+                    position.to_owned(),
+                    format!("{name} takes a box for {} and got {actual}", u.named()),
+                )),
+                _ => Ok(()),
+            }
+        };
+    for block in &facts.function.blocks {
+        for (index, instr) in block.instrs.iter().enumerate() {
+            let position = at(&facts.function.name, block.label.as_str(), index);
+            let name = op_name(&instr.op);
+            match &instr.op {
+                Op::ListNew { elements } => {
+                    for (n, element) in elements.iter().enumerate() {
+                        takes_box(
+                            facts,
+                            Use::numbered(element, "element", n + 1),
+                            &name,
+                            &position,
+                        )?;
+                    }
+                }
+                Op::ListLen { list } => {
+                    takes_box(facts, Use::new(list, "the list"), &name, &position)?;
+                }
+                Op::ListGet { list, index } => {
+                    takes_box(facts, Use::new(list, "the list"), &name, &position)?;
+                    takes_index(facts, index, &name, &position)?;
+                }
+                Op::ListSet { list, index, value } => {
+                    takes_box(facts, Use::new(list, "the list"), &name, &position)?;
+                    takes_index(facts, index, &name, &position)?;
+                    takes_box(facts, Use::numbered(value, "operand", 2), &name, &position)?;
+                }
+                Op::ListAppend { list, value } => {
+                    takes_box(facts, Use::new(list, "the list"), &name, &position)?;
+                    takes_box(facts, Use::numbered(value, "operand", 1), &name, &position)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// V13 for the index of a `list.get` or a `list.set`: an `int`, a `bool` or
+/// a box (the lowering checks the last two through R16 before the service).
+fn takes_index(
+    facts: &FnFacts,
+    index: &ValueId,
+    name: &str,
+    position: &str,
+) -> Result<(), VerifierError> {
+    match facts.type_of(index) {
+        Some(Type::Int | Type::Bool) => Ok(()),
+        Some(actual) if is_box(actual) => Ok(()),
+        Some(actual) => Err(failure(
+            V13,
+            position.to_owned(),
+            format!("{name} takes int, bool or a box for operand 1 and got {actual}"),
+        )),
+        None => Ok(()),
+    }
 }

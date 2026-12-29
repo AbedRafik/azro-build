@@ -67,6 +67,56 @@ pub const R19_DECLARE: &str = "declare i32 @azro_rt_release_handle(ptr, i64)";
 pub const R22_STR_CMP: &str = "azro_str_cmp";
 /// The LLVM declaration of R22, as the lowering emits it (6.2).
 pub const R22_DECLARE: &str = "declare i64 @azro_str_cmp(ptr, ptr, ptr)";
+/// R16, the annotation check: `azro_status_t azro_err_type_check(azro_thread_t*
+/// ctx, const azro_value_t* v, uint32_t kinds)`. Bit `k` of `kinds` is set for
+/// each kind of box the annotation accepts; a box of another kind records the
+/// code 8 with `expected <types>, got <type>` (6.3). The lowering of the list
+/// (AZ-0099, slice 4b) calls it before R25 or R26 for an index whose type it
+/// cannot prove an `int`, so the recorded text comes from the one service
+/// that composes it.
+pub const R16_ERR_TYPE_CHECK: &str = "azro_err_type_check";
+/// The LLVM declaration of R16, as the lowering emits it (6.2).
+pub const R16_DECLARE: &str = "declare i32 @azro_err_type_check(ptr, ptr, i32)";
+/// The kinds R16 accepts for the index of a list: `AZVK_INT` alone (bit `k`
+/// is set for the kind `k`, and `AZVK_INT` is 1).
+pub const KINDS_INT: u32 = 1 << 1;
+/// R23, the creation of a list: `azro_status_t azro_list_new(azro_thread_t*
+/// ctx, uint64_t count, const azro_value_t* elements, azro_value_t* out)`.
+/// Builds a list of the `count` element boxes on the managed heap, roots its
+/// container in a new handle and writes the box `AZVK_LIST` to `out` on
+/// `AZ_OK`. It may collect; it raises the error 13 over 1,000,000 elements,
+/// the error 15 on an exhausted heap, the error 7 for an element it cannot
+/// store and the error 14 on a target without a managed heap.
+pub const R23_LIST_NEW: &str = "azro_list_new";
+/// The LLVM declaration of R23, as the lowering emits it (6.2).
+pub const R23_DECLARE: &str = "declare i32 @azro_list_new(ptr, i64, ptr, ptr)";
+/// R24, the length of a list: `azro_status_t azro_list_len(azro_thread_t*
+/// ctx, const azro_value_t* list, uint64_t* out)`. Allocates nothing and
+/// never collects; the error 7 for a box that is no live list.
+pub const R24_LIST_LEN: &str = "azro_list_len";
+/// The LLVM declaration of R24, as the lowering emits it (6.2).
+pub const R24_DECLARE: &str = "declare i32 @azro_list_len(ptr, ptr, ptr)";
+/// R25, the read of an element: `azro_status_t azro_list_get(azro_thread_t*
+/// ctx, const azro_value_t* list, int64_t index, azro_value_t* out)`. A
+/// negative index counts from the end; out of range is the error 17 with the
+/// text of the retired interpreter. An element that carries a handle comes
+/// back under a new handle of the calling frame, released through R19.
+pub const R25_LIST_GET: &str = "azro_list_get";
+/// The LLVM declaration of R25, as the lowering emits it (6.2).
+pub const R25_DECLARE: &str = "declare i32 @azro_list_get(ptr, ptr, i64, ptr)";
+/// R26, the write of an element: `azro_status_t azro_list_set(azro_thread_t*
+/// ctx, const azro_value_t* list, int64_t index, const azro_value_t* value)`.
+/// Out of range is the error 17 and changes nothing.
+pub const R26_LIST_SET: &str = "azro_list_set";
+/// The LLVM declaration of R26, as the lowering emits it (6.2).
+pub const R26_DECLARE: &str = "declare i32 @azro_list_set(ptr, ptr, i64, ptr)";
+/// R27, the append of an element: `azro_status_t azro_list_append(azro_thread_t*
+/// ctx, const azro_value_t* list, const azro_value_t* value)`. It may
+/// allocate and collect when the list grows; the errors 13 and 15 leave the
+/// list unchanged.
+pub const R27_LIST_APPEND: &str = "azro_list_append";
+/// The LLVM declaration of R27, as the lowering emits it (6.2).
+pub const R27_DECLARE: &str = "declare i32 @azro_list_append(ptr, ptr, ptr)";
 /// R20, the allocation of an explicit block (AZ-0145, slice 1):
 /// `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
 /// int64_t size, int64_t align, int32_t allocator)`. It allocates `size`
@@ -139,6 +189,10 @@ pub const SLICE_SUBSET: &str = "int and bool constants and bindings, a float con
      the concatenation of two strings with + and += (each operand a static string or a managed \
      one; the result is a managed string behind a handle, it prints through print, is released \
      on every exit of the function and does not cross a function boundary), \
+     the list literal, the index of a list (a negative index counts from the \
+     end), the assignment to an index, `append` and `len` of a list (the list \
+     lives on the managed heap behind a handle, prints as the retired \
+     interpreter printed it and does not cross a function boundary), \
      the explicit memory domain inside a `mem explicit` function (own v = alloc int(v) or \
      alloc float(v) through R20, the shared borrow &v and the read *v or *r, release(v) through \
      R21, the owners released exactly once at the sites of the ownership analysis, under a drop \
@@ -327,6 +381,11 @@ pub fn string_plan(function: &azro_ir::Function) -> StringPlan<'_> {
                         changed |= plan.managed.insert(id);
                         changed |= plan.concatenations.insert(id);
                     }
+                    // The list forms (AZ-0099, slice 4b): a new list and a read
+                    // element are boxes that may carry a handle.
+                    azro_ir::Op::ListNew { .. } | azro_ir::Op::ListGet { .. } => {
+                        changed |= plan.managed.insert(id);
+                    }
                     _ => {}
                 }
             }
@@ -426,6 +485,7 @@ mod tests {
             "int, bool and str comparisons (two str values by the lexicographic order of their UTF-8 bytes",
             "the concatenation of two strings with + and += (each operand a static string or a managed one",
             "is released on every exit of the function and does not cross a function boundary",
+            "the list literal, the index of a list (a negative index counts from the end)",
             "the explicit memory domain inside a `mem explicit` function (own v = alloc int(v) or",
             "a value of the domain does not cross a function boundary, is never boxed and a loop is refused inside such a function",
         ] {
@@ -455,6 +515,33 @@ mod tests {
         // The comparison of two string boxes (AZ-0140): R22, the next free number.
         assert_eq!(R22_STR_CMP, "azro_str_cmp");
         assert_eq!(R22_DECLARE, "declare i64 @azro_str_cmp(ptr, ptr, ptr)");
+        // The list (AZ-0099, slice 4b): R16, called before a read by an index
+        // the lowering cannot prove an int, and R23 to R27.
+        assert_eq!(R16_ERR_TYPE_CHECK, "azro_err_type_check");
+        assert_eq!(
+            R16_DECLARE,
+            "declare i32 @azro_err_type_check(ptr, ptr, i32)"
+        );
+        assert_eq!(KINDS_INT, 2);
+        assert_eq!(R23_LIST_NEW, "azro_list_new");
+        assert_eq!(
+            R23_DECLARE,
+            "declare i32 @azro_list_new(ptr, i64, ptr, ptr)"
+        );
+        assert_eq!(R24_LIST_LEN, "azro_list_len");
+        assert_eq!(R24_DECLARE, "declare i32 @azro_list_len(ptr, ptr, ptr)");
+        assert_eq!(R25_LIST_GET, "azro_list_get");
+        assert_eq!(
+            R25_DECLARE,
+            "declare i32 @azro_list_get(ptr, ptr, i64, ptr)"
+        );
+        assert_eq!(R26_LIST_SET, "azro_list_set");
+        assert_eq!(
+            R26_DECLARE,
+            "declare i32 @azro_list_set(ptr, ptr, i64, ptr)"
+        );
+        assert_eq!(R27_LIST_APPEND, "azro_list_append");
+        assert_eq!(R27_DECLARE, "declare i32 @azro_list_append(ptr, ptr, ptr)");
         // The explicit domain (AZ-0145): R20 and R21, the next two free numbers.
         assert_eq!(R20_MEM_BLOCK_ALLOC, "azro_mem_block_alloc");
         assert_eq!(R21_MEM_BLOCK_RELEASE, "azro_mem_block_release");

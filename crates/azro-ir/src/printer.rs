@@ -167,6 +167,13 @@ fn op_text(op: &Op) -> String {
         Op::MemBlockBorrow { owner } => format!("mem.block.borrow {owner}"),
         Op::MemBlockRead { pointer } => format!("mem.block.read {pointer}"),
         Op::MemBlockRelease { owner } => format!("mem.block.release {owner}"),
+        Op::ListNew { elements } => format!("list.new [{}]", values(elements)),
+        Op::ListLen { list } => format!("list.len {list}"),
+        Op::ListGet { list, index } => format!("list.get {list}, {index}"),
+        Op::ListSet { list, index, value } => {
+            format!("list.set {list}, {index}, {value}")
+        }
+        Op::ListAppend { list, value } => format!("list.append {list}, {value}"),
     }
 }
 
