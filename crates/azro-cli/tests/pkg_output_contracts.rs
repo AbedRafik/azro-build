@@ -602,6 +602,128 @@ fn verify_keeps_its_checks_on_the_output_stream_and_reports_the_failure_on_the_e
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The names of the entries of the directory `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names = fs::read_dir(dir)
+        .expect("the directory is read")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_native_template_writes_a_package_that_names_no_loader() {
+    let root = site("new-native");
+    let work = root.join("work");
+    let created = azro(&root, &work, &["new", "demo", "--template", "native"], &[]);
+    assert_eq!(created.code, 0, "{created:?}");
+    assert!(
+        created
+            .stdout
+            .contains("package 'demo' created successfully!"),
+        "{created:?}"
+    );
+
+    // The layout of the README: a native package has no Azro wrapper, under
+    // any name, and one Rust crate.
+    let package = work.join("demo");
+    assert_eq!(
+        names_in(&package),
+        [".gitignore", "README.md", "native", "package.toml"],
+        "the entries of the package"
+    );
+    assert_eq!(
+        names_in(&package.join("native")),
+        [".gitignore", "Cargo.toml", "src"],
+        "the entries of the crate"
+    );
+    assert_eq!(names_in(&package.join("native").join("src")), ["lib.rs"]);
+
+    // No file names a loader, the interpreter, or a usage which does not
+    // exist.
+    let files = [
+        "package.toml",
+        "README.md",
+        ".gitignore",
+        "native/Cargo.toml",
+        "native/src/lib.rs",
+        "native/.gitignore",
+    ];
+    for file in files {
+        let text = fs::read_to_string(package.join(file)).expect("a file of the template");
+        let lower = text.to_lowercase();
+        for stale in [
+            "loader",
+            "interpreter",
+            "azro run",
+            "native load",
+            "import demo",
+            "/path/to/",
+            "azro-pkg",
+        ] {
+            assert!(!lower.contains(stale), "{file} names {stale:?}: {text}");
+        }
+    }
+
+    // The README describes the two commands of a native package and says
+    // that loading one into a program is not available.
+    let readme = fs::read_to_string(package.join("README.md")).expect("the README");
+    assert!(readme.contains("azro native build\n"), "{readme}");
+    assert!(readme.contains("azro native list\n"), "{readme}");
+    assert!(
+        readme.contains(
+            "Loading a native module into a program is not available until the Native\nExtension is redesigned"
+        ),
+        "{readme}"
+    );
+
+    // The manifest is that of a native package without a source entry: the
+    // library of the package tool reads it as such.
+    let manifest = fs::read_to_string(package.join("package.toml")).expect("the manifest");
+    let meta = azro_pkg::parse_package_toml(&manifest).expect("the manifest is valid");
+    assert_eq!(meta.name, "demo");
+    assert_eq!(meta.kind, azro_pkg::PackageKind::Native);
+    assert_eq!(meta.entry, "");
+    assert_eq!(meta.native.entry_symbol, "azro_native_register");
+    let cargo = fs::read_to_string(package.join("native").join("Cargo.toml"))
+        .expect("the manifest of the crate");
+    assert!(cargo.contains("crate-type = [\"cdylib\"]"), "{cargo}");
+
+    // The check of the package before the build: no wrapper to parse, the
+    // crate is there, the library is not, and the next step builds it.
+    let verified = azro(&root, &package, &["verify"], &[]);
+    assert_eq!(verified.code, 1, "{verified:?}");
+    assert!(
+        verified
+            .stdout
+            .contains("native-only package — no Azro source wrapper declared"),
+        "{verified:?}"
+    );
+    assert!(
+        verified.stdout.contains("native/Cargo.toml — valid"),
+        "{verified:?}"
+    );
+    assert!(
+        verified
+            .stdout
+            .contains("native library — invalid or missing"),
+        "{verified:?}"
+    );
+    assert!(
+        verified.stdout.contains("azro native build"),
+        "{verified:?}"
+    );
+    assert_eq!(verified.stderr.matches('→').count(), 1, "{verified:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A package installed by the library under the directory of the packages of
 /// the test, without Git: its record holds the digest of its content and no
 /// commit. The result is its directory.

@@ -1673,6 +1673,9 @@ Apache-2.0
 # inside `native/`: `azro native build` builds it with Cargo and `azro verify`
 # checks that the library is there. Use this template for a library
 # implemented in Rust.
+#
+# A native package declares no Azro source entry: loading a native module
+# into a program is not available until the Native Extension is redesigned.
 
 name = "{name}"
 version = "0.1.0"
@@ -1680,7 +1683,6 @@ description = "A native azro extension written in Rust"
 author = ""
 license = "Apache-2.0"
 repository = ""
-entry = "lib.az"
 kind = "native"
 
 [native]
@@ -1690,34 +1692,6 @@ kind = "native"
 entry_symbol = "azro_native_register"
 
 [dependencies]
-"#,
-                    name = name
-                ),
-            ),
-            (
-                "lib.az",
-                format!(
-                    r#"# {name} — azro wrapper for a native Rust extension
-#
-# This file re-exports the native functions so that
-#   import {name}
-# gives azro scripts access to the Rust-backed functions.
-#
-# The native loader registers this package's FFI exports before
-# executing this wrapper. Importing the same package name here therefore
-# resolves to the already-registered native module, not back to this file.
-import {name}
-
-# After install, the following functions become available:
-#   {name}.add(a, b)      -> int       (example)
-#   {name}.fib(n)         -> int       (example)
-#   {name}.sha256(s)      -> str       (example, requires `sha2` in Cargo.toml)
-
-# You can also add pure-azro helpers that wrap the native calls:
-fn double_add(a, b)
-    {name}.add(a, a) + {name}.add(b, b)
-
-export double_add
 "#,
                     name = name
                 ),
@@ -1749,39 +1723,40 @@ macros. Use `-y` only in automation after reviewing the package and its
 dependencies. The shared library is copied from `native/target/release/`
 into `native/` atomically; an older library is not treated as fresh output.
 
-## Install
+## Check
 
 From the package root:
 
 ```bash
-azro verify     # checks package.toml + that the .so exists
+azro verify     # checks package.toml, native/Cargo.toml and the library
 ```
 
-Or from any azro project:
+The check fails until the library is built.
+
+## Installed native packages
 
 ```bash
-azro add /path/to/{name}
+azro native list
 ```
+
+The command prints the installed packages whose `package.toml` declares
+a native extension.
 
 ## Usage
 
-```python
-import {name}
-
-? {name}.add(2, 3)         # 5  (computed in Rust)
-? {name}.fib(30)          # 832040  (fast Rust fibonacci)
-```
+Loading a native module into a program is not available until the Native
+Extension is redesigned: no Azro program calls the functions of this
+library today. The commands above build and check it.
 
 ## Layout
 
 ```
 {name}/
-├── package.toml          # kind = native
-├── lib.az                # thin wrapper that re-exports the native module
+├── package.toml          # kind = "native", no Azro source entry
 ├── native/               # the Rust crate that builds the .so
 │   ├── Cargo.toml
 │   └── src/
-│       └── lib.rs        # implements azro_native_register
+│       └── lib.rs        # exports the entry symbol of package.toml
 └── README.md
 ```
 
@@ -1821,12 +1796,16 @@ crate-type = ["cdylib"]
                 format!(
                     r#"//! {name} -- a native azro extension in Rust.
 //!
-//! This crate is compiled as a `cdylib` and exports a single entry-point
-//! symbol `azro_native_register` that azro's package loader looks up.
-//! The function returns a `*mut AzroNativeModule` describing every
-//! function this package exposes to azro scripts.
+//! This crate is compiled as a `cdylib`. It exports the entry-point symbol
+//! that `entry_symbol` names in package.toml (`azro_native_register` by
+//! default); the function returns a `*mut AzroNativeModule` describing every
+//! function this library exposes.
 //!
-//! ## The FFI contract
+//! Loading a native module into a program is not available until the Native
+//! Extension is redesigned: today `azro native build` builds this library
+//! and `azro verify` checks that it is there, and no program calls it.
+//!
+//! ## The FFI convention
 //!
 //! Every native function has the signature:
 //!
@@ -1843,18 +1822,18 @@ crate-type = ["cdylib"]
 //! str, list, null, and error. Its tag is a transparent `i32` newtype,
 //! not a Rust enum, so unknown values can be rejected without invalid
 //! enum discriminants. Argument pointers are borrowed only for the
-//! callback; returned pointers must remain valid until Azro copies them.
+//! callback; returned pointers must remain valid until the caller copies
+//! them.
 //!
-//! The ABI types below are self-contained in this file -- you do NOT
-//! need to add `azro-pkg` as a dependency unless you want to share the
-//! types with other native packages. Copying them in keeps your
-//! package buildable in isolation.
+//! The ABI types below are self-contained in this file: the crate has no
+//! dependency and builds in isolation. The convention is that of this
+//! template and may change with the redesign of the Native Extension.
 
 #![allow(non_camel_case_types)]
 
 use std::os::raw::c_char;
 
-// ─── FFI ABI types (self-contained; mirrors azro_pkg::AzroNative*) ────
+// ─── FFI ABI types (self-contained in this file) ────────────────────────
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2057,7 +2036,7 @@ extern "C" fn native_greet(
         std::slice::from_raw_parts(args[0].str_ptr as *const u8, args[0].str_len)
     }};
     let name = std::str::from_utf8(bytes).unwrap_or("?");
-    // The host copies this borrowed result immediately after the callback.
+    // A caller copies this borrowed result right after the callback.
     // Keep the backing buffer in thread-local storage instead of leaking one
     // allocation per call. It remains valid until the next greet() on this
     // same thread.
@@ -2113,7 +2092,7 @@ static FNS: NativeFnTable = NativeFnTable([
 
 const MODULE_NAME: &[u8] = b"{name}\\0";
 
-/// The entry-point symbol azro looks up in this library.
+/// The entry-point symbol named by `entry_symbol` in package.toml.
 #[no_mangle]
 pub extern "C" fn azro_native_register() -> *mut AzroNativeModule {{
     Box::into_raw(Box::new(AzroNativeModule {{

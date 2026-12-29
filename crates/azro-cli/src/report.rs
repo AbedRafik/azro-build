@@ -269,14 +269,6 @@ pub fn clause_without_directive(
     ))
 }
 
-/// A failure of what surrounds the program (the line editor, the input of a
-/// pipe) that names its own cause; the next step is to start again.
-pub fn other(what: impl Into<String>) -> Failure {
-    Failure::new(what).with_next_step(
-        "rerun the command; if it fails again, report the problem with the source file",
-    )
-}
-
 /// What to do next about an error of the lexer or of the parser.
 fn syntax_next_step(program: &str, error: &AzroError, path: &Path, command: &str) -> String {
     match error {
