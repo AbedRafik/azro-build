@@ -12,6 +12,9 @@
 //! `Module::verification`, taken as is. The native entry,
 //! [`translate_module`], verifies a verified file through it, then erases the
 //! proof evidence of the admitted file and translates it as an ordinary file.
+//! A command that ran the gate itself to show its report (`azroc run`,
+//! `azroc build`) hands that report to [`translate_admitted`]: the file goes
+//! through the gate once.
 
 pub mod clauses;
 pub mod lines;
@@ -19,6 +22,7 @@ pub mod translate;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use azro_analysis::paths::AtReturn;
 use azro_analysis::{
@@ -30,6 +34,16 @@ use azro_ir::{Function, Type};
 
 use lines::Lines;
 use translate::{check_signature, implicit_parameters, stub, translate_entry, translate_function};
+
+/// How many times the gate ([`verify_module`]) ran in this process. The tests
+/// of the single verification read it: a route that verified a file twice
+/// counts two.
+static GATE_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many times the gate ([`verify_module`]) ran in this process.
+pub fn gate_runs() -> usize {
+    GATE_RUNS.load(Ordering::Relaxed)
+}
 
 /// A construct outside the fragment that the translation decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +217,7 @@ pub fn profiles_of(profiles: &[VerifyProfile]) -> Vec<Profile> {
 /// obligation is PROVEN and nothing stayed outside the fragment. The function
 /// takes shared references only and writes no file.
 pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileReport {
+    GATE_RUNS.fetch_add(1, Ordering::Relaxed);
     let verification = module.verification();
     let profiles = profiles_of(&verification.profiles);
     let lines = Lines::new(source);
@@ -307,6 +322,45 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
 /// top level of a file: the module body, `@module`.
 pub const MODULE_BODY: &str = "module";
 
+/// The refusal of the gate at the native entry: the one diagnostic a verified
+/// file the gate refuses receives, before any translation.
+const GATE_REFUSAL: &str = "a verified file the verification refuses: a required obligation is not proved or a construct is outside the verified fragment";
+
+/// The refusal of a verified file handed to [`translate_admitted`] with the
+/// report of a file that is not a verified file: no gate decided this file.
+const NO_REPORT_OF_A_VERIFIED_FILE: &str = "a verified file without the report of its verification: nothing is translated before the gate decides it";
+
+/// The one diagnostic of a verified file the native entry refuses before the
+/// translation: in the module body, at 1:1.
+fn refused_here(message: &str) -> TranslationDiagnostic {
+    TranslationDiagnostic {
+        function: MODULE_BODY.to_owned(),
+        span: Span::new(0, 0),
+        line: 1,
+        column: 1,
+        message: message.to_owned(),
+    }
+}
+
+/// The module a verified file is translated as. A report that admits the
+/// file gives the file erased of its proof evidence
+/// ([`Module::without_proof_evidence`]: the directive, the profiles, the
+/// clauses), so that it is translated exactly as its ordinary twin. A report
+/// that refuses the file refuses it here with the diagnostic of the gate, and
+/// nothing is erased: the erasure runs after the gate and on an admitted file
+/// only.
+fn erased_admitted<'a>(
+    module: &'a Module,
+    report: &FileReport,
+) -> Result<Cow<'a, Module>, TranslationDiagnostic> {
+    if !report.artifact_permitted || !report.diagnostics.is_empty() {
+        return Err(refused_here(GATE_REFUSAL));
+    }
+    // Admitted: the proof evidence is erased, and the file is translated
+    // as the ordinary file it is for the code generation.
+    Ok(Cow::Owned(module.without_proof_evidence()))
+}
+
 /// Translates a file into the Typed IR its native executable is lowered from
 /// (the native entry, slice R1).
 ///
@@ -317,10 +371,12 @@ pub const MODULE_BODY: &str = "module";
 /// first (decisions D0019 and D0022): [`verify_module`] decides under the
 /// edition the commands open, a file it refuses is refused here with one
 /// diagnostic and none of its functions is translated, and a file it admits
-/// is erased of its proof evidence ([`Module::without_proof_evidence`]: the
-/// directive, the profiles, the clauses) before the translation, so that it
-/// is translated exactly as its ordinary twin. The erasure runs after the
-/// gate and on an admitted file only.
+/// is erased of its proof evidence before the translation, so that it is
+/// translated exactly as its ordinary twin.
+///
+/// A caller that ran the gate itself to show the report of the file (the
+/// commands `azroc run` and `azroc build`) hands that report to
+/// [`translate_admitted`] instead: the file goes through the gate once.
 ///
 /// Every function of the file goes through [`translate::check_signature`] and
 /// the translation of its body, which [`verify_module`] uses as well, in the
@@ -341,26 +397,61 @@ pub fn translate_module(
     source: &str,
 ) -> Result<azro_ir::Module, Vec<TranslationDiagnostic>> {
     let lines = Lines::new(source);
-    let mut diagnostics = Vec::new();
-    let at_file = |construct: &str, span: Span| {
-        TranslationDiagnostic::new(MODULE_BODY, Outside::new(construct, span), &lines)
-    };
     let module: Cow<'_, Module> = if module.verification().is_verified {
         // The gate, before anything is translated or erased. The commands
         // verify with the edition they open; the same edition decides here.
         let edition = Edition::open_default();
         let report = verify_module(module, &edition, source);
-        if !report.artifact_permitted || !report.diagnostics.is_empty() {
-            return Err(vec![at_file(
-                "a verified file the verification refuses: a required obligation is not proved or a construct is outside the verified fragment",
-                Span::new(0, 0),
-            )]);
-        }
-        // Admitted: the proof evidence is erased, and the file is translated
-        // as the ordinary file it is for the code generation.
-        Cow::Owned(module.without_proof_evidence())
+        erased_admitted(module, &report).map_err(|diagnostic| vec![diagnostic])?
     } else {
         Cow::Borrowed(module)
+    };
+    translate_plain(&module, name, source, &lines)
+}
+
+/// Translates a file whose verification the caller already ran: the entry of
+/// a command that shows the report of the gate itself (`azroc run`,
+/// `azroc build`), so that the file goes through the gate exactly once.
+///
+/// `report` is the answer of [`verify_module`] on `module`, the same parsed
+/// file, under the edition the commands open. The gate does not run here: a
+/// report that refuses the file refuses it with the one diagnostic of
+/// [`translate_module`] and none of its functions is translated; a report
+/// that admits the file has it erased and translated as [`translate_module`]
+/// does. Only the report of a verified file admits a verified file: handed
+/// the report of a file that is not one, the function refuses and nothing is
+/// erased. An ordinary file is translated as it is, whatever the report. The
+/// diagnostics of the translation are those of [`translate_module`].
+pub fn translate_admitted(
+    module: &Module,
+    name: &str,
+    source: &str,
+    report: &FileReport,
+) -> Result<azro_ir::Module, Vec<TranslationDiagnostic>> {
+    let lines = Lines::new(source);
+    let module: Cow<'_, Module> = if module.verification().is_verified {
+        if !report.is_verified() {
+            return Err(vec![refused_here(NO_REPORT_OF_A_VERIFIED_FILE)]);
+        }
+        erased_admitted(module, report).map_err(|diagnostic| vec![diagnostic])?
+    } else {
+        Cow::Borrowed(module)
+    };
+    translate_plain(&module, name, source, &lines)
+}
+
+/// The translation of a file that carries no proof evidence: an ordinary
+/// file, or a verified file an admitting report erased. Every function and
+/// the top level are translated as [`translate_module`] describes.
+fn translate_plain(
+    module: &Module,
+    name: &str,
+    source: &str,
+    lines: &Lines,
+) -> Result<azro_ir::Module, Vec<TranslationDiagnostic>> {
+    let mut diagnostics = Vec::new();
+    let at_file = |construct: &str, span: Span| {
+        TranslationDiagnostic::new(MODULE_BODY, Outside::new(construct, span), lines)
     };
     let mut defs: Vec<&FnDef> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
@@ -369,11 +460,7 @@ pub fn translate_module(
         match &stmt.node {
             StmtKind::FnDef(def) => {
                 let at = |construct: &str| {
-                    TranslationDiagnostic::new(
-                        &def.name,
-                        Outside::new(construct, stmt.span),
-                        &lines,
-                    )
+                    TranslationDiagnostic::new(&def.name, Outside::new(construct, stmt.span), lines)
                 };
                 if def.is_async {
                     diagnostics.push(at("an `async` function"));
@@ -429,7 +516,7 @@ pub fn translate_module(
                     &callees,
                     &results,
                     !settled,
-                    &lines,
+                    lines,
                 )
             });
             match translated {
@@ -441,7 +528,7 @@ pub fn translate_module(
                 }
                 Err(outside) => {
                     if settled {
-                        diagnostics.push(TranslationDiagnostic::new(&def.name, outside, &lines));
+                        diagnostics.push(TranslationDiagnostic::new(&def.name, outside, lines));
                     }
                     if let Some(ty) = results.get(&def.name) {
                         next.insert(def.name.clone(), ty.clone());
@@ -472,7 +559,7 @@ pub fn translate_module(
         &callees,
         &results,
         false,
-        &lines,
+        lines,
     ) {
         Ok(translated) if translated.function.result == Type::None => {
             functions.push(translated.function);
@@ -481,7 +568,7 @@ pub fn translate_module(
             "a `return` with a value at the top level of the file",
             Span::new(0, 0),
         )),
-        Err(outside) => diagnostics.push(TranslationDiagnostic::new(MODULE_BODY, outside, &lines)),
+        Err(outside) => diagnostics.push(TranslationDiagnostic::new(MODULE_BODY, outside, lines)),
     }
     if !diagnostics.is_empty() {
         return Err(diagnostics);
