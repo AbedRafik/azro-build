@@ -49,6 +49,23 @@ pub enum HeapError {
         /// The limit the request passed.
         limit: usize,
     },
+    /// An index out of range for a list, raised by the services R25 and R26
+    /// (the plan of the collections, section 3): the written index and the
+    /// length of the list, as the retired interpreter reported them. Code 17,
+    /// `AZ_ERR_INDEX`.
+    Index {
+        /// The index as written, negative or not.
+        index: i64,
+        /// The number of elements of the list.
+        len: usize,
+    },
+    /// A key absent from a dict, raised by the service R30 when the dict
+    /// lands (the slice 4d): the code and its text exist since the slice 4b.
+    /// Code 18, `AZ_ERR_KEY`.
+    Key {
+        /// The key, as the language prints it.
+        key: String,
+    },
     /// The collector failed in a way the runtime cannot recover from; the
     /// string says how. Code 7, `AZ_ERR_INTERNAL`.
     Runtime(String),
@@ -65,6 +82,8 @@ impl HeapError {
             Self::Unavailable | Self::Runtime(_) => err::INTERNAL,
             Self::OutOfMemory => err::OUT_OF_MEMORY,
             Self::SizeLimit { .. } => err::SIZE_LIMIT,
+            Self::Index { .. } => err::INDEX,
+            Self::Key { .. } => err::KEY,
         }
     }
 
@@ -85,6 +104,12 @@ impl HeapError {
             Self::SizeLimit { limit } => {
                 RuntimeError::SizeLimitExceeded { limit: *limit }.to_string()
             }
+            Self::Index { index, len } => RuntimeError::IndexOutOfRange {
+                index: *index,
+                len: *len,
+            }
+            .to_string(),
+            Self::Key { key } => RuntimeError::KeyNotFound { key: key.clone() }.to_string(),
             Self::Runtime(detail) => format!("internal error: the managed heap failed: {detail}"),
         }
     }
@@ -111,6 +136,20 @@ mod tests {
             err::SIZE_LIMIT
         );
         assert_eq!(err::SIZE_LIMIT, 13);
+        assert_eq!(err::INDEX, 17);
+        assert_eq!(err::KEY, 18);
+        let index = HeapError::Index { index: 3, len: 3 };
+        assert_eq!(index.code(), err::INDEX);
+        assert_eq!(index.text(), "index out of range: 3, length 3");
+        assert_eq!(
+            HeapError::Index { index: -4, len: 3 }.text(),
+            "index out of range: -4, length 3"
+        );
+        let key = HeapError::Key {
+            key: "b".to_owned(),
+        };
+        assert_eq!(key.code(), err::KEY);
+        assert_eq!(key.text(), "key not found: `b`");
         assert_eq!(
             HeapError::SizeLimit {
                 limit: super::super::STRING_CHAR_LIMIT

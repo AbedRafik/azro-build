@@ -21,7 +21,13 @@
 //! the barrier of LXR before its store, as the slot of a container is
 //! ([`store_storage`]); the other words are never slots. The growth of
 //! [`list_append`] allocates one storage object and copies the elements into
-//! it, and the old storage is left to the collector.
+//! it, and the old storage is left to the collector. The services of a list
+//! of the ABI (R23 to R27) reach them through [`list_of_handle`], which reads
+//! the list a box of generated code names, [`element_of_box`], which resolves
+//! the box of a value into the element the heap stores, and
+//! [`box_of_element`], which roots a reference element in a new handle for
+//! generated code (the rule of the handle); R3 prints a list through
+//! [`with_list_reference`] and [`with_string_reference`].
 
 use std::sync::atomic::Ordering;
 
@@ -36,7 +42,7 @@ use super::state;
 use super::{COLLECTION_LIMIT, Element, ManagedList, ManagedString, NO_HANDLE, STRING_CHAR_LIMIT};
 use crate::explicit::rooted::{ManagedRef, RootHandle, RootStructure, Rooted};
 use crate::explicit::status::Status;
-use crate::{AzroThread, kind};
+use crate::{AzroThread, AzroValue, kind};
 
 /// Creates the collector of the process with the plan LXR and a heap of
 /// `heap_bytes`, and starts its GC workers. The first call creates it; a later
@@ -550,6 +556,125 @@ pub fn list_append(
         count + 1,
     );
     Ok(replaced)
+}
+
+/// The list the handle `handle` names, the `payload` of a box of kind
+/// `AZVK_LIST` (R24 to R27): a view on the slot of the caller, which keeps
+/// owning it. The handle must name a live slot holding a list container; a
+/// handle that names no live slot, or the slot of an object of another kind,
+/// is an internal error of the runtime. Allocates nothing, never collects
+/// (M3).
+pub fn list_of_handle(ctx: &mut AzroThread, handle: u64) -> Result<Rooted<ManagedList>, HeapError> {
+    let list = Rooted::<ManagedList>::from_handle(RootHandle::from_bits(handle));
+    list_container(ctx, &list).map_err(|error| fail(ctx, error))?;
+    Ok(list)
+}
+
+/// The element the box `value` builds, for the stores of R23, R26 and R27
+/// (A9 of the plan): a box of a kind that carries a handle (`AZVK_STR`,
+/// `AZVK_LIST`, `AZVK_DICT`) is resolved to the reference its handle names,
+/// through its slot (M1), and the object must be of the kind of the box; a
+/// box of any other kind keeps its two words. The all-zero box, a reserved
+/// kind, a handle that names no live slot and the slot of an object of
+/// another kind are internal errors. The reference is valid until the next
+/// collection-capable call (M2): a service that allocates resolves the box
+/// again right before its store. Allocates nothing, never collects (M3).
+pub fn element_of_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Element, HeapError> {
+    element_of_box_unrecorded(ctx, value).map_err(|error| fail(ctx, error))
+}
+
+/// The element of `value` (see [`element_of_box`]); its refusals carry their
+/// error without recording it in the thread state.
+fn element_of_box_unrecorded(ctx: &AzroThread, value: &AzroValue) -> Result<Element, HeapError> {
+    match value.kind() {
+        kind::INT
+        | kind::FLOAT
+        | kind::BOOL
+        | kind::NONE
+        | kind::STR_STATIC
+        | kind::FUNCTION
+        | kind::NATIVE_FUNCTION => Ok(Element::immediate(value.meta, value.payload)),
+        kind::STR | kind::LIST | kind::DICT => {
+            let reference = ctx
+                .roots()
+                .load(RootHandle::from_bits(value.payload))
+                .map_err(unknown_handle)?;
+            let address = address_of(reference)?;
+            if object::header_kind(header_at(address)) != value.kind() {
+                return Err(HeapError::Runtime(format!(
+                    "a handle to a box of kind {} names an object of another kind",
+                    value.kind()
+                )));
+            }
+            Ok(Element::referenced(value.kind(), reference))
+        }
+        other => Err(HeapError::Runtime(format!(
+            "a box of kind {other} is not an element of a collection"
+        ))),
+    }
+}
+
+/// The box generated code reads an element as (R25). A box of a kind that
+/// carries a handle gets a **new** root slot of `ctx` naming the reference of
+/// the element, so that the handle outlives the read: the reference is valid
+/// only until the next collection-capable call (M2), and the slot belongs to
+/// the frame that called, which releases it through R19 (the rule of the
+/// handle). A managed string carries its byte length above its kind byte,
+/// read from its object as R18 writes it (3.3). A box of any other kind is
+/// the two words of the element, with no handle. Allocates nothing on the
+/// managed heap and never collects (M3); a reference element takes a root
+/// slot, which is host memory.
+pub fn box_of_element(ctx: &mut AzroThread, element: Element) -> Result<AzroValue, HeapError> {
+    if element.reference.bits() == 0 {
+        return Ok(AzroValue {
+            meta: element.meta,
+            payload: element.payload,
+        });
+    }
+    let kind = element.meta as u8;
+    let rooted = Rooted::<()>::register(ctx, element.reference);
+    let meta = if kind == kind::STR {
+        let length = match string_bytes_at(ctx, element.reference) {
+            Ok(bytes) => bytes.len() as u64,
+            Err(error) => return Err(fail(ctx, error)),
+        };
+        u64::from(kind) | (length << 8)
+    } else {
+        u64::from(kind)
+    };
+    Ok(AzroValue {
+        meta,
+        payload: rooted.handle().bits(),
+    })
+}
+
+/// Reads the list container `reference` names, for the print of a list (R3):
+/// `read` runs with a view on a temporary root of the container, which ends
+/// before the return. R3 collects nothing, so the reference stays valid for
+/// the call (M2); the temporary root lets the entries serve the read.
+pub fn with_list_reference<R>(
+    ctx: &mut AzroThread,
+    reference: ManagedRef,
+    read: impl FnOnce(&mut AzroThread, &Rooted<ManagedList>) -> R,
+) -> Result<R, HeapError> {
+    let list = Rooted::<ManagedList>::register(ctx, reference);
+    let read = read(ctx, &list);
+    let _ = list.remove(ctx);
+    Ok(read)
+}
+
+/// Reads the bytes of the managed string `reference` names, for the print of
+/// a list (R3): `read` runs with a view on a temporary root of the string,
+/// which ends before the return. The bytes are borrowed for `read` only (M2).
+pub fn with_string_reference<R>(
+    ctx: &mut AzroThread,
+    reference: ManagedRef,
+    read: impl FnOnce(&[u8]) -> R,
+) -> Result<R, HeapError> {
+    let string = Rooted::<ManagedString>::register(ctx, reference);
+    let read = with_string_bytes(ctx, &string, read);
+    let _ = string.remove(ctx);
+    read
 }
 
 /// The reference of the list container the handle of `list` names, through

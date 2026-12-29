@@ -4,22 +4,32 @@
 //! (AZ-0017) for the slice-0 subset the backend lowers: the thread state of
 //! 5.2, the box of 3.3, the lifecycle services R1 and R2, the output services
 //! R3 and R4, the integer services R5 and R6, the error path R7, R8 and R9,
-//! and the process entry of 6.5. R10 to R16 are not implemented: the lowering
+//! and the process entry of 6.5. R10 to R15 are not implemented: the lowering
 //! of this slice emits no call to them, and a generated object that references
-//! one fails to link with an undefined symbol. R17, the comparison of two
-//! static strings, is a service of the design (slice R1e): 6.2 lists its
-//! prototype and 6.3 describes it. R18 and R19 are the services of the managed
+//! one fails to link with an undefined symbol. R16, the annotation check,
+//! is implemented with the list (AZ-0099, slice 4b): the lowering calls it
+//! before a read of a list by an index it cannot prove an `int`, so that the
+//! recorded text `type error: expected int, got float` comes from the one
+//! service that composes it. R17, the comparison of two static strings, is a
+//! service of the design (slice R1e): 6.2 lists its prototype and 6.3
+//! describes it. R18 and R19 are the services of the managed
 //! string (AZ-0099, slice 3): the concatenation of two string values, each a
 //! static string or a managed one, which builds the result on the managed
 //! heap and roots it in a handle; and the release of a handle, which generated
 //! code calls on every exit of a function (rule M5). R3 prints a managed
 //! string through its handle (rule M7). R22 compares two string boxes, a
 //! static or a managed one each, through the same contract as R17 (AZ-0140).
+//! R23 to R27 are the services of the list (AZ-0099, slice 4b): a list built
+//! from element boxes on the managed heap behind a rooted handle, its
+//! length, the read and the write of an element and the append, which may
+//! grow the list; the read of a reference element roots it in a new handle
+//! for the frame that called (the rule of the handle). R3 prints a list as
+//! the retired interpreter did.
 //!
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
 //! Rust type crosses the boundary (7). R1 to R17 create no managed object;
-//! the managed heap lives in [`heap`], which R1 starts, R2 stops and R18 is
-//! the first service to allocate from.
+//! the managed heap lives in [`heap`], which R1 starts, R2 stops, R18 is
+//! the first service to allocate from and R23 and R27 allocate from too.
 //!
 //! R20 and R21 are the services of the explicit domain (decision D-05,
 //! AZ-0145 slice 1): the allocation and the release of a block of host
@@ -34,7 +44,7 @@ use std::io::Write;
 use std::ptr::NonNull;
 
 use azro_diagnostics::RuntimeError;
-use explicit::rooted::RootStructure;
+use explicit::rooted::{RootStructure, Rooted};
 
 /// Major number of the ABI (`azro_abi_version_1 >> 16`), section 7.
 pub const ABI_MAJOR_VERSION: i32 = 1;
@@ -71,9 +81,13 @@ pub mod kind {
     /// produces none; the `rooted<T>` wrapper of the explicit domain carries
     /// this kind.
     pub const REF: u8 = 16;
-    /// `AZVK_LIST` (3.3): a rooted handle to a managed list. No box of this
-    /// kind is produced; the number is the kind of the list container, an
-    /// object of the managed heap ([`heap`]).
+    /// `AZVK_LIST` (3.3): a rooted handle to a managed list, in `payload`,
+    /// with nothing above the kind byte in `meta` (the box carries no
+    /// length: D-C2). R23 produces it (AZ-0099, slice 4b), R3 prints it
+    /// through its handle, R24 to R27 read and change the list through it,
+    /// and R19 releases its handle on every exit of the function that built
+    /// it. The number is also the kind of the list container, an object of
+    /// the managed heap ([`heap`]).
     pub const LIST: u8 = 6;
     /// `AZVK_DICT` (3.3): a rooted handle to a managed dict. No box of this
     /// kind is produced; the number is reserved for the dict container, an
@@ -137,6 +151,16 @@ pub mod err {
     /// `AZRO_HEAP_BYTES` outside its contract ([`heap::HeapSizeError`]); no
     /// thread state carries the code, since no state exists yet.
     pub const CONFIG: i32 = 16;
+    /// 17: `index out of range: <index>, length <len>` (6.1; decision (157)
+    /// of the Director, AZ-0099 slice 4b): the index as written, negative or
+    /// not, and the length of the list. Raised by R25 and R26 when the index
+    /// names no element of the list; the text is that of the retired
+    /// interpreter.
+    pub const INDEX: i32 = 17;
+    /// 18: ``key not found: `<key>` `` (6.1; decision (157)): raised by the
+    /// service that reads a dict by a key (R30, the slice 4d of AZ-0099);
+    /// the code and its text exist since the slice 4b.
+    pub const KEY: i32 = 18;
 }
 
 /// The default `max_call_depth` (5.2): 1000 nested calls.
@@ -621,6 +645,11 @@ pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const
         if box_.kind() == kind::STR {
             return print_managed_string(ctx, box_);
         }
+        // A list is read through its handle too (M7): the runtime walks its
+        // elements and formats them as the retired interpreter did.
+        if box_.kind() == kind::LIST {
+            return print_managed_list(ctx, box_);
+        }
         let Some(mut text) = format_box(box_).ok() else {
             return set_error(
                 ctx,
@@ -661,6 +690,155 @@ fn print_managed_string(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
             )),
         ),
     }
+}
+
+/// R3 on a box of kind `AZVK_LIST`: the list through its handle, formatted
+/// as the retired interpreter printed it, then the line. A handle that names
+/// no live list is an internal error: the compiler released a handle it still
+/// prints, or the box was never built by R23.
+fn print_managed_list(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
+    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
+    // R3).
+    let text = format_list_box(unsafe { &mut *ctx }, value);
+    match text {
+        Ok(mut text) => {
+            // PRN-3: the value and a line.
+            text.push(b'\n');
+            write_stdout(ctx, &text)
+        }
+        Err(error) => set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "azro_io_print_value received a box of kind {} it cannot read: {}",
+                kind::LIST,
+                error
+            )),
+        ),
+    }
+}
+
+/// The text of the list the handle of `value` names, without the line.
+fn format_list_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, String> {
+    let list = heap::list_of_handle(ctx, value.payload).map_err(|error| error.text())?;
+    let mut text = Vec::new();
+    format_list(ctx, &list, &mut Vec::new(), 0, &mut text)?;
+    Ok(text)
+}
+
+/// The depth above which the retired interpreter prints `<...>` for a value
+/// inside a container.
+const MAX_FORMAT_DEPTH: usize = 128;
+
+/// Writes the list `list` as the retired interpreter formatted it: `[` and
+/// `]` around its elements joined by `, `, each formatted as a nested value
+/// (a string with the quotes and the escapes of its representation); a list
+/// that is being formatted already, because it contains itself, is `[...]`;
+/// a value nested deeper than [`MAX_FORMAT_DEPTH`] is `<...>`. `active`
+/// holds the references of the containers being formatted: nothing here
+/// collects, so a reference identifies its container for the whole call (M3).
+fn format_list(
+    ctx: &mut AzroThread,
+    list: &Rooted<heap::ManagedList>,
+    active: &mut Vec<u64>,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if depth > MAX_FORMAT_DEPTH {
+        out.extend_from_slice(b"<...>");
+        return Ok(());
+    }
+    let identity = list
+        .load(ctx)
+        .map_err(|status| format!("the handle of the list names no live slot ({status:?})"))?
+        .bits();
+    if active.contains(&identity) {
+        out.extend_from_slice(b"[...]");
+        return Ok(());
+    }
+    active.push(identity);
+    let count = heap::list_len(ctx, list).map_err(|error| error.text())?;
+    out.push(b'[');
+    let formatted = (0..count).try_for_each(|index| {
+        if index > 0 {
+            out.extend_from_slice(b", ");
+        }
+        let element = heap::list_get(ctx, list, index).map_err(|error| error.text())?;
+        format_element(ctx, element, active, depth + 1, out)
+    });
+    out.push(b']');
+    active.pop();
+    formatted
+}
+
+/// Writes one element of a list as a nested value: a managed string with the
+/// quotes and the escapes of its representation, read through a temporary
+/// root of its reference; a nested list recursively; any other element as
+/// the text of its box, a static string with its representation.
+fn format_element(
+    ctx: &mut AzroThread,
+    element: heap::Element,
+    active: &mut Vec<u64>,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if depth > MAX_FORMAT_DEPTH {
+        out.extend_from_slice(b"<...>");
+        return Ok(());
+    }
+    if element.reference.bits() != 0 {
+        return match element.meta as u8 {
+            kind::STR => heap::with_string_reference(ctx, element.reference, |bytes| {
+                write_repr_string(bytes, out)
+            })
+            .map_err(|error| error.text()),
+            kind::LIST => heap::with_list_reference(ctx, element.reference, |ctx, nested| {
+                format_list(ctx, nested, active, depth, out)
+            })
+            .map_err(|error| error.text())
+            .and_then(|formatted| formatted),
+            other => Err(format!("an element of kind {other} carries a handle")),
+        };
+    }
+    let box_ = AzroValue {
+        meta: element.meta,
+        payload: element.payload,
+    };
+    if box_.kind() == kind::STR_STATIC {
+        let len = (box_.meta >> 8) as usize;
+        // SAFETY: the bytes of a static string live in the executable's
+        // static storage for the whole process (3.2) and are borrowed here.
+        let bytes = unsafe { std::slice::from_raw_parts(box_.payload as *const u8, len) };
+        write_repr_string(bytes, out);
+        return Ok(());
+    }
+    out.extend_from_slice(&format_box(&box_)?);
+    Ok(())
+}
+
+/// Writes a string as the retired interpreter wrote it inside a container:
+/// between single quotes, with `\`, `'`, the line and tabulation breaks and
+/// the zero byte escaped, and every other control character as `\u{..}`.
+fn write_repr_string(bytes: &[u8], out: &mut Vec<u8>) {
+    out.push(b'\'');
+    for character in String::from_utf8_lossy(bytes).chars() {
+        match character {
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\'' => out.extend_from_slice(b"\\'"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            '\0' => out.extend_from_slice(b"\\0"),
+            character if character.is_control() => {
+                out.extend_from_slice(format!("\\u{{{:x}}}", u32::from(character)).as_bytes());
+            }
+            character => {
+                let mut buffer = [0u8; 4];
+                out.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    out.push(b'\'');
 }
 
 /// R4: `azro_status_t azro_io_write(azro_thread_t* ctx, const uint8_t* data, uint64_t len)`.
@@ -934,6 +1112,481 @@ pub unsafe extern "C" fn azro_rt_release_handle(ctx: *mut AzroThread, handle: u6
         // SAFETY: `ctx` is a live thread state of this runtime.
         match heap::release(unsafe { &mut *ctx }, handle) {
             Ok(()) => err::OK,
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// The name of a kind of box in the texts of the runtime: the type of the
+/// value in lower case, as the annotation check of the ABI writes it. A kind
+/// the runtime lays out under another number is named by that number.
+fn kind_name(kind: u8) -> &'static str {
+    match kind {
+        kind::INT => "int",
+        kind::FLOAT => "float",
+        kind::BOOL => "bool",
+        kind::STR_STATIC | kind::STR => "str",
+        kind::NONE => "none",
+        kind::LIST => "list",
+        kind::DICT => "dict",
+        8 => "tuple",
+        kind::FUNCTION => "function",
+        kind::NATIVE_FUNCTION => "builtin_function",
+        11 => "class",
+        12 => "instance",
+        kind::REF => "ref",
+        kind::INVALID => "invalid",
+        other => match other {
+            24 | 25 => "an internal kind of the heap",
+            _ => "a kind the runtime does not name",
+        },
+    }
+}
+
+/// The names of the kinds `kinds` accepts, bit `k` being set for the kind
+/// `k`, in ascending order joined by `or`: the `<types>` of the text of R16.
+fn accepted_kinds(kinds: u32) -> String {
+    (0..u32::BITS)
+        .filter(|k| kinds & (1u32 << k) != 0)
+        .map(|k| kind_name(k as u8))
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
+/// R16: `azro_status_t azro_err_type_check(azro_thread_t* ctx, const azro_value_t* v, uint32_t kinds)`.
+///
+/// The annotation check. Bit number `k` of `kinds` is set for each kind of
+/// box the annotation accepts. When the kind byte of `*v` is one of them the
+/// service returns `AZ_OK` and leaves the thread state unchanged; otherwise
+/// it stores the code 8 with the detail `expected <types>, got <type>`,
+/// where `<types>` names the accepted kinds in ascending order joined by
+/// `or` and `<type>` names the kind of the box, and returns the code. The
+/// text is that of the conversion errors of the retired interpreter
+/// (`expected int, got float`). The all-zero box `AZVK_INVALID` is
+/// `AZ_ERR_INTERNAL`. The service allocates nothing and never collects
+/// (M3); `v` is borrowed for the call. The lowering of the list (AZ-0099,
+/// slice 4b) calls it before R25 and R26 for an index whose type it cannot
+/// prove an `int` (D-C6): the index of the corpus case `list_index_type_error`
+/// fails here with the recorded text, never inside the list services.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `v` points to a box
+/// borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_type_check(
+    ctx: *mut AzroThread,
+    v: *const AzroValue,
+    kinds: u32,
+) -> i32 {
+    guarded(ctx, "azro_err_type_check", || {
+        // SAFETY: `v` points to a box borrowed for the call.
+        let Some(value) = (unsafe { v.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_type_check received no box")),
+            );
+        };
+        let kind = value.kind();
+        if kind == kind::INVALID {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_err_type_check received an invalid box of kind 0"
+                )),
+            );
+        }
+        // A kind of number 32 or above cannot be accepted by a 32-bit mask.
+        if u32::from(kind) < u32::BITS && kinds & (1u32 << kind) != 0 {
+            return err::OK;
+        }
+        set_error(
+            ctx,
+            err::TYPE,
+            RuntimeError::TypeError {
+                msg: format!(
+                    "expected {}, got {}",
+                    accepted_kinds(kinds),
+                    kind_name(kind)
+                ),
+            }
+            .to_string(),
+        )
+    })
+}
+
+/// The list the box `list` names, for the services R24 to R27: a box of kind
+/// `AZVK_LIST` whose handle names a live list container. Any other box is an
+/// internal error (`service` names the caller in the detail); a handle that
+/// names no live slot, or the slot of an object of another kind, is refused
+/// by the heap with the error 7, or the error 14 on a target without a heap.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `list` points to a box
+/// borrowed for the call.
+unsafe fn list_box(
+    ctx: *mut AzroThread,
+    list: *const AzroValue,
+    service: &str,
+) -> Result<Rooted<heap::ManagedList>, i32> {
+    // SAFETY: `list` points to a box borrowed for the call.
+    let Some(value) = (unsafe { list.as_ref() }) else {
+        return Err(set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!("{service} received no list box")),
+        ));
+    };
+    if value.kind() != kind::LIST {
+        return Err(set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "{service} received an invalid box of kind {}",
+                value.kind()
+            )),
+        ));
+    }
+    // SAFETY: `ctx` is a live thread state of this runtime.
+    heap::list_of_handle(unsafe { &mut *ctx }, value.payload).map_err(|error| error.code())
+}
+
+/// The element at `index` of a list of `len` elements, as R25 and R26 read
+/// it: a negative index counts from the end (`-1` is the last element);
+/// `None` when the index names no element.
+fn element_index(index: i64, len: usize) -> Option<usize> {
+    let real = if index < 0 { index + len as i64 } else { index };
+    (real >= 0 && real < len as i64).then_some(real as usize)
+}
+
+/// Stores the code 17 with the text of the retired interpreter, for the index
+/// `index` written and a list of `len` elements.
+fn index_error(ctx: *mut AzroThread, index: i64, len: usize) -> i32 {
+    set_error(
+        ctx,
+        err::INDEX,
+        heap::HeapError::Index { index, len }.text(),
+    )
+}
+
+/// R23: `azro_status_t azro_list_new(azro_thread_t* ctx, uint64_t count, const azro_value_t* elements, azro_value_t* out)`.
+///
+/// Builds a list of the `count` element boxes at `elements`, on the managed
+/// heap, and roots its container in a new handle slot of the calling thread;
+/// on `AZ_OK` it writes to `*out` the box of kind `AZVK_LIST` (6) whose
+/// `payload` is that handle, with nothing above the kind byte (the box
+/// carries no length). Each element is a box: of a kind that carries no
+/// handle it is stored as its two words; of kind `AZVK_STR`, `AZVK_LIST` or
+/// `AZVK_DICT` its handle is resolved to the reference of its object, which
+/// the list keeps alive from then on. Every element is validated before
+/// anything is allocated (A9): the all-zero box, a reserved kind, a handle
+/// that names no live slot or the slot of an object of another kind are
+/// `AZ_ERR_INTERNAL` and root nothing. A count above 1,000,000 is
+/// `AZ_ERR_SIZE_LIMIT` (13), tested before anything is allocated. The
+/// service may collect: the allocation of the container and of the storage,
+/// and a growth, run every collection MMTk can before they answer the error
+/// 15 (`AZ_ERR_OUT_OF_MEMORY`), and each element is resolved again right
+/// before its store, since a pause moves the object its handle names (M1,
+/// M2). On a failure nothing is written to `out` and no handle stays
+/// registered (A4); on a target without a managed heap the service raises
+/// the error 14. The handle of the container belongs to the frame that
+/// called, which releases it through R19 on every exit (the rule of the
+/// handle).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `elements` points to
+/// `count` boxes borrowed for the call; `out` is a caller-owned 16-byte slot,
+/// written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_list_new(
+    ctx: *mut AzroThread,
+    count: u64,
+    elements: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_list_new", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        // 13 before anything is allocated (D-C12).
+        if count as usize > heap::COLLECTION_LIMIT {
+            return set_error(
+                ctx,
+                err::SIZE_LIMIT,
+                heap::HeapError::SizeLimit {
+                    limit: heap::COLLECTION_LIMIT,
+                }
+                .text(),
+            );
+        }
+        if count > 0 && elements.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_list_new received a null element array")),
+            );
+        }
+        // SAFETY: `elements` points to `count` boxes borrowed for the call;
+        // a null pointer with no element is the empty slice.
+        let boxes = unsafe {
+            if count == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(elements, count as usize)
+            }
+        };
+        // A9: every element is validated before the first allocation.
+        for value in boxes {
+            if let Err(error) = heap::element_of_box(thread, value) {
+                return error.code();
+            }
+        }
+        let list = match heap::new_list(thread, (count as usize).max(heap::FIRST_LIST_CAPACITY)) {
+            Ok(list) => list,
+            Err(error) => return error.code(),
+        };
+        for value in boxes {
+            // The allocation above and the growths below may have run a
+            // pause that moved the objects the handles name: each element is
+            // resolved again right before its store (M1, M2).
+            let appended = heap::element_of_box(thread, value)
+                .and_then(|element| heap::list_append(thread, &list, element));
+            if let Err(error) = appended {
+                // A4: nothing stays rooted for a list that was not built.
+                let _ = list.remove(thread);
+                return error.code();
+            }
+        }
+        // SAFETY: `out` is the caller's 16-byte slot.
+        unsafe {
+            *out = AzroValue {
+                meta: u64::from(kind::LIST),
+                payload: list.handle().bits(),
+            }
+        };
+        err::OK
+    })
+}
+
+/// R24: `azro_status_t azro_list_len(azro_thread_t* ctx, const azro_value_t* list, uint64_t* out)`.
+///
+/// Writes the number of elements of the list to `*out` on `AZ_OK`: the count
+/// in the header word of the container, read through its handle. The service
+/// allocates nothing and never collects (M3). A box of another kind, the
+/// all-zero box and a handle that names no live list are
+/// `AZ_ERR_INTERNAL`; on a target without a managed heap the service raises
+/// the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `list` points to a box
+/// borrowed for the call; `out` is a caller-owned 8-byte slot, written only
+/// on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_list_len(
+    ctx: *mut AzroThread,
+    list: *const AzroValue,
+    out: *mut u64,
+) -> i32 {
+    guarded(ctx, "azro_list_len", || {
+        // SAFETY: `ctx` is live and `list` points to a box, per the contract.
+        let list = match unsafe { list_box(ctx, list, "azro_list_len") } {
+            Ok(list) => list,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_list_len received a null out pointer")),
+            );
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        match heap::list_len(unsafe { &mut *ctx }, &list) {
+            Ok(len) => {
+                // SAFETY: `out` is the caller's 8-byte slot.
+                unsafe { *out = len as u64 };
+                err::OK
+            }
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R25: `azro_status_t azro_list_get(azro_thread_t* ctx, const azro_value_t* list, int64_t index, azro_value_t* out)`.
+///
+/// Writes the box of the element at `index` to `*out` on `AZ_OK`. A negative
+/// index counts from the end (`-1` is the last element). An index that names
+/// no element is `AZ_ERR_INDEX` (17), with the text of the retired
+/// interpreter: the index as written and the length of the list. The type
+/// of the index is not its error: the lowering calls R16 first for an index
+/// it cannot prove an `int` (D-C6). An element of a kind that carries a
+/// handle (`AZVK_STR`, `AZVK_LIST`, `AZVK_DICT`) comes back as a box whose
+/// handle is a **new** root slot of the calling thread, naming the object of
+/// the element, so that the box stays valid after the call (the reference
+/// the heap holds is valid only until the next collection-capable call, M2);
+/// a managed string also carries its byte length above its kind byte, read
+/// from its object. An element of any other kind comes back as its two
+/// words, with no handle. The service allocates nothing on the managed heap
+/// and never collects (M3); a reference element takes a root slot, which is
+/// host memory. A box of another kind, the all-zero box and a handle that
+/// names no live list are `AZ_ERR_INTERNAL`; on a target without a managed
+/// heap the service raises the error 14. The handle a read creates belongs
+/// to the frame that called, which releases it through R19 on every exit
+/// (the rule of the handle).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `list` points to a box
+/// borrowed for the call; `out` is a caller-owned 16-byte slot, written only
+/// on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_list_get(
+    ctx: *mut AzroThread,
+    list: *const AzroValue,
+    index: i64,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_list_get", || {
+        // SAFETY: `ctx` is live and `list` points to a box, per the contract.
+        let list = match unsafe { list_box(ctx, list, "azro_list_get") } {
+            Ok(list) => list,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_list_get received a null out pointer")),
+            );
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        let len = match heap::list_len(thread, &list) {
+            Ok(len) => len,
+            Err(error) => return error.code(),
+        };
+        let Some(position) = element_index(index, len) else {
+            return index_error(ctx, index, len);
+        };
+        let read = heap::list_get(thread, &list, position)
+            .and_then(|element| heap::box_of_element(thread, element));
+        match read {
+            Ok(box_) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = box_ };
+                err::OK
+            }
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R26: `azro_status_t azro_list_set(azro_thread_t* ctx, const azro_value_t* list, int64_t index, const azro_value_t* value)`.
+///
+/// Stores the box `*value` as the element at `index` of the list, which
+/// replaces the element there: the heap resolves the handle of a value of a
+/// kind that carries one before the store, and runs the barrier of the
+/// collector on the reference word before it. A negative index counts from
+/// the end; an index that names no element is `AZ_ERR_INDEX` (17) and
+/// changes nothing (an index is not a size: the list does not grow). The
+/// value is any box R23 admits as an element; another is `AZ_ERR_INTERNAL`,
+/// as are a box of another kind for the list, the all-zero box and a handle
+/// that names no live list. The service allocates nothing and never collects
+/// (M3). On a target without a managed heap the service raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `list` and `value` point to
+/// boxes borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_list_set(
+    ctx: *mut AzroThread,
+    list: *const AzroValue,
+    index: i64,
+    value: *const AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_list_set", || {
+        // SAFETY: `ctx` is live and `list` points to a box, per the contract.
+        let list = match unsafe { list_box(ctx, list, "azro_list_set") } {
+            Ok(list) => list,
+            Err(code) => return code,
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        let len = match heap::list_len(thread, &list) {
+            Ok(len) => len,
+            Err(error) => return error.code(),
+        };
+        let Some(position) = element_index(index, len) else {
+            return index_error(ctx, index, len);
+        };
+        // SAFETY: `value` points to a box borrowed for the call.
+        let Some(value) = (unsafe { value.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_list_set received no value box")),
+            );
+        };
+        // The handle of the value is resolved here, before the store.
+        let stored = heap::element_of_box(thread, value)
+            .and_then(|element| heap::list_set(thread, &list, position, element));
+        match stored {
+            Ok(()) => err::OK,
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R27: `azro_status_t azro_list_append(azro_thread_t* ctx, const azro_value_t* list, const azro_value_t* value)`.
+///
+/// Appends the box `*value` to the list as its last element. When the count
+/// equals the capacity the list grows first: a new storage object is
+/// allocated, which may run a collection; the old one is left to the
+/// collector. A count that would pass 1,000,000 is `AZ_ERR_SIZE_LIMIT` (13),
+/// tested before anything is allocated; a heap that cannot hold the growth
+/// is `AZ_ERR_OUT_OF_MEMORY` (15), after every collection MMTk could run,
+/// with the list unchanged. The value is any box R23 admits as an element;
+/// another is `AZ_ERR_INTERNAL`, as are a box of another kind for the list,
+/// the all-zero box and a handle that names no live list. The service may
+/// allocate and may collect (M3): the container is read again through its
+/// handle after the allocation (M2). On a target without a managed heap the
+/// service raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `list` and `value` point to
+/// boxes borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_list_append(
+    ctx: *mut AzroThread,
+    list: *const AzroValue,
+    value: *const AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_list_append", || {
+        // SAFETY: `ctx` is live and `list` points to a box, per the contract.
+        let list = match unsafe { list_box(ctx, list, "azro_list_append") } {
+            Ok(list) => list,
+            Err(code) => return code,
+        };
+        // SAFETY: `value` points to a box borrowed for the call.
+        let Some(value) = (unsafe { value.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_list_append received no value box")),
+            );
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        let appended = heap::element_of_box(thread, value)
+            .and_then(|element| heap::list_append(thread, &list, element));
+        match appended {
+            Ok(_) => err::OK,
             Err(error) => error.code(),
         }
     })
@@ -1808,5 +2461,165 @@ mod tests {
             assert_eq!(azro_str_cmp(&mut *ctx, &text, &text), 0);
             assert_eq!(ctx.pending_error, err::INTERNAL);
         }
+    }
+
+    /// The bits of `kinds` for the kinds listed: bit `k` for the kind `k`.
+    fn abi_kinds(kinds: &[u8]) -> u32 {
+        kinds.iter().fold(0, |bits, kind| bits | (1u32 << kind))
+    }
+
+    /// R16 accepts the kinds whose bits are set and leaves the thread state
+    /// alone; a box of another kind records the code 8 with the accepted
+    /// kinds in ascending order joined by `or`, and the kind of the box; the
+    /// text of the index of a list is that of the recorded case
+    /// `list_index_type_error` (decision (186) of the Director).
+    #[test]
+    fn annotation_check_accepts_its_kinds_and_names_the_others() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let int = boxed(kind::INT, 0, 1);
+        let float = boxed(kind::FLOAT, 0, 1.0f64.to_bits());
+        let text = b"abc";
+        let string = boxed(kind::STR_STATIC, text.len() as u64, text.as_ptr() as u64);
+        let boolean = boxed(kind::BOOL, 0, 1);
+        let invalid = boxed(kind::INVALID, 0, 0);
+        // SAFETY: `ctx` is live and owned by this test; the boxes are local
+        // and the bytes of `text` outlive the calls.
+        unsafe {
+            assert_eq!(
+                azro_err_type_check(ctx, &int, abi_kinds(&[kind::INT])),
+                err::OK
+            );
+            assert_eq!(ctx.pending_error, 0);
+            assert_eq!(
+                azro_err_type_check(ctx, &float, abi_kinds(&[kind::INT])),
+                err::TYPE
+            );
+            assert_eq!(ctx.pending_error, 8);
+            assert_eq!(ctx.text, "type error: expected int, got float");
+            assert_eq!(
+                azro_err_type_check(ctx, &float, abi_kinds(&[kind::NONE, kind::INT, kind::STR])),
+                err::TYPE
+            );
+            assert_eq!(
+                ctx.text,
+                "type error: expected int or none or str, got float"
+            );
+            assert_eq!(
+                azro_err_type_check(ctx, &string, abi_kinds(&[kind::STR_STATIC])),
+                err::OK
+            );
+            assert_eq!(
+                azro_err_type_check(ctx, &string, abi_kinds(&[kind::INT])),
+                err::TYPE
+            );
+            assert_eq!(ctx.text, "type error: expected int, got str");
+            // A `bool` is not an `int` for the check (F4: the retired
+            // interpreter accepted `true` as 1; the compiled program refuses).
+            assert_eq!(
+                azro_err_type_check(ctx, &boolean, abi_kinds(&[kind::INT])),
+                err::TYPE
+            );
+            assert_eq!(ctx.text, "type error: expected int, got bool");
+            // The all-zero box and a missing box are internal errors.
+            assert_eq!(
+                azro_err_type_check(ctx, &invalid, abi_kinds(&[kind::INT])),
+                err::INTERNAL
+            );
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_err_type_check received an invalid box of kind 0"
+            );
+            assert_eq!(
+                azro_err_type_check(ctx, std::ptr::null(), abi_kinds(&[kind::INT])),
+                err::INTERNAL
+            );
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_err_type_check received no box"
+            );
+        }
+        assert_eq!(accepted_kinds(abi_kinds(&[kind::INT])), "int");
+        assert_eq!(
+            accepted_kinds(abi_kinds(&[kind::INT, kind::NONE])),
+            "int or none"
+        );
+        assert_eq!(
+            accepted_kinds(abi_kinds(&[kind::NONE, kind::INT])),
+            "int or none"
+        );
+        assert_eq!(accepted_kinds(0), "");
+        assert_eq!(kind_name(kind::LIST), "list");
+        assert_eq!(kind_name(kind::NATIVE_FUNCTION), "builtin_function");
+        assert_eq!(kind_name(99), "a kind the runtime does not name");
+    }
+
+    /// The list services refuse, with the code 7 and before any allocation,
+    /// a box of another kind, the all-zero box and a handle that names no
+    /// live slot; nothing is written to the slot of a result. The thread
+    /// needs no heap for these refusals: the handle is read in the root
+    /// structure alone. The index of an element follows the retired
+    /// interpreter: a negative index counts from the end.
+    #[test]
+    fn list_services_refuse_a_box_that_is_no_live_list() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let int = boxed(kind::INT, 0, 1);
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        let mut length = 5u64;
+        // SAFETY: `ctx` is live and owned by this test; the boxes are local.
+        unsafe {
+            for other in [
+                boxed(kind::INVALID, 0, 0),
+                int,
+                boxed(kind::STR, 3, 8),
+                boxed(kind::DICT, 0, 8),
+                boxed(kind::LIST, 0, heap::NO_HANDLE),
+                boxed(kind::LIST, 0, 8),
+            ] {
+                assert_eq!(
+                    azro_list_len(ctx, &other, &mut length),
+                    err::INTERNAL,
+                    "the box of kind {}",
+                    other.kind()
+                );
+                assert_eq!(length, 5, "written only on AZ_OK");
+                assert_eq!(azro_list_get(ctx, &other, 0, &mut out), err::INTERNAL);
+                assert_eq!(azro_list_set(ctx, &other, 0, &int), err::INTERNAL);
+                assert_eq!(azro_list_append(ctx, &other, &int), err::INTERNAL);
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+                assert!(ctx.text.starts_with("internal error: "), "{}", ctx.text);
+            }
+            assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
+        }
+        assert_eq!(element_index(0, 3), Some(0));
+        assert_eq!(element_index(-1, 3), Some(2));
+        assert_eq!(element_index(-3, 3), Some(0));
+        assert_eq!(element_index(-4, 3), None);
+        assert_eq!(element_index(3, 3), None);
+        assert_eq!(element_index(0, 0), None);
+        assert_eq!(element_index(i64::MIN, 3), None);
+    }
+
+    /// The representation of a string inside a list: single quotes, the
+    /// escapes of the retired interpreter, and a non-ASCII character as it
+    /// is.
+    #[test]
+    fn a_string_inside_a_list_is_written_with_single_quotes_and_escapes() {
+        let mut out = Vec::new();
+        write_repr_string(b"plain", &mut out);
+        assert_eq!(out, b"'plain'");
+        out.clear();
+        write_repr_string(b"a'b\\c\n\r\t\0\x1b", &mut out);
+        assert_eq!(out, b"'a\\'b\\\\c\\n\\r\\t\\0\\u{1b}'");
+        out.clear();
+        write_repr_string("h\u{e9}llo".as_bytes(), &mut out);
+        assert_eq!(out, "'h\u{e9}llo'".as_bytes());
+        out.clear();
+        write_repr_string(b"", &mut out);
+        assert_eq!(out, b"''");
     }
 }

@@ -2046,6 +2046,482 @@ mod scenarios {
         assert_eq!(list.remove(&mut ctx), Status::Ok);
     }
 
+    // The services of a list (slice 4b): R23 to R27 and R3 on a list, each
+    // in a process of its own with a heap.
+
+    /// The box `AZVK_INT` of `value`, as generated code builds one.
+    fn int_box(value: i64) -> crate::AzroValue {
+        crate::AzroValue {
+            meta: u64::from(crate::kind::INT),
+            payload: value as u64,
+        }
+    }
+
+    /// The box `AZVK_NONE`, as generated code builds the null value.
+    fn none_box() -> crate::AzroValue {
+        crate::AzroValue {
+            meta: u64::from(crate::kind::NONE),
+            payload: 0,
+        }
+    }
+
+    /// The box `AZVK_BOOL` of `value`.
+    fn bool_box(value: bool) -> crate::AzroValue {
+        crate::AzroValue {
+            meta: u64::from(crate::kind::BOOL),
+            payload: u64::from(value),
+        }
+    }
+
+    /// The box `AZVK_LIST` whose payload is `handle`.
+    fn list_box(handle: u64) -> crate::AzroValue {
+        crate::AzroValue {
+            meta: u64::from(crate::kind::LIST),
+            payload: handle,
+        }
+    }
+
+    /// The box `AZVK_STR_STATIC` of `text`.
+    fn static_box_of(text: &[u8]) -> crate::AzroValue {
+        crate::AzroValue {
+            meta: u64::from(crate::kind::STR_STATIC) | ((text.len() as u64) << 8),
+            payload: text.as_ptr() as u64,
+        }
+    }
+
+    /// R23 on `boxes`: the status and the box it wrote (a sentinel when it
+    /// failed, which must still be there).
+    fn list_new(ctx: &mut AzroThread, boxes: &[crate::AzroValue]) -> (i32, crate::AzroValue) {
+        let mut out = crate::AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; `boxes` is live
+        // for the call and `out` is its own slot.
+        let status =
+            unsafe { crate::azro_list_new(ctx, boxes.len() as u64, boxes.as_ptr(), &mut out) };
+        (status, out)
+    }
+
+    /// R25 on the box `list` at `index`: the status and the box it wrote.
+    fn list_get(
+        ctx: &mut AzroThread,
+        list: &crate::AzroValue,
+        index: i64,
+    ) -> (i32, crate::AzroValue) {
+        let mut out = crate::AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { crate::azro_list_get(ctx, list, index, &mut out) };
+        (status, out)
+    }
+
+    /// R24 on the box `list`: the status and the length it wrote.
+    fn list_len(ctx: &mut AzroThread, list: &crate::AzroValue) -> (i32, u64) {
+        let mut length = 5;
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live.
+        let status = unsafe { crate::azro_list_len(ctx, list, &mut length) };
+        (status, length)
+    }
+
+    /// R26 on the box `list`: the status.
+    fn list_set(
+        ctx: &mut AzroThread,
+        list: &crate::AzroValue,
+        index: i64,
+        value: &crate::AzroValue,
+    ) -> i32 {
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        unsafe { crate::azro_list_set(ctx, list, index, value) }
+    }
+
+    /// R27 on the box `list`: the status.
+    fn list_append(ctx: &mut AzroThread, list: &crate::AzroValue, value: &crate::AzroValue) -> i32 {
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        unsafe { crate::azro_list_append(ctx, list, value) }
+    }
+
+    /// R19 on the handle `handle`: the status.
+    fn release(ctx: &mut AzroThread, handle: u64) -> i32 {
+        // SAFETY: `ctx` is live and owned by the scenario.
+        unsafe { crate::azro_rt_release_handle(ctx, handle) }
+    }
+
+    /// A managed string `left` followed by `right` through R18: its box
+    /// `AZVK_STR`, whose handle the caller releases.
+    fn built_string(ctx: &mut AzroThread, left: &[u8], right: &[u8]) -> crate::AzroValue {
+        let (status, value) = concat_boxes(ctx, &static_box(left), &static_box(right));
+        assert_eq!(status, err::OK);
+        value
+    }
+
+    /// The bytes of the box `value` of kind `AZVK_STR` through its handle.
+    fn string_bytes(ctx: &mut AzroThread, value: &crate::AzroValue) -> Vec<u8> {
+        assert_eq!(value.kind(), crate::kind::STR);
+        bytes_of_box(ctx, value)
+    }
+
+    /// R23 builds a list behind one handle, R24 reads its length, the empty
+    /// list has the length 0, and R19 releases each handle: the slots of the
+    /// thread return to their count of entry.
+    fn the_list_services_build_read_and_release() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1), int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(list.kind(), crate::kind::LIST);
+        assert_eq!(
+            list.meta,
+            u64::from(crate::kind::LIST),
+            "nothing above the kind byte"
+        );
+        assert_eq!(ctx.roots().live_slots(), 1, "the handle of the container");
+        assert_eq!(ctx.pending_error, 0);
+        assert_eq!(list_len(&mut ctx, &list), (err::OK, 3));
+        // An empty list: no element pointer is needed.
+        let (status, empty) = list_new(&mut ctx, &[]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_len(&mut ctx, &empty), (err::OK, 0));
+        assert_eq!(ctx.roots().live_slots(), 2);
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+        assert_eq!(release(&mut ctx, empty.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(ctx.pending_error, 0);
+    }
+
+    /// R23 refuses, before anything is allocated, a count over the limit of
+    /// the language (the error 13), a null element array with elements, and
+    /// an element that is not a box the heap stores: a reserved kind, the
+    /// all-zero box, a handle that names no live slot (A9); each leaves the
+    /// result untouched and roots nothing. A reference element is stored by
+    /// its reference: its own handle released, the object stays alive
+    /// through the list alone, and R25 hands it back under a new handle.
+    fn the_list_service_refuses_before_it_allocates() {
+        let mut ctx = bound(HEAP_BYTES);
+        let too_many = vec![int_box(1); heap::COLLECTION_LIMIT + 1];
+        let (status, out) = list_new(&mut ctx, &too_many);
+        assert_eq!(status, err::SIZE_LIMIT);
+        assert_eq!(ctx.text, "size limit exceeded: 1000000");
+        assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
+        drop(too_many);
+        let one = [int_box(1)];
+        let mut out = crate::AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; `out` is its own.
+        assert_eq!(
+            unsafe { crate::azro_list_new(&mut *ctx, 1, std::ptr::null(), &mut out) },
+            err::INTERNAL
+        );
+        assert_eq!((out.meta, out.payload), (7, 9));
+        for bad in [
+            crate::AzroValue {
+                meta: 200,
+                payload: 0,
+            },
+            crate::AzroValue {
+                meta: 0,
+                payload: 0,
+            },
+            list_box(8),
+            crate::AzroValue {
+                meta: u64::from(crate::kind::STR),
+                payload: 8,
+            },
+            crate::AzroValue {
+                meta: u64::from(crate::kind::REF),
+                payload: 8,
+            },
+        ] {
+            let before = ctx.roots().live_slots();
+            let (status, out) = list_new(&mut ctx, &[int_box(1), bad]);
+            assert_eq!(status, err::INTERNAL, "the box of kind {}", bad.kind());
+            assert_eq!(ctx.pending_error, err::INTERNAL);
+            assert_eq!((out.meta, out.payload), (7, 9));
+            assert_eq!(ctx.roots().live_slots(), before, "nothing stays rooted");
+        }
+        let (status, out) = list_new(&mut ctx, &[one[0], one[0]]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        // A managed string as an element: the handle R18 registered is
+        // released once the list holds the reference.
+        let string = built_string(&mut ctx, b"kept ", b"by the list");
+        let (status, strings) = list_new(&mut ctx, &[string, int_box(4)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(release(&mut ctx, string.payload), err::OK);
+        heap::collect(&mut ctx).expect("the pause");
+        assert_eq!(ctx.roots().live_slots(), 2);
+        let (status, read) = list_get(&mut ctx, &strings, 0);
+        assert_eq!(status, err::OK);
+        assert_eq!(read.kind(), crate::kind::STR);
+        assert_ne!(read.payload, string.payload, "a new handle for the read");
+        assert_eq!((read.meta >> 8) as usize, b"kept by the list".len());
+        assert_eq!(ctx.roots().live_slots(), 3, "the read registered one slot");
+        assert_eq!(string_bytes(&mut ctx, &read), b"kept by the list");
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 2);
+        assert_eq!(release(&mut ctx, out.payload), err::OK);
+        assert_eq!(release(&mut ctx, strings.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// Under the smallest heap a list whose storage does not fit is the
+    /// error 15 before any collection, and the creation roots nothing (A4).
+    fn a_list_too_large_for_the_heap_is_the_error_15() {
+        let mut ctx = bound(heap::MIN_HEAP_BYTES);
+        let elements = vec![int_box(0); 20_000];
+        let (status, out) = list_new(&mut ctx, &elements);
+        assert_eq!(status, err::OUT_OF_MEMORY);
+        assert_eq!(ctx.text, "memory error: out of memory");
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "a failed creation roots nothing"
+        );
+        assert_eq!((out.meta, out.payload), (7, 9));
+        // The heap serves a smaller list afterwards.
+        let (status, list) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+    }
+
+    /// R25 reads an element from the start and from the end, writes the box
+    /// of an immediate as its two words with no handle, and raises the error
+    /// 17 with the text of the retired interpreter for an index out of range
+    /// on either side, leaving the result untouched. A nested list comes
+    /// back as a box `AZVK_LIST` under a new handle that R24 reads.
+    fn the_list_service_reads_and_raises_the_error_17() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, inner) = list_new(&mut ctx, &[int_box(7), int_box(8)]);
+        assert_eq!(status, err::OK);
+        let (status, list) = list_new(&mut ctx, &[int_box(1), none_box(), bool_box(true), inner]);
+        assert_eq!(status, err::OK);
+        assert_eq!(ctx.roots().live_slots(), 2);
+        for (index, expected) in [(0, 1), (-4, 1), (1, i64::MIN), (2, 1)] {
+            let (status, read) = list_get(&mut ctx, &list, index);
+            assert_eq!(status, err::OK, "{}", ctx.text);
+            match expected {
+                1 if index == 2 => assert_eq!(read, bool_box(true)),
+                i64::MIN => assert_eq!(read, none_box()),
+                _ => assert_eq!(read, int_box(expected)),
+            }
+            assert_eq!(
+                ctx.roots().live_slots(),
+                2,
+                "an immediate registers no slot"
+            );
+        }
+        for index in [4, 5, -5, i64::MAX, i64::MIN] {
+            let (status, out) = list_get(&mut ctx, &list, index);
+            assert_eq!(status, err::INDEX);
+            assert_eq!(ctx.pending_error, err::INDEX);
+            assert_eq!(ctx.text, format!("index out of range: {index}, length 4"));
+            assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
+        }
+        // The nested list: a new handle for the read, then the length.
+        let (status, nested) = list_get(&mut ctx, &list, 3);
+        assert_eq!(status, err::OK);
+        assert_eq!(nested.kind(), crate::kind::LIST);
+        assert_ne!(nested.payload, inner.payload, "a new handle for the read");
+        assert_eq!(list_len(&mut ctx, &nested), (err::OK, 2));
+        assert_eq!(ctx.roots().live_slots(), 3);
+        let (status, read) = list_get(&mut ctx, &nested, 1);
+        assert_eq!((status, read), (err::OK, int_box(8)));
+        assert_eq!(release(&mut ctx, nested.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 2);
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+        assert_eq!(release(&mut ctx, inner.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// R26 writes an element from the start and from the end, raises the
+    /// error 17 for an index out of range with the list unchanged, refuses a
+    /// value that is not a box the heap stores (the error 7) with the list
+    /// unchanged, and stores a managed string by its reference: the handle
+    /// of the value released, the string stays readable through the list.
+    fn the_list_service_writes_and_raises_its_errors() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1), int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_set(&mut ctx, &list, 1, &int_box(20)), err::OK);
+        assert_eq!(list_get(&mut ctx, &list, 1).1, int_box(20));
+        assert_eq!(list_set(&mut ctx, &list, -1, &int_box(30)), err::OK);
+        assert_eq!(list_get(&mut ctx, &list, 2).1, int_box(30));
+        for index in [3, -4] {
+            assert_eq!(list_set(&mut ctx, &list, index, &int_box(9)), err::INDEX);
+            assert_eq!(ctx.text, format!("index out of range: {index}, length 3"));
+            assert_eq!(
+                list_get(&mut ctx, &list, if index == 3 { 2 } else { 0 })
+                    .1
+                    .payload,
+                { if index == 3 { 30 } else { 1 } },
+                "the list is unchanged"
+            );
+        }
+        for bad in [
+            crate::AzroValue {
+                meta: 200,
+                payload: 0,
+            },
+            crate::AzroValue {
+                meta: 0,
+                payload: 0,
+            },
+            crate::AzroValue {
+                meta: u64::from(crate::kind::STR),
+                payload: 8,
+            },
+        ] {
+            assert_eq!(list_set(&mut ctx, &list, 0, &bad), err::INTERNAL);
+            assert_eq!(list_get(&mut ctx, &list, 0).1, int_box(1), "unchanged");
+        }
+        // A managed string stored by its reference.
+        let string = built_string(&mut ctx, b"over", b"written");
+        assert_eq!(list_set(&mut ctx, &list, 0, &string), err::OK);
+        assert_eq!(release(&mut ctx, string.payload), err::OK);
+        heap::collect(&mut ctx).expect("the pause");
+        let (status, read) = list_get(&mut ctx, &list, 0);
+        assert_eq!(status, err::OK);
+        assert_ne!(read.payload, string.payload);
+        assert_eq!(string_bytes(&mut ctx, &read), b"overwritten");
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        // A successful service writes no error (6.1): the code of the
+        // last refusal stays pending, as for R22.
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+    }
+
+    /// R27 appends, grows through R23's first capacity, and on the smallest
+    /// heap a growth that does not fit is the error 15 with the list
+    /// unchanged and usable (the failing growth asks for more than the whole
+    /// heap, refused before any collection: a gradual fill would hang the
+    /// collector, RTMEM-18 F1). A value that is not a box the heap stores is
+    /// the error 7 and appends nothing.
+    fn the_list_service_appends_and_a_failed_growth_leaves_the_list() {
+        let mut ctx = bound(heap::MIN_HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_append(&mut ctx, &list, &int_box(3)), err::OK);
+        assert_eq!(list_len(&mut ctx, &list), (err::OK, 3));
+        assert_eq!(
+            list_append(
+                &mut ctx,
+                &list,
+                &crate::AzroValue {
+                    meta: 0,
+                    payload: 0
+                }
+            ),
+            err::INTERNAL
+        );
+        assert_eq!(list_len(&mut ctx, &list), (err::OK, 3), "nothing appended");
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+        // A list at the full capacity of its storage: the next append grows.
+        let elements = vec![int_box(0); 8_000];
+        let (status, full) = list_new(&mut ctx, &elements);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        for _ in 0..3 {
+            assert_eq!(
+                list_append(&mut ctx, &full, &int_box(8_000)),
+                err::OUT_OF_MEMORY
+            );
+            assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
+            assert_eq!(list_len(&mut ctx, &full), (err::OK, 8_000));
+            assert_eq!(ctx.roots().live_slots(), 1);
+        }
+        for index in [0, 7_999] {
+            assert_eq!(list_get(&mut ctx, &full, index).1, int_box(0));
+        }
+        assert_eq!(release(&mut ctx, full.payload), err::OK);
+    }
+
+    /// R27 raises the error 13 when the count would pass the limit of the
+    /// language, tested before anything is allocated: a list filled to
+    /// 1,000,000 elements on a heap that holds it, then one append too many.
+    fn the_list_service_raises_the_error_13_at_the_limit() {
+        let mut ctx = bound(64 * 1024 * 1024);
+        let (status, list) = list_new(&mut ctx, &[]);
+        assert_eq!(status, err::OK);
+        let value = int_box(1);
+        for _ in 0..heap::COLLECTION_LIMIT {
+            assert_eq!(list_append(&mut ctx, &list, &value), err::OK);
+        }
+        assert_eq!(list_len(&mut ctx, &list), (err::OK, 1_000_000));
+        assert_eq!(list_append(&mut ctx, &list, &value), err::SIZE_LIMIT);
+        assert_eq!(ctx.text, "size limit exceeded: 1000000");
+        assert_eq!(list_len(&mut ctx, &list), (err::OK, 1_000_000));
+        assert_eq!(list_get(&mut ctx, &list, 999_999).1, int_box(1));
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+    }
+
+    /// R3 on a list formats it as the retired interpreter did: the brackets
+    /// and the commas, the immediates as `print` writes them, a static
+    /// string and a managed one in single quotes, a nested list, a list
+    /// that contains itself as `[...]`, and a cycle of two lists.
+    fn the_print_service_formats_a_list_like_the_interpreter() {
+        let mut ctx = bound(HEAP_BYTES);
+        let text = b"a'b";
+        let managed = built_string(&mut ctx, b"over", b"\twritten");
+        let (status, inner) = list_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK);
+        let mixed = [
+            int_box(1),
+            static_box_of(text),
+            bool_box(true),
+            none_box(),
+            managed,
+            inner,
+        ];
+        let (status, list) = list_new(&mut ctx, &mixed);
+        assert_eq!(status, err::OK);
+        assert_eq!(release(&mut ctx, managed.payload), err::OK);
+        assert_eq!(release(&mut ctx, inner.payload), err::OK);
+        let formatted = |ctx: &mut AzroThread, list: &crate::AzroValue| {
+            crate::format_list_box(ctx, list).expect("the list formats")
+        };
+        assert_eq!(
+            formatted(&mut ctx, &list),
+            b"[1, 'a\\'b', true, null, 'over\\twritten', [1, 2]]".to_vec()
+        );
+        // A list that contains itself.
+        let (status, itself) = list_new(&mut ctx, &[int_box(0)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_append(&mut ctx, &itself, &itself), err::OK);
+        assert_eq!(formatted(&mut ctx, &itself), b"[0, [...]]".to_vec());
+        // A cycle of two lists.
+        let (status, other) = list_new(&mut ctx, &[]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_append(&mut ctx, &other, &itself), err::OK);
+        assert_eq!(list_append(&mut ctx, &itself, &other), err::OK);
+        assert_eq!(
+            formatted(&mut ctx, &itself),
+            b"[0, [...], [[...]]]".to_vec()
+        );
+        assert_eq!(formatted(&mut ctx, &other), b"[[0, [...], [...]]]".to_vec());
+        let (_, empty) = list_new(&mut ctx, &[]);
+        assert_eq!(formatted(&mut ctx, &empty), b"[]".to_vec());
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+        assert_eq!(release(&mut ctx, itself.payload), err::OK);
+        assert_eq!(release(&mut ctx, other.payload), err::OK);
+        assert_eq!(release(&mut ctx, empty.payload), err::OK);
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "a temporary root ends with the print"
+        );
+        // R3 writes the text and the line.
+        let (status, list) = list_new(&mut ctx, &[int_box(4)]);
+        assert_eq!(status, err::OK);
+        // SAFETY: `ctx` is live and owned by the scenario; the box is local.
+        assert_eq!(
+            unsafe { crate::azro_io_print_value(&mut *ctx, &list) },
+            err::OK
+        );
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+    }
+
     macro_rules! under_the_hook {
         ($($scenario:ident => $test:ident),* $(,)?) => {$(
             #[test]
@@ -2072,6 +2548,12 @@ mod scenarios {
         every_unused_reference_word_of_a_storage_reads_zero => the_unused_reference_words_are_zero_under_the_hook,
         an_overwritten_reference_element_is_reclaimed => an_overwritten_reference_is_reclaimed_under_the_hook,
         a_list_of_capacity_zero_grows_from_zero_to_one => a_list_of_capacity_zero_grows_under_the_hook,
+        the_list_services_build_read_and_release => the_list_services_build_read_and_release_under_the_hook,
+        the_list_service_refuses_before_it_allocates => the_list_service_refuses_before_it_allocates_under_the_hook,
+        the_list_service_reads_and_raises_the_error_17 => the_list_service_reads_and_raises_17_under_the_hook,
+        the_list_service_writes_and_raises_its_errors => the_list_service_writes_and_raises_its_errors_under_the_hook,
+        the_list_service_appends_and_a_failed_growth_leaves_the_list => the_append_service_fails_under_the_hook_on_the_smallest_heap,
+        the_print_service_formats_a_list_like_the_interpreter => the_print_service_formats_a_list_under_the_hook,
     }
     without_the_hook! {
         element_kept_by_a_storage_survives => storage_keeps_its_element,
@@ -2083,6 +2565,14 @@ mod scenarios {
         every_unused_reference_word_of_a_storage_reads_zero => the_unused_reference_words_are_zero,
         an_overwritten_reference_element_is_reclaimed => an_overwritten_reference_is_reclaimed,
         a_list_of_capacity_zero_grows_from_zero_to_one => a_list_of_capacity_zero_grows,
+        the_list_services_build_read_and_release => the_list_services_build_read_and_release_without_the_hook,
+        the_list_service_refuses_before_it_allocates => the_list_service_refuses_before_it_allocates_without_the_hook,
+        a_list_too_large_for_the_heap_is_the_error_15 => a_list_too_large_for_the_heap_is_the_error_15_without_the_hook,
+        the_list_service_reads_and_raises_the_error_17 => the_list_service_reads_and_raises_17_without_the_hook,
+        the_list_service_writes_and_raises_its_errors => the_list_service_writes_and_raises_its_errors_without_the_hook,
+        the_list_service_appends_and_a_failed_growth_leaves_the_list => the_append_service_leaves_the_list_without_the_hook,
+        the_list_service_raises_the_error_13_at_the_limit => the_list_service_raises_the_error_13_without_the_hook,
+        the_print_service_formats_a_list_like_the_interpreter => the_print_service_formats_a_list_without_the_hook,
     }
 }
 
@@ -2198,4 +2688,69 @@ fn heap_fails_closed_on_an_unsupported_target() {
         );
     }
     assert_eq!(ctx.pending_error, err::INTERNAL);
+
+    // The services of a list (AZ-0099, slice 4b) raise the error 14 there
+    // and write nothing: R23 on an empty element array, R24 to R27 on a box
+    // of kind `AZVK_LIST`; the entries they reach refuse the same way. R3
+    // cannot read a list, and R16 needs no heap: it answers as on any target.
+    let list = crate::AzroValue {
+        meta: u64::from(crate::kind::LIST),
+        payload: 8,
+    };
+    let int = crate::AzroValue {
+        meta: u64::from(crate::kind::INT),
+        payload: 1,
+    };
+    let mut out = crate::AzroValue {
+        meta: 7,
+        payload: 9,
+    };
+    let mut length = 5u64;
+    for refusal in [
+        super::list_of_handle(&mut ctx, 8).map(|_| ()),
+        super::element_of_box(&mut ctx, &int),
+        super::box_of_element(&mut ctx, super::Element::immediate(1, 1)),
+        super::with_list_reference(&mut ctx, ManagedRef::from_bits(8), |_, _| ()),
+        super::with_string_reference(&mut ctx, ManagedRef::from_bits(8), |_| ()),
+    ] {
+        assert_eq!(refusal, Err(HeapError::UnsupportedTarget));
+    }
+    // SAFETY: `ctx` is live and owned by this test; the boxes are local and
+    // `out` and `length` are its own slots.
+    unsafe {
+        assert_eq!(
+            crate::azro_list_new(&mut ctx, 0, std::ptr::null(), &mut out),
+            err::UNSUPPORTED
+        );
+        assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
+        assert_eq!(
+            crate::azro_list_len(&mut ctx, &list, &mut length),
+            err::UNSUPPORTED
+        );
+        assert_eq!(length, 5, "written only on AZ_OK");
+        assert_eq!(
+            crate::azro_list_get(&mut ctx, &list, 0, &mut out),
+            err::UNSUPPORTED
+        );
+        assert_eq!((out.meta, out.payload), (7, 9));
+        assert_eq!(
+            crate::azro_list_set(&mut ctx, &list, 0, &int),
+            err::UNSUPPORTED
+        );
+        assert_eq!(
+            crate::azro_list_append(&mut ctx, &list, &int),
+            err::UNSUPPORTED
+        );
+        assert_eq!(ctx.pending_error, err::UNSUPPORTED);
+        assert_eq!(crate::azro_io_print_value(&mut ctx, &list), err::INTERNAL);
+        assert_eq!(
+            crate::azro_err_type_check(&mut ctx, &int, 1 << crate::kind::INT),
+            err::OK
+        );
+        assert_eq!(
+            crate::azro_err_type_check(&mut ctx, &list, 1 << crate::kind::INT),
+            err::TYPE
+        );
+        assert_eq!(ctx.text, "type error: expected int, got list");
+    }
 }
