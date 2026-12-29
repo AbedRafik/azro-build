@@ -476,8 +476,12 @@ pub unsafe extern "C" fn azro_rt_init(abi_version: i32) -> *mut AzroThread {
     // knows a mutator thread by the address of its state, which must not
     // move until R2.
     let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+    // On a target that has no collector the heap fails closed and the program
+    // runs without it: the entries that need a heap refuse, the lifecycle
+    // does not fail the start.
     if let Err(error) =
         heap::initialize(heap::DEFAULT_HEAP_BYTES).and_then(|()| heap::bind(&mut ctx))
+        && error != heap::HeapError::UnsupportedTarget
     {
         runtime_fatal(format_args!(
             "cannot start the managed heap: {}",
