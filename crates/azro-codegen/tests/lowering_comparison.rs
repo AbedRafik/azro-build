@@ -377,32 +377,34 @@ fn two_literals_compare_inline_through_memcmp_right_shorter() {
     // The guard of the two calls on the left length: the branch on the
     // equality of the lengths, folded to `false` on the constants 3 and 2,
     // enters the block of the bytes. Checked structurally, whatever the
-    // number of lines above a call: from each call on the left length, the
-    // lines up to the first terminator of the module are passed over (the
-    // label of the block and its comment, the blank lines, the instructions
-    // that build the pointers), and that terminator must be the guard.
+    // printer writes between the two: the block of each call on the left
+    // length is the nearest label above it (a line at the first column; the
+    // printer adds the comment `; preds = ...` after the colon), and a
+    // branch of the module must have that block among its targets.
     let guard = "br i1 false, label %str.bytes.";
     assert_eq!(count_text(text, guard), 2, "{text}");
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let terminator = |line: &str| {
-        ["br", "ret", "unreachable", "switch", "invoke"]
-            .iter()
-            .any(|keyword| {
-                line.strip_prefix(*keyword)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-            })
-    };
-    for (index, line) in lines.iter().enumerate() {
-        if !line.contains(memcmp(3).as_str()) {
+    fn label(line: &str) -> Option<&str> {
+        let at_first_column = !line.starts_with([' ', '\t', ';']);
+        (at_first_column && line.contains(':')).then(|| line.split(':').next().unwrap_or_default())
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    for index in 0..lines.len() {
+        if !lines[index].contains(memcmp(3).as_str()) {
             continue;
         }
-        let reached = lines[..index]
-            .iter()
-            .rev()
-            .find(|before| terminator(**before));
+        let Some(name) = (0..index).rev().find_map(|i| label(lines[i])) else {
+            panic!("the call on the left length is in no block:\n{text}");
+        };
+        let target = format!(", label %{name}");
+        let followed = format!("{target},");
+        let enters = |line: &&str| {
+            let line = line.trim_start();
+            line.starts_with("br i1 ")
+                && (line.contains(followed.as_str()) || line.ends_with(target.as_str()))
+        };
         assert!(
-            reached.is_some_and(|before| before.starts_with(guard)),
-            "the call on the left length sits in the block the branch on the equality of the lengths enters:\n{text}"
+            lines.iter().any(enters),
+            "the call on the left length sits in no block that a branch enters (block {name}):\n{text}"
         );
     }
     let _ = std::fs::remove_dir_all(&options.out_dir);
