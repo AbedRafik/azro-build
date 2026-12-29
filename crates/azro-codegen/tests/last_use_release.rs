@@ -1188,25 +1188,24 @@ fn run(body: &Body, analysis: &Analysis, inputs: &[i64], tag: &str) -> String {
     let dir = scratch(tag);
     let object = dir.join("program.o");
     let program = dir.join("program");
-    {
-        let _lock = lock();
-        Target::initialize_native(&InitializationConfig::default()).expect("the native target");
-        let triple = TargetMachine::get_default_triple();
-        let target = Target::from_triple(&triple).expect("the triple");
-        let machine = target
-            .create_target_machine(
-                &triple,
-                "generic",
-                "",
-                OptimizationLevel::None,
-                RelocMode::PIC,
-                CodeModel::Default,
-            )
-            .expect("the target machine");
-        machine
-            .write_to_file(&lowering.module, FileType::Object, &object)
-            .unwrap_or_else(|message| panic!("{tag}: cannot write the object: {message}"));
-    }
+    // The test that calls this holds the lock: the mutex is not re-entrant,
+    // so nothing below takes it a second time.
+    Target::initialize_native(&InitializationConfig::default()).expect("the native target");
+    let triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&triple).expect("the triple");
+    let machine = target
+        .create_target_machine(
+            &triple,
+            "generic",
+            "",
+            OptimizationLevel::None,
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .expect("the target machine");
+    machine
+        .write_to_file(&lowering.module, FileType::Object, &object)
+        .unwrap_or_else(|message| panic!("{tag}: cannot write the object: {message}"));
     let compiler = azro_codegen::link::c_compiler();
     let linked = Command::new(&compiler)
         .arg(&object)
