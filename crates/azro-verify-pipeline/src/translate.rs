@@ -617,7 +617,11 @@ fn translate_in(
     let locals = builder.locals();
     // What an explicit function publishes is taken before the builder ends
     // (A1 and A2).
-    let statements = std::mem::take(&mut builder.statements);
+    let mut statements = std::mem::take(&mut builder.statements);
+    // A7: the headers of the conditionals are statements too, the outer
+    // statement before the header it holds.
+    statements.append(&mut builder.headers);
+    statements.sort_by_key(|statement| (statement.start, std::cmp::Reverse(statement.end)));
     let owners = std::mem::take(&mut builder.owners);
     let mut function = builder.finish(def, params);
     function.result = function_result(def, &returned, returned_none, falls_off);
@@ -650,6 +654,7 @@ fn translate_in(
             analysis,
             statements,
             end,
+            end_position,
             owners,
         })
     } else {
@@ -1279,6 +1284,10 @@ struct Builder<'a> {
     references: HashSet<String>,
     /// The statements of an explicit function with their two points (A1).
     statements: Vec<crate::StatementPoint>,
+    /// The headers of the conditionals of an explicit function (A7): a
+    /// statement of its own whose `after` is the entry of the terminator of
+    /// the block of its condition, published with the statements.
+    headers: Vec<crate::StatementPoint>,
     /// The entry of the terminator of the block the last `terminate` closed:
     /// the `after` point of a statement that ends the flow.
     last_exit: Option<crate::IrPoint>,
@@ -1338,8 +1347,29 @@ impl<'a> Builder<'a> {
             owners: Vec::new(),
             references: HashSet::new(),
             statements: Vec::new(),
+            headers: Vec::new(),
             last_exit: None,
         }
+    }
+
+    /// A7: the header of a conditional of an explicit function, published as
+    /// a statement of its own. Its span is the condition; a position inside
+    /// it resolves to the entry of the terminator of the block that holds
+    /// the condition, which is `after`, the point before the branch. The
+    /// analysis places a site that follows a last use in the header before
+    /// that branch (VERIFY-24, F1.1): resolved to the whole conditional, the
+    /// site was lowered after the merge, and a rebind of the owner in the
+    /// arms then read through the block released and released it twice.
+    fn header(&mut self, condition: &Expr, at: crate::IrPoint) {
+        if !self.explicit {
+            return;
+        }
+        self.headers.push(crate::StatementPoint {
+            start: self.lines.position(condition.span.start),
+            end: self.lines.position(condition.span.end),
+            at,
+            after: self.point(),
+        });
     }
 
     /// The point the next instruction of the open block has.
@@ -2139,9 +2169,11 @@ impl<'a> Builder<'a> {
     }
 
     /// Declares the owner local `name` (AZ-0145, A2): the local has one frame
-    /// slot and one layout, whose element type is `element` when the source
-    /// wrote it, and is fixed by the first allocation into it otherwise. In
-    /// the facts the local is an owner of pure memory, not initialized.
+    /// slot and one layout, whose element type is the one the source wrote
+    /// (`own o: float`) and `int` when the declaration writes none (`own o`):
+    /// a later allocation of another element type is refused by name, and the
+    /// refusal names the default. In the facts the local is an owner of pure
+    /// memory, not initialized.
     fn declare_owner(
         &mut self,
         name: &str,
@@ -2225,7 +2257,8 @@ impl<'a> Builder<'a> {
             let held = owner.element.clone();
             return Err(Outside::new(
                 &format!(
-                    "an explicit block of `{element}` into the owner `{name}`, which holds `{held}`: \
+                    "an explicit block of `{element}` into the owner `{name}`, which holds `{held}` \
+                     (the element type of its declaration, `int` when `own {name}` wrote none): \
                      one layout per owner (the release recomputes the layout from the type)"
                 ),
                 span,
@@ -2455,6 +2488,25 @@ impl<'a> Builder<'a> {
                 if !self.env.contains_key(name) && !self.executable() {
                     return Err(Outside::new(
                         &format!("an assignment to `{name}`, which is not a local of the function"),
+                        span,
+                    ));
+                }
+                // VERIFY-24, F4.2: an owner holds a block of the explicit
+                // domain alone; the allocation is the one assignment it takes
+                // (a move between owners is refused below, A4).
+                let moves_an_owner =
+                    matches!(&value.node, ExprKind::Name(source) if self.is_owner(source));
+                if self.explicit
+                    && self.is_owner(name)
+                    && !matches!(value.node, ExprKind::Alloc { .. })
+                    && !moves_an_owner
+                {
+                    return Err(Outside::new(
+                        &format!(
+                            "a value of another kind assigned to the owner `{name}`: \
+                             an owner holds a block of the explicit domain alone, allocated by \
+                             `own {name} = alloc T(v)` or `{name} = alloc T(v)`"
+                        ),
                         span,
                     ));
                 }
@@ -2701,7 +2753,9 @@ impl<'a> Builder<'a> {
         script: &mut Script,
         unless: bool,
     ) -> Result<(), Outside> {
+        let header_at = self.point();
         let cond = self.condition(condition, script)?;
+        self.header(condition, header_at);
         let at = self.lines.position(span.start);
         let loc = self.lines.loc(span.start);
         let cond_local = self.fresh_name(".cond");
@@ -2867,7 +2921,9 @@ impl<'a> Builder<'a> {
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
+        let header_at = self.point();
         let cond = self.condition(condition, script)?;
+        self.header(condition, header_at);
         let at = self.lines.position(span.start);
         let loc = self.lines.loc(span.start);
         let cond_local = self.fresh_name(".cond");

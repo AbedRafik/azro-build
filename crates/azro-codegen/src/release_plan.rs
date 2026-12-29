@@ -10,10 +10,15 @@
 //! body, and the correspondence between the positions of those tables and the
 //! points of the IR (A1). Every table of the analysis names a position; a
 //! position that falls inside a statement resolves to the `after` point of
-//! that statement, the smallest one that holds it; a position inside no
-//! statement is the end of the function and resolves to the point after its
-//! last statement. The assignment releases resolve to the `at` point of
-//! their statement, before its first instruction.
+//! that statement, the smallest one that holds it. The header of a
+//! conditional is a statement of its own (A7): its `after` point is the
+//! entry of the terminator of the block of its condition, where a site that
+//! follows a last use in the header is released, before the branch. A
+//! position inside no statement is an error of the compiler, except the end
+//! position of the function, which resolves to the point after its last
+//! statement. The assignment releases resolve to the `at` point of their
+//! statement, before its first instruction. A point in a block no edge
+//! reaches is refused.
 //!
 //! What the plan holds:
 //!
@@ -24,9 +29,11 @@
 //! | the cleanup of a `Return` exit ([`Cleanup`]) | `after` of the `return`, or the end of the function | before the return, at the terminator of that block |
 //! | the sets and clears of a drop flag ([`DropFlag`]) | `after` of the statement that sets or clears it | a store of the flag |
 //!
-//! A clear whose position is a site of its own leaf is dropped: the release
-//! of the site clears the flag (rule R5), and the lowering emits that clear
-//! once. At one point the lowering emits the sets first, so that a release
+//! A release clears every drop flag of its owner that the tables list at its
+//! position ([`ReleaseEntry::clears`]; TYPES-12, F6), and a clear whose
+//! position is a release of its owner is dropped from the flag stores: the
+//! lowering emits it with that release, once. At one point the lowering
+//! emits the sets first, so that a release
 //! under the flag reads the value of the path, then the releases of the
 //! sites, then the clears, then the assignment releases of the statement
 //! that starts there.
@@ -41,7 +48,7 @@
 //! place of the tables that is not an owner local of the function or that
 //! projects into one, and a cleanup of an exit the slice does not lower.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use azro_ir::{Function, Type, ValueId};
 use azro_ownership::{ExitKind, Position, ReleaseMode};
@@ -67,6 +74,13 @@ pub struct ReleaseEntry {
     /// Whether the owner holds a value on every path that reaches the point,
     /// or under its drop flag only.
     pub mode: ReleaseMode,
+    /// The drop flags of the owner the release clears, as the tables list
+    /// them: every flag of the owner whose `clear_at` holds the position of
+    /// the release, the flag of its leaf and the flags of its other leaves
+    /// (TYPES-12, F6: a site names a leaf, but the flag of the owner itself
+    /// is cleared too). The lowering clears them after the release; the
+    /// mode alone decides which flag guards it.
+    pub clears: Vec<usize>,
 }
 
 /// The releases of one release point, emitted at `point` before the
@@ -173,6 +187,16 @@ pub enum PlanError {
         position: String,
         point: String,
     },
+    /// A position of the tables falls inside no statement of the function
+    /// and is not its end position (A7).
+    NoStatement { function: String, position: String },
+    /// A point of the plan lies in a block no edge of the entry reaches: the
+    /// lowering would never emit it (A7).
+    UnreachableBlock {
+        function: String,
+        position: String,
+        point: String,
+    },
     /// The analysis names a place that is not an owner local of the function,
     /// or a part of one.
     NotAnOwner { function: String, place: String },
@@ -196,6 +220,18 @@ impl std::fmt::Display for PlanError {
                 f,
                 "{function}: the position {position} resolves to {point}, which is not a point of the Typed IR"
             ),
+            Self::NoStatement { function, position } => write!(
+                f,
+                "{function}: the position {position} falls inside no statement of the function and is not its end: the translation and the ownership analysis disagree"
+            ),
+            Self::UnreachableBlock {
+                function,
+                position,
+                point,
+            } => write!(
+                f,
+                "{function}: the position {position} resolves to {point}, a block no edge reaches: the release would never be emitted"
+            ),
             Self::NotAnOwner { function, place } => write!(
                 f,
                 "{function}: the ownership analysis names `{place}`, which is not an owner local of the function"
@@ -216,8 +252,8 @@ impl std::error::Error for PlanError {}
 
 /// Builds the plan of `function` from what the pipeline published for it.
 /// Every point of the plan is checked against the IR: a point whose block the
-/// IR does not hold, or whose index is above the number of the instructions
-/// of its block, is [`PlanError::NoPoint`].
+/// IR does not hold, that lies in a block no edge reaches, or whose index is
+/// above the number of the instructions of its block, is an error.
 pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleasePlan, PlanError> {
     let name = &explicit.name;
     let mut result = ReleasePlan::default();
@@ -235,31 +271,69 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
             owner: flag.place.clone(),
         });
     }
-    let owner_of = |place: &str| -> Result<(&Type, u32), PlanError> {
+    // The owner local of a place of the tables: the place itself when it
+    // names one, its first projection otherwise (`o.f` is a leaf of `o`).
+    let owner_of_place = |place: &str| -> Option<&str> {
+        let base = place.split_once('.').map_or(place, |(base, _)| base);
         result
             .owners
             .iter()
-            .find(|owner| owner.name == place)
-            .map(|owner| (&owner.element, owner.align))
-            .ok_or_else(|| PlanError::NotAnOwner {
-                function: name.clone(),
-                place: place.to_owned(),
+            .find(|owner| owner.name == base)
+            .map(|owner| owner.name.as_str())
+    };
+    let not_an_owner = |place: &str| PlanError::NotAnOwner {
+        function: name.clone(),
+        place: place.to_owned(),
+    };
+    // Whether a release of the owner of the flag is placed at `position`.
+    let released_at =
+        |owner: &str, position: &Position| {
+            let analysis = &explicit.analysis;
+            analysis.last_use_releases.iter().any(|site| {
+                site.position == *position && owner_of_place(&site.place) == Some(owner)
+            }) || analysis.implicit_releases.iter().any(|release| {
+                release.position == *position && owner_of_place(&release.place) == Some(owner)
+            }) || analysis.cleanup.iter().any(|cleanup| {
+                cleanup.position == *position
+                    && cleanup
+                        .actions
+                        .iter()
+                        .any(|action| owner_of_place(&action.place) == Some(owner))
             })
-    };
-    let entry = |place: &str, mode: ReleaseMode| -> Result<ReleaseEntry, PlanError> {
-        let (element, align) = owner_of(place)?;
-        Ok(ReleaseEntry {
-            owner: place.to_owned(),
-            element: element.clone(),
-            align,
-            mode,
-        })
-    };
+        };
+    let entry =
+        |place: &str, mode: ReleaseMode, position: &Position| -> Result<ReleaseEntry, PlanError> {
+            let owner = owner_of_place(place)
+                .and_then(|owner| {
+                    result
+                        .owners
+                        .iter()
+                        .find(|candidate| candidate.name == owner)
+                })
+                .ok_or_else(|| not_an_owner(place))?;
+            // Every flag of the owner the tables clear at the position of the
+            // release (TYPES-12, F6).
+            let clears = explicit
+                .analysis
+                .drop_flags
+                .iter()
+                .filter(|flag| owner_of_place(&flag.place) == Some(owner.name.as_str()))
+                .filter(|flag| flag.clear_at.contains(position))
+                .map(|flag| flag.id)
+                .collect();
+            Ok(ReleaseEntry {
+                owner: owner.name.clone(),
+                element: owner.element.clone(),
+                align: owner.align,
+                mode,
+                clears,
+            })
+        };
     // The last-use sites, grouped per point of the IR.
     let mut sites: BTreeMap<IrPoint, Vec<ReleaseEntry>> = BTreeMap::new();
     for site in &explicit.analysis.last_use_releases {
         let point = after_of(function, explicit, &site.position)?;
-        let entry = entry(&site.place, site.mode)?;
+        let entry = entry(&site.place, site.mode, &site.position)?;
         push_unique(&mut sites, point, entry);
     }
     result.sites = into_releases(sites);
@@ -267,7 +341,7 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
     let mut assignments: BTreeMap<IrPoint, Vec<ReleaseEntry>> = BTreeMap::new();
     for release in &explicit.analysis.implicit_releases {
         let point = at_of(function, explicit, &release.position)?;
-        let entry = entry(&release.place, release.mode)?;
+        let entry = entry(&release.place, release.mode, &release.position)?;
         push_unique(&mut assignments, point, entry);
     }
     result.assignments = into_releases(assignments);
@@ -297,28 +371,24 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
         }
         let point = after_of(function, explicit, &cleanup.position)?;
         for action in &cleanup.actions {
-            push_unique(
-                &mut exits,
-                point.clone(),
-                entry(&action.place, action.mode)?,
-            );
+            let entry = entry(&action.place, action.mode, &cleanup.position)?;
+            push_unique(&mut exits, point.clone(), entry);
         }
     }
     result.exits = into_releases(exits);
-    // The sets and the clears of the flags. A clear at a site of its own
-    // leaf is the clear of that release, which the lowering emits once.
+    // The sets and the clears of the flags. A clear at a position where a
+    // release of the owner of the flag is placed is the clear of that
+    // release (`ReleaseEntry::clears`), which the lowering emits once.
     for flag in &explicit.analysis.drop_flags {
+        let owner = owner_of_place(&flag.place)
+            .map(str::to_owned)
+            .ok_or_else(|| not_an_owner(&flag.place))?;
         for position in &flag.set_at {
             let point = after_of(function, explicit, position)?;
             result.sets.entry(point).or_default().push(flag.id);
         }
         for position in &flag.clear_at {
-            let own_site = explicit
-                .analysis
-                .last_use_releases
-                .iter()
-                .any(|site| site.place == flag.place && &site.position == position);
-            if own_site {
+            if released_at(&owner, position) {
                 continue;
             }
             let point = after_of(function, explicit, position)?;
@@ -336,8 +406,8 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
 }
 
 /// The statement that holds `position`: the smallest one whose span contains
-/// it. `None` when the position lies inside no statement: it is then the end
-/// of the function.
+/// it, the header of a conditional before the conditional that holds it.
+/// `None` when the position lies inside no statement.
 fn statement_at<'e>(
     explicit: &'e ExplicitFunction,
     position: &Position,
@@ -349,16 +419,42 @@ fn statement_at<'e>(
         .min_by_key(|statement| (statement.end, std::cmp::Reverse(statement.start)))
 }
 
-/// The `after` point of the statement that holds `position`, or the end of
-/// the function; both are checked against the IR.
+/// The point of the statement that holds `position`, `after` or `at`; a
+/// position inside no statement is an error of the compiler, admitted for
+/// the end position of the function alone, where it is the end of the
+/// function (A7).
+fn point_of(
+    function: &Function,
+    explicit: &ExplicitFunction,
+    position: &Position,
+    after: bool,
+) -> Result<IrPoint, PlanError> {
+    let point = match statement_at(explicit, position) {
+        Some(statement) => {
+            if after {
+                statement.after.clone()
+            } else {
+                statement.at.clone()
+            }
+        }
+        None if *position == explicit.end_position => explicit.end.clone(),
+        None => {
+            return Err(PlanError::NoStatement {
+                function: explicit.name.clone(),
+                position: position.to_string(),
+            });
+        }
+    };
+    check(function, explicit, position, point)
+}
+
+/// The `after` point of the statement that holds `position`.
 fn after_of(
     function: &Function,
     explicit: &ExplicitFunction,
     position: &Position,
 ) -> Result<IrPoint, PlanError> {
-    let point =
-        statement_at(explicit, position).map_or_else(|| explicit.end.clone(), |s| s.after.clone());
-    check(function, explicit, position, point)
+    point_of(function, explicit, position, true)
 }
 
 /// The `at` point of the statement that holds `position`.
@@ -367,13 +463,52 @@ fn at_of(
     explicit: &ExplicitFunction,
     position: &Position,
 ) -> Result<IrPoint, PlanError> {
-    let point = statement_at(explicit, position)
-        .map_or_else(|| explicit.end.clone(), |statement| statement.at.clone());
-    check(function, explicit, position, point)
+    point_of(function, explicit, position, false)
 }
 
-/// Whether the IR of `function` holds `point`: its block exists and its index
-/// is at most the number of the instructions of the block.
+/// The labels of the blocks an edge from `entry` reaches, and the `err`
+/// block when a reachable block raises: the blocks the lowering lowers.
+fn reachable(function: &Function) -> HashSet<&str> {
+    let by_label: BTreeMap<&str, &azro_ir::Block> = function
+        .blocks
+        .iter()
+        .map(|block| (block.label.as_str(), block))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut pending = vec!["entry"];
+    let mut raises = false;
+    while let Some(label) = pending.pop() {
+        let Some(block) = by_label.get(label) else {
+            continue;
+        };
+        if !seen.insert(label) {
+            continue;
+        }
+        match &block.term {
+            azro_ir::Terminator::Jump { target, .. } => pending.push(target.as_str()),
+            azro_ir::Terminator::Br {
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                pending.push(then_edge.target.as_str());
+                pending.push(else_edge.target.as_str());
+            }
+            azro_ir::Terminator::Ret { .. } | azro_ir::Terminator::RetErr => {}
+            azro_ir::Terminator::Raise { .. }
+            | azro_ir::Terminator::RaiseType { .. }
+            | azro_ir::Terminator::RaiseUndefined { .. } => raises = true,
+        }
+    }
+    if raises && by_label.contains_key("err") {
+        seen.insert("err");
+    }
+    seen
+}
+
+/// Whether the IR of `function` holds `point`: its block exists, an edge
+/// from `entry` reaches it, and its index is at most the number of the
+/// instructions of the block.
 fn check(
     function: &Function,
     explicit: &ExplicitFunction,
@@ -384,15 +519,21 @@ fn check(
         .blocks
         .iter()
         .any(|block| block.label.as_str() == point.block && point.index <= block.instrs.len());
-    if held {
-        Ok(point)
-    } else {
-        Err(PlanError::NoPoint {
+    if !held {
+        return Err(PlanError::NoPoint {
             function: explicit.name.clone(),
             position: position.to_string(),
             point: format!("{}/{}", point.block, point.index),
-        })
+        });
     }
+    if !reachable(function).contains(point.block.as_str()) {
+        return Err(PlanError::UnreachableBlock {
+            function: explicit.name.clone(),
+            position: position.to_string(),
+            point: format!("{}/{}", point.block, point.index),
+        });
+    }
+    Ok(point)
 }
 
 fn push_unique(

@@ -102,6 +102,31 @@ mod with_llvm {
         );
     }
 
+    /// AZ-0145 (VERIFY-24, F4.1): the native route of the commands publishes
+    /// no explicit function, so a file that holds a `mem explicit` function
+    /// is refused by name, by the lowering, and produces no executable.
+    #[test]
+    fn build_of_a_file_with_a_mem_explicit_function_is_refused_by_name() {
+        let dir = temp_dir("explicit");
+        let output = dir.join("explicit");
+        let text =
+            "fn f() mem explicit -> int:\n    own o = alloc int(1)\n    return *o\n\n? f()\n";
+        let failure = azro_cli::native::build(Path::new("explicit.az"), text, Some(&output))
+            .expect_err("the build is refused");
+        assert!(
+            failure
+                .what
+                .contains("a form of the explicit memory domain in f")
+                && failure
+                    .what
+                    .contains("the ownership analysis does not cover"),
+            "{}",
+            failure.what
+        );
+        assert!(!output.exists(), "no executable is produced");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn run_of_a_refused_file_is_a_refusal_and_never_runs_the_interpreter() {
         let text = "for x in [1, 2]\n    ? x\n";

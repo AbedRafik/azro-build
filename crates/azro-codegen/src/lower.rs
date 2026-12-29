@@ -171,13 +171,6 @@ fn unsupported(
     }
 }
 
-/// A reason the lowering composes at run time, kept for the process: a
-/// [`LoweringError::Unsupported`] names its reason by a `&'static str`, and
-/// the process reports the refusal and ends.
-fn leaked(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
-}
-
 /// The reason a type is outside the slice.
 fn type_reason(ty: &Type) -> Option<&'static str> {
     match ty {
@@ -726,11 +719,13 @@ pub fn lower_module_with_releases<'ctx>(
                         ),
                         // The other failures of the plan are errors of the compiler:
                         // the translation and the analysis disagree.
-                        error => unsupported(
+                        error => LoweringError::Plan {
                             position,
-                            format!("the plan of the releases of {}", function.name.as_str()),
-                            leaked(format!("the plan of the releases cannot be built: {error}")),
-                        ),
+                            message: format!(
+                                "the plan of the releases of {} cannot be built: {error}",
+                                function.name.as_str()
+                            ),
+                        },
                     })?;
                 plans.insert(function.name.as_str(), plan);
             }
@@ -1349,7 +1344,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// The leaf of one released owner of the plan: the slot of its local,
-    /// its drop flag when it has one, and its layout.
+    /// the drop flag that guards its release when the mode is under a flag,
+    /// every other flag of the owner the tables clear with it (TYPES-12,
+    /// F6), and its layout.
     fn leaf_of(&self, entry: &ReleaseEntry, position: &str) -> Result<Leaf<'ctx>, LoweringError> {
         let owner = *self.owner_slots.get(&entry.owner).ok_or_else(|| {
             self.internal(
@@ -1360,22 +1357,41 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 ),
             )
         })?;
+        let unpublished = |what: String| {
+            unsupported(
+                position,
+                what,
+                "a release under, or clearing, a drop flag the analysis did not publish",
+            )
+        };
         let flag = match entry.mode {
             Mode::Always => None,
             Mode::IfFlag(flag) => {
                 if flag >= self.flag_slots.len() {
-                    return Err(unsupported(
-                        position,
-                        format!("the release of `{}`", entry.owner),
-                        "a release under a drop flag the analysis did not publish",
-                    ));
+                    return Err(unpublished(format!("the release of `{}`", entry.owner)));
                 }
                 Some(flag)
             }
         };
+        let mut clears = Vec::new();
+        for clear in entry
+            .clears
+            .iter()
+            .copied()
+            .filter(|clear| Some(*clear) != flag)
+        {
+            if clear >= self.flag_slots.len() {
+                return Err(unpublished(format!(
+                    "the release of `{}`, which clears the drop flag {clear}",
+                    entry.owner
+                )));
+            }
+            clears.push(clear);
+        }
         Ok(Leaf {
             owner,
             flag,
+            clears,
             size: abi::ELEMENT_SIZE,
             align: i64::from(entry.align),
         })
@@ -2541,9 +2557,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             // service returns nothing; nothing is tested after the call.
             Op::MemBlockRelease { owner } => {
                 let slot = self.owner_slot(owner, position)?;
+                // The flags of the owner are cleared by the flag stores of
+                // the plan after the statement (the tables list the clear at
+                // the position of the release).
                 let leaf = Leaf {
                     owner: slot,
                     flag: None,
+                    clears: Vec::new(),
                     size: abi::ELEMENT_SIZE,
                     align: i64::from(azro_ir::BLOCK_ALIGN),
                 };

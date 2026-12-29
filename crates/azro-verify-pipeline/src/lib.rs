@@ -163,12 +163,20 @@ pub struct ExplicitFunction {
     /// The side tables of the analysis; its diagnostics are empty, since a
     /// function the analysis refuses is not published ([`OwnershipRefusal`]).
     pub analysis: Analysis,
-    /// The statements of the body, in the order of the walk; a position is
+    /// The statements of the body, in the order of the source, and the
+    /// header of each conditional as a statement of its own (A7): the span
+    /// of its condition, whose `after` point is the entry of the terminator
+    /// of the block of that condition, before its branch. A position is
     /// resolved to the smallest statement whose span holds it.
     pub statements: Vec<StatementPoint>,
     /// The point after the last statement of the body: the entry of the
-    /// terminator that ends the function when it falls off its end.
+    /// terminator that ends the function when it falls off its end. The only
+    /// position that resolves to it is [`Self::end_position`].
     pub end: IrPoint,
+    /// The position of the end of the function: the one of the cleanup of a
+    /// function that falls off its end. A position inside no statement is an
+    /// error of the compiler, except this one (A7).
+    pub end_position: azro_ownership::Position,
     /// The owner locals, in the order of their declaration.
     pub owners: Vec<OwnerLocal>,
 }

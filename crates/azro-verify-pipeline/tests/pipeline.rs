@@ -767,7 +767,7 @@ fn a_parameter_without_annotation_enters_the_fragment() {
 // ----- the explicit memory domain (AZ-0145, slice 1) -----
 
 use azro_ir::printer::print_function;
-use azro_ownership::{ExitKind, ReleaseMode};
+use azro_ownership::{ExitKind, LocalKind, Operand, Place, Position, ReleaseMode};
 use azro_verify_pipeline::{
     ExplicitFunction, StatementPoint, TranslateError, translate_module,
     translate_module_with_ownership,
@@ -1413,6 +1413,211 @@ fn the_constructs_the_slice_does_not_cover_are_refused_by_name() {
     ] {
         refused_at(source, "constructs", construct, line, column);
     }
+}
+
+/// A last use of the owner in the header of an `if`, then a rebind of the
+/// owner in both arms (VERIFY-24, F1.1): the analysis releases the first
+/// block before the branch.
+const HEADER: &str = "fn f(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                     if *o != 0\n        \
+                     o = alloc int(2)\n    else\n        \
+                     o = alloc int(3)\n    \
+                     let t = *o\n    return t\n\n? f(0)\n? f(1)\n";
+
+/// The variant with one arm that returns (VERIFY-24, F1.1): the path that
+/// returns releases the owner on that exit.
+const HEADER_EXIT: &str = "fn g(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                           if *o != 0\n        \
+                           return 1\n    \
+                           let t = *o\n    return t\n\n? g(0)\n? g(1)\n";
+
+/// An `elif` whose header reads the owner again: its site lies before the
+/// branch of the `elif`.
+const ELIF: &str = "fn k(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                    if *o == 0\n        \
+                    o = alloc int(2)\n    elif *o == 1\n        \
+                    o = alloc int(3)\n    else\n        \
+                    o = alloc int(4)\n    \
+                    let t = *o\n    return t\n\n? k(0)\n? k(1)\n? k(2)\n";
+
+fn at(point: &azro_verify_pipeline::IrPoint) -> (String, usize) {
+    (point.block.clone(), point.index)
+}
+
+/// A7: the header of an `if`, an `unless` or an `elif` of an explicit
+/// function is a statement of its own, whose `after` point is the entry of
+/// the terminator of the block of its condition; the `after` of the whole
+/// statement stays the entry of the merge block.
+#[test]
+fn the_header_of_a_conditional_is_a_statement_of_its_own_a7() {
+    let translated = translate_ok(HEADER, "header");
+    let f = published(&translated, "f");
+    // The analysis releases after the read of the header and after the last
+    // read of the function; no assignment releases the arms.
+    assert_eq!(
+        sites(f),
+        vec![
+            ("o".to_owned(), "3:9".to_owned(), ReleaseMode::Always),
+            ("o".to_owned(), "7:14".to_owned(), ReleaseMode::Always)
+        ]
+    );
+    assert!(f.analysis.implicit_releases.is_empty());
+    // The header: from the condition to its end, before the branch.
+    let header = statement_after(f, 3, 9);
+    assert_eq!(
+        (
+            header.start.line,
+            header.start.column,
+            header.end.line,
+            header.end.column
+        ),
+        (3, 8, 3, 15)
+    );
+    assert_eq!(at(&header.at), ("entry".to_owned(), 1));
+    assert_eq!(at(&header.after), ("entry".to_owned(), 4));
+    // The `if` keyword is outside the header: the whole statement, whose
+    // `after` is the entry of the merge block.
+    let whole = statement_after(f, 3, 5);
+    assert_eq!(at(&whole.after), ("b3".to_owned(), 0));
+    assert_eq!((whole.start.line, whole.start.column), (3, 5));
+
+    // The header of an `elif`.
+    let translated = translate_ok(ELIF, "elif");
+    let k = published(&translated, "k");
+    assert_eq!(
+        sites(k),
+        vec![
+            ("o".to_owned(), "5:11".to_owned(), ReleaseMode::Always),
+            ("o".to_owned(), "9:14".to_owned(), ReleaseMode::Always)
+        ]
+    );
+    assert_eq!(
+        k.analysis
+            .implicit_releases
+            .iter()
+            .map(|release| release.position.to_string())
+            .collect::<Vec<_>>(),
+        vec!["4:9".to_owned()]
+    );
+    let elif = statement_after(k, 5, 11);
+    assert_eq!(at(&elif.at), ("b2".to_owned(), 0));
+    assert_eq!(at(&elif.after), ("b2".to_owned(), 3));
+    // The first header: read there, no site (the owner is read again).
+    let first = statement_after(k, 3, 9);
+    assert_eq!(at(&first.after), ("entry".to_owned(), 4));
+    assert_eq!(at(&statement_after(k, 3, 5).after), ("b3".to_owned(), 0));
+
+    // The variant with one arm that returns: the owner is read again after
+    // the conditional, so the header holds no site; the exit of the arm
+    // releases the owner.
+    let translated = translate_ok(HEADER_EXIT, "header_exit");
+    let g = published(&translated, "g");
+    assert_eq!(
+        sites(g),
+        vec![("o".to_owned(), "5:14".to_owned(), ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(g),
+        vec![(
+            ExitKind::Return,
+            "4:9".to_owned(),
+            vec![("o".to_owned(), ReleaseMode::Always)]
+        )]
+    );
+    assert_eq!(at(&statement_after(g, 3, 9).after), ("entry".to_owned(), 4));
+}
+
+/// VERIFY-24, F4.2: a value of another kind assigned to an owner is refused
+/// by name, with the position of the assignment.
+#[test]
+fn a_value_of_another_kind_assigned_to_an_owner_is_refused_by_name() {
+    refused_at(
+        "fn f() mem explicit -> int:\n    own o = alloc int(1)\n    o = 5\n    return *o\n",
+        "int",
+        "an owner holds a block of the explicit domain alone",
+        3,
+        5,
+    );
+    refused_at(
+        "fn f() mem explicit -> int:\n    own o = alloc int(1)\n    let v = 5\n    o = v\n    return *o\n",
+        "local",
+        "an owner holds a block of the explicit domain alone",
+        4,
+        5,
+    );
+    refused_at(
+        "fn f(c: int) mem explicit -> int:\n    own o = alloc int(1)\n    \
+         if c\n        \
+         o = c\n    \
+         return *o\n",
+        "arm",
+        "an owner holds a block of the explicit domain alone",
+        4,
+        9,
+    );
+}
+
+/// VERIFY-24, F3: `own o` without a type holds `int`; the refusal of a
+/// block of another element type names the default.
+#[test]
+fn an_owner_declared_without_a_type_holds_int_and_says_so() {
+    refused_at(
+        "fn f() mem explicit -> int:\n    own o\n    o = alloc float(2.0)\n    return *o\n",
+        "default",
+        "which holds `int`",
+        3,
+        5,
+    );
+    let translated = translate_ok(
+        "fn f() mem explicit -> int:\n    own o\n    o = alloc int(7)\n    return *o\n\n? f()\n",
+        "default",
+    );
+    let f = published(&translated, "f");
+    assert_eq!(f.owners[0].element, azro_ir::Type::Int);
+    assert_eq!(f.owners[0].name, "o");
+}
+
+/// TYPES-12: a `release(v)` where `v` holds no block is refused with the
+/// position of its argument. The translation refuses it by name before the
+/// analysis reads the body; the analysis refuses the same facts by itself
+/// with `E-MEM-ACCESS`, so the day the translation lets them through, the
+/// program is still refused, through the ownership channel.
+#[test]
+fn a_release_of_a_local_that_holds_no_block_is_refused_with_a_position() {
+    refused_at(
+        "fn f() mem explicit -> int:\n    own o = alloc int(1)\n    let r = &o\n    \
+         release(r)\n    return *o\n",
+        "reference",
+        "`release(r)`, where `r` is not an owner declared with `own`",
+        4,
+        13,
+    );
+    refused_at(
+        "fn f() mem explicit -> int:\n    own o = alloc int(1)\n    let v = 1\n    \
+         release(v)\n    return *o\n",
+        "copy",
+        "`release(v)`, where `v` is not an owner declared with `own`",
+        4,
+        13,
+    );
+    // The analysis alone, on the same facts.
+    let mut b = azro_ownership::BodyBuilder::new("f", "f.az");
+    let o = b.local("o", LocalKind::Owner, Position::new(2, 5));
+    let r = b.local("r", LocalKind::SharedRef, Position::new(3, 9));
+    b.init(Place::local(o), Position::new(2, 9));
+    b.shared_borrow(r, Place::local(o), Position::new(3, 9));
+    b.release(Place::local(r), Position::new(4, 13));
+    b.return_(Operand::None, Position::new(5, 5));
+    let analysis = azro_ownership::analyze(&b.finish(Position::new(6, 1)));
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert_eq!(analysis.diagnostics[0].position, Position::new(4, 13));
+    assert!(
+        analysis.diagnostics[0]
+            .message
+            .contains("`r` holds no block"),
+        "{}",
+        analysis.diagnostics[0].message
+    );
 }
 
 #[test]
