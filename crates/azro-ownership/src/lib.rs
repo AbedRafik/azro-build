@@ -18,10 +18,13 @@
 //! initialized owner exactly once per initialization on each path (decision
 //! D-AZ-0142-1): an owner of pure memory after its last use on each path and
 //! on an exit when it still holds a value there, any other owner on each of
-//! the four exits, with drop flags where the initialization differs by path;
-//! shared and exclusive borrows as loans that end after the last use of their
-//! reference, reborrows that extend a loan, and the conflicts between a live
-//! loan and an access or a move.
+//! the four exits, with drop flags where the initialization differs by path
+//! (a flag of an owner parameter is set on entry:
+//! [`Analysis::flags_on_entry`]); shared and exclusive borrows as loans that
+//! end after the last use of their reference, reborrows that extend a loan,
+//! the conflicts between a live loan and an access or a move, and the
+//! conflicts of a write through a shared reference of a caller
+//! ([`Analysis::parameter_conflicts`]).
 
 #![forbid(unsafe_code)]
 // The style lints below are allowed for this first subset and reported in
@@ -50,7 +53,7 @@ pub mod move_paths;
 pub mod moves;
 
 pub use analysis::{Analysis, analyze};
-pub use borrows::{Loan, LoanId, LoansAtPoint, ResultOrigins};
+pub use borrows::{Loan, LoanId, LoansAtPoint, ParameterConflict, ResultOrigins};
 pub use builder::BodyBuilder;
 pub use cfg::{ALL_EXITS, ExitKind, Point};
 pub use cleanup::{Cleanup, CleanupAction, DropFlag, ImplicitRelease, LastUseRelease, ReleaseMode};

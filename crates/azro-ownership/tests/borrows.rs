@@ -846,3 +846,139 @@ fn the_message_of_an_access_through_a_shared_borrow_names_the_access() {
     assert_eq!(diagnostic.labels[1].position, position(4));
     assert_eq!(diagnostic.labels[1].text, "the borrow later used here");
 }
+
+// AZ-0147 (TYPES-13), the remark 3 of the review VERIFY-22: a write through
+// a shared reference parameter has its entry in the table of the conflicts
+// of the callers, since an entry of `conflicts` names a loan and the
+// reference of a caller is none. Red before: the diagnostic alone was
+// published and `conflicts` was empty. Each entry is one diagnostic, as an
+// entry of `conflicts` is; the parameter is the one the diagnostic names.
+#[test]
+fn a_write_through_a_shared_reference_parameter_has_its_entry_in_the_parameter_conflicts() {
+    let entry = |parameter: LocalId, point: Point, line: usize, access: &str| ParameterConflict {
+        parameter,
+        point,
+        position: position(line),
+        kind: DiagnosticKind::Access,
+        access: access.to_string(),
+    };
+    // The entries are the diagnostics of an access through a shared
+    // reference of the caller, no more, no fewer.
+    let check = |analysis: &Analysis, parameter: LocalId, name: &str| {
+        let through: Vec<&Diagnostic> = analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.ends_with("through a shared reference"))
+            .collect();
+        assert_eq!(through.len(), 1);
+        assert_eq!(analysis.parameter_conflicts.len(), 1, "{analysis:#?}");
+        let conflict = &analysis.parameter_conflicts[0];
+        assert_eq!(conflict.position, through[0].position);
+        assert_eq!(conflict.kind, through[0].kind);
+        assert_eq!(conflict.parameter, parameter);
+        assert_eq!(
+            through[0].labels[0].text,
+            format!("`{name}` is a shared reference of the caller")
+        );
+    };
+
+    // (1) `p: &T (1); (*p).x = 1 (2)`: the write through the parameter.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::SharedRef);
+    f.builder
+        .write(Place::local(p).deref().field(0, "x"), position(2));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert!(analysis.conflicts.is_empty(), "{:?}", analysis.conflicts);
+    assert_eq!(
+        analysis.parameter_conflicts,
+        vec![entry(p, Point::new(BlockId(0), 0), 2, "write")]
+    );
+    check(&analysis, p, "p");
+
+    // (2) Through a local that received the reference: `m = p (2); (*m).x = 1
+    // (3)`. The entry names the parameter, not the local.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::SharedRef);
+    let m = f.builder.local("m", LocalKind::SharedRef, position(2));
+    f.builder
+        .copy(Place::local(m), Place::local(p), position(2));
+    f.builder
+        .write(Place::local(m).deref().field(0, "x"), position(3));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert!(analysis.conflicts.is_empty());
+    assert_eq!(
+        analysis.parameter_conflicts,
+        vec![entry(p, Point::new(BlockId(0), 1), 3, "write")]
+    );
+    check(&analysis, p, "p");
+
+    // (3) An exclusive borrow through the shared parameter is a write for
+    // the rules: `p: &T (1); r = &mut (*p).x (2)`.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::SharedRef);
+    f.exclusive("r", Place::local(p).deref().field(0, "x"), 2);
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert!(analysis.conflicts.is_empty());
+    assert_eq!(
+        analysis.parameter_conflicts,
+        vec![entry(p, Point::new(BlockId(0), 0), 2, "exclusive borrow")]
+    );
+    check(&analysis, p, "p");
+
+    // (4) Through a reborrow of this function: `r = &(*p).x (2); (*r).x = 1
+    // (3); use(r) (4)`. The reference `r` holds is the loan of the reborrow:
+    // the conflict names that loan, in `conflicts`, and the table of the
+    // callers is empty.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::SharedRef);
+    let r = f.shared("r", Place::local(p).deref().field(0, "x"), 2);
+    f.builder
+        .write(Place::local(r).deref().field(0, "x"), position(3));
+    f.builder.read(Place::local(r), position(4));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert_eq!(analysis.conflicts.len(), 1);
+    assert_eq!(analysis.conflicts[0].loan, LoanId(0));
+    assert!(analysis.parameter_conflicts.is_empty());
+
+    // (5) A read through the shared parameter conflicts with nothing: `p: &T
+    // (1); use((*p).x) (2)`.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::SharedRef);
+    f.builder
+        .read(Place::local(p).deref().field(0, "x"), position(2));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted());
+    assert!(analysis.conflicts.is_empty());
+    assert!(analysis.parameter_conflicts.is_empty());
+
+    // (6) A local that may hold the reference of either of two shared
+    // parameters: `p: &T (1); q: &T (2); let m (3); if c (4) { m = p (5) }
+    // else { m = q (6) }; (*m).x = 1 (7)`. One diagnostic, one entry: the
+    // parameter the diagnostic names, the first of the two.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::SharedRef);
+    let q = reference_parameter(&mut f, "q", LocalKind::SharedRef);
+    let m = f.builder.local("m", LocalKind::SharedRef, position(3));
+    let c = condition(&mut f, "c", 4);
+    f.builder.if_else(
+        c,
+        position(5),
+        |b| b.copy(Place::local(m), Place::local(p), position(6)),
+        |b| b.copy(Place::local(m), Place::local(q), position(7)),
+    );
+    f.builder
+        .write(Place::local(m).deref().field(0, "x"), position(8));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert_eq!(analysis.parameter_holders, vec![vec![p, m], vec![q, m]]);
+    assert!(analysis.conflicts.is_empty());
+    assert_eq!(
+        analysis.parameter_conflicts,
+        vec![entry(p, Point::new(BlockId(3), 0), 8, "write")]
+    );
+    check(&analysis, p, "p");
+}
