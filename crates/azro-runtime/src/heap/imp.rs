@@ -357,7 +357,13 @@ pub fn new_list(ctx: &mut AzroThread, capacity: usize) -> Result<Rooted<ManagedL
     // The slot of the container names the storage from here on: the
     // temporary handle ends, and no pause can have fallen in between.
     let _ = rooted_storage.remove(ctx);
-    named.map_err(|error| fail(ctx, error))?;
+    // C4 of the review VERIFY-32: on the path where the slot was not stored,
+    // the handle of the container ends before the error return, so a creation
+    // that fails roots nothing (A4), whatever the failure.
+    if let Err(error) = named {
+        let _ = container.remove(ctx);
+        return Err(fail(ctx, error));
+    }
     Ok(container)
 }
 
@@ -501,18 +507,30 @@ pub fn list_append(
                 ManagedRef::from_bits(address.as_usize() as u64),
             )
         });
+        // C4 of the review VERIFY-32: every temporary root ends before the
+        // error return below. The element's reference is read again through
+        // its root here: no pause can fall between the rooting of the new
+        // storage and the end of the growth (M2), so the value is the one
+        // the pause left in the slot.
+        let kept_reference = kept
+            .as_ref()
+            .map(|kept| kept.load(ctx).map_err(unknown_handle))
+            .transpose();
+        if let Some(kept) = kept {
+            let _ = kept.remove(ctx);
+        }
         let _ = rooted.remove(ctx);
-        copied.map_err(|error| fail(ctx, error))?;
+        match (copied, kept_reference) {
+            (Ok(()), Ok(kept_reference)) => {
+                if let Some(reference) = kept_reference {
+                    element.reference = reference;
+                }
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(fail(ctx, error)),
+        }
         replaced = Some(old);
         storage = ManagedRef::from_bits(address.as_usize() as u64);
         capacity = grown;
-        if let Some(kept) = kept {
-            element.reference = kept
-                .load(ctx)
-                .map_err(unknown_handle)
-                .map_err(|error| fail(ctx, error))?;
-            let _ = kept.remove(ctx);
-        }
     }
     let address = address_of(storage).map_err(|error| fail(ctx, error))?;
     store_element_words(
