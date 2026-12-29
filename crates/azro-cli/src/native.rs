@@ -9,8 +9,13 @@
 //! file is verified once: [`run_file`] compiles it to a temporary executable
 //! and runs it, and [`build`] writes the executable. A file outside the subset
 //! the native entry translates is refused, with the construct and its
-//! position; the interpreter is never a route (slice R5). Without the feature `llvm23-1` every build and every run
-//! is refused by [`LLVM_NOT_COMPILED_IN`] and nothing runs.
+//! position; the interpreter is never a route (slice R5). A function declared
+//! `mem explicit` goes through the publication of the ownership analysis
+//! (AZ-0145): the native entry translates the file with the analysis, refuses
+//! a function the analysis refuses with every diagnostic and its position,
+//! and lowers the releases as their plan says. Without the feature `llvm23-1`
+//! every build and every run is refused by [`LLVM_NOT_COMPILED_IN`] and
+//! nothing runs.
 
 use std::path::{Path, PathBuf};
 #[cfg(feature = "llvm23-1")]
@@ -18,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::report::{self, Failure};
 use azro_ast::Module;
-use azro_verify_pipeline::FileReport;
+use azro_verify_pipeline::{FileReport, OwnershipRefusal};
 
 /// The refusal of a build or of a run asked of an `azroc` built without LLVM.
 pub const LLVM_NOT_COMPILED_IN: &str =
@@ -191,6 +196,43 @@ pub fn outside(
     }
 }
 
+/// The diagnostics of a `mem explicit` function the ownership analysis
+/// refused (AZ-0145, A3), on the error stream: every diagnostic in the form
+/// of the proposal (its section 7), `error <code> at <file>:<line>:<column>:
+/// <message>`, then one line per label that names a second position, as the
+/// release that explains a use after it. The output stream is the program's.
+pub fn print_ownership_refusal(input: &Path, refusal: &OwnershipRefusal) {
+    for line in refusal.render(&input.display().to_string()).lines() {
+        let line = azro_pkg::sanitize_terminal_text(line, 4096);
+        eprintln!("{line}");
+    }
+}
+
+/// The error of `run` and `build` on a file of which the ownership analysis
+/// refused a `mem explicit` function (AZ-0145, A3): its diagnostics are
+/// printed on the error stream before it ([`print_ownership_refusal`]), and
+/// the failure names the function, their number and the position of the
+/// first. No executable is produced.
+pub fn ownership(input: &Path, refusal: &OwnershipRefusal) -> Failure {
+    print_ownership_refusal(input, refusal);
+    let count = refusal.diagnostics.len();
+    let mut failure = Failure::new(format!(
+        "the ownership analysis refused the `mem explicit` function `{}` ({count} diagnostic{}); \
+         nothing is built and nothing runs",
+        refusal.function,
+        if count == 1 { "" } else { "s" }
+    ))
+    .with_next_step(format!(
+        "read the diagnostics above from the first: each names its code, its position and its \
+         message; correct the function `{}`, then rerun the command",
+        refusal.function
+    ));
+    if let Some(first) = refusal.diagnostics.first() {
+        failure = failure.at(format!("{}:{}", input.display(), first.position));
+    }
+    failure
+}
+
 /// A directory of the temporary files of one command.
 #[cfg(feature = "llvm23-1")]
 fn temp(purpose: &str) -> PathBuf {
@@ -255,6 +297,43 @@ fn compile(
     Err(not_compiled_in())
 }
 
+/// The translation of the parsed file for the native compiler (AZ-0145,
+/// slice 1b): its Typed IR and the publication of each `mem explicit`
+/// function, the verdict of the ownership analysis with the correspondence
+/// the lowering of its releases reads
+/// ([`azro_codegen::compile_slice_with_releases`]).
+///
+/// `gate` is the answer of the verification gate on `module` when the caller
+/// ran it and found the file admitted ([`build`], [`run_file`]): a verified
+/// file is then erased of its proof evidence here, as
+/// [`azro_verify_pipeline::translate_admitted`] erases it, so that the
+/// translation runs no gate a second time; without a report, a verified file
+/// goes through the gate inside the translation. An ordinary file is
+/// translated as it is. A construct outside the subset is refused as
+/// [`outside`] says; a `mem explicit` function the ownership analysis refuses
+/// refuses the file as [`ownership`] says.
+#[cfg(feature = "llvm23-1")]
+fn translate(
+    input: &Path,
+    module: &Module,
+    name: &str,
+    source: &str,
+    gate: Option<&FileReport>,
+) -> Result<azro_verify_pipeline::TranslatedModule, Failure> {
+    use azro_verify_pipeline::{TranslateError, translate_module_with_ownership};
+    let erased;
+    let module = if gate.is_some() && module.verification().is_verified {
+        erased = module.without_proof_evidence();
+        &erased
+    } else {
+        module
+    };
+    translate_module_with_ownership(module, name, source).map_err(|error| match error {
+        TranslateError::Outside(diagnostics) => outside(input, &diagnostics),
+        TranslateError::Ownership(refusal) => ownership(input, &refusal),
+    })
+}
+
 /// Compiles the parsed file `module` to the executable `output` (next to the
 /// source when `None`). `gate` is the answer of the verification gate on
 /// `module` when the caller ran it ([`run_file`], [`build`]): the translation
@@ -270,11 +349,7 @@ fn compile(
 ) -> Result<PathBuf, Failure> {
     let stem = stem(input);
     let output = output.map_or_else(|| default_output(input), Path::to_path_buf);
-    let translated = match gate {
-        Some(report) => azro_verify_pipeline::translate_admitted(module, &stem, source, report),
-        None => azro_verify_pipeline::translate_module(module, &stem, source),
-    }
-    .map_err(|diagnostics| outside(input, &diagnostics))?;
+    let translated = translate(input, module, &stem, source, gate)?;
     let work = temp("build");
     std::fs::create_dir_all(&work)
         .map_err(|error| Failure::new(format!("cannot create {}: {error}", work.display())))?;
@@ -284,7 +359,12 @@ fn compile(
         stem,
         target_triple: None,
     };
-    let compiled = azro_codegen::compile_slice(&translated, &options).map_err(|error| {
+    let compiled = azro_codegen::compile_slice_with_releases(
+        &translated.module,
+        &translated.explicit,
+        &options,
+    )
+    .map_err(|error| {
         Failure::new(format!(
             "the native compiler refused {}: {error}",
             input.display()

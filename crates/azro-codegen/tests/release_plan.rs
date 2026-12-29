@@ -62,6 +62,20 @@ const ELIF: &str = "fn k(c: int) mem explicit -> int:\n    own o = alloc int(c)\
                     o = alloc int(4)\n    \
                     let t = *o\n    return t\n\n? k(0)\n? k(1)\n? k(2)\n";
 
+/// A last use of the owner in the header of an `unless`, then a rebind of the
+/// owner in both arms (VERIFY-26, F1): the twin of `HEADER`, since `unless`
+/// is an `if` whose two edges are swapped.
+const UNLESS: &str = "fn u(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                      unless *o == 0\n        \
+                      o = alloc int(2)\n    else\n        \
+                      o = alloc int(3)\n    \
+                      let t = *o\n    return t\n\n? u(0)\n? u(1)\n";
+
+/// The last use of the owner in the header of a conditional expression
+/// (VERIFY-26, F1): its site lies before the branch of the expression.
+const CONDITIONAL: &str = "fn e(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                           let t = 1 if *o != 0 else 2\n    return t\n\n? e(0)\n? e(1)\n";
+
 fn translated(source: &str, name: &str) -> azro_verify_pipeline::TranslatedModule {
     let module = azro_parser::parse(source).unwrap_or_else(|error| panic!("{name}: {error}"));
     translate_module_with_ownership(&module, name, source)
@@ -242,6 +256,8 @@ fn the_explicit_programs_translate_to_a_module_the_verifier_accepts() {
         (HEADER, "header"),
         (HEADER_EXIT, "header_exit"),
         (ELIF, "elif"),
+        (UNLESS, "unless"),
+        (CONDITIONAL, "conditional"),
     ] {
         let translated = translated(source, tag);
         let verified = verify_module(&translated.module);
@@ -525,6 +541,44 @@ fn a_last_use_in_the_header_of_a_conditional_is_released_before_the_branch() {
         vec![entry("o", ReleaseMode::Always)]
     );
     assert_eq!(plan.release_count, 3);
+}
+
+/// VERIFY-26, F1: the two other forms of a conditional. The header of an
+/// `unless` (an `if` whose edges are swapped) and the header of a conditional
+/// expression are statements of their own (A7): a site that follows a last use
+/// in them is released before the branch of the header.
+#[test]
+fn a_last_use_in_the_header_of_unless_or_of_a_conditional_expression_is_released_before_the_branch()
+{
+    // The twin of HEADER under `unless`: the entry block holds four
+    // instructions and the first block is released at the entry of its
+    // terminator, before the branch; the second after its last read.
+    let plan = plan_of(UNLESS, "unless", "u");
+    assert_eq!(
+        at(&plan.sites, &point("entry", 4)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b3", 1)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.sites.len(), 2);
+    assert!(plan.assignments.is_empty());
+    assert!(plan.exits.is_empty());
+    assert_eq!(plan.release_count, 2);
+
+    // The conditional expression: the one read of the owner lies in its
+    // header, and the owner is released there, before the branch that chooses
+    // the arm.
+    let plan = plan_of(CONDITIONAL, "conditional", "e");
+    assert_eq!(
+        at(&plan.sites, &point("entry", 4)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.sites.len(), 1);
+    assert!(plan.assignments.is_empty());
+    assert!(plan.exits.is_empty());
+    assert_eq!(plan.release_count, 1);
 }
 
 /// VERIFY-24, F1.1: the path that returns releases the owner on that exit.

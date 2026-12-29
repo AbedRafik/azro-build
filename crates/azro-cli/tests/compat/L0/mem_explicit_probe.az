@@ -1,0 +1,24 @@
+# Freezes the explicit memory domain in a function `mem explicit`: an owner is
+# allocated, read directly and through a reference, and released at its last
+# use; a reference rebinding under a condition keeps the owner it names live
+# (AZ-0145).
+fn probe() mem explicit -> int:
+    own o = alloc int(21)
+    let r = &o
+    let d = *o
+    let t = *r
+    return d + t
+
+fn choose(c: int) mem explicit -> int:
+    own a = alloc int(1)
+    let r = &a
+    own o
+    if c != 0
+        o = alloc int(7)
+        r = &o
+    let t = *r
+    return t
+
+? probe()
+? choose(0)
+? choose(1)
