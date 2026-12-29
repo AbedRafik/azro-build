@@ -84,15 +84,16 @@ pub const COLLECT_BEFORE_ALLOC_ENV: &str = "AZRO_HEAP_COLLECT_BEFORE_ALLOC";
 /// Whether the test hook is on: a collection before every allocation.
 static COLLECT_BEFORE_ALLOC: AtomicBool = AtomicBool::new(false);
 
-/// Whether an allocation ever succeeded in the Immix space of the plan. MMTk
-/// does not handle a collection requested while its chunk map is still empty
-/// (the LXR scheduler divides by zero in `generate_tasks_batched`): the
-/// runtime requests a collection only after the first allocation that did
-/// not go to the large-object space.
+/// Whether an allocation ever succeeded in the Immix space of the plan, which
+/// is so from the first allocation of the process on (`imp::prime_immix_chunk_map`).
+/// MMTk cannot schedule a pause over an empty chunk map: it iterates the map
+/// with a step of zero (`ChunkMap::generate_tasks_batched`) and the GC worker
+/// panics. A collection the runtime requests before the first allocation is
+/// answered without a pause.
 static EVER_ALLOCATED_IMMIX: AtomicBool = AtomicBool::new(false);
 
 /// Records that an allocation succeeded: `immix` says whether it went to the
-/// Immix space; a collection may be requested once one did.
+/// Immix space.
 pub(crate) fn note_allocation(immix: bool) {
     if immix {
         EVER_ALLOCATED_IMMIX.store(true, Ordering::Relaxed);
