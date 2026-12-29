@@ -25,7 +25,7 @@
 //! | `ifloor_div`, `imod` | R5 and R6; the status is tested before the result is read |
 //! | `ieq .. ige`, `beq bne`, `truthy` | `icmp` |
 //! | `feq fne flt fle fgt fge` | `fcmp oeq une olt ole ogt oge` on `double` |
-//! | `seq sne slt sle sgt sge` | R17 on the (address, byte length) of each `str`, then `icmp` with 0 |
+//! | `seq sne slt sle sgt sge` | two static strings inline (3.4): the byte lengths, `memcmp` on the shorter length, then `icmp` with 0 on the order |
 //! | `seq sne slt sle sgt sge`, a built operand | R22 on the addresses of the two boxes, stored in frame slots (AZ-0140), then `icmp` with 0 |
 //! | `dyn.binop Add` on two string boxes | R18; the status is tested, and the handle of the result goes to a slot every exit releases through R19 |
 //! | `call @f` | `call azro_fn_...`, then `load i32 pending_error` and `icmp ne 0` |
@@ -82,17 +82,33 @@
 //! `union(int, float)` needs a box and stays outside the slice.
 //!
 //! The comparison of two strings (slice R1e): `seq`, `sne`, `slt`, `sle`,
-//! `sgt` and `sge` call R17, `azro_str_cmp_static`, with the borrowed pair
-//! (address, byte length) of each operand (ABI 3.2): a literal holds it, and
-//! a `str` that crossed a block edge or a function boundary is read from its
+//! `sgt` and `sge` answer with the lexicographic order of the bytes of the
+//! two strings, `-1`, 0 or 1, as R17 defines it (the order of the code points
+//! of two valid UTF-8 strings; a prefix is less than its extension), and the
+//! operation is that order compared with 0: `icmp eq`, `ne`, `slt`, `sle`,
+//! `sgt` or `sge`. The rows raise nothing: no error edge, no test after
+//! anything and no allocation.
+//!
+//! Two static strings compare inline, with no service (ABI 3.4; decision
+//! (142) of the Director, from the note of PERF-05): each operand is its
+//! borrowed pair (address, byte length) (ABI 3.2), a literal holding it and a
+//! `str` that crossed a block edge or a function boundary being read from its
 //! box `AZVK_STR_STATIC` (ABI 3.3), the length above the kind byte in `meta`
-//! and the address in `payload`. R17 returns the lexicographic order of the
-//! bytes, `-1`, 0 or 1 (the order of the code points of two valid UTF-8
-//! strings; a prefix is less than its extension), and the operation is that
-//! order compared with 0: `icmp eq`, `ne`, `slt`, `sle`, `sgt` or `sge`. The
-//! service never fails and the rows raise nothing: no error edge, no test
-//! after the call, no allocation. A comparison of two literals is not folded
-//! here: it runs like any other, which keeps the lowering one to one.
+//! and the address in `payload`. `<`, `<=`, `>` and `>=` compare the byte
+//! lengths, run `memcmp` on the shorter length, and take the sign of its
+//! result where the bytes differ and otherwise the order of the lengths: the
+//! order R17 returns, `-1`, 0 or 1, on which one `icmp` applies the
+//! predicate against 0. `==` and `!=` compare the lengths first and read the
+//! bytes, with `memcmp` on the common length, only when the lengths are
+//! equal: two byte sequences of different lengths are never equal. `memcmp`
+//! is the function of the C library, which LLVM recognises: a comparison of
+//! two literals folds under the pipeline and a constant length is expanded
+//! inline. The rows are not folded here: a comparison of two literals runs
+//! like any other before the pipeline, which keeps the lowering one to one.
+//! R17 remains the reference semantics of the order and the service of an
+//! operand the lowering cannot prove static; the lowering of this slice
+//! meets none, a `str` operand being always one of the two static forms, so
+//! it no longer calls R17.
 //!
 //! A comparison where one operand is a built string (AZ-0140) takes the
 //! other path: generated code compares no byte and no length of a managed
@@ -101,11 +117,10 @@
 //! string the box `AZVK_STR` it is), stored in slots of the frame and passed
 //! by address; the service reads a managed string through its handle at the
 //! call and answers with the order of R17, which one `icmp` compares with 0.
-//! No pre-check precedes the call (decision (143)); two static strings keep
-//! the call of R17. The service follows the type of each operand, which the
-//! verifier of the Typed IR admits as `str` or `dynamic` (AZ-0140): a `str`
-//! value is a static string, a `dynamic` a box the producer asserts to be a
-//! string box.
+//! No pre-check precedes the call (decision (143)). The service follows the
+//! type of each operand, which the verifier of the Typed IR admits as `str`
+//! or `dynamic` (AZ-0140): a `str` value is a static string, a `dynamic` a
+//! box the producer asserts to be a string box.
 //!
 //! The concatenation of two strings (AZ-0099, slice 3): the Typed IR has no
 //! row of its own, so `+` on two strings is `dyn.binop Add` on two boxes
@@ -210,6 +225,12 @@ const EXPLICIT_BOUNDARY: &str = "an owner or a reference of the explicit memory 
 /// Why a shift of another count than a constant in `0..=63` is refused.
 const SHIFT_COUNT: &str = "a shift whose count is not a constant in 0..=63: its error edge goes through R12, which the runtime does not implement";
 
+/// `memcmp` of the C library, `int memcmp(const void*, const void*, size_t)`:
+/// the comparison of the bytes of two static strings that generated code
+/// performs without a service (ABI 3.4). LLVM knows the function: it infers
+/// what it reads, expands a constant length inline and folds two constants.
+const MEMCMP: &str = "memcmp";
+
 /// The one-line textual form of an instruction, without its location, for
 /// diagnostics.
 fn instruction_text(instruction: &Instruction) -> String {
@@ -297,12 +318,13 @@ struct Abi<'ctx> {
     floor_div: FunctionValue<'ctx>,
     rem: FunctionValue<'ctx>,
     raise: FunctionValue<'ctx>,
-    /// R17, the lexicographic comparison of two static strings, returning
-    /// the order as an `i64`.
-    str_cmp: FunctionValue<'ctx>,
-    /// R22, the comparison of two string boxes by address, a static or a
-    /// managed one each, returning the order as an `i64` (AZ-0140).
+    /// The comparison of two string boxes by address, a static or a managed
+    /// one each, returning the order as an `i64` (AZ-0140): R22.
     str_cmp_boxes: FunctionValue<'ctx>,
+    /// `memcmp` of the C library, on the shorter length of two static
+    /// strings: an `i32` whose sign is the order of the first two bytes that
+    /// differ (ABI 3.4).
+    memcmp: FunctionValue<'ctx>,
     /// R18, the concatenation of two string boxes: the box `AZVK_STR` of the
     /// rooted result goes to a caller's slot.
     concat: FunctionValue<'ctx>,
@@ -399,14 +421,14 @@ impl<'ctx> Abi<'ctx> {
             Self::fn_type(&void, &[ptr.into(), i32.into()], Some(i32.into())),
             None,
         );
-        // R17: `int64_t azro_str_cmp_static(azro_thread_t* ctx, const uint8_t* a,
-        // uint64_t a_len, const uint8_t* b, uint64_t b_len)`.
-        let str_cmp = module.add_function(
-            abi::R17_STR_CMP_STATIC,
+        // `int memcmp(const void* a, const void* b, size_t n)`: the bytes of
+        // two static strings, compared inline (ABI 3.4).
+        let memcmp = module.add_function(
+            MEMCMP,
             Self::fn_type(
                 &void,
-                &[ptr.into(), ptr.into(), i64.into(), ptr.into(), i64.into()],
-                Some(i64.into()),
+                &[ptr.into(), ptr.into(), i64.into()],
+                Some(i32.into()),
             ),
             None,
         );
@@ -483,8 +505,8 @@ impl<'ctx> Abi<'ctx> {
             floor_div,
             rem,
             raise,
-            str_cmp,
             str_cmp_boxes,
+            memcmp,
             concat,
             release,
             mem_alloc,
@@ -2294,9 +2316,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                         self.float_compare(FloatPredicate::OGE, l, r, &name, position)?
                     }
                     // Slice R1e, and AZ-0140 for a built string: the six
-                    // comparisons on two `str` operands are the order R17
-                    // (two static strings) or R22 (a built operand) returns,
-                    // compared with 0.
+                    // comparisons on two `str` operands are the order of the
+                    // bytes, inline for two static strings and the order R22
+                    // returns for a built operand, compared with 0.
                     (BinaryOp::SEq, _, _) => {
                         self.string_compare(IntPredicate::EQ, lhs, rhs, &name, position)?
                     }
@@ -2762,30 +2784,37 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(result.as_basic_value().into_int_value())
     }
 
-    /// `seq sne slt sle sgt sge` on two `str` operands (slice R1e): R17 reads
-    /// the borrowed pair of each and returns the lexicographic order of their
-    /// UTF-8 bytes, `-1`, 0 or 1, as the interpreter compares two `str`
-    /// values (a prefix is less than its extension); the operation is that
-    /// order compared with 0. The service never fails and the rows raise
-    /// nothing: no error edge and no test after the call.
+    /// `seq sne slt sle sgt sge` on two `str` operands (slice R1e): the
+    /// lexicographic order of their UTF-8 bytes, `-1`, 0 or 1, as R17 defines
+    /// it (a prefix is less than its extension), compared with 0. The rows
+    /// raise nothing: no error edge and no test after anything.
     ///
     /// The verifier admits each operand as `str` or `dynamic` (AZ-0140): a
     /// `str` value is a static string, the borrowed pair of a literal or the
     /// box `AZVK_STR_STATIC` of a value that crossed an edge; a `dynamic` is
     /// a box the producer asserts to be a string box, static or managed. The
-    /// service follows the types, which is what keeps the lowering sound for
-    /// every module the verifier admits: two `str` operands call R17 on
-    /// their pairs, exactly as before; with a `dynamic` operand the lowering
-    /// compares no byte and no length itself (M7): the two boxes, a literal
-    /// taking its box `AZVK_STR_STATIC`, go to slots of the frame and R22,
-    /// `azro_str_cmp`, receives their addresses, as R18 receives its
-    /// operands. The service reads a managed string through its handle at
-    /// the call, so a pause that moved the objects before it changes nothing,
-    /// answers with the order of R17, and refuses a box of another kind with
-    /// the code of a type error; the operation is again that order compared
-    /// with 0, one `icmp`. No pre-check precedes the call (decision (143) of
-    /// the Director). The case of two static strings is exactly the call of
-    /// R17 it was: R22 complements R17, it does not replace it.
+    /// path follows the types, which is what keeps the lowering sound for
+    /// every module the verifier admits.
+    ///
+    /// Two static strings compare inline, with no service (ABI 3.4; decision
+    /// (142) of the Director): `<`, `<=`, `>` and `>=` through
+    /// [`Self::static_order`], which builds the order R17 returns from the
+    /// byte lengths and `memcmp`, then one `icmp` against 0; `==` and `!=`
+    /// through [`Self::static_equality`], which compares the lengths first
+    /// and reads the bytes only when they are equal. R17 stays the reference
+    /// semantics of the order and the service of an operand the lowering
+    /// cannot prove static; a `str` operand is always a static string here,
+    /// so this lowering no longer calls it.
+    ///
+    /// With a `dynamic` operand the lowering compares no byte and no length
+    /// itself (M7): the two boxes, a literal taking its box `AZVK_STR_STATIC`,
+    /// go to slots of the frame and R22, `azro_str_cmp`, receives their
+    /// addresses, as R18 receives its operands. The service reads a managed
+    /// string through its handle at the call, so a pause that moved the
+    /// objects before it changes nothing, answers with the order of R17, and
+    /// refuses a box of another kind with the code of a type error; the
+    /// operation is again that order compared with 0, one `icmp`. No
+    /// pre-check precedes the call (decision (143) of the Director).
     fn string_compare(
         &mut self,
         predicate: IntPredicate,
@@ -2795,41 +2824,189 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
         let both_str = self.ty(lhs)? == Type::Str && self.ty(rhs)? == Type::Str;
-        let order = if both_str {
-            self.pairs_order(lhs, rhs, position)?
-        } else {
-            self.boxes_order(lhs, rhs, position)?
-        };
-        self.compare(predicate, order, self.abi.i64.const_zero(), name, position)
-    }
-
-    /// The order of two static strings through R17: each operand as its
-    /// borrowed pair of address and byte length.
-    fn pairs_order(
-        &mut self,
-        lhs: &ValueId,
-        rhs: &ValueId,
-        position: &str,
-    ) -> Result<IntValue<'ctx>, LoweringError> {
+        if !both_str {
+            let order = self.boxes_order(lhs, rhs, position)?;
+            return self.compare(predicate, order, self.abi.i64.const_zero(), name, position);
+        }
         let (left, left_len) = self.str_parts(self.value(lhs)?, position)?;
         let (right, right_len) = self.str_parts(self.value(rhs)?, position)?;
+        match predicate {
+            IntPredicate::EQ | IntPredicate::NE => self.static_equality(
+                predicate,
+                (left, left_len),
+                (right, right_len),
+                name,
+                position,
+            ),
+            IntPredicate::SLT | IntPredicate::SLE | IntPredicate::SGT | IntPredicate::SGE => {
+                let order = self.static_order(left, left_len, right, right_len, position)?;
+                self.compare(predicate, order, self.abi.i64.const_zero(), name, position)
+            }
+            _ => Err(self.internal(
+                position,
+                "a comparison of two strings carries a predicate that is not one of the six",
+            )),
+        }
+    }
+
+    /// The lexicographic order of two static strings as R17 defines it,
+    /// `-1`, 0 or 1 in an `i64`, built inline (ABI 3.4): `memcmp` on the
+    /// shorter of the two byte lengths, whose sign is the order of the bytes
+    /// where they differ, and otherwise the order of the lengths, since a
+    /// proper prefix is less than its extension.
+    fn static_order(
+        &self,
+        left: PointerValue<'ctx>,
+        left_len: IntValue<'ctx>,
+        right: PointerValue<'ctx>,
+        right_len: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        let i64 = self.abi.i64;
+        let zero = i64.const_zero();
+        let one = i64.const_int(1, false);
+        let minus_one = i64.const_int(u64::MAX, false);
+        let build = |error: BuilderError| self.llvm(position, error);
+        let left_shorter = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, left_len, right_len, "str.len.lt")
+            .map_err(build)?;
+        let left_longer = self
+            .builder
+            .build_int_compare(IntPredicate::SGT, left_len, right_len, "str.len.gt")
+            .map_err(build)?;
+        // The shorter length: the bytes the two strings both have.
+        let shorter = self
+            .builder
+            .build_select(left_shorter, left_len, right_len, "str.shorter")
+            .map_err(build)?
+            .into_int_value();
+        let bytes = self.memcmp(left, right, shorter, position)?;
+        let bytes_less = self
+            .builder
+            .build_int_compare(
+                IntPredicate::SLT,
+                bytes,
+                self.abi.i32.const_zero(),
+                "str.bytes.lt",
+            )
+            .map_err(build)?;
+        let bytes_greater = self
+            .builder
+            .build_int_compare(
+                IntPredicate::SGT,
+                bytes,
+                self.abi.i32.const_zero(),
+                "str.bytes.gt",
+            )
+            .map_err(build)?;
+        // The order of the lengths: -1, 0 or 1 as the left one is shorter,
+        // equal or longer.
+        let longer = self
+            .builder
+            .build_select(left_longer, one, zero, "str.len.longer")
+            .map_err(build)?
+            .into_int_value();
+        let lengths_order = self
+            .builder
+            .build_select(left_shorter, minus_one, longer, "str.len.order")
+            .map_err(build)?
+            .into_int_value();
+        // The order: that of the bytes where they differ, of the lengths
+        // where they do not.
+        let greater = self
+            .builder
+            .build_select(bytes_greater, one, lengths_order, "str.order.greater")
+            .map_err(build)?
+            .into_int_value();
+        let order = self
+            .builder
+            .build_select(bytes_less, minus_one, greater, "str.order")
+            .map_err(build)?;
+        Ok(order.into_int_value())
+    }
+
+    /// `==` or `!=` on two static strings, inline (ABI 3.4): the byte lengths
+    /// are compared first, and the bytes are read, with `memcmp` on their
+    /// common length, only when the lengths are equal, since two byte
+    /// sequences of different lengths are never equal. The comparison takes
+    /// an edge of its own, to the block of the bytes or to the end block,
+    /// where a `phi` holds the answer: the predicate applied to the result
+    /// of `memcmp` against 0 when the lengths are equal, and otherwise the
+    /// value for two strings of different lengths, `false` for `==` and
+    /// `true` for `!=`.
+    fn static_equality(
+        &mut self,
+        predicate: IntPredicate,
+        left: (PointerValue<'ctx>, IntValue<'ctx>),
+        right: (PointerValue<'ctx>, IntValue<'ctx>),
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let (left, left_len) = left;
+        let (right, right_len) = right;
+        // The names first: the closure below holds `self` shared.
+        let bytes_block_name = self.fresh_name("str.bytes.");
+        let end_block_name = self.fresh_name("str.end.");
+        let from = self
+            .builder
+            .get_insert_block()
+            .expect("a block is being lowered");
+        let build = |error: BuilderError| self.llvm(position, error);
+        let bytes_block = self
+            .context
+            .append_basic_block(self.value, &bytes_block_name);
+        let end_block = self.context.append_basic_block(self.value, &end_block_name);
+        let same_len = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, left_len, right_len, "str.len.eq")
+            .map_err(build)?;
+        self.builder
+            .build_conditional_branch(same_len, bytes_block, end_block)
+            .map_err(build)?;
+        self.builder.position_at_end(bytes_block);
+        // The lengths are equal: either is the common length.
+        let bytes = self.memcmp(left, right, left_len, position)?;
+        let same_bytes = self
+            .builder
+            .build_int_compare(predicate, bytes, self.abi.i32.const_zero(), "str.bytes.cmp")
+            .map_err(build)?;
+        self.builder
+            .build_unconditional_branch(end_block)
+            .map_err(build)?;
+        self.builder.position_at_end(end_block);
+        let answer = self.builder.build_phi(self.abi.i1, name).map_err(build)?;
+        // Lengths that differ decide: the two strings are not equal.
+        let unequal = self
+            .abi
+            .i1
+            .const_int(u64::from(matches!(predicate, IntPredicate::NE)), false);
+        answer.add_incoming(&[(&unequal, from), (&same_bytes, bytes_block)]);
+        Ok(Val::Bool(answer.as_basic_value().into_int_value()))
+    }
+
+    /// `memcmp` on the first `len` bytes of two static strings: an `i32`
+    /// that is negative, zero or positive as the first pair of bytes that
+    /// differs, both read as unsigned, is less, equal or greater in `left`.
+    /// A length of 0 reads nothing and gives 0.
+    fn memcmp(
+        &self,
+        left: PointerValue<'ctx>,
+        right: PointerValue<'ctx>,
+        len: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
         let call = self
             .builder
             .build_call(
-                self.abi.str_cmp,
-                &[
-                    self.ctx().into(),
-                    left.into(),
-                    left_len.into(),
-                    right.into(),
-                    right_len.into(),
-                ],
-                "",
+                self.abi.memcmp,
+                &[left.into(), right.into(), len.into()],
+                "str.bytes",
             )
             .map_err(|error| self.llvm(position, error))?;
         match call.try_as_basic_value() {
-            ValueKind::Basic(BasicValueEnum::IntValue(order)) => Ok(order),
-            _ => Err(self.internal(position, "azro_str_cmp_static did not return its i64 order")),
+            ValueKind::Basic(BasicValueEnum::IntValue(result)) => Ok(result),
+            _ => Err(self.internal(position, "memcmp did not return its i32 result")),
         }
     }
 
