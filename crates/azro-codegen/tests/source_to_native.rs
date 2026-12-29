@@ -249,6 +249,10 @@ case!(
 case!(syntax_unless_compiles_from_source, "syntax_unless");
 case!(syntax_until_compiles_from_source, "syntax_until");
 case!(syntax_repeat_compiles_from_source, "syntax_repeat");
+case!(
+    syntax_augmented_assignment_compiles_from_source,
+    "syntax_augmented_assignment"
+);
 case!(syntax_power_compiles_from_source, "syntax_power");
 case!(float_literals_compiles_from_source, "float_literals");
 case!(float_arithmetic_compiles_from_source, "float_arithmetic");
@@ -275,7 +279,7 @@ case!(
 /// The list of [`ACCEPTED`] is the complement of the refused cases.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 35);
+    assert_eq!(ACCEPTED.len(), 36);
     assert_eq!(source::ACCEPTED_L1.len(), 9);
 }
 
@@ -302,11 +306,6 @@ refused!(
     "which is neither a parameter nor a local"
 );
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
-refused!(
-    the_concatenation_of_strings_is_refused,
-    "syntax_augmented_assignment",
-    "concatenation of strings"
-);
 refused!(a_class_is_refused, "syntax_class", "a class");
 refused!(an_import_is_refused, "syntax_import", "an import");
 refused!(a_lambda_is_refused, "syntax_lambda", "");

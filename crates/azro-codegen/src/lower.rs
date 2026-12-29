@@ -26,6 +26,7 @@
 //! | `ieq .. ige`, `beq bne`, `truthy` | `icmp` |
 //! | `feq fne flt fle fgt fge` | `fcmp oeq une olt ole ogt oge` on `double` |
 //! | `seq sne slt sle sgt sge` | R17 on the (address, byte length) of each `str`, then `icmp` with 0 |
+//! | `dyn.binop Add` on two string boxes | R18; the status is tested, and the handle of the result goes to a slot every exit releases through R19 |
 //! | `call @f` | `call azro_fn_...`, then `load i32 pending_error` and `icmp ne 0` |
 //! | `print %v` | the box stored to an entry-block slot, then R3, the status tested |
 //! | `raise C` | R7, then the error return |
@@ -91,12 +92,29 @@
 //! service never fails and the rows raise nothing: no error edge, no test
 //! after the call, no allocation. A comparison of two literals is not folded
 //! here: it runs like any other, which keeps the lowering one to one.
+//!
+//! The concatenation of two strings (AZ-0099, slice 3): the Typed IR has no
+//! row of its own, so `+` on two strings is `dyn.binop Add` on two boxes
+//! (4.11). The lowering builds that operation as the concatenation R18,
+//! `azro_str_concat`, when [`abi::string_plan`] knows both operands to be
+//! string boxes: a `box` of a `str` (the box `AZVK_STR_STATIC`), the result
+//! of a concatenation (the box `AZVK_STR`), or a block parameter one of them
+//! reaches. R18 builds the result on the managed heap, roots it in a handle
+//! of the thread and returns its box; the handle also goes to a slot of the
+//! frame, started from no handle, that every exit of the function releases
+//! through R19, `azro_rt_release_handle` (rule M5: the normal return, an
+//! early `return` and the error edge release the same handles). The result
+//! prints through R3, which reads a box `AZVK_STR` through its handle (M7),
+//! and concatenates again. It does not cross a function boundary: the
+//! lowering refuses it as an argument or a returned value, because the
+//! function releases its handle on its exit. Every other `dyn.binop` stays
+//! refused, as before.
 
 use std::collections::{HashMap, HashSet};
 
 use azro_ir::{
     BinaryOp, Block, ErrorCode, Function, Instruction, Kind, Label, Module as IrModule, Op,
-    Terminator, Type, UnaryOp, ValueId,
+    OperatorCode, Terminator, Type, UnaryOp, ValueId,
 };
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::{Builder, BuilderError};
@@ -221,6 +239,11 @@ struct Abi<'ctx> {
     /// R17, the lexicographic comparison of two static strings, returning
     /// the order as an `i64`.
     str_cmp: FunctionValue<'ctx>,
+    /// R18, the concatenation of two string boxes: the box `AZVK_STR` of the
+    /// rooted result goes to a caller's slot.
+    concat: FunctionValue<'ctx>,
+    /// R19, the release of a handle.
+    release: FunctionValue<'ctx>,
     /// The intrinsic `llvm.floor.f64`, for `fmod` and `ffloor_div`.
     floor: FunctionValue<'ctx>,
     /// The intrinsic `llvm.pow.f64`, for `fpow`.
@@ -316,6 +339,23 @@ impl<'ctx> Abi<'ctx> {
             ),
             None,
         );
+        // R18: `azro_status_t azro_str_concat(azro_thread_t* ctx, const azro_value_t* a,
+        // const azro_value_t* b, azro_value_t* out)`.
+        let concat = module.add_function(
+            abi::R18_STR_CONCAT,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R19: `azro_status_t azro_rt_release_handle(azro_thread_t* ctx, uint64_t handle)`.
+        let release = module.add_function(
+            abi::R19_RELEASE_HANDLE,
+            Self::fn_type(&void, &[ptr.into(), i64.into()], Some(i32.into())),
+            None,
+        );
         let floor = module.add_function(
             abi::LLVM_FLOOR_F64,
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),
@@ -340,6 +380,8 @@ impl<'ctx> Abi<'ctx> {
             rem,
             raise,
             str_cmp,
+            concat,
+            release,
             floor,
             pow,
         }
@@ -581,6 +623,9 @@ pub fn lower_module<'ctx>(
             old_depth: None,
             entry_term: None,
             fresh: 0,
+            plan: abi::string_plan(function),
+            handle_slots: Vec::new(),
+            handle_of: HashMap::new(),
         }
         .lower()?;
     }
@@ -617,6 +662,16 @@ struct FunctionLowerer<'f, 'ctx> {
     entry_term: Option<InstructionValue<'ctx>>,
     /// A counter for the names of generated blocks and values.
     fresh: u32,
+    /// Which `dyn.binop Add` are concatenations and which values may carry a
+    /// handle ([`abi::string_plan`]).
+    plan: abi::StringPlan<'f>,
+    /// One slot per concatenation of the plan, created before any block
+    /// lowers: each holds the handle of its concatenation or
+    /// [`abi::NO_HANDLE`], and every exit releases each of them through R19
+    /// (rule M5), whichever block was lowered first.
+    handle_slots: Vec<PointerValue<'ctx>>,
+    /// The handle slot of each concatenation, by the value it defines.
+    handle_of: HashMap<&'f str, PointerValue<'ctx>>,
 }
 
 impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
@@ -736,12 +791,75 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
     }
 
-    /// The exit half of the bracket, then `ret`: on both returns.
+    /// An `alloca` of an `i64` in the prologue `entry` that holds no handle
+    /// from the start of the function: the slot of a handle a concatenation
+    /// registers, which an exit releases whether or not the concatenation
+    /// ran (R19 accepts the handle that names no slot). The builder returns
+    /// to the block it was building.
+    fn entry_handle_slot(&mut self, prefix: &str) -> Result<PointerValue<'ctx>, LoweringError> {
+        let slot = self.entry_alloca(self.abi.i64, prefix)?;
+        let current = self.builder.get_insert_block();
+        let term = self
+            .entry_term
+            .expect("the prologue is built before any instruction");
+        self.builder.position_before(&term);
+        let none = self.abi.i64.const_int(abi::NO_HANDLE, false);
+        let stored = self
+            .builder
+            .build_store(slot, none)
+            .map_err(|error| self.llvm(format!("@{}", self.ir.name.as_str()), error));
+        if let Some(current) = current {
+            self.builder.position_at_end(current);
+        }
+        stored?;
+        Ok(slot)
+    }
+
+    /// Rule M5: every handle the function registered is released, in order
+    /// of registration, before the exit half of the bracket. The status of
+    /// R19 is not branched on: the service fails only for a handle that names
+    /// no live slot, a fault of the lowering, and then records code 7, which
+    /// the caller or the end of the program reports (6.5); branching to `err`
+    /// from the error return itself would not end.
+    fn release_handles(&self, position: &str) -> Result<(), LoweringError> {
+        for slot in &self.handle_slots {
+            let handle = self
+                .builder
+                .build_load(self.abi.i64, *slot, "")
+                .map_err(|error| self.llvm(position, error))?
+                .into_int_value();
+            self.builder
+                .build_call(self.abi.release, &[self.ctx().into(), handle.into()], "")
+                .map_err(|error| self.llvm(position, error))?;
+        }
+        Ok(())
+    }
+
+    /// A value that may carry a handle does not leave its function: the
+    /// function releases the handle on every exit, so an argument or a
+    /// returned value would hand out a released handle. Refused until a
+    /// later slice moves the release to the receiver.
+    fn crosses_no_boundary(&self, id: &ValueId, position: &str) -> Result<(), LoweringError> {
+        if self.plan.managed.contains(id.as_str()) {
+            return Err(unsupported(
+                position,
+                format!("the managed string {id}"),
+                "a managed string does not cross a function boundary in this slice: the function \
+                 releases its handle on every exit (rule M5), so an argument or a returned value \
+                 would carry a released handle",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The exit half of the bracket, then `ret`: on both returns. Every
+    /// handle of the function is released first (rule M5).
     fn return_value(
         &self,
         value: Option<BasicValueEnum<'ctx>>,
         position: &str,
     ) -> Result<(), LoweringError> {
+        self.release_handles(position)?;
         if let Some(old_depth) = self.old_depth {
             let depth = self.thread_field(abi::THREAD_CALL_DEPTH, position)?;
             self.builder
@@ -911,6 +1029,15 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
         self.lower_prologue(is_module_body)?;
         self.lower_parameters()?;
+        // The slot of every handle the function may register exists before
+        // any block lowers: an exit, the error edge or a block that raises
+        // releases every slot, whatever the order of the blocks.
+        let concatenations: Vec<&'f str> = self.plan.concatenations.iter().copied().collect();
+        for id in concatenations {
+            let slot = self.entry_handle_slot("concat.handle.")?;
+            self.handle_slots.push(slot);
+            self.handle_of.insert(id, slot);
+        }
         for block in &self.ir.blocks {
             if self.reachable.contains(block.label.as_str()) {
                 self.lower_block(block)?;
@@ -1216,6 +1343,92 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Val::Str { data, len }
     }
 
+    /// The box of a string operand of R18: a literal takes its box
+    /// `AZVK_STR_STATIC` (3.3); a value that crossed an edge or is a
+    /// concatenation result is its box already.
+    fn string_box(
+        &mut self,
+        operand: &ValueId,
+        position: &str,
+    ) -> Result<StructValue<'ctx>, LoweringError> {
+        match self.value(operand)? {
+            Val::Str { .. } => self.box_value(self.value(operand)?, position),
+            Val::Box(boxed) => Ok(boxed),
+            _ => Err(self.internal(
+                position,
+                format!("operand {operand} is not a string where the plan admits it"),
+            )),
+        }
+    }
+
+    /// `dyn.binop Add` on two string boxes (AZ-0099, slice 3): R18 builds
+    /// the result on the managed heap and roots it. The two operand boxes
+    /// are stored to slots of the entry block so that their addresses can be
+    /// passed (4.3); the status is tested before the result is read; the box
+    /// `AZVK_STR` of the result is the value, and its handle also goes to a
+    /// slot of the frame that every exit releases through R19 (rule M5).
+    fn string_concat(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        lhs: &ValueId,
+        rhs: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let left = self.string_box(lhs, position)?;
+        let right = self.string_box(rhs, position)?;
+        let left_slot = self.entry_alloca(self.abi.value, "concat.a.")?;
+        let right_slot = self.entry_alloca(self.abi.value, "concat.b.")?;
+        let out = self.entry_alloca(self.abi.value, "concat.out.")?;
+        self.builder
+            .build_store(left_slot, left)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder
+            .build_store(right_slot, right)
+            .map_err(|error| self.llvm(position, error))?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.concat,
+                &[
+                    self.ctx().into(),
+                    left_slot.into(),
+                    right_slot.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R18 returns AZ_ERR_OUT_OF_MEMORY on an exhausted heap, the error
+        // 13 over the limit of the language, and the error 14 on a target
+        // without a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let handle_slot = *self
+            .handle_of
+            .get(defined.map_or("", ValueId::as_str))
+            .ok_or_else(|| {
+                self.internal(
+                    position,
+                    "a concatenation has no handle slot: the plan and the lowering differ",
+                )
+            })?;
+        self.builder
+            .build_store(handle_slot, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
     /// R5 or R6 on two ints, the result read only after the status is tested
     /// (4.5).
     fn integer_service(
@@ -1294,6 +1507,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     other => self.box_value(other, position)?,
                 };
                 define(self, Val::Box(boxed));
+            }
+            // The concatenation of two strings (AZ-0099, slice 3): the one
+            // `dyn.binop` the lowering builds, when the plan knows both
+            // operands to be string boxes.
+            Op::DynBinop {
+                op: OperatorCode::Add,
+                lhs,
+                rhs,
+            } if self.plan.strings.contains(lhs.as_str())
+                && self.plan.strings.contains(rhs.as_str()) =>
+            {
+                let value = self.string_concat(result, lhs, rhs, &name, position)?;
+                define(self, value);
             }
             Op::KindTest { .. }
             | Op::Unbox { .. }
@@ -1662,6 +1888,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
                     vec![self.ctx().into()];
                 for arg in args {
+                    self.crosses_no_boundary(arg, position)?;
                     let value = self.boundary_value(self.value(arg)?, position)?;
                     arguments.push(value.into());
                 }
@@ -2010,6 +2237,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Terminator::Ret {
                 value: Some(value), ..
             } => {
+                self.crosses_no_boundary(value, position)?;
                 let returned = self.boundary_value(self.value(value)?, position)?;
                 self.return_value(Some(returned), position)?;
             }

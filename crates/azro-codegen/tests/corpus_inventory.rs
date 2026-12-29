@@ -77,6 +77,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "syntax_power",
         "accepted from source by the native entry (slice R1d): `**` on two ints is the wrapping power for a constant exponent and a float for a negative one; the driver waits for a hand-built fixture",
     ),
+    (
+        "syntax_augmented_assignment",
+        "accepted from source by the native entry (slice 3): `+=` on a str builds the string on the managed heap through R18, prints it through R3 and releases its handle on the exit; the driver waits for a hand-built fixture",
+    ),
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the
@@ -235,9 +239,9 @@ pub const ASYNC_AWAIT: Reason = Reason::translated(
     "an `async` function and `await`: outside the subset of the translation; no slice lifts it",
     "an `async` function",
 );
-pub const STRING_CONCATENATION: Reason = Reason::translated(
-    "the concatenation of strings with `+` or `+=`: it builds a string at run time; it waits for the managed heap (AZ-0099)",
-    "concatenation of strings",
+pub const STRING_REPETITION: Reason = Reason::translated(
+    "the repetition of a string with `*`: it builds a string at run time and waits for its lowering (AZ-0140); the concatenation with `+` is served since the managed heap (AZ-0099)",
+    "the operator `*` on a `str`",
 );
 pub const CLASS: Reason = Reason::translated(
     "a class definition, its constructor, its instances and its methods: the translation has no rule for them; no slice lifts it",
@@ -365,7 +369,6 @@ const REFUSED_L0: &[Refused] = &[
         4,
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
-    refused("syntax_augmented_assignment", &STRING_CONCATENATION, 14, 1),
     refused("syntax_class", &CLASS, 2, 1),
     refused("syntax_closure", &LAMBDA, 3, 12),
     refused("syntax_first_class_functions", &CALL_OF_A_LOCAL, 5, 12),
@@ -432,7 +435,7 @@ const REFUSED_L1: &[Refused] = &[
     refused("slice_step_zero", &LIST, 3, 6),
     refused("slice_string", &STRING_SLICE, 4, 3),
     refused("string_add_type_error", &PLUS_ON_STR, 2, 3),
-    refused("string_concat_repeat", &STRING_CONCATENATION, 2, 3),
+    refused("string_concat_repeat", &STRING_REPETITION, 4, 3),
     refused("string_escape_above_range", &STRING_ESCAPE, 3, 4),
     refused("string_escape_forms", &BUILT_IN, 3, 3),
     refused("string_escape_non_hex_digit", &STRING_ESCAPE, 3, 4),
@@ -782,7 +785,7 @@ reason! {
     a_chained_comparison_is_refused_by_the_parser => PARSE_CHAINED_COMPARISON, "chained_comparison", ["? 1 < 2 < 3\n", 1, 9];
     a_declaration_of_a_type_is_refused_by_the_parser => PARSE_TYPE_DECLARATION, "type_declaration", ["type Pair = 3\n", 1, 6];
     an_async_function_is_refused => ASYNC_AWAIT, "async_await", ["async fn answer()\n    return 42\n", 1, 1];
-    the_concatenation_of_strings_is_refused => STRING_CONCATENATION, "string_concatenation", ["s = \"ab\"\n? s + \"cd\"\n", 2, 3, "s = \"ab\"\ns += \"cd\"\n", 2, 1];
+    the_repetition_of_a_string_is_refused => STRING_REPETITION, "string_repetition", ["? \"ab\" * 3\n", 1, 3, "s = \"ab\"\n? s * 2\n", 2, 3];
     a_class_definition_is_refused => CLASS, "class", ["class Point\n    fn sum(self)\n        return 1\n", 1, 1];
     a_lambda_is_refused => LAMBDA, "lambda", ["double = x => x * 2\n", 1, 10];
     a_call_of_a_local_is_refused => CALL_OF_A_LOCAL, "call_of_a_local", ["fn apply(f, x)\n    return f(x)\n", 2, 12];

@@ -10,8 +10,16 @@
 //!
 //! - **Layout.** A reference is the object start ([`super::object`]). The
 //!   forwarding pointer and its two bits are the two low bits and the body of
-//!   the header word; every other per-object bit of the collector is side
-//!   metadata, so the collector never writes into a live object's header.
+//!   the header word, written before a copy and cleared after it; the log,
+//!   mark and large-object bits are side metadata, so the collector writes
+//!   into the header word of a live object only while it copies it.
+//! - **Slots.** A reference slot is an [`AzroSlot`]: a word with a reference
+//!   or zero, read and written atomically, which answers the address the
+//!   per-field side metadata of LXR is indexed by.
+//! - **Large objects.** An object above `MAX_IMMIX_OBJECT_SIZE` (16 KiB) is
+//!   allocated in the large-object space with the semantics `Los`; the Immix
+//!   allocator refuses such a size (a debug build panics, a release build
+//!   would write past the block).
 //! - **Scanning.** An object's reference slots are those of its kind and only
 //!   those; the roots of a thread are the live slots of its root structure,
 //!   which the collector rewrites in place (rule M1).
@@ -30,7 +38,7 @@ use mmtk::Mutator;
 use mmtk::util::copy::{CopySemantics, GCWorkerCopyContext};
 use mmtk::util::opaque_pointer::{VMMutatorThread, VMThread, VMWorkerThread};
 use mmtk::util::{Address, ObjectReference};
-use mmtk::vm::slot::{MemorySlice, SimpleSlot};
+use mmtk::vm::slot::{MemorySlice, SimpleSlot, Slot};
 use mmtk::vm::{
     ActivePlan, Collection, GCThreadContext, ObjectModel, ReferenceGlue, RootsWorkFactory,
     Scanning, SlotVisitor, VMBinding, VMGlobalFieldUnlogBitSpec, VMGlobalLogBitSpec,
@@ -52,8 +60,8 @@ impl VMBinding for AzroVM {
     type VMReferenceGlue = Self;
     type VMScanning = Self;
     /// A reference slot is a word holding the address of the object it names,
-    /// or zero.
-    type VMSlot = SimpleSlot;
+    /// or zero ([`AzroSlot`]).
+    type VMSlot = AzroSlot;
     type VMMemorySlice = AzroMemorySlice;
 
     /// Every object is one word aligned, so a request of the size of an object
@@ -64,21 +72,56 @@ impl VMBinding for AzroVM {
     const USE_ALLOCATION_OFFSET: bool = false;
 }
 
-/// A range of heap memory whose words are reference slots ([`SimpleSlot`]).
+/// A reference slot of Azro: a word holding the address of the object it
+/// names, or zero. MMTk's own [`SimpleSlot`] does not implement
+/// [`Slot::to_address`], which the field barrier of LXR calls to reach the
+/// per-field side metadata (its `unimplemented!()` answered the first real
+/// store into a field of a published object); this type adds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AzroSlot(SimpleSlot);
+
+impl AzroSlot {
+    /// The slot at `address`, a word holding a reference or zero.
+    pub(crate) fn from_address(address: Address) -> Self {
+        Self(SimpleSlot::from_address(address))
+    }
+}
+
+// SAFETY: a slot is an address in the heap of the process, which every thread
+// of the collector may access; it carries no data of its own.
+unsafe impl Send for AzroSlot {}
+// SAFETY: as for `Send`: the slot is a plain address.
+unsafe impl Sync for AzroSlot {}
+
+impl Slot for AzroSlot {
+    fn load(&self) -> Option<ObjectReference> {
+        self.0.load()
+    }
+
+    fn store(&self, object: ObjectReference) {
+        self.0.store(object)
+    }
+
+    fn to_address(&self) -> Address {
+        self.0.as_address()
+    }
+}
+
+/// A range of heap memory whose words are reference slots ([`AzroSlot`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AzroMemorySlice {
     range: Range<Address>,
 }
 
 impl MemorySlice for AzroMemorySlice {
-    type SlotType = SimpleSlot;
-    type SlotIterator = std::vec::IntoIter<SimpleSlot>;
+    type SlotType = AzroSlot;
+    type SlotIterator = std::vec::IntoIter<AzroSlot>;
 
     fn iter_slots(&self) -> Self::SlotIterator {
         let mut slots = Vec::new();
         let mut cursor = self.range.start;
         while cursor < self.range.end {
-            slots.push(SimpleSlot::from_address(cursor));
+            slots.push(AzroSlot::from_address(cursor));
             cursor += object::OBJECT_ALIGN;
         }
         slots.into_iter()
@@ -257,13 +300,13 @@ impl Scanning<AzroVM> for AzroVM {
     fn scan_object(
         _tls: VMWorkerThread,
         object: ObjectReference,
-        slot_visitor: &mut impl SlotVisitor<SimpleSlot>,
+        slot_visitor: &mut impl SlotVisitor<AzroSlot>,
     ) {
         let start = object.to_raw_address();
         let kind = object::header_kind(Self::header(object));
         debug_assert!(object::object_bytes(object::header_word(kind, 0)).is_some());
         for offset in object::reference_slot_offsets(kind) {
-            slot_visitor.visit_slot(SimpleSlot::from_address(start + *offset));
+            slot_visitor.visit_slot(AzroSlot::from_address(start + *offset));
         }
     }
 
@@ -273,7 +316,7 @@ impl Scanning<AzroVM> for AzroVM {
     fn scan_roots_in_mutator_thread(
         _tls: VMWorkerThread,
         mutator: &mut Mutator<Self>,
-        mut factory: impl RootsWorkFactory<SimpleSlot>,
+        mut factory: impl RootsWorkFactory<AzroSlot>,
     ) {
         let slots = state::root_slots(mutator.mutator_tls);
         if !slots.is_empty() {
@@ -283,7 +326,7 @@ impl Scanning<AzroVM> for AzroVM {
 
     /// The runtime keeps no global reference to a managed object in this
     /// slice, so there is no other root to scan.
-    fn scan_vm_specific_roots(_tls: VMWorkerThread, _factory: impl RootsWorkFactory<SimpleSlot>) {}
+    fn scan_vm_specific_roots(_tls: VMWorkerThread, _factory: impl RootsWorkFactory<AzroSlot>) {}
 
     fn notify_initial_thread_scan_complete(_partial_scan: bool, _tls: VMWorkerThread) {}
 
@@ -328,12 +371,49 @@ impl Collection<AzroVM> for AzroVM {
         state::spawn_worker(context);
     }
 
-    /// Returns, so that `alloc` returns a zero address and the entry reports
-    /// the error 15. The thread-local flag tells the two apart from an
-    /// allocation refused for another reason.
-    fn out_of_memory(_tls: VMThread, _error: mmtk::util::alloc::AllocationError) {
-        state::record_out_of_memory();
+    /// Answers MMTk's report of an allocation it could not satisfy. A heap
+    /// OOM returns, so the allocation loop collects and the entry answers
+    /// the error 15; the thread-local flag tells it apart from a refusal for
+    /// another reason. A critical OOM, the operating system unable to give
+    /// the heap memory, aborts the process: MMTk executes `unreachable!()`
+    /// once this callback returns for that kind (`util/os/memory.rs`), so
+    /// returning is not an option (condition C1 of the review of VERIFY-18).
+    fn out_of_memory(_tls: VMThread, error: mmtk::util::alloc::AllocationError) {
+        match out_of_memory_decision(&error) {
+            OutOfMemory::Recover => state::record_out_of_memory(),
+            OutOfMemory::Abort => abort_critical_out_of_memory(),
+        }
     }
+}
+
+/// What the binding does with an allocation MMTk could not satisfy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutOfMemory {
+    /// The heap is too small for the request: return, and the entry answers
+    /// the error 15 after the collection MMTk ran.
+    Recover,
+    /// The operating system cannot give the heap memory: abort.
+    Abort,
+}
+
+/// The decision for an allocation MMTk could not satisfy: the critical kind
+/// aborts, the heap kind recovers (`AllocationError`, MMTk `util/alloc/allocator.rs`).
+pub fn out_of_memory_decision(error: &mmtk::util::alloc::AllocationError) -> OutOfMemory {
+    match error {
+        mmtk::util::alloc::AllocationError::MmapOutOfMemory => OutOfMemory::Abort,
+        mmtk::util::alloc::AllocationError::HeapOutOfMemory => OutOfMemory::Recover,
+    }
+}
+
+/// Ends the process after a critical OOM: one line on stderr, in the form
+/// of the lines of R1, then an abort. The line is the only write of the
+/// runtime that is not a diagnostic of the contract: the process is dying
+/// and MMTk would execute `unreachable!()` instead.
+pub fn abort_critical_out_of_memory() -> ! {
+    crate::write_stderr_line(
+        "error: azro runtime: the operating system cannot give the managed heap more memory; aborting\n",
+    );
+    std::process::abort()
 }
 
 impl ActivePlan<AzroVM> for AzroVM {

@@ -12,7 +12,7 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,11 +20,10 @@ use mmtk::util::Address;
 use mmtk::util::opaque_pointer::{OpaquePointer, VMMutatorThread, VMThread, VMWorkerThread};
 use mmtk::util::options::{GCTriggerSelector, PlanSelector};
 use mmtk::vm::GCThreadContext;
-use mmtk::vm::slot::SimpleSlot;
 use mmtk::{MMTK, MMTKBuilder, Mutator, memory_manager};
 
 use super::HeapError;
-use super::binding::AzroVM;
+use super::binding::{AzroSlot, AzroVM};
 use crate::AzroThread;
 
 /// How long shutdown waits for the GC workers to stop before it fails.
@@ -76,6 +75,41 @@ static STATE: HeapState = HeapState {
     shut_down: Mutex::new(false),
 };
 
+/// The environment variable of the test hook of the heap: when it is set to
+/// a value other than `0`, every allocation is preceded by a forced
+/// collection. The runtime reads it once, at the first initialisation, and
+/// writes nothing: the error stream of a program stays that of the contract.
+pub const COLLECT_BEFORE_ALLOC_ENV: &str = "AZRO_HEAP_COLLECT_BEFORE_ALLOC";
+
+/// Whether the test hook is on: a collection before every allocation.
+static COLLECT_BEFORE_ALLOC: AtomicBool = AtomicBool::new(false);
+
+/// Whether an allocation ever succeeded in the Immix space of the plan. MMTk
+/// does not handle a collection requested while its chunk map is still empty
+/// (the LXR scheduler divides by zero in `generate_tasks_batched`): the
+/// runtime requests a collection only after the first allocation that did
+/// not go to the large-object space.
+static EVER_ALLOCATED_IMMIX: AtomicBool = AtomicBool::new(false);
+
+/// Records that an allocation succeeded: `immix` says whether it went to the
+/// Immix space; a collection may be requested once one did.
+pub(crate) fn note_allocation(immix: bool) {
+    if immix {
+        EVER_ALLOCATED_IMMIX.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether an allocation ever succeeded in the Immix space.
+pub(crate) fn ever_allocated_immix() -> bool {
+    EVER_ALLOCATED_IMMIX.load(Ordering::Relaxed)
+}
+
+/// Whether every allocation is preceded by a forced collection (the test
+/// hook of the heap, see [`COLLECT_BEFORE_ALLOC_ENV`]).
+pub fn collect_before_alloc() -> bool {
+    COLLECT_BEFORE_ALLOC.load(Ordering::Relaxed)
+}
+
 thread_local! {
     /// Set when MMTk reports an allocation it could not satisfy on this
     /// thread, so that the entry which asked can tell it from a refusal.
@@ -101,6 +135,10 @@ pub(crate) fn mmtk() -> Result<&'static MMTK<AzroVM>, HeapError> {
 /// cannot hold is the error 15, never a request for more memory.
 pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
     let outcome = STATE.initialised.get_or_init(|| {
+        COLLECT_BEFORE_ALLOC.store(
+            std::env::var_os(COLLECT_BEFORE_ALLOC_ENV).is_some_and(|value| value != "0"),
+            Ordering::Relaxed,
+        );
         let mut builder = MMTKBuilder::new_no_env_vars();
         builder.options.plan.set(PlanSelector::LXR);
         builder
@@ -175,6 +213,17 @@ pub(crate) fn shutdown() -> Result<(), HeapError> {
     Ok(())
 }
 
+/// The largest object the Immix allocator of the plan serves; a larger one
+/// goes to the large-object space (the plan's `max_non_los_default_alloc_bytes`,
+/// 16 KiB for LXR). Zero before the collector exists.
+pub(crate) fn max_immix_object_bytes() -> usize {
+    STATE.mmtk.get().copied().map_or(0, |mmtk| {
+        mmtk.get_plan()
+            .constraints()
+            .max_non_los_default_alloc_bytes
+    })
+}
+
 /// The opaque pointer MMTk knows a thread by: the address of its state.
 pub(crate) fn tls_of(ctx: &mut AzroThread) -> VMMutatorThread {
     VMMutatorThread(VMThread(OpaquePointer::from_mut_ptr(ctx)))
@@ -183,14 +232,14 @@ pub(crate) fn tls_of(ctx: &mut AzroThread) -> VMMutatorThread {
 /// The reference slots of the live root slots of the mutator thread `tls`: the
 /// addresses of the words the handles name. The collector rewrites a slot in
 /// place when the object it names moves.
-pub(crate) fn root_slots(tls: VMMutatorThread) -> Vec<SimpleSlot> {
+pub(crate) fn root_slots(tls: VMMutatorThread) -> Vec<AzroSlot> {
     // SAFETY: `tls` is the address of a thread state that is bound, hence
     // alive and not moved (the binding contract), and the thread is parked or
     // the one calling, so its root structure is not being changed.
     let ctx = unsafe { &*ctx_of(tls.0) };
     ctx.roots()
         .live_slot_addresses()
-        .map(|address| SimpleSlot::from_address(Address::from_mut_ptr(address)))
+        .map(|address| AzroSlot::from_address(Address::from_mut_ptr(address)))
         .collect()
 }
 
@@ -216,7 +265,7 @@ pub(crate) fn bound_mutators() -> Vec<VMMutatorThread> {
         .collect()
 }
 
-pub(crate) fn number_of_mutators() -> usize {
+pub fn number_of_mutators() -> usize {
     lock(&STATE.mutators).threads.len()
 }
 
