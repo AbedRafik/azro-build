@@ -12,11 +12,12 @@
 # Status: the pipeline is wired. `azroc verify examples/verify_contracts.az`
 # checks this file under the profile `contracts` (here: the two clauses of
 # `clamp`), prints one line per finding, then PASS; `azroc check` refuses the
-# artifact of a file whose obligation is not proved. `azroc run` verifies the
-# file the same way first; a verified file is outside the subset the native
-# compiler translates today, so `run` then refuses it and nothing runs. The
-# directive and the clauses change nothing for the program: without them the
-# file is an ordinary file that runs exactly the same way.
+# artifact of a file whose obligation is not proved. `azroc run` and `azroc
+# build` verify the file the same way first, once: a file the verification
+# refuses is neither run nor built, and the report of its findings is printed;
+# a file it admits, like this one, is erased of its directive and its clauses
+# before the native translation, so it runs and builds exactly as the ordinary
+# file it is without them, which runs exactly the same way.
 
 @verify contracts
 
