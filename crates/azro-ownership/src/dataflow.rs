@@ -596,8 +596,12 @@ impl BackwardProblem for OwnerLiveness<'_> {
             None => terminator_accesses(&block.terminator.kind),
         };
         // D2: the direct uses, other than the write that defines the owner
-        // as a whole.
-        let defining = kind.and_then(definition);
+        // as a whole. A write into a part (`o.x = 3`, by `Init`, `Copy` or
+        // `Move`) defines no owner: it uses the block of its base, which
+        // must hold a value (the counterexample X2 of the review VERIFY-19:
+        // skipped as a definition, it left the owner dead at its own write
+        // and placed the release before it).
+        let defining = kind.and_then(definition).filter(Place::is_plain_local);
         for access in accesses {
             let base = access.place.base;
             if !self.body.locals[base.0].kind.needs_release() {

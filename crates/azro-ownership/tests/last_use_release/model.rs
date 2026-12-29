@@ -168,6 +168,23 @@ pub fn paths() -> BTreeSet<String> {
     PATHS.with(|paths| paths.borrow().clone())
 }
 
+/// The entries of one release point grouped by owner, in the order of the
+/// first entry of each: one release per owner per point (the counterexample
+/// X4 of the review VERIFY-19). The leaves of one owner that hold a value at
+/// a point form one release of its block.
+fn groups(
+    entries: impl IntoIterator<Item = (LocalId, MovePathId, ReleaseMode)>,
+) -> Vec<(LocalId, Vec<(MovePathId, ReleaseMode)>)> {
+    let mut groups: Vec<(LocalId, Vec<(MovePathId, ReleaseMode)>)> = Vec::new();
+    for (local, leaf, mode) in entries {
+        match groups.iter_mut().find(|(owner, _)| *owner == local) {
+            Some((_, entries)) => entries.push((leaf, mode)),
+            None => groups.push((local, vec![(leaf, mode)])),
+        }
+    }
+    groups
+}
+
 impl Model<'_> {
     fn owner(&self, local: LocalId) -> bool {
         self.body.locals[local.0].kind.needs_release()
@@ -191,17 +208,23 @@ impl Model<'_> {
         self.trace.push(event);
     }
 
-    /// Releases the owner of `leaf`: it must hold a value.
-    fn release(&mut self, local: LocalId, leaf: MovePathId, state: &mut State, what: &str) {
-        if !state.held[leaf.0] {
-            self.fail(&format!("{what}: `{}` holds no value", self.name_of(leaf)));
+    /// A leaf holds the value of the block of its owner: its drop flag, when
+    /// it has one, is set.
+    fn mark(&self, leaf: MovePathId, state: &mut State) {
+        state.held[leaf.0] = true;
+        if let Some(flag) = self.flag_of.get(&leaf) {
+            state.flags[*flag] = true;
         }
-        match state.owners[local.0] {
-            Owner::Held(_) => {}
-            Owner::Empty | Owner::Gone => self.fail(&format!(
+    }
+
+    /// Releases the block of `local`: it must hold a value. No leaf of the
+    /// owner holds one afterwards and every flag of its leaves is clear.
+    fn release(&mut self, local: LocalId, state: &mut State, what: &str) {
+        if !matches!(state.owners[local.0], Owner::Held(_)) {
+            self.fail(&format!(
                 "{what}: `{}` holds no value",
                 self.body.locals[local.0].name
-            )),
+            ));
         }
         self.record(format!("{what} `{}`", self.body.locals[local.0].name));
         self.compact.push_str(&format!("r{}", local.0));
@@ -219,29 +242,56 @@ impl Model<'_> {
         azro_ownership::access::place_name(self.body, &self.paths.paths[leaf.0].place)
     }
 
-    /// Executes one published release of a leaf under its mode.
+    /// Executes one release of the block of `local` at a release point: one
+    /// release per owner per point. The entries are the leaves of `local`
+    /// the table names at that point, each with its mode. The release is
+    /// unconditional when one of them is [`ReleaseMode::Always`]; otherwise
+    /// the first flag that is set releases the block, and the release clears
+    /// the flag of every leaf of the owner. A leaf holds a value only inside
+    /// the block of its owner, so the block exists on a path exactly when
+    /// one of its leaves does. A flag is set exactly when its leaf holds a
+    /// value, and an unconditional leaf holds one on every path.
     fn published(
         &mut self,
         local: LocalId,
-        leaf: MovePathId,
-        mode: ReleaseMode,
+        entries: &[(MovePathId, ReleaseMode)],
         state: &mut State,
         what: &str,
     ) {
-        match mode {
-            ReleaseMode::Always => self.release(local, leaf, state, what),
-            ReleaseMode::IfFlag(flag) => {
-                if state.flags[flag] {
-                    self.release(local, leaf, state, what);
-                } else if state.held[leaf.0] {
-                    self.fail(&format!(
-                        "{what}: the flag is clear and `{}` holds a value",
-                        self.name_of(leaf)
-                    ));
-                } else {
-                    self.record(format!("{what} skipped: the flag is clear"));
+        let mut always = false;
+        let mut set = false;
+        for &(leaf, mode) in entries {
+            match mode {
+                ReleaseMode::Always => {
+                    if !state.held[leaf.0] {
+                        self.fail(&format!("{what}: `{}` holds no value", self.name_of(leaf)));
+                    }
+                    always = true;
+                }
+                ReleaseMode::IfFlag(flag) => {
+                    if state.flags[flag] != state.held[leaf.0] {
+                        self.fail(&format!(
+                            "{what}: the flag of `{}` is {} and the leaf {} a value",
+                            self.name_of(leaf),
+                            if state.flags[flag] { "set" } else { "clear" },
+                            if state.held[leaf.0] {
+                                "holds"
+                            } else {
+                                "holds no"
+                            }
+                        ));
+                    }
+                    set |= state.flags[flag];
                 }
             }
+        }
+        if always || set {
+            self.release(local, state, what);
+        } else {
+            self.record(format!(
+                "{what} of `{}` skipped: every flag is clear",
+                self.body.locals[local.0].name
+            ));
         }
     }
 
@@ -322,35 +372,43 @@ impl Model<'_> {
 
     /// A definition of `target` at the point of index `index`: the published
     /// releases of the old value run first, then the new value is stored.
+    ///
+    /// A target that is a part of an owner is neither: a write into a part
+    /// of an owner is a use of its block (rule D2 of the decision), which
+    /// must hold a value, and it marks that leaf alone (the counterexample
+    /// X2 of the review VERIFY-19: the model used to read the write as a
+    /// fresh allocation of the owner, which hid a release placed before it).
     fn define(&mut self, index: usize, target: &Place, state: &mut State) {
         if let Some(path) = self.paths.get(target) {
             let below = self.paths.descendants_or_self(path);
-            let releases: Vec<(LocalId, MovePathId, ReleaseMode)> = self
+            let releases = self
                 .implicit_at
                 .get(&self.cfg.points[index])
                 .into_iter()
                 .flatten()
-                .copied()
                 .filter_map(|release| {
                     let leaf = *self.leaf_by_name.get(&release.place)?;
                     below
                         .contains(&leaf)
                         .then(|| (self.paths.paths[leaf.0].place.base, leaf, release.mode))
-                })
-                .collect();
-            for (local, leaf, mode) in releases {
-                self.published(local, leaf, mode, state, "assignment release");
+                });
+            for (local, entries) in groups(releases) {
+                self.published(local, &entries, state, "assignment release");
             }
         }
         if target.through_reference() || !self.owner(target.base) {
             return;
         }
+        if !target.is_plain_local() {
+            self.use_place(target, false, state);
+            if let Some(leaf) = self.paths.get(target) {
+                self.mark(leaf, state);
+            }
+            return;
+        }
         state.owners[target.base.0] = Owner::Held(index);
         for leaf in self.leaves(target.base) {
-            state.held[leaf.0] = true;
-            if let Some(flag) = self.flag_of.get(&leaf) {
-                state.flags[*flag] = true;
-            }
+            self.mark(leaf, state);
         }
         self.record(format!(
             "initialize `{}`",
@@ -382,13 +440,9 @@ impl Model<'_> {
             StatementKind::Write { target } => self.use_place(target, false, state),
             StatementKind::Read { place } => self.use_place(place, false, state),
             StatementKind::Release { place } => {
-                let leaf = self
-                    .paths
-                    .get(place)
-                    .or_else(|| self.paths.prefix_of(place))
-                    .unwrap_or_else(|| self.paths.root[place.base.0]);
                 if self.owner(place.base) {
-                    self.release(place.base, leaf, state, "release");
+                    // The release of a leaf releases the block of its owner.
+                    self.release(place.base, state, "release");
                 }
             }
             StatementKind::SharedBorrow { result, place }
@@ -457,11 +511,12 @@ impl Model<'_> {
         ends: bool,
     ) {
         if let Some(cleanup) = cleanup {
-            for action in &cleanup.actions {
+            let actions = cleanup.actions.iter().map(|action| {
                 let leaf = self.leaf_by_name[&action.place];
-                let local = self.paths.paths[leaf.0].place.base;
-                let mode = action.mode;
-                self.published(local, leaf, mode, state, "exit release");
+                (action.local, leaf, action.mode)
+            });
+            for (local, entries) in groups(actions) {
+                self.published(local, &entries, state, "exit release");
             }
         }
         for scope in left {
@@ -517,15 +572,14 @@ impl Model<'_> {
         self.record(format!("at {point} (line {position})"));
         let mut state = state;
         // The last-use sites of the point run at its entry.
-        let sites: Vec<(LocalId, MovePathId, ReleaseMode)> = self
+        let sites = self
             .sites_at
             .get(&point)
             .into_iter()
             .flatten()
-            .map(|site| (site.local, self.leaf_by_name[&site.place], site.mode))
-            .collect();
-        for (local, leaf, mode) in sites {
-            self.published(local, leaf, mode, &mut state, "site release");
+            .map(|site| (site.local, self.leaf_by_name[&site.place], site.mode));
+        for (local, entries) in groups(sites) {
+            self.published(local, &entries, &mut state, "site release");
         }
         // The error edge of a call that may fail leaves after the sites of
         // the point and before its statement.

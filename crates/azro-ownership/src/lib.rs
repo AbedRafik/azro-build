@@ -9,15 +9,19 @@
 //! The facts are built with [`BodyBuilder`] (see [`facts`] for the statements,
 //! the terminators, the blocks and the scopes); [`analyze`] returns the
 //! [`Analysis`]: the diagnostics and the side tables of initialization, of
-//! moves, of loans, of cleanup on the four exits of the function, and of the
-//! origins of the result at each return.
+//! moves, of loans, of the releases (the cleanup on the four exits of the
+//! function and the release at the last use), and of the origins of the
+//! result at each return.
 //!
 //! The first subset covers: definite initialization on every path, no use of a
 //! moved-from local before a new initialization, the release of every
-//! initialized owner on each of the four exits with drop flags, shared and
-//! exclusive borrows as loans that end after the last use of their reference,
-//! reborrows that extend a loan, and the conflicts between a live loan and an
-//! access or a move.
+//! initialized owner exactly once per initialization on each path (decision
+//! D-AZ-0142-1): an owner of pure memory after its last use on each path and
+//! on an exit when it still holds a value there, any other owner on each of
+//! the four exits, with drop flags where the initialization differs by path;
+//! shared and exclusive borrows as loans that end after the last use of their
+//! reference, reborrows that extend a loan, and the conflicts between a live
+//! loan and an access or a move.
 
 #![forbid(unsafe_code)]
 // The style lints below are allowed for this first subset and reported in

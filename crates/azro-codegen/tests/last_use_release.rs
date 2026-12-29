@@ -97,7 +97,7 @@ use azro_ownership::{
     Analysis, Argument, BlockId, Body, BodyBuilder, ExitKind, LocalId, LocalKind, Operand, Place,
     Point, Position, ReleaseMode as Mode, StatementKind, TerminatorKind,
 };
-use block::{ReleaseContext, ReleaseMode, lower_releases};
+use block::{Leaf, ReleaseContext, ReleaseMode, lower_releases};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
@@ -124,7 +124,30 @@ fn position(line: usize) -> Position {
 fn to_mode(mode: Mode) -> ReleaseMode {
     match mode {
         Mode::Always => ReleaseMode::Always,
-        Mode::IfFlag(flag) => ReleaseMode::IfFlag(flag),
+        Mode::IfFlag(_) => ReleaseMode::IfFlag,
+    }
+}
+
+/// One released leaf as the lowering takes it: the slot of its owner and
+/// the index of its drop flag, which the release clears, when it has one.
+fn leaf<'ctx>(analysis: &Analysis, frame: &Frame<'ctx>, local: LocalId, place: &str) -> Leaf<'ctx> {
+    Leaf {
+        owner: frame.slots[local.0],
+        flag: analysis
+            .drop_flags
+            .iter()
+            .find(|flag| flag.place == place)
+            .map(|flag| flag.id),
+    }
+}
+
+/// The owner `local` released as a whole by the statement that moves its
+/// value out or releases it: the builder clears the flags of the owner
+/// itself afterwards (`set_flags`).
+fn whole<'ctx>(frame: &Frame<'ctx>, local: LocalId) -> Leaf<'ctx> {
+    Leaf {
+        owner: frame.slots[local.0],
+        flag: None,
     }
 }
 
@@ -268,6 +291,83 @@ fn handle_only() -> Body {
     b.init(Place::local(h), position(2));
     let x = condition(&mut b, "x", 3);
     b.read(Place::local(x), position(4));
+    b.finish(position(99))
+}
+
+// ----- the counterexamples of the review VERIFY-19 -----
+
+/// X2: `own o = alloc (2); o.f = g() (3); return (99)`. The write into a
+/// part of the owner is a use of its block, and the owner is released after
+/// it.
+fn x2(pure: Pure) -> Body {
+    let mut b = BodyBuilder::new("x2", "test.az");
+    let o = owner(&mut b, "o", 2, pure);
+    b.init(Place::local(o).field(0, "f"), position(3));
+    b.finish(position(99))
+}
+
+/// X3: `own a = alloc (2); let c (3); if c { use(a) (6) }; return (99)`.
+/// The site after the use is unconditional and the leaf has a flag, read at
+/// the return: the site clears it.
+fn x3(pure: Pure) -> Body {
+    let mut b = BodyBuilder::new("x3", "test.az");
+    let a = owner(&mut b, "a", 2, pure);
+    let c = condition(&mut b, "c", 3);
+    b.if_only(c, position(4), |b| {
+        b.read(Place::local(a), position(6));
+    });
+    b.finish(position(99))
+}
+
+/// X4, an owner with two leaves at one site: `own rec = alloc (2);
+/// rec.a = g() (3); rec.b = h() (4); use(rec.a) (5); return (99)`.
+fn x4(pure: Pure) -> Body {
+    let mut b = BodyBuilder::new("x4", "test.az");
+    let rec = owner(&mut b, "rec", 2, pure);
+    b.init(Place::local(rec).field(0, "a"), position(3));
+    b.init(Place::local(rec).field(1, "b"), position(4));
+    b.read(Place::local(rec).field(0, "a"), position(5));
+    b.finish(position(99))
+}
+
+/// M1b: M1 followed by `o = alloc (9)`: the site under the flag, then an
+/// unconditional site of the same leaf, which clears the flag.
+fn m1b(pure: Pure) -> Body {
+    let mut b = BodyBuilder::new("m1b", "test.az");
+    let r = b.parameter("r", LocalKind::SharedRef, position(1));
+    let o = declare_owner(&mut b, "o", 2, pure);
+    let c = condition(&mut b, "c", 3);
+    b.if_only(c, position(4), |b| {
+        b.init(Place::local(o), position(4));
+        b.shared_borrow(r, Place::local(o).field(0, "x"), position(5));
+    });
+    b.read(Place::local(r), position(7));
+    b.init(Place::local(o), position(9));
+    b.finish(position(99))
+}
+
+/// M1c, the loop form of M1, with its condition read again at each
+/// iteration: `r` a reference parameter (1); `let o` (2); `let d` (3);
+/// `loop { d = next (6); if d { use(r) (8) }; o = alloc (10); r = &o.x (11);
+/// if d { break (13) } }; return (99)`. The previous allocation is released
+/// after the use of `r` when the arm runs, and by the assignment at 10
+/// otherwise, under one flag.
+fn m1c(pure: Pure) -> Body {
+    let mut b = BodyBuilder::new("m1c", "test.az");
+    let r = b.parameter("r", LocalKind::SharedRef, position(1));
+    let o = declare_owner(&mut b, "o", 2, pure);
+    let d = b.local("d", LocalKind::Copy, position(3));
+    b.loop_(position(5), |b| {
+        b.init(Place::local(d), position(6));
+        b.if_only(d, position(7), |b| {
+            b.read(Place::local(r), position(8));
+        });
+        b.init(Place::local(o), position(10));
+        b.shared_borrow(r, Place::local(o).field(0, "x"), position(11));
+        b.if_only(d, position(12), |b| {
+            b.break_(position(13));
+        });
+    });
     b.finish(position(99))
 }
 
@@ -723,11 +823,18 @@ impl<'ctx> Lowering<'ctx> {
                 .position_at_end(blocks[index].expect("a reachable block"));
             for statement in 0..=block.statements.len() {
                 let point = Point::new(BlockId(index), statement);
-                let sites: Vec<(inkwell::values::PointerValue<'ctx>, ReleaseMode)> = analysis
+                // The leaves the analysis names at this point; those of one
+                // owner form one release of its block.
+                let sites: Vec<(Leaf<'ctx>, ReleaseMode)> = analysis
                     .last_use_releases
                     .iter()
                     .filter(|site| site.point == point)
-                    .map(|site| (frame.slots[site.local.0], to_mode(site.mode)))
+                    .map(|site| {
+                        (
+                            leaf(analysis, &frame, site.local, &site.place),
+                            to_mode(site.mode),
+                        )
+                    })
                     .collect();
                 lower_releases(
                     self.context,
@@ -773,7 +880,7 @@ impl<'ctx> Lowering<'ctx> {
         point: Point,
         at: Position,
         frame: &Frame<'ctx>,
-    ) -> Vec<(inkwell::values::PointerValue<'ctx>, ReleaseMode)> {
+    ) -> Vec<(Leaf<'ctx>, ReleaseMode)> {
         analysis
             .cleanup
             .iter()
@@ -781,23 +888,29 @@ impl<'ctx> Lowering<'ctx> {
                 cleanup.exit == exit && cleanup.point == point && cleanup.position == at
             })
             .flat_map(|cleanup| cleanup.actions.iter())
-            .map(|action| (frame.slots[action.local.0], to_mode(action.mode)))
+            .map(|action| {
+                (
+                    leaf(analysis, frame, action.local, &action.place),
+                    to_mode(action.mode),
+                )
+            })
             .collect()
     }
 
     /// The cleanup of the block of error handling, which serves every call
     /// that may fail.
-    fn ladder(
-        &self,
-        analysis: &Analysis,
-        frame: &Frame<'ctx>,
-    ) -> Vec<(inkwell::values::PointerValue<'ctx>, ReleaseMode)> {
+    fn ladder(&self, analysis: &Analysis, frame: &Frame<'ctx>) -> Vec<(Leaf<'ctx>, ReleaseMode)> {
         analysis
             .cleanup
             .iter()
             .filter(|cleanup| cleanup.exit == ExitKind::ErrorBlock)
             .flat_map(|cleanup| cleanup.actions.iter())
-            .map(|action| (frame.slots[action.local.0], to_mode(action.mode)))
+            .map(|action| {
+                (
+                    leaf(analysis, frame, action.local, &action.place),
+                    to_mode(action.mode),
+                )
+            })
             .collect()
     }
 
@@ -834,11 +947,16 @@ impl<'ctx> Lowering<'ctx> {
             StatementKind::Init { target } => {
                 // The assignment releases the old value under its mode, then
                 // stores the new value and sets the flags of the owner.
-                let releases: Vec<(inkwell::values::PointerValue<'ctx>, ReleaseMode)> = analysis
+                let releases: Vec<(Leaf<'ctx>, ReleaseMode)> = analysis
                     .implicit_releases
                     .iter()
                     .filter(|release| release.point == point)
-                    .map(|release| (slots[release.local.0], to_mode(release.mode)))
+                    .map(|release| {
+                        (
+                            leaf(analysis, frame, release.local, &release.place),
+                            to_mode(release.mode),
+                        )
+                    })
                     .collect();
                 lower_releases(
                     self.context,
@@ -851,11 +969,19 @@ impl<'ctx> Lowering<'ctx> {
                 .map_err(|error| error.to_string())?;
                 let base = target.base;
                 if body.locals[base.0].kind.needs_release() {
-                    let pointer = self
-                        .call_value(self.services.alloc, &[self.i64(base.0 as i64).into()])
-                        .into_pointer_value();
-                    self.store_ptr(slots[base.0], pointer);
-                    self.set_flags(analysis, base, true, frame);
+                    if target.is_plain_local() {
+                        let pointer = self
+                            .call_value(self.services.alloc, &[self.i64(base.0 as i64).into()])
+                            .into_pointer_value();
+                        self.store_ptr(slots[base.0], pointer);
+                        self.set_flags(analysis, base, true, frame);
+                    } else {
+                        // A write into a part of an owner is a use of its
+                        // block (rule D2), never an allocation: the value
+                        // goes into the block.
+                        let pointer = self.load_ptr(slots[base.0]);
+                        self.call(self.services.use_, &[pointer.into()]);
+                    }
                 } else {
                     let bit = self
                         .call_value(self.services.next_bit, &[])
@@ -878,13 +1004,20 @@ impl<'ctx> Lowering<'ctx> {
             }
             StatementKind::Copy { target, source } | StatementKind::Move { target, source } => {
                 let pointer = self.load_ptr(slots[source.base.0]);
-                self.store_ptr(slots[target.base.0], pointer);
+                if body.locals[target.base.0].kind.needs_release() && !target.is_plain_local() {
+                    // The value goes into a part of the block of the target:
+                    // a use of that block.
+                    let block = self.load_ptr(slots[target.base.0]);
+                    self.call(self.services.use_, &[block.into()]);
+                } else {
+                    self.store_ptr(slots[target.base.0], pointer);
+                }
                 if matches!(kind, StatementKind::Move { .. }) {
                     self.set_flags(analysis, source.base, false, frame);
                 }
             }
             StatementKind::Release { place } => {
-                let releases = vec![(slots[place.base.0], ReleaseMode::Always)];
+                let releases = vec![(whole(frame, place.base), ReleaseMode::Always)];
                 lower_releases(
                     self.context,
                     &self.builder,
@@ -907,7 +1040,8 @@ impl<'ctx> Lowering<'ctx> {
                             let pointer = self.load_ptr(slots[place.base.0]);
                             self.call(self.services.use_, &[pointer.into()]);
                             if body.locals[place.base.0].kind.needs_release() {
-                                let releases = vec![(slots[place.base.0], ReleaseMode::Always)];
+                                let releases =
+                                    vec![(whole(frame, place.base), ReleaseMode::Always)];
                                 lower_releases(
                                     self.context,
                                     &self.builder,
@@ -1101,7 +1235,7 @@ impl<'ctx> Lowering<'ctx> {
         at: Position,
         to: BlockId,
         frame: &Frame<'ctx>,
-    ) -> Vec<(inkwell::values::PointerValue<'ctx>, ReleaseMode)> {
+    ) -> Vec<(Leaf<'ctx>, ReleaseMode)> {
         let Some(exit) = cfg
             .edges
             .iter()
@@ -1514,8 +1648,173 @@ fn a_program_that_releases_nothing_implicitly_gets_the_code_of_today() {
                 && trimmed != "}"
         })
         .count();
+    // The count of the pipeline on this program, with no release point and
+    // no drop flag: the compiler of the native subset lowers no release
+    // point (the module of the decision is declared nowhere), so the count
+    // is that of the pipeline alone. 37 is the count the LLVM job printed
+    // for this program before and after the decision (the runs of TYPES-07
+    // and TYPES-08), on a lowering identical to this one.
+    assert_eq!(
+        instructions, 37,
+        "{name}: instructions of LLVM IR after the pipeline"
+    );
     println!(
         "{name}: {instructions} instructions of LLVM IR after the pipeline; no release point, no drop flag"
+    );
+}
+
+// ----- the counterexamples of the review VERIFY-19 -----
+
+/// The function `fixture` of the lowered module.
+fn fixture_text(body: &Body, analysis: &Analysis, inputs: &[i64]) -> String {
+    function_text(&lowered(body, analysis, inputs), "fixture").to_string()
+}
+
+/// X2: a write into a part of an owner is a use of its block. The owner is
+/// released after the write, once: never between its allocation and the
+/// write (a use after the release), never again at the return.
+#[test]
+fn x2_a_write_into_a_part_of_an_owner_is_a_use_of_its_block() {
+    let _lock = lock();
+    let body = x2(true);
+    let analysis = azro_ownership::analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(
+        analysis.implicit_releases.is_empty() && analysis.cleanup.is_empty(),
+        "the write releases nothing and the return releases nothing"
+    );
+    let trace = run(&body, &analysis, &[0], "x2");
+    assert_eq!(trace, "a0u0r0L0;");
+    let fixture = fixture_text(&body, &analysis, &[0]);
+    let use_at = fixture
+        .find("call void @azro_test_use")
+        .expect("the write uses the block");
+    let release = fixture
+        .find("call void @azro_test_release")
+        .expect("the site");
+    assert!(use_at < release, "the release follows the write: {fixture}");
+    assert_eq!(fixture.matches("call void @azro_test_release").count(), 1);
+    assert_eq!(
+        fixture.matches("call ptr @azro_test_alloc").count(),
+        1,
+        "the write allocates nothing: {fixture}"
+    );
+}
+
+/// X3: an unconditional site of a leaf that has a drop flag clears it, or
+/// the exit that reads the flag releases the owner a second time on the
+/// path through the arm.
+#[test]
+fn x3_an_unconditional_site_clears_the_flag_of_its_leaf() {
+    let _lock = lock();
+    // The bit selects the arm: on both paths the owner is released once.
+    let trace = both_ways(x3, &[0, 1], "x3");
+    assert_eq!(trace, "a0r0L0;a0u0r0L0;");
+    let body = x3(true);
+    let analysis = azro_ownership::analyze(&body);
+    let fixture = fixture_text(&body, &analysis, &[0, 1]);
+    assert_eq!(fixture.matches("alloca i8").count(), 1, "one flag");
+    assert_eq!(
+        fixture.matches("icmp ne i8").count(),
+        1,
+        "the flag is read at the exit alone: {fixture}"
+    );
+    assert_eq!(
+        fixture.matches("call void @azro_test_release").count(),
+        2,
+        "the site and the exit: {fixture}"
+    );
+    // The site is unconditional: its release is followed by the store that
+    // clears the flag, before any branch.
+    let release = fixture
+        .find("call void @azro_test_release")
+        .expect("the site");
+    let after = &fixture[release..];
+    let store = after.find("store i8 0").expect("the site clears the flag");
+    assert!(
+        !after[..store].contains("br "),
+        "nothing branches between the release and the store: {after}"
+    );
+    // The entry zeroes the flag, then the site and the exit clear it.
+    assert_eq!(
+        fixture.matches("store i8 0").count(),
+        3,
+        "the entry, the site and the exit store zero to the flag: {fixture}"
+    );
+}
+
+/// X4: two leaves of one owner at one site form one release of its block.
+#[test]
+fn x4_two_leaves_of_one_owner_form_one_release() {
+    let _lock = lock();
+    let body = x4(true);
+    let analysis = azro_ownership::analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        analysis.last_use_releases.len(),
+        2,
+        "the site names the two leaves of the owner"
+    );
+    assert!(analysis.implicit_releases.is_empty() && analysis.cleanup.is_empty());
+    let trace = run(&body, &analysis, &[0], "x4");
+    assert_eq!(trace, "a0u0u0u0r0L0;");
+    let fixture = fixture_text(&body, &analysis, &[0]);
+    assert_eq!(
+        fixture.matches("call void @azro_test_release").count(),
+        1,
+        "one release of the block: {fixture}"
+    );
+}
+
+/// M1b: a site under the flag, then an unconditional site of the same leaf
+/// that has a flag: the second allocation is released once, and the flag
+/// is clear at the exit.
+#[test]
+fn m1b_the_second_allocation_is_released_once() {
+    let _lock = lock();
+    let trace = both_ways(m1b, &[0, 1], "m1b");
+    assert_eq!(trace, "u?a1r1L0;a1u1r1a1r1L0;");
+    let body = m1b(true);
+    let analysis = azro_ownership::analyze(&body);
+    let fixture = fixture_text(&body, &analysis, &[0, 1]);
+    assert_eq!(fixture.matches("alloca i8").count(), 1, "one flag");
+    assert_eq!(
+        fixture.matches("icmp ne i8").count(),
+        1,
+        "the site under the flag alone reads it: {fixture}"
+    );
+    // The entry zeroes the flag, then both sites clear it.
+    assert_eq!(
+        fixture.matches("store i8 0").count(),
+        3,
+        "the entry and both sites store zero to the flag: {fixture}"
+    );
+    assert_eq!(
+        fixture.matches("call void @azro_test_release").count(),
+        2,
+        "one call per site: {fixture}"
+    );
+}
+
+/// M1c, the loop form: the allocation of the previous iteration is released
+/// after the use of `r` when the arm runs, and by the assignment under the
+/// flag otherwise; never twice.
+#[test]
+fn m1c_the_previous_allocation_is_released_once_per_iteration() {
+    let _lock = lock();
+    // One bit per iteration, the condition of the arm and of the `break`:
+    // the arm runs at the first iteration; at the second; at the third,
+    // after an assignment that released the first allocation.
+    let trace = both_ways(m1c, &[1, 2, 4], "m1c");
+    assert_eq!(trace, "u?a1r1L0;a1u1r1a1r1L0;a1r1a1u1r1a1r1L0;");
+    let body = m1c(true);
+    let analysis = azro_ownership::analyze(&body);
+    let fixture = fixture_text(&body, &analysis, &[1, 2, 4]);
+    assert_eq!(fixture.matches("alloca i8").count(), 1, "one flag");
+    assert_eq!(
+        fixture.matches("icmp ne i8").count(),
+        2,
+        "the site and the assignment read the flag: {fixture}"
     );
 }
 

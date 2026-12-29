@@ -164,7 +164,12 @@ pub fn terminator_accesses(kind: &TerminatorKind) -> Vec<Access> {
     }
 }
 
-/// Whether `local` is an owner whose value is released when its scope ends.
+/// Whether `local` is an owner: a local whose value is released exactly once
+/// per initialization (decision D-AZ-0142-1). An owner of pure memory is
+/// released after its last use on each path and, when it still holds a value
+/// there, on an exit; any other owner is released on each exit of its scope.
+/// The exits still release an owner of pure memory that holds a value there,
+/// so the checks read this as before.
 pub fn releases_on_exit(body: &Body, local: crate::facts::LocalId) -> bool {
     body.locals[local.0].kind == LocalKind::Owner
 }
