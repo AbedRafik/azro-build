@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Command-line tools, runner, and package manager for Azro."
+description = "Command-line tools for Azro: the native compiler (azroc) and the package manager (azro)."
 
 [lib]
 name = "azro_cli"

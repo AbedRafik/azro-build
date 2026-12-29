@@ -1087,6 +1087,38 @@ fn local_repository(root: &Path, directory: &str, name: &str) -> PathBuf {
     repository
 }
 
+/// A local repository with the package `name` whose manifest declares a
+/// native extension of `kind` (`native`, without an Azro source entry, or
+/// `hybrid`, with one), made with `git init` in `directory` of the site. The
+/// result is its path.
+fn native_repository(root: &Path, directory: &str, name: &str, kind: &str) -> PathBuf {
+    let repository = root.join(directory);
+    fs::create_dir_all(&repository).expect("the repository is created");
+    git(root, &repository, &["init", "--quiet", "."]);
+    let entry = if kind == "hybrid" {
+        "entry = \"lib.az\"\n"
+    } else {
+        ""
+    };
+    fs::write(
+        repository.join("package.toml"),
+        format!(
+            "name = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"a package of the tests\"\nkind = \"{kind}\"\n{entry}\n[native]\nentry_symbol = \"azro_native_register\"\n"
+        ),
+    )
+    .expect("the manifest is written");
+    if kind == "hybrid" {
+        fs::write(repository.join("lib.az"), "fn value()\n    1\n").expect("the entry is written");
+    }
+    git(root, &repository, &["add", "--all"]);
+    git(
+        root,
+        &repository,
+        &["commit", "--quiet", "--message", "one"],
+    );
+    repository
+}
+
 /// Add to `repository` a commit whose library returns `value`; the result is
 /// the identifier of that commit.
 fn commit(root: &Path, repository: &Path, value: &str) -> String {
@@ -1244,6 +1276,35 @@ fn update_exits_1_when_one_package_fails_and_the_other_is_updated() {
         vec!["alpha".to_owned(), "broken".to_owned()]
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn update_warns_for_a_native_package_as_add_does() {
+    for kind in ["native", "hybrid"] {
+        let root = site(&format!("update-{kind}"));
+        let work = root.join("work");
+        let repository = native_repository(&root, "repository", "demo", kind);
+        install_from_local_clone(&root, &repository, "demo", &repository.to_string_lossy());
+        let outcome = azro(&root, &work, &["update"], &[]);
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        assert!(
+            outcome.stdout.ends_with("✓ 1 updated, 0 failed\n"),
+            "{outcome:?}"
+        );
+        // The notice of the work, then the warning `azro add` prints for the
+        // package: the installation built no library. No failure.
+        let lines: Vec<&str> = outcome.stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{outcome:?}");
+        assert_eq!(lines[0], "note: updating 1 package(s)...", "{outcome:?}");
+        assert!(
+            lines[1].starts_with(&format!(
+                "warning: 'demo' is a native package (kind = {kind}): the installation built no library, and loading a native module into a program is not available until the Native Extension is redesigned"
+            )),
+            "{outcome:?}"
+        );
+        assert!(!outcome.stderr.contains("error:"), "{outcome:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[test]
