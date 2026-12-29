@@ -1695,7 +1695,7 @@ fn x2_a_write_into_a_part_of_an_owner_is_a_use_of_its_block() {
     assert!(use_at < release, "the release follows the write: {fixture}");
     assert_eq!(fixture.matches("call void @azro_test_release").count(), 1);
     assert_eq!(
-        fixture.matches("call void @azro_test_alloc").count(),
+        fixture.matches("call ptr @azro_test_alloc").count(),
         1,
         "the write allocates nothing: {fixture}"
     );
@@ -1735,10 +1735,11 @@ fn x3_an_unconditional_site_clears_the_flag_of_its_leaf() {
         !after[..store].contains("br "),
         "nothing branches between the release and the store: {after}"
     );
+    // The entry zeroes the flag, then the site and the exit clear it.
     assert_eq!(
         fixture.matches("store i8 0").count(),
-        2,
-        "the site and the exit clear the flag: {fixture}"
+        3,
+        "the entry, the site and the exit store zero to the flag: {fixture}"
     );
 }
 
@@ -1782,10 +1783,11 @@ fn m1b_the_second_allocation_is_released_once() {
         1,
         "the site under the flag alone reads it: {fixture}"
     );
+    // The entry zeroes the flag, then both sites clear it.
     assert_eq!(
         fixture.matches("store i8 0").count(),
-        2,
-        "both sites clear the flag: {fixture}"
+        3,
+        "the entry and both sites store zero to the flag: {fixture}"
     );
     assert_eq!(
         fixture.matches("call void @azro_test_release").count(),
