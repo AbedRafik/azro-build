@@ -16,12 +16,11 @@
 //! the collection that allocation may run moves them.
 
 use mmtk::util::{Address, ObjectReference};
-use mmtk::vm::slot::SimpleSlot;
 use mmtk::{AllocationSemantics, Mutator, memory_manager};
 
 use super::HeapError;
 use super::StringOperand;
-use super::binding::AzroVM;
+use super::binding::{AzroSlot, AzroVM};
 use super::object::{self, HEADER_BYTES, LIST_SLOT_OFFSET};
 use super::state;
 use super::{ManagedList, ManagedString, NO_HANDLE, STRING_CHAR_LIMIT};
@@ -38,9 +37,18 @@ pub fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
 
 /// Binds the thread of `ctx` as a mutator of the heap (the edge of R1). The
 /// thread state must not move until [`unbind`] on the same thread: the
-/// collector knows the thread by the address of its state.
+/// collector knows the thread by the address of its state. A thread state
+/// that is bound already is refused with an internal error (condition C2 of
+/// the review of VERIFY-18): a second registration of one state would make
+/// the next pause wait for a parking that never comes.
 pub fn bind(ctx: &mut AzroThread) -> Result<(), HeapError> {
-    state::bind(ctx)
+    if ctx.mutator_mut().is_some() {
+        return Err(fail(
+            ctx,
+            HeapError::Runtime("the thread is bound to the managed heap already".to_owned()),
+        ));
+    }
+    state::bind(ctx).map_err(|error| fail(ctx, error))
 }
 
 /// Ends the mutator of the thread of `ctx` (the edge of R2): its buffers are
@@ -276,13 +284,25 @@ pub fn new_list(
 
 /// The object the reference slot of the list container `container` names, or
 /// `None` when the slot is clear. The reference is valid until the next
-/// collection-capable call (M2).
+/// collection-capable call (M2). A null reference is an internal error.
 pub fn load_slot(container: ManagedRef) -> Result<Option<ManagedRef>, HeapError> {
     let address = address_of(container)?;
     // SAFETY: `container` names a live list container, whose slot is its
-    // second word.
-    let word = unsafe { (address + LIST_SLOT_OFFSET).load::<u64>() };
+    // second word; the read is atomic because the store into the slot is.
+    let word = unsafe { slot_pointer(address).load(std::sync::atomic::Ordering::Relaxed) };
     Ok((word != 0).then(|| ManagedRef::from_bits(word)))
+}
+
+/// The reference slot of the list container at `address` as an atomic word:
+/// the concurrent workers of a pause load it atomically (MMTk
+/// `vm/slot.rs`), so the runtime stores and loads it atomically too
+/// (condition C3 of the review of VERIFY-18).
+///
+/// # Safety
+///
+/// `address` must be the start of a live list container.
+unsafe fn slot_pointer(address: Address) -> &'static std::sync::atomic::AtomicU64 {
+    unsafe { &*((address + LIST_SLOT_OFFSET).to_mut_ptr::<std::sync::atomic::AtomicU64>()) }
 }
 
 /// Stores `target` into the reference slot of the list container `container`,
@@ -296,22 +316,34 @@ pub fn store_slot(
     let mutator = bound_mutator(ctx)?;
     let address = address_of(container)?;
     let source = AzroVM::reference_at(address);
-    let slot = SimpleSlot::from_address(address + LIST_SLOT_OFFSET);
+    let slot = AzroSlot::from_address(address + LIST_SLOT_OFFSET);
     let target_object = match target {
         Some(reference) => Some(AzroVM::reference_at(address_of(reference)?)),
         None => None,
     };
     memory_manager::object_reference_write_pre(mutator, source, slot, target_object);
-    // SAFETY: the slot is the second word of a live list container.
-    unsafe { (address + LIST_SLOT_OFFSET).store(target.map_or(0, ManagedRef::bits)) };
+    // SAFETY: the slot is the second word of a live list container; the
+    // store is atomic, as the workers of a pause read it atomically.
+    unsafe {
+        slot_pointer(address).store(
+            target.map_or(0, ManagedRef::bits),
+            std::sync::atomic::Ordering::Relaxed,
+        )
+    };
     Ok(())
 }
 
 /// Runs a collection of the whole heap and returns when it is over. The
-/// calling thread must be bound as a mutator: it parks for the pause.
+/// calling thread must be bound as a mutator: it parks for the pause. Before
+/// the first allocation in the Immix space there is nothing it can collect,
+/// and MMTk cannot schedule a pause over its still empty chunk map: the
+/// request is answered `false` without one.
 pub fn collect(ctx: &mut AzroThread) -> Result<bool, HeapError> {
     let mmtk = state::mmtk().map_err(|error| fail(ctx, error))?;
     let _ = bound_mutator(ctx)?;
+    if !state::ever_allocated_immix() {
+        return Ok(false);
+    }
     Ok(memory_manager::handle_user_collection_request(
         mmtk,
         state::tls_of(ctx),
@@ -319,8 +351,11 @@ pub fn collect(ctx: &mut AzroThread) -> Result<bool, HeapError> {
     ))
 }
 
-/// Whether the object `reference` names is live: it holds a reference count,
-/// or the pause in progress has marked it.
+/// Whether the object `reference` names is live under LXR: it holds a
+/// reference count, or it is the old copy of an object a pause moved, which
+/// the collector reports as live until it is reclaimed. A new object holds no
+/// count until the first pause sees it rooted (the birth rule): it is not
+/// live for this test before that pause, and it is after it.
 pub fn is_live(reference: ManagedRef) -> bool {
     let address = address_from_bits(reference);
     !address.is_zero()
@@ -329,7 +364,11 @@ pub fn is_live(reference: ManagedRef) -> bool {
 
 /// Allocates an object of `kind` whose kind's data is `data`, `size` bytes in
 /// all, with its header written and `init` run over its payload, and hands it
-/// to MMTk's post-allocation. The birth rule mark is set on return.
+/// to MMTk's post-allocation. The birth rule mark is set on return. An object
+/// above the Immix limit of 16 KiB is allocated in the large-object space:
+/// the Immix allocator refuses that size (a debug build panics, a release
+/// build would write past the block), and the plan routes the semantics `Los`
+/// there.
 fn alloc_object(
     ctx: &mut AzroThread,
     kind: u8,
@@ -345,13 +384,12 @@ fn alloc_object(
     }
     let mutator = bound_mutator(ctx)?;
     state::take_out_of_memory();
-    let address = memory_manager::alloc(
-        mutator,
-        size,
-        object::OBJECT_ALIGN,
-        0,
-        AllocationSemantics::Default,
-    );
+    let semantics = if size > state::max_immix_object_bytes() {
+        AllocationSemantics::Los
+    } else {
+        AllocationSemantics::Default
+    };
+    let address = memory_manager::alloc(mutator, size, object::OBJECT_ALIGN, 0, semantics);
     if address.is_zero() {
         let exhausted = state::take_out_of_memory();
         return Err(fail(
@@ -364,16 +402,12 @@ fn alloc_object(
         ));
     }
     state::birth_unrooted();
+    state::note_allocation(semantics == AllocationSemantics::Default);
     // SAFETY: the allocation covers `size` bytes from `address`, and its
     // first word is the header.
     unsafe { address.store(object::header_word(kind, data)) };
     init(address);
-    memory_manager::post_alloc(
-        mutator,
-        AzroVM::reference_at(address),
-        size,
-        AllocationSemantics::Default,
-    );
+    memory_manager::post_alloc(mutator, AzroVM::reference_at(address), size, semantics);
     Ok(address)
 }
 

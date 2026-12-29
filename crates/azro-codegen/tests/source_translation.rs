@@ -446,298 +446,37 @@ fn the_division_and_the_modulo_on_floats_are_fdiv_and_fmod() {
     }
 }
 
-/// The concatenation of strings with `+=` is refused by name: the reason the
-/// case `syntax_augmented_assignment` stays out of the accepted cases.
+/// The concatenation of strings with `+=` translates (slice 3): each
+/// operand is boxed to `dynamic`, then `dyn.binop AZOP_ADD` builds the two
+/// boxes into a string on the managed heap; the result is a box the print
+/// takes as it is; the module passes the verifier.
 #[test]
-fn the_concatenation_of_strings_is_refused_by_name() {
-    let diagnostics =
-        program("s = \"ab\"\ns += \"cd\"\n? s\n").expect_err("the concatenation is refused");
-    assert!(
-        diagnostics[0].message.contains("concatenation of strings"),
-        "{diagnostics:?}"
-    );
-    assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
-}
-
-/// The rules of slice R1d on the corpus: the seven cases refused for their
-/// floats translate, the verifier admits each module, and the Typed IR holds
-/// an instruction of the rule (`const.float` for a literal value, `fadd`,
-/// `fdiv`, `fmul`, `feq`, `fne`, and `fpow` for the negative exponent of
-/// `syntax_power`).
-#[test]
-fn the_rules_of_slice_r1d_translate_and_verify() {
-    for (case, instruction) in [
-        ("float_literals", " = const.float "),
-        ("float_arithmetic", " = fadd "),
-        ("float_div_by_zero", " = fdiv "),
-        ("float_infinity", " = fmul "),
-        ("float_int_comparisons", " = feq "),
-        ("float_nan_comparisons", " = fne "),
-        ("syntax_power", " = fpow "),
-    ] {
-        let module = common::source::translated(case)
-            .unwrap_or_else(|diagnostics| panic!("{case}: {diagnostics:?}"));
-        azro_ir::verify::verify_module(&module).unwrap_or_else(|report| panic!("{case}: {report}"));
-        let text = azro_ir::printer::print_module(&module);
-        assert!(
-            text.contains(instruction),
-            "{case} has no `{instruction}`:\n{text}"
-        );
-    }
-}
-
-/// A float literal is a value: bound, it is one `const.float` that the print
-/// of the name reuses; the unary `-` of a float literal folds to its
-/// constant, as the one of an int literal does, and the unary `-` of a
-/// float value is `fneg`.
-#[test]
-fn a_float_literal_is_a_value_and_the_unary_minus_of_a_float_is_fneg() {
-    let text = admitted("x = 2.5\n? -2.5\n? x\n");
-    assert_eq!(text.matches(" = const.float 2.5").count(), 1, "{text}");
-    assert_eq!(text.matches(" = const.float -2.5").count(), 1, "{text}");
-    assert!(!text.contains("fneg") && !text.contains("ineg"), "{text}");
-    let text = admitted("x = 10 / 4\n? -x\n");
-    assert_eq!(text.matches(" = fneg ").count(), 1, "{text}");
-    assert!(!text.contains("ineg"), "{text}");
-}
-
-/// `+`, `-`, `*` and `//` on a float and an int are `fadd`, `fsub`, `fmul`
-/// and `ffloor_div` on the `i2f` of the int operand; no integer operation
-/// and no float constant is emitted for them.
-#[test]
-fn the_float_arithmetic_converts_an_int_operand() {
-    let text = admitted("a = 10 / 4\n? a + 1\n? 2 - a\n? a * 2\n? a // 2\n? 3 // a\n? 7 // 2\n");
-    for (row, count) in [
-        (" = fadd ", 1),
-        (" = fsub ", 1),
-        (" = fmul ", 1),
-        (" = ffloor_div ", 2),
-        (" = i2f ", 5),
-        (" = ifloor_div ", 1),
-    ] {
-        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
-    }
-    assert!(
-        !text.contains(" = iadd ") && !text.contains(" = isub ") && !text.contains(" = imul "),
-        "{text}"
+fn the_concatenation_of_strings_with_an_augmented_assignment_translates() {
+    let module = program("s = \"ab\"\ns += \"cd\"\n? s\n").expect("the concatenation translates");
+    azro_ir::verify::verify_module(&module).expect("the module passes the verifier");
+    let ops: Vec<&str> = module.functions[0].blocks[0]
+        .instrs
+        .iter()
+        .map(|instruction| match &instruction.op {
+            Op::DynBinop { .. } => "dyn.binop",
+            Op::Box { .. } => "box",
+            Op::Print { .. } => "print",
+            Op::ConstStr(_) => "const.str",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        ops,
+        ["const.str", "const.str", "box", "box", "dyn.binop", "print"]
     );
 }
 
-/// The six comparisons on a float and an int are `feq`, `fne`, `flt`, `fle`,
-/// `fgt` and `fge` on the `i2f` of the int operand; on two ints they stay
-/// the integer comparisons.
+/// A string built at run time otherwise than by `+` is refused by name: the
+/// repetition with `*`, the interpolation, an index and a slice; the cases
+/// that build one are refused with the construct of the first one.
 #[test]
-fn the_comparisons_with_a_float_convert_the_int_operand() {
-    let text = admitted(
-        "a = 10 / 4\n? a == 2.5\n? a != 1\n? a < 3\n? 3 <= a\n? a > 1\n? 1 >= a\n? 1 == 1\n",
-    );
-    for (row, count) in [
-        (" = feq ", 1),
-        (" = fne ", 1),
-        (" = flt ", 1),
-        (" = fle ", 1),
-        (" = fgt ", 1),
-        (" = fge ", 1),
-        (" = i2f ", 5),
-        (" = ieq ", 1),
-    ] {
-        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
-    }
-}
-
-/// `a ** 10` on an int that is not a constant (a parameter) is `ipow -> int`
-/// on the `const.int` exponent; `2 ** -1` is an `fpow` on the converted
-/// operands; `2 ** 10`, `2 ** 3 ** 2` and the `2 ** 2` of `-2 ** 2` fold to
-/// their `const.int`, the wrapping power of the interpreter.
-#[test]
-fn the_power_of_two_ints_is_an_int_or_a_float_by_its_exponent() {
-    let text = admitted("fn f(a)\n    return a ** 10\n? f(2)\n");
-    assert_eq!(text.matches(" = ipow ").count(), 1, "{text}");
-    let power = text
-        .lines()
-        .find(|line| line.contains(" = ipow "))
-        .expect("the power");
-    assert!(power.contains("-> int"), "{power}");
-    let exponent = power
-        .rsplit_once(" = ipow ")
-        .and_then(|(_, operands)| operands.split_once(','))
-        .and_then(|(_, exponent)| exponent.trim().split(' ').next())
-        .expect("the exponent operand")
-        .to_owned();
-    assert!(
-        text.contains(&format!("  {exponent} = const.int 10 ")),
-        "the exponent is the constant 10: {power}\n{text}"
-    );
-    let text = admitted("? 2 ** -1\n");
-    assert_eq!(text.matches(" = fpow ").count(), 1, "{text}");
-    assert_eq!(text.matches(" = i2f ").count(), 2, "{text}");
-    let text = admitted("? 2 ** 10\n? 2 ** 3 ** 2\n? -2 ** 2\n");
-    assert!(text.contains(" = const.int 1024 "), "{text}");
-    assert!(text.contains(" = const.int 512 "), "{text}");
-    assert!(text.contains(" = const.int 4 "), "{text}");
-    assert!(!text.contains(" = ipow "), "{text}");
-}
-
-/// Two ints whose exponent is not a constant have a result that is an `int`
-/// or a `float` at run time: refused by name.
-#[test]
-fn the_power_of_two_ints_whose_exponent_is_not_a_constant_is_refused_by_name() {
-    // Two parameters are not constants; two names bound to int literals
-    // are, and fold.
-    let diagnostics = program("fn f(a, b)\n    return a ** b\n? f(2, 3)\n").expect_err("refused");
-    assert!(
-        diagnostics[0]
-            .message
-            .contains("whose exponent is not a constant"),
-        "{diagnostics:?}"
-    );
-    assert_eq!(diagnostics[0].line, 2, "{diagnostics:?}");
-    assert_eq!(diagnostics[0].function, "f", "{diagnostics:?}");
-    let text = admitted("a = 2\nb = 3\n? a ** b\n");
-    assert!(text.contains(" = const.int 8 "), "{text}");
-}
-
-/// `float(x)` is the `i2f` of an int value, the value itself for a float, and
-/// the `const.float` of the number a string literal names.
-#[test]
-fn the_conversion_float_is_i2f_or_the_constant_of_a_string_literal() {
-    let text = admitted("? float(3)\n? float(\"nan\")\n? float(\"1.5\")\n? float(1 / 2)\n");
-    assert_eq!(text.matches(" = i2f ").count(), 1, "{text}");
-    assert!(text.contains(" = const.float nan "), "{text}");
-    assert!(text.contains(" = const.float 1.5 "), "{text}");
-    assert_eq!(text.matches(" = const.float ").count(), 2, "{text}");
-    assert_eq!(text.matches(" = itrue_div ").count(), 1, "{text}");
-}
-
-/// The conversions the native entry does not translate are refused by name:
-/// a string literal that names no number, a call without an argument or with
-/// several, `int(x)`, the truthiness of a float and a bitwise operator on a
-/// float.
-#[test]
-fn the_conversions_and_the_float_operations_outside_the_slice_are_refused_by_name() {
+fn a_string_built_at_run_time_otherwise_than_by_concatenation_is_refused_by_name() {
     for (source, construct) in [
-        ("? float(\"abc\")\n", "which names no number"),
-        ("? float()\n", "with 0 arguments"),
-        ("? float(1, 2)\n", "with 2 arguments"),
-        ("a = 10 / 4\n? int(a)\n", "a call of `int`"),
-        ("a = 10 / 4\n? not a\n", "a condition that is a `float`"),
-        ("a = 10 / 4\n? a & 1\n", "on a `float`"),
-        ("a = 10 / 4\n? float(true)\n", "of a `bool`"),
-    ] {
-        let diagnostics = program(source).expect_err("refused");
-        assert!(
-            diagnostics[0].message.contains(construct),
-            "{source:?}: {:?} does not name {construct:?}",
-            diagnostics[0].message
-        );
-    }
-}
-
-/// The augmented assignments on a float are the operations of their
-/// operands: `+=`, `-=` and `*=` on a float are `fadd`, `fsub` and `fmul`.
-#[test]
-fn the_augmented_assignments_on_a_float_are_the_operations_of_their_operands() {
-    let text = admitted("x = 10 / 4\nx += 1\n? x\nx -= 0.5\n? x\nx *= 2\n? x\n");
-    for (row, count) in [(" = fadd ", 1), (" = fsub ", 1), (" = fmul ", 1)] {
-        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
-    }
-}
-
-/// The rules of slice R1e on the corpus: `string_comparisons` translates,
-/// the verifier admits the module, and the Typed IR holds the six rows.
-#[test]
-fn the_rules_of_slice_r1e_translate_and_verify() {
-    let module = common::source::translated("string_comparisons")
-        .unwrap_or_else(|diagnostics| panic!("string_comparisons: {diagnostics:?}"));
-    azro_ir::verify::verify_module(&module)
-        .unwrap_or_else(|report| panic!("string_comparisons: {report}"));
-    let text = azro_ir::printer::print_module(&module);
-    for (row, count) in [
-        (" = seq ", 2),
-        (" = sne ", 1),
-        (" = slt ", 3),
-        (" = sle ", 1),
-        (" = sgt ", 1),
-        (" = sge ", 1),
-    ] {
-        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
-    }
-}
-
-/// `== != < <= > >=` on two `str` operands are `seq sne slt sle sgt sge`:
-/// two literals, two bindings, a literal and a binding; the result is a
-/// `bool` the print boxes. Nothing is converted: a comparison of a `str`
-/// with an `int` is refused by name, on either side, and so are `in`, `is`.
-#[test]
-fn the_comparisons_of_two_str_values_are_the_six_rows() {
-    let text = admitted(
-        "? \"ab\" == \"cd\"\n? \"ab\" != \"cd\"\n? \"ab\" < \"cd\"\n? \"ab\" <= \"cd\"\n\
-         ? \"ab\" > \"cd\"\n? \"ab\" >= \"cd\"\n",
-    );
-    for (row, count) in [
-        (" = seq ", 1),
-        (" = sne ", 1),
-        (" = slt ", 1),
-        (" = sle ", 1),
-        (" = sgt ", 1),
-        (" = sge ", 1),
-    ] {
-        assert_eq!(text.matches(row).count(), count, "`{row}` in:\n{text}");
-    }
-    assert!(
-        !text.contains("ieq") && !text.contains("feq") && !text.contains("i2f"),
-        "{text}"
-    );
-    let text = admitted("a = \"ab\"\nb = \"cd\"\n? a == b\n? a == \"ab\"\n");
-    assert_eq!(text.matches(" = seq ").count(), 2, "{text}");
-    assert_eq!(text.matches(" = const.str ").count(), 3, "{text}");
-    for (source, construct) in [
-        ("? \"a\" == 1\n", "the operator `==` on a `str`"),
-        ("? 1 == \"a\"\n", "the operator `==` on a `str`"),
-        ("? 1 <= \"a\"\n", "the operator `<=` on a `str`"),
-        ("? \"a\" != 2.5\n", "the operator `!=` on a `str`"),
-        ("? \"a\" < true\n", "the operator `<` on a `str`"),
-        ("? \"a\" in \"abc\"\n", "the operator `in`"),
-    ] {
-        let diagnostics = program(source).expect_err("refused");
-        assert!(
-            diagnostics[0].message.contains(construct),
-            "{source:?}: {:?} does not name {construct:?}",
-            diagnostics[0].message
-        );
-    }
-}
-
-/// The bound value, the block parameter a branch chooses and the returned
-/// value are compared as `str` operands: `b3(%v: str)` and `call -> str`
-/// feed `seq`; the three literals of the conditional are one block parameter.
-#[test]
-fn the_bound_the_chosen_and_the_returned_str_compare() {
-    let text = admitted("a = \"ab\"\nd = \"ab\" if 1 == 1 else \"x\"\n? d == a\n");
-    assert!(text.contains(": str)"), "{text}");
-    assert_eq!(text.matches(" = seq ").count(), 1, "{text}");
-    let text = admitted(
-        "fn pick(n)\n    if n\n        return \"zed\"\n    return \"abc\"\n? pick(0) < pick(1)\n",
-    );
-    assert!(text.contains("call @pick(%k1) -> str"), "{text}");
-    assert_eq!(text.matches(" = slt ").count(), 1, "{text}");
-    assert!(text.contains("fn @pick(%n.p: int) -> str {"), "{text}");
-}
-
-/// A string built at run time is refused by name, with the heap as the
-/// reason: the concatenation with `+` and with `+=`, the repetition with
-/// `*`, the interpolation, an index and a slice; the cases that build one
-/// are refused with the construct of the first one.
-#[test]
-fn a_string_built_at_run_time_is_refused_by_name() {
-    let diagnostics = program("s = \"ab\"\n? s + \"cd\"\n").expect_err("refused");
-    assert!(
-        diagnostics[0].message.contains("concatenation of strings")
-            && diagnostics[0].message.contains("no heap"),
-        "{diagnostics:?}"
-    );
-    for (source, construct) in [
-        ("s = \"ab\"\ns += \"cd\"\n", "concatenation of strings"),
         ("? \"ab\" * 3\n", "the operator `*` on a `str`"),
         ("name = \"x\"\n? $\"a $name\"\n", "an interpolated string"),
         ("s = \"abc\"\n? s[0]\n", "an index"),

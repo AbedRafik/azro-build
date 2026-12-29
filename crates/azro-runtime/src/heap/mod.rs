@@ -63,6 +63,10 @@ pub use imp::{
 /// target is one MMTk implements.
 pub const HEAP_SUPPORTED: bool = heap_supported();
 
+/// What the binding does with an allocation MMTk could not satisfy, and the
+/// decision for a kind of error (the tests of condition C1).
+#[cfg(all(unix, feature = "managed-heap"))]
+pub use binding::{OutOfMemory, abort_critical_out_of_memory, out_of_memory_decision};
 /// The environment variable of the test hook of the heap: when set, every
 /// allocation is preceded by a forced collection (read once, at the first
 /// initialisation; nothing is ever written).
@@ -71,6 +75,10 @@ pub use state::COLLECT_BEFORE_ALLOC_ENV;
 /// Whether the test hook of the heap is on. Off on a target without a heap.
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use state::collect_before_alloc;
+/// The number of thread states bound to the heap as mutators (the tests of
+/// condition C2).
+#[cfg(all(unix, feature = "managed-heap"))]
+pub use state::number_of_mutators;
 
 /// The mutator context of a thread bound to the heap: the allocator state and
 /// the barrier of that thread, as MMTk defines them.

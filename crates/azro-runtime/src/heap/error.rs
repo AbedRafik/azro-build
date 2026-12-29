@@ -15,14 +15,18 @@ use crate::err;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeapError {
     /// This target has no implementation of MMTk: the heap fails closed and
-    /// every entry refuses. Code 14, `AZ_ERR_UNSUPPORTED`.
+    /// every entry refuses. Code 14, `AZ_ERR_UNSUPPORTED`. The text names
+    /// the target: the absence of a collector is a property of the target,
+    /// not of a slice.
     UnsupportedTarget,
     /// The heap is not initialised, is shut down, or the calling thread is not
     /// bound to it as a mutator: a runtime fault, never a condition of the
     /// program. Code 7, `AZ_ERR_INTERNAL`.
     Unavailable,
-    /// The heap cannot hold the request, after every collection MMTk could
-    /// run. Code 15, `AZ_ERR_OUT_OF_MEMORY`.
+    /// The heap cannot hold the request. A request larger than the whole
+    /// heap is refused before any collection; a request that fits the heap
+    /// but not the free memory is refused after the collection MMTk ran for
+    /// it. Code 15, `AZ_ERR_OUT_OF_MEMORY`.
     OutOfMemory,
     /// A string the runtime was asked to build is longer than the limit of
     /// the language, 10,000,000 characters (RUNTIME_ABI.md 3.2, LIM-1): the
@@ -51,8 +55,7 @@ impl HeapError {
     pub fn text(&self) -> String {
         match self {
             Self::UnsupportedTarget => {
-                "unsupported in slice 0: the managed heap has no collector on this target"
-                    .to_owned()
+                "unsupported on this target: the managed heap has no collector here".to_owned()
             }
             Self::Unavailable => {
                 "internal error: the managed heap is not available on this thread".to_owned()
@@ -82,10 +85,9 @@ mod tests {
         assert_eq!(HeapError::SizeLimit.text(), "size limit exceeded: 10000000");
         assert_eq!(super::super::STRING_CHAR_LIMIT, 10_000_000);
         assert_eq!(HeapError::UnsupportedTarget.code(), err::UNSUPPORTED);
-        assert!(
-            HeapError::UnsupportedTarget
-                .text()
-                .starts_with("unsupported in slice 0: ")
+        assert_eq!(
+            HeapError::UnsupportedTarget.text(),
+            "unsupported on this target: the managed heap has no collector here"
         );
         for error in [
             HeapError::Unavailable,

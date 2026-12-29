@@ -123,8 +123,11 @@
 //! - An augmented assignment `x op= v` is the operation `x op v` on the value
 //!   of `x`, so `+=`, `-=` and `*=` on an `int`, `/=` (whose new value is a
 //!   `float`) and `%=` on a `float` follow the rules above. The concatenation
-//!   of two strings with `+` or `+=` is outside the subset and is refused by
-//!   name.
+//!   of two strings with `+` or `+=` (slice 3, AZ-0099) is `dyn.binop
+//!   AZOP_ADD` on the two operand boxes, which the backend lowers through
+//!   the concatenation service of the managed heap (R18); its result is a
+//!   `dynamic` value the translation knows to be a string, so it prints and
+//!   concatenates again.
 //! - The float arithmetic other than `/` and `%` (`+`, `-`, `*`, `**`), the
 //!   comparisons of floats and the unary `-` of a float stayed outside the
 //!   subset until slice R1d, whose rules follow.
@@ -172,9 +175,9 @@
 //!   the UTF-8 bytes, which is the order of the code points, a prefix being
 //!   less than its extension, as the interpreter compares two `str` values.
 //!   A comparison of a `str` with a value of another type is refused by name.
-//!   A string built at run time (the concatenation, the repetition, the
-//!   interpolation, an index, a slice) stays refused: the runtime of this
-//!   slice has no heap.
+//!   A string built at run time otherwise than by `+` (the repetition, the
+//!   interpolation, an index, a slice) stays refused: each waits for its
+//!   lowering (AZ-0140).
 //!
 //! The literal `none` written as the value printed by `?`, and the value of
 //! `print(...)`, stay refused: the native entry has no source construct for
@@ -188,8 +191,8 @@ use azro_ast::{
     UnaryOp,
 };
 use azro_ir::{
-    BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, Param, Terminator, Type,
-    UnaryOp as IrUnaryOp, ValueId,
+    BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, OperatorCode, Param,
+    Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
 };
 use azro_ownership::{Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Position};
 
@@ -220,10 +223,6 @@ fn raises(op: &Op) -> bool {
         _ => false,
     }
 }
-
-/// Names the concatenation of two strings with `+`, which the native entry
-/// refuses by name (slice R1c).
-const STR_CONCATENATION: &str = "a concatenation of strings with the operator `+`: the runtime of this slice has no heap and builds no string at run time";
 
 /// The conversion of the interpreter the native entry translates (slice
 /// R1d): `float(x)` of an `int` value or of a string literal.
@@ -1013,6 +1012,9 @@ struct Builder<'a> {
     provisional: bool,
     /// The values whose type is open (see `provisional`).
     unknown: HashSet<ValueId>,
+    /// The values the translation knows to be strings at run time although
+    /// their type is `dynamic`: the results of a concatenation (slice 3).
+    built_strings: HashSet<ValueId>,
     /// The `while` loops being translated, innermost last.
     loops: Vec<Loop>,
     /// Whether a `return` gave a value whose type is open.
@@ -1068,6 +1070,7 @@ impl<'a> Builder<'a> {
             results,
             provisional,
             unknown: HashSet::new(),
+            built_strings: HashSet::new(),
             loops: Vec::new(),
             returned_unknown: false,
             constants: HashMap::new(),
@@ -2244,8 +2247,11 @@ impl<'a> Builder<'a> {
             let lty = self.type_of(&lhs);
             let rty = self.type_of(&rhs);
             let numeric = |ty: &Type| matches!(ty, Type::Int | Type::Float);
-            if matches!(op, BinOp::Add) && lty == Type::Str && rty == Type::Str {
-                return Err(Outside::new(STR_CONCATENATION, span));
+            // Slice 3 (AZ-0099): `+` on two strings the translation knows
+            // builds a string at run time on the managed heap: a `str`
+            // value, or the result of an earlier concatenation.
+            if matches!(op, BinOp::Add) && self.is_string(&lhs) && self.is_string(&rhs) {
+                return self.string_concatenation(lhs, rhs, span);
             }
             // Slice R1e: the six comparisons on two `str` operands are the
             // string comparisons of the Typed IR; a `str` with a value of
@@ -2326,6 +2332,48 @@ impl<'a> Builder<'a> {
             }
         }
         Ok(self.compute("t", Op::Binary { op, lhs, rhs }, span))
+    }
+
+    /// Whether `value` is a string the translation knows: a `str` value, or
+    /// the `dynamic` result of a concatenation.
+    fn is_string(&self, value: &ValueId) -> bool {
+        self.type_of(value) == Type::Str || self.built_strings.contains(value)
+    }
+
+    /// The concatenation of two strings (slice 3): each operand as a box,
+    /// `box -> dynamic` for a `str` value and the box of a `dynamic` one,
+    /// then `dyn.binop AZOP_ADD` on the two boxes (4.11), which the backend
+    /// lowers through R18. The result has the type `dynamic` and is recorded
+    /// as a string, so it prints as a box and concatenates again. It does
+    /// not cross a function boundary: the backend refuses that.
+    fn string_concatenation(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        span: Span,
+    ) -> Result<ValueId, Outside> {
+        let lhs = if self.type_of(&lhs) == Type::Str {
+            self.boxed_as(&lhs, Type::Dynamic, span)
+        } else {
+            lhs
+        };
+        let rhs = if self.type_of(&rhs) == Type::Str {
+            self.boxed_as(&rhs, Type::Dynamic, span)
+        } else {
+            rhs
+        };
+        let result = self.compute_typed(
+            "t",
+            Op::DynBinop {
+                op: OperatorCode::Add,
+                lhs,
+                rhs,
+            },
+            Type::Dynamic,
+            span,
+        );
+        self.built_strings.insert(result.clone());
+        Ok(result)
     }
 
     fn call(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {

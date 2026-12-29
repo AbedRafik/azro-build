@@ -19,9 +19,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use azro_codegen::abi;
+use azro_codegen::compile_source;
 use azro_codegen::link::{link_executable, locate_runtime_staticlib};
 use azro_codegen::{CodegenError, CompileOptions, LoweringError, Optimization, compile_slice};
 use azro_ir::{Module, OperatorCode, Type, ValueId};
+use common::source;
 use common::{FnBuilder, PROGRAM_LIMIT_SECONDS, module, run_program, run_program_with_env};
 
 /// LLVM's target initialisation is not a per-context service: the tests of
@@ -49,15 +51,34 @@ fn print_concat(f: &mut FnBuilder, left: &str, right: &str) {
     f.print(&c);
 }
 
-/// The text of a function as LLVM prints it, and its blocks: `(label, lines)`.
+/// The text of a module as LLVM prints it, split into its blocks: `(label,
+/// lines)`. A label is a line without indentation whose first token ends
+/// with `:`, as LLVM prints it, with or without its comment of predecessors;
+/// LLVM omits the label of the entry block of a function, whose lines go to
+/// the bucket a `define` line opens.
 fn blocks(text: &str) -> Vec<(String, Vec<&str>)> {
     let mut blocks: Vec<(String, Vec<&str>)> = Vec::new();
     for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.ends_with(':') && !line.starts_with(' ') && !trimmed.starts_with("declare") {
-            blocks.push((trimmed.to_owned(), Vec::new()));
-        } else if let Some((_, lines)) = blocks.last_mut() {
-            lines.push(trimmed);
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with("define ") {
+            blocks.push(("(the entry block)".to_owned(), Vec::new()));
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            if let Some((label, _)) = line.split_once(':')
+                && !label.is_empty()
+                && label.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || "_.$-".contains(character)
+                })
+            {
+                blocks.push((format!("{label}:"), Vec::new()));
+            }
+            continue;
+        }
+        if let Some((_, lines)) = blocks.last_mut() {
+            lines.push(line.trim_start());
         }
     }
     blocks
@@ -317,6 +338,43 @@ fn a_dynamic_addition_that_is_not_a_concatenation_stays_refused() {
         compile_slice(&module("concat_sub", vec![f.finish()]), &options).is_err(),
         "a subtraction of two strings is not a concatenation"
     );
+}
+
+/// The principal outcome from source: `? "a" + "b"` compiles through the
+/// translation, builds the string on the managed heap, prints it, and the
+/// program ends with an empty error stream; a chain of three literals and
+/// the augmented assignment on a binding build two and one more strings.
+#[test]
+fn the_concatenation_compiles_from_source_and_runs_natively() {
+    let _guard = lock();
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    for (tag, source, expected) in [
+        ("concat_source_ab", "? \"a\" + \"b\"\n", "ab\n"),
+        (
+            "concat_source_chain",
+            "? \"a\" + \"b\" + \"c\"\ns = \"x\"\ns += \"y\"\n? s + \"z\"\n",
+            "abc\nxyz\n",
+        ),
+    ] {
+        let options = source::options(tag);
+        let compiled = compile_source(source, tag, &options)
+            .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
+        let program = options.out_dir.join("program");
+        link_executable(&compiled.object_path, &runtime, &program)
+            .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
+        let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+        assert_eq!(
+            stdout_of(&output),
+            expected,
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert!(
+            output.stderr.is_empty(),
+            "the error stream of a program that ends"
+        );
+    }
 }
 
 /// The compiled programs: the concatenation prints `ab`; a result

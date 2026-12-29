@@ -100,11 +100,13 @@ pub mod err {
     /// longer than 10,000,000 characters (3.2); the explicit domain raises it
     /// for a size that overflows.
     pub const SIZE_LIMIT: i32 = 13;
-    /// 14: `unsupported in slice 0: <detail>` (6.1). The managed heap raises
-    /// it on a target that has no collector.
+    /// 14: `unsupported in slice 0: <detail>` (6.1); the managed heap raises
+    /// it on a target that has no collector, with the text `unsupported on
+    /// this target: <detail>`.
     pub const UNSUPPORTED: i32 = 14;
     /// 15: `memory error: out of memory`: the managed heap cannot hold a
-    /// request, after every collection it could run.
+    /// request; a request larger than the heap is refused before any
+    /// collection, any other after the collection the heap ran for it.
     pub const OUT_OF_MEMORY: i32 = 15;
 }
 

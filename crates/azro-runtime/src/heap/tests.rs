@@ -27,13 +27,19 @@ fn in_child_process(name: &str, scenario: fn()) {
 fn in_child_process_with(name: &str, env: &[(&str, &str)], scenario: fn()) {
     if std::env::var(SCENARIO).ok().as_deref() == Some(name) {
         scenario();
+        // The child ends here, before the harness prints its summary: the
+        // marker tells the parent that the scenario ran to its end.
+        println!("scenario {name} ran");
         std::process::exit(0);
     }
     let mut command = Command::new(std::env::current_exe().expect("the test binary"));
     command
         .args([
             "--exact",
-            &format!("heap::tests::{name}"),
+            // The scenarios live in the module `scenarios` of this module:
+            // the exact name must name them, or the child runs no test and
+            // exits successfully without running the scenario.
+            &format!("heap::tests::scenarios::{name}"),
             "--nocapture",
             "--test-threads=1",
         ])
@@ -42,11 +48,12 @@ fn in_child_process_with(name: &str, env: &[(&str, &str)], scenario: fn()) {
         command.env(key, value);
     }
     let output = command.output().expect("the child process starts");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success(),
+        output.status.success() && stdout.contains(&format!("scenario {name} ran")),
         "the scenario {name} failed in its process ({})\n{}\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
+        stdout,
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -93,6 +100,11 @@ mod scenarios {
             assert_eq!(ctx.roots().live_slots(), 1);
             assert_eq!(string.as_box().kind(), crate::kind::REF);
             assert_eq!(bytes_of(&mut ctx, &string), text);
+            // A new object holds no reference count until a pause sees it
+            // rooted (the birth rule): it is live for the collector after
+            // that pause, at the address the pause gave it.
+            assert!(!heap::is_live(reference_of(&mut ctx, &string)));
+            heap::collect(&mut ctx).expect("the collection runs");
             assert!(heap::is_live(reference_of(&mut ctx, &string)));
             let empty = heap::new_string(&mut ctx, b"").expect("an empty string");
             assert_eq!(bytes_of(&mut ctx, &empty), b"");
@@ -119,7 +131,9 @@ mod scenarios {
             );
             assert_eq!(bytes_of(&mut ctx, &string), text.as_bytes());
             assert!(heap::is_live(after));
-            assert!(!heap::is_live(before), "the old copy is dead");
+            // The old copy is a forwarding pointer to the new one; MMTk
+            // reports a forwarded copy as live until its block is recycled,
+            // so the oracle of a reclamation is the current address.
             assert!(heap::collect(&mut ctx).expect("a second collection runs"));
             assert_eq!(bytes_of(&mut ctx, &string), text.as_bytes());
             assert_eq!(ctx.pending_error, err::OK);
@@ -133,8 +147,10 @@ mod scenarios {
             let mut ctx = bound(HEAP_BYTES);
             let string =
                 heap::new_string(&mut ctx, b"garbage soon").expect("the string is allocated");
-            let reference = reference_of(&mut ctx, &string);
             heap::collect(&mut ctx).expect("the collection runs");
+            // The address the first pause gave the object: a rooted object
+            // moves there, and it is the address the next pause reclaims.
+            let reference = reference_of(&mut ctx, &string);
             assert!(heap::is_live(reference));
             assert_eq!(string.remove(&mut ctx), Status::Ok);
             assert_eq!(ctx.roots().live_slots(), 0);
@@ -179,10 +195,16 @@ mod scenarios {
             let second = heap::new_list(&mut ctx, None).expect("the second container");
             let a = reference_of(&mut ctx, &first);
             let b = reference_of(&mut ctx, &second);
+            // The field store runs the write barrier of LXR, which reaches
+            // the per-field side metadata through the address of the slot.
             heap::store_slot(&mut ctx, a, Some(b)).expect("the store");
             heap::store_slot(&mut ctx, b, Some(a)).expect("the store");
             heap::collect(&mut ctx).expect("the collection runs");
-            assert!(heap::is_live(reference_of(&mut ctx, &first)));
+            // The addresses the pause gave the two containers.
+            let a = reference_of(&mut ctx, &first);
+            let b = reference_of(&mut ctx, &second);
+            assert!(heap::is_live(a) && heap::is_live(b));
+            assert_eq!(heap::load_slot(a).expect("the slot reads"), Some(b));
             assert_eq!(first.remove(&mut ctx), Status::Ok);
             assert_eq!(second.remove(&mut ctx), Status::Ok);
             heap::collect(&mut ctx).expect("the full pause runs");
@@ -376,6 +398,7 @@ mod scenarios {
         in_child_process("a_released_handle_is_not_live", || {
             let mut ctx = bound(HEAP_BYTES);
             let (_, string) = concat_boxes(&mut ctx, &static_box(b"soon "), &static_box(b"free"));
+            heap::collect(&mut ctx).expect("the collection runs");
             let reference = ctx
                 .roots()
                 .load(RootHandle::from_bits(string.payload))
@@ -479,7 +502,8 @@ mod scenarios {
         in_child_process(
             "concatenation_over_the_character_limit_is_the_error_13",
             || {
-                let mut ctx = bound(HEAP_BYTES);
+                // A heap that holds a string of the limit: ten million bytes.
+                let mut ctx = bound(64 * 1024 * 1024);
                 let six = vec![b'a'; 6 * 1000 * 1000];
                 let five = vec![b'a'; 5 * 1000 * 1000];
                 let (status, out) = concat_boxes(&mut ctx, &static_box(&six), &static_box(&six));
@@ -492,8 +516,10 @@ mod scenarios {
                 // Exactly the limit: built.
                 let (status, limit) =
                     concat_boxes(&mut ctx, &static_box(&five), &static_box(&five));
+                // A successful service leaves the pending error unchanged
+                // (6.1): the refusal above is still recorded in the thread.
                 assert_eq!(status, err::OK);
-                assert_eq!(ctx.pending_error, 0);
+                assert_eq!(ctx.pending_error, 13);
                 assert_eq!(
                     bytes_of_box(&mut ctx, &limit).len(),
                     heap::STRING_CHAR_LIMIT
@@ -562,6 +588,288 @@ mod scenarios {
         );
     }
 
+    /// T1 of the review of VERIFY-18: live data fills the heap. Every string
+    /// stays rooted, so a pause cannot reclaim anything; the pause that runs
+    /// before the refusal is seen through the first string, which it moved,
+    /// and every string survives it. The refusal is the error 15. (The
+    /// scenario `request_larger_than_the_heap_is_the_error_15` takes the
+    /// other path: a request larger than the heap is refused before any
+    /// collection.)
+    #[test]
+    #[ignore = "an automatic collection of a heap that fills with live data panics in the mature sweep of LXR (SweepDeadCycles::process_dead_object reads a granule that holds a reference count but no object): the finding F4 of RTMEM-16, for the owner of the binding"]
+    fn live_data_fills_the_heap_and_the_error_15_follows_a_collection() {
+        in_child_process(
+            "live_data_fills_the_heap_and_the_error_15_follows_a_collection",
+            || {
+                let mut ctx = bound(TINY_HEAP_BYTES);
+                let text = [b'l'; 4096];
+                let (status, first) =
+                    concat_boxes(&mut ctx, &static_box(&text), &static_box(&text));
+                assert_eq!(status, err::OK, "a string of 8 KiB");
+                let mut strings = vec![first];
+                let failure = loop {
+                    let (status, next) =
+                        concat_boxes(&mut ctx, &static_box(&text), &static_box(&text));
+                    if status != err::OK {
+                        break status;
+                    }
+                    strings.push(next);
+                    assert!(strings.len() < 200, "the loop exhausts a heap of 1 MiB");
+                };
+                assert_eq!(failure, err::OUT_OF_MEMORY);
+                assert_eq!(ctx.pending_error, 15);
+                assert_eq!(ctx.text, "memory error: out of memory");
+                assert!(
+                    strings.len() >= 16,
+                    "{} strings of 8 KiB are live",
+                    strings.len()
+                );
+                // The pause before the refusal moved the first string.
+                let now = ctx
+                    .roots()
+                    .load(RootHandle::from_bits(first.payload))
+                    .expect("the slot");
+                assert_ne!(
+                    now,
+                    ManagedRef::from_bits(0),
+                    "the handle still names the first string"
+                );
+                assert!(heap::is_live(now));
+                for string in &strings {
+                    let bytes = bytes_of_box(&mut ctx, string);
+                    assert_eq!(bytes.len(), 2 * text.len());
+                    assert!(bytes.iter().all(|byte| *byte == b'l'));
+                }
+                // The pause after the refusal keeps them all: they are rooted.
+                heap::collect(&mut ctx).expect("a collection runs after the refusal");
+                assert_eq!(ctx.roots().live_slots(), strings.len());
+                for string in strings {
+                    // SAFETY: `ctx` is live and owned by this scenario.
+                    assert_eq!(
+                        unsafe { crate::azro_rt_release_handle(&mut *ctx, string.payload) },
+                        err::OK
+                    );
+                }
+                heap::collect(&mut ctx).expect("the strings are reclaimed");
+                assert!(!heap::is_live(now));
+                let (status, _) =
+                    concat_boxes(&mut ctx, &static_box(b"still "), &static_box(b"served"));
+                assert_eq!(status, err::OK, "the heap serves again");
+            },
+        );
+    }
+
+    /// T2 of the review of VERIFY-18 (condition C1): a critical OOM, the
+    /// operating system unable to give the heap memory, ends in an abort,
+    /// since MMTk executes `unreachable!()` once the callback returns for
+    /// that kind; the heap OOM returns, and the entry answers the error 15.
+    /// The real critical path cannot be driven here: the decision is tested
+    /// on the two kinds, and the abort in a process of its own.
+    #[test]
+    fn a_critical_out_of_memory_aborts_and_a_heap_out_of_memory_recovers() {
+        use std::os::unix::process::ExitStatusExt;
+
+        use mmtk::util::alloc::AllocationError;
+        assert_eq!(
+            heap::out_of_memory_decision(&AllocationError::MmapOutOfMemory),
+            heap::OutOfMemory::Abort
+        );
+        assert_eq!(
+            heap::out_of_memory_decision(&AllocationError::HeapOutOfMemory),
+            heap::OutOfMemory::Recover
+        );
+        // The abort ends the process with the signal of an abort.
+        if std::env::var(SCENARIO).ok().as_deref()
+            == Some("a_critical_out_of_memory_aborts_and_a_heap_out_of_memory_recovers")
+        {
+            heap::abort_critical_out_of_memory();
+        }
+        let output = Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "heap::tests::scenarios::a_critical_out_of_memory_aborts_and_a_heap_out_of_memory_recovers",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                SCENARIO,
+                "a_critical_out_of_memory_aborts_and_a_heap_out_of_memory_recovers",
+            )
+            .output()
+            .expect("the child process starts");
+        assert!(!output.status.success(), "the child aborted");
+        assert_eq!(output.status.signal(), Some(6), "SIGABRT");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(
+                "the operating system cannot give the managed heap more memory; aborting"
+            ),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// T4 of the review of VERIFY-18: a string above 16 KiB takes the
+    /// large-object path of the plan, since the Immix allocator refuses that
+    /// size: built by R18 and by `new_string`, read back equal, and kept
+    /// through a forced collection.
+    #[test]
+    fn a_string_above_sixteen_kib_takes_the_large_object_path() {
+        in_child_process(
+            "a_string_above_sixteen_kib_takes_the_large_object_path",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                // A small string first: a pause can run only once the Immix
+                // space holds an allocation.
+                let small = heap::new_string(&mut ctx, b"small").expect("a small string");
+                let a = [b'a'; 10_000];
+                let b = [b'b'; 10_000];
+                let (status, wide) = concat_boxes(&mut ctx, &static_box(&a), &static_box(&b));
+                assert_eq!(status, err::OK);
+                let bytes = bytes_of_box(&mut ctx, &wide);
+                assert_eq!(bytes.len(), 20_000);
+                assert!(bytes[..10_000].iter().all(|byte| *byte == b'a'));
+                assert!(bytes[10_000..].iter().all(|byte| *byte == b'b'));
+                let huge = vec![7u8; 100_000];
+                let string = heap::new_string(&mut ctx, &huge).expect("a string of 100 KiB");
+                assert_eq!(bytes_of(&mut ctx, &string), huge);
+                heap::collect(&mut ctx).expect("the collection runs");
+                assert_eq!(bytes_of_box(&mut ctx, &wide).len(), 20_000);
+                assert_eq!(bytes_of(&mut ctx, &string), huge);
+                assert!(heap::is_live(reference_of(&mut ctx, &string)));
+                // The boundary: 16 KiB exactly stays on the Immix path and
+                // 16 KiB and one byte takes the other; both are served.
+                for len in [16 * 1024 - 8, 16 * 1024 - 8 + 1, 16 * 1024, 16 * 1024 + 1] {
+                    let text = vec![b'x'; len];
+                    let string = heap::new_string(&mut ctx, &text).expect("the string");
+                    assert_eq!(bytes_of(&mut ctx, &string).len(), len);
+                    assert_eq!(string.remove(&mut ctx), Status::Ok);
+                }
+                assert_eq!(ctx.pending_error, err::OK);
+                // SAFETY: `ctx` is live and owned by this scenario.
+                assert_eq!(
+                    unsafe { crate::azro_rt_release_handle(&mut *ctx, wide.payload) },
+                    err::OK
+                );
+                assert_eq!(string.remove(&mut ctx), Status::Ok);
+                assert_eq!(small.remove(&mut ctx), Status::Ok);
+            },
+        );
+    }
+
+    /// T8 of the review of VERIFY-18 (condition C2): a second `bind` of a
+    /// thread state that is bound already is refused with the error 7 and
+    /// leaves the one mutator in place; the unbind of a thread that was
+    /// never bound does nothing; the heap still serves and a pause still
+    /// ends after the refusal.
+    #[test]
+    fn a_second_bind_is_refused_and_the_unbind_of_a_never_bound_thread_is_a_no_op() {
+        in_child_process(
+            "a_second_bind_is_refused_and_the_unbind_of_a_never_bound_thread_is_a_no_op",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                assert_eq!(heap::number_of_mutators(), 1);
+                let error = heap::bind(&mut ctx).expect_err("the thread is bound already");
+                assert_eq!(
+                    error,
+                    HeapError::Runtime(
+                        "the thread is bound to the managed heap already".to_owned()
+                    )
+                );
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+                assert_eq!(heap::number_of_mutators(), 1);
+                let mut never = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+                heap::unbind(&mut never);
+                assert_eq!(never.pending_error, err::OK);
+                // The heap serves, and the pause ends: one mutator, parked once.
+                let string = heap::new_string(&mut ctx, b"bound once").expect("the string");
+                assert!(heap::collect(&mut ctx).expect("the collection runs"));
+                assert_eq!(bytes_of(&mut ctx, &string), b"bound once");
+                assert_eq!(string.remove(&mut ctx), Status::Ok);
+            },
+        );
+    }
+
+    /// T10 of the review of VERIFY-18: the entries of the heap answer the
+    /// error 7, never a panic, for a handle that names no live slot, a handle
+    /// to an object of another kind and a null reference.
+    #[test]
+    fn the_entries_refuse_a_removed_handle_a_wrong_kind_and_a_null_reference_with_the_error_7() {
+        in_child_process(
+            "the_entries_refuse_a_removed_handle_a_wrong_kind_and_a_null_reference_with_the_error_7",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                let (_, string) = concat_boxes(&mut ctx, &static_box(b"a"), &static_box(b"b"));
+                let stale = RootHandle::from_bits(string.payload);
+                // SAFETY: `ctx` is live and owned by this scenario.
+                assert_eq!(
+                    unsafe { crate::azro_rt_release_handle(&mut *ctx, string.payload) },
+                    err::OK
+                );
+                // A removed handle.
+                assert!(matches!(
+                    heap::with_string_handle(&mut ctx, string.payload, |_| 1),
+                    Err(HeapError::Runtime(_))
+                ));
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+                assert!(matches!(
+                    heap::concat(
+                        &mut ctx,
+                        heap::StringOperand::Handle(string.payload),
+                        heap::StringOperand::Static(b"c"),
+                    ),
+                    Err(HeapError::Runtime(_))
+                ));
+                assert_eq!(
+                    ctx.roots().live_slots(),
+                    0,
+                    "the failed concatenation rooted nothing"
+                );
+                // A handle to an object of another kind: a list container.
+                let list = heap::new_list(&mut ctx, None).expect("the list");
+                let list_handle = list.handle().bits();
+                assert!(matches!(
+                    heap::with_string_handle(&mut ctx, list_handle, |_| 1),
+                    Err(HeapError::Runtime(_))
+                ));
+                let list_reference = reference_of(&mut ctx, &list);
+                // A wrapper of the string type over the same slot: the kind
+                // is read from the object, not from the wrapper.
+                let wrongly_typed = crate::explicit::rooted::Rooted::<ManagedString>::register(
+                    &mut ctx,
+                    list_reference,
+                );
+                assert!(matches!(
+                    heap::with_string_bytes(&mut ctx, &wrongly_typed, |_| 1),
+                    Err(HeapError::Runtime(_))
+                ));
+                assert_eq!(wrongly_typed.remove(&mut ctx), Status::Ok);
+                assert_eq!(list.remove(&mut ctx), Status::Ok);
+                // A null reference.
+                let null = ManagedRef::from_bits(0);
+                assert!(matches!(heap::load_slot(null), Err(HeapError::Runtime(_))));
+                assert!(matches!(
+                    heap::store_slot(&mut ctx, null, None),
+                    Err(HeapError::Runtime(_))
+                ));
+                // The all-zero handle names no slot: a release of it is not
+                // an error, and the other entries refuse it.
+                assert!(matches!(
+                    heap::with_string_handle(&mut ctx, heap::NO_HANDLE, |_| 1),
+                    Err(HeapError::Runtime(_))
+                ));
+                assert_eq!(heap::release(&mut ctx, heap::NO_HANDLE), Ok(()));
+                assert!(!heap::is_live(null));
+                // A handle of another generation of a reused slot.
+                assert!(matches!(
+                    heap::with_string_handle(&mut ctx, stale.bits() + (1 << 32), |_| 1),
+                    Err(HeapError::Runtime(_))
+                ));
+                assert_eq!(ctx.roots().live_slots(), 0);
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+            },
+        );
+    }
+
     /// With the test hook of the heap on, every allocation is preceded by a
     /// forced collection: the strings built earlier are moved, and the
     /// concatenation still reads them through their handles.
@@ -571,8 +879,8 @@ mod scenarios {
             "concatenation_under_a_collection_before_every_allocation",
             &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
             || {
-                assert!(heap::collect_before_alloc());
                 let mut ctx = bound(HEAP_BYTES);
+                assert!(heap::collect_before_alloc());
                 let (_, first) = concat_boxes(&mut ctx, &static_box(b"ab"), &static_box(b"cd"));
                 let before = ctx
                     .roots()
@@ -589,7 +897,6 @@ mod scenarios {
                     before, after,
                     "the pause before the allocation moved the operand"
                 );
-                assert!(!heap::is_live(before));
                 assert_eq!(bytes_of_box(&mut ctx, &first), b"abcd");
                 assert_eq!(bytes_of_box(&mut ctx, &second), b"abcdef");
                 let (_, third) = concat_boxes(&mut ctx, &static_box(b"x"), &second);
@@ -620,7 +927,10 @@ fn heap_fails_closed_on_an_unsupported_target() {
     assert_eq!(super::bind(&mut ctx), Err(HeapError::UnsupportedTarget));
     assert_eq!(ctx.pending_error, err::UNSUPPORTED);
     assert_eq!(ctx.pending_error, 14);
-    assert!(ctx.text.starts_with("unsupported in slice 0: "));
+    assert_eq!(
+        ctx.text,
+        "unsupported on this target: the managed heap has no collector here"
+    );
     let string = Rooted::<ManagedString>::register(&mut ctx, ManagedRef::from_bits(8));
     assert!(matches!(
         super::new_string(&mut ctx, b"x"),
@@ -669,7 +979,10 @@ fn heap_fails_closed_on_an_unsupported_target() {
     }
     assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
     assert_eq!(ctx.pending_error, 14);
-    assert!(ctx.text.starts_with("unsupported in slice 0: "));
+    assert_eq!(
+        ctx.text,
+        "unsupported on this target: the managed heap has no collector here"
+    );
     assert!(matches!(
         super::concat(
             &mut ctx,

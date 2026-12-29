@@ -625,6 +625,7 @@ pub fn lower_module<'ctx>(
             fresh: 0,
             plan: abi::string_plan(function),
             handle_slots: Vec::new(),
+            handle_of: HashMap::new(),
         }
         .lower()?;
     }
@@ -664,10 +665,13 @@ struct FunctionLowerer<'f, 'ctx> {
     /// Which `dyn.binop Add` are concatenations and which values may carry a
     /// handle ([`abi::string_plan`]).
     plan: abi::StringPlan<'f>,
-    /// The slot of every handle the function registers, in order of
-    /// registration: each holds the handle or [`abi::NO_HANDLE`], and every
-    /// exit releases each of them through R19 (rule M5).
+    /// One slot per concatenation of the plan, created before any block
+    /// lowers: each holds the handle of its concatenation or
+    /// [`abi::NO_HANDLE`], and every exit releases each of them through R19
+    /// (rule M5), whichever block was lowered first.
     handle_slots: Vec<PointerValue<'ctx>>,
+    /// The handle slot of each concatenation, by the value it defines.
+    handle_of: HashMap<&'f str, PointerValue<'ctx>>,
 }
 
 impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
@@ -790,7 +794,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// An `alloca` of an `i64` in the prologue `entry` that holds no handle
     /// from the start of the function: the slot of a handle a concatenation
     /// registers, which an exit releases whether or not the concatenation
-    /// ran (R19 accepts the handle that names no slot).
+    /// ran (R19 accepts the handle that names no slot). The builder returns
+    /// to the block it was building.
     fn entry_handle_slot(&mut self, prefix: &str) -> Result<PointerValue<'ctx>, LoweringError> {
         let slot = self.entry_alloca(self.abi.i64, prefix)?;
         let current = self.builder.get_insert_block();
@@ -1024,6 +1029,15 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
         self.lower_prologue(is_module_body)?;
         self.lower_parameters()?;
+        // The slot of every handle the function may register exists before
+        // any block lowers: an exit, the error edge or a block that raises
+        // releases every slot, whatever the order of the blocks.
+        let concatenations: Vec<&'f str> = self.plan.concatenations.iter().copied().collect();
+        for id in concatenations {
+            let slot = self.entry_handle_slot("concat.handle.")?;
+            self.handle_slots.push(slot);
+            self.handle_of.insert(id, slot);
+        }
         for block in &self.ir.blocks {
             if self.reachable.contains(block.label.as_str()) {
                 self.lower_block(block)?;
@@ -1355,6 +1369,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// slot of the frame that every exit releases through R19 (rule M5).
     fn string_concat(
         &mut self,
+        defined: Option<&'f ValueId>,
         lhs: &ValueId,
         rhs: &ValueId,
         name: &str,
@@ -1389,22 +1404,29 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         // without a managed heap.
         let status = self.status(call, position)?;
         self.branch_on_error(status, position)?;
-        let result = self
+        let boxed = self
             .builder
             .build_load(self.abi.value, out, name)
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
         let handle = self
             .builder
-            .build_extract_value(result, 1, "")
+            .build_extract_value(boxed, 1, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        let handle_slot = self.entry_handle_slot("concat.handle.")?;
+        let handle_slot = *self
+            .handle_of
+            .get(defined.map_or("", ValueId::as_str))
+            .ok_or_else(|| {
+                self.internal(
+                    position,
+                    "a concatenation has no handle slot: the plan and the lowering differ",
+                )
+            })?;
         self.builder
             .build_store(handle_slot, handle)
             .map_err(|error| self.llvm(position, error))?;
-        self.handle_slots.push(handle_slot);
-        Ok(Val::Box(result))
+        Ok(Val::Box(boxed))
     }
 
     /// R5 or R6 on two ints, the result read only after the status is tested
@@ -1496,7 +1518,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             } if self.plan.strings.contains(lhs.as_str())
                 && self.plan.strings.contains(rhs.as_str()) =>
             {
-                let value = self.string_concat(lhs, rhs, &name, position)?;
+                let value = self.string_concat(result, lhs, rhs, &name, position)?;
                 define(self, value);
             }
             Op::KindTest { .. }
