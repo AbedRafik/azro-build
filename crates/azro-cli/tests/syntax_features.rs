@@ -207,9 +207,11 @@ mod outside_the_subset {
             ? $"sum: ${1 + 2 + 3}, len: ${len(nums)}"
         "#,
             "the top level of the file",
-            "a list",
-            1,
-            12,
+            // The list and its `len` are admitted since AZ-0099 (slice 4b):
+            // the interpolated string is the first refusal (run 52617625646).
+            "an interpolated string",
+            2,
+            3,
         );
     }
 
