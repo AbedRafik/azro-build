@@ -2905,17 +2905,20 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let longer = self
             .builder
             .build_select(left_longer, one, zero, "str.len.longer")
-            .map_err(build)?;
+            .map_err(build)?
+            .into_int_value();
         let lengths_order = self
             .builder
             .build_select(left_shorter, minus_one, longer, "str.len.order")
-            .map_err(build)?;
+            .map_err(build)?
+            .into_int_value();
         // The order: that of the bytes where they differ, of the lengths
         // where they do not.
         let greater = self
             .builder
             .build_select(bytes_greater, one, lengths_order, "str.order.greater")
-            .map_err(build)?;
+            .map_err(build)?
+            .into_int_value();
         let order = self
             .builder
             .build_select(bytes_less, minus_one, greater, "str.order")
