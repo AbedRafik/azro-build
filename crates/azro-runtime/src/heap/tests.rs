@@ -595,8 +595,22 @@ mod scenarios {
     /// scenario `request_larger_than_the_heap_is_the_error_15` takes the
     /// other path: a request larger than the heap is refused before any
     /// collection.)
+    ///
+    /// In a debug build of MMTk the scenario cannot run: the dead-cycle
+    /// sweeper overwrites the header word of a dead string with `0xdead`
+    /// before it asks the binding for the size of the object
+    /// (`SweepDeadCycles::process_dead_object`,
+    /// mmtk-core `plan/lxr/gc_work/mature_sweeping.rs` at the pinned
+    /// revision), and the size of an object is in that word. The assertion of
+    /// `get_current_size` then stops a GC worker, and the runtime aborts. MMTk
+    /// writes nothing there in a release build or without debug assertions
+    /// (`[profile.dev.package.mmtk] debug-assertions = false`), and the
+    /// scenario passes there.
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "a debug build of MMTk overwrites the header of a dead object before it asks for its size (SweepDeadCycles::process_dead_object); the release build passes"
+    )]
     #[test]
-    #[ignore = "an automatic collection of a heap that fills with live data panics in the mature sweep of LXR (SweepDeadCycles::process_dead_object reads a granule that holds a reference count but no object): the finding F4 of RTMEM-16, for the owner of the binding"]
     fn live_data_fills_the_heap_and_the_error_15_follows_a_collection() {
         in_child_process(
             "live_data_fills_the_heap_and_the_error_15_follows_a_collection",
@@ -667,7 +681,7 @@ mod scenarios {
     /// on the two kinds, and the abort in a process of its own.
     #[test]
     fn a_critical_out_of_memory_aborts_and_a_heap_out_of_memory_recovers() {
-        use std::os::unix::process::ExitStatusExt;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
 
         use mmtk::util::alloc::AllocationError;
         assert_eq!(
@@ -684,7 +698,8 @@ mod scenarios {
         {
             heap::abort_critical_out_of_memory();
         }
-        let output = Command::new(std::env::current_exe().expect("the test binary"))
+        let mut child = Command::new(std::env::current_exe().expect("the test binary"));
+        child
             .args([
                 "--exact",
                 "heap::tests::scenarios::a_critical_out_of_memory_aborts_and_a_heap_out_of_memory_recovers",
@@ -694,9 +709,29 @@ mod scenarios {
             .env(
                 SCENARIO,
                 "a_critical_out_of_memory_aborts_and_a_heap_out_of_memory_recovers",
-            )
-            .output()
-            .expect("the child process starts");
+            );
+        // The child aborts on purpose. It starts with core dumps turned off,
+        // so a run of the suite leaves no core file in the tree of the
+        // package, where a commit would stage it.
+        // SAFETY: between the fork and the exec the closure does nothing but
+        // lower one resource limit of the child, through two system calls
+        // that are safe to make there.
+        unsafe {
+            child.pre_exec(|| {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) != 0 || {
+                    limit.rlim_cur = 0;
+                    libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0
+                } {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = child.output().expect("the child process starts");
         assert!(!output.status.success(), "the child aborted");
         assert_eq!(output.status.signal(), Some(6), "SIGABRT");
         assert!(
@@ -718,8 +753,6 @@ mod scenarios {
             "a_string_above_sixteen_kib_takes_the_large_object_path",
             || {
                 let mut ctx = bound(HEAP_BYTES);
-                // A small string first: a pause can run only once the Immix
-                // space holds an allocation.
                 let small = heap::new_string(&mut ctx, b"small").expect("a small string");
                 let a = [b'a'; 10_000];
                 let b = [b'b'; 10_000];
@@ -752,6 +785,150 @@ mod scenarios {
                 );
                 assert_eq!(string.remove(&mut ctx), Status::Ok);
                 assert_eq!(small.remove(&mut ctx), Status::Ok);
+            },
+        );
+    }
+
+    // The chunk map of the Immix space and the pauses of the plan.
+
+    /// A collection requested before the first allocation of the process is
+    /// deferred: the Immix space holds no chunk yet, and MMTk cannot schedule
+    /// a pause over an empty chunk map (`generate_tasks_batched` iterates
+    /// with a step of zero, `util/heap/chunk_map.rs` at the pinned revision).
+    /// The request answers `false` and leaves no error. The first allocation
+    /// of the process is preceded by one allocation in the Immix space,
+    /// whatever its own space is, so the request that follows it runs; here
+    /// the first allocation of the program is a large object.
+    #[test]
+    fn a_collection_requested_before_the_first_allocation_is_deferred() {
+        in_child_process(
+            "a_collection_requested_before_the_first_allocation_is_deferred",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                assert_eq!(heap::collect(&mut ctx), Ok(false));
+                assert_eq!(heap::collect(&mut ctx), Ok(false));
+                assert_eq!(ctx.pending_error, err::OK);
+                assert_eq!(ctx.roots().live_slots(), 0);
+                // The first allocation goes to the large-object space: the
+                // pause requested after it still runs.
+                let a = [b'a'; 20_000];
+                let (status, wide) = concat_boxes(&mut ctx, &static_box(&a), &static_box(&a));
+                assert_eq!(status, err::OK);
+                assert!(heap::collect(&mut ctx).expect("the collection runs"));
+                assert_eq!(bytes_of_box(&mut ctx, &wide).len(), 40_000);
+                assert_eq!(ctx.pending_error, err::OK);
+                // SAFETY: `ctx` is live and owned by this scenario.
+                assert_eq!(
+                    unsafe { crate::azro_rt_release_handle(&mut *ctx, wide.payload) },
+                    err::OK
+                );
+            },
+        );
+    }
+
+    /// Large objects alone under a tiny heap: none of the allocations of the
+    /// program goes to the Immix space, and the pauses the large-object space
+    /// requests still run, since the first allocation of the process makes
+    /// the chunk map of Immix non-empty. A loop that drops each large string
+    /// runs far past the point where a heap that never collected would be
+    /// exhausted.
+    #[test]
+    fn large_objects_alone_are_collected_under_a_tiny_heap() {
+        in_child_process(
+            "large_objects_alone_are_collected_under_a_tiny_heap",
+            || {
+                let mut ctx = bound(TINY_HEAP_BYTES);
+                let text = [b'L'; 20_000];
+                // A heap of 1 MiB holds about twenty-five strings of 40 KiB.
+                let rounds = 200;
+                let mut previous: Option<crate::AzroValue> = None;
+                for _ in 0..rounds {
+                    let (status, next) =
+                        concat_boxes(&mut ctx, &static_box(&text), &static_box(&text));
+                    assert_eq!(status, err::OK, "the heap collects the dropped strings");
+                    assert_eq!(bytes_of_box(&mut ctx, &next).len(), 2 * text.len());
+                    if let Some(previous) = previous {
+                        // SAFETY: `ctx` is live and owned by this scenario.
+                        assert_eq!(
+                            unsafe { crate::azro_rt_release_handle(&mut *ctx, previous.payload) },
+                            err::OK
+                        );
+                    }
+                    previous = Some(next);
+                    assert_eq!(ctx.roots().live_slots(), 1, "one string is live at a time");
+                }
+                assert_eq!(ctx.pending_error, err::OK);
+                if let Some(previous) = previous {
+                    // SAFETY: `ctx` is live and owned by this scenario.
+                    assert_eq!(
+                        unsafe { crate::azro_rt_release_handle(&mut *ctx, previous.payload) },
+                        err::OK
+                    );
+                }
+            },
+        );
+    }
+
+    /// Live large objects alone fill the heap: every string is rooted and
+    /// none is in the Immix space, and the refusal is still the error 15
+    /// after the collection the large-object space requested. While they are
+    /// live there is no page left for the block the Immix space would need,
+    /// so even a small string is refused; once they are released and the
+    /// next pause has reclaimed them, the heap serves again.
+    #[test]
+    fn live_large_objects_alone_fill_the_heap_with_the_error_15() {
+        in_child_process(
+            "live_large_objects_alone_fill_the_heap_with_the_error_15",
+            || {
+                let mut ctx = bound(TINY_HEAP_BYTES);
+                let text = [b'L'; 20_000];
+                let mut strings = Vec::new();
+                let failure = loop {
+                    let (status, next) =
+                        concat_boxes(&mut ctx, &static_box(&text), &static_box(&text));
+                    if status != err::OK {
+                        break status;
+                    }
+                    strings.push(next);
+                    assert!(strings.len() < 64, "the loop exhausts a heap of 1 MiB");
+                };
+                assert_eq!(failure, err::OUT_OF_MEMORY);
+                assert_eq!(ctx.pending_error, 15);
+                assert_eq!(ctx.text, "memory error: out of memory");
+                assert!(
+                    strings.len() >= 8,
+                    "{} strings of 40 KiB are live",
+                    strings.len()
+                );
+                for string in &strings {
+                    let bytes = bytes_of_box(&mut ctx, string);
+                    assert_eq!(bytes.len(), 2 * text.len());
+                    assert!(bytes.iter().all(|byte| *byte == b'L'));
+                }
+                // Even a small string is refused while the heap is full.
+                let (status, _) =
+                    concat_boxes(&mut ctx, &static_box(b"still "), &static_box(b"served"));
+                assert_eq!(status, err::OUT_OF_MEMORY, "no page is free");
+                assert_eq!(ctx.roots().live_slots(), strings.len());
+                for string in &strings {
+                    // SAFETY: `ctx` is live and owned by this scenario.
+                    assert_eq!(
+                        unsafe { crate::azro_rt_release_handle(&mut *ctx, string.payload) },
+                        err::OK
+                    );
+                }
+                assert_eq!(ctx.roots().live_slots(), 0);
+                heap::collect(&mut ctx).expect("the strings are reclaimed");
+                // The heap serves again.
+                let (status, small) =
+                    concat_boxes(&mut ctx, &static_box(b"still "), &static_box(b"served"));
+                assert_eq!(status, err::OK, "the heap serves again");
+                assert_eq!(bytes_of_box(&mut ctx, &small), b"still served");
+                // SAFETY: `ctx` is live and owned by this scenario.
+                assert_eq!(
+                    unsafe { crate::azro_rt_release_handle(&mut *ctx, small.payload) },
+                    err::OK
+                );
             },
         );
     }

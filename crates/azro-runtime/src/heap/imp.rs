@@ -335,9 +335,9 @@ pub fn store_slot(
 
 /// Runs a collection of the whole heap and returns when it is over. The
 /// calling thread must be bound as a mutator: it parks for the pause. Before
-/// the first allocation in the Immix space there is nothing it can collect,
-/// and MMTk cannot schedule a pause over its still empty chunk map: the
-/// request is answered `false` without one.
+/// the first allocation of the process the Immix space holds no chunk, and
+/// MMTk cannot schedule a pause over an empty chunk map (see
+/// [`prime_immix_chunk_map`]): the request is answered `false` without one.
 pub fn collect(ctx: &mut AzroThread) -> Result<bool, HeapError> {
     let mmtk = state::mmtk().map_err(|error| fail(ctx, error))?;
     let _ = bound_mutator(ctx)?;
@@ -376,19 +376,70 @@ fn alloc_object(
     size: usize,
     init: impl FnOnce(Address),
 ) -> Result<Address, HeapError> {
+    prime_immix_chunk_map(ctx)?;
     // The test hook of the heap: a collection forced before every
     // allocation proves that the handles a caller holds survive a moving
     // pause (the birth rule forbids calling here with an unrooted birth).
     if state::collect_before_alloc() {
         collect(ctx)?;
     }
-    let mutator = bound_mutator(ctx)?;
-    state::take_out_of_memory();
     let semantics = if size > state::max_immix_object_bytes() {
         AllocationSemantics::Los
     } else {
         AllocationSemantics::Default
     };
+    let address = allocate(ctx, size, semantics)?;
+    state::birth_unrooted();
+    // SAFETY: the allocation covers `size` bytes from `address`, and its
+    // first word is the header.
+    unsafe { address.store(object::header_word(kind, data)) };
+    init(address);
+    memory_manager::post_alloc(
+        bound_mutator(ctx)?,
+        AzroVM::reference_at(address),
+        size,
+        semantics,
+    );
+    Ok(address)
+}
+
+/// Makes one allocation in the Immix space before the first allocation of
+/// the process, whatever its space. MMTk schedules a pause by iterating the
+/// chunk map of the Immix space (`ChunkMap::generate_tasks_batched`,
+/// `util/heap/chunk_map.rs`, at the pinned revision) with a step it derives
+/// from the number of chunks; while no chunk was ever allocated the step is
+/// zero, and the GC worker panics on `step != 0`, which ends the process.
+/// A collection the runtime requests meets the same guard in [`collect`];
+/// a collection the collector requests by itself, after large objects alone
+/// fill the heap, has none. The range of the map only grows, so one
+/// allocation is enough for the life of the process. The object is an empty
+/// string that nothing names: the next pause reclaims it.
+fn prime_immix_chunk_map(ctx: &mut AzroThread) -> Result<(), HeapError> {
+    if state::ever_allocated_immix() {
+        return Ok(());
+    }
+    let size = object::HEADER_BYTES;
+    let address = allocate(ctx, size, AllocationSemantics::Default)?;
+    // SAFETY: the allocation covers the header word.
+    unsafe { address.store(object::header_word(kind::STR, 0)) };
+    memory_manager::post_alloc(
+        bound_mutator(ctx)?,
+        AzroVM::reference_at(address),
+        size,
+        AllocationSemantics::Default,
+    );
+    Ok(())
+}
+
+/// Asks the collector for `size` bytes with `semantics`. An allocation MMTk
+/// cannot satisfy is the error 15, after every collection MMTk ran for it.
+fn allocate(
+    ctx: &mut AzroThread,
+    size: usize,
+    semantics: AllocationSemantics,
+) -> Result<Address, HeapError> {
+    let mutator = bound_mutator(ctx)?;
+    state::take_out_of_memory();
     let address = memory_manager::alloc(mutator, size, object::OBJECT_ALIGN, 0, semantics);
     if address.is_zero() {
         let exhausted = state::take_out_of_memory();
@@ -401,13 +452,7 @@ fn alloc_object(
             },
         ));
     }
-    state::birth_unrooted();
     state::note_allocation(semantics == AllocationSemantics::Default);
-    // SAFETY: the allocation covers `size` bytes from `address`, and its
-    // first word is the header.
-    unsafe { address.store(object::header_word(kind, data)) };
-    init(address);
-    memory_manager::post_alloc(mutator, AzroVM::reference_at(address), size, semantics);
     Ok(address)
 }
 

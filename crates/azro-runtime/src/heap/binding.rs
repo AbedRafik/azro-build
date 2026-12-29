@@ -223,10 +223,21 @@ impl ObjectModel<AzroVM> for AzroVM {
 
     /// The size follows from the header word, which the layout fixes for the
     /// whole life of the object.
+    ///
+    /// A debug build of MMTk may ask for the size of an object whose header
+    /// word it has just overwritten: the dead-cycle sweeper stores `0xdead`
+    /// there before it calls `unmark_straddle_object`
+    /// (`plan/lxr/gc_work/mature_sweeping.rs`, `SweepDeadCycles::process_dead_object`,
+    /// at the pinned revision). The size is then unknown, and the assertion
+    /// says so with the word it read; a release build does not write there.
     fn get_current_size(object: ObjectReference) -> usize {
         let word = Self::header(object);
-        debug_assert!(object::object_bytes(word).is_some(), "{object:?}");
-        object::object_bytes(word).unwrap_or(object::HEADER_BYTES)
+        let bytes = object::object_bytes(word);
+        debug_assert!(
+            bytes.is_some(),
+            "{object:?}: the header word {word:#x} names no laid-out kind"
+        );
+        bytes.unwrap_or(object::HEADER_BYTES)
     }
 
     fn get_size_when_copied(object: ObjectReference) -> usize {
