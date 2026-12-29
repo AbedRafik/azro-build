@@ -6,6 +6,6 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Abstract syntax tree types for the Azro scripting language."
+description = "Abstract syntax tree types for the Azro compiler."
 
 [dependencies]

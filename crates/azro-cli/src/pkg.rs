@@ -147,23 +147,23 @@ enum Command {
     New {
         /// Package name (must be a valid identifier: letters, digits, underscores)
         name: String,
-        /// Template type: lib (default), app, or minimal
+        /// Template type: lib (default), app, minimal, or native
         #[arg(long, default_value = "lib")]
         template: String,
         /// Initialize a git repository in the new package
         #[arg(long)]
         git: bool,
     },
-    /// Initialize a package in the current directory (creates package.toml + lib.az)
+    /// Initialize a package in the current directory from a template
     Init {
         /// Package name (defaults to current directory name)
         #[arg(long)]
         name: Option<String>,
-        /// Template type: lib (default), app, or minimal
+        /// Template type: lib (default), app, minimal, or native
         #[arg(long, default_value = "lib")]
         template: String,
     },
-    /// Verify a package structure: checks package.toml, entry file, and syntax
+    /// Verify a package: checks package.toml, then the entry file and the native library the package declares
     Verify,
     /// Guide for publishing a package to GitHub (decentralized registry)
     Publish,
@@ -418,7 +418,7 @@ fn native_failure(message: &str, package_dir: &Path) -> Failure {
 /// A native package was not built because the approval was not given.
 fn consent_failure(message: &str, action: &str) -> Failure {
     Failure::new(message.to_owned())
-        .with_cause("a native module runs with the rights of this user: it is loaded only after a visible approval")
+        .with_cause("building a native package runs Cargo, its build scripts and its procedural macros with the rights of this user: the build starts only after a visible approval")
         .with_next_step(format!(
             "review the package, then rerun the command with `--yes` to {action} it"
         ))
@@ -528,7 +528,26 @@ fn cmd_add(
 
     let message = package(azro_pkg::install_from_git(&source, &pkg_name))?;
     println!("{} {message}", streams.results.success("✓"));
+    // The installation builds nothing: a native package is installed as its
+    // source, and no program can load it.
+    if let Some(kind) = azro_pkg::installed_package_dir(&pkg_name)
+        .ok()
+        .and_then(|dir| native_kind_in(&dir))
+    {
+        streams.warn(&format!(
+            "'{}' is a native package (kind = {kind}): the installation built no library, and loading a native module into a program is not available until the Native Extension is redesigned",
+            safe(&pkg_name, 128)
+        ));
+    }
     Ok(())
+}
+
+/// The kind of the package in `dir` when its manifest declares a native
+/// extension; `None` for a package of Azro source, for a directory without
+/// a readable manifest, and for a directory which is not a package.
+fn native_kind_in(dir: &Path) -> Option<&'static str> {
+    let meta = azro_pkg::read_package_meta(dir).ok()?;
+    (meta.kind != azro_pkg::PackageKind::Az).then_some(meta.kind.as_str())
 }
 
 fn cmd_remove(package_name: &str, streams: &Streams) -> Result<(), CommandFailure> {
@@ -1057,12 +1076,12 @@ fn print_integrity(package_name: &str, streams: &Streams) -> Result<(), CommandF
 
 /// `azro new <name>` — create a new package project from a template.
 ///
-/// Creates a new directory `<name>/` with:
+/// Creates a new directory `<name>/` with the files of the template:
 ///   - `package.toml` — package metadata
-///   - `lib.az` — entry point with example functions
 ///   - `README.md` — package documentation
 ///   - `.gitignore` — ignores build artifacts
-///   - (optionally) `tests/test.az` — example test file
+///   - the source entry (`lib.az` or `main.az`), or the Rust crate of a
+///     native package under `native/`
 fn cmd_new(
     name: &str,
     template: &str,
@@ -1140,21 +1159,48 @@ fn cmd_new(
     );
     println!("\nNext steps:");
     println!("  cd {}", safe(name, 128));
-    println!(
-        "  {}          # test your package",
-        streams.results.accent("azro run lib.az")
-    );
-    println!(
-        "  {}              # verify package structure",
-        streams.results.accent("azro verify")
-    );
+    print_next_steps(template, streams);
     println!(
         "  {}             # guide for publishing to GitHub",
         streams.results.accent("azro publish")
     );
-    println!("\nEdit lib.az to start writing your package.");
+    let edited = template_entry(template).unwrap_or("native/src/lib.rs");
+    println!("\nEdit {edited} to start writing your package.");
 
     Ok(())
+}
+
+/// The Azro source entry a template writes: none for a native package,
+/// `main.az` for an application, `lib.az` for a library.
+fn template_entry(template: &str) -> Option<&'static str> {
+    match template {
+        "native" => None,
+        "app" => Some("main.az"),
+        _ => Some("lib.az"),
+    }
+}
+
+/// The steps printed after a template was written: the commands which exist
+/// for what it wrote. A native package has no Azro source entry and no
+/// program runs it: its commands build and check its library.
+fn print_next_steps(template: &str, streams: &Streams) {
+    let step = |command: &str, comment: &str| {
+        println!(
+            "  {}# {comment}",
+            streams.results.accent(&format!("{command:<26}"))
+        );
+    };
+    match template_entry(template) {
+        Some(entry) => {
+            step(&format!("azro run {entry}"), "run the entry file");
+            step("azro verify", "verify package structure");
+        }
+        None => {
+            step("azro native build", "build the library (asks for approval)");
+            step("azro verify", "verify the package and its library");
+            step("azro native list", "list the installed native packages");
+        }
+    }
 }
 
 /// A file or a directory that cannot be written.
@@ -1169,8 +1215,9 @@ fn cannot_write(place: &str, error: std::io::Error) -> CommandFailure {
 
 /// `azro init` — initialize a package in the current directory.
 ///
-/// Creates `package.toml` and `lib.az` in the current directory.
-/// The package name defaults to the current directory name.
+/// Writes the files of the template in the current directory, without
+/// replacing a file which exists there. The package name defaults to the
+/// current directory name.
 fn cmd_init(name: Option<String>, template: &str, streams: &Streams) -> Result<(), CommandFailure> {
     let pkg_name = match name {
         Some(n) => {
@@ -1252,14 +1299,7 @@ fn cmd_init(name: Option<String>, template: &str, streams: &Streams) -> Result<(
         streams.results.heading(&safe(&pkg_name, 128))
     );
     println!("\nNext steps:");
-    println!(
-        "  {}          # test your package",
-        streams.results.accent("azro run lib.az")
-    );
-    println!(
-        "  {}              # verify package structure",
-        streams.results.accent("azro verify")
-    );
+    print_next_steps(template, streams);
 
     Ok(())
 }
@@ -1268,9 +1308,9 @@ fn cmd_init(name: Option<String>, template: &str, streams: &Streams) -> Result<(
 ///
 /// Checks:
 ///   1. `package.toml` exists and is valid
-///   2. Entry file (lib.az or main.az) exists
-///   3. Entry file parses without errors
-///   4. All declared dependencies are installed
+///   2. The entry file exists and parses, when the package declares one
+///   3. All declared dependencies are installed
+///   4. The native library and `native/Cargo.toml`, for a native package
 fn cmd_verify(streams: &Streams) -> Result<(), CommandFailure> {
     let cwd = std::env::current_dir().map_err(|error| {
         system_failure(
@@ -2223,7 +2263,7 @@ Apache-2.0
 }
 
 // =========================================================================
-// Native extensions — build, load, list
+// Native extensions — build, list
 // =========================================================================
 
 #[cfg(not(unix))]
@@ -2788,12 +2828,11 @@ fn cmd_native_build(debug: bool, streams: &Streams) -> Result<(), CommandFailure
     println!();
     println!("Next steps:");
     println!(
-        "  {}              # verify the package + library",
+        "  {}              # verify the package and its library",
         streams.results.accent("azro verify")
     );
-    println!(
-        "  {}        # use the native module from azro",
-        streams.results.accent("azro run main.az")
+    streams.note(
+        "loading a native module into a program is not available until the Native Extension is redesigned",
     );
 
     Ok(())
@@ -3047,5 +3086,58 @@ mod native_build_artifact_tests {
             b"do not modify"
         );
         fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[cfg(test)]
+mod native_kind_tests {
+    use super::native_kind_in;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// A directory with `manifest` as its package.toml, or without one when
+    /// `manifest` is empty.
+    fn package(label: &str, manifest: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("azro-native-kind-{}-{label}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create the package");
+        if !manifest.is_empty() {
+            fs::write(dir.join("package.toml"), manifest).expect("write the manifest");
+        }
+        dir
+    }
+
+    #[test]
+    fn a_native_or_hybrid_package_is_told_by_its_manifest() {
+        let native = package(
+            "native",
+            "name = \"demo\"\nversion = \"0.1.0\"\nkind = \"native\"\n\n[native]\nentry_symbol = \"azro_native_register\"\n",
+        );
+        assert_eq!(native_kind_in(&native), Some("native"));
+        let hybrid = package(
+            "hybrid",
+            "name = \"demo\"\nversion = \"0.1.0\"\nkind = \"hybrid\"\nentry = \"lib.az\"\n",
+        );
+        assert_eq!(native_kind_in(&hybrid), Some("hybrid"));
+        for dir in [native, hybrid] {
+            fs::remove_dir_all(dir).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn a_source_package_an_invalid_manifest_and_no_package_are_not_native() {
+        let source = package(
+            "source",
+            "name = \"demo\"\nversion = \"0.1.0\"\nentry = \"lib.az\"\n",
+        );
+        assert_eq!(native_kind_in(&source), None);
+        let invalid = package("invalid", "version = \"0.1.0\"\n");
+        assert_eq!(native_kind_in(&invalid), None);
+        let none = package("none", "");
+        assert_eq!(native_kind_in(&none), None);
+        for dir in [source, invalid, none] {
+            fs::remove_dir_all(dir).expect("cleanup");
+        }
     }
 }

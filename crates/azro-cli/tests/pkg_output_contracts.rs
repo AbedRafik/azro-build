@@ -405,6 +405,24 @@ fn the_long_help_keeps_the_hints_of_add_and_the_help_lists_every_command() {
     }
     assert!(help.stdout.contains("--color"), "{help:?}");
     assert!(help.stdout.contains("--yes"), "{help:?}");
+    // The templates of `new` and of `init` name `native`, and `verify` does
+    // not promise an entry file to every package: a native one has none.
+    for command in ["new", "init"] {
+        let help = azro(&root, &work, &[command, "--help"], &[]);
+        assert_eq!(help.code, 0, "{command}: {help:?}");
+        assert!(
+            help.stdout
+                .contains("lib (default), app, minimal, or native"),
+            "{command}: {help:?}"
+        );
+    }
+    assert!(
+        help.stdout.contains(
+            "Verify a package: checks package.toml, then the entry file and the native library the package declares"
+        ),
+        "{help:?}"
+    );
+    assert!(!help.stdout.contains("entry file, and syntax"), "{help:?}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -574,6 +592,16 @@ fn verify_keeps_its_checks_on_the_output_stream_and_reports_the_failure_on_the_e
             .contains("package 'demo' created successfully!"),
         "{created:?}"
     );
+    // A library has a source entry: the steps run it and verify the package,
+    // and the file to edit first is that entry.
+    assert!(created.stdout.contains("azro run lib.az"), "{created:?}");
+    assert!(
+        created
+            .stdout
+            .contains("Edit lib.az to start writing your package."),
+        "{created:?}"
+    );
+    assert!(!created.stdout.contains("azro run main.az"), "{created:?}");
     let verified = azro(&root, &work.join("demo"), &["verify"], &[]);
     assert_eq!(verified.code, 0, "{verified:?}");
     // The error stream carries the notice of the work, no failure.
@@ -630,6 +658,32 @@ fn the_native_template_writes_a_package_that_names_no_loader() {
             .contains("package 'demo' created successfully!"),
         "{created:?}"
     );
+    // The steps printed after the creation are those of a native package: no
+    // program of it runs, since it has no Azro source entry.
+    for command in ["azro native build", "azro verify", "azro native list"] {
+        assert!(created.stdout.contains(command), "{command}: {created:?}");
+    }
+    assert!(!created.stdout.contains("azro run"), "{created:?}");
+    assert!(!created.stdout.contains("lib.az"), "{created:?}");
+    assert!(
+        created
+            .stdout
+            .contains("Edit native/src/lib.rs to start writing your package."),
+        "{created:?}"
+    );
+
+    // `azro init` prints the same steps in a directory which holds a package.
+    let directory = root.join("initialized");
+    fs::create_dir_all(&directory).expect("the directory of the package");
+    let initialized = azro(&root, &directory, &["init", "--template", "native"], &[]);
+    assert_eq!(initialized.code, 0, "{initialized:?}");
+    for command in ["azro native build", "azro verify", "azro native list"] {
+        assert!(
+            initialized.stdout.contains(command),
+            "{command}: {initialized:?}"
+        );
+    }
+    assert!(!initialized.stdout.contains("azro run"), "{initialized:?}");
 
     // The layout of the README: a native package has no Azro wrapper, under
     // any name, and one Rust crate.
@@ -721,6 +775,44 @@ fn the_native_template_writes_a_package_that_names_no_loader() {
         "{verified:?}"
     );
     assert_eq!(verified.stderr.matches('→').count(), 1, "{verified:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_steps_of_a_new_package_name_the_entry_file_of_its_template() {
+    let root = site("new-app");
+    let work = root.join("work");
+    // An application: its entry is `main.az`, which `azro run` runs.
+    let created = azro(&root, &work, &["new", "demo", "--template", "app"], &[]);
+    assert_eq!(created.code, 0, "{created:?}");
+    assert!(created.stdout.contains("azro run main.az"), "{created:?}");
+    assert!(!created.stdout.contains("azro run lib.az"), "{created:?}");
+    assert!(
+        created
+            .stdout
+            .contains("Edit main.az to start writing your package."),
+        "{created:?}"
+    );
+    assert!(!created.stdout.contains("azro native build"), "{created:?}");
+    assert!(work.join("demo").join("main.az").is_file());
+    // A minimal library: its entry is `lib.az`.
+    let minimal = azro(
+        &root,
+        &work,
+        &["new", "small", "--template", "minimal"],
+        &[],
+    );
+    assert_eq!(minimal.code, 0, "{minimal:?}");
+    assert!(minimal.stdout.contains("azro run lib.az"), "{minimal:?}");
+    // `azro init` in a directory names the entry of the default template.
+    let directory = root.join("initialized");
+    fs::create_dir_all(&directory).expect("the directory of the package");
+    let initialized = azro(&root, &directory, &["init"], &[]);
+    assert_eq!(initialized.code, 0, "{initialized:?}");
+    assert!(
+        initialized.stdout.contains("azro run lib.az"),
+        "{initialized:?}"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 

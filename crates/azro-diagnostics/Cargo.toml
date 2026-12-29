@@ -6,6 +6,6 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Diagnostic and runtime error types for the Azro scripting language."
+description = "Diagnostic and runtime error types for the Azro compiler."
 [dependencies]
 thiserror.workspace = true

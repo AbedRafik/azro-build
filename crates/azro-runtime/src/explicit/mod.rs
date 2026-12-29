@@ -4,7 +4,7 @@
 //! Explicit safe memory is a local choice of a function or a scope, checked at
 //! compile time; automatic memory stays the default. This module is the
 //! runtime side of the explicit domain. It is not a collector and it never
-//! allocates a managed object: the managed heap stays with MMTk StickyImmix.
+//! allocates a managed object: the managed heap stays with MMTk LXR.
 //!
 //! | Service | Module | Rule |
 //! |---|---|---|

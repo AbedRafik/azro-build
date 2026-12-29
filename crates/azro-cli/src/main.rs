@@ -58,20 +58,20 @@ struct Cli {
 enum Command {
     /// Run a file through the native entry; a verified file is verified before it runs
     Run { file: PathBuf },
-    /// Compile a script file to a native executable; a verified file is verified before it is built (LLVM 23.1)
+    /// Compile an Azro source file to a native executable; a verified file is verified before it is built (LLVM 23.1)
     Build {
         file: PathBuf,
         /// Where to write the executable; by default next to the source
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Parse and verify a script file without running it
+    /// Parse and verify an Azro source file without running it
     Check { file: PathBuf },
     /// Print the verdict of the verification of a file
     Verify { file: PathBuf },
-    /// Print the tokens of a script file
+    /// Print the tokens of an Azro source file
     Lex { file: PathBuf },
-    /// Print the syntax tree of a script file
+    /// Print the syntax tree of an Azro source file
     Ast { file: PathBuf },
     /// Print the version, the license and the repository
     Info,

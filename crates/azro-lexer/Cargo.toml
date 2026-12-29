@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Lexer and tokenization for the Azro scripting language."
+description = "Lexer and tokenization for the Azro compiler."
 [dependencies]
 azro-ast = { path = "../azro-ast" }
 azro-diagnostics = { path = "../azro-diagnostics" }
