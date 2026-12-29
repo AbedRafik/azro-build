@@ -13,8 +13,22 @@ description = "Minimal Azro runtime of slice 0: the Runtime ABI v1 services of t
 # (RUNTIME_ABI.md 4.2: one static library whose `main` is the runtime's).
 crate-type = ["rlib", "staticlib"]
 
+[features]
+default = ["managed-heap"]
+# The managed heap: the VMBinding of MMTk and its LXR plan. On by default, so
+# every build of the runtime carries the heap on a target MMTk supports (the
+# unix targets). On a target without MMTk the feature stays declared but the
+# dependency is absent, and the heap fails closed: `heap::heap_supported()`
+# is false and every entry returns the error of an unsupported target.
+managed-heap = ["dep:mmtk"]
+
 [dependencies]
 azro-diagnostics = { path = "../azro-diagnostics" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+# The collector of the managed heap: MMTk with the LXR plan. No release of the
+# `mmtk` crate carries LXR, so the dependency is the revision of mmtk-core that
+# does; the revision is immutable and `Cargo.lock` records the commit it
+# resolved to. MMTk has no implementation for Windows, hence the target gate.
+mmtk = { git = "https://github.com/mmtk/mmtk-core", rev = "44443d7b230171a75be26fe5aa4f304a43b63f2c", optional = true }
