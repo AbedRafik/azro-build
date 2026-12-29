@@ -1840,7 +1840,7 @@ fn a_release_clears_every_flag_of_its_owner_the_entry_names() {
         )
         .expect("the release lowers");
         builder.build_return(None).expect("the return");
-        let text = function.print_to_string().to_string();
+        let text = module.print_to_string().to_string();
         // One call, then the clear of the flag of the leaf and of the other
         // flag of the owner, in the block that holds the call.
         assert_eq!(
