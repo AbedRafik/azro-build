@@ -50,6 +50,16 @@ pub fn with_string_handle<R>(
     Err(fail(ctx))
 }
 
+/// Refuses: there is no collector on this target.
+pub fn with_two_string_handles<R>(
+    ctx: &mut AzroThread,
+    _a: u64,
+    _b: u64,
+    _read: impl FnOnce(&[u8], &[u8]) -> R,
+) -> Result<R, HeapError> {
+    Err(fail(ctx))
+}
+
 /// Ends the root the handle names: nothing to release for the handle that
 /// names no slot; any other handle is refused, since no handle can be valid
 /// where no collector exists.
@@ -65,7 +75,7 @@ pub fn concat(
     ctx: &mut AzroThread,
     _a: StringOperand<'_>,
     _b: StringOperand<'_>,
-) -> Result<Rooted<ManagedString>, HeapError> {
+) -> Result<(Rooted<ManagedString>, usize), HeapError> {
     Err(fail(ctx))
 }
 
