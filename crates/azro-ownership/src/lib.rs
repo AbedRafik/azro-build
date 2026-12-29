@@ -9,7 +9,8 @@
 //! The facts are built with [`BodyBuilder`] (see [`facts`] for the statements,
 //! the terminators, the blocks and the scopes); [`analyze`] returns the
 //! [`Analysis`]: the diagnostics and the side tables of initialization, of
-//! moves, of loans and of cleanup on the four exits of the function.
+//! moves, of loans, of cleanup on the four exits of the function, and of the
+//! origins of the result at each return.
 //!
 //! The first subset covers: definite initialization on every path, no use of a
 //! moved-from local before a new initialization, the release of every
@@ -45,7 +46,7 @@ pub mod move_paths;
 pub mod moves;
 
 pub use analysis::{Analysis, analyze};
-pub use borrows::{Loan, LoanId, LoansAtPoint};
+pub use borrows::{Loan, LoanId, LoansAtPoint, ResultOrigins};
 pub use builder::BodyBuilder;
 pub use cfg::{ALL_EXITS, ExitKind, Point};
 pub use cleanup::{Cleanup, CleanupAction, DropFlag, ImplicitRelease, LastUseRelease, ReleaseMode};
