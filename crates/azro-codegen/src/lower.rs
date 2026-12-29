@@ -102,10 +102,10 @@
 //! by address; the service reads a managed string through its handle at the
 //! call and answers with the order of R17, which one `icmp` compares with 0.
 //! No pre-check precedes the call (decision (143)); two static strings keep
-//! the call of R17. The path is taken for a value the plan knows to be
-//! managed ([`abi::string_plan`]); the Typed IR verifier admits the rows on
-//! two `str` alone today, so the translation emits them on two boxes once
-//! that row is widened (AZ-0140).
+//! the call of R17. The service follows the type of each operand, which the
+//! verifier of the Typed IR admits as `str` or `dynamic` (AZ-0140): a `str`
+//! value is a static string, a `dynamic` a box the producer asserts to be a
+//! string box.
 //!
 //! The concatenation of two strings (AZ-0099, slice 3): the Typed IR has no
 //! row of its own, so `+` on two strings is `dyn.binop Add` on two boxes
@@ -2769,18 +2769,23 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// order compared with 0. The service never fails and the rows raise
     /// nothing: no error edge and no test after the call.
     ///
-    /// Where at least one operand is a built string (AZ-0140: a value of
-    /// [`abi::StringPlan::managed`], the box `AZVK_STR` of a concatenation or
-    /// a block parameter it reaches), the lowering compares no byte and no
-    /// length itself (M7): the two boxes, each a literal taking its box
-    /// `AZVK_STR_STATIC`, go to slots of the frame and R22, `azro_str_cmp`,
-    /// receives their addresses, as R18 receives its operands. The service
-    /// reads a managed string through its handle at the call, so a pause that
-    /// moved the objects before it changes nothing, and answers with the
-    /// order of R17; the operation is again that order compared with 0, one
-    /// `icmp`. No pre-check precedes the call (decision (143) of the
-    /// Director). The case of two static strings is exactly the call of R17
-    /// it was: R22 complements R17, it does not replace it.
+    /// The verifier admits each operand as `str` or `dynamic` (AZ-0140): a
+    /// `str` value is a static string, the borrowed pair of a literal or the
+    /// box `AZVK_STR_STATIC` of a value that crossed an edge; a `dynamic` is
+    /// a box the producer asserts to be a string box, static or managed. The
+    /// service follows the types, which is what keeps the lowering sound for
+    /// every module the verifier admits: two `str` operands call R17 on
+    /// their pairs, exactly as before; with a `dynamic` operand the lowering
+    /// compares no byte and no length itself (M7): the two boxes, a literal
+    /// taking its box `AZVK_STR_STATIC`, go to slots of the frame and R22,
+    /// `azro_str_cmp`, receives their addresses, as R18 receives its
+    /// operands. The service reads a managed string through its handle at
+    /// the call, so a pause that moved the objects before it changes nothing,
+    /// answers with the order of R17, and refuses a box of another kind with
+    /// the code of a type error; the operation is again that order compared
+    /// with 0, one `icmp`. No pre-check precedes the call (decision (143) of
+    /// the Director). The case of two static strings is exactly the call of
+    /// R17 it was: R22 complements R17, it does not replace it.
     fn string_compare(
         &mut self,
         predicate: IntPredicate,
@@ -2789,12 +2794,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let built =
-            self.plan.managed.contains(lhs.as_str()) || self.plan.managed.contains(rhs.as_str());
-        let order = if built {
-            self.boxes_order(lhs, rhs, position)?
-        } else {
+        let both_str = self.ty(lhs)? == Type::Str && self.ty(rhs)? == Type::Str;
+        let order = if both_str {
             self.pairs_order(lhs, rhs, position)?
+        } else {
+            self.boxes_order(lhs, rhs, position)?
         };
         self.compare(predicate, order, self.abi.i64.const_zero(), name, position)
     }

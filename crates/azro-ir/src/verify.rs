@@ -392,7 +392,9 @@ fn unary_result(op: UnaryOp) -> Type {
 }
 
 /// The operand type of a typed binary operation. `None` for `band`, `bor`
-/// and `bxor`, which have one row on `int` and one on `bool` (R5).
+/// and `bxor`, which have one row on `int` and one on `bool` (R5), and for
+/// the six comparisons of strings, whose operands follow
+/// [`string_comparison_operand`].
 fn binary_operand(op: BinaryOp) -> Option<Type> {
     use BinaryOp::*;
     Some(match op {
@@ -401,10 +403,24 @@ fn binary_operand(op: BinaryOp) -> Option<Type> {
         FAdd | FSub | FMul | FPow | FDiv | FFloorDiv | FMod | FEq | FNe | FLt | FLe | FGt | FGe => {
             Type::Float
         }
-        SEq | SNe | SLt | SLe | SGt | SGe => Type::Str,
+        SEq | SNe | SLt | SLe | SGt | SGe => return None,
         BEq | BNe => Type::Bool,
         BAnd | BOr | BXor => return None,
     })
+}
+
+/// Whether a type is admitted as an operand of the six comparisons of
+/// strings, `seq` to `sge` (AZ-0140): a `str` value (or a union whose every
+/// member is `str`), which is a static string, or a `dynamic`, which is a
+/// box the producer asserts to be a string box, static or managed. The
+/// verifier types values and never the kinds of the boxes: it cannot tell a
+/// string box from another among `dynamic` values without the string
+/// analysis of the translation, which it does not repeat. The row is sound
+/// without it because the lowering reads no `dynamic` operand itself (it
+/// calls R22 with the two boxes) and the service refuses a box of another
+/// kind at run time with the code of a type error (RUNTIME_ABI.md, R22).
+fn string_comparison_operand(ty: &Type) -> bool {
+    matches!(ty, Type::Dynamic) || compatible(ty, &Type::Str)
 }
 
 /// The result type the row of a binary operation fixes: `None` when the
@@ -705,6 +721,34 @@ fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> 
                 }
                 Op::Unary { op, operand } => {
                     want(Use::numbered(operand, "operand", 1), &unary_operand(*op))?;
+                }
+                // The six comparisons of strings: a `str` or a box of a string
+                // on either operand (AZ-0140; `string_comparison_operand`).
+                Op::Binary {
+                    op:
+                        BinaryOp::SEq
+                        | BinaryOp::SNe
+                        | BinaryOp::SLt
+                        | BinaryOp::SLe
+                        | BinaryOp::SGt
+                        | BinaryOp::SGe,
+                    lhs,
+                    rhs,
+                } => {
+                    for u in [
+                        Use::numbered(lhs, "operand", 1),
+                        Use::numbered(rhs, "operand", 2),
+                    ] {
+                        if let Some(actual) = facts.type_of(u.value)
+                            && !string_comparison_operand(actual)
+                        {
+                            let message = format!(
+                                "{name} needs str or dynamic for {} and got {actual}",
+                                u.named()
+                            );
+                            return Err(failure(V2, position.clone(), message));
+                        }
+                    }
                 }
                 Op::Binary { op, lhs, rhs } => {
                     if let Some(expected) = binary_operand(*op) {

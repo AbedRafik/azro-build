@@ -174,6 +174,10 @@
 //!   `seq`, `sne`, `slt`, `sle`, `sgt` and `sge`: the lexicographic order of
 //!   the UTF-8 bytes, which is the order of the code points, a prefix being
 //!   less than its extension, as the interpreter compares two `str` values.
+//!   The same six operators on two strings of which one is built at run time
+//!   (the result of a concatenation, a `dynamic`) are the same rows on the
+//!   two boxes, a `str` operand boxed first: the backend lowers them through
+//!   R22, the comparison of two string boxes (AZ-0140).
 //!   A comparison of a `str` with a value of another type is refused by name.
 //!   A string built at run time otherwise than by `+` (the repetition, the
 //!   interpolation, an index, a slice) stays refused: each waits for its
@@ -3149,6 +3153,28 @@ impl<'a> Builder<'a> {
                 && rty == Type::Str
                 && let Some(row) = string_comparison(op)
             {
+                return Ok(self.compute("t", Op::Binary { op: row, lhs, rhs }, span));
+            }
+            // AZ-0140: the six comparisons on two strings of which one is
+            // built at run time (the `dynamic` result of a concatenation) are
+            // the same rows on the two boxes, each `str` operand boxed as for
+            // the concatenation; the backend lowers them through R22, the
+            // comparison of two string boxes, which reads a managed string
+            // through its handle.
+            if let Some(row) = string_comparison(op)
+                && self.is_string(&lhs)
+                && self.is_string(&rhs)
+            {
+                let lhs = if self.type_of(&lhs) == Type::Str {
+                    self.boxed_as(&lhs, Type::Dynamic, span)
+                } else {
+                    lhs
+                };
+                let rhs = if self.type_of(&rhs) == Type::Str {
+                    self.boxed_as(&rhs, Type::Dynamic, span)
+                } else {
+                    rhs
+                };
                 return Ok(self.compute("t", Op::Binary { op: row, lhs, rhs }, span));
             }
             if matches!(op, BinOp::Pow) && lty == Type::Int && rty == Type::Int {
