@@ -8,7 +8,8 @@ use azro_codegen::{CompileOptions, Optimization, SourceError, compile_source};
 
 use super::corpus_dir;
 
-/// The L0 cases the native entry compiles from source.
+/// The L0 cases the native entry compiles from source (the explicit domain
+/// since AZ-0145, slice 1b).
 pub const ACCEPTED: &[&str] = &[
     "bindings_assign",
     "fn_define_call",
@@ -37,6 +38,7 @@ pub const ACCEPTED: &[&str] = &[
     "logic_and_or_not",
     "logic_short_circuit",
     "logic_values",
+    "mem_explicit_probe",
     "syntax_bitwise_operators",
     "syntax_conditional_expression",
     "syntax_power",

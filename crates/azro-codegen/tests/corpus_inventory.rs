@@ -81,6 +81,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "syntax_augmented_assignment",
         "accepted from source by the native entry (slice 3): `+=` on a str builds the string on the managed heap through R18, prints it through R3 and releases its handle on the exit; the driver waits for a hand-built fixture",
     ),
+    (
+        "mem_explicit_probe",
+        "accepted from source by the native entry (AZ-0145, slice 1b): a `mem explicit` function is translated with its ownership analysis and its releases follow the plan of the analysis through R20 and R21; the driver waits for a hand-built fixture",
+    ),
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the

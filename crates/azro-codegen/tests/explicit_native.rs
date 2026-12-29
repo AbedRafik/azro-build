@@ -56,6 +56,20 @@ const HEADER_EXIT: &str = "fn g(c: int) mem explicit -> int:\n    own o = alloc 
                            return 1\n    \
                            let t = *o\n    return t\n\n? g(0)\n? g(1)\n";
 
+/// A last use of the owner in the header of an `unless`, then a rebind of the
+/// owner in both arms (VERIFY-26, F1): the twin of HEADER, since `unless` is
+/// an `if` whose two edges are swapped.
+const UNLESS: &str = "fn u(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                      unless *o == 0\n        \
+                      o = alloc int(2)\n    else\n        \
+                      o = alloc int(3)\n    \
+                      let t = *o\n    return t\n\n? u(0)\n? u(1)\n";
+
+/// The last use of the owner in the header of a conditional expression
+/// (VERIFY-26, F1): its release lies before the branch of the expression.
+const CONDITIONAL: &str = "fn e(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                           let t = 1 if *o != 0 else 2\n    return t\n\n? e(0)\n? e(1)\n";
+
 const R20_CALL: &str = "call i32 @azro_mem_block_alloc";
 const R21_CALL: &str = "call void @azro_mem_block_release";
 
@@ -260,6 +274,40 @@ fn a_last_use_in_the_header_of_a_conditional_is_released_before_the_branch_nativ
             "each release lies in a block that returns: {g}"
         );
     }
+
+    // VERIFY-26, F1: the two forms no test bound. `unless`: the release that
+    // follows the comparison of its header precedes the branch.
+    let (compiled, output) = native(UNLESS, "unless");
+    assert_eq!(stdout(&output, "unless"), "3\n2\n");
+    let u = function_text(&compiled.ir_before, "unless", "u");
+    let comparison = u.find("icmp eq i64").expect("the comparison of the header");
+    let release = u[comparison..]
+        .find(R21_CALL)
+        .expect("the release that follows the comparison")
+        + comparison;
+    assert!(
+        !u[comparison..release].contains("br "),
+        "the release of the header of `unless` precedes the branch: {u}"
+    );
+    assert_eq!(u.matches(R21_CALL).count(), 2, "{u}");
+    assert_eq!(u.matches(R20_CALL).count(), 3, "{u}");
+
+    // The conditional expression: its one release follows the comparison of
+    // its header and precedes the branch that chooses the arm.
+    let (compiled, output) = native(CONDITIONAL, "conditional");
+    assert_eq!(stdout(&output, "conditional"), "2\n1\n");
+    let e = function_text(&compiled.ir_before, "conditional", "e");
+    let comparison = e.find("icmp ne i64").expect("the comparison of the header");
+    let release = e[comparison..]
+        .find(R21_CALL)
+        .expect("the release that follows the comparison")
+        + comparison;
+    assert!(
+        !e[comparison..release].contains("br "),
+        "the release of the header of the expression precedes the branch: {e}"
+    );
+    assert_eq!(e.matches(R21_CALL).count(), 1, "{e}");
+    assert_eq!(e.matches(R20_CALL).count(), 1, "{e}");
 }
 
 /// The calls of the two services in a function are as many as its forms:

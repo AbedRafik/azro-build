@@ -1440,6 +1440,20 @@ const ELIF: &str = "fn k(c: int) mem explicit -> int:\n    own o = alloc int(c)\
                     o = alloc int(4)\n    \
                     let t = *o\n    return t\n\n? k(0)\n? k(1)\n? k(2)\n";
 
+/// A last use of the owner in the header of an `unless`, then a rebind of the
+/// owner in both arms (VERIFY-26, F1): the twin of `HEADER`, since `unless`
+/// is an `if` whose two edges are swapped.
+const UNLESS: &str = "fn u(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                      unless *o == 0\n        \
+                      o = alloc int(2)\n    else\n        \
+                      o = alloc int(3)\n    \
+                      let t = *o\n    return t\n\n? u(0)\n? u(1)\n";
+
+/// The last use of the owner in the header of a conditional expression
+/// (VERIFY-26, F1): its site lies before the branch of the expression.
+const CONDITIONAL: &str = "fn e(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                           let t = 1 if *o != 0 else 2\n    return t\n\n? e(0)\n? e(1)\n";
+
 fn at(point: &azro_verify_pipeline::IrPoint) -> (String, usize) {
     (point.block.clone(), point.index)
 }
@@ -1525,6 +1539,67 @@ fn the_header_of_a_conditional_is_a_statement_of_its_own_a7() {
         )]
     );
     assert_eq!(at(&statement_after(g, 3, 9).after), ("entry".to_owned(), 4));
+}
+
+/// A7, on the two forms no test bound (VERIFY-26, F1): the header of an
+/// `unless` and the header of a conditional expression are statements of
+/// their own, with the span of their condition and the entry of the terminator
+/// of the block of that condition as `after`, where a last use in them is
+/// released.
+#[test]
+fn the_header_of_unless_and_of_a_conditional_expression_are_statements_of_their_own_a7() {
+    // `unless`: the header is read there and the owner is rebound in both
+    // arms, so the analysis releases the first block before the branch and
+    // the second after its last read.
+    let translated = translate_ok(UNLESS, "unless");
+    let u = published(&translated, "u");
+    assert_eq!(
+        sites(u),
+        vec![
+            ("o".to_owned(), "3:13".to_owned(), ReleaseMode::Always),
+            ("o".to_owned(), "7:14".to_owned(), ReleaseMode::Always)
+        ]
+    );
+    assert!(u.analysis.implicit_releases.is_empty());
+    let header = statement_after(u, 3, 13);
+    assert_eq!(
+        (
+            header.start.line,
+            header.start.column,
+            header.end.line,
+            header.end.column
+        ),
+        (3, 12, 3, 19)
+    );
+    assert_eq!(at(&header.at), ("entry".to_owned(), 1));
+    assert_eq!(at(&header.after), ("entry".to_owned(), 4));
+    // The `unless` keyword is outside the header: the whole statement, whose
+    // `after` is the entry of the merge block.
+    let whole = statement_after(u, 3, 5);
+    assert_eq!((whole.start.line, whole.start.column), (3, 5));
+    assert_eq!(at(&whole.after), ("b3".to_owned(), 0));
+
+    // The conditional expression: its header is published by the same
+    // function as the header of an `if`, before its branch; the owner has no
+    // other read, so its one site is there.
+    let translated = translate_ok(CONDITIONAL, "conditional");
+    let e = published(&translated, "e");
+    assert_eq!(
+        sites(e),
+        vec![("o".to_owned(), "3:19".to_owned(), ReleaseMode::Always)]
+    );
+    let header = statement_after(e, 3, 19);
+    assert_eq!(
+        (
+            header.start.line,
+            header.start.column,
+            header.end.line,
+            header.end.column
+        ),
+        (3, 18, 3, 25)
+    );
+    assert_eq!(at(&header.at), ("entry".to_owned(), 1));
+    assert_eq!(at(&header.after), ("entry".to_owned(), 4));
 }
 
 /// VERIFY-24, F4.2: a value of another kind assigned to an owner is refused

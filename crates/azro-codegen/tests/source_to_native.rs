@@ -243,6 +243,10 @@ case!(
 case!(logic_and_or_not_compiles_from_source, "logic_and_or_not");
 case!(logic_values_compiles_from_source, "logic_values");
 case!(
+    mem_explicit_probe_compiles_from_source,
+    "mem_explicit_probe"
+);
+case!(
     syntax_bitwise_operators_compiles_from_source,
     "syntax_bitwise_operators"
 );
@@ -279,7 +283,7 @@ case!(
 /// The list of [`ACCEPTED`] is the complement of the refused cases.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 36);
+    assert_eq!(ACCEPTED.len(), 37);
     assert_eq!(source::ACCEPTED_L1.len(), 9);
 }
 
