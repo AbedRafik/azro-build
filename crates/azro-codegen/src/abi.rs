@@ -23,9 +23,8 @@ pub const R6_REM_I64: &str = "azro_num_rem_i64";
 /// R7, raise an error the lowering detects itself.
 pub const R7_RAISE: &str = "azro_err_raise";
 /// R17, the lexicographic comparison of two static strings by their borrowed
-/// pair of address and byte length: `-1`, 0 or 1 in an `i64`. It is numbered
-/// after the sixteen services the design of the ABI reserves (6.2 does not
-/// list it yet).
+/// pair of address and byte length: `-1`, 0 or 1 in an `i64`. The design of
+/// the ABI lists its prototype in 6.2 and describes it in 6.3.
 pub const R17_STR_CMP_STATIC: &str = "azro_str_cmp_static";
 /// The LLVM intrinsic of the floor of a `double`, for `fmod` and
 /// `ffloor_div`: the modulo and the floor division of the interpreter floor

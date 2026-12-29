@@ -7,8 +7,8 @@
 //! and the process entry of 6.5. R10 to R16 are not implemented: the lowering
 //! of this slice emits no call to them, and a generated object that references
 //! one fails to link with an undefined symbol. R17, the comparison of two
-//! static strings, is a service the listing of 6.2 does not hold yet (slice
-//! R1e); it takes its number after the sixteen that the design reserves.
+//! static strings, is a service of the design (slice R1e): 6.2 lists its
+//! prototype and 6.3 describes it.
 //!
 //! Nothing here creates a managed heap object: there is no GC and no heap.
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
@@ -605,9 +605,11 @@ fn order_of_bytes(left: &[u8], right: &[u8]) -> i64 {
 /// proper prefix is less than its extension. The service never fails: it
 /// writes no error and leaves `pending_error` unchanged, so generated code
 /// reads the order without a test (the row of the Typed IR raises nothing).
-/// It reads `ctx` only if a panic is caught in it (4.2): the order is then 0
-/// and code 7 is recorded, which the next failing step or the end of the
-/// program reports. Nothing is allocated and no pointer is kept (3.2).
+/// It reads `ctx` only in its catch (4.2): a panic that unwinds records code
+/// 7 and gives the order 0, which the next failing step or the end of the
+/// program reports. No operand the verifier admits panics; an invalid pair (a
+/// null address, a length above `isize::MAX`) is an abort in a debug build,
+/// as the stack overflow of 4.2 is, not a caught panic.
 ///
 /// # Safety
 ///
