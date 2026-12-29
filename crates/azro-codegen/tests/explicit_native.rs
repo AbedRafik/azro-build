@@ -40,6 +40,22 @@ const ON_EXIT: &str = "fn early(c: int) mem explicit -> int:\n    own o = alloc 
                        if c != 0\n        return c\n    let t = *o\n    return t\n\n\
                        ? early(0)\n? early(1)\n";
 
+/// A last use of the owner in the header of an `if`, then a rebind of the
+/// owner in both arms (VERIFY-24, F1.1): the first block is released before
+/// the branch of the header, the second after its last read.
+const HEADER: &str = "fn f(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                      if *o != 0\n        \
+                      o = alloc int(2)\n    else\n        \
+                      o = alloc int(3)\n    \
+                      let t = *o\n    return t\n\n? f(0)\n? f(1)\n";
+
+/// The variant with one arm that returns (VERIFY-24, F1.1): the path that
+/// returns releases the owner on that exit.
+const HEADER_EXIT: &str = "fn g(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                           if *o != 0\n        \
+                           return 1\n    \
+                           let t = *o\n    return t\n\n? g(0)\n? g(1)\n";
+
 const R20_CALL: &str = "call i32 @azro_mem_block_alloc";
 const R21_CALL: &str = "call void @azro_mem_block_release";
 
@@ -190,6 +206,60 @@ fn the_two_programs_of_a6_run_natively() {
     // releases it at the last use.
     assert_eq!(early.matches(R21_CALL).count(), 2, "{early}");
     assert_eq!(early.matches(R20_CALL).count(), 1, "{early}");
+}
+
+/// VERIFY-24, F1.1 and A7: the release that follows a last use in the header
+/// of a conditional precedes the branch of the header, and the programs run:
+/// a block released twice would abort the process.
+#[test]
+fn a_last_use_in_the_header_of_a_conditional_is_released_before_the_branch_natively() {
+    let (compiled, output) = native(HEADER, "header");
+    assert_eq!(stdout(&output, "header"), "3\n2\n");
+    let f = function_text(&compiled.ir_before, "header", "f");
+    // The release that follows the comparison of the header lies in the
+    // same block, before any branch: LLVM prints the blocks in the order of
+    // their creation, so the release of the merge block comes first in the
+    // text, and the release of the header is the one after the comparison.
+    let comparison = f.find("icmp ne i64").expect("the comparison of the header");
+    let release = f[comparison..]
+        .find(R21_CALL)
+        .expect("the release that follows the comparison")
+        + comparison;
+    let between = &f[comparison..release];
+    assert!(
+        !between.contains("br ") && !between.contains("\n\n"),
+        "the release of the header follows its comparison in the same block, before any branch: {f}"
+    );
+    assert_eq!(f.matches(R21_CALL).count(), 2, "{f}");
+    assert_eq!(f.matches(R20_CALL).count(), 3, "{f}");
+
+    let (compiled, output) = native(HEADER_EXIT, "header_exit");
+    assert_eq!(stdout(&output, "header_exit"), "0\n1\n");
+    let g = function_text(&compiled.ir_before, "header_exit", "g");
+    // One release on the exit of the arm, one after the last read, and none
+    // in the block of the header. LLVM prints the blocks in the order of
+    // their creation, so the release of the arm comes first in the text:
+    // the block of the header is read as a block, and each release lies in
+    // a block that returns.
+    assert_eq!(g.matches(R21_CALL).count(), 2, "{g}");
+    assert_eq!(g.matches(R20_CALL).count(), 1, "{g}");
+    let comparison = g.find("icmp ne i64").expect("the comparison of the header");
+    let header_start = g[..comparison].rfind("\n\n").map_or(0, |at| at + 2);
+    let header_end = g[comparison..]
+        .find("\n\n")
+        .map_or(g.len(), |at| comparison + at);
+    assert!(
+        !g[header_start..header_end].contains(R21_CALL),
+        "the block of the header releases nothing: {g}"
+    );
+    for (at, _) in g.match_indices(R21_CALL) {
+        let block = &g[at..];
+        let end = block.find("\n\n").unwrap_or(block.len());
+        assert!(
+            block[..end].contains("ret "),
+            "each release lies in a block that returns: {g}"
+        );
+    }
 }
 
 /// The calls of the two services in a function are as many as its forms:

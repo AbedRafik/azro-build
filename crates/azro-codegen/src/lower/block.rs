@@ -25,7 +25,9 @@
 //! assignment that reads that flag (the counterexample X3 of the review
 //! VERIFY-19: left set, it released the owner a second time).
 //!
-//! One release per owner per release point. The analysis names leaves, and
+//! One release per owner per release point. A release clears the drop flag
+//! of each of its leaves and every other flag of the owner the tables list
+//! with it (TYPES-12, F6), inside its guard. The analysis names leaves, and
 //! several leaves of one owner may hold a value at one point; they form one
 //! release of the block of that owner, since one call frees it. The entries
 //! of [`lower_releases`] that share the slot of an owner are grouped:
@@ -54,16 +56,23 @@ use inkwell::values::{FunctionValue, PointerValue};
 pub use azro_ownership::ReleaseMode;
 
 /// One leaf released at a release point: the frame slot of its owner, the
-/// drop flag of the leaf when it has one, and the layout of the block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// drop flag of the leaf when it has one, the other flags of the owner the
+/// release clears, and the layout of the block.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leaf<'ctx> {
     /// The frame slot of the owner local (an `alloca` of `ptr`): the address
     /// of its block, which every allocation into the local stored here (A2:
     /// one slot per owner local).
     pub owner: PointerValue<'ctx>,
     /// The index of the drop flag of the leaf in [`ReleaseContext::flags`],
-    /// when the leaf has one. Every release of the leaf clears it.
+    /// when the leaf has one. Every release of the leaf clears it, and it
+    /// guards the release when the mode is [`ReleaseMode::IfFlag`].
     pub flag: Option<usize>,
+    /// The other drop flags of the owner, in [`ReleaseContext::flags`], that
+    /// the tables clear with this release (TYPES-12, F6: a site names a
+    /// leaf, but the flag of the owner itself is cleared too). They guard
+    /// nothing; they are cleared after the release, inside its guard.
+    pub clears: Vec<usize>,
     /// The size in bytes of the block of the owner: one element of its type.
     pub size: i64,
     /// The alignment of the block.
@@ -163,6 +172,7 @@ pub fn lower_releases<'ctx>(
                     owner: leaf.owner,
                     always: false,
                     flags: Vec::new(),
+                    clears: Vec::new(),
                     size: leaf.size,
                     align: leaf.align,
                 });
@@ -177,12 +187,18 @@ pub fn lower_releases<'ctx>(
         {
             group.flags.push(flag);
         }
+        for clear in &leaf.clears {
+            if !group.flags.contains(clear) && !group.clears.contains(clear) {
+                group.clears.push(*clear);
+            }
+        }
     }
     for (index, group) in groups.iter().enumerate() {
         let prefix = format!("{prefix}{index}.");
         if group.always {
             emit_release(builder, release_context, group)?;
             clear_flags(builder, release_context, &group.flags)?;
+            clear_flags(builder, release_context, &group.clears)?;
             continue;
         }
         // Under the flags of the leaves, one after the other: the first that
@@ -222,6 +238,7 @@ pub fn lower_releases<'ctx>(
         builder.position_at_end(release);
         emit_release(builder, release_context, group)?;
         clear_flags(builder, release_context, &group.flags)?;
+        clear_flags(builder, release_context, &group.clears)?;
         builder.build_unconditional_branch(after)?;
         builder.position_at_end(after);
     }
@@ -236,6 +253,8 @@ struct Group<'ctx> {
     always: bool,
     /// The drop flags of the leaves, each once, in the order of the entries.
     flags: Vec<usize>,
+    /// The other flags of the owner the releases clear (TYPES-12, F6).
+    clears: Vec<usize>,
     /// The layout of the block of the owner, the same for its entries (A5).
     size: i64,
     align: i64,

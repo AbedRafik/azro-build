@@ -80,6 +80,7 @@ fn leaf<'ctx>(analysis: &Analysis, frame: &Frame<'ctx>, local: LocalId, place: &
             .iter()
             .find(|flag| flag.place == place)
             .map(|flag| flag.id),
+        clears: Vec::new(),
         size,
         align,
     }
@@ -93,6 +94,7 @@ fn whole<'ctx>(frame: &Frame<'ctx>, local: LocalId) -> Leaf<'ctx> {
     Leaf {
         owner: frame.slots[local.0],
         flag: None,
+        clears: Vec::new(),
         size,
         align,
     }
@@ -1777,6 +1779,90 @@ fn m1c_the_previous_allocation_is_released_once_per_iteration() {
         2,
         "the site and the assignment read the flag: {fixture}"
     );
+}
+
+/// TYPES-12, F6: a release clears the drop flag of its leaf and every other
+/// flag of its owner the entry names, after the call and inside the guard of
+/// the release; the other flags guard nothing.
+#[test]
+fn a_release_clears_every_flag_of_its_owner_the_entry_names() {
+    let _lock = lock();
+    for guarded in [true, false] {
+        let context = Context::create();
+        let module = context.create_module("clears");
+        let builder = context.create_builder();
+        let i8 = context.i8_type();
+        let i64 = context.i64_type();
+        let i32 = context.i32_type();
+        let ptr = context.ptr_type(AddressSpace::default());
+        let release = module.add_function(
+            "azro_test_release",
+            context.void_type().fn_type(
+                &[ptr.into(), ptr.into(), i64.into(), i64.into(), i32.into()],
+                false,
+            ),
+            None,
+        );
+        let function = module.add_function("f", context.void_type().fn_type(&[], false), None);
+        let entry = context.append_basic_block(function, "entry");
+        builder.position_at_end(entry);
+        let owner = builder.build_alloca(ptr, "owner").expect("the slot");
+        let flag0 = builder.build_alloca(i8, "flag0").expect("a flag");
+        let flag1 = builder.build_alloca(i8, "flag1").expect("a flag");
+        let release_context = ReleaseContext {
+            release,
+            ctx: ptr.const_null(),
+            allocator: 0,
+            pointer_type: ptr,
+            flag_type: i8,
+            flags: vec![flag0, flag1],
+        };
+        let (size, align) = layout();
+        let leaf = Leaf {
+            owner,
+            flag: Some(0),
+            clears: vec![1],
+            size,
+            align,
+        };
+        let mode = if guarded {
+            ReleaseMode::IfFlag(0)
+        } else {
+            ReleaseMode::Always
+        };
+        lower_releases(
+            &context,
+            &builder,
+            function,
+            &release_context,
+            &[(leaf, mode)],
+            "site",
+        )
+        .expect("the release lowers");
+        builder.build_return(None).expect("the return");
+        let text = module.print_to_string().to_string();
+        // One call, then the clear of the flag of the leaf and of the other
+        // flag of the owner, in the block that holds the call.
+        assert_eq!(
+            text.matches("call void @azro_test_release").count(),
+            1,
+            "{text}"
+        );
+        let call = text.find("call void @azro_test_release").expect("the call");
+        let after = &text[call..];
+        assert!(
+            after.contains("store i8 0, ptr %flag0") && after.contains("store i8 0, ptr %flag1"),
+            "the two flags are cleared after the release: {text}"
+        );
+        assert_eq!(text.matches("store i8 0").count(), 2, "{text}");
+        // The other flag guards nothing: the flag of the leaf alone is read,
+        // and only under the mode that guards.
+        assert_eq!(
+            text.matches("icmp ne i8").count(),
+            usize::from(guarded),
+            "{text}"
+        );
+    }
 }
 
 mod common;

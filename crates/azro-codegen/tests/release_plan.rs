@@ -37,6 +37,31 @@ const ON_EXIT: &str = "fn early(c: int) mem explicit -> int:\n    own o = alloc 
                        if c != 0\n        return c\n    let t = *o\n    return t\n\n\
                        ? early(0)\n? early(1)\n";
 
+/// A last use of the owner in the header of an `if`, then a rebind of the
+/// owner in both arms (VERIFY-24, F1.1): the first block is released before
+/// the branch, the second after its last read.
+const HEADER: &str = "fn f(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                      if *o != 0\n        \
+                      o = alloc int(2)\n    else\n        \
+                      o = alloc int(3)\n    \
+                      let t = *o\n    return t\n\n? f(0)\n? f(1)\n";
+
+/// The variant with one arm that returns (VERIFY-24, F1.1): the path that
+/// returns releases the owner on that exit.
+const HEADER_EXIT: &str = "fn g(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                           if *o != 0\n        \
+                           return 1\n    \
+                           let t = *o\n    return t\n\n? g(0)\n? g(1)\n";
+
+/// An `elif` whose header reads the owner again: its site lies before the
+/// branch of the `elif`, and the first arm releases before its allocation.
+const ELIF: &str = "fn k(c: int) mem explicit -> int:\n    own o = alloc int(c)\n    \
+                    if *o == 0\n        \
+                    o = alloc int(2)\n    elif *o == 1\n        \
+                    o = alloc int(3)\n    else\n        \
+                    o = alloc int(4)\n    \
+                    let t = *o\n    return t\n\n? k(0)\n? k(1)\n? k(2)\n";
+
 fn translated(source: &str, name: &str) -> azro_verify_pipeline::TranslatedModule {
     let module = azro_parser::parse(source).unwrap_or_else(|error| panic!("{name}: {error}"));
     translate_module_with_ownership(&module, name, source)
@@ -65,12 +90,18 @@ fn point(block: &str, index: usize) -> IrPoint {
     }
 }
 
+/// An entry of the programs of the slice, whose sites name the owner
+/// itself: the release clears the flag that guards it, and no other.
 fn entry(owner: &str, mode: ReleaseMode) -> release_plan::ReleaseEntry {
     release_plan::ReleaseEntry {
         owner: owner.to_owned(),
         element: azro_ir::Type::Int,
         align: 8,
         mode,
+        clears: match mode {
+            ReleaseMode::IfFlag(flag) => vec![flag],
+            ReleaseMode::Always => Vec::new(),
+        },
     }
 }
 
@@ -145,6 +176,10 @@ fn the_plan_of_m1_is_two_sites_at_one_point_under_one_flag() {
     assert_eq!(plan.sets_at(&point("b1", 2)), &[0]);
     assert_eq!(plan.sets.len(), 1);
     assert!(plan.clears.is_empty(), "{:?}", plan.clears);
+    // TYPES-12, F6: the tables list the clear of the flag at the site; the
+    // entry of the release carries it, the flag stores do not repeat it.
+    assert_eq!(plan.sites[0].entries[1].clears, vec![0]);
+    assert_eq!(plan.sites[0].entries[0].clears, Vec::<usize>::new());
     assert!(plan.assignments.is_empty());
     assert!(plan.exits.is_empty());
     assert_eq!(plan.release_count, 2);
@@ -204,6 +239,9 @@ fn the_explicit_programs_translate_to_a_module_the_verifier_accepts() {
         (M1, "m1"),
         (ASSIGNMENT, "reassign"),
         (ON_EXIT, "early"),
+        (HEADER, "header"),
+        (HEADER_EXIT, "header_exit"),
+        (ELIF, "elif"),
     ] {
         let translated = translated(source, tag);
         let verified = verify_module(&translated.module);
@@ -267,6 +305,7 @@ fn publication(
             block: "entry".to_owned(),
             index: 0,
         },
+        end_position: Position::new(3, 1),
         owners,
     }
 }
@@ -448,6 +487,176 @@ fn a_release_under_a_flag_the_analysis_did_not_publish_is_named() {
     let plan = release_plan::plan(&function, &publication).expect("the plan is built");
     assert_eq!(plan.flags.len(), 0);
     assert_eq!(plan.sites[0].entries[0].mode, ReleaseMode::IfFlag(3));
+}
+
+/// VERIFY-24, F1.1 and A7: a site that follows a last use in the header of a
+/// conditional is released before the branch of the header.
+#[test]
+fn a_last_use_in_the_header_of_a_conditional_is_released_before_the_branch() {
+    let plan = plan_of(HEADER, "header", "f");
+    // The entry block holds four instructions: the site is at the entry of
+    // its terminator, before the branch.
+    assert_eq!(
+        at(&plan.sites, &point("entry", 4)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b3", 1)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.sites.len(), 2);
+    assert!(plan.assignments.is_empty());
+    assert!(plan.exits.is_empty());
+    assert_eq!(plan.release_count, 2);
+
+    // The header of an `elif`: its block holds the three instructions of
+    // its condition.
+    let plan = plan_of(ELIF, "elif", "k");
+    assert_eq!(
+        at(&plan.sites, &point("b2", 3)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b3", 1)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(
+        at(&plan.assignments, &point("b1", 0)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.release_count, 3);
+}
+
+/// VERIFY-24, F1.1: the path that returns releases the owner on that exit.
+#[test]
+fn a_conditional_with_one_arm_that_returns_releases_the_owner_on_that_exit() {
+    let plan = plan_of(HEADER_EXIT, "header_exit", "g");
+    assert_eq!(
+        at(&plan.exits, &point("b1", 1)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b3", 1)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.exits.len(), 1);
+    assert_eq!(plan.sites.len(), 1);
+    assert_eq!(plan.release_count, 2);
+}
+
+/// VERIFY-24, F1.2: a position inside no statement is an error of the
+/// compiler, admitted for the end position of the function alone.
+#[test]
+fn a_position_inside_no_statement_is_an_error_except_the_end_of_the_function() {
+    let function = function_with_entry();
+    // A site at `2:10` and no statement that holds it.
+    let nowhere = publication(
+        "f",
+        site_analysis(ReleaseMode::Always),
+        Vec::new(),
+        vec![owner("o")],
+    );
+    let error = release_plan::plan(&function, &nowhere).expect_err("no statement holds 2:10");
+    assert_eq!(
+        error,
+        release_plan::PlanError::NoStatement {
+            function: "f".to_owned(),
+            position: "2:10".to_owned(),
+        }
+    );
+    assert!(error.to_string().contains("inside no statement"), "{error}");
+    // The end position of the function alone resolves to its end point.
+    let mut at_end = publication(
+        "f",
+        site_analysis(ReleaseMode::Always),
+        Vec::new(),
+        vec![owner("o")],
+    );
+    at_end.end_position = Position::new(2, 10);
+    let plan = release_plan::plan(&function, &at_end).expect("the end position");
+    assert_eq!(plan.sites[0].point, point("entry", 0));
+}
+
+/// A function with a block no edge reaches.
+fn function_with_dead_block() -> azro_ir::Function {
+    let mut function = function_with_entry();
+    function.blocks.push(azro_ir::Block {
+        label: Label::from("dead"),
+        params: Vec::new(),
+        instrs: Vec::new(),
+        term: azro_ir::Terminator::Ret {
+            value: None,
+            loc: azro_ir::SourceLoc::new(9, 1),
+        },
+    });
+    function
+}
+
+/// VERIFY-24, F1.3: a plan point in a block no edge reaches is refused by
+/// name, never dropped.
+#[test]
+fn a_point_in_an_unreachable_block_is_refused_by_name() {
+    let function = function_with_dead_block();
+    let dead = publication(
+        "f",
+        site_analysis(ReleaseMode::Always),
+        vec![statement(point("dead", 0))],
+        vec![owner("o")],
+    );
+    let error = release_plan::plan(&function, &dead).expect_err("an unreachable block");
+    assert_eq!(
+        error,
+        release_plan::PlanError::UnreachableBlock {
+            function: "f".to_owned(),
+            position: "2:10".to_owned(),
+            point: "dead/0".to_owned(),
+        }
+    );
+    assert!(error.to_string().contains("no edge reaches"), "{error}");
+}
+
+/// An analysis with one site of the owner `o` at `2:10` that the tables say
+/// clears two flags of the owner (TYPES-12, F6: the flag of the owner and
+/// the flag of a leaf), and a clear of the leaf's flag at the exit.
+fn site_clearing_two_flags() -> Analysis {
+    let mut analysis = site_analysis(ReleaseMode::Always);
+    for (id, place) in [(0, "o"), (1, "o.f")] {
+        analysis.drop_flags.push(azro_ownership::DropFlag {
+            id,
+            local: azro_ownership::LocalId(0),
+            place: place.to_owned(),
+            set_at: vec![Position::new(2, 6)],
+            clear_at: vec![Position::new(2, 10)],
+        });
+    }
+    analysis.drop_flags[1].clear_at.push(Position::new(3, 1));
+    analysis
+}
+
+/// TYPES-12, F6: a release clears every drop flag of its owner that the
+/// tables list at its position, not the flag of its entry alone.
+#[test]
+fn a_release_clears_every_flag_of_its_owner_that_the_tables_list() {
+    let function = function_with_entry();
+    let published = publication(
+        "f",
+        site_clearing_two_flags(),
+        vec![statement(point("entry", 0))],
+        vec![owner("o")],
+    );
+    let plan = release_plan::plan(&function, &published).expect("the plan is built");
+    assert_eq!(plan.flags.len(), 2);
+    assert_eq!(plan.sites.len(), 1);
+    assert_eq!(plan.sites[0].entries[0].clears, vec![0, 1]);
+    // The clears at the site are carried by the release: no flag store
+    // repeats them there. The clear of the leaf's flag at the exit, where
+    // nothing releases `o`, is a flag store at the end of the function.
+    let stores = plan
+        .clears
+        .iter()
+        .map(|(point, flags)| (point.block.as_str(), point.index, flags.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(stores, vec![("entry", 0, vec![1])]);
 }
 
 #[test]

@@ -73,6 +73,15 @@ pub enum LoweringError {
         /// Why.
         reason: &'static str,
     },
+    /// The plan of the releases of a `mem explicit` function cannot be
+    /// built: the translation and the ownership analysis disagree, or name
+    /// a point the lowering would never reach. An error of the compiler.
+    Plan {
+        /// `@function`.
+        position: String,
+        /// The message.
+        message: String,
+    },
     /// LLVM could not build an instruction or a block, or an operand the
     /// verifier admitted is not available where it is used.
     Llvm {
@@ -94,6 +103,9 @@ impl fmt::Display for LoweringError {
                 instruction,
                 reason,
             } => write!(f, "cannot lower {instruction} at {position}: {reason}"),
+            Self::Plan { position, message } => {
+                write!(f, "{message} ({position})")
+            }
             Self::Llvm { position, message } => {
                 write!(f, "LLVM refused the IR built for {position}: {message}")
             }
@@ -302,16 +314,21 @@ impl std::fmt::Display for SourceError {
                 )
             }
             Self::Ownership(refusal) => {
-                let first = &refusal.diagnostics[0];
-                write!(
-                    f,
-                    "{}:{}: {}: {} {}",
-                    first.position.line,
-                    first.position.column,
-                    refusal.function,
-                    first.kind,
-                    first.message
-                )
+                for (index, diagnostic) in refusal.diagnostics.iter().enumerate() {
+                    if index > 0 {
+                        writeln!(f)?;
+                    }
+                    write!(
+                        f,
+                        "{}:{}: {}: {} {}",
+                        diagnostic.position.line,
+                        diagnostic.position.column,
+                        refusal.function,
+                        diagnostic.kind,
+                        diagnostic.message
+                    )?;
+                }
+                Ok(())
             }
             Self::Codegen(error) => write!(f, "{error}"),
         }
