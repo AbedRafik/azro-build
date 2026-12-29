@@ -226,6 +226,14 @@ fn type_reason(ty: &Type) -> Option<&'static str> {
 /// (AZ-0145, section 3.6, rule 3).
 const EXPLICIT_BOUNDARY: &str = "an owner or a reference of the explicit memory domain does not cross a function boundary: it is released by its function, and no form passes it";
 
+/// Why a managed string does not cross a function boundary: its function
+/// releases its handle on every exit (rule M5).
+const MANAGED_STRING_BOUNDARY: &str = "a managed string does not cross a function boundary in this slice: the function releases its handle on every exit (rule M5), so an argument or a returned value would carry a released handle";
+
+/// Why a list does not cross a function boundary: the rule of the managed
+/// string for the handle of a `list.new` or of a `list.get`.
+const LIST_BOUNDARY: &str = "a list does not cross a function boundary in this slice: the function releases its handle on every exit (rule M5), so an argument or a returned value would carry a released handle";
+
 /// Why a shift of another count than a constant in `0..=63` is refused.
 const SHIFT_COUNT: &str = "a shift whose count is not a constant in 0..=63: its error edge goes through R12, which the runtime does not implement";
 
@@ -1162,24 +1170,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         if self.plan.managed.contains(id.as_str()) {
             // A list value (the result of a `list.new` or of a `list.get`
             // that reached a block parameter) is refused like a string.
-            const RELEASED: &str = ": the function releases its handle on every exit (rule M5), so \
-                                     an argument or a returned value would carry a released handle";
             let (what, reason) = if self.plan.concatenations.contains(id.as_str()) {
-                (
-                    format!("the managed string {id}"),
-                    concat!(
-                        "a managed string does not cross a function boundary in this slice",
-                        RELEASED
-                    ),
-                )
+                (format!("the managed string {id}"), MANAGED_STRING_BOUNDARY)
             } else {
-                (
-                    format!("the list {id}"),
-                    concat!(
-                        "a list does not cross a function boundary in this slice",
-                        RELEASED
-                    ),
-                )
+                (format!("the list {id}"), LIST_BOUNDARY)
             };
             return Err(unsupported(position, what, reason));
         }
@@ -2401,7 +2395,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .builder
             .build_and(meta, self.abi.i64.const_int(0xff, false), "")
             .map_err(build)?;
-        let is = |expected: Kind| {
+        let is = |expected: Kind| -> Result<IntValue<'ctx>, LoweringError> {
             self.builder
                 .build_int_compare(
                     IntPredicate::EQ,
@@ -2409,7 +2403,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     self.abi.i64.const_int(abi::kind_code(expected), false),
                     "",
                 )
-                .map_err(build)
+                .map_err(|error| self.llvm(position, error))
         };
         let carries = self
             .builder

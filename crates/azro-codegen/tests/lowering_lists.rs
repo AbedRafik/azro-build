@@ -146,7 +146,11 @@ fn the_lowered_text_of_lists_names_the_list_services_as_counted() {
             "{service} in:\n{text}"
         );
     }
-    assert!(!text.contains("azro_str_concat"), "{text}");
+    // No concatenation is built: the ABI declares R18 for every module, so
+    // the name of the service appears in its declaration alone.
+    for line in text.lines().filter(|line| line.contains("azro_str_concat")) {
+        assert!(line.starts_with(abi::R18_DECLARE), "{line}");
+    }
     for declaration in [
         abi::R16_DECLARE,
         abi::R23_DECLARE,
