@@ -583,6 +583,51 @@ mod tests {
         assert_eq!(strings(&function), BTreeSet::from(["ba", "c", "merge.s"]));
     }
 
+    /// A block of two parameters is proven parameter by parameter, each at
+    /// its own position: the edges passing a string box, then a string box,
+    /// and a string box, then the box of an integer, prove the first
+    /// parameter alone; the mirror edges prove the second alone.
+    #[test]
+    fn a_block_of_two_parameters_proves_each_at_its_own_position() {
+        // `br %cond, merge(<then>), merge(<else>)`: each edge passes two
+        // arguments, one per parameter of the merge.
+        let branch_of_two = |then: [&str; 2], else_: [&str; 2]| {
+            let edge = |args: [&str; 2]| Edge {
+                target: Label::new("merge".to_owned()),
+                args: args.map(value).into_iter().collect(),
+            };
+            Terminator::Br {
+                cond: value("cond"),
+                then_edge: edge(then),
+                else_edge: edge(else_),
+                loc: SourceLoc::new(1, 1),
+            }
+        };
+        // The entry boxes `"a"` and the integer 1; the merge of two
+        // parameters returns.
+        let with_merge = |term| {
+            let mut entry = boxed_a();
+            entry.extend(boxed_int());
+            let mut function = plan_function(vec![("entry", entry, term)]);
+            function.blocks.push(Block {
+                label: Label::new("merge".to_owned()),
+                params: vec![param("merge.first"), param("merge.second")],
+                instrs: Vec::new(),
+                term: ret(),
+            });
+            function
+        };
+        // A string box on both edges at position 0, a string box then the
+        // box of an integer at position 1: the first parameter alone.
+        let function = with_merge(branch_of_two(["ba", "ba"], ["ba", "bone"]));
+        let plan = string_plan(&function);
+        assert_eq!(plan.strings, BTreeSet::from(["ba", "merge.first"]));
+        // The mirror: the second parameter alone.
+        let function = with_merge(branch_of_two(["ba", "ba"], ["bone", "ba"]));
+        let plan = string_plan(&function);
+        assert_eq!(plan.strings, BTreeSet::from(["ba", "merge.second"]));
+    }
+
     /// A parameter of the function is never a string box (nothing in the
     /// function proves what a caller passes); the box of a `str` parameter is
     /// a static one, and the box of a `dynamic` parameter is not a string box.
