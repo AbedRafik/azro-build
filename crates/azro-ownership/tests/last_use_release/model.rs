@@ -702,7 +702,11 @@ impl Model<'_> {
                     cleanup.exit == exit && cleanup.point == from && cleanup.position == position
                 });
                 // The ladder of the block of error handling serves every
-                // call that may fail.
+                // call that may fail, each read with the state entering its
+                // call: a path the ladder releases unconditionally must hold
+                // a value on every error edge, and a path under its drop
+                // flag is skipped where the flag is clear (X6 of the review
+                // VERIFY-25).
                 let cleanup = cleanup.or_else(|| {
                     (exit == ExitKind::ErrorBlock).then(|| {
                         self.analysis

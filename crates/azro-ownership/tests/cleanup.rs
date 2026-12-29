@@ -447,6 +447,167 @@ fn the_error_block_releases_owners_initialized_on_some_paths_only() {
     );
 }
 
+// The ladder of the block of error handling with two calls that may fail
+// (X6 of the review VERIFY-25): the block serves every error edge, so a
+// path it releases unconditionally must hold a value on every one of them.
+
+/// The flags of an analysis: the leaf, the lines where its flag is set and
+/// the lines where it is cleared.
+fn flags(analysis: &Analysis) -> Vec<(String, Vec<usize>, Vec<usize>)> {
+    analysis
+        .drop_flags
+        .iter()
+        .map(|flag| {
+            (
+                flag.place.clone(),
+                flag.set_at.iter().map(|p| p.line).collect(),
+                flag.clear_at.iter().map(|p| p.line).collect(),
+            )
+        })
+        .collect()
+}
+
+/// X6, shape (i): a handle acquired after a first call that may fail.
+/// `let k = handle (2); g() that may fail (3); let h = handle (5); h() that
+/// may fail (6); return (99)`. When `g` fails, `h` was never acquired: the
+/// ladder releases it under the flag its acquisition sets, which is clear
+/// on that edge.
+#[test]
+fn a_handle_acquired_after_a_call_is_released_by_the_error_block_under_its_flag() {
+    let mut f = Function::new("f");
+    f.handle("k", 2);
+    f.builder.call("g", Vec::new(), true, position(3));
+    f.handle("h", 5);
+    f.builder.call("h", Vec::new(), true, position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(
+        analysis.last_use_releases.is_empty(),
+        "a handle owner has no site"
+    );
+    let ladder = analysis.cleanup_of(ExitKind::ErrorBlock);
+    assert_eq!(ladder.len(), 1);
+    assert_eq!(ladder[0].position, position(6));
+    assert_eq!(
+        places(ladder.first().copied()),
+        vec![
+            ("k".to_string(), ReleaseMode::Always),
+            ("h".to_string(), ReleaseMode::IfFlag(0)),
+        ]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![("h".to_string(), vec![5], Vec::new())]
+    );
+    // The ordinary return releases both owners, unconditionally.
+    assert_eq!(
+        places(analysis.cleanup_of(ExitKind::Return).first().copied()),
+        vec![
+            ("h".to_string(), ReleaseMode::Always),
+            ("k".to_string(), ReleaseMode::Always)
+        ]
+    );
+}
+
+/// X6, shape (ii): a block released at its last use before a second call
+/// that may fail. `own a = alloc (2); use(a) (3); g() that may fail (4);
+/// a = alloc (6); h() that may fail (7); use(a) (8); return (99)`. When `g`
+/// fails, the first block was released after line 3: the ladder releases `a`
+/// under its flag, which that site cleared and the allocation at line 6
+/// sets again.
+#[test]
+fn a_block_released_before_a_call_is_not_released_again_by_the_error_block() {
+    let mut f = Function::new("f");
+    let a = f.owner("a", 2);
+    f.builder.read(Place::local(a), position(3));
+    f.builder.call("g", Vec::new(), true, position(4));
+    f.builder.init(Place::local(a), position(6));
+    f.builder.call("h", Vec::new(), true, position(7));
+    f.builder.read(Place::local(a), position(8));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(0, 2), 3, ReleaseMode::Always),
+            ("a".to_string(), pt(0, 6), 8, ReleaseMode::Always),
+        ]
+    );
+    let ladder = analysis.cleanup_of(ExitKind::ErrorBlock);
+    assert_eq!(ladder.len(), 1);
+    assert_eq!(ladder[0].position, position(7));
+    assert_eq!(
+        places(ladder.first().copied()),
+        vec![("a".to_string(), ReleaseMode::IfFlag(0))]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![("a".to_string(), vec![2, 6], vec![3, 8])]
+    );
+    assert!(analysis.implicit_releases.is_empty());
+    // Both blocks have their site: nothing is left for the return.
+    assert!(analysis.cleanup_of(ExitKind::Return).is_empty());
+}
+
+/// X6, the third shape: two edges naming different paths of one owner, and
+/// a third that names none. `own rec = alloc (2); let x = 0 (3); x = move
+/// rec.a (4); g() that may fail (5); rec.a = g() (6); let y = 0 (7); y = move
+/// rec.b (8); h() that may fail (9); use(rec.a) (10); k() that may fail (11);
+/// return (99)`. The first edge names `rec.b`, the second `rec.a`, and the
+/// block is released at its last use before the third: each path keeps its
+/// own flag, clear on an edge that does not hold it, and the two entries
+/// form one release of the block.
+#[test]
+fn two_error_edges_naming_different_paths_of_one_owner_release_it_once() {
+    let mut f = Function::new("f");
+    let rec = f.owner("rec", 2);
+    let x = f.builder.local("x", LocalKind::Copy, position(3));
+    f.builder.init(Place::local(x), position(3));
+    f.builder.move_(
+        Place::local(x),
+        Place::local(rec).field(0, "a"),
+        position(4),
+    );
+    f.builder.call("g", Vec::new(), true, position(5));
+    f.builder.init(Place::local(rec).field(0, "a"), position(6));
+    let y = f.builder.local("y", LocalKind::Copy, position(7));
+    f.builder.init(Place::local(y), position(7));
+    f.builder.move_(
+        Place::local(y),
+        Place::local(rec).field(1, "b"),
+        position(8),
+    );
+    f.builder.call("h", Vec::new(), true, position(9));
+    f.builder
+        .read(Place::local(rec).field(0, "a"), position(10));
+    f.builder.call("k", Vec::new(), true, position(11));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("rec.a".to_string(), pt(0, 9), 10, ReleaseMode::Always)]
+    );
+    let ladder = analysis.cleanup_of(ExitKind::ErrorBlock);
+    assert_eq!(ladder.len(), 1);
+    assert_eq!(ladder[0].position, position(11));
+    assert_eq!(
+        places(ladder.first().copied()),
+        vec![
+            ("rec.b".to_string(), ReleaseMode::IfFlag(0)),
+            ("rec.a".to_string(), ReleaseMode::IfFlag(1)),
+        ]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![
+            ("rec.b".to_string(), vec![2], vec![8, 10]),
+            ("rec.a".to_string(), vec![2, 6], vec![4, 10]),
+        ]
+    );
+    // The block has its site: nothing is left for the return.
+    assert!(analysis.cleanup_of(ExitKind::Return).is_empty());
+}
+
 #[test]
 fn owners_that_hold_nothing_are_not_released() {
     let mut f = Function::new("f");

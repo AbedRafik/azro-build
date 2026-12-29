@@ -31,6 +31,13 @@
 //! holds its block, which a release point then names by the owner itself
 //! (AZ-0147, [`released_paths`]).
 //!
+//! The block of error handling releases the owners of every call that may
+//! fail with one table, its ladder. A path the ladder names is released
+//! unconditionally only when every error edge that reaches the block
+//! releases it so, since the table runs on each of them; a path that some
+//! edge does not hold is released under its drop flag, clear on that edge
+//! ([`ladder_mode`]).
+//!
 //! The drop flag of a path of an owner parameter is set on entry to the
 //! function ([`CleanupAnalysis::flags_on_entry`]): a parameter holds its
 //! block from the entry, as an initialization as a whole marks every path of
@@ -480,7 +487,8 @@ pub fn analyze_cleanup(
         }
     }
     let mut cleanups: Vec<Cleanup> = Vec::new();
-    let mut ladder: Vec<(MovePathId, Vec<ReleaseMode>)> = Vec::new();
+    let mut ladder: Vec<Rung> = Vec::new();
+    let mut error_edges = 0usize;
     let mut ladder_position: Option<Position> = None;
     for edge in &cfg.edges {
         let Some(exit) = edge.exit else { continue };
@@ -500,13 +508,21 @@ pub fn analyze_cleanup(
         );
         if exit == ExitKind::ErrorBlock {
             // The cleanup of the block of error handling is the union of the
-            // cleanup of every call that may fail.
+            // cleanup of every call that may fail, one rung per path.
             ladder_position = Some(edge.position);
-            for (leaf, mode) in releases {
-                match ladder.iter_mut().find(|(place, _)| *place == leaf) {
-                    Some((_, modes)) => modes.push(mode),
-                    None => ladder.push((leaf, vec![mode])),
-                }
+            error_edges += 1;
+            for (path, mode) in releases {
+                let rung = match ladder.iter_mut().find(|rung| rung.path == path) {
+                    Some(rung) => rung,
+                    None => {
+                        ladder.push(Rung {
+                            path,
+                            unconditional_on: 0,
+                        });
+                        ladder.last_mut().expect("the rung just pushed")
+                    }
+                };
+                rung.unconditional_on += usize::from(mode == ReleaseMode::Always);
             }
             continue;
         }
@@ -520,27 +536,15 @@ pub fn analyze_cleanup(
             actions: actions(body, paths, &releases),
         });
     }
-    if !ladder.is_empty() {
-        let actions = ladder
-            .iter()
-            .filter_map(|(leaf, modes)| {
-                let always = modes.iter().all(|mode| *mode == ReleaseMode::Always);
-                let flag = modes.iter().find_map(|mode| match mode {
-                    ReleaseMode::IfFlag(flag) => Some(*flag),
-                    ReleaseMode::Always => None,
-                });
-                let mode = if always {
-                    ReleaseMode::Always
-                } else {
-                    ReleaseMode::IfFlag(flag?)
-                };
-                Some(CleanupAction {
-                    local: paths.paths[leaf.0].place.base,
-                    place: place_name(body, &paths.paths[leaf.0].place),
-                    mode,
-                })
-            })
-            .collect();
+    let ladder_actions = ladder
+        .iter()
+        .map(|rung| CleanupAction {
+            local: paths.paths[rung.path.0].place.base,
+            place: place_name(body, &paths.paths[rung.path.0].place),
+            mode: ladder_mode(rung, error_edges, &mut flags),
+        })
+        .collect::<Vec<_>>();
+    if !ladder_actions.is_empty() {
         cleanups.push(Cleanup {
             exit: ExitKind::ErrorBlock,
             point: cfg.error_entry().unwrap_or(cfg.entry),
@@ -551,15 +555,110 @@ pub fn analyze_cleanup(
                     .first()
                     .map_or(block.terminator.position, |s| s.position)
             }),
-            actions,
+            actions: ladder_actions,
         });
     }
     cleanups.sort_by_key(|cleanup| cleanup.position);
     result.cleanups = cleanups;
     result.drop_flags = drop_flags(body, cfg, paths, &flags, sites);
     result.flags_on_entry = flags_on_entry(body, &result.drop_flags);
-    result.diagnostics = check_escapes(body, cfg, live, borrows, sites);
+    result.diagnostics = ladder_flags_never_set(
+        result
+            .cleanups
+            .iter()
+            .find(|cleanup| cleanup.exit == ExitKind::ErrorBlock),
+        &result.drop_flags,
+        &result.flags_on_entry,
+    );
     result
+        .diagnostics
+        .extend(check_escapes(body, cfg, live, borrows, sites));
+    result
+}
+
+/// One path named by the ladder of the block of error handling: a leaf of an
+/// owner, or the owner itself when none of its leaves holds a value
+/// ([`released_paths`]).
+struct Rung {
+    path: MovePathId,
+    /// The number of error edges that release the path unconditionally.
+    unconditional_on: usize,
+}
+
+/// The mode of a rung of the ladder (X6 of the review VERIFY-25).
+///
+/// The block of error handling releases the owners of every error edge
+/// with one table. A path released unconditionally on every error edge
+/// holds a value on every path that reaches the block:
+/// [`ReleaseMode::Always`]. A path that another edge does not name was
+/// never initialized there, or was moved, released or released at its
+/// last use before it: it is released under its drop flag, the one every
+/// other release point of the path reads (created here when none needed
+/// it). That flag is set by the definitions of the path and cleared by
+/// its moves, its releases and the last-use sites of its owner
+/// ([`DropFlag`]), or on entry for a path of an owner parameter
+/// ([`CleanupAnalysis::flags_on_entry`]), so it is clear on every path
+/// that reaches an edge which does not name the path, and the release
+/// runs on the edges that hold it alone. Several paths of one owner form
+/// one release of its block, as the entries of every table do.
+fn ladder_mode(
+    rung: &Rung,
+    error_edges: usize,
+    flags: &mut HashMap<MovePathId, usize>,
+) -> ReleaseMode {
+    if rung.unconditional_on == error_edges {
+        ReleaseMode::Always
+    } else {
+        let next = flags.len();
+        ReleaseMode::IfFlag(*flags.entry(rung.path).or_insert(next))
+    }
+}
+
+/// Whether a drop flag is set on some path: by a definition of its path or
+/// of a place that contains it, or on entry to the function.
+fn ever_set(flag: &DropFlag, flags_on_entry: &[usize]) -> bool {
+    !flag.set_at.is_empty() || flags_on_entry.contains(&flag.id)
+}
+
+/// The rungs of the ladder released under a drop flag that nothing sets,
+/// refused with `E-MEM-ACCESS` as a release that takes no block away: the
+/// release would never run, and the owner would leak on every edge that
+/// holds it. No body reaches it today: [`drop_flags`] lists in `set_at`
+/// every definition at or above the path of a flag, a path holds a value
+/// on a path only after one of them or as a parameter's, whose flag is set
+/// on entry. It guards the day a statement initializes a path without
+/// being a definition ([`definition`]).
+fn ladder_flags_never_set(
+    ladder: Option<&Cleanup>,
+    drop_flags: &[DropFlag],
+    flags_on_entry: &[usize],
+) -> Vec<Diagnostic> {
+    let Some(ladder) = ladder else {
+        return Vec::new();
+    };
+    ladder
+        .actions
+        .iter()
+        .filter_map(|action| match action.mode {
+            ReleaseMode::Always => None,
+            ReleaseMode::IfFlag(id) => drop_flags
+                .iter()
+                .find(|flag| flag.id == id)
+                .filter(|flag| !ever_set(flag, flags_on_entry))
+                .map(|_| action),
+        })
+        .map(|action| {
+            Diagnostic::new(
+                DiagnosticKind::Access,
+                ladder.position,
+                action.place.clone(),
+                format!(
+                    "release of `{}` in the block of error handling: nothing sets its drop flag",
+                    action.place
+                ),
+            )
+        })
+        .collect()
 }
 
 /// The drop flags set on entry to the function, by their index: those of the
@@ -882,4 +981,59 @@ fn check_reference_copies(body: &Body, cfg: &Cfg, borrows: &BorrowAnalysis) -> V
         diagnostics.push(diagnostic);
     }
     diagnostics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refusal of [`ladder_flags_never_set`]: a rung under a flag that no
+    /// definition sets and that the entry does not set either. No body
+    /// reaches it (see the function); the tables are written by hand.
+    #[test]
+    fn a_rung_of_the_ladder_under_a_flag_that_nothing_sets_is_refused() {
+        let flag = |id: usize, place: &str, set_at: Vec<Position>| DropFlag {
+            id,
+            local: LocalId(0),
+            place: place.to_string(),
+            set_at,
+            clear_at: Vec::new(),
+        };
+        let action = |place: &str, mode: ReleaseMode| CleanupAction {
+            local: LocalId(0),
+            place: place.to_string(),
+            mode,
+        };
+        let ladder = Cleanup {
+            exit: ExitKind::ErrorBlock,
+            point: Point {
+                block: crate::facts::BlockId(1),
+                index: 0,
+            },
+            position: Position::new(6, 5),
+            actions: vec![
+                action("k", ReleaseMode::Always),
+                action("h", ReleaseMode::IfFlag(0)),
+                action("p", ReleaseMode::IfFlag(1)),
+                action("a", ReleaseMode::IfFlag(2)),
+            ],
+        };
+        let drop_flags = vec![
+            flag(0, "h", Vec::new()),
+            flag(1, "p", Vec::new()),
+            flag(2, "a", vec![Position::new(5, 5)]),
+        ];
+        // The flag of `h` is set nowhere; that of `p` on entry; that of `a`
+        // by the definition of line 5.
+        let diagnostics = ladder_flags_never_set(Some(&ladder), &drop_flags, &[1]);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].kind.identifier(), "E-MEM-ACCESS");
+        assert_eq!(diagnostics[0].position, Position::new(6, 5));
+        assert_eq!(
+            diagnostics[0].message,
+            "release of `h` in the block of error handling: nothing sets its drop flag"
+        );
+        assert!(ladder_flags_never_set(Some(&ladder), &drop_flags, &[0, 1]).is_empty());
+        assert!(ladder_flags_never_set(None, &drop_flags, &[]).is_empty());
+    }
 }
