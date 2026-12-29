@@ -13,7 +13,8 @@
 //! static string or a managed one, which builds the result on the managed
 //! heap and roots it in a handle; and the release of a handle, which generated
 //! code calls on every exit of a function (rule M5). R3 prints a managed
-//! string through its handle (rule M7).
+//! string through its handle (rule M7). R22 compares two string boxes, a
+//! static or a managed one each, through the same contract as R17 (AZ-0140).
 //!
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
 //! Rust type crosses the boundary (7). R1 to R17 create no managed object;
@@ -74,10 +75,13 @@ pub mod kind {
     /// kind is produced; the number is the kind of the list container, an
     /// object of the managed heap ([`heap`]).
     pub const LIST: u8 = 6;
-    /// `AZVK_STR` (3.3): a rooted handle to a managed string, in `payload`.
-    /// R18 produces it (the concatenation of two strings), R3 prints it and
-    /// R19 releases its handle on every exit of the function that built it;
-    /// the string itself is an object of the managed heap ([`heap`]).
+    /// `AZVK_STR` (3.3): a rooted handle to a managed string, in `payload`,
+    /// and its byte length above the kind byte, in bits 8 to 63 of `meta`
+    /// (as the box `AZVK_STR_STATIC` carries it). R18 produces it (the
+    /// concatenation of two strings), R3 prints it, R18 concatenates it
+    /// again, R22 compares it and R19 releases its handle on every exit of
+    /// the function that built it; the string itself is an object of the
+    /// managed heap ([`heap`]).
     pub const STR: u8 = 17;
 }
 
@@ -99,6 +103,10 @@ pub mod err {
     pub const OUTPUT: i32 = 6;
     /// 7: `internal error: <detail>`.
     pub const INTERNAL: i32 = 7;
+    /// 8: `type error: <detail>` (6.1). R22 records it for a box of a kind
+    /// that is not a string, a call the lowering never emits (the plan
+    /// admits string boxes alone).
+    pub const TYPE: i32 = 8;
     /// 13: `size limit exceeded: <limit>` (6.1). R18 raises it for a string
     /// longer than 10,000,000 characters (3.2); the explicit domain raises it
     /// for a size that overflows.
@@ -111,6 +119,12 @@ pub mod err {
     /// request; a request larger than the heap is refused before any
     /// collection, any other after the collection the heap ran for it.
     pub const OUT_OF_MEMORY: i32 = 15;
+    /// 16: `configuration error: <detail>` (6.1; decision (116) of the
+    /// Director): an error of the start that comes from the environment of
+    /// the program. R1 ends the process with it for a value of
+    /// `AZRO_HEAP_BYTES` outside its contract ([`heap::HeapSizeError`]); no
+    /// thread state carries the code, since no state exists yet.
+    pub const CONFIG: i32 = 16;
 }
 
 /// The default `max_call_depth` (5.2): 1000 nested calls.
@@ -292,7 +306,7 @@ fn arithmetic(code: i32) -> String {
 }
 
 /// The text R8 prints for a code R7 may raise (codes 1 to 7, 6.1), or `None`
-/// when the code is unknown to R7 (codes 8 to 14 and anything else: their
+/// when the code is unknown to R7 (codes 8 to 16 and anything else: their
 /// detail is composed only by the service that raises them).
 fn raised_text(code: i32, max_call_depth: u64) -> Option<String> {
     Some(match code {
@@ -354,6 +368,22 @@ fn runtime_fatal(detail: std::fmt::Arguments<'_>) -> ! {
     write_stderr_line(&format!("error: azro runtime: {detail}\n"));
     let _ = std::io::stdout().flush();
     std::process::exit(1);
+}
+
+/// The text of the code 16, `AZ_ERR_CONFIG` (6.1): `configuration error:
+/// <detail>`, as R8 prints a pending code.
+fn configuration(detail: std::fmt::Arguments<'_>) -> String {
+    format!("configuration error: {detail}")
+}
+
+/// The exit path of an error of the configuration at the start (R1, code 16):
+/// one line `error: configuration error: <detail>`, the line of that code,
+/// and the status 16, which is the code itself: no thread state exists to
+/// carry it.
+fn configuration_fatal(detail: std::fmt::Arguments<'_>) -> ! {
+    write_stderr_line(&format!("error: {}\n", configuration(detail)));
+    let _ = std::io::stdout().flush();
+    std::process::exit(err::CONFIG);
 }
 
 /// The quotient and remainder of floor division, as the interpreter computes
@@ -465,6 +495,11 @@ fn panicked(ctx: *mut AzroThread, service: &str) -> i32 {
 
 /// R1: `azro_thread_t* azro_rt_init(int32_t abi_version)`.
 ///
+/// A value of `AZRO_HEAP_BYTES` outside its contract ends the process with
+/// the code 16, `AZ_ERR_CONFIG`: one line `error: configuration error:
+/// <detail>` and the status 16, which is the code (no thread state exists
+/// to carry it).
+///
 /// # Safety
 ///
 /// Called once per host thread before any other service; the returned pointer
@@ -486,17 +521,18 @@ pub unsafe extern "C" fn azro_rt_init(abi_version: i32) -> *mut AzroThread {
     }
     // The size of the heap comes from the environment of the program, which
     // R1 alone reads (6.1), before the heap exists. A value outside the
-    // contract ends the start here: one line that names the variable and the
-    // value. The value is cut and sanitised like the text of R8, since it is
-    // not the runtime's.
+    // contract ends the start here with the code 16, `AZ_ERR_CONFIG` (an
+    // error of the configuration; decision (116)): one line that names the
+    // variable and the value, and the status 16. The value is cut and
+    // sanitised like the text of R8, since it is not the runtime's.
     let heap_bytes = match std::env::var_os(heap::HEAP_BYTES_ENV) {
         None => heap::DEFAULT_HEAP_BYTES,
         Some(value) => {
             let value = value.to_string_lossy();
             match heap::parse_heap_bytes(&value) {
                 Ok(bytes) => bytes,
-                Err(error) => runtime_fatal(format_args!(
-                    "unsupported heap size: {}={}: {}",
+                Err(error) => configuration_fatal(format_args!(
+                    "{}={}: {}",
                     heap::HEAP_BYTES_ENV,
                     sanitize_terminal_text(&value, 64),
                     error.text()
@@ -844,9 +880,14 @@ pub unsafe extern "C" fn azro_str_concat(
         };
         // SAFETY: `ctx` is a live thread state of this runtime.
         match heap::concat(unsafe { &mut *ctx }, a, b) {
-            Ok(string) => {
+            Ok((string, len)) => {
+                // The byte length above the kind byte of `meta`, as the box
+                // `AZVK_STR_STATIC` carries it (3.3): written at no cost,
+                // since the concatenation knows it, so a later pre-check or
+                // `len` reads it from the box. The services read the length
+                // of a managed string from its object, never from here.
                 let box_ = AzroValue {
-                    meta: u64::from(kind::STR),
+                    meta: u64::from(kind::STR) | ((len as u64) << 8),
                     payload: string.handle().bits(),
                 };
                 // SAFETY: `out` is the caller's 16-byte slot.
@@ -1010,6 +1051,122 @@ pub unsafe extern "C" fn azro_mem_block_release(
         }
         err::OK
     });
+}
+
+/// R22: `int64_t azro_str_cmp(azro_thread_t* ctx, const azro_value_t* a, const azro_value_t* b)`.
+///
+/// The comparison of two string boxes (AZ-0140): each operand is a box of
+/// kind `AZVK_STR_STATIC` (its borrowed pair, 3.3) or of kind `AZVK_STR` (the
+/// handle of a managed string), passed by address. The service returns the
+/// order of the bytes of the two strings, `-1`, 0 or 1, with the semantics
+/// of R17: the lexicographic order of the bytes, a proper prefix less than
+/// its extension. A managed operand is read through its handle at the call
+/// (M1, M7): a pause that moved the object changed the slot, never the
+/// handle, and nothing here collects, so the two operands are read with no
+/// collection between them (M2). The service has no status (6.1): it
+/// allocates nothing, collects nothing and writes no error for the operands
+/// the plan admits; generated code tests nothing after its call and compares
+/// the order with 0.
+///
+/// A box of a kind that is not a string records the code of a type error
+/// (`AZ_ERR_TYPE`, 8) in `ctx` and gives the order 0, as the catch of R17
+/// records its code: the lowering never emits the call for such a box, and
+/// the pending code is reported by the next failing step or by the end of
+/// the program (6.5). The all-zero box `AZVK_INVALID` is an internal error
+/// (3.3), as is a handle that names no live string or the slot of an object
+/// of another kind.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `a` and `b` point to boxes
+/// borrowed for the call, whose `AZVK_STR_STATIC` bytes outlive it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_str_cmp(
+    ctx: *mut AzroThread,
+    a: *const AzroValue,
+    b: *const AzroValue,
+) -> i64 {
+    let order = || {
+        // A refusal records its code and gives the order 0.
+        let refuse = |code: i32, text: String| {
+            set_error(ctx, code, text);
+            0
+        };
+        // SAFETY: `a` and `b` point to boxes borrowed for the call.
+        let (Some(a_box), Some(b_box)) = (unsafe { a.as_ref() }, unsafe { b.as_ref() }) else {
+            return refuse(
+                err::INTERNAL,
+                internal(format_args!("azro_str_cmp received no box")),
+            );
+        };
+        for value in [a_box, b_box] {
+            let kind = value.kind();
+            if matches!(kind, kind::STR_STATIC | kind::STR) {
+                continue;
+            }
+            return if kind == kind::INVALID {
+                refuse(
+                    err::INTERNAL,
+                    internal(format_args!(
+                        "azro_str_cmp received an invalid box of kind 0"
+                    )),
+                )
+            } else {
+                refuse(
+                    err::TYPE,
+                    RuntimeError::TypeError {
+                        msg: format!(
+                            "azro_str_cmp compares two strings and received a box of kind {kind}"
+                        ),
+                    }
+                    .to_string(),
+                )
+            };
+        }
+        // SAFETY: both boxes carry a string, as checked above.
+        let (Some(a), Some(b)) = (unsafe { string_operand(a) }, unsafe { string_operand(b) })
+        else {
+            unreachable!("a box of a string kind decodes");
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let ctx = unsafe { &mut *ctx };
+        let compared = match (a, b) {
+            (heap::StringOperand::Static(x), heap::StringOperand::Static(y)) => {
+                Ok(order_of_bytes(x, y))
+            }
+            (heap::StringOperand::Handle(x), heap::StringOperand::Static(y)) => {
+                heap::with_string_handle(ctx, x, |x| order_of_bytes(x, y))
+            }
+            (heap::StringOperand::Static(x), heap::StringOperand::Handle(y)) => {
+                heap::with_string_handle(ctx, y, |y| order_of_bytes(x, y))
+            }
+            (heap::StringOperand::Handle(x), heap::StringOperand::Handle(y)) => {
+                heap::with_two_string_handles(ctx, x, y, order_of_bytes)
+            }
+        };
+        match compared {
+            Ok(order) => order,
+            Err(error) => {
+                set_error(
+                    ctx,
+                    err::INTERNAL,
+                    internal(format_args!(
+                        "azro_str_cmp received a box of kind {} it cannot read: {}",
+                        kind::STR,
+                        error.text()
+                    )),
+                );
+                0
+            }
+        }
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(order)) {
+        Ok(order) => order,
+        Err(_) => {
+            panicked(ctx, "azro_str_cmp");
+            0
+        }
+    }
 }
 
 /// R8: `void azro_rt_fail(azro_thread_t* ctx)`; never returns.
@@ -1256,7 +1413,10 @@ mod tests {
                 assert_eq!(ctx.pending_error, code);
                 assert_eq!(ctx.text, text);
             }
-            for code in [8, 9, 10, 11, 12, 13, 14, 0, -1, 99] {
+            // Codes 8 to 16 are raised by their own service alone: R7
+            // composes no detail for them (R22 records the code 8, R18 the
+            // 13 to 15, R1 ends with the 16 before any state exists).
+            for code in [8, 9, 10, 11, 12, 13, 14, 15, 16, 0, -1, 99] {
                 assert_eq!(azro_err_raise(&mut *ctx, code), err::INTERNAL);
                 assert_eq!(ctx.pending_error, err::INTERNAL);
                 assert!(
@@ -1501,6 +1661,140 @@ mod tests {
                 0
             );
             assert_eq!(ctx.pending_error, 0);
+        }
+    }
+
+    /// A box `AZVK_STR_STATIC` over `text`, as generated code builds one.
+    fn static_box(text: &[u8]) -> AzroValue {
+        boxed(kind::STR_STATIC, text.len() as u64, text.as_ptr() as u64)
+    }
+
+    /// The six predicates of the comparisons of the language, applied to the
+    /// order R17 and R22 return: `==`, `!=`, `<`, `<=`, `>`, `>=` are that
+    /// order compared with 0.
+    fn predicates(order: i64) -> [bool; 6] {
+        [
+            order == 0,
+            order != 0,
+            order < 0,
+            order <= 0,
+            order > 0,
+            order >= 0,
+        ]
+    }
+
+    /// R22 on two boxes `AZVK_STR_STATIC`: the order of R17 on the same
+    /// bytes, on the pairs the corpus case `string_comparisons` records, on
+    /// the empty string, on prefixes and on a box compared with itself; the
+    /// six predicates of the order are those of the interpreter on the two
+    /// `str` values; `pending_error` stays 0.
+    #[test]
+    fn string_comparison_of_two_boxes_orders_two_static_strings_like_r17() {
+        let long = "abcdefghij".repeat(20);
+        let mut ctx = thread();
+        // SAFETY: `ctx` is live and owned by this test; each text is a `str`
+        // whose bytes stay valid for the calls.
+        unsafe {
+            for (left, right) in [
+                ("ab", "ab"),
+                ("ab", "cd"),
+                ("cd", "ab"),
+                ("apple", "banana"),
+                ("Z", "a"),
+                ("a", ""),
+                ("", ""),
+                ("", "a"),
+                ("ab", "abc"),
+                ("abc", "ab"),
+                ("é", "z"),
+                ("ab\0", "ab"),
+                (long.as_str(), long.as_str()),
+                (long.as_str(), format!("{long}b").as_str()),
+            ] {
+                let expected = order_of_bytes(left.as_bytes(), right.as_bytes());
+                let (a, b) = (static_box(left.as_bytes()), static_box(right.as_bytes()));
+                let order = azro_str_cmp(&mut *ctx, &a, &b);
+                assert_eq!(order, expected, "{left:?} and {right:?}");
+                assert_eq!(
+                    azro_str_cmp_static(
+                        &mut *ctx,
+                        left.as_ptr(),
+                        left.len() as u64,
+                        right.as_ptr(),
+                        right.len() as u64
+                    ),
+                    order,
+                    "R17 and R22 agree on two static strings"
+                );
+                // The interpreter's comparisons of the two `str` values.
+                let truth = [
+                    left == right,
+                    left != right,
+                    left < right,
+                    left <= right,
+                    left > right,
+                    left >= right,
+                ];
+                assert_eq!(predicates(order), truth, "{left:?} and {right:?}");
+                assert_eq!(ctx.pending_error, 0);
+            }
+            // A box compared with itself, through the same address.
+            let one = static_box(b"same");
+            assert_eq!(azro_str_cmp(&mut *ctx, &one, &one), 0);
+            assert_eq!(ctx.pending_error, 0);
+        }
+    }
+
+    /// R22 refuses a box that is not a string with the code 8, the code of a
+    /// type error, and gives the order 0, whatever the other operand is; the
+    /// all-zero box and a box that is not there are the code 7. The pending
+    /// code is what the next failing step or the end of the program reports.
+    #[test]
+    fn string_comparison_refuses_a_box_that_is_not_a_string() {
+        let mut ctx = thread();
+        let text = static_box(b"azro");
+        // SAFETY: `ctx` is live and owned by this test; the boxes are local.
+        unsafe {
+            for other in [
+                boxed(kind::INT, 0, 1),
+                boxed(kind::FLOAT, 0, 1.0f64.to_bits()),
+                boxed(kind::BOOL, 0, 1),
+                boxed(kind::NONE, 0, 0),
+                boxed(kind::FUNCTION, 0, 0),
+                boxed(kind::NATIVE_FUNCTION, 0, 0),
+                boxed(kind::REF, 0, 0),
+                boxed(6, 0, 0),
+                boxed(200, 0, 0),
+            ] {
+                for (a, b) in [(&other, &text), (&text, &other)] {
+                    let order = azro_str_cmp(&mut *ctx, a, b);
+                    assert_eq!(order, 0, "the box of kind {}", other.kind());
+                    assert_eq!(ctx.pending_error, err::TYPE);
+                    assert_eq!(err::TYPE, 8);
+                    assert!(
+                        ctx.text
+                            .starts_with("type error: azro_str_cmp compares two strings"),
+                        "{}",
+                        ctx.text
+                    );
+                    assert!(ctx.text.contains(&format!("kind {}", other.kind())));
+                }
+            }
+            // The all-zero box and a missing box: an internal error.
+            let invalid = boxed(kind::INVALID, 0, 0);
+            assert_eq!(azro_str_cmp(&mut *ctx, &invalid, &text), 0);
+            assert_eq!(ctx.pending_error, err::INTERNAL);
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_str_cmp received an invalid box of kind 0"
+            );
+            assert_eq!(azro_str_cmp(&mut *ctx, &text, std::ptr::null()), 0);
+            assert_eq!(ctx.pending_error, err::INTERNAL);
+            assert_eq!(ctx.text, "internal error: azro_str_cmp received no box");
+            // A valid comparison after a refusal leaves the pending code in
+            // place: the service writes no error on success (6.1).
+            assert_eq!(azro_str_cmp(&mut *ctx, &text, &text), 0);
+            assert_eq!(ctx.pending_error, err::INTERNAL);
         }
     }
 }

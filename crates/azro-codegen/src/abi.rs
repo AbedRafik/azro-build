@@ -55,6 +55,18 @@ pub const R19_RELEASE_HANDLE: &str = "azro_rt_release_handle";
 pub const R18_DECLARE: &str = "declare i32 @azro_str_concat(ptr, ptr, ptr, ptr)";
 /// The LLVM declaration of R19, as the lowering emits it (6.2).
 pub const R19_DECLARE: &str = "declare i32 @azro_rt_release_handle(ptr, i64)";
+/// R22, the comparison of two string boxes (AZ-0140): `int64_t
+/// azro_str_cmp(azro_thread_t* ctx, const azro_value_t* a, const
+/// azro_value_t* b)`. Each operand is a box of kind `AZVK_STR_STATIC` (its
+/// borrowed pair) or of kind `AZVK_STR` (a handle), passed by address as R18
+/// receives its operands; the service returns the order of the bytes of the
+/// two strings, `-1`, 0 or 1, with the contract of R17: no status, no
+/// allocation and no collection, a managed string read through its handle
+/// at the call. The lowering calls it where at least one operand is a built
+/// string, and compares no byte and no length itself (M7).
+pub const R22_STR_CMP: &str = "azro_str_cmp";
+/// The LLVM declaration of R22, as the lowering emits it (6.2).
+pub const R22_DECLARE: &str = "declare i64 @azro_str_cmp(ptr, ptr, ptr)";
 /// R20, the allocation of an explicit block (AZ-0145, slice 1):
 /// `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
 /// int64_t size, int64_t align, int32_t allocator)`. It allocates `size`
@@ -121,8 +133,9 @@ pub const SLICE_SUBSET: &str = "int and bool constants and bindings, a float con
      IEEE semantics (nan differs from everything, itself included), the conversion float(x) of \
      an int or of a string literal, \
      the augmented assignments += -= *= /= %= on numbers, \
-     int, bool and str comparisons (two str values by the lexicographic order of their UTF-8 \
-     bytes, a prefix less than its extension, through the comparison of two static strings), \
+     int, bool and str comparisons (two str values by the lexicographic order of their \
+     UTF-8 bytes, a prefix less than its extension, through the comparison of two static strings, \
+     and a built string with a static or a built one through the comparison of two string boxes), \
      the concatenation of two strings with + and += (each operand a static string or a managed \
      one; the result is a managed string behind a handle, it prints through print, is released \
      on every exit of the function and does not cross a function boundary), \
@@ -439,6 +452,9 @@ mod tests {
             "declare i32 @azro_str_concat(ptr, ptr, ptr, ptr)"
         );
         assert_eq!(R19_DECLARE, "declare i32 @azro_rt_release_handle(ptr, i64)");
+        // The comparison of two string boxes (AZ-0140): R22, the next free number.
+        assert_eq!(R22_STR_CMP, "azro_str_cmp");
+        assert_eq!(R22_DECLARE, "declare i64 @azro_str_cmp(ptr, ptr, ptr)");
         // The explicit domain (AZ-0145): R20 and R21, the next two free numbers.
         assert_eq!(R20_MEM_BLOCK_ALLOC, "azro_mem_block_alloc");
         assert_eq!(R21_MEM_BLOCK_RELEASE, "azro_mem_block_release");

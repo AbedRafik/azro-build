@@ -490,3 +490,32 @@ fn a_string_built_at_run_time_otherwise_than_by_concatenation_is_refused_by_name
         );
     }
 }
+
+/// A comparison of a built string is still refused by name: the lowering of
+/// the six rows on two string boxes is written (AZ-0140, R22), but the Typed
+/// IR verifier admits the rows on two `str` alone, so the translation keeps
+/// its refusal until that row admits a box on either operand.
+#[test]
+fn a_comparison_of_a_built_string_is_refused_by_name_until_the_verifier_admits_two_boxes() {
+    for (source, operator) in [
+        ("s = \"a\" + \"b\"\n? s == \"ab\"\n", "=="),
+        ("s = \"a\" + \"b\"\n? \"ab\" != s\n", "!="),
+        ("s = \"a\" + \"b\"\n? s < \"abc\"\n", "<"),
+        ("s = \"a\" + \"b\"\n? s >= s\n", ">="),
+    ] {
+        let diagnostics = program(source).expect_err("refused by name");
+        // The refusal names the first operand it meets: the built string (a
+        // boxed value) or the literal (a `str`).
+        assert!(
+            diagnostics[0]
+                .message
+                .contains(&format!("the operator `{operator}` on ")),
+            "{source:?}: {:?} does not name the operator",
+            diagnostics[0].message
+        );
+        assert_eq!(diagnostics[0].line, 2, "{source:?}");
+    }
+    // Two static strings compare as before.
+    let module = program("? \"ab\" == \"abc\"\n").expect("two static strings compare");
+    azro_ir::verify::verify_module(&module).expect("the module passes the verifier");
+}

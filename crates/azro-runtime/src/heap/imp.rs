@@ -125,6 +125,34 @@ pub fn with_string_handle<R>(
     Ok(read(bytes))
 }
 
+/// Reads the bytes of the two managed strings the handles `a` and `b` name
+/// (the `payload` of two boxes of kind `AZVK_STR`) together, for the call
+/// only (M2): what R22 compares. Nothing here collects, so both slices hold
+/// at once, each read through its own slot (M1): a pause that moved either
+/// object before the call changed the slot, never the handle. A handle that
+/// names no live slot, or the slot of an object of another kind, is an
+/// internal error of the runtime.
+pub fn with_two_string_handles<R>(
+    ctx: &mut AzroThread,
+    a: u64,
+    b: u64,
+    read: impl FnOnce(&[u8], &[u8]) -> R,
+) -> Result<R, HeapError> {
+    let a = string_reference(ctx.roots(), RootHandle::from_bits(a))
+        .map_err(|error| fail(ctx, error))?;
+    let b = string_reference(ctx.roots(), RootHandle::from_bits(b))
+        .map_err(|error| fail(ctx, error))?;
+    let a_bytes = match string_bytes_at(ctx, a) {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(fail(ctx, error)),
+    };
+    let b_bytes = match string_bytes_at(ctx, b) {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(fail(ctx, error)),
+    };
+    Ok(read(a_bytes, b_bytes))
+}
+
 /// Ends the root the handle `handle` names (R19): its slot is removed at the
 /// call, so the object is reachable no longer from it. [`NO_HANDLE`] names no
 /// slot and is accepted: generated code releases a handle slot of its frame
@@ -146,14 +174,17 @@ pub fn release(ctx: &mut AzroThread, handle: u64) -> Result<(), HeapError> {
 
 /// Builds the string `a` followed by `b` on the managed heap and roots it in
 /// a new handle slot of `ctx` (R18): the object is reachable from the call on.
-/// The length of the result is tested against [`STRING_CHAR_LIMIT`] before
-/// anything is allocated (the error 13); an exhausted heap is
-/// [`HeapError::OutOfMemory`], after every collection MMTk could run.
+/// The result is the root and the byte length of the string, which R18 writes
+/// into the box `AZVK_STR` it returns (the length above the kind byte, as the
+/// box `AZVK_STR_STATIC` carries it). The length of the result is tested
+/// against [`STRING_CHAR_LIMIT`] before anything is allocated (the error 13);
+/// an exhausted heap is [`HeapError::OutOfMemory`], after every collection
+/// MMTk could run.
 pub fn concat(
     ctx: &mut AzroThread,
     a: StringOperand<'_>,
     b: StringOperand<'_>,
-) -> Result<Rooted<ManagedString>, HeapError> {
+) -> Result<(Rooted<ManagedString>, usize), HeapError> {
     let lengths = {
         let ctx: &AzroThread = ctx;
         let a_bytes = operand_bytes(ctx, a);
@@ -214,7 +245,7 @@ pub fn concat(
         }
     };
     copied.map_err(|error| fail(ctx, error))?;
-    Ok(result)
+    Ok((result, total))
 }
 
 /// The number of characters of a UTF-8 string: its bytes that do not

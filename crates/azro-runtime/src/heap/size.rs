@@ -8,11 +8,14 @@
 //! A variable that is not set means the default, [`super::DEFAULT_HEAP_BYTES`].
 //!
 //! Three values end the start of the program, with one line that names the
-//! variable and the value: one that is not a number of bytes
-//! ([`HeapSizeError::Malformed`]), one that counts more bytes than the address
-//! space of the target can hold ([`HeapSizeError::BeyondAddressSpace`]) and
-//! one below [`MIN_HEAP_BYTES`], the smallest heap the collector serves
-//! ([`HeapSizeError::BelowMinimum`]).
+//! variable and the value and the status 16: one that is not a number of
+//! bytes ([`HeapSizeError::Malformed`]), one that counts more bytes than the
+//! address space of the target can hold ([`HeapSizeError::BeyondAddressSpace`])
+//! and one below [`MIN_HEAP_BYTES`], the smallest heap the collector serves
+//! ([`HeapSizeError::BelowMinimum`]). Each is the code 16
+//! `AZ_ERR_CONFIG` ([`err::CONFIG`]; decision (116) of the Director), an
+//! error of the configuration of the program: R1 leaves no thread state to
+//! carry it, so the status of the process is the code.
 
 use super::MIN_HEAP_BYTES;
 use crate::err;
@@ -37,17 +40,16 @@ pub enum HeapSizeError {
 }
 
 impl HeapSizeError {
-    /// The `AZ_ERR_*` code of the error: code 14, `AZ_ERR_UNSUPPORTED`, until
-    /// a code of the errors of the start exists (the decision belongs to the
-    /// Director; the code classifies the text, since R1 leaves no thread
-    /// state to carry it).
+    /// The `AZ_ERR_*` code of the error: code 16, `AZ_ERR_CONFIG`, the code
+    /// of an error of the start that comes from the environment (it replaced
+    /// the interim code 14, decision (116)).
     #[must_use]
     pub fn code(&self) -> i32 {
-        err::UNSUPPORTED
+        err::CONFIG
     }
 
-    /// The detail of the error. R1 writes it after the variable and its
-    /// value: `unsupported heap size: AZRO_HEAP_BYTES=<value>: <detail>`.
+    /// The detail of the error, after the variable and its value: R1 writes
+    /// `error: configuration error: AZRO_HEAP_BYTES=<value>: <detail>`.
     #[must_use]
     pub fn text(&self) -> String {
         match self {
@@ -103,10 +105,12 @@ pub fn parse_heap_bytes(value: &str) -> Result<usize, HeapSizeError> {
 mod tests {
     use super::*;
 
+    /// The three refusals of the value carry the code 16 of the configuration
+    /// (decision (116)), the one that replaced the interim code 14.
     #[test]
-    fn the_variable_is_azro_heap_bytes_and_its_errors_are_the_code_14() {
+    fn the_variable_is_azro_heap_bytes_and_its_errors_are_the_code_16() {
         assert_eq!(HEAP_BYTES_ENV, "AZRO_HEAP_BYTES");
-        assert_eq!(err::UNSUPPORTED, 14);
+        assert_eq!(err::CONFIG, 16);
         for error in [
             HeapSizeError::Malformed,
             HeapSizeError::BeyondAddressSpace,
@@ -114,7 +118,7 @@ mod tests {
                 requested: MIN_HEAP_BYTES - 1,
             },
         ] {
-            assert_eq!(error.code(), err::UNSUPPORTED);
+            assert_eq!(error.code(), err::CONFIG);
         }
     }
 

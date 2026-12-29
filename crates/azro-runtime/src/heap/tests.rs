@@ -62,8 +62,9 @@ fn child_command(name: &str, path: &str, env: &[(&str, &str)]) -> Command {
 }
 
 /// The start of R1 under `env`, in a process of its own: the child calls R1
-/// and must not return from it. The process ends with status 1 and one line
-/// on stderr, `error: azro runtime: <expected>`.
+/// and must not return from it. The process ends with status 16, the code
+/// `AZ_ERR_CONFIG` of the error of the configuration (decision (116)), and
+/// one line on stderr, `error: configuration error: <detail>`.
 fn r1_refuses(name: &str, env: &[(&str, &str)], expected: &str) {
     if std::env::var(SCENARIO).ok().as_deref() == Some(name) {
         // SAFETY: R1 is called as a program calls it: once, before any other
@@ -78,11 +79,11 @@ fn r1_refuses(name: &str, env: &[(&str, &str)], expected: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         output.status.code(),
-        Some(1),
-        "the start fails with status 1\n{stderr}"
+        Some(16),
+        "the start fails with status 16, the code of the configuration error\n{stderr}"
     );
     assert!(
-        stderr.contains(&format!("error: azro runtime: {expected}")),
+        stderr.contains(&format!("error: configuration error: {expected}")),
         "the diagnostic of R1 is missing\n{stderr}"
     );
     assert_eq!(stderr.lines().count(), 1, "R1 writes one line\n{stderr}");
@@ -96,8 +97,8 @@ fn a_heap_size_that_is_not_a_number_of_bytes_ends_the_start() {
     r1_refuses(
         "a_heap_size_that_is_not_a_number_of_bytes_ends_the_start",
         &[(super::HEAP_BYTES_ENV, "abc")],
-        "unsupported heap size: AZRO_HEAP_BYTES=abc: not a number of bytes: expected an \
-         integer, or an integer followed by k, m or g (each a power of two)",
+        "AZRO_HEAP_BYTES=abc: not a number of bytes: expected an integer, or \
+         an integer followed by k, m or g (each a power of two)",
     );
 }
 
@@ -110,8 +111,8 @@ fn a_heap_size_below_the_minimum_ends_the_start() {
         "a_heap_size_below_the_minimum_ends_the_start",
         &[(super::HEAP_BYTES_ENV, &below.to_string())],
         &format!(
-            "unsupported heap size: AZRO_HEAP_BYTES={below}: a heap of {below} bytes is below \
-             the minimum of {} bytes",
+            "AZRO_HEAP_BYTES={below}: a heap of {below} bytes is below the \
+             minimum of {} bytes",
             super::MIN_HEAP_BYTES
         ),
     );
@@ -124,8 +125,8 @@ fn a_heap_size_beyond_the_address_space_ends_the_start() {
     r1_refuses(
         "a_heap_size_beyond_the_address_space_ends_the_start",
         &[(super::HEAP_BYTES_ENV, "18446744073709551616")],
-        "unsupported heap size: AZRO_HEAP_BYTES=18446744073709551616: more bytes than this \
-         target can address",
+        "AZRO_HEAP_BYTES=18446744073709551616: more bytes than this target \
+         can address",
     );
 }
 
@@ -373,11 +374,42 @@ mod scenarios {
         (status, out)
     }
 
-    /// The string a box of kind `AZVK_STR` names, read through its handle.
+    /// The string a box of kind `AZVK_STR` names, read through its handle;
+    /// the box carries its byte length above the kind byte, as R18 writes it
+    /// (3.3: the length in bits 8 to 63 of `meta`, as the box
+    /// `AZVK_STR_STATIC` carries it).
     fn bytes_of_box(ctx: &mut AzroThread, value: &crate::AzroValue) -> Vec<u8> {
-        assert_eq!(value.meta, u64::from(crate::kind::STR));
-        heap::with_string_handle(ctx, value.payload, |bytes| bytes.to_vec())
-            .expect("the handle names a live string")
+        assert_eq!(value.kind(), crate::kind::STR);
+        let bytes = heap::with_string_handle(ctx, value.payload, |bytes| bytes.to_vec())
+            .expect("the handle names a live string");
+        assert_eq!((value.meta >> 8) as usize, bytes.len());
+        bytes
+    }
+
+    /// R22 on two boxes, through the service of the ABI.
+    fn cmp_boxes(ctx: &mut AzroThread, a: &crate::AzroValue, b: &crate::AzroValue) -> i64 {
+        // SAFETY: `ctx` and the boxes are live and owned by the caller.
+        unsafe { crate::azro_str_cmp(ctx, a as *const _, b as *const _) }
+    }
+
+    /// The six predicates of the language on an order: `==`, `!=`, `<`,
+    /// `<=`, `>` and `>=` are the order compared with 0.
+    fn predicates(order: i64) -> [bool; 6] {
+        [
+            order == 0,
+            order != 0,
+            order < 0,
+            order <= 0,
+            order > 0,
+            order >= 0,
+        ]
+    }
+
+    /// A built string: R18 on the two static boxes `left` and `right`.
+    fn built(ctx: &mut AzroThread, left: &[u8], right: &[u8]) -> crate::AzroValue {
+        let (status, out) = concat_boxes(ctx, &static_box(left), &static_box(right));
+        assert_eq!(status, err::OK);
+        out
     }
 
     /// R18 on two static strings: the result is rooted in one new slot, reads
@@ -459,6 +491,183 @@ mod scenarios {
             assert_eq!(ctx.roots().live_slots(), 0);
             assert_eq!(ctx.pending_error, err::OK);
         });
+    }
+
+    // R22, the comparison of two string boxes (AZ-0140).
+
+    /// R22 on two managed strings: two objects of equal content compare
+    /// equal, a box and its copy compare equal, and two different strings
+    /// give the order of their bytes in both directions; the six predicates
+    /// of the order are the comparisons of the interpreter on the two texts;
+    /// the service writes no error and roots nothing.
+    #[test]
+    fn comparison_of_two_managed_strings_reads_both_through_their_handles() {
+        in_child_process(
+            "comparison_of_two_managed_strings_reads_both_through_their_handles",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                let same = built(&mut ctx, b"ab", b"cd");
+                let equal = built(&mut ctx, b"a", b"bcd");
+                assert_ne!(same.payload, equal.payload, "two objects");
+                assert_eq!(cmp_boxes(&mut ctx, &same, &equal), 0);
+                assert_eq!(cmp_boxes(&mut ctx, &equal, &same), 0);
+                // A box and its copy: one handle, one object.
+                let copy = same;
+                assert_eq!(cmp_boxes(&mut ctx, &same, &copy), 0);
+                // The six orders, on pairs whose order is -1, 0 and 1.
+                for (left, right) in [
+                    (&b"ab"[..], &b"abc"[..]),
+                    (&b"abc"[..], &b"ab"[..]),
+                    (&b"b"[..], &b"a"[..]),
+                    (&b""[..], &b"a"[..]),
+                    (&b""[..], &b""[..]),
+                    (&b"\xC3\xA9"[..], &b"z"[..]),
+                    (&b"ab\0"[..], &b"ab"[..]),
+                ] {
+                    let a = built(&mut ctx, left, b"");
+                    let b = built(&mut ctx, right, b"");
+                    let order = cmp_boxes(&mut ctx, &a, &b);
+                    let expected = match left.cmp(right) {
+                        std::cmp::Ordering::Less => -1,
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 1,
+                    };
+                    assert_eq!(order, expected, "{left:?} and {right:?}");
+                    assert_eq!(
+                        cmp_boxes(&mut ctx, &b, &a),
+                        -expected,
+                        "the order is antisymmetric"
+                    );
+                    let truth = [
+                        left == right,
+                        left != right,
+                        left < right,
+                        left <= right,
+                        left > right,
+                        left >= right,
+                    ];
+                    assert_eq!(predicates(order), truth, "{left:?} and {right:?}");
+                }
+                assert_eq!(ctx.pending_error, err::OK);
+            },
+        );
+    }
+
+    /// R22 on a built and a static string, in both positions: the managed
+    /// operand is read through its handle and the static one from its box;
+    /// the empty string compares as the empty string, built or static.
+    #[test]
+    fn comparison_of_a_built_and_a_static_string_reads_both() {
+        in_child_process(
+            "comparison_of_a_built_and_a_static_string_reads_both",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                let built_abc = built(&mut ctx, b"a", b"bc");
+                assert_eq!(cmp_boxes(&mut ctx, &built_abc, &static_box(b"abd")), -1);
+                assert_eq!(cmp_boxes(&mut ctx, &static_box(b"abd"), &built_abc), 1);
+                assert_eq!(cmp_boxes(&mut ctx, &built_abc, &static_box(b"abc")), 0);
+                assert_eq!(cmp_boxes(&mut ctx, &static_box(b"abc"), &built_abc), 0);
+                assert_eq!(cmp_boxes(&mut ctx, &built_abc, &static_box(b"ab")), 1);
+                // The empty string: built from two empty statics.
+                let empty = built(&mut ctx, b"", b"");
+                assert_eq!(cmp_boxes(&mut ctx, &empty, &static_box(b"")), 0);
+                assert_eq!(cmp_boxes(&mut ctx, &static_box(b""), &empty), 0);
+                assert_eq!(cmp_boxes(&mut ctx, &empty, &static_box(b"a")), -1);
+                assert_eq!(cmp_boxes(&mut ctx, &static_box(b"a"), &empty), 1);
+                assert_eq!(cmp_boxes(&mut ctx, &empty, &built_abc), -1);
+                assert_eq!(ctx.pending_error, err::OK);
+            },
+        );
+    }
+
+    /// A moving collection between the building and the comparison: the
+    /// objects move, the handles do not, and R22 reads the strings through
+    /// the handles at the call, so the order is the one before the pause.
+    #[test]
+    fn comparison_of_managed_strings_survives_a_moving_collection() {
+        in_child_process(
+            "comparison_of_managed_strings_survives_a_moving_collection",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                let less = built(&mut ctx, b"ab", b"");
+                let greater = built(&mut ctx, b"ab", b"c");
+                let before = [
+                    cmp_boxes(&mut ctx, &less, &greater),
+                    cmp_boxes(&mut ctx, &greater, &less),
+                    cmp_boxes(&mut ctx, &less, &less),
+                ];
+                assert_eq!(before, [-1, 1, 0]);
+                let address = |ctx: &AzroThread, value: &crate::AzroValue| {
+                    ctx.roots().load(RootHandle::from_bits(value.payload))
+                };
+                let old_less = address(&ctx, &less);
+                let old_greater = address(&ctx, &greater);
+                assert!(heap::collect(&mut ctx).expect("the collection runs"));
+                assert_ne!(address(&ctx, &less), old_less, "the object moved");
+                assert_ne!(address(&ctx, &greater), old_greater);
+                // A copy of a box made before the pause names the same slot.
+                let copy = less;
+                assert_eq!(cmp_boxes(&mut ctx, &less, &greater), before[0]);
+                assert_eq!(cmp_boxes(&mut ctx, &greater, &less), before[1]);
+                assert_eq!(cmp_boxes(&mut ctx, &copy, &less), 0);
+                assert_eq!(cmp_boxes(&mut ctx, &less, &static_box(b"ab")), 0);
+                assert_eq!(cmp_boxes(&mut ctx, &greater, &static_box(b"ab")), 1);
+                assert_eq!(ctx.pending_error, err::OK);
+            },
+        );
+    }
+
+    /// R22 refuses what generated code never passes: a handle that names no
+    /// live slot (the code 7, the order 0), a box of a kind that is not a
+    /// string (the code 8), and a box of kind `AZVK_STR` whose handle names
+    /// an object of another kind (the code 7). The service allocates nothing
+    /// and roots nothing on either path.
+    #[test]
+    fn comparison_refuses_a_released_handle_and_a_box_that_is_not_a_string() {
+        in_child_process(
+            "comparison_refuses_a_released_handle_and_a_box_that_is_not_a_string",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                let string = built(&mut ctx, b"a", b"b");
+                let other = crate::AzroValue {
+                    meta: u64::from(crate::kind::INT),
+                    payload: 1,
+                };
+                assert_eq!(cmp_boxes(&mut ctx, &string, &other), 0);
+                assert_eq!(ctx.pending_error, err::TYPE);
+                assert_eq!(cmp_boxes(&mut ctx, &other, &string), 0);
+                assert_eq!(ctx.pending_error, err::TYPE);
+                assert_eq!(ctx.roots().live_slots(), 1);
+                // A handle to a list container, in a box of kind `AZVK_STR`.
+                let list = heap::new_list(&mut ctx, None).expect("the list");
+                let wrong = crate::AzroValue {
+                    meta: u64::from(crate::kind::STR) | (1 << 8),
+                    payload: list.handle().bits(),
+                };
+                assert_eq!(cmp_boxes(&mut ctx, &string, &wrong), 0);
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+                assert!(ctx.text.ends_with("it cannot read: internal error: the managed heap failed: a handle to a string names another kind"), "{}", ctx.text);
+                assert_eq!(list.remove(&mut ctx), Status::Ok);
+                // The released handle: the slot is gone, the box still names it.
+                // SAFETY: `ctx` is live and owned by this scenario.
+                assert_eq!(
+                    unsafe { crate::azro_rt_release_handle(&mut *ctx, string.payload) },
+                    err::OK
+                );
+                assert_eq!(cmp_boxes(&mut ctx, &string, &static_box(b"ab")), 0);
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+                assert_eq!(cmp_boxes(&mut ctx, &static_box(b"ab"), &string), 0);
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+                assert_eq!(ctx.roots().live_slots(), 0);
+                // The all-zero handle names no slot.
+                let none = crate::AzroValue {
+                    meta: u64::from(crate::kind::STR),
+                    payload: heap::NO_HANDLE,
+                };
+                assert_eq!(cmp_boxes(&mut ctx, &none, &none), 0);
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+            },
+        );
     }
 
     /// A released handle is not live: the object is reclaimed by the next

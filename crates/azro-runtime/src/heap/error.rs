@@ -26,8 +26,9 @@ pub enum HeapError {
     /// The size asked for the heap is below [`super::MIN_HEAP_BYTES`]: the
     /// collector would hang at its first allocation, so the heap refuses the
     /// size before the collector exists. R1 refuses it earlier from the value
-    /// of the environment ([`super::HeapSizeError`]). Code 14,
-    /// `AZ_ERR_UNSUPPORTED`.
+    /// of the environment ([`super::HeapSizeError`]). Code 16,
+    /// `AZ_ERR_CONFIG`: an error of the configuration, whichever entry
+    /// reports it (decision (116)).
     HeapTooSmall {
         /// The size asked for, in bytes.
         requested: usize,
@@ -54,7 +55,8 @@ impl HeapError {
     #[must_use]
     pub fn code(&self) -> i32 {
         match self {
-            Self::UnsupportedTarget | Self::HeapTooSmall { .. } => err::UNSUPPORTED,
+            Self::UnsupportedTarget => err::UNSUPPORTED,
+            Self::HeapTooSmall { .. } => err::CONFIG,
             Self::Unavailable | Self::Runtime(_) => err::INTERNAL,
             Self::OutOfMemory => err::OUT_OF_MEMORY,
             Self::SizeLimit => err::SIZE_LIMIT,
@@ -69,7 +71,7 @@ impl HeapError {
                 "unsupported on this target: the managed heap has no collector here".to_owned()
             }
             Self::HeapTooSmall { requested, minimum } => format!(
-                "unsupported heap size: a heap of {requested} bytes is below the minimum of {minimum} bytes"
+                "configuration error: a heap of {requested} bytes is below the minimum of {minimum} bytes"
             ),
             Self::Unavailable => {
                 "internal error: the managed heap is not available on this thread".to_owned()
@@ -94,6 +96,7 @@ mod tests {
 
         assert_eq!(err::OUT_OF_MEMORY, 15);
         assert_eq!(err::UNSUPPORTED, 14);
+        assert_eq!(err::CONFIG, 16);
         assert_eq!(HeapError::OutOfMemory.code(), err::OUT_OF_MEMORY);
         assert_eq!(HeapError::OutOfMemory.text(), "memory error: out of memory");
         assert_eq!(HeapError::SizeLimit.code(), err::SIZE_LIMIT);
@@ -120,11 +123,13 @@ mod tests {
             requested: 2 * MIN_HEAP_BYTES - 1,
             minimum: 2 * MIN_HEAP_BYTES,
         };
-        assert_eq!(too_small.code(), err::UNSUPPORTED);
+        // A heap below the minimum is an error of the configuration: the
+        // code 16, as the refusal of R1 (decision (116)).
+        assert_eq!(too_small.code(), err::CONFIG);
         assert_eq!(
             too_small.text(),
             format!(
-                "unsupported heap size: a heap of {} bytes is below the minimum of {} bytes",
+                "configuration error: a heap of {} bytes is below the minimum of {} bytes",
                 2 * MIN_HEAP_BYTES - 1,
                 2 * MIN_HEAP_BYTES
             )

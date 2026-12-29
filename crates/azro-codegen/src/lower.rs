@@ -26,6 +26,7 @@
 //! | `ieq .. ige`, `beq bne`, `truthy` | `icmp` |
 //! | `feq fne flt fle fgt fge` | `fcmp oeq une olt ole ogt oge` on `double` |
 //! | `seq sne slt sle sgt sge` | R17 on the (address, byte length) of each `str`, then `icmp` with 0 |
+//! | `seq sne slt sle sgt sge`, a built operand | R22 on the addresses of the two boxes, stored in frame slots (AZ-0140), then `icmp` with 0 |
 //! | `dyn.binop Add` on two string boxes | R18; the status is tested, and the handle of the result goes to a slot every exit releases through R19 |
 //! | `call @f` | `call azro_fn_...`, then `load i32 pending_error` and `icmp ne 0` |
 //! | `print %v` | the box stored to an entry-block slot, then R3, the status tested |
@@ -92,6 +93,19 @@
 //! service never fails and the rows raise nothing: no error edge, no test
 //! after the call, no allocation. A comparison of two literals is not folded
 //! here: it runs like any other, which keeps the lowering one to one.
+//!
+//! A comparison where one operand is a built string (AZ-0140) takes the
+//! other path: generated code compares no byte and no length of a managed
+//! string itself (M7). Both operands go to the service R22, `azro_str_cmp`,
+//! as the boxes R18 admits (a literal boxed to `AZVK_STR_STATIC`, a built
+//! string the box `AZVK_STR` it is), stored in slots of the frame and passed
+//! by address; the service reads a managed string through its handle at the
+//! call and answers with the order of R17, which one `icmp` compares with 0.
+//! No pre-check precedes the call (decision (143)); two static strings keep
+//! the call of R17. The path is taken for a value the plan knows to be
+//! managed ([`abi::string_plan`]); the Typed IR verifier admits the rows on
+//! two `str` alone today, so the translation emits them on two boxes once
+//! that row is widened (AZ-0140).
 //!
 //! The concatenation of two strings (AZ-0099, slice 3): the Typed IR has no
 //! row of its own, so `+` on two strings is `dyn.binop Add` on two boxes
@@ -286,6 +300,9 @@ struct Abi<'ctx> {
     /// R17, the lexicographic comparison of two static strings, returning
     /// the order as an `i64`.
     str_cmp: FunctionValue<'ctx>,
+    /// R22, the comparison of two string boxes by address, a static or a
+    /// managed one each, returning the order as an `i64` (AZ-0140).
+    str_cmp_boxes: FunctionValue<'ctx>,
     /// R18, the concatenation of two string boxes: the box `AZVK_STR` of the
     /// rooted result goes to a caller's slot.
     concat: FunctionValue<'ctx>,
@@ -410,6 +427,17 @@ impl<'ctx> Abi<'ctx> {
             Self::fn_type(&void, &[ptr.into(), i64.into()], Some(i32.into())),
             None,
         );
+        // R22: `int64_t azro_str_cmp(azro_thread_t* ctx, const azro_value_t* a,
+        // const azro_value_t* b)` (AZ-0140).
+        let str_cmp_boxes = module.add_function(
+            abi::R22_STR_CMP,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into()],
+                Some(i64.into()),
+            ),
+            None,
+        );
         let floor = module.add_function(
             abi::LLVM_FLOOR_F64,
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),
@@ -456,6 +484,7 @@ impl<'ctx> Abi<'ctx> {
             rem,
             raise,
             str_cmp,
+            str_cmp_boxes,
             concat,
             release,
             mem_alloc,
@@ -2264,25 +2293,27 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     (BinaryOp::FGe, Val::Float(l), Val::Float(r)) => {
                         self.float_compare(FloatPredicate::OGE, l, r, &name, position)?
                     }
-                    // Slice R1e: the six comparisons on two `str` operands are
-                    // the order R17 returns, compared with 0.
-                    (BinaryOp::SEq, l, r) => {
-                        self.string_compare(IntPredicate::EQ, l, r, &name, position)?
+                    // Slice R1e, and AZ-0140 for a built string: the six
+                    // comparisons on two `str` operands are the order R17
+                    // (two static strings) or R22 (a built operand) returns,
+                    // compared with 0.
+                    (BinaryOp::SEq, _, _) => {
+                        self.string_compare(IntPredicate::EQ, lhs, rhs, &name, position)?
                     }
-                    (BinaryOp::SNe, l, r) => {
-                        self.string_compare(IntPredicate::NE, l, r, &name, position)?
+                    (BinaryOp::SNe, _, _) => {
+                        self.string_compare(IntPredicate::NE, lhs, rhs, &name, position)?
                     }
-                    (BinaryOp::SLt, l, r) => {
-                        self.string_compare(IntPredicate::SLT, l, r, &name, position)?
+                    (BinaryOp::SLt, _, _) => {
+                        self.string_compare(IntPredicate::SLT, lhs, rhs, &name, position)?
                     }
-                    (BinaryOp::SLe, l, r) => {
-                        self.string_compare(IntPredicate::SLE, l, r, &name, position)?
+                    (BinaryOp::SLe, _, _) => {
+                        self.string_compare(IntPredicate::SLE, lhs, rhs, &name, position)?
                     }
-                    (BinaryOp::SGt, l, r) => {
-                        self.string_compare(IntPredicate::SGT, l, r, &name, position)?
+                    (BinaryOp::SGt, _, _) => {
+                        self.string_compare(IntPredicate::SGT, lhs, rhs, &name, position)?
                     }
-                    (BinaryOp::SGe, l, r) => {
-                        self.string_compare(IntPredicate::SGE, l, r, &name, position)?
+                    (BinaryOp::SGe, _, _) => {
+                        self.string_compare(IntPredicate::SGE, lhs, rhs, &name, position)?
                     }
                     // `ipow` to an int (V10: a constant exponent of at least
                     // 0): the wrapping power by squaring. The written type
@@ -2737,16 +2768,47 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// values (a prefix is less than its extension); the operation is that
     /// order compared with 0. The service never fails and the rows raise
     /// nothing: no error edge and no test after the call.
+    ///
+    /// Where at least one operand is a built string (AZ-0140: a value of
+    /// [`abi::StringPlan::managed`], the box `AZVK_STR` of a concatenation or
+    /// a block parameter it reaches), the lowering compares no byte and no
+    /// length itself (M7): the two boxes, each a literal taking its box
+    /// `AZVK_STR_STATIC`, go to slots of the frame and R22, `azro_str_cmp`,
+    /// receives their addresses, as R18 receives its operands. The service
+    /// reads a managed string through its handle at the call, so a pause that
+    /// moved the objects before it changes nothing, and answers with the
+    /// order of R17; the operation is again that order compared with 0, one
+    /// `icmp`. No pre-check precedes the call (decision (143) of the
+    /// Director). The case of two static strings is exactly the call of R17
+    /// it was: R22 complements R17, it does not replace it.
     fn string_compare(
         &mut self,
         predicate: IntPredicate,
-        lhs: Val<'ctx>,
-        rhs: Val<'ctx>,
+        lhs: &ValueId,
+        rhs: &ValueId,
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let (left, left_len) = self.str_parts(lhs, position)?;
-        let (right, right_len) = self.str_parts(rhs, position)?;
+        let built =
+            self.plan.managed.contains(lhs.as_str()) || self.plan.managed.contains(rhs.as_str());
+        let order = if built {
+            self.boxes_order(lhs, rhs, position)?
+        } else {
+            self.pairs_order(lhs, rhs, position)?
+        };
+        self.compare(predicate, order, self.abi.i64.const_zero(), name, position)
+    }
+
+    /// The order of two static strings through R17: each operand as its
+    /// borrowed pair of address and byte length.
+    fn pairs_order(
+        &mut self,
+        lhs: &ValueId,
+        rhs: &ValueId,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        let (left, left_len) = self.str_parts(self.value(lhs)?, position)?;
+        let (right, right_len) = self.str_parts(self.value(rhs)?, position)?;
         let call = self
             .builder
             .build_call(
@@ -2761,15 +2823,45 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 "",
             )
             .map_err(|error| self.llvm(position, error))?;
-        let order = match call.try_as_basic_value() {
-            ValueKind::Basic(BasicValueEnum::IntValue(order)) => order,
-            _ => {
-                return Err(
-                    self.internal(position, "azro_str_cmp_static did not return its i64 order")
-                );
-            }
-        };
-        self.compare(predicate, order, self.abi.i64.const_zero(), name, position)
+        match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(order)) => Ok(order),
+            _ => Err(self.internal(position, "azro_str_cmp_static did not return its i64 order")),
+        }
+    }
+
+    /// The order of two string boxes through R22 (AZ-0140): each operand as
+    /// the box R18 admits (a literal boxed, a value that is a box already),
+    /// stored to a slot of the entry block so that its address can be passed
+    /// (4.3); the service answers with the order of the bytes, reading a
+    /// managed operand through its handle.
+    fn boxes_order(
+        &mut self,
+        lhs: &ValueId,
+        rhs: &ValueId,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        let left = self.string_box(lhs, position)?;
+        let right = self.string_box(rhs, position)?;
+        let left_slot = self.entry_alloca(self.abi.value, "cmp.a.")?;
+        let right_slot = self.entry_alloca(self.abi.value, "cmp.b.")?;
+        self.builder
+            .build_store(left_slot, left)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder
+            .build_store(right_slot, right)
+            .map_err(|error| self.llvm(position, error))?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.str_cmp_boxes,
+                &[self.ctx().into(), left_slot.into(), right_slot.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(order)) => Ok(order),
+            _ => Err(self.internal(position, "azro_str_cmp did not return its i64 order")),
+        }
     }
 
     /// The borrowed pair of a `str` operand (ABI 3.2): the address of its

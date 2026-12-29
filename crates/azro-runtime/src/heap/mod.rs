@@ -4,9 +4,11 @@
 //! The runtime allocates two kinds of managed object (a string and a list
 //! container), roots them through handles, and the collector LXR reclaims
 //! them. Generated code reaches the string through the ABI services R18 (the
-//! concatenation), R19 (the release of a handle) and R3 (the print), which
-//! live in [`crate`] and call [`concat`], [`release`] and [`with_string_handle`]
-//! here: it never reads the bytes of a managed string itself (M7).
+//! concatenation), R19 (the release of a handle), R3 (the print) and R22 (the
+//! comparison of two string boxes), which live in [`crate`] and call
+//! [`concat`], [`release`], [`with_string_handle`] and
+//! [`with_two_string_handles`] here: it never reads the bytes of a managed
+//! string itself (M7).
 //!
 //! The contracts:
 //!
@@ -56,12 +58,12 @@ pub use error::HeapError;
 #[cfg(not(all(unix, feature = "managed-heap")))]
 pub use fallback::{
     bind, collect, concat, initialize, is_live, load_slot, new_list, new_string, release, shutdown,
-    store_slot, unbind, with_string_bytes, with_string_handle,
+    store_slot, unbind, with_string_bytes, with_string_handle, with_two_string_handles,
 };
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use imp::{
     bind, collect, concat, initialize, is_live, load_slot, new_list, new_string, release, shutdown,
-    store_slot, unbind, with_string_bytes, with_string_handle,
+    store_slot, unbind, with_string_bytes, with_string_handle, with_two_string_handles,
 };
 pub use size::{HEAP_BYTES_ENV, HeapSizeError, parse_heap_bytes};
 
