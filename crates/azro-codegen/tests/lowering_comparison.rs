@@ -339,33 +339,37 @@ fn two_literals_compare_inline_through_memcmp() {
     );
     // The pair of VERIFY-31 (Q5): the left literal longer than the right one,
     // so that a mutant passing the left length as the third argument fails:
-    // `memcmp` receives the shorter length, the one of the right literal.
-    let mut f = FnBuilder::new("module", &[], Type::None);
-    let abc = f.cstr("abc");
-    let ab = f.cstr("ab");
-    six_comparisons(&mut f, &abc, &ab);
-    f.ret(None);
-    let ir = module("cmp_static_literals_pair", vec![f.finish()]);
-    let options = options("cmp_static_literals_pair", Optimization::None);
-    let compiled = compile_slice(&ir, &options).expect("the module lowers");
-    let text = &compiled.ir_before;
-    assert_eq!(
-        count_text(
-            text,
-            "call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 2)"
-        ),
-        6,
-        "`memcmp` on the shorter length, the one of the right literal:\n{text}"
-    );
-    assert_eq!(
-        count_text(
-            text,
-            "call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 3)"
-        ),
-        0,
-        "no comparison reads past the right literal:\n{text}"
-    );
-    let _ = std::fs::remove_dir_all(&options.out_dir);
+    // `memcmp` receives the shorter length, the one of the right literal. In
+    // its own block, so that `text` and `options` below stay those of the
+    // first pair; the binding is named apart from the helper `options`.
+    {
+        let mut f = FnBuilder::new("module", &[], Type::None);
+        let abc = f.cstr("abc");
+        let ab = f.cstr("ab");
+        six_comparisons(&mut f, &abc, &ab);
+        f.ret(None);
+        let ir = module("cmp_static_literals_pair", vec![f.finish()]);
+        let pair_options = options("cmp_static_literals_pair", Optimization::None);
+        let compiled = compile_slice(&ir, &pair_options).expect("the module lowers");
+        let text = &compiled.ir_before;
+        assert_eq!(
+            count_text(
+                text,
+                "call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 2)"
+            ),
+            6,
+            "`memcmp` on the shorter length, the one of the right literal:\n{text}"
+        );
+        assert_eq!(
+            count_text(
+                text,
+                "call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 3)"
+            ),
+            0,
+            "no comparison reads past the right literal:\n{text}"
+        );
+        let _ = std::fs::remove_dir_all(&pair_options.out_dir);
+    }
     println!(
         "two literals compared inline, before the pipeline:\n{}",
         function(text, "azro_program_main")
@@ -655,5 +659,10 @@ fn a_built_string_across_a_block_edge_compiles_from_source_and_runs_natively() {
         .unwrap_or_else(|error| panic!("the link failed: {error:?}"));
     let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
     assert_runs(&output, "true\nfalse\ntrue\ntrue\ntrue\nfalse\ntrue\n");
+    // Printed for the record: the CI runs the feature tests with `--nocapture`.
+    println!(
+        "the program across a block edge printed:\n{}",
+        stdout_of(&output)
+    );
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
