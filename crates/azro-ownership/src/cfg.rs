@@ -16,6 +16,14 @@ pub struct Point {
     pub index: usize,
 }
 
+impl Point {
+    /// The point of the statement of index `index` of `block`, or of its
+    /// terminator when `index` is the number of its statements.
+    pub fn new(block: BlockId, index: usize) -> Self {
+        Self { block, index }
+    }
+}
+
 impl fmt::Display for Point {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "bb{}@{}", self.block.0, self.index)

@@ -47,10 +47,11 @@ pub mod moves;
 pub use analysis::{Analysis, analyze};
 pub use borrows::{Loan, LoanId, LoansAtPoint};
 pub use builder::BodyBuilder;
-pub use cfg::{ALL_EXITS, ExitKind};
-pub use cleanup::{Cleanup, CleanupAction, DropFlag, ReleaseMode};
+pub use cfg::{ALL_EXITS, ExitKind, Point};
+pub use cleanup::{Cleanup, CleanupAction, DropFlag, ImplicitRelease, LastUseRelease, ReleaseMode};
 pub use diagnostics::{Diagnostic, DiagnosticKind, Label};
 pub use facts::{
     Argument, Block, BlockId, Body, BorrowKind, Local, LocalId, LocalKind, Operand, Place,
-    Position, Projection, Scope, ScopeId, Statement, StatementKind, Terminator, TerminatorKind,
+    Position, Projection, ReleaseEffect, Scope, ScopeId, Statement, StatementKind, Terminator,
+    TerminatorKind,
 };

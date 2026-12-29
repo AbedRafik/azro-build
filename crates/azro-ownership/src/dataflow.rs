@@ -1,4 +1,4 @@
-//! Bit sets, the two fixpoint engines and the four dataflow problems of the
+//! Bit sets, the two fixpoint engines and the five dataflow problems of the
 //! ownership analysis.
 //!
 //! Three problems run forward on the move paths: the places that may be
@@ -7,14 +7,23 @@
 //! (`MaybeInitialized`). A place is definitely initialized when it is not in
 //! `MaybeUninit`; it needs a drop flag when it is in both `MaybeUninit` and
 //! `MaybeInitialized`; it is never released when it is not in
-//! `MaybeInitialized`. One problem runs backward on the locals: the liveness
-//! that ends the loans after the last use of their reference.
+//! `MaybeInitialized`. Two problems run backward on the locals: the liveness
+//! that ends the loans after the last use of their reference, and the
+//! liveness of the owners through the loans that places the release of an
+//! owner of pure memory at its last use (decision D-AZ-0142-1).
+//!
+//! The analysis runs the two initialization problems twice: once without the
+//! last-use sites (pass 1: the checks on moves and the sites themselves read
+//! these tables), once with every site as a move out of its leaf (pass 2: the
+//! cleanup of the exits reads these tables, so that an exit releases nothing
+//! a site released).
 
 use crate::access::{definition, moves_on_read, statement_accesses, terminator_accesses};
+use crate::borrows::BorrowAnalysis;
 use crate::cfg::{Cfg, Edge, EdgeKind, Point};
 use crate::facts::{Argument, Body, LocalId, Operand, Place, StatementKind, TerminatorKind};
 use crate::move_paths::{MovePathId, MovePaths};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// A set of indices stored as machine words.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,17 +199,46 @@ fn forget_paths(paths: &MovePaths, locals: &[LocalId], state: &mut BitSet) {
     }
 }
 
+/// The leaves the last-use sites release after each statement, by the point
+/// of that statement: the second pass of the initialization problems treats
+/// each as a move out at the end of the statement, so that the state entering
+/// the next point, and every edge that leaves it, carries the release.
+pub type ReleasedAfter = HashMap<Point, Vec<MovePathId>>;
+
 /// The places that may be uninitialized: a place is in the set when some
 /// path to the point reaches it without initializing the place, or after a
-/// move or a release of it.
+/// move, a release or a last-use release of it.
 pub struct MaybeUninit<'a> {
     body: &'a Body,
     paths: &'a MovePaths,
+    /// The leaves the last-use sites move out after each statement; `None`
+    /// in the first pass, which precedes the sites (rule R4).
+    released_after: Option<&'a ReleasedAfter>,
 }
 
 impl<'a> MaybeUninit<'a> {
+    /// The problem of the first pass, without the last-use sites.
     pub fn new(body: &'a Body, paths: &'a MovePaths) -> Self {
-        Self { body, paths }
+        Self {
+            body,
+            paths,
+            released_after: None,
+        }
+    }
+
+    /// The problem of the second pass: the sites move their leaf out at
+    /// their point, whatever their mode, since after a site the owner holds
+    /// nothing on every path: released, or never allocated (rule R4).
+    pub fn with_last_use_releases(
+        body: &'a Body,
+        paths: &'a MovePaths,
+        released_after: &'a ReleasedAfter,
+    ) -> Self {
+        Self {
+            body,
+            paths,
+            released_after: Some(released_after),
+        }
     }
 }
 
@@ -218,16 +256,37 @@ impl<'a> EverInitialized<'a> {
     }
 }
 
-/// The places that may hold a value: initialized on some path and not moved
-/// nor released since.
+/// The places that may hold a value: initialized on some path and not moved,
+/// released nor released at its last use since.
 pub struct MaybeInitialized<'a> {
     body: &'a Body,
     paths: &'a MovePaths,
+    /// The leaves the last-use sites move out at the entry of each point;
+    /// `None` in the first pass (rule R4).
+    released_after: Option<&'a ReleasedAfter>,
 }
 
 impl<'a> MaybeInitialized<'a> {
+    /// The problem of the first pass, without the last-use sites.
     pub fn new(body: &'a Body, paths: &'a MovePaths) -> Self {
-        Self { body, paths }
+        Self {
+            body,
+            paths,
+            released_after: None,
+        }
+    }
+
+    /// The problem of the second pass, with the last-use sites as moves out.
+    pub fn with_last_use_releases(
+        body: &'a Body,
+        paths: &'a MovePaths,
+        released_after: &'a ReleasedAfter,
+    ) -> Self {
+        Self {
+            body,
+            paths,
+            released_after: Some(released_after),
+        }
     }
 }
 
@@ -324,6 +383,12 @@ impl ForwardProblem for MaybeUninit<'_> {
         for place in moves_out(self.body, kind) {
             set_path(self.paths, self.paths.get(&place), state);
         }
+        // The last-use sites after the statement run last (rule R4).
+        if let Some(released) = self.released_after.and_then(|m| m.get(&point)) {
+            for leaf in released {
+                set_path(self.paths, Some(*leaf), state);
+            }
+        }
     }
 
     fn edge(&self, edge: &Edge, state: &mut BitSet) {
@@ -396,6 +461,12 @@ impl ForwardProblem for MaybeInitialized<'_> {
         for place in moves_out(self.body, kind) {
             clear_path(self.paths, self.paths.get(&place), state);
         }
+        // The last-use sites after the statement run last (rule R4).
+        if let Some(released) = self.released_after.and_then(|m| m.get(&point)) {
+            for leaf in released {
+                clear_path(self.paths, Some(*leaf), state);
+            }
+        }
     }
 
     fn edge(&self, edge: &Edge, state: &mut BitSet) {
@@ -435,5 +506,117 @@ impl BackwardProblem for Liveness<'_> {
             }
         }
         state.union_with(&generated);
+    }
+}
+
+/// The owners live at a point through the loans: the liveness of decision
+/// D-AZ-0142-1 (rules D2, D3 and D4 of
+/// `docs/architecture/EXPLICIT_RELEASE_AND_LOANS_REVISION.md`), which places
+/// the release of an owner of pure memory at its last use.
+///
+/// An owner is live-in at a point when it is used there directly (D2: an
+/// access whose place has the owner as its base, other than the write that
+/// defines it as a whole; a write into a part, a borrow, a move, a release
+/// or a call argument are uses), or through a loan (D3: some loan whose
+/// resolved place is based on the owner has a holder live there), or when it
+/// is live-in at a successor (D4). A whole definition of the owner ends the
+/// liveness of its previous value: the definition starts a new value, whose
+/// liveness is its own, and the old value was released at its own last use
+/// or is released by the definition. So an owner is dead at a point exactly
+/// when no use of its current value, direct or through a loan, is reachable
+/// from that point. Only the owners are ever live in this problem.
+///
+/// The soundness of a site placed before a definition (the fixtures F6b and
+/// M1c of the decision) rests on the conflicts of the loans: a definition of
+/// an owner while a loan on it has a live holder is `E-MEM-MOVED-LOAN`, and
+/// a holder live at the definition itself makes the owner live there through
+/// D3, so no site precedes a definition that a live reference would cross.
+pub struct OwnerLiveness<'a> {
+    body: &'a Body,
+    cfg: &'a Cfg,
+    /// The owners each loan may refer to: the bases of its resolved places.
+    loan_owners: Vec<BitSet>,
+    /// The locals that may hold the reference of each loan.
+    holders: &'a [Vec<LocalId>],
+    /// The liveness of the locals at the entry of each point.
+    live: &'a [BitSet],
+}
+
+impl<'a> OwnerLiveness<'a> {
+    /// The problem over the owners of `body`, with the loans of `borrows`
+    /// and the liveness `live` of the locals.
+    pub fn new(
+        body: &'a Body,
+        cfg: &'a Cfg,
+        borrows: &'a BorrowAnalysis,
+        live: &'a [BitSet],
+    ) -> Self {
+        let bits = body.locals.len();
+        let loan_owners = borrows
+            .loans
+            .iter()
+            .map(|loan| {
+                let mut owners = BitSet::new(bits);
+                for place in &loan.resolved {
+                    if body.locals[place.base.0].kind.needs_release() {
+                        owners.set(place.base.0);
+                    }
+                }
+                owners
+            })
+            .collect();
+        Self {
+            body,
+            cfg,
+            loan_owners,
+            holders: &borrows.holders,
+            live,
+        }
+    }
+}
+
+impl BackwardProblem for OwnerLiveness<'_> {
+    fn bits(&self) -> usize {
+        self.body.locals.len()
+    }
+
+    fn statement(&self, point: Point, state: &mut BitSet) {
+        let block = &self.body.blocks[point.block.0];
+        let kind =
+            (point.index < block.statements.len()).then(|| &block.statements[point.index].kind);
+        // A whole definition of an owner ends the liveness of its previous
+        // value; the uses of the point are added afterwards.
+        if let Some(target) = kind.and_then(definition).filter(Place::is_plain_local) {
+            if self.body.locals[target.base.0].kind.needs_release() {
+                state.clear(target.base.0);
+            }
+        }
+        let accesses = match kind {
+            Some(kind) => statement_accesses(kind),
+            None => terminator_accesses(&block.terminator.kind),
+        };
+        // D2: the direct uses, other than the write that defines the owner
+        // as a whole.
+        let defining = kind.and_then(definition);
+        for access in accesses {
+            let base = access.place.base;
+            if !self.body.locals[base.0].kind.needs_release() {
+                continue;
+            }
+            if defining.as_ref() == Some(&access.place) {
+                continue;
+            }
+            state.set(base.0);
+        }
+        // D3: the owners the live holders of a loan may refer to.
+        let index = self.cfg.index_of(point);
+        for (loan, owners) in self.loan_owners.iter().enumerate() {
+            if self.holders[loan]
+                .iter()
+                .any(|holder| self.live[index].contains(holder.0))
+            {
+                state.union_with(owners);
+            }
+        }
     }
 }

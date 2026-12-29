@@ -122,22 +122,6 @@ pub fn check_moves(
                 });
             }
         }
-        let mut state = InitState {
-            point,
-            maybe_uninitialized: Vec::new(),
-            moved: Vec::new(),
-        };
-        for (path_index, path) in paths.paths.iter().enumerate() {
-            if uninit[index].contains(path_index) {
-                let name = place_name(body, &path.place);
-                if ever[index].contains(path_index) {
-                    state.moved.push(name);
-                } else {
-                    state.maybe_uninitialized.push(name);
-                }
-            }
-        }
-        result.init_states.push(state);
 
         // The old value of a place that receives a new value is released first.
         if let Some(target) = kind.and_then(|kind| definition(kind)) {
@@ -298,6 +282,40 @@ pub fn check_moves(
         }
     }
     result
+}
+
+/// The state of initialization at the entry of each reachable point, as the
+/// side table of the analysis publishes it: the places that may be
+/// uninitialized and the places that were initialized and then moved or
+/// released. With the tables of the second pass, a leaf is "moved" after its
+/// last-use site.
+pub fn init_states(
+    body: &Body,
+    cfg: &Cfg,
+    paths: &MovePaths,
+    uninit: &[BitSet],
+    ever: &[BitSet],
+) -> Vec<InitState> {
+    let mut states = Vec::with_capacity(cfg.points.len());
+    for (index, &point) in cfg.points.iter().enumerate() {
+        let mut state = InitState {
+            point,
+            maybe_uninitialized: Vec::new(),
+            moved: Vec::new(),
+        };
+        for (path_index, path) in paths.paths.iter().enumerate() {
+            if uninit[index].contains(path_index) {
+                let name = place_name(body, &path.place);
+                if ever[index].contains(path_index) {
+                    state.moved.push(name);
+                } else {
+                    state.maybe_uninitialized.push(name);
+                }
+            }
+        }
+        states.push(state);
+    }
+    states
 }
 
 /// The move of `path` or of one of its ancestors that reaches the use, the

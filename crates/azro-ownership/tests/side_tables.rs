@@ -101,10 +101,18 @@ fn the_side_tables_describe_the_body() {
     assert_eq!(analysis.conflicts[0].loan, LoanId(0));
     assert_eq!(analysis.conflicts[0].position, position(11));
 
-    // Cleanup: the return releases `e`, `d` under a flag, and the error
-    // block releases `a` and `d` under a flag.
-    assert!(!analysis.cleanup_of(ExitKind::Return).is_empty());
+    // Releases: the owners that reach their last use are released there
+    // (`d` at line 10 under a flag, `e` at line 12), so the return releases
+    // nothing; `a` is moved at line 11 (refused above) and has no site. The
+    // error block releases `a` and `d`, `d` under the flag the site reads.
+    assert!(analysis.cleanup_of(ExitKind::Return).is_empty());
     assert!(!analysis.cleanup_of(ExitKind::ErrorBlock).is_empty());
+    let sites: Vec<(&str, usize)> = analysis
+        .last_use_releases
+        .iter()
+        .map(|site| (site.place.as_str(), site.position.line))
+        .collect();
+    assert_eq!(sites, vec![("d", 10), ("e", 12)]);
     assert!(analysis.drop_flags.iter().any(|flag| flag.place == "d"));
 }
 

@@ -6,9 +6,19 @@
 //! blocks and the scopes of [`Body`]; nothing of the analysis is visible here.
 
 use crate::facts::{
-    Argument, Block, BlockId, Body, Local, LocalId, LocalKind, Operand, Place, Position, Scope,
-    ScopeId, Statement, StatementKind, Terminator, TerminatorKind,
+    Argument, Block, BlockId, Body, Local, LocalId, LocalKind, Operand, Place, Position,
+    ReleaseEffect, Scope, ScopeId, Statement, StatementKind, Terminator, TerminatorKind,
 };
+
+/// The release effect of a local of `kind` declared by the builder: an owner
+/// is an owner of pure memory unless [`BodyBuilder::handle_owner`] says
+/// otherwise.
+fn release_effect_of(kind: LocalKind) -> ReleaseEffect {
+    match kind {
+        LocalKind::Owner => ReleaseEffect::Free,
+        LocalKind::Copy | LocalKind::SharedRef | LocalKind::ExclusiveRef => ReleaseEffect::Exit,
+    }
+}
 
 #[derive(Debug)]
 struct BlockBuilder {
@@ -61,7 +71,10 @@ impl BodyBuilder {
     // ----- locals and places -----
 
     /// Declares a local in the current scope. It is uninitialized until a
-    /// statement initializes it.
+    /// statement initializes it. An owner is an owner of pure memory
+    /// (`own<T, A>` whose element type has no release), the only block the
+    /// builder of the explicit domain admits today; [`Self::handle_owner`]
+    /// declares the other kind.
     pub fn local(&mut self, name: &str, kind: LocalKind, position: Position) -> LocalId {
         let id = LocalId(self.locals.len());
         self.locals.push(Local {
@@ -70,12 +83,30 @@ impl BodyBuilder {
             scope: self.scope,
             position,
             is_parameter: false,
+            release: release_effect_of(kind),
+        });
+        id
+    }
+
+    /// Declares an owner whose release has an effect of its own (a
+    /// `rooted<T>`, a foreign handle, an `arena`, a block whose element type
+    /// has a release): it keeps its release on each exit of its scope.
+    pub fn handle_owner(&mut self, name: &str, position: Position) -> LocalId {
+        let id = LocalId(self.locals.len());
+        self.locals.push(Local {
+            name: name.to_string(),
+            kind: LocalKind::Owner,
+            scope: self.scope,
+            position,
+            is_parameter: false,
+            release: ReleaseEffect::Exit,
         });
         id
     }
 
     /// Declares a parameter of the function: a local of the scope 0 that is
-    /// initialized on entry.
+    /// initialized on entry. An owner parameter is an owner of pure memory,
+    /// as [`Self::local`] declares one.
     pub fn parameter(&mut self, name: &str, kind: LocalKind, position: Position) -> LocalId {
         let id = LocalId(self.locals.len());
         self.locals.push(Local {
@@ -84,6 +115,7 @@ impl BodyBuilder {
             scope: ScopeId(0),
             position,
             is_parameter: true,
+            release: release_effect_of(kind),
         });
         id
     }

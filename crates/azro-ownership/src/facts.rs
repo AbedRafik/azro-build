@@ -51,13 +51,33 @@ pub enum LocalKind {
     /// released (proposal, section 3.2, rule 2).
     Copy,
     /// An owner of an explicitly allocated storage: read as a move, released
-    /// on each exit of its scope while it is initialized.
+    /// exactly once per initialization (decision D-AZ-0142-1,
+    /// `docs/architecture/EXPLICIT_RELEASE_AND_LOANS_REVISION.md`): an owner
+    /// of pure memory ([`ReleaseEffect::Free`]) after its last use on each
+    /// path, or on an exit when it still holds a value there; any other owner
+    /// ([`ReleaseEffect::Exit`]) on each exit of its scope.
     Owner,
     /// A shared reference: read as a copy.
     SharedRef,
     /// An exclusive reference: read as a move, so that only one local holds
     /// it at a time.
     ExclusiveRef,
+}
+
+/// What the release of an owner does (rule R3 of decision D-AZ-0142-1). The
+/// field is read for an owner alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseEffect {
+    /// The release frees the memory of the block and does nothing else: an
+    /// `own<T, A>` whose element type has no release at any depth. Nothing is
+    /// observable before the end of the scope, so the release may move to
+    /// the last use of the owner.
+    Free,
+    /// The release has an effect of its own: a `rooted<T>` frees a slot the
+    /// collector scans, a foreign handle ends a guard, an `arena` runs the
+    /// release functions of its log, a block holds a value that has a
+    /// release. The release stays on each exit of the scope.
+    Exit,
 }
 
 impl LocalKind {
@@ -83,12 +103,15 @@ pub struct Local {
     pub name: String,
     pub kind: LocalKind,
     /// The scope that declares the local; its value is released when that
-    /// scope is left.
+    /// scope is left, unless it was released earlier.
     pub scope: ScopeId,
     /// The position of the declaration.
     pub position: Position,
     /// A parameter is initialized on entry to the function.
     pub is_parameter: bool,
+    /// For an owner, what its release does; [`ReleaseEffect::Exit`] for a
+    /// local of any other kind.
+    pub release: ReleaseEffect,
 }
 
 /// One step of the path from a local to a part of its value.

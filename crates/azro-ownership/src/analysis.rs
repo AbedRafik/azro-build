@@ -2,15 +2,19 @@
 //! function body.
 
 use crate::borrows::{Conflict, Loan, LoansAtPoint, analyze_borrows};
-use crate::cfg::Cfg;
-use crate::cleanup::{Cleanup, DropFlag, analyze_cleanup};
+use crate::cfg::{Cfg, Point};
+use crate::cleanup::{
+    Cleanup, DropFlag, ImplicitRelease, LastUseRelease, analyze_cleanup, last_use_sites,
+};
 use crate::dataflow::{
-    EverInitialized, Liveness, MaybeInitialized, MaybeUninit, backward_fixpoint, forward_fixpoint,
+    EverInitialized, Liveness, MaybeInitialized, MaybeUninit, OwnerLiveness, ReleasedAfter,
+    backward_fixpoint, forward_fixpoint,
 };
 use crate::diagnostics::Diagnostic;
 use crate::facts::Body;
 use crate::move_paths::MovePaths;
-use crate::moves::{InitState, MoveOut, check_moves};
+use crate::moves::{InitState, MoveOut, check_moves, init_states};
+use std::collections::HashMap;
 
 /// The side tables of ownership of a function body and its diagnostics.
 ///
@@ -30,38 +34,87 @@ pub struct Analysis {
     pub loans_in_scope: Vec<LoansAtPoint>,
     /// The conflicts between an access and a loan in scope.
     pub conflicts: Vec<Conflict>,
-    /// The cleanup of each of the four exits.
+    /// The cleanup of each of the four exits: an owner of pure memory is
+    /// listed only when it still holds a value at the exit.
     pub cleanup: Vec<Cleanup>,
-    /// The drop flags of the cleanup.
+    /// The drop flags of the release points.
     pub drop_flags: Vec<DropFlag>,
+    /// The release of an owner of pure memory at its last use (decision
+    /// D-AZ-0142-1), in the order of the points.
+    pub last_use_releases: Vec<LastUseRelease>,
+    /// The assignments that release the old value of their target, with the
+    /// mode of that release.
+    pub implicit_releases: Vec<ImplicitRelease>,
 }
 
-/// Analyses the body: the dataflows, the checks on moves and initialization,
-/// the loans and their conflicts, the cleanup on the four exits and the
-/// escapes.
+/// Analyses the body in two passes (rule R7 of decision D-AZ-0142-1).
+///
+/// The first pass computes the three initialization problems, the liveness
+/// of the locals, the checks on moves and initialization, and the loans. The
+/// liveness of the owners through the loans places the last-use sites of the
+/// owners of pure memory, each with the condition of its release read from
+/// the tables of the first pass, which are exact at a site (D5m). The second
+/// pass recomputes the two initialization problems with every site as a move
+/// out, so that the cleanup of the exits releases nothing a site released and
+/// an assignment releases no old value a site released. Nothing of the second
+/// pass feeds a site: the two passes do not iterate.
 pub fn analyze(body: &Body) -> Analysis {
     let cfg = Cfg::new(body);
     let paths = MovePaths::new(body);
+    // The first pass.
     let uninit = forward_fixpoint(&cfg, &MaybeUninit::new(body, &paths));
     let ever = forward_fixpoint(&cfg, &EverInitialized::new(body, &paths));
     let maybe_init = forward_fixpoint(&cfg, &MaybeInitialized::new(body, &paths));
     let live = backward_fixpoint(&cfg, &Liveness::new(body));
     let moves = check_moves(body, &cfg, &paths, &uninit, &ever, &maybe_init);
     let borrows = analyze_borrows(body, &cfg, &live, &moves.implicit_releases);
-    let cleanup = analyze_cleanup(body, &cfg, &paths, &uninit, &maybe_init, &live, &borrows);
+    // The last-use sites.
+    let owner_live = backward_fixpoint(&cfg, &OwnerLiveness::new(body, &cfg, &borrows, &live));
+    let sites = last_use_sites(body, &cfg, &paths, &owner_live, &uninit, &maybe_init);
+    // Every site releases its leaf after the statement that precedes it.
+    let mut released_after: ReleasedAfter = HashMap::new();
+    for site in &sites {
+        let after = Point {
+            block: site.point.block,
+            index: site.point.index - 1,
+        };
+        released_after.entry(after).or_default().push(site.leaf);
+    }
+    // The second pass.
+    let uninit = forward_fixpoint(
+        &cfg,
+        &MaybeUninit::with_last_use_releases(body, &paths, &released_after),
+    );
+    let maybe_init = forward_fixpoint(
+        &cfg,
+        &MaybeInitialized::with_last_use_releases(body, &paths, &released_after),
+    );
+    let cleanup = analyze_cleanup(
+        body,
+        &cfg,
+        &paths,
+        &uninit,
+        &maybe_init,
+        &live,
+        &borrows,
+        &sites,
+        &moves.implicit_releases,
+    );
     let mut diagnostics = moves.diagnostics;
     diagnostics.extend(borrows.diagnostics);
     diagnostics.extend(cleanup.diagnostics);
     diagnostics.sort_by_key(|diagnostic| (diagnostic.position, diagnostic.kind));
     Analysis {
         diagnostics,
-        init_states: moves.init_states,
+        init_states: init_states(body, &cfg, &paths, &uninit, &ever),
         moves: moves.moves,
         loans: borrows.loans,
         loans_in_scope: borrows.loans_in_scope,
         conflicts: borrows.conflicts,
         cleanup: cleanup.cleanups,
         drop_flags: cleanup.drop_flags,
+        last_use_releases: cleanup.last_use_releases,
+        implicit_releases: cleanup.implicit_releases,
     }
 }
 
