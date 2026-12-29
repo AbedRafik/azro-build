@@ -237,14 +237,29 @@ fn a_last_use_in_the_header_of_a_conditional_is_released_before_the_branch_nativ
     assert_eq!(stdout(&output, "header_exit"), "0\n1\n");
     let g = function_text(&compiled.ir_before, "header_exit", "g");
     // One release on the exit of the arm, one after the last read, and none
-    // in the block of the header: both follow its comparison.
+    // in the block of the header. LLVM prints the blocks in the order of
+    // their creation, so the release of the arm comes first in the text:
+    // the block of the header is read as a block, and each release lies in
+    // a block that returns.
     assert_eq!(g.matches(R21_CALL).count(), 2, "{g}");
     assert_eq!(g.matches(R20_CALL).count(), 1, "{g}");
     let comparison = g.find("icmp ne i64").expect("the comparison of the header");
+    let header_start = g[..comparison].rfind("\n\n").map_or(0, |at| at + 2);
+    let header_end = g[comparison..]
+        .find("\n\n")
+        .map_or(g.len(), |at| comparison + at);
     assert!(
-        !g[..comparison].contains(R21_CALL),
-        "nothing is released before the header is read: {g}"
+        !g[header_start..header_end].contains(R21_CALL),
+        "the block of the header releases nothing: {g}"
     );
+    for (at, _) in g.match_indices(R21_CALL) {
+        let block = &g[at..];
+        let end = block.find("\n\n").unwrap_or(block.len());
+        assert!(
+            block[..end].contains("ret "),
+            "each release lies in a block that returns: {g}"
+        );
+    }
 }
 
 /// The calls of the two services in a function are as many as its forms:
