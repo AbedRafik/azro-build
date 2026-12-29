@@ -5,7 +5,7 @@
 //! reach a collector that does not exist. The one exception is the release of
 //! the handle that names no slot: there is nothing to release, on any target.
 
-use super::{HeapError, ManagedList, ManagedString, NO_HANDLE, StringOperand};
+use super::{Element, HeapError, ManagedList, ManagedString, NO_HANDLE, StringOperand};
 use crate::AzroThread;
 use crate::explicit::rooted::{ManagedRef, Rooted};
 
@@ -80,25 +80,46 @@ pub fn concat(
 }
 
 /// Refuses: there is no collector on this target.
-pub fn new_list(
+pub fn new_list(ctx: &mut AzroThread, _capacity: usize) -> Result<Rooted<ManagedList>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn list_len(ctx: &mut AzroThread, _list: &Rooted<ManagedList>) -> Result<usize, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn list_get(
     ctx: &mut AzroThread,
-    _target: Option<ManagedRef>,
-) -> Result<Rooted<ManagedList>, HeapError> {
+    _list: &Rooted<ManagedList>,
+    _index: usize,
+) -> Result<Element, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn list_set(
+    ctx: &mut AzroThread,
+    _list: &Rooted<ManagedList>,
+    _index: usize,
+    _element: Element,
+) -> Result<(), HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn list_append(
+    ctx: &mut AzroThread,
+    _list: &Rooted<ManagedList>,
+    _element: Element,
+) -> Result<Option<ManagedRef>, HeapError> {
     Err(fail(ctx))
 }
 
 /// Refuses: there is no collector on this target.
 pub fn load_slot(_container: ManagedRef) -> Result<Option<ManagedRef>, HeapError> {
     Err(HeapError::UnsupportedTarget)
-}
-
-/// Refuses: there is no collector on this target.
-pub fn store_slot(
-    ctx: &mut AzroThread,
-    _container: ManagedRef,
-    _target: Option<ManagedRef>,
-) -> Result<(), HeapError> {
-    Err(fail(ctx))
 }
 
 /// Refuses: there is no collector on this target.

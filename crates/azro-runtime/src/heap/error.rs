@@ -3,8 +3,8 @@
 //! An entry of the heap never unwinds: it returns [`HeapError`], after storing
 //! the code and the text of the error in the thread state, as every failing
 //! service of the ABI does (6.1). An exhausted heap is the language error 15
-//! `AZ_ERR_OUT_OF_MEMORY`; a string over the limit of the language is the
-//! error 13 `AZ_ERR_SIZE_LIMIT`; the other failures are the refusals of a
+//! `AZ_ERR_OUT_OF_MEMORY`; a string or a list over the limit of the language
+//! is the error 13 `AZ_ERR_SIZE_LIMIT`; the other failures are the refusals of a
 //! runtime that cannot serve the heap on this target or on this thread.
 
 use azro_diagnostics::RuntimeError;
@@ -40,10 +40,15 @@ pub enum HeapError {
     /// but not the free memory is refused after the collection MMTk ran for
     /// it. Code 15, `AZ_ERR_OUT_OF_MEMORY`.
     OutOfMemory,
-    /// A string the runtime was asked to build is longer than the limit of
-    /// the language, 10,000,000 characters (RUNTIME_ABI.md 3.2, LIM-1): the
-    /// test runs before the allocation. Code 13, `AZ_ERR_SIZE_LIMIT`.
-    SizeLimit,
+    /// A request over a limit of the language, tested before anything is
+    /// allocated: a string longer than 10,000,000 characters (RUNTIME_ABI.md
+    /// 3.2, LIM-1), or a list of more than 1,000,000 elements (the limit of
+    /// the retired interpreter, kept as a guardrail of the heap). Code 13,
+    /// `AZ_ERR_SIZE_LIMIT`.
+    SizeLimit {
+        /// The limit the request passed.
+        limit: usize,
+    },
     /// The collector failed in a way the runtime cannot recover from; the
     /// string says how. Code 7, `AZ_ERR_INTERNAL`.
     Runtime(String),
@@ -59,7 +64,7 @@ impl HeapError {
             Self::HeapTooSmall { .. } => err::CONFIG,
             Self::Unavailable | Self::Runtime(_) => err::INTERNAL,
             Self::OutOfMemory => err::OUT_OF_MEMORY,
-            Self::SizeLimit => err::SIZE_LIMIT,
+            Self::SizeLimit { .. } => err::SIZE_LIMIT,
         }
     }
 
@@ -77,10 +82,9 @@ impl HeapError {
                 "internal error: the managed heap is not available on this thread".to_owned()
             }
             Self::OutOfMemory => "memory error: out of memory".to_owned(),
-            Self::SizeLimit => RuntimeError::SizeLimitExceeded {
-                limit: super::STRING_CHAR_LIMIT,
+            Self::SizeLimit { limit } => {
+                RuntimeError::SizeLimitExceeded { limit: *limit }.to_string()
             }
-            .to_string(),
             Self::Runtime(detail) => format!("internal error: the managed heap failed: {detail}"),
         }
     }
@@ -99,10 +103,30 @@ mod tests {
         assert_eq!(err::CONFIG, 16);
         assert_eq!(HeapError::OutOfMemory.code(), err::OUT_OF_MEMORY);
         assert_eq!(HeapError::OutOfMemory.text(), "memory error: out of memory");
-        assert_eq!(HeapError::SizeLimit.code(), err::SIZE_LIMIT);
+        assert_eq!(
+            HeapError::SizeLimit {
+                limit: super::super::STRING_CHAR_LIMIT
+            }
+            .code(),
+            err::SIZE_LIMIT
+        );
         assert_eq!(err::SIZE_LIMIT, 13);
-        assert_eq!(HeapError::SizeLimit.text(), "size limit exceeded: 10000000");
+        assert_eq!(
+            HeapError::SizeLimit {
+                limit: super::super::STRING_CHAR_LIMIT
+            }
+            .text(),
+            "size limit exceeded: 10000000"
+        );
+        assert_eq!(
+            HeapError::SizeLimit {
+                limit: super::super::COLLECTION_LIMIT
+            }
+            .text(),
+            "size limit exceeded: 1000000"
+        );
         assert_eq!(super::super::STRING_CHAR_LIMIT, 10_000_000);
+        assert_eq!(super::super::COLLECTION_LIMIT, 1_000_000);
         assert_eq!(HeapError::UnsupportedTarget.code(), err::UNSUPPORTED);
         assert_eq!(
             HeapError::UnsupportedTarget.text(),

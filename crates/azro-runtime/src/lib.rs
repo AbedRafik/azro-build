@@ -75,6 +75,18 @@ pub mod kind {
     /// kind is produced; the number is the kind of the list container, an
     /// object of the managed heap ([`heap`]).
     pub const LIST: u8 = 6;
+    /// `AZVK_DICT` (3.3): a rooted handle to a managed dict. No box of this
+    /// kind is produced; the number is reserved for the dict container, an
+    /// object of the managed heap ([`heap`]), whose layout the heap defines.
+    pub const DICT: u8 = 7;
+    /// The kind of the storage object of a list: an internal kind of the
+    /// managed heap ([`heap::object`]), which no box carries. The capacity is
+    /// in the data bits of its header word.
+    pub const LIST_STORAGE: u8 = 24;
+    /// The kind of the storage object of a dict: an internal kind of the
+    /// managed heap ([`heap::object`]), which no box carries. The capacity is
+    /// in the data bits of its header word.
+    pub const DICT_STORAGE: u8 = 25;
     /// `AZVK_STR` (3.3): a rooted handle to a managed string, in `payload`,
     /// and its byte length above the kind byte, in bits 8 to 63 of `meta`
     /// (as the box `AZVK_STR_STATIC` carries it). R18 produces it (the

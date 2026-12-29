@@ -1,14 +1,18 @@
 //! The managed heap of the runtime: the binding of Azro to MMTk and its LXR
 //! plan, the layouts of its objects, its roots and its allocation path.
 //!
-//! The runtime allocates two kinds of managed object (a string and a list
-//! container), roots them through handles, and the collector LXR reclaims
-//! them. Generated code reaches the string through the ABI services R18 (the
-//! concatenation), R19 (the release of a handle), R3 (the print) and R22 (the
-//! comparison of two string boxes), which live in [`crate`] and call
-//! [`concat`], [`release`], [`with_string_handle`] and
+//! The runtime allocates a string, a list container and the storage object
+//! of a list (the layout of a dict container and of its storage is defined,
+//! and no entry creates them yet), roots them through handles, and the
+//! collector LXR reclaims them. Generated code reaches the string through the
+//! ABI services R18 (the concatenation), R19 (the release of a handle), R3
+//! (the print) and R22 (the comparison of two string boxes), which live in
+//! [`crate`] and call [`concat`], [`release`], [`with_string_handle`] and
 //! [`with_two_string_handles`] here: it never reads the bytes of a managed
-//! string itself (M7).
+//! string itself (M7). The entries of a list ([`new_list`], [`list_len`],
+//! [`list_get`], [`list_set`] and [`list_append`]) are Rust entries of this
+//! module: the services R23 to R27 of the ABI call them from a later slice,
+//! and no generated code reaches the heap directly.
 //!
 //! The contracts:
 //!
@@ -21,12 +25,17 @@
 //! - **Layouts** are those of [`object`]: one header word at the object start,
 //!   which is the reference, carrying the forwarding pointer for the collector
 //!   and the kind and its data for the runtime.
+//! - **Every word the collector may load as a slot holds a reference or zero
+//!   for its whole life**: the barrier of LXR reads the old target from the
+//!   slot and the pause loads the slot again, both without a check. In a
+//!   storage object the `ref` words alone are slots; [`Element`] is an
+//!   element as the heap stores it.
 //! - **The birth rule**: a new object holds no reference count until a pause
 //!   sees it rooted, so no pause may fall between its allocation and the store
 //!   of its reference into a handle slot. Every allocation entry here roots
 //!   the object it returns before it returns, under a debug assertion.
 //! - **Field stores** go through the write barrier of LXR before the store
-//!   ([`store_slot`]).
+//!   (the slot of a container, and the `ref` words of a storage object).
 //! - **An exhausted heap is an error, never a panic**: code 15
 //!   `AZ_ERR_OUT_OF_MEMORY`, through [`HeapError`].
 //! - **The heap is never too small**: below [`MIN_HEAP_BYTES`] the collector at
@@ -57,13 +66,15 @@ mod state;
 pub use error::HeapError;
 #[cfg(not(all(unix, feature = "managed-heap")))]
 pub use fallback::{
-    bind, collect, concat, initialize, is_live, load_slot, new_list, new_string, release, shutdown,
-    store_slot, unbind, with_string_bytes, with_string_handle, with_two_string_handles,
+    bind, collect, concat, initialize, is_live, list_append, list_get, list_len, list_set,
+    load_slot, new_list, new_string, release, shutdown, unbind, with_string_bytes,
+    with_string_handle, with_two_string_handles,
 };
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use imp::{
-    bind, collect, concat, initialize, is_live, load_slot, new_list, new_string, release, shutdown,
-    store_slot, unbind, with_string_bytes, with_string_handle, with_two_string_handles,
+    bind, collect, concat, initialize, is_live, list_append, list_get, list_len, list_set,
+    load_slot, new_list, new_string, release, shutdown, unbind, with_string_bytes,
+    with_string_handle, with_two_string_handles,
 };
 pub use size::{HEAP_BYTES_ENV, HeapSizeError, parse_heap_bytes};
 
@@ -125,9 +136,69 @@ pub const MIN_HEAP_BYTES: usize = 312 * 1024;
 /// the error 13, tested before anything is allocated.
 pub const STRING_CHAR_LIMIT: usize = 10_000_000;
 
+/// The most elements a managed collection holds, as the retired interpreter
+/// limited a list to 1,000,000 elements. The heap keeps the limit as a
+/// guardrail: a storage object is never asked for beyond it, so its size
+/// follows from a capacity the entries have bounded. A list that would pass
+/// it is the error 13, tested before anything is allocated.
+pub const COLLECTION_LIMIT: usize = 1_000_000;
+
 /// The bits of a handle that name no slot: the payload of an absent box of
 /// kind `AZVK_STR`. The release of this handle does nothing.
 pub const NO_HANDLE: u64 = 0;
+
+/// An element of a managed collection as the heap stores it: the triple
+/// (`meta`, `payload`, `reference`) of one entry of a storage object.
+///
+/// A box of a kind that carries no handle (`int`, `float`, `bool`, `none`,
+/// `str` static, `function`, native function) is stored as its two words,
+/// with `reference` zero. A box of a kind that carries a handle (`str`,
+/// `list`, `dict`, later the tuple, the class and the instance) is stored as
+/// its kind alone in `meta`, `payload` zero, and the **reference** of its
+/// object in `reference`, never its handle: the collector rewrites the
+/// reference word when the object moves, which it could not do for a handle.
+///
+/// The entries trust the caller for the consistency of the three words, as
+/// they trust a [`ManagedRef`]: the services of the ABI build an element from
+/// a box, resolving its handle through the slot it names. A non-zero
+/// `reference` must name a live object of the heap, for the collector follows
+/// every reference word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Element {
+    /// The `meta` word of the box of the element.
+    pub meta: u64,
+    /// The `payload` of the box when its kind carries no handle; zero
+    /// otherwise.
+    pub payload: u64,
+    /// The reference of the object of the element when its kind carries a
+    /// handle; zero otherwise. As any reference, it is valid until the next
+    /// collection-capable call (M2); the entries that return an element
+    /// collect nothing.
+    pub reference: ManagedRef,
+}
+
+impl Element {
+    /// The element of the two words of a box whose kind carries no handle.
+    #[must_use]
+    pub const fn immediate(meta: u64, payload: u64) -> Self {
+        Self {
+            meta,
+            payload,
+            reference: ManagedRef::from_bits(0),
+        }
+    }
+
+    /// The element of a box whose kind carries a handle: the kind alone, and
+    /// the reference of its object.
+    #[must_use]
+    pub const fn referenced(kind: u8, reference: ManagedRef) -> Self {
+        Self {
+            meta: kind as u64,
+            payload: 0,
+            reference,
+        }
+    }
+}
 
 /// One operand of the concatenation: the bytes of a static string, borrowed
 /// for the call, or the bits of a handle to a managed string (M1). The
