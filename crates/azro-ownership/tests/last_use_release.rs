@@ -1987,6 +1987,11 @@ fn t_s1_19_a_call_that_may_fail_at_the_last_use() {
 #[path = "last_use_release/model.rs"]
 mod model;
 
+// The property of the decision (198) (AZ-0148): every action of a cleanup
+// clears the flag of its path at the position of that cleanup.
+#[path = "last_use_release/property.rs"]
+mod property;
+
 #[test]
 fn t_s1_11_every_path_releases_each_initialization_exactly_once() {
     let mut accepted = 0;
