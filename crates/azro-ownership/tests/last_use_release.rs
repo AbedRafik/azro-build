@@ -1066,6 +1066,77 @@ fn x5_site_of_a_leaf_then_the_owner_at_the_exit() -> Body {
     f.finish()
 }
 
+// ----- X6 (the review VERIFY-25): the ladder with two calls that may fail -----
+
+/// X6, shape (i): `let k = handle (2); g() that may fail (3); let h = handle
+/// (5); h() that may fail (6); return (99)`. The error block serves both
+/// calls: `h` is held at the second alone and is released under its flag.
+fn x6_handle_after_a_call() -> Body {
+    let mut f = Fixture::new("x6_handle_after_a_call");
+    f.handle("k", 2);
+    f.builder.call("g", Vec::new(), true, position(3));
+    f.handle("h", 5);
+    f.builder.call("h", Vec::new(), true, position(6));
+    f.finish()
+}
+
+/// X6, shape (ii): `own a = alloc (2); use(a) (3); g() that may fail (4);
+/// a = alloc (6); h() that may fail (7); use(a) (8); return (99)`. The first
+/// block is released at its last use before the second call: the ladder
+/// releases `a` under the flag that site cleared.
+fn x6_block_released_before_a_call() -> Body {
+    let mut f = Fixture::new("x6_block_released_before_a_call");
+    let a = f.owner("a", 2);
+    f.use_(Place::local(a), 3);
+    f.builder.call("g", Vec::new(), true, position(4));
+    f.builder.init(Place::local(a), position(6));
+    f.builder.call("h", Vec::new(), true, position(7));
+    f.use_(Place::local(a), 8);
+    f.finish()
+}
+
+/// X6, the third shape: two edges naming different paths of one owner, and
+/// a third that names none. `own rec = alloc (2); let x = 0 (3); x = move
+/// rec.a (4); g() that may fail (5); rec.a = g() (6); let y = 0 (7); y = move
+/// rec.b (8); h() that may fail (9); use(rec.a) (10); k() that may fail (11);
+/// return (99)`. The first edge names `rec.b`, the second `rec.a`; the block
+/// is released at its last use before the third call.
+fn x6_two_paths_of_one_owner() -> Body {
+    let mut f = Fixture::new("x6_two_paths_of_one_owner");
+    let rec = f.owner("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    f.builder.move_(
+        Place::local(x),
+        Place::local(rec).field(0, "a"),
+        position(4),
+    );
+    f.builder.call("g", Vec::new(), true, position(5));
+    f.builder.init(Place::local(rec).field(0, "a"), position(6));
+    let y = copied(&mut f, "y", 7);
+    f.builder.move_(
+        Place::local(y),
+        Place::local(rec).field(1, "b"),
+        position(8),
+    );
+    f.builder.call("h", Vec::new(), true, position(9));
+    f.use_(Place::local(rec).field(0, "a"), 10);
+    f.builder.call("k", Vec::new(), true, position(11));
+    f.finish()
+}
+
+/// X6 with an owner parameter: `p: own T (1); g() that may fail (2);
+/// release(p) (3); h() that may fail (4); return (99)`. The flag of the
+/// ladder is set on entry, not by a definition, and the release of line 3
+/// clears it.
+fn x6_owner_parameter_released_between_two_calls() -> Body {
+    let mut f = Fixture::new("x6_owner_parameter_released_between_two_calls");
+    let p = owner_parameter(&mut f, "p", 1);
+    f.builder.call("g", Vec::new(), true, position(2));
+    f.builder.release(Place::local(p), position(3));
+    f.builder.call("h", Vec::new(), true, position(4));
+    f.finish()
+}
+
 /// Every fixture of this file, by name.
 fn fixtures() -> Vec<(&'static str, Body)> {
     vec![
@@ -1177,6 +1248,16 @@ fn fixtures() -> Vec<(&'static str, Body)> {
         (
             "x5_site_of_a_leaf_then_the_owner_at_the_exit",
             x5_site_of_a_leaf_then_the_owner_at_the_exit(),
+        ),
+        ("x6_handle_after_a_call", x6_handle_after_a_call()),
+        (
+            "x6_block_released_before_a_call",
+            x6_block_released_before_a_call(),
+        ),
+        ("x6_two_paths_of_one_owner", x6_two_paths_of_one_owner()),
+        (
+            "x6_owner_parameter_released_between_two_calls",
+            x6_owner_parameter_released_between_two_calls(),
         ),
     ]
 }
@@ -2841,5 +2922,133 @@ fn t_s1_24_a_site_clears_the_flag_of_every_path_of_its_owner() {
         model::paths(),
         BTreeSet::from(["a0u0r0L0;".to_string(), "a0u0u0r0L0;".to_string()]),
         "each path releases the block once"
+    );
+}
+
+// T-S1-25 (X6): the block of error handling serves every call that may fail.
+// A path the ladder releases unconditionally holds a value on every error
+// edge; a path released on some edges only is released under its drop flag,
+// clear on an edge that does not hold it. The model walks every error edge
+// and releases each owner once on each.
+#[test]
+fn t_s1_25_the_ladder_releases_each_owner_once_on_every_error_edge() {
+    // Shape (i): `h` is acquired after the first call.
+    let body = x6_handle_after_a_call();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        exits(&analysis),
+        vec![
+            (ExitKind::ErrorBlock, 6, vec![always("k"), flagged("h", 0)]),
+            (ExitKind::Return, 99, vec![always("h"), always("k")]),
+        ]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![("h".to_string(), vec![5], Vec::new())]
+    );
+    model::check("x6_handle_after_a_call", &body, &analysis);
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from([
+            "a0r0EL0;".to_string(),
+            "a0a1r0r1EL0;".to_string(),
+            "a0a1r1r0L0;".to_string(),
+        ]),
+        "the first call fails: `h` is not released; the second: both are"
+    );
+
+    // Shape (ii): the first block has its site before the second call.
+    let body = x6_block_released_before_a_call();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(0, 2), 3, ReleaseMode::Always),
+            ("a".to_string(), pt(0, 6), 8, ReleaseMode::Always),
+        ]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::ErrorBlock, 7, vec![flagged("a", 0)])]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![("a".to_string(), vec![2, 6], vec![3, 8])]
+    );
+    assert!(implicit(&analysis).is_empty());
+    model::check("x6_block_released_before_a_call", &body, &analysis);
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from([
+            "a0u0r0EL0;".to_string(),
+            "a0u0r0a0r0EL0;".to_string(),
+            "a0u0r0a0u0r0L0;".to_string(),
+        ]),
+        "the first call fails: the first block is released by its site alone"
+    );
+
+    // The third shape: two edges name different paths of one owner and the
+    // third none, the block being released at its last use before the third
+    // call. Each path keeps its own flag; the entries form one release.
+    let body = x6_two_paths_of_one_owner();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("rec.a".to_string(), pt(0, 9), 10, ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(
+            ExitKind::ErrorBlock,
+            11,
+            vec![flagged("rec.b", 0), flagged("rec.a", 1)]
+        )]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![
+            ("rec.b".to_string(), vec![2], vec![8, 10]),
+            ("rec.a".to_string(), vec![2, 6], vec![4, 10]),
+        ]
+    );
+    assert!(implicit(&analysis).is_empty());
+    model::check("x6_two_paths_of_one_owner", &body, &analysis);
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from([
+            "a0u0r0EL0;".to_string(),
+            "a0u0u0u0r0EL0;".to_string(),
+            "a0u0u0u0u0r0EL0;".to_string(),
+            "a0u0u0u0u0r0L0;".to_string(),
+        ]),
+        "each error edge releases the block once, the last one by its site"
+    );
+
+    // An owner parameter released between the two calls: the flag of the
+    // ladder is set on entry to the function.
+    let body = x6_owner_parameter_released_between_two_calls();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::ErrorBlock, 4, vec![flagged("p", 0)])]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![("p".to_string(), Vec::new(), vec![3])]
+    );
+    assert_eq!(on_entry(&analysis), vec![0]);
+    model::check(
+        "x6_owner_parameter_released_between_two_calls",
+        &body,
+        &analysis,
+    );
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from(["r0EL0;".to_string(), "r0L0;".to_string()]),
+        "released by the ladder when the first call fails, by the release before the second"
     );
 }
