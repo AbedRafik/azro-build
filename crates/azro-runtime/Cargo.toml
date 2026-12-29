@@ -31,4 +31,6 @@ libc.workspace = true
 # `mmtk` crate carries LXR, so the dependency is the revision of mmtk-core that
 # does; the revision is immutable and `Cargo.lock` records the commit it
 # resolved to. MMTk has no implementation for Windows, hence the target gate.
-mmtk = { git = "https://github.com/mmtk/mmtk-core", rev = "44443d7b230171a75be26fe5aa4f304a43b63f2c", optional = true }
+# No default feature: MMTk's built-in logger writes to the error stream, which
+# the runtime keeps for its own lines (the service R8 and the start R1).
+mmtk = { git = "https://github.com/mmtk/mmtk-core", rev = "44443d7b230171a75be26fe5aa4f304a43b63f2c", optional = true, default-features = false }
