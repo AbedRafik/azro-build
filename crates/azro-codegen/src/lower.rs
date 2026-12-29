@@ -102,7 +102,10 @@
 //! by address; the service reads a managed string through its handle at the
 //! call and answers with the order of R17, which one `icmp` compares with 0.
 //! No pre-check precedes the call (decision (143)); two static strings keep
-//! the call of R17.
+//! the call of R17. The path is taken for a value the plan knows to be
+//! managed ([`abi::string_plan`]); the Typed IR verifier admits the rows on
+//! two `str` alone today, so the translation emits them on two boxes once
+//! that row is widened (AZ-0140).
 //!
 //! The concatenation of two strings (AZ-0099, slice 3): the Typed IR has no
 //! row of its own, so `+` on two strings is `dyn.binop Add` on two boxes

@@ -491,133 +491,31 @@ fn a_string_built_at_run_time_otherwise_than_by_concatenation_is_refused_by_name
     }
 }
 
-/// The comparison of a built string translates (AZ-0140): the six operators
-/// on two strings of which one is the result of a concatenation are the rows
-/// `seq` to `sge` on the two boxes, the `str` operand boxed first, as the
-/// concatenation boxes its operands; the result is a `bool` that a `print`
-/// and a condition take as they take a comparison of two `str` values. Two
-/// static strings keep the rows on the two `str` values, with no box.
+/// A comparison of a built string is still refused by name: the lowering of
+/// the six rows on two string boxes is written (AZ-0140, R22), but the Typed
+/// IR verifier admits the rows on two `str` alone, so the translation keeps
+/// its refusal until that row admits a box on either operand.
 #[test]
-fn the_comparison_of_a_built_string_translates_to_the_rows_on_two_boxes() {
-    use std::collections::HashMap;
-
-    let string_rows = [
-        BinaryOp::SEq,
-        BinaryOp::SNe,
-        BinaryOp::SLt,
-        BinaryOp::SLe,
-        BinaryOp::SGt,
-        BinaryOp::SGe,
-    ];
-    let source = "s = \"a\" + \"b\"\n? s == \"ab\"\nif s != \"x\"\n    ? \"abc\" < s\n\
-                  ? \"ab\" <= \"abc\"\n";
-    let module = program(source).expect("the comparison translates");
-    let defs: HashMap<&str, &Op> = module.functions[0]
-        .blocks
-        .iter()
-        .flat_map(|block| block.instrs.iter())
-        .filter_map(|instruction| {
-            instruction
-                .result
-                .as_ref()
-                .map(|id| (id.as_str(), &instruction.op))
-        })
-        .collect();
-    let mut comparisons: Vec<(&BinaryOp, &str, &str)> = Vec::new();
-    for instruction in module.functions[0]
-        .blocks
-        .iter()
-        .flat_map(|block| block.instrs.iter())
-    {
-        if let Op::Binary { op, lhs, rhs } = &instruction.op
-            && string_rows.contains(op)
-        {
-            comparisons.push((op, lhs.as_str(), rhs.as_str()));
-        }
-    }
-    assert_eq!(
-        comparisons.len(),
-        4,
-        "three with the built string, one of two literals"
-    );
-    // The box of a literal: `box` of a `const.str`, as the concatenation boxes its operands.
-    let is_boxed_literal = |id: &str| {
-        matches!(
-            defs.get(id),
-            Some(Op::Box { operand }) if matches!(defs.get(operand.as_str()), Some(Op::ConstStr(_)))
-        )
-    };
-    for (op, lhs, rhs) in &comparisons[..3] {
-        let (built, literal) = if matches!(defs.get(*lhs), Some(Op::DynBinop { .. })) {
-            (lhs, rhs)
-        } else {
-            (rhs, lhs)
-        };
+fn a_comparison_of_a_built_string_is_refused_by_name_until_the_verifier_admits_two_boxes() {
+    for (source, operator) in [
+        ("s = \"a\" + \"b\"\n? s == \"ab\"\n", "=="),
+        ("s = \"a\" + \"b\"\n? \"ab\" != s\n", "!="),
+        ("s = \"a\" + \"b\"\n? s < \"abc\"\n", "<"),
+        ("s = \"a\" + \"b\"\n? s >= s\n", ">="),
+    ] {
+        let diagnostics = program(source).expect_err("refused by name");
+        // The refusal names the first operand it meets: the built string (a
+        // boxed value) or the literal (a `str`).
         assert!(
-            matches!(
-                defs.get(*built),
-                Some(Op::DynBinop {
-                    op: azro_ir::OperatorCode::Add,
-                    ..
-                })
-            ),
-            "{op} on {built}: not the built string"
+            diagnostics[0]
+                .message
+                .contains(&format!("the operator `{operator}` on ")),
+            "{source:?}: {:?} does not name the operator",
+            diagnostics[0].message
         );
-        assert!(
-            is_boxed_literal(literal),
-            "{op} on {literal}: not a boxed literal"
-        );
+        assert_eq!(diagnostics[0].line, 2, "{source:?}");
     }
-    assert_eq!(
-        comparisons.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(),
-        [
-            &BinaryOp::SEq,
-            &BinaryOp::SNe,
-            &BinaryOp::SLt,
-            &BinaryOp::SLe
-        ]
-    );
-    // Two static strings: the two `str` values, no box between them.
-    let (_, lhs, rhs) = comparisons[3];
-    assert!(matches!(defs.get(lhs), Some(Op::ConstStr(_))));
-    assert!(matches!(defs.get(rhs), Some(Op::ConstStr(_))));
-    // The row fixes the result type (`bool`; the instruction writes none):
-    // the condition of the `if` is the `sne` result itself, and a `print`
-    // takes the `seq` result through a `box`.
-    let results: Vec<&str> = module.functions[0]
-        .blocks
-        .iter()
-        .flat_map(|block| block.instrs.iter())
-        .filter_map(|instruction| match (&instruction.result, &instruction.op) {
-            (Some(id), Op::Binary { op, .. }) if string_rows.contains(op) => Some(id.as_str()),
-            _ => None,
-        })
-        .collect();
-    let condition_of_the_if = module.functions[0]
-        .blocks
-        .iter()
-        .filter_map(|block| match &block.term {
-            Terminator::Br { cond, .. } => Some(cond.as_str()),
-            _ => None,
-        })
-        .any(|cond| results.contains(&cond));
-    assert!(
-        condition_of_the_if,
-        "the `if` takes the result of a comparison"
-    );
-    let printed = module.functions[0]
-        .blocks
-        .iter()
-        .flat_map(|block| block.instrs.iter())
-        .any(|instruction| {
-            matches!(&instruction.op, Op::Print { operand } if results.contains(&operand.as_str()))
-                || matches!(
-                    &instruction.op,
-                    Op::Box { operand } if results.contains(&operand.as_str())
-                )
-        });
-    assert!(
-        printed,
-        "a `print` takes the result of a comparison, through its box"
-    );
+    // Two static strings compare as before.
+    let module = program("? \"ab\" == \"abc\"\n").expect("two static strings compare");
+    azro_ir::verify::verify_module(&module).expect("the module passes the verifier");
 }
