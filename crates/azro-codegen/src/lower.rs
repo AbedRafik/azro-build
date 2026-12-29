@@ -847,6 +847,7 @@ pub fn lower_module_with_releases<'ctx>(
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
             flag_slots: Vec::new(),
+            flag_of_id: HashMap::new(),
         }
         .lower()?;
     }
@@ -901,8 +902,15 @@ struct FunctionLowerer<'f, 'ctx> {
     /// The frame slot of the owner local each value of `own<T, A>` is bound
     /// to, by value: the slot the value lowers to.
     owner_of_value: HashMap<String, PointerValue<'ctx>>,
-    /// The frame slot of each drop flag, by the index the analysis gave it.
+    /// The frame slot of each drop flag, in the order of the plan
+    /// ([`ReleasePlan::flags`]); [`Self::flag_of_id`] gives the index of the
+    /// slot of a flag from the id the analysis gave it.
     flag_slots: Vec<PointerValue<'ctx>>,
+    /// The index in `flag_slots` of the frame slot of each drop flag, by the
+    /// id the analysis gave it (AZ-0147, F3): an id is the analysis's own
+    /// number, not an index, and only the plan says which slot holds the
+    /// flag. Built once, where the slots are created.
+    flag_of_id: HashMap<usize, usize>,
 }
 
 impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
@@ -1301,8 +1309,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     )
                 })
                 .collect();
-            let flags = plan.flags.len();
             let on_entry = plan.flags_on_entry().to_vec();
+            // The id of each flag, in the order of its slot.
+            let ids: Vec<usize> = plan.flags.iter().map(|flag| flag.id).collect();
             for (name, values) in owners {
                 let slot = self.entry_null_slot(&format!("owner.{name}."))?;
                 for value in values {
@@ -1310,20 +1319,28 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 }
                 self.owner_slots.insert(name, slot);
             }
-            for _ in 0..flags {
+            for (index, id) in ids.into_iter().enumerate() {
                 let slot = self.entry_flag_slot()?;
                 self.flag_slots.push(slot);
+                if self.flag_of_id.insert(id, index).is_some() {
+                    return Err(self.internal(
+                        format!("@{}", self.ir.name.as_str()),
+                        format!(
+                            "two drop flags carry the id {id}: the analysis and the plan disagree"
+                        ),
+                    ));
+                }
             }
             // The drop flags set on entry (AZ-0147): those of the owner
             // parameters, which hold their block from the entry. One store of
             // `1` into each, after every zero store and before the terminator
             // of the prologue, in the order of the plan.
-            for flag in on_entry {
-                let slot = self.flag_slots.get(flag).copied().ok_or_else(|| {
+            for id in on_entry {
+                let slot = self.flag_slot(id).ok_or_else(|| {
                     self.internal(
                         format!("@{}", self.ir.name.as_str()),
                         format!(
-                            "the drop flag {flag} is set on entry but the plan published no slot for it"
+                            "the drop flag {id} is set on entry but the plan published no slot for it"
                         ),
                     )
                 })?;
@@ -1402,6 +1419,20 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         stored.map(|_| ())
     }
 
+    /// The index, in `flag_slots`, of the drop flag the analysis numbered
+    /// `id` (AZ-0147, F3): `None` for a flag the plan did not publish.
+    fn flag_index(&self, id: usize) -> Option<usize> {
+        self.flag_of_id.get(&id).copied()
+    }
+
+    /// The frame slot of the drop flag the analysis numbered `id`; `None`
+    /// for a flag the plan did not publish (rule 10 of section 3.6).
+    fn flag_slot(&self, id: usize) -> Option<PointerValue<'ctx>> {
+        self.flag_index(id)
+            .and_then(|index| self.flag_slots.get(index))
+            .copied()
+    }
+
     /// The frame slot of the owner local that the `own<T, A>` value `id` is
     /// bound to (A2): every allocation into the local stored its address
     /// there. Missing only if the plan and the IR disagree.
@@ -1438,7 +1469,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// The leaf of one released owner of the plan: the slot of its local,
     /// the drop flag that guards its release when the mode is under a flag,
     /// every other flag of the owner the tables clear with it (TYPES-12,
-    /// F6), and its layout.
+    /// F6), and its layout. The flags are named by the index of their slot
+    /// ([`Self::flag_index`]), which [`block::lower_releases`] reads.
     fn leaf_of(&self, entry: &ReleaseEntry, position: &str) -> Result<Leaf<'ctx>, LoweringError> {
         let owner = *self.owner_slots.get(&entry.owner).ok_or_else(|| {
             self.internal(
@@ -1458,27 +1490,22 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         };
         let flag = match entry.mode {
             Mode::Always => None,
-            Mode::IfFlag(flag) => {
-                if flag >= self.flag_slots.len() {
-                    return Err(unpublished(format!("the release of `{}`", entry.owner)));
-                }
-                Some(flag)
-            }
+            Mode::IfFlag(id) => Some(
+                self.flag_index(id)
+                    .ok_or_else(|| unpublished(format!("the release of `{}`", entry.owner)))?,
+            ),
         };
         let mut clears = Vec::new();
-        for clear in entry
-            .clears
-            .iter()
-            .copied()
-            .filter(|clear| Some(*clear) != flag)
-        {
-            if clear >= self.flag_slots.len() {
-                return Err(unpublished(format!(
-                    "the release of `{}`, which clears the drop flag {clear}",
+        for id in entry.clears.iter().copied() {
+            let index = self.flag_index(id).ok_or_else(|| {
+                unpublished(format!(
+                    "the release of `{}`, which clears the drop flag {id}",
                     entry.owner
-                )));
+                ))
+            })?;
+            if Some(index) != flag {
+                clears.push(index);
             }
-            clears.push(clear);
         }
         Ok(Leaf {
             owner,
@@ -1520,9 +1547,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         })
     }
 
-    /// Stores `value` into the slot of a drop flag.
+    /// Stores `value` into the slot of the drop flag the analysis numbered
+    /// `flag`.
     fn store_flag(&mut self, flag: usize, set: bool, position: &str) -> Result<(), LoweringError> {
-        let Some(slot) = self.flag_slots.get(flag).copied() else {
+        let Some(slot) = self.flag_slot(flag) else {
             return Err(unsupported(
                 position,
                 format!("the drop flag {flag}"),
@@ -3253,8 +3281,10 @@ mod owner_parameter_tests {
             .map_or("", |(_, slot)| slot.trim_end_matches(','))
     }
 
-    #[test]
-    fn an_owner_parameter_fills_its_slot_and_its_flag_is_set_on_entry() {
+    /// The lowered text of `fn f(p: own<int, 8>)` for a plan whose only drop
+    /// flag carries `id`: it is set on entry and the exit releases `p` under
+    /// it.
+    fn lowered_with_flag(id: usize) -> String {
         let context = Context::create();
         let module = context.create_module("owner_parameter");
         let abi = Abi::declare(&context, &module);
@@ -3296,7 +3326,7 @@ mod owner_parameter_tests {
         let functions = HashMap::new();
         let strings = HashMap::new();
         // The plan of the analysis of a parameter dead on every path but the
-        // exit: its flag (id 0) is set on entry and the exit releases it
+        // exit: its only flag is set on entry and the exit releases it
         // under that flag.
         let plan = ReleasePlan {
             owners: vec![PlanOwner {
@@ -3306,10 +3336,10 @@ mod owner_parameter_tests {
                 values: vec![ValueId::from("p")],
             }],
             flags: vec![PlanFlag {
-                id: 0,
+                id,
                 owner: "p".to_owned(),
             }],
-            on_entry: vec![0],
+            on_entry: vec![id],
             exits: vec![ReleasesAt {
                 point: IrPoint {
                     block: "entry".to_owned(),
@@ -3319,8 +3349,8 @@ mod owner_parameter_tests {
                     owner: "p".to_owned(),
                     element: Type::Int,
                     align: 8,
-                    mode: Mode::IfFlag(0),
-                    clears: vec![0],
+                    mode: Mode::IfFlag(id),
+                    clears: vec![id],
                 }],
             }],
             ..ReleasePlan::default()
@@ -3350,6 +3380,7 @@ mod owner_parameter_tests {
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
             flag_slots: Vec::new(),
+            flag_of_id: HashMap::new(),
         }
         .lower()
         .expect("the function lowers");
@@ -3372,5 +3403,15 @@ mod owner_parameter_tests {
         assert!(store < guard && guard < load && load < release, "{text}");
         assert_eq!(slot(&text, store), slot(&text, load), "{text}");
         assert_eq!(slot(&text, one), slot(&text, guard), "{text}");
+        text
+    }
+
+    #[test]
+    fn an_owner_parameter_fills_its_slot_and_its_flag_is_set_on_entry() {
+        // The analysis numbers its flags from 0 today; an id that is not the
+        // index of the slot of its flag (AZ-0147, F3) must name that slot.
+        for id in [0, 3] {
+            lowered_with_flag(id);
+        }
     }
 }
