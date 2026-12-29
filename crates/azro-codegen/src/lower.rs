@@ -1726,7 +1726,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     self.builder
                         .build_store(slot, block)
                         .map_err(|error| self.llvm(position, error))?;
-                    self.owner_of_value.insert(param.name.as_str().to_owned(), slot);
+                    self.owner_of_value
+                        .insert(param.name.as_str().to_owned(), slot);
                     Val::Slot(slot)
                 }
                 _ => unreachable!("a parameter has the type of its declaration"),
@@ -3281,9 +3282,13 @@ mod owner_parameter_tests {
                 },
             }],
         };
-        // The parameter arrives as the address of its block, as R20 returns it.
-        let value =
-            module.add_function("f", Abi::fn_type(&abi.void, &[abi.ptr.into()], None), None);
+        // The context pointer, then the parameter: the address of its block,
+        // as R20 returns it. The parameters bind at index 1 (`lower_parameters`).
+        let value = module.add_function(
+            "f",
+            Abi::fn_type(&abi.void, &[abi.ptr.into(), abi.ptr.into()], None),
+            None,
+        );
         value
             .get_nth_param(1)
             .expect("the parameter follows the context")
