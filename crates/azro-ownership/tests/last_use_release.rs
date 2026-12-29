@@ -1,7 +1,8 @@
 //! The release of a pure-memory owner at its last use (decision D-AZ-0142-1;
 //! `docs/architecture/EXPLICIT_RELEASE_AND_LOANS_REVISION.md`, revision 2):
 //! the fixtures F1 to F7 and M1 to M8 with their twins, bound by the tests
-//! T-S1-1 to T-S1-20.
+//! T-S1-1 to T-S1-20, and the counterexamples X2, X3 and X4 of the review
+//! VERIFY-19, bound by T-S1-21 to T-S1-23.
 //!
 //! Each fixture is a `BodyBuilder` program in the style of `tests/cleanup.rs`;
 //! `owner` is a local of kind `Owner` whose release effect is `Free` unless
@@ -9,6 +10,7 @@
 //! effect `Exit` and keeps its release on each exit. The positions are lines.
 
 use azro_ownership::*;
+use std::collections::BTreeSet;
 
 fn position(line: usize) -> Position {
     Position::new(line, 5)
@@ -342,6 +344,29 @@ fn m1c() -> Body {
     f.finish()
 }
 
+/// M1c with its condition read again at each iteration, as the native
+/// program of `azro-codegen/tests/last_use_release.rs` runs it:
+/// `loop { d = next (6); if d { use(r) (8) }; o = alloc (10); r = &o.x (11);
+/// if d { break (13) } }`. The tables of `o` are those of M1c.
+fn m1c_loop() -> Body {
+    let mut f = Fixture::new("m1c_loop");
+    let r = f.reference_parameter("r", 1);
+    let o = f.declared("o", 2);
+    let d = f.builder.local("d", LocalKind::Copy, position(3));
+    f.builder.loop_(position(5), |b| {
+        b.init(Place::local(d), position(6));
+        b.if_only(d, position(7), |b| {
+            b.read(Place::local(r), position(8));
+        });
+        b.init(Place::local(o), position(10));
+        b.shared_borrow(r, Place::local(o).field(0, "x"), position(11));
+        b.if_only(d, position(12), |b| {
+            b.break_(position(13));
+        });
+    });
+    f.finish()
+}
+
 /// M2: `own v = alloc (2); m = &mut v (3); m2 = &mut *m (4); use(m2) (5)`.
 fn m2() -> Body {
     let mut f = Fixture::new("m2");
@@ -591,6 +616,97 @@ fn m8_conditional() -> Body {
     f.finish()
 }
 
+// ----- the counterexamples of the review VERIFY-19 (X2, X3, X4) -----
+
+/// X2, the form `Init`: `own o = alloc (2); o.f = g() (3); return (99)`.
+/// The write into a part of the owner is a use of the block (rule D2), not
+/// the definition of the owner: the owner is released after the write.
+fn x2_init() -> Body {
+    let mut f = Fixture::new("x2_init");
+    let o = f.owner("o", 2);
+    f.builder.init(Place::local(o).field(0, "f"), position(3));
+    f.finish()
+}
+
+/// X2, the form `Copy`: `own o = alloc (2); let c (3); o.f = c (4)`.
+fn x2_copy() -> Body {
+    let mut f = Fixture::new("x2_copy");
+    let o = f.owner("o", 2);
+    let c = f.condition("c", 3);
+    f.builder
+        .copy(Place::local(o).field(0, "f"), Place::local(c), position(4));
+    f.finish()
+}
+
+/// X2, the form `Move`: `own o = alloc (2); let c (3); o.f = move c (4)`.
+fn x2_move() -> Body {
+    let mut f = Fixture::new("x2_move");
+    let o = f.owner("o", 2);
+    let c = f.condition("c", 3);
+    f.builder
+        .move_(Place::local(o).field(0, "f"), Place::local(c), position(4));
+    f.finish()
+}
+
+/// The control of X2, the form `Write`: `own o = alloc (2); write(o.f) (3)`.
+/// A write has no definition target, so the owner was always live at it.
+fn x2_write() -> Body {
+    let mut f = Fixture::new("x2_write");
+    let o = f.owner("o", 2);
+    f.builder.write(Place::local(o).field(0, "f"), position(3));
+    f.finish()
+}
+
+/// X3: `own a = alloc (2); let c (3); if c { use(a) (6) }; return (99)`.
+/// The site after the use is unconditional, and the return releases the
+/// owner under its flag on the path that did not take the arm: the site
+/// must clear the flag, or the path through the arm releases twice.
+fn x3() -> Body {
+    let mut f = Fixture::new("x3");
+    let a = f.owner("a", 2);
+    let c = f.condition("c", 3);
+    f.builder.if_only(c, position(4), |b| {
+        b.read(Place::local(a), position(6));
+    });
+    f.finish()
+}
+
+/// X4, an owner with two leaves at one site: `own rec = alloc (2);
+/// rec.a = g() (3); rec.b = h() (4); use(rec.a) (5); return (99)`. The two
+/// leaves form one release of the block.
+fn x4() -> Body {
+    let mut f = Fixture::new("x4");
+    let rec = f.owner("rec", 2);
+    f.builder.init(Place::local(rec).field(0, "a"), position(3));
+    f.builder.init(Place::local(rec).field(1, "b"), position(4));
+    f.use_(Place::local(rec).field(0, "a"), 5);
+    f.finish()
+}
+
+/// X4 as the review wrote it, the owner never initialized as a whole:
+/// `let rec (2); rec.a = g() (3); rec.b = h() (4); use(rec.a) (5)`. Its
+/// tables alone are read (T-S1-23): the model refuses the body, since the
+/// first write uses a block that was never allocated.
+fn x4_unallocated() -> Body {
+    let mut f = Fixture::new("x4_unallocated");
+    let rec = f.declared("rec", 2);
+    f.builder.init(Place::local(rec).field(0, "a"), position(3));
+    f.builder.init(Place::local(rec).field(1, "b"), position(4));
+    f.use_(Place::local(rec).field(0, "a"), 5);
+    f.finish()
+}
+
+/// Two leaves at an exit: an owner of a handle borrowed in two fields, both
+/// held at the return. The exit names the two leaves; they form one release
+/// of the block.
+fn two_leaves_at_an_exit() -> Body {
+    let mut f = Fixture::new("two_leaves_at_an_exit");
+    let rec = f.handle("rec", 2);
+    f.shared("ra", Place::local(rec).field(0, "a"), 3);
+    f.shared("rb", Place::local(rec).field(1, "b"), 4);
+    f.finish()
+}
+
 /// Every fixture of this file, by name.
 fn fixtures() -> Vec<(&'static str, Body)> {
     vec![
@@ -614,6 +730,7 @@ fn fixtures() -> Vec<(&'static str, Body)> {
         ("m1", m1()),
         ("m1b", m1b()),
         ("m1c", m1c()),
+        ("m1c_loop", m1c_loop()),
         ("m2", m2()),
         ("m3_ref", m3_ref()),
         ("m3_borrow", m3_borrow()),
@@ -632,6 +749,13 @@ fn fixtures() -> Vec<(&'static str, Body)> {
         ("m8_b", m8_b()),
         ("m8_c", m8_c()),
         ("m8_conditional", m8_conditional()),
+        ("x2_init", x2_init()),
+        ("x2_copy", x2_copy()),
+        ("x2_move", x2_move()),
+        ("x2_write", x2_write()),
+        ("x3", x3()),
+        ("x4", x4()),
+        ("two_leaves_at_an_exit", two_leaves_at_an_exit()),
     ]
 }
 
@@ -1356,7 +1480,7 @@ fn t_s1_11_every_path_releases_each_initialization_exactly_once() {
         accepted += 1;
         model::check(name, &body, &analysis);
     }
-    assert!(accepted >= 30, "{accepted} accepted fixtures walked");
+    assert!(accepted >= 39, "{accepted} accepted fixtures walked");
 }
 
 /// The traces the native programs of `azro-codegen/tests/last_use_release.rs`
@@ -1373,6 +1497,13 @@ fn the_traces_of_the_native_programs() {
         ("m6", m6(), vec!["a0u0u0r0L0;", "a0u0r0L0;", "a0u0r0FL0;"]),
         ("m8_a", m8_a(), vec!["a0u0r0L0;", "a0u0r0EL0;"]),
         ("m8_b", m8_b(), vec!["a0u0r0L0;", "a0r0EL0;"]),
+        ("x2_init", x2_init(), vec!["a0u0r0L0;"]),
+        ("m1b", m1b(), vec!["u?a1r1L0;", "a1u1r1a1r1L0;"]),
+        // The model merges the paths that reach a point in the same state,
+        // so a loop completes the walk on its first iteration alone; the
+        // native program runs the later iterations (the inputs 2 and 4 of
+        // `m1c_...` in `azro-codegen/tests/last_use_release.rs`).
+        ("m1c_loop", m1c_loop(), vec!["u?a1r1L0;"]),
     ] {
         let analysis = analyze(&body);
         assert!(analysis.is_accepted(), "{name}");
@@ -1384,5 +1515,279 @@ fn the_traces_of_the_native_programs() {
                 "{name}: {trace} is a path; the paths are {paths:?}"
             );
         }
+    }
+}
+
+// ----- the counterexamples of the review VERIFY-19 -----
+
+/// The names of the owners a table releases: `local` of each entry.
+fn owners_of(names: impl IntoIterator<Item = LocalId>) -> BTreeSet<String> {
+    names.into_iter().map(|local| local.0.to_string()).collect()
+}
+
+/// The owners released somewhere by the tables of `analysis`: at a site, at
+/// an exit or by an assignment.
+fn released_owners(analysis: &Analysis) -> BTreeSet<String> {
+    let sites = analysis.last_use_releases.iter().map(|site| site.local);
+    let exits = analysis
+        .cleanup
+        .iter()
+        .flat_map(|cleanup| cleanup.actions.iter().map(|action| action.local));
+    let assignments = analysis
+        .implicit_releases
+        .iter()
+        .map(|release| release.local);
+    owners_of(sites.chain(exits).chain(assignments))
+}
+
+/// The same body with every owner of pure memory an owner of a handle: no
+/// site, every owner released on each exit when it holds a value there. The
+/// tables the analysis computed before the decision, read from the code of
+/// today.
+fn as_handle_owners(body: &Body) -> Body {
+    let mut today = body.clone();
+    for local in &mut today.locals {
+        if local.release == ReleaseEffect::Free {
+            local.release = ReleaseEffect::Exit;
+        }
+    }
+    today
+}
+
+// T-S1-20: the corpus against the tables of today, as a test. TYPES-07
+// compared them by hand through a probe; here the tables of today are those
+// the analysis computes when no owner is of pure memory, anchored to the
+// exit tables TYPES-07 recorded at `23c212e`
+// (`scratch/AZ-0142/types-07/tables-of-today-23c212e.txt`) for the fixtures
+// whose text did not change since.
+#[test]
+fn t_s1_20_the_corpus_keeps_the_verdicts_and_the_released_owners_of_today() {
+    type Today = (ExitTable, Vec<(String, Vec<usize>, Vec<usize>)>);
+    let recorded: &[(&str, Today)] = &[
+        (
+            "f1",
+            (
+                vec![(ExitKind::Return, 99, vec![always("v.x")])],
+                Vec::new(),
+            ),
+        ),
+        (
+            "f2",
+            (
+                vec![(ExitKind::Return, 99, vec![always("b"), always("a")])],
+                Vec::new(),
+            ),
+        ),
+        (
+            "f3",
+            (
+                vec![(ExitKind::Return, 99, vec![always("p"), always("h")])],
+                Vec::new(),
+            ),
+        ),
+        (
+            "f5",
+            (
+                vec![(ExitKind::Return, 99, vec![flagged("a", 0)])],
+                vec![("a".to_string(), vec![5], Vec::new())],
+            ),
+        ),
+        (
+            "f6b",
+            (
+                vec![
+                    (ExitKind::ScopeExit, 3, vec![always("a")]),
+                    (ExitKind::ScopeExit, 7, vec![always("a")]),
+                ],
+                Vec::new(),
+            ),
+        ),
+        (
+            "m6",
+            (
+                vec![
+                    (ExitKind::Return, 7, vec![always("a")]),
+                    (ExitKind::ReturnError, 11, vec![always("a")]),
+                    (ExitKind::Return, 99, vec![always("a")]),
+                ],
+                Vec::new(),
+            ),
+        ),
+        (
+            "m8_conditional",
+            (
+                vec![
+                    (ExitKind::ErrorBlock, 8, vec![flagged("a.x", 0)]),
+                    (ExitKind::Return, 99, vec![flagged("a.x", 0)]),
+                ],
+                vec![("a.x".to_string(), vec![5], Vec::new())],
+            ),
+        ),
+    ];
+    for (name, body) in fixtures() {
+        let today = analyze(&as_handle_owners(&body));
+        if let Some((_, (exits_of_today, flags_of_today))) =
+            recorded.iter().find(|(recorded, _)| *recorded == name)
+        {
+            assert_eq!(exits(&today), *exits_of_today, "{name}: the exits of today");
+            assert_eq!(flags(&today), *flags_of_today, "{name}: the flags of today");
+        }
+        assert!(today.last_use_releases.is_empty(), "{name}: no site today");
+        let analysis = analyze(&body);
+        // The verdict is a property of the body: the release at the last use
+        // refuses nothing and accepts nothing. (The bodies of M4 are refused
+        // for the rule L1, which the analysis did not have before the
+        // decision: T-S1-10.)
+        assert_eq!(analysis.identifiers(), today.identifiers(), "{name}");
+        // The decision moves the release of an owner of pure memory from an
+        // exit to its last use; it releases no owner that today released
+        // not, and forgets none.
+        assert_eq!(
+            released_owners(&analysis),
+            released_owners(&today),
+            "{name}"
+        );
+    }
+}
+
+// T-S1-21 (X2): a write into a part of an owner is a use of its block
+// (rule D2), never the definition of the owner. The owner is released after
+// the write, once, and the write releases no old value: the element type of
+// an owner of pure memory has no release.
+#[test]
+fn t_s1_21_a_write_into_a_part_of_an_owner_is_a_use_of_its_block() {
+    for (name, body, line, index) in [
+        ("x2_init", x2_init(), 3, 2),
+        ("x2_copy", x2_copy(), 4, 3),
+        ("x2_move", x2_move(), 4, 3),
+    ] {
+        let analysis = analyze(&body);
+        assert!(
+            analysis.is_accepted(),
+            "{name}: {}",
+            analysis.render("test.az")
+        );
+        assert_eq!(
+            sites(&analysis),
+            vec![("o.f".to_string(), pt(0, index), line, ReleaseMode::Always)],
+            "{name}: released after the write"
+        );
+        assert_eq!(
+            exits(&analysis),
+            vec![],
+            "{name}: the return releases nothing"
+        );
+        assert!(
+            analysis.implicit_releases.is_empty(),
+            "{name}: the write into a part releases no old value: {:?}",
+            implicit(&analysis)
+        );
+        assert!(analysis.drop_flags.is_empty(), "{name}");
+    }
+    // The control: a plain write has no definition target and was already a
+    // use.
+    let analysis = analyze(&x2_write());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("o.f".to_string(), pt(0, 2), 3, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert!(analysis.implicit_releases.is_empty());
+}
+
+// T-S1-22 (X3): an unconditional site of a leaf that has a drop flag clears
+// it. The table says so; the lowering must do so (`x3_...` in
+// `azro-codegen/tests/last_use_release.rs`), or the path through the arm
+// releases the owner twice.
+#[test]
+fn t_s1_22_an_unconditional_site_clears_the_flag_of_its_leaf() {
+    let body = x3();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(1, 1), 6, ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::Return, 99, vec![flagged("a", 0)])]
+    );
+    assert_eq!(flags(&analysis), vec![("a".to_string(), vec![2], vec![6])]);
+    model::check("x3", &body, &analysis);
+    let paths = model::paths();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["a0r0L0;".to_string(), "a0u0r0L0;".to_string()])
+    );
+}
+
+// T-S1-23 (X4): one release per owner per point. The leaves of one owner
+// that hold a value at a release point form one release of its block; the
+// model releases it once and the lowering emits one call (`x4_...` of
+// `azro-codegen/tests/last_use_release.rs`).
+#[test]
+fn t_s1_23_two_leaves_of_one_owner_form_one_release() {
+    let body = x4();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("rec.a".to_string(), pt(0, 4), 5, ReleaseMode::Always),
+            ("rec.b".to_string(), pt(0, 4), 5, ReleaseMode::Always),
+        ],
+        "the site names the two leaves the owner holds there"
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert!(
+        analysis.implicit_releases.is_empty(),
+        "a write into a part of an owner of pure memory releases no old value: {:?}",
+        implicit(&analysis)
+    );
+    model::check("x4", &body, &analysis);
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from(["a0u0u0u0r0L0;".to_string()])
+    );
+
+    // At an exit: the two leaves of the owner of a handle form one release.
+    let body = two_leaves_at_an_exit();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(
+        sites(&analysis).is_empty(),
+        "an owner of a handle has no site"
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::Return, 99, vec![always("rec.a"), always("rec.b")])]
+    );
+    model::check("two_leaves_at_an_exit", &body, &analysis);
+    assert_eq!(model::paths(), BTreeSet::from(["a0r0L0;".to_string()]));
+}
+
+/// The body of X4 as the review wrote it, the owner never initialized as a
+/// whole: prints the tables of the analysis and the verdict of the model.
+/// The analysis accepts the body; the model refuses it at the first write,
+/// which uses a block that was never allocated (a gap of the move checker
+/// that predates the decision, recorded in the findings of TYPES-09). Run
+/// with `--nocapture` to read it.
+#[test]
+fn probe_x4_unallocated() {
+    let body = x4_unallocated();
+    let analysis = analyze(&body);
+    print!("{}", tables("x4_unallocated", &body));
+    let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        model::check("x4_unallocated", &body, &analysis)
+    }));
+    match verdict {
+        Ok(()) => println!("  model: accepted"),
+        Err(payload) => println!(
+            "  model: refused: {}",
+            payload
+                .downcast_ref::<String>()
+                .map_or_else(String::new, Clone::clone)
+        ),
     }
 }

@@ -11,14 +11,30 @@
 //!
 //! | Mode | LLVM IR |
 //! |---|---|
-//! | `Always` | `%p = load ptr, ptr %owner` then `call void @release(ptr %p)` |
-//! | `IfFlag(f)` | `%flag = load i8, ptr %flag_f`; `%set = icmp ne i8 %flag, 0`; `br %set, %release, %after`; in `%release`: the two instructions of `Always`, then `store i8 0, ptr %flag_f` and `br %after` |
+//! | `Always` | `%p = load ptr, ptr %owner` and `call void @release(ptr %p)`; then `store i8 0, ptr %flag_f` when the leaf has a drop flag |
+//! | `IfFlag` | `%flag = load i8, ptr %flag_f`; `%set = icmp ne i8 %flag, 0`; `br %set, %release, %after`; in `%release`: the two instructions of `Always`, then `store i8 0, ptr %flag_f` and `br %after` |
 //!
 //! On a path that reaches an `IfFlag` point without an allocation the flag
-//! is clear and the branch emits nothing. No instruction kind, no guard and
-//! no bookkeeping are added: the drop flag of an exit is read at one more
-//! kind of place. A program that releases nothing implicitly has no release
-//! point, so the lowering emits nothing for it.
+//! is clear and the branch emits nothing. The release clears the flag of its
+//! leaf in both modes (rule R5: the flag is cleared by every release): the
+//! tables of the analysis say so for every site, and an unconditional site
+//! whose leaf has a flag is followed, on some paths, by an exit or an
+//! assignment that reads that flag (the counterexample X3 of the review
+//! VERIFY-19: left set, it released the owner a second time).
+//!
+//! One release per owner per release point. The analysis names leaves, and
+//! several leaves of one owner may hold a value at one point; they form one
+//! release of the block of that owner, since one call frees it. The entries
+//! of [`lower_releases`] that share the slot of an owner are grouped:
+//! unconditional when one of them is `Always`, otherwise guarded by the
+//! flags of its leaves, the first that is set, and the release clears every
+//! one of them (the counterexample X4 of the review VERIFY-19: one call per
+//! entry freed the block twice).
+//!
+//! No instruction kind, no guard and no bookkeeping are added: the drop flag
+//! of an exit is read at one more kind of place, and cleared at one more. A
+//! program that releases nothing implicitly has no release point, so the
+//! lowering emits nothing for it.
 //!
 //! The module depends on Inkwell and on the standard library alone, so that
 //! it can be included where the builder of the explicit domain lowers a
@@ -40,8 +56,19 @@ pub enum ReleaseMode {
     /// The owner holds a value on every path that reaches the point.
     Always,
     /// The owner holds a value on some paths only: the release runs when the
-    /// drop flag with this index is set.
-    IfFlag(usize),
+    /// drop flag of the leaf is set.
+    IfFlag,
+}
+
+/// One leaf released at a release point: the frame slot of its owner and
+/// the drop flag of the leaf when it has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Leaf<'ctx> {
+    /// The frame slot of the owner (an `alloca` of `ptr`): the block.
+    pub owner: PointerValue<'ctx>,
+    /// The index of the drop flag of the leaf in [`ReleaseContext::flags`],
+    /// when the leaf has one. Every release of the leaf clears it.
+    pub flag: Option<usize>,
 }
 
 /// What the lowering of a release point needs for one function.
@@ -78,79 +105,143 @@ impl From<BuilderError> for ReleaseError {
     }
 }
 
-/// Emits one release of the owner whose block is in the frame slot `owner`
-/// (an `alloca` of `ptr`), at the position of the builder, in `mode`.
-///
-/// In the mode [`ReleaseMode::IfFlag`] the current block ends in a branch
-/// around the release: two blocks are appended to `function`, named with
-/// `prefix`, and the builder continues at the entry of the second, so the
-/// caller lowers what follows the release point there. In the mode
-/// [`ReleaseMode::Always`] nothing moves.
+/// Emits one release of the owner of `leaf`, at the position of the
+/// builder, in `mode`: the one entry of [`lower_releases`].
 pub fn lower_release<'ctx>(
     context: &'ctx Context,
     builder: &Builder<'ctx>,
     function: FunctionValue<'ctx>,
     release_context: &ReleaseContext<'ctx>,
-    owner: PointerValue<'ctx>,
+    leaf: Leaf<'ctx>,
     mode: ReleaseMode,
     prefix: &str,
 ) -> Result<(), ReleaseError> {
-    match mode {
-        ReleaseMode::Always => emit_release(builder, release_context, owner),
-        ReleaseMode::IfFlag(index) => {
-            let flag = *release_context.flags.get(index).ok_or_else(|| {
-                ReleaseError(format!(
-                    "no drop flag with the index {index} in this function"
-                ))
-            })?;
-            let loaded = builder
-                .build_load(release_context.flag_type, flag, &format!("{prefix}flag"))?
-                .into_int_value();
-            let set = builder.build_int_compare(
-                IntPredicate::NE,
-                loaded,
-                release_context.flag_type.const_zero(),
-                &format!("{prefix}set"),
-            )?;
-            let release_block: BasicBlock<'ctx> =
-                context.append_basic_block(function, &format!("{prefix}release"));
-            let after: BasicBlock<'ctx> =
-                context.append_basic_block(function, &format!("{prefix}after"));
-            builder.build_conditional_branch(set, release_block, after)?;
-            builder.position_at_end(release_block);
-            emit_release(builder, release_context, owner)?;
-            builder.build_store(flag, release_context.flag_type.const_zero())?;
-            builder.build_unconditional_branch(after)?;
-            builder.position_at_end(after);
-            Ok(())
-        }
-    }
+    lower_releases(
+        context,
+        builder,
+        function,
+        release_context,
+        &[(leaf, mode)],
+        prefix,
+    )
 }
 
-/// Emits the releases of one release point, in the order the analysis lists
-/// them: the leaves of one owner form one release of that owner, then the
-/// next owner. A release under a flag ends the current block; the builder
-/// continues in the last continuation.
+/// Emits the releases of one release point, one per owner.
+///
+/// The entries are the leaves the analysis names at the point, in its
+/// order; those that share the slot of an owner form one release of its
+/// block, unconditional when one of them is [`ReleaseMode::Always`] and
+/// guarded by the flags of its leaves otherwise. An unconditional release
+/// emits the two instructions of today and clears the flags of the leaves
+/// that have one. A release under a flag ends the current block with a
+/// branch around the release: two blocks are appended to `function` per
+/// flag, named with `prefix`, and the builder continues at the entry of the
+/// last continuation, so the caller lowers what follows the release point
+/// there.
 pub fn lower_releases<'ctx>(
     context: &'ctx Context,
     builder: &Builder<'ctx>,
     function: FunctionValue<'ctx>,
     release_context: &ReleaseContext<'ctx>,
-    releases: &[(PointerValue<'ctx>, ReleaseMode)],
+    releases: &[(Leaf<'ctx>, ReleaseMode)],
     prefix: &str,
 ) -> Result<(), ReleaseError> {
-    for (index, (owner, mode)) in releases.iter().enumerate() {
-        lower_release(
-            context,
-            builder,
-            function,
-            release_context,
-            *owner,
-            *mode,
-            &format!("{prefix}{index}."),
-        )?;
+    let mut groups: Vec<Group<'ctx>> = Vec::new();
+    for (leaf, mode) in releases {
+        if *mode == ReleaseMode::IfFlag && leaf.flag.is_none() {
+            return Err(ReleaseError(
+                "a release under a flag for a leaf that has none".to_string(),
+            ));
+        }
+        let group = match groups.iter_mut().find(|group| group.owner == leaf.owner) {
+            Some(group) => group,
+            None => {
+                groups.push(Group {
+                    owner: leaf.owner,
+                    always: false,
+                    flags: Vec::new(),
+                });
+                groups
+                    .last_mut()
+                    .expect("the group of an owner, just pushed")
+            }
+        };
+        group.always |= *mode == ReleaseMode::Always;
+        if let Some(flag) = leaf.flag
+            && !group.flags.contains(&flag)
+        {
+            group.flags.push(flag);
+        }
+    }
+    for (index, group) in groups.iter().enumerate() {
+        let prefix = format!("{prefix}{index}.");
+        if group.always {
+            emit_release(builder, release_context, group.owner)?;
+            clear_flags(builder, release_context, &group.flags)?;
+            continue;
+        }
+        // Under the flags of the leaves, one after the other: the first that
+        // is set releases the block and clears them all, so no later guard
+        // releases it again. Every entry of a guarded group is under a flag
+        // and has one (checked above), so the list is not empty.
+        let after: BasicBlock<'ctx> =
+            context.append_basic_block(function, &format!("{prefix}after"));
+        let release: BasicBlock<'ctx> =
+            context.append_basic_block(function, &format!("{prefix}release"));
+        let last = group.flags.len() - 1;
+        for (position, flag) in group.flags.iter().enumerate() {
+            let slot = flag_slot(release_context, *flag)?;
+            let loaded = builder
+                .build_load(
+                    release_context.flag_type,
+                    slot,
+                    &format!("{prefix}flag{position}"),
+                )?
+                .into_int_value();
+            let set = builder.build_int_compare(
+                IntPredicate::NE,
+                loaded,
+                release_context.flag_type.const_zero(),
+                &format!("{prefix}set{position}"),
+            )?;
+            let clear = if position == last {
+                after
+            } else {
+                context.append_basic_block(function, &format!("{prefix}guard{position}"))
+            };
+            builder.build_conditional_branch(set, release, clear)?;
+            if position != last {
+                builder.position_at_end(clear);
+            }
+        }
+        builder.position_at_end(release);
+        emit_release(builder, release_context, group.owner)?;
+        clear_flags(builder, release_context, &group.flags)?;
+        builder.build_unconditional_branch(after)?;
+        builder.position_at_end(after);
     }
     Ok(())
+}
+
+/// One release of an owner at a release point: what its entries say together.
+struct Group<'ctx> {
+    /// The slot of the owner: the entries of one owner share it.
+    owner: PointerValue<'ctx>,
+    /// One entry is unconditional: the block holds a value on every path.
+    always: bool,
+    /// The drop flags of the leaves, each once, in the order of the entries.
+    flags: Vec<usize>,
+}
+
+fn flag_slot<'ctx>(
+    release_context: &ReleaseContext<'ctx>,
+    flag: usize,
+) -> Result<PointerValue<'ctx>, ReleaseError> {
+    release_context.flags.get(flag).copied().ok_or_else(|| {
+        ReleaseError(format!(
+            "no drop flag with the index {flag} in this function"
+        ))
+    })
 }
 
 /// The release of today: the block of the owner, then one call to the
@@ -162,5 +253,21 @@ fn emit_release<'ctx>(
 ) -> Result<(), ReleaseError> {
     let block = builder.build_load(release_context.pointer_type, owner, "block")?;
     builder.build_call(release_context.release, &[block.into()], "")?;
+    Ok(())
+}
+
+/// Clears the drop flags of the leaves of an owner after its release,
+/// whatever the mode of the release (rule R5).
+fn clear_flags<'ctx>(
+    builder: &Builder<'ctx>,
+    release_context: &ReleaseContext<'ctx>,
+    flags: &[usize],
+) -> Result<(), ReleaseError> {
+    for &flag in flags {
+        builder.build_store(
+            flag_slot(release_context, flag)?,
+            release_context.flag_type.const_zero(),
+        )?;
+    }
     Ok(())
 }

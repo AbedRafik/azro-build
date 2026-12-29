@@ -16,6 +16,17 @@
 //! never changes the body. The walk of the exits reports the borrows that
 //! escape their owner, and the walk of the sites reports none: it is the
 //! invariant that binds the liveness through the loans to the sites.
+//!
+//! One release per owner per release point. The tables name leaves, since a
+//! leaf is initialized, moved and flagged on its own; the entries of one
+//! table that name leaves of one owner at one point form one release of the
+//! block of that owner, which every reader of the tables executes as one:
+//! unconditional when one of the entries is [`ReleaseMode::Always`],
+//! otherwise under the drop flags of those leaves, the first that is set,
+//! and the release clears every one of them. A leaf holds a value only
+//! inside the block of its owner, so the block exists on a path exactly
+//! when one of its leaves does (the counterexample X4 of the review
+//! VERIFY-19).
 
 use crate::access::{definition, moves_on_read, place_name, statement_accesses};
 use crate::borrows::{BorrowAnalysis, LoanId};
@@ -368,12 +379,18 @@ pub fn analyze_cleanup(
         });
     }
     // An assignment releases the old value of its target when the target
-    // still holds one after the sites (the tables of the second pass).
+    // still holds one after the sites (the tables of the second pass). The
+    // element type of an owner of pure memory has no release (rule D1): an
+    // assignment into a part of such an owner releases no old value, the
+    // block is released as a whole by a whole assignment, a site or an exit.
     for &(point, ref target) in assignments {
         let index = cfg.index_of(point);
         let Some(path) = paths.get(target) else {
             continue;
         };
+        if body.locals[target.base.0].release == ReleaseEffect::Free && !target.is_plain_local() {
+            continue;
+        }
         for leaf in paths.leaves(path) {
             let Some((_, mode)) = mode_of(leaf, &uninit[index], &maybe_init[index], &mut flags)
             else {
