@@ -7,13 +7,17 @@
 //! writes nothing: an ordinary file has no obligation, and a verified file
 //! permits an artifact only when every required obligation is proved.
 //!
-//! [`verify_module`] is the one entry point. The activation is never computed
-//! here: it is the answer of `Module::verification`, taken as is.
+//! [`verify_module`] is the one entry point of the verification. The
+//! activation is never computed here: it is the answer of
+//! `Module::verification`, taken as is. The native entry,
+//! [`translate_module`], verifies a verified file through it, then erases the
+//! proof evidence of the admitted file and translates it as an ordinary file.
 
 pub mod clauses;
 pub mod lines;
 pub mod translate;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use azro_analysis::paths::AtReturn;
@@ -303,23 +307,34 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
 /// top level of a file: the module body, `@module`.
 pub const MODULE_BODY: &str = "module";
 
-/// Translates an ordinary file (one without `@verify`) into the Typed IR its
-/// native executable is lowered from (the native entry, slice R1).
+/// Translates a file into the Typed IR its native executable is lowered from
+/// (the native entry, slice R1).
 ///
 /// `module` is the parsed file and `source` the text it was parsed from: the
 /// spans of the AST are byte offsets in that text. `name` names the module of
-/// the IR. Every function of the file goes through
-/// [`translate::check_signature`] and the translation of its body, which
-/// [`verify_module`] uses as well, in the mode of the native entry: a `while`
-/// loop with `break` and `continue`, `and` and `or`, and a call of a function
-/// defined before it, written with the result of that function. The
-/// statements of the top level are the module body `@module`, the last
-/// function as the fixtures of the backend are. A construct outside the
-/// subset gives one diagnostic per function that holds one, with the
-/// function, the construct and its position, and no function is produced for
-/// it: the result is then `Err` with the diagnostics. A verified file is
-/// refused: the verification decides it. The function takes shared
-/// references only and writes no file.
+/// the IR. An ordinary file is translated as it is. A verified file (a
+/// `@verify` directive or an `unsafe contract` clause) goes through the gate
+/// first (decisions D0019 and D0022): [`verify_module`] decides under the
+/// edition the commands open, a file it refuses is refused here with one
+/// diagnostic and none of its functions is translated, and a file it admits
+/// is erased of its proof evidence ([`Module::without_proof_evidence`]: the
+/// directive, the profiles, the clauses) before the translation, so that it
+/// is translated exactly as its ordinary twin. The erasure runs after the
+/// gate and on an admitted file only.
+///
+/// Every function of the file goes through [`translate::check_signature`] and
+/// the translation of its body, which [`verify_module`] uses as well, in the
+/// mode of the native entry: a `while` loop with `break` and `continue`,
+/// `and` and `or`, and a call of a function defined before it, written with
+/// the result of that function. The statements of the top level are the module
+/// body `@module`, the last function as the fixtures of the backend are. A
+/// construct outside the subset gives one diagnostic per function that holds
+/// one, with the function, the construct and its position, and no function is
+/// produced for it: the result is then `Err` with the diagnostics. A contract
+/// clause that reaches the translation is a clause without the directive
+/// (the error E-VFY-DIRECTIVE of decision D0023), which no verification
+/// erased: it is refused the same way. The function takes shared references
+/// only and writes no file.
 pub fn translate_module(
     module: &Module,
     name: &str,
@@ -330,12 +345,23 @@ pub fn translate_module(
     let at_file = |construct: &str, span: Span| {
         TranslationDiagnostic::new(MODULE_BODY, Outside::new(construct, span), &lines)
     };
-    if module.verification().is_verified {
-        return Err(vec![at_file(
-            "a verified file (a `@verify` directive), which the native entry does not translate",
-            Span::new(0, 0),
-        )]);
-    }
+    let module: Cow<'_, Module> = if module.verification().is_verified {
+        // The gate, before anything is translated or erased. The commands
+        // verify with the edition they open; the same edition decides here.
+        let edition = Edition::open_default();
+        let report = verify_module(module, &edition, source);
+        if !report.artifact_permitted || !report.diagnostics.is_empty() {
+            return Err(vec![at_file(
+                "a verified file the verification refuses: a required obligation is not proved or a construct is outside the verified fragment",
+                Span::new(0, 0),
+            )]);
+        }
+        // Admitted: the proof evidence is erased, and the file is translated
+        // as the ordinary file it is for the code generation.
+        Cow::Owned(module.without_proof_evidence())
+    } else {
+        Cow::Borrowed(module)
+    };
     let mut defs: Vec<&FnDef> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
     let mut body: Vec<Stmt> = Vec::new();
@@ -358,8 +384,11 @@ pub fn translate_module(
                     ));
                 }
                 if !def.contracts.is_empty() {
+                    // Only a clause without the directive reaches this point:
+                    // the clauses of a verified file are erased above, and an
+                    // `unsafe contract` clause activates its file.
                     diagnostics.push(at(
-                        "a contract clause, which the native entry does not translate",
+                        "a contract clause without the directive `@verify` (the error E-VFY-DIRECTIVE)",
                     ));
                 }
                 if def.mem_explicit.is_some() {

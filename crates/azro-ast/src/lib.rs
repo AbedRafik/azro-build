@@ -218,6 +218,26 @@ impl Module {
         None
     }
 
+    /// The file without its proof evidence (the erasure of the verification,
+    /// decisions D0019 and D0022): the `@verify` directive, with its profiles,
+    /// and the contract clauses of every function of the file
+    /// (`Module::functions`: the functions of the file, its methods and its
+    /// nested functions). Every other node is the same node at the same span:
+    /// the statements, the explicit memory policy, the names. The result is an
+    /// ordinary file: `Module::verification` answers that it is not verified,
+    /// whether the directive or an `unsafe contract` clause activated the
+    /// file. An ordinary file is returned equal to itself.
+    ///
+    /// The evidence is erased once the verification admitted the file, never
+    /// before: the clauses are the obligations, and a file without its clauses
+    /// can no longer be verified. The caller verifies the file first.
+    pub fn without_proof_evidence(&self) -> Module {
+        let mut module = self.clone();
+        module.verify = None;
+        erase_contracts(&mut module.stmts);
+        module
+    }
+
     /// Every function definition of the file in source order: the functions
     /// of the file, its methods and its nested functions, whatever the
     /// activation of the file. They are the functions the verification covers
@@ -293,6 +313,86 @@ fn collect_functions<'a>(stmts: &'a [Stmt], functions: &mut Vec<ScopedFn<'a>>) {
                 }
                 if let Some(body) = finally_body {
                     collect_functions(body, functions);
+                }
+            }
+            StmtKind::Let { .. }
+            | StmtKind::LetDestruct { .. }
+            | StmtKind::Assign { .. }
+            | StmtKind::AugAssign { .. }
+            | StmtKind::Return(_)
+            | StmtKind::Expr(_)
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Pass
+            | StmtKind::Raise(_)
+            | StmtKind::Import { .. }
+            | StmtKind::FromImport { .. }
+            | StmtKind::Export { .. } => {}
+        }
+    }
+}
+
+/// Erases the contract clauses of every function definition of `stmts`, and of
+/// the statement lists they hold: the walk of `collect_functions` with a
+/// mutable access, so that a file without its proof evidence has no function
+/// the verification could cover. Every variant that holds statements is
+/// visited: a statement list the walk skipped would leave the clauses of its
+/// functions in the file.
+fn erase_contracts(stmts: &mut [Stmt]) {
+    for stmt in stmts {
+        match &mut stmt.node {
+            StmtKind::FnDef(def) => {
+                def.contracts.clear();
+                erase_contracts(&mut def.body);
+            }
+            StmtKind::ClassDef(class) => erase_contracts(&mut class.body),
+            StmtKind::If {
+                then_body,
+                elif_clauses,
+                else_body,
+                ..
+            } => {
+                erase_contracts(then_body);
+                for (_, body) in elif_clauses {
+                    erase_contracts(body);
+                }
+                if let Some(body) = else_body {
+                    erase_contracts(body);
+                }
+            }
+            StmtKind::Unless {
+                body, else_body, ..
+            } => {
+                erase_contracts(body);
+                if let Some(body) = else_body {
+                    erase_contracts(body);
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Until { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::Repeat { body, .. } => erase_contracts(body),
+            StmtKind::Match {
+                arms, else_body, ..
+            } => {
+                for arm in arms {
+                    erase_contracts(&mut arm.body);
+                }
+                if let Some(body) = else_body {
+                    erase_contracts(body);
+                }
+            }
+            StmtKind::Try {
+                body,
+                catch_clause,
+                finally_body,
+            } => {
+                erase_contracts(body);
+                if let Some(catch) = catch_clause {
+                    erase_contracts(&mut catch.body);
+                }
+                if let Some(body) = finally_body {
+                    erase_contracts(body);
                 }
             }
             StmtKind::Let { .. }
