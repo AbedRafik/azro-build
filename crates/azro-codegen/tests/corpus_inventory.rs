@@ -127,6 +127,26 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "syntax_string_escapes",
         "accepted from source by the native entry (slice R1e): each line prints one literal with its escapes through `const.str`, `box` and R3; the driver waits for a hand-built fixture",
     ),
+    (
+        "lists",
+        "accepted from source by the native entry (AZ-0099, slice 4b): the list literal, the index from the start and the end, the length, the assignment to an index and a nested list through R23 to R27; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_append",
+        "accepted from source by the native entry (AZ-0099, slice 4b): `append` on a list literal through R27; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_index_out_of_range",
+        "accepted from source by the native entry (AZ-0099, slice 4b): an index past the end raises the error 17 of R25 with the recorded text; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_index_type_error",
+        "accepted from source by the native entry (AZ-0099, slice 4b): a float index is checked by R16 before R25 and raises the recorded text; the driver waits for a hand-built fixture",
+    ),
+    (
+        "syntax_multiline_brackets",
+        "accepted from source by the native entry (AZ-0099, slice 4b): line breaks and a trailing comma inside a list literal; the driver waits for a hand-built fixture",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -284,8 +304,16 @@ pub const ANNOTATION: Reason = Reason::translated(
     "a type annotation other than `int`",
 );
 pub const LIST: Reason = Reason::translated(
-    "a list literal and the operations on lists: they allocate at run time; they wait for the managed heap (AZ-0099)",
-    "a list",
+    "a slice of a list (`xs[a:b]`): it builds a list at run time; the literal, the index, the assignment to an index, `append` and `len` are served since AZ-0099 (slice 4b), and the slice waits for a later slice of that card",
+    "a slice",
+);
+pub const MEMBERSHIP: Reason = Reason::translated(
+    "the operator `in` on a list (`2 in [1, 2]`): membership waits for the slice 4e of AZ-0099",
+    "the operator `in`",
+);
+pub const LIST_EQUALITY: Reason = Reason::translated(
+    "the equality of two lists (`[1, 2] == [1, 2]`): it waits for the slice 4e of AZ-0099 (membership, identity and the element-wise equality)",
+    "the operator `==` on a boxed value",
 );
 pub const DICT: Reason = Reason::translated(
     "a dict literal and the operations on dicts: they allocate at run time; they wait for the managed heap (AZ-0099)",
@@ -387,7 +415,7 @@ const REFUSED_L0: &[Refused] = &[
     refused("syntax_lambda", &LAMBDA, 2, 10),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
-    refused("syntax_membership_and_identity", &LIST, 2, 8),
+    refused("syntax_membership_and_identity", &MEMBERSHIP, 2, 3),
     refused("syntax_nested_functions", &NESTED_FUNCTION, 4, 5),
     refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
     refused("syntax_pipeline", &IMPORT, 2, 1),
@@ -409,12 +437,10 @@ const REFUSED_L1: &[Refused] = &[
     refused("for_tuple", &FOR_COLLECTION, 2, 1),
     refused("list_filter", &IMPORT, 4, 1),
     refused("list_filter_predicate_error", &IMPORT, 3, 1),
-    refused("list_index_out_of_range", &LIST, 2, 8),
-    refused("list_index_type_error", &LIST, 2, 8),
     refused("list_map", &IMPORT, 4, 1),
     refused("list_map_callee_error", &IMPORT, 3, 1),
     refused("list_map_not_callable", &IMPORT, 3, 1),
-    refused("lists", &LIST, 3, 8),
+    refused("lists_equality", &LIST_EQUALITY, 2, 3),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
     refused("null_value", &NONE_VALUE, 3, 3),
     refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
@@ -432,11 +458,11 @@ const REFUSED_L1: &[Refused] = &[
     refused("removed_none_capitalised", &REMOVED_KEYWORD, 1, 7),
     refused("removed_params_without_parens", &REMOVED_PARAMETERS, 1, 8),
     refused("removed_true", &REMOVED_KEYWORD, 1, 7),
-    refused("slice_bound_type_error", &LIST, 3, 6),
-    refused("slice_empty", &LIST, 4, 6),
-    refused("slice_list", &LIST, 4, 6),
+    refused("slice_bound_type_error", &LIST, 4, 3),
+    refused("slice_empty", &LIST, 5, 3),
+    refused("slice_list", &LIST, 5, 3),
     refused("slice_operand_type_error", &SLICE_OF_INT, 3, 3),
-    refused("slice_step_zero", &LIST, 3, 6),
+    refused("slice_step_zero", &LIST, 4, 3),
     refused("slice_string", &STRING_SLICE, 4, 3),
     refused("string_add_type_error", &PLUS_ON_STR, 2, 3),
     refused("string_concat_repeat", &STRING_REPETITION, 4, 3),
@@ -451,7 +477,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("syntax_destructure_list", &DESTRUCTURING, 2, 1),
     refused("syntax_dict_attribute_access", &DICT, 2, 9),
     refused("syntax_list_append", &IMPORT, 2, 1),
-    refused("syntax_multiline_brackets", &LIST, 2, 10),
     refused("syntax_multiline_string", &BUILT_IN, 6, 3),
     refused("syntax_raise_try_finally", &TRY, 6, 1),
     refused("syntax_range_step", &FOR_RANGE, 2, 1),
@@ -799,7 +824,9 @@ reason! {
     a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
     a_nested_function_definition_is_refused => NESTED_FUNCTION, "nested_function", ["fn outer()\n    base = 10\n    fn inner()\n        return base\n    return inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
-    a_list_is_refused_with_its_construct_and_its_position => LIST, "list", ["? [1, 2]\n", 1, 3];
+    a_slice_of_a_list_is_refused_with_its_construct_and_its_position => LIST, "list_slice", ["? [1, 2][0:1]\n", 1, 3];
+    membership_in_a_list_is_refused => MEMBERSHIP, "membership", ["? 2 in [1, 2]\n", 1, 3];
+    the_equality_of_two_lists_is_refused => LIST_EQUALITY, "list_equality", ["? [1, 2] == [1, 2]\n", 1, 3];
     a_dict_is_refused => DICT, "dict", ["? {\"a\": 1}\n", 1, 3];
     a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [a, b] = [10, 20]\n", 1, 1, "let {name} = {\"name\": \"Ada\"}\n", 1, 1];

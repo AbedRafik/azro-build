@@ -334,6 +334,14 @@ struct Abi<'ctx> {
     concat: FunctionValue<'ctx>,
     /// R19, the release of a handle.
     release: FunctionValue<'ctx>,
+    /// R16, the annotation check (AZ-0099, slice 4b).
+    type_check: FunctionValue<'ctx>,
+    /// R23 to R27, the services of the list (AZ-0099, slice 4b).
+    list_new: FunctionValue<'ctx>,
+    list_len: FunctionValue<'ctx>,
+    list_get: FunctionValue<'ctx>,
+    list_set: FunctionValue<'ctx>,
+    list_append: FunctionValue<'ctx>,
     /// R20, the allocation of an explicit block: the address goes to a
     /// caller's slot on `AZ_OK`.
     mem_alloc: FunctionValue<'ctx>,
@@ -464,6 +472,66 @@ impl<'ctx> Abi<'ctx> {
             ),
             None,
         );
+        // R16: `azro_status_t azro_err_type_check(azro_thread_t* ctx, const azro_value_t* v, uint32_t kinds)`.
+        let type_check = module.add_function(
+            abi::R16_ERR_TYPE_CHECK,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i32.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R23: `azro_status_t azro_list_new(azro_thread_t* ctx, uint64_t count, const azro_value_t* elements, azro_value_t* out)`.
+        let list_new = module.add_function(
+            abi::R23_LIST_NEW,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), i64.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R24: `azro_status_t azro_list_len(azro_thread_t* ctx, const azro_value_t* list, uint64_t* out)`.
+        let list_len = module.add_function(
+            abi::R24_LIST_LEN,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R25: `azro_status_t azro_list_get(azro_thread_t* ctx, const azro_value_t* list, int64_t index, azro_value_t* out)`.
+        let list_get = module.add_function(
+            abi::R25_LIST_GET,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R26: `azro_status_t azro_list_set(azro_thread_t* ctx, const azro_value_t* list, int64_t index, const azro_value_t* value)`.
+        let list_set = module.add_function(
+            abi::R26_LIST_SET,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R27: `azro_status_t azro_list_append(azro_thread_t* ctx, const azro_value_t* list, const azro_value_t* value)`.
+        let list_append = module.add_function(
+            abi::R27_LIST_APPEND,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
         let floor = module.add_function(
             abi::LLVM_FLOOR_F64,
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),
@@ -513,6 +581,12 @@ impl<'ctx> Abi<'ctx> {
             memcmp,
             concat,
             release,
+            type_check,
+            list_new,
+            list_len,
+            list_get,
+            list_set,
+            list_append,
             mem_alloc,
             mem_release,
             floor,
@@ -575,6 +649,12 @@ fn raises(op: &Op) -> bool {
             | Op::DynUnop { .. }
             // R20 returns a status: a failed allocation takes the error edge.
             | Op::MemBlockAlloc { .. }
+            // The list services return a status (R23 to R27).
+            | Op::ListNew { .. }
+            | Op::ListLen { .. }
+            | Op::ListGet { .. }
+            | Op::ListSet { .. }
+            | Op::ListAppend { .. }
     )
 }
 
@@ -1080,12 +1160,24 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// later slice moves the release to the receiver.
     fn crosses_no_boundary(&self, id: &ValueId, position: &str) -> Result<(), LoweringError> {
         if self.plan.managed.contains(id.as_str()) {
+            let (what, rule) = if self.plan.concatenations.contains(id.as_str()) {
+                (
+                    format!("the managed string {id}"),
+                    "a managed string does not cross a function boundary in this slice",
+                )
+            } else {
+                (
+                    format!("the list {id}"),
+                    "a list does not cross a function boundary in this slice",
+                )
+            };
             return Err(unsupported(
                 position,
-                format!("the managed string {id}"),
-                "a managed string does not cross a function boundary in this slice: the function \
-                 releases its handle on every exit (rule M5), so an argument or a returned value \
-                 would carry a released handle",
+                what,
+                format!(
+                    "{rule}: the function releases its handle on every exit (rule M5), so an \
+                         argument or a returned value would carry a released handle"
+                ),
             ));
         }
         // AZ-0145, section 3.6, rule 3: an owner or a reference of the explicit
@@ -1285,6 +1377,26 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let concatenations: Vec<&'f str> = self.plan.concatenations.iter().copied().collect();
         for id in concatenations {
             let slot = self.entry_handle_slot("concat.handle.")?;
+            self.handle_slots.push(slot);
+            self.handle_of.insert(id, slot);
+        }
+        // The slot of the handle of every `list.new` and `list.get` (AZ-0099,
+        // slice 4b), created before any block lowers: the creation roots the
+        // list, a read roots a reference element, and every exit releases
+        // each slot through R19 (the rule of the handle).
+        let lists: Vec<&'f str> = self
+            .ir
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .filter_map(|instruction| {
+                let id = instruction.result.as_ref()?;
+                matches!(instruction.op, Op::ListNew { .. } | Op::ListGet { .. })
+                    .then(|| id.as_str())
+            })
+            .collect();
+        for id in lists {
+            let slot = self.entry_handle_slot("list.handle.")?;
             self.handle_slots.push(slot);
             self.handle_of.insert(id, slot);
         }
@@ -2064,6 +2176,318 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(Val::Int(result))
     }
 
+    /// The box of an operand the verifier typed as a box (V13): a box is
+    /// taken as it is.
+    fn boxed_operand(
+        &self,
+        operand: &ValueId,
+        position: &str,
+    ) -> Result<StructValue<'ctx>, LoweringError> {
+        match self.value(operand)? {
+            Val::Box(boxed) => Ok(boxed),
+            _ => Err(self.internal(
+                position,
+                format!("operand {operand} is not a box where the verifier admitted a box"),
+            )),
+        }
+    }
+
+    /// A box stored to a slot of the entry block, so that its address can be
+    /// passed to a service (4.3).
+    fn box_slot(
+        &mut self,
+        boxed: StructValue<'ctx>,
+        prefix: &str,
+        position: &str,
+    ) -> Result<PointerValue<'ctx>, LoweringError> {
+        let slot = self.entry_alloca(self.abi.value, prefix)?;
+        self.builder
+            .build_store(slot, boxed)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(slot)
+    }
+
+    /// The index of a read or a store of a list, as an `i64`: an `int` as it
+    /// is; a box is checked through R16 first, which accepts `AZVK_INT`
+    /// alone and records the code 8 with its text otherwise (the recorded
+    /// `expected int, got float` of the corpus), then its payload is read as
+    /// the index (3.3).
+    fn list_index(
+        &mut self,
+        index: &ValueId,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        if self.ty(index)? == Type::Int {
+            return match self.value(index)? {
+                Val::Int(int) => Ok(int),
+                _ => Err(self.internal(
+                    position,
+                    format!("operand {index} is not an int where the verifier typed it int"),
+                )),
+            };
+        }
+        let boxed = self.boxed_operand(index, position)?;
+        let slot = self.box_slot(boxed, "list.index.", position)?;
+        let kinds = self.abi.i32.const_int(u64::from(abi::KINDS_INT), false);
+        let call = self
+            .builder
+            .build_call(
+                self.abi.type_check,
+                &[self.ctx().into(), slot.into(), kinds.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        Ok(self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value())
+    }
+
+    /// The slot of the handle of `defined`, a `list.new` or a `list.get`.
+    fn handle_slot(
+        &self,
+        defined: Option<&'f ValueId>,
+        position: &str,
+    ) -> Result<PointerValue<'ctx>, LoweringError> {
+        self.handle_of
+            .get(defined.map_or("", ValueId::as_str))
+            .copied()
+            .ok_or_else(|| {
+                self.internal(
+                    position,
+                    "a list form has no handle slot: the plan and the lowering differ",
+                )
+            })
+    }
+
+    /// `list.new`: the element boxes into an array of the entry block, then
+    /// R23 with the count and the address of the array; the status is tested
+    /// before the result is read; the handle of the box `AZVK_LIST` goes to
+    /// the slot of the frame that every exit releases through R19 (rule M5).
+    fn list_new(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        elements: &[ValueId],
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let elements_ty = self.abi.value.array_type(elements.len() as u32);
+        let mut array = elements_ty.const_zero();
+        for (index, element) in elements.iter().enumerate() {
+            let boxed = self.boxed_operand(element, position)?;
+            array = match self
+                .builder
+                .build_insert_value(array, boxed, index as u32, "")
+                .map_err(|error| self.llvm(position, error))?
+            {
+                AggregateValueEnum::ArrayValue(array) => array,
+                _ => unreachable!("an insertvalue on an array gives an array"),
+            };
+        }
+        let slots = self.entry_alloca(elements_ty.as_basic_type_enum(), "list.elements.")?;
+        self.builder
+            .build_store(slots, array)
+            .map_err(|error| self.llvm(position, error))?;
+        let out = self.entry_alloca(self.abi.value, "list.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.list_new,
+                &[
+                    self.ctx().into(),
+                    self.abi.i64.const_int(elements.len() as u64, false).into(),
+                    slots.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R23 returns the error 13 over the limit of the language, the error
+        // 15 on an exhausted heap, the error 7 for an element it cannot
+        // store and the error 14 on a target without a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// `list.len`: R24 with the list box in a slot; the status, then the
+    /// length.
+    fn list_len(
+        &mut self,
+        list: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let slot = self.box_slot(self.boxed_operand(list, position)?, "list.a.", position)?;
+        let out = self.entry_alloca(self.abi.i64, "list.len.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.list_len,
+                &[self.ctx().into(), slot.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let length = self
+            .builder
+            .build_load(self.abi.i64, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        Ok(Val::Int(length))
+    }
+
+    /// `list.get`: the index (R16 first for a box), R25 with the list box in
+    /// a slot, the status, then the box read. Its handle goes to the slot of
+    /// the frame only when the element carries one, the kind byte being 6,
+    /// 7 or 17 (decision (187)): an immediate element registers no root, and
+    /// the slot keeps the handle that names no slot, which R19 accepts.
+    fn list_get(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        list: &ValueId,
+        index: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let index = self.list_index(index, position)?;
+        let slot = self.box_slot(self.boxed_operand(list, position)?, "list.a.", position)?;
+        let out = self.entry_alloca(self.abi.value, "list.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.list_get,
+                &[self.ctx().into(), slot.into(), index.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R25 returns the error 17 for an index out of range, with the text
+        // of the retired interpreter, and the error 7 for a box that is no
+        // live list.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let build = |error: BuilderError| self.llvm(position, error);
+        let meta = self
+            .builder
+            .build_extract_value(boxed, 0, "")
+            .map_err(build)?
+            .into_int_value();
+        let kind = self
+            .builder
+            .build_and(meta, self.abi.i64.const_int(0xff, false), "")
+            .map_err(build)?;
+        let is = |expected: Kind| {
+            self.builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    kind,
+                    self.abi.i64.const_int(abi::kind_code(expected), false),
+                    "",
+                )
+                .map_err(build)
+        };
+        let carries = self
+            .builder
+            .build_or(is(Kind::List)?, is(Kind::Dict)?, "")
+            .map_err(build)?;
+        let carries = self
+            .builder
+            .build_or(carries, is(Kind::Str)?, "")
+            .map_err(build)?;
+        let payload = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(build)?
+            .into_int_value();
+        let handle = self
+            .builder
+            .build_select(
+                carries,
+                payload,
+                self.abi.i64.const_int(abi::NO_HANDLE, false),
+                "",
+            )
+            .map_err(build)?
+            .into_int_value();
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(build)?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// `list.set`: the index (R16 first for a box), then R26 with the list
+    /// box and the value box in slots; the status.
+    fn list_set(
+        &mut self,
+        list: &ValueId,
+        index: &ValueId,
+        value: &ValueId,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let index = self.list_index(index, position)?;
+        let slot = self.box_slot(self.boxed_operand(list, position)?, "list.a.", position)?;
+        let value = self.box_slot(self.boxed_operand(value, position)?, "list.v.", position)?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.list_set,
+                &[self.ctx().into(), slot.into(), index.into(), value.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R26 returns the error 17 for an index out of range, with the list
+        // unchanged.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)
+    }
+
+    /// `list.append`: R27 with the list box and the value box in slots; the
+    /// status. The growth the service may run allocates on the managed heap.
+    fn list_append(
+        &mut self,
+        list: &ValueId,
+        value: &ValueId,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let slot = self.box_slot(self.boxed_operand(list, position)?, "list.a.", position)?;
+        let value = self.box_slot(self.boxed_operand(value, position)?, "list.v.", position)?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.list_append,
+                &[self.ctx().into(), slot.into(), value.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R27 returns the error 13 at the limit of the language and the
+        // error 15 when the heap cannot hold the growth, with the list
+        // unchanged.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)
+    }
+
     fn lower_instruction(
         &mut self,
         instruction: &'f Instruction,
@@ -2127,19 +2551,21 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let value = self.string_concat(result, lhs, rhs, &name, position)?;
                 define(self, value);
             }
-            // The list forms (AZ-0099, slice 4b) lower with the calls of
-            // R16 and R23 to R27 in the step 4 of the slice.
-            Op::ListNew { .. }
-            | Op::ListLen { .. }
-            | Op::ListGet { .. }
-            | Op::ListSet { .. }
-            | Op::ListAppend { .. } => {
-                return Err(unsupported(
-                    position,
-                    instruction_text(instruction),
-                    "the list forms are not lowered in this build of the slice",
-                ));
+            // The list forms (AZ-0099, slice 4b): the calls of R23 to R27.
+            Op::ListNew { elements } => {
+                let value = self.list_new(result, elements, &name, position)?;
+                define(self, value);
             }
+            Op::ListLen { list } => {
+                let value = self.list_len(list, &name, position)?;
+                define(self, value);
+            }
+            Op::ListGet { list, index } => {
+                let value = self.list_get(result, list, index, &name, position)?;
+                define(self, value);
+            }
+            Op::ListSet { list, index, value } => self.list_set(list, index, value, position)?,
+            Op::ListAppend { list, value } => self.list_append(list, value, position)?,
             Op::KindTest { .. }
             | Op::Unbox { .. }
             | Op::StoreBox { .. }

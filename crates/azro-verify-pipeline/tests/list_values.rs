@@ -1,0 +1,182 @@
+//! The translation of the list constructs (AZ-0099, slice 4b): the literal
+//! `[a, b, ...]` is `list.new` of the boxes of its elements, the read `xs[i]`
+//! is `list.get`, the store `xs[i] = v` is `list.set`, `xs.append(v)` is
+//! `list.append` and `len(xs)` is `list.len`, on a value the translation
+//! knows to be a list. An index that is not an `int` is boxed, and the
+//! lowering checks it through R16 before the service. An index of a `str`,
+//! `append` on a value that is not a known list, `len` of any other value and
+//! a list inside a `mem explicit` function stay refused by name.
+
+use azro_ir::{Op, Type};
+use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
+
+/// The module `source` translates to, which must pass the verifier of the
+/// Typed IR.
+fn translated(source: &str) -> azro_ir::Module {
+    let ast = azro_parser::parse(source).expect("the source parses");
+    let module = translate_module(&ast, "program", source)
+        .unwrap_or_else(|diagnostics| panic!("refused: {diagnostics:?}"));
+    azro_ir::verify::verify_module(&module).expect("the module passes the verifier");
+    module
+}
+
+fn text(source: &str) -> String {
+    azro_ir::printer::print_module(&translated(source))
+}
+
+fn refused(source: &str) -> TranslationDiagnostic {
+    translate_module(
+        &azro_parser::parse(source).expect("the source parses"),
+        "program",
+        source,
+    )
+    .expect_err("the program is refused")
+    .remove(0)
+}
+
+/// The ops of the module body, as names.
+fn ops(module: &azro_ir::Module) -> Vec<String> {
+    module.functions[0].blocks[0]
+        .instrs
+        .iter()
+        .map(|instruction| match &instruction.op {
+            Op::ListNew { elements } => format!("list.new {}", elements.len()),
+            Op::ListLen { .. } => "list.len".to_owned(),
+            Op::ListGet { .. } => "list.get".to_owned(),
+            Op::ListSet { .. } => "list.set".to_owned(),
+            Op::ListAppend { .. } => "list.append".to_owned(),
+            Op::Box { .. } => "box".to_owned(),
+            Op::Print { .. } => "print".to_owned(),
+            Op::ConstNone => "const.none".to_owned(),
+            Op::ConstInt(value) => format!("const.int {value}"),
+            Op::ConstStr(value) => format!("const.str {value:?}"),
+            _ => "other".to_owned(),
+        })
+        .collect()
+}
+
+/// The lines 1 to 14 of the corpus case `lists` (the line 15 waits for the
+/// slice 4e): six literals (three on the line of the nested list), five
+/// reads, one store and one length.
+#[test]
+fn the_lines_of_the_lists_case_translate_to_their_list_forms() {
+    let text = text(
+        "nums = [1, 2, 3]\n? nums\n? nums[0]\n? nums[2]\n? nums[-1]\n? len(nums)\nnums[1] = 20\n\
+         ? nums\n? []\n? [1, \"a\", true, null]\nnested = [[1, 2], [3]]\n? nested[1][0]\n",
+    );
+    assert_eq!(text.matches(" = list.new ").count(), 6, "{text}");
+    assert_eq!(text.matches(" = list.get ").count(), 5, "{text}");
+    assert_eq!(text.matches("list.set ").count(), 1, "{text}");
+    assert_eq!(text.matches(" = list.len ").count(), 1, "{text}");
+    assert!(!text.contains("list.append"), "{text}");
+}
+
+/// The literal boxes its elements: an integer, the null value and a string;
+/// the read of an element is a box the print takes as it is.
+#[test]
+fn a_literal_boxes_its_elements_and_a_read_is_a_box() {
+    let ops = ops(&translated("? [1, null, \"a\"][1]\n"));
+    assert_eq!(
+        ops,
+        [
+            "const.int 1",
+            "box",
+            "const.none",
+            "box",
+            "const.str \"a\"",
+            "box",
+            "list.new 3",
+            "const.int 1",
+            "list.get",
+            "print",
+        ]
+    );
+}
+
+/// `xs.append(v)` is `list.append`, and the value of the call is the null
+/// value; `len(xs)` is `list.len` with the result `int`.
+#[test]
+fn append_and_len_translate_on_a_known_list() {
+    let ops = ops(&translated("xs = [1, 2]\nxs.append(3)\n? xs\n? len(xs)\n"));
+    assert_eq!(
+        ops,
+        [
+            "const.int 1",
+            "box",
+            "const.int 2",
+            "box",
+            "list.new 2",
+            "const.int 3",
+            "box",
+            "list.append",
+            "const.none",
+            "print",
+            "list.len",
+            "box",
+            "print",
+        ]
+    );
+    let module = translated("xs = []\n? len(xs)\n");
+    let len = module.functions[0].blocks[0]
+        .instrs
+        .iter()
+        .find(|instruction| matches!(instruction.op, Op::ListLen { .. }))
+        .expect("list.len");
+    assert_eq!(len.ty, Some(Type::Int));
+}
+
+/// An index that is not an `int` is boxed: the lowering checks it through
+/// R16, and `list_index_type_error` keeps its recorded text. A negative
+/// literal index is an `int`.
+#[test]
+fn an_index_that_is_not_an_int_is_boxed() {
+    let ops = ops(&translated("nums = [1, 2]\n? nums[0.5]\n"));
+    assert_eq!(
+        ops[..6],
+        [
+            "const.int 1",
+            "box",
+            "const.int 2",
+            "box",
+            "list.new 2",
+            "other",
+        ]
+    );
+    assert_eq!(ops[6..], ["box", "list.get", "print"]);
+    assert!(text("nums = [1, 2]\n? nums[-1]\n").contains("const.int -1"));
+}
+
+/// The refusals by name: an index of a `str` or of a scalar, `append` on a
+/// value that is not a known list, a method other than `append`, `len` of
+/// another value, a slice of a list, and a list inside a `mem explicit`
+/// function.
+#[test]
+fn the_constructs_outside_the_subset_are_refused_by_name() {
+    for (source, construct) in [
+        ("s = \"abc\"\n? s[0]\n", "an index of a `str`"),
+        ("x = 1\n? x[0]\n", "an index of an `int`"),
+        ("x = 1\nx.append(2)\n", "a call of `append` on a value"),
+        (
+            "xs = [1]\n? xs.push(2)\n",
+            "a call whose callee is not a name",
+        ),
+        ("? \"abc\".upper()\n", "a call whose callee is not a name"),
+        ("? len(\"abc\")\n", "which is not a function of the file"),
+        ("? len([1, 2], 3)\n", "which is not a function of the file"),
+        ("xs = [1, 2]\n? xs[0:1]\n", "a slice"),
+        (
+            "fn probe() mem explicit
+    xs = [1]
+    return 1
+",
+            "a list inside a `mem explicit` function",
+        ),
+    ] {
+        let diagnostic = refused(source);
+        assert!(
+            diagnostic.message.contains(construct),
+            "{source:?}: {:?} does not name {construct:?}",
+            diagnostic.message
+        );
+    }
+}

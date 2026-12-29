@@ -279,12 +279,26 @@ case!(
     syntax_string_escapes_compiles_from_source,
     "syntax_string_escapes"
 );
+case!(lists_compiles_from_source, "lists");
+case!(list_append_compiles_from_source, "list_append");
+case!(
+    list_index_out_of_range_compiles_from_source,
+    "list_index_out_of_range"
+);
+case!(
+    list_index_type_error_compiles_from_source,
+    "list_index_type_error"
+);
+case!(
+    syntax_multiline_brackets_compiles_from_source,
+    "syntax_multiline_brackets"
+);
 
 /// The list of [`ACCEPTED`] is the complement of the refused cases.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 37);
-    assert_eq!(source::ACCEPTED_L1.len(), 9);
+    assert_eq!(source::ACCEPTED_L1.len(), 14);
 }
 
 macro_rules! refused {

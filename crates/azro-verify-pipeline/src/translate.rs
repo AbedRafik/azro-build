@@ -280,6 +280,12 @@ fn raises(op: &Op) -> bool {
         Op::Call { .. } | Op::Print { .. } => true,
         // R20 returns a status: a failed allocation takes the error edge.
         Op::MemBlockAlloc { .. } => true,
+        // The list services return a status (R23 to R27; AZ-0099, slice 4b).
+        Op::ListNew { .. }
+        | Op::ListLen { .. }
+        | Op::ListGet { .. }
+        | Op::ListSet { .. }
+        | Op::ListAppend { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -298,6 +304,11 @@ fn raises(op: &Op) -> bool {
 /// The conversion of the interpreter the native entry translates (slice
 /// R1d): `float(x)` of an `int` value or of a string literal.
 const FLOAT_CONVERSION: &str = "float";
+
+/// The built-in `len` (AZ-0099, slice 4b): the length of a list the
+/// translation knows is the service R24; of any other value it stays a call
+/// of a built-in function, which no service answers.
+const LEN: &str = "len";
 
 /// The power of an `int` base by a constant exponent of at least 0, as the
 /// interpreter computes it (`wrapping_pow_i64`): by squaring, every product
@@ -1269,6 +1280,10 @@ struct Builder<'a> {
     /// The values the translation knows to be strings at run time although
     /// their type is `dynamic`: the results of a concatenation (slice 3).
     built_strings: HashSet<ValueId>,
+    /// The values the translation knows to be lists at run time although
+    /// their type is `dynamic`: the results of a list literal (AZ-0099,
+    /// slice 4b). A name bound to one of them is the same value.
+    lists: HashSet<ValueId>,
     /// The `while` loops being translated, innermost last.
     loops: Vec<Loop>,
     /// Whether a `return` gave a value whose type is open.
@@ -1344,6 +1359,7 @@ impl<'a> Builder<'a> {
             provisional,
             unknown: HashSet::new(),
             built_strings: HashSet::new(),
+            lists: HashSet::new(),
             loops: Vec::new(),
             returned_unknown: false,
             constants: HashMap::new(),
@@ -2485,7 +2501,11 @@ impl<'a> Builder<'a> {
             }
             StmtKind::Assign { target, value } => {
                 let AssignTarget::Name(name) = target else {
-                    return Err(Outside::new("an assignment to an index or a field", span));
+                    // `xs[i] = v` (AZ-0099, slice 4b): `list.set`.
+                    let AssignTarget::Index { object, index } = target else {
+                        return Err(Outside::new("an assignment to a field", span));
+                    };
+                    return self.list_index_assign(object, index, value, span, script);
                 };
                 // The native entry defines a name nothing defined yet, as the
                 // interpreter does (`x = 1` at the top level of a file).
@@ -3251,6 +3271,144 @@ impl<'a> Builder<'a> {
 
     /// Whether `value` is a string the translation knows: a `str` value, or
     /// the `dynamic` result of a concatenation.
+    /// Whether `value` is a list the translation knows: a list literal.
+    fn is_list(&self, value: &ValueId) -> bool {
+        self.lists.contains(value)
+    }
+
+    /// A list construct inside a `mem explicit` function is refused: the
+    /// domain holds owners and references alone in this slice, and the
+    /// ownership analysis reads no list.
+    fn list_domain(&self, span: Span) -> Result<(), Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                "a list inside a `mem explicit` function, which holds owners and references of the explicit memory domain alone",
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The box of an element of a list: the null value is its box, a box is
+    /// taken as it is, and a scalar is boxed (a `str` as `AZVK_STR_STATIC`).
+    fn element_box(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        let value = match &expr.node {
+            ExprKind::None => self.compute("k", Op::ConstNone, expr.span),
+            _ => self.expr(expr, script)?,
+        };
+        if self.is_box(&value) {
+            return Ok(value);
+        }
+        Ok(self.boxed(&value, expr.span))
+    }
+
+    /// The list an index or an append names: a value the translation knows
+    /// to be a list, or a box of another kind, which the service refuses at
+    /// run time. A `str` value and a scalar are refused by name: an index of
+    /// a `str` builds a string at run time (outside the subset), and the
+    /// interpreter raises a type error for a scalar.
+    fn list_operand(&mut self, object: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        let list = self.expr(object, script)?;
+        if self.is_list(&list) {
+            return Ok(list);
+        }
+        if self.is_string(&list) || self.type_of(&list) == Type::Str {
+            return Err(Outside::new(
+                "an index of a `str` value, which builds a string at run time",
+                object.span,
+            ));
+        }
+        if !self.is_box(&list) {
+            return Err(Outside::new(
+                &format!("an index of {}", describe_type(&self.type_of(&list))),
+                object.span,
+            ));
+        }
+        Ok(list)
+    }
+
+    /// The index of a read or of a store: an `int` as it is; any other
+    /// value as a box, which the lowering checks through R16 before the
+    /// service, so that a float index fails with the recorded text.
+    fn list_index_value(&mut self, index: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        let value = self.expr(index, script)?;
+        if self.type_of(&value) == Type::Int || self.is_box(&value) {
+            return Ok(value);
+        }
+        Ok(self.boxed(&value, index.span))
+    }
+
+    /// `[a, b, ...]`: `list.new` of the boxes of the elements; the result is
+    /// a value the translation knows to be a list.
+    fn list_literal(
+        &mut self,
+        items: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.list_domain(span)?;
+        let mut elements = Vec::with_capacity(items.len());
+        for item in items {
+            elements.push(self.element_box(item, script)?);
+        }
+        let list = self.compute_typed("t", Op::ListNew { elements }, Type::Dynamic, span);
+        self.lists.insert(list.clone());
+        Ok(list)
+    }
+
+    /// `xs[i]`: `list.get`, whose result is a box.
+    fn list_index(
+        &mut self,
+        object: &Expr,
+        index: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.list_domain(span)?;
+        let list = self.list_operand(object, script)?;
+        let index = self.list_index_value(index, script)?;
+        Ok(self.compute_typed("t", Op::ListGet { list, index }, Type::Dynamic, span))
+    }
+
+    /// `xs[i] = v`: `list.set`, which defines no value.
+    fn list_index_assign(
+        &mut self,
+        object: &Expr,
+        index: &Expr,
+        value: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        self.list_domain(span)?;
+        let list = self.list_operand(object, script)?;
+        let index = self.list_index_value(index, script)?;
+        let value = self.element_box(value, script)?;
+        self.emit(None, None, Op::ListSet { list, index, value }, span);
+        Ok(())
+    }
+
+    /// `xs.append(v)`: `list.append` on a list the translation knows; the
+    /// value of the call is the null value, as the interpreter gives (PRN-1).
+    fn list_append(
+        &mut self,
+        object: &Expr,
+        value: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.list_domain(span)?;
+        let list = self.expr(object, script)?;
+        if !self.is_list(&list) {
+            return Err(Outside::new(
+                "a call of `append` on a value the translation does not know to be a list",
+                object.span,
+            ));
+        }
+        let value = self.element_box(value, script)?;
+        self.emit(None, None, Op::ListAppend { list, value }, span);
+        Ok(self.compute("k", Op::ConstNone, span))
+    }
+
     fn is_string(&self, value: &ValueId) -> bool {
         self.type_of(value) == Type::Str || self.built_strings.contains(value)
     }
@@ -3300,6 +3458,15 @@ impl<'a> Builder<'a> {
         else {
             return Err(Outside::new(&describe_expr(expr), expr.span));
         };
+        // `xs.append(v)` (AZ-0099, slice 4b): the append service R27 on a
+        // list the translation knows; any other call whose callee is not a
+        // name stays outside the subset.
+        if let ExprKind::Attr { object, field } = &callee.node {
+            if self.executable() && field == "append" && kwargs.is_empty() && args.len() == 1 {
+                return self.list_append(object, &args[0], expr.span, script);
+            }
+            return Err(Outside::new("a call whose callee is not a name", expr.span));
+        }
         let ExprKind::Name(name) = &callee.node else {
             return Err(Outside::new("a call whose callee is not a name", expr.span));
         };
@@ -3331,6 +3498,15 @@ impl<'a> Builder<'a> {
                 "the value of `release(...)`, which is `none`: the release is a statement",
                 expr.span,
             ));
+        }
+        // `len(xs)` of a list the translation knows is the service R24
+        // (AZ-0099, slice 4b); `len` of any other value stays below, a call of
+        // a built-in function no service answers.
+        if self.executable() && name == LEN && !self.is_function_of_file(name) && args.len() == 1 {
+            let list = self.expr(&args[0], script)?;
+            if self.lists.contains(&list) {
+                return Ok(self.compute_typed("t", Op::ListLen { list }, Type::Int, expr.span));
+            }
         }
         // `float(x)` is the conversion of the interpreter when no function of
         // the file is named `float` (slice R1d).
@@ -3568,6 +3744,13 @@ impl<'a> Builder<'a> {
                 self.binary(*op, lhs, rhs, span)
             }
             ExprKind::Call { .. } => self.call(expr, script),
+            // A list literal (AZ-0099, slice 4b): the boxes of its elements,
+            // then `list.new`, which builds the list on the managed heap.
+            ExprKind::List(items) if self.executable() => self.list_literal(items, span, script),
+            // The read of an element of a list, `xs[i]`: `list.get`.
+            ExprKind::Index { object, index } if self.executable() => {
+                self.list_index(object, index, span, script)
+            }
             ExprKind::Slice {
                 object,
                 start,

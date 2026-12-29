@@ -1,0 +1,2 @@
+# Freezes the element-wise equality of two lists (the slice 4e of AZ-0099).
+? [1, 2] == [1, 2]
