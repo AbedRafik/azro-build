@@ -3,8 +3,9 @@
 //! the six comparisons is a box (`dynamic`), the lowering calls R22
 //! `azro_str_cmp` on the addresses of the two boxes and applies the predicate
 //! to the order with one `icmp` with 0; it compares no byte and no length
-//! itself. Two `str` values, static strings, keep the call of R17
-//! `azro_str_cmp_static`, as before. The compiled programs run against the
+//! itself. Two `str` values, static strings, compare inline, with no
+//! service (ABI 3.4): the byte lengths and `memcmp` on the shorter length.
+//! The compiled programs run against the
 //! runtime static library: the six operators answer as the interpreter does
 //! on the two texts, for a built and a static string in both positions and
 //! for two built strings, also when the test hook of the heap collects before
@@ -190,33 +191,284 @@ fn a_comparison_with_a_built_operand_calls_r22_on_two_boxes_and_never_r17() {
     }
 }
 
-/// Two static strings keep exactly the lowering they had: one call of R17 on
-/// the borrowed pairs and no call of R22.
+/// A function `@f(a: str, b: str)` whose two parameters, each the box
+/// `AZVK_STR_STATIC` it received, cross a block edge and are compared with
+/// the six operators, each result printed. The operands are not constants,
+/// so nothing of the inline shape folds before the pipeline.
+fn comparisons_of_two_parameters() -> Module {
+    let mut f = FnBuilder::new("f", &[("a", Type::Str), ("b", Type::Str)], Type::None);
+    let a = ValueId::new("a".to_owned());
+    let b = ValueId::new("b".to_owned());
+    f.jump("next", &[&a, &b]);
+    let next = f.block("next", &[("x", Type::Str), ("y", Type::Str)]);
+    six_comparisons(&mut f, &next[0], &next[1]);
+    f.ret(None);
+    let mut m = FnBuilder::new("module", &[], Type::None);
+    m.ret(None);
+    module("cmp_static", vec![f.finish(), m.finish()])
+}
+
+/// The text of the function `name` of an LLVM module, from its `define` to
+/// its closing brace.
+fn function<'a>(text: &'a str, name: &str) -> &'a str {
+    let header = text
+        .find(&format!(" @{name}("))
+        .expect("the function is defined");
+    let start = text[..header]
+        .rfind("define ")
+        .expect("the definition of the function");
+    let end = text[start..]
+        .find("\n}\n")
+        .map_or(text.len(), |at| start + at + 2);
+    &text[start..end]
+}
+
+/// Two static strings compare inline, with no service (ABI 3.4; AZ-0140,
+/// decision (142)): no call of R17 and no call of R22; each comparison runs
+/// `memcmp` once, on the shorter length for `<`, `<=`, `>` and `>=` and on
+/// the common length for `==` and `!=`, behind a branch on the equality of
+/// the lengths; the byte lengths are compared, and each predicate applies to
+/// the order with one `icmp` with 0. The text before the pipeline is one to
+/// one; the pipeline keeps one `memcmp` at least and adds no service.
 #[test]
-fn two_static_strings_keep_the_call_of_r17() {
+fn two_static_strings_compare_inline_with_no_service() {
+    let _guard = lock();
+    let ir = comparisons_of_two_parameters();
+    for optimization in [Optimization::None, Optimization::Default] {
+        let options = options("cmp_static_ir", optimization);
+        let compiled = compile_slice(&ir, &options).expect("the module lowers");
+        for text in [&compiled.ir_before, &compiled.ir_after] {
+            assert!(
+                !text.contains(abi::R17_STR_CMP_STATIC),
+                "no call and no declaration of R17:\n{text}"
+            );
+            assert_eq!(count_text(text, r22_call().as_str()), 0, "{text}");
+            assert!(
+                text.contains("declare i32 @memcmp(ptr, ptr, i64)"),
+                "{text}"
+            );
+            let memcmps = count_text(text, "call i32 @memcmp(");
+            assert!(
+                (1..=6).contains(&memcmps),
+                "one `memcmp` per comparison at most, merged or none folded:\n{text}"
+            );
+        }
+        // Before the pipeline the shape is one to one.
+        let before = &compiled.ir_before;
+        assert_eq!(count_text(before, "call i32 @memcmp("), 6, "{before}");
+        // The lengths: compared for `==` and `!=`, ordered for the four rows.
+        assert_eq!(count_text(before, " = icmp eq i64 "), 2, "{before}");
+        assert_eq!(count_text(before, " = icmp slt i64 "), 5, "{before}");
+        assert_eq!(count_text(before, " = icmp sgt i64 "), 5, "{before}");
+        // The sign of `memcmp`: the order of the bytes where they differ.
+        assert_eq!(count_text(before, " = icmp slt i32 "), 4, "{before}");
+        assert_eq!(count_text(before, " = icmp sgt i32 "), 4, "{before}");
+        assert_eq!(count_text(before, " = icmp eq i32 "), 1, "{before}");
+        assert_eq!(count_text(before, " = icmp ne i32 "), 1, "{before}");
+        // The order of the bytes, that of the lengths, and the order: five
+        // `select` per row of order.
+        assert_eq!(count_text(before, " = select i64 "), 20, "{before}");
+        // `==` and `!=`: the branch and the `phi` of its two edges.
+        assert_eq!(count_text(before, " = phi i1 "), 2, "{before}");
+        assert_eq!(
+            count_text(before, "br i1 %str.len.eq, label %str.bytes."),
+            2,
+            "{before}"
+        );
+        // Each predicate, once, on the order or on the result of `memcmp`.
+        for predicate in ["sle i64", "sge i64"] {
+            assert_eq!(
+                count_text(before, &format!(" = icmp {predicate} ")),
+                1,
+                "{before}"
+            );
+        }
+        // The borrowed pairs come from the two boxes.
+        assert_eq!(count_text(before, " = inttoptr i64 "), 12, "{before}");
+        if matches!(optimization, Optimization::None) {
+            println!(
+                "two static strings compared inline, before the pipeline:\n{}",
+                function(before, "azro_fn_cmp_static_f")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&options.out_dir);
+    }
+}
+
+/// Two literals compare inline as well: the lengths and the order of the
+/// lengths fold on the constants, and `memcmp` receives the two constants of
+/// the module and the shorter length; the text is printed for the record.
+#[test]
+fn two_literals_compare_inline_through_memcmp() {
     let _guard = lock();
     let mut f = FnBuilder::new("module", &[], Type::None);
     let ab = f.cstr("ab");
     let abc = f.cstr("abc");
     six_comparisons(&mut f, &ab, &abc);
     f.ret(None);
-    let ir = module("cmp_static", vec![f.finish()]);
-    let options = options("cmp_static", Optimization::None);
+    let ir = module("cmp_static_literals", vec![f.finish()]);
+    let options = options("cmp_static_literals", Optimization::None);
     let compiled = compile_slice(&ir, &options).expect("the module lowers");
     let text = &compiled.ir_before;
-    assert_eq!(
-        count_text(text, &format!("call i64 @{}", abi::R17_STR_CMP_STATIC)),
-        6,
-        "{text}"
-    );
+    assert!(!text.contains(abi::R17_STR_CMP_STATIC), "{text}");
     assert_eq!(count_text(text, r22_call().as_str()), 0, "{text}");
-    let predicates = text
-        .lines()
-        .filter(|line| {
-            line.contains(" icmp ") && line.contains(" i64 ") && line.trim_end().ends_with(", 0")
-        })
-        .count();
-    assert_eq!(predicates, 6, "{text}");
+    assert_eq!(
+        count_text(
+            text,
+            "call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 2)"
+        ),
+        6,
+        "one `memcmp` per comparison, on the shorter length:\n{text}"
+    );
+    println!(
+        "two literals compared inline, before the pipeline:\n{}",
+        function(text, "azro_program_main")
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// The pairs of static strings the semantics test compares, each in both
+/// orders: pairs that differ in their length (a prefix and its extension,
+/// the empty string, an embedded zero byte), in their first byte (`Z` and
+/// `a`; `0x7f` and `0x80`, whose order is that of unsigned bytes, which a
+/// signed comparison of the bytes would invert; `z` and `é`), in a later
+/// byte (with the same length and with different lengths), and pairs that
+/// are equal (the empty string, a short one and a long one).
+const PAIRS: &[(&str, &str)] = &[
+    ("", ""),
+    ("", "a"),
+    ("a", "a"),
+    ("abc", "abc"),
+    ("ab", "abc"),
+    ("a\u{0}", "a"),
+    ("abc", "bbc"),
+    ("Z", "a"),
+    ("\u{7f}", "\u{80}"),
+    ("z", "\u{e9}"),
+    ("abc", "abd"),
+    ("a\u{0}c", "a\u{0}d"),
+    ("aaaa", "aaab"),
+    ("abc", "abx"),
+    ("ab\u{0}", "ab\u{1}"),
+    ("alphabet", "alphabetic"),
+    (
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ),
+    (
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+    ),
+];
+
+/// The order of two byte strings as R17 returns it (`order_of_bytes` of the
+/// runtime): the lexicographic order of the bytes, a proper prefix less than
+/// its extension.
+fn r17_order(left: &str, right: &str) -> std::cmp::Ordering {
+    left.as_bytes().cmp(right.as_bytes())
+}
+
+/// The answer of one of the six operators to the order of R17.
+fn answer(op: BinaryOp, order: std::cmp::Ordering) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    match op {
+        BinaryOp::SEq => order == Equal,
+        BinaryOp::SNe => order != Equal,
+        BinaryOp::SLt => order == Less,
+        BinaryOp::SLe => order != Greater,
+        BinaryOp::SGt => order == Greater,
+        BinaryOp::SGe => order != Less,
+        _ => unreachable!("one of the six comparisons"),
+    }
+}
+
+const OPERATORS: [BinaryOp; 6] = [
+    BinaryOp::SEq,
+    BinaryOp::SNe,
+    BinaryOp::SLt,
+    BinaryOp::SLe,
+    BinaryOp::SGt,
+    BinaryOp::SGe,
+];
+
+/// For each pair of [`PAIRS`], in both orders: the six comparisons of the
+/// two literals (inline), the six comparisons of the first literal with the
+/// second boxed to `dynamic`, which R22 answers with the order of R17, then
+/// the six comparisons of the two after a block edge, where each is the box
+/// `AZVK_STR_STATIC` the inline path reads.
+fn comparisons_of_static_strings() -> Module {
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    for (index, (left, right)) in PAIRS.iter().flat_map(|(a, b)| [(a, b), (b, a)]).enumerate() {
+        let a = f.cstr(left);
+        let b = f.cstr(right);
+        six_comparisons(&mut f, &a, &b);
+        let boxed_b = f.boxed(&b, Type::Dynamic);
+        six_comparisons(&mut f, &a, &boxed_b);
+        let edge = format!("edge{index}");
+        f.jump(&edge, &[&a, &b]);
+        let next = f.block(&edge, &[("x", Type::Str), ("y", Type::Str)]);
+        six_comparisons(&mut f, &next[0], &next[1]);
+    }
+    f.ret(None);
+    module("cmp_static_pairs", vec![f.finish()])
+}
+
+/// The output of [`comparisons_of_static_strings`] as R17 defines it: per
+/// pair, in both orders, the answers of the six operators three times.
+fn pairs_output() -> String {
+    let mut expected = String::new();
+    for (left, right) in PAIRS.iter().flat_map(|(a, b)| [(a, b), (b, a)]) {
+        for _ in 0..3 {
+            for op in OPERATORS {
+                expected.push_str(if answer(op, r17_order(left, right)) {
+                    "true\n"
+                } else {
+                    "false\n"
+                });
+            }
+        }
+    }
+    expected
+}
+
+/// The six operators on two static strings answer exactly as R17 does on the
+/// same pair: the program compares each pair of [`PAIRS`] in both orders
+/// inline and, on the same pair, through R22 (whose contract is the order of
+/// R17, and which the lowering calls for a built operand); the native output
+/// is the order of R17, computed here on the bytes of each pair, for the six
+/// operators.
+#[test]
+fn the_six_comparisons_of_two_static_strings_answer_as_r17() {
+    let _guard = lock();
+    let ir = comparisons_of_static_strings();
+    let output = native(&ir, "cmp_static_pairs", &[]);
+    assert_runs(&output, &pairs_output());
+}
+
+/// A native program from source prints the six results of two static
+/// strings: two literals, two bindings of literals, a prefix and its
+/// extension, and the empty string with itself.
+#[test]
+fn the_six_comparisons_of_two_static_strings_print_natively_from_source() {
+    let _guard = lock();
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let source = "a = \"abc\"\nb = \"abd\"\n\
+                  ? \"abc\" == \"abd\"\n? \"abc\" != \"abd\"\n? \"abc\" < \"abd\"\n? \"abc\" <= \"abd\"\n? \"abc\" > \"abd\"\n? \"abc\" >= \"abd\"\n\
+                  ? a == b\n? a != b\n? a < b\n? a <= b\n? a > b\n? a >= b\n\
+                  ? \"ab\" == \"abc\"\n? \"ab\" < \"abc\"\n? \"abc\" <= \"ab\"\n? \"\" < \"a\"\n? \"\" == \"\"\n";
+    let options = source::options("cmp_static_source");
+    let compiled = compile_source(source, "cmp_static_source", &options)
+        .unwrap_or_else(|error| panic!("the source does not compile: {error}"));
+    let program = options.out_dir.join("program");
+    link_executable(&compiled.object_path, &runtime, &program)
+        .unwrap_or_else(|error| panic!("the link failed: {error:?}"));
+    let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+    assert_runs(
+        &output,
+        "false\ntrue\ntrue\ntrue\nfalse\nfalse\n\
+         false\ntrue\ntrue\ntrue\nfalse\nfalse\n\
+         false\ntrue\nfalse\ntrue\ntrue\n",
+    );
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
