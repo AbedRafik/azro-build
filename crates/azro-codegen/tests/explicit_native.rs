@@ -216,18 +216,19 @@ fn a_last_use_in_the_header_of_a_conditional_is_released_before_the_branch_nativ
     let (compiled, output) = native(HEADER, "header");
     assert_eq!(stdout(&output, "header"), "3\n2\n");
     let f = function_text(&compiled.ir_before, "header", "f");
-    // The release of the header lies in the block that reads the header:
-    // after its comparison and before any branch of that block.
-    let release = f.find(R21_CALL).expect("the release of the header");
-    let block = f[..release].rfind("\n\n").map_or(0, |at| at + 2);
-    let header = &f[block..release];
+    // The release that follows the comparison of the header lies in the
+    // same block, before any branch: LLVM prints the blocks in the order of
+    // their creation, so the release of the merge block comes first in the
+    // text, and the release of the header is the one after the comparison.
+    let comparison = f.find("icmp ne i64").expect("the comparison of the header");
+    let release = f[comparison..]
+        .find(R21_CALL)
+        .expect("the release that follows the comparison")
+        + comparison;
+    let between = &f[comparison..release];
     assert!(
-        header.contains("icmp ne i64"),
-        "the block holds the comparison of the header: {f}"
-    );
-    assert!(
-        !header.contains("br "),
-        "no branch between the read of the header and its release: {f}"
+        !between.contains("br ") && !between.contains("\n\n"),
+        "the release of the header follows its comparison in the same block, before any branch: {f}"
     );
     assert_eq!(f.matches(R21_CALL).count(), 2, "{f}");
     assert_eq!(f.matches(R20_CALL).count(), 3, "{f}");
