@@ -21,8 +21,10 @@
 //!   allocator refuses such a size (a debug build panics, a release build
 //!   would write past the block).
 //! - **Scanning.** An object's reference slots are those of its kind and only
-//!   those; the roots of a thread are the live slots of its root structure,
-//!   which the collector rewrites in place (rule M1).
+//!   those: for a container its one slot, for a storage object every `ref`
+//!   word up to its capacity and nothing else (`meta`, `pay`, `hash` and
+//!   `used` are never slots). The roots of a thread are the live slots of its
+//!   root structure, which the collector rewrites in place (rule M1).
 //! - **Threads.** A mutator parks in `block_for_gc` until `resume_mutators`;
 //!   the GC worker threads are joined at shutdown by [`super::state`]. A panic
 //!   in a GC worker would leave every mutator parked for ever, so the worker
@@ -47,6 +49,7 @@ use mmtk::vm::{
 };
 
 use super::{object, state};
+use crate::kind;
 
 /// The VM binding of Azro: a type with no state, as the traits of MMTk are
 /// static. `MMTK<AzroVM>` is the collector of the managed heap.
@@ -307,17 +310,39 @@ impl Scanning<AzroVM> for AzroVM {
     }
 
     /// Hands the visitor the reference slots of the kind of the object, and
-    /// nothing else: the bytes of a string are not references.
+    /// nothing else: the bytes of a string are not references, and in a
+    /// storage object only the `ref` words are. The capacity of a storage
+    /// object is read from its header word, and every `ref` word up to it is
+    /// a slot, the unused ones included: they hold zero, which the visitor
+    /// loads as no object.
     fn scan_object(
         _tls: VMWorkerThread,
         object: ObjectReference,
         slot_visitor: &mut impl SlotVisitor<AzroSlot>,
     ) {
         let start = object.to_raw_address();
-        let kind = object::header_kind(Self::header(object));
+        let word = Self::header(object);
+        let kind = object::header_kind(word);
         debug_assert!(object::object_bytes(object::header_word(kind, 0)).is_some());
-        for offset in object::reference_slot_offsets(kind) {
-            slot_visitor.visit_slot(AzroSlot::from_address(start + *offset));
+        let capacity = object::header_data(word) as usize;
+        match kind {
+            kind::LIST_STORAGE => {
+                visit_reference_words(
+                    start,
+                    object::list_reference_offsets(capacity),
+                    slot_visitor,
+                );
+            }
+            kind::DICT_STORAGE => {
+                for words in object::dict_reference_offsets(capacity) {
+                    visit_reference_words(start, words, slot_visitor);
+                }
+            }
+            _ => {
+                for offset in object::reference_slot_offsets(kind) {
+                    slot_visitor.visit_slot(AzroSlot::from_address(start + *offset));
+                }
+            }
         }
     }
 
@@ -448,6 +473,21 @@ impl ActivePlan<AzroVM> for AzroVM {
 
     fn number_of_mutators() -> usize {
         state::number_of_mutators()
+    }
+}
+
+/// Hands the visitor every reference word from `words.0` to `words.1`, half
+/// open, both offsets from `start` in bytes.
+fn visit_reference_words(
+    start: Address,
+    words: (usize, usize),
+    slot_visitor: &mut impl SlotVisitor<AzroSlot>,
+) {
+    let mut cursor = start + words.0;
+    let end = start + words.1;
+    while cursor < end {
+        slot_visitor.visit_slot(AzroSlot::from_address(cursor));
+        cursor += object::OBJECT_ALIGN;
     }
 }
 

@@ -14,6 +14,16 @@
 //! [`concat`], [`release`] and [`with_string_handle`]: a concatenation reads
 //! its operands through their handles again after its allocation, because
 //! the collection that allocation may run moves them.
+//!
+//! The entries of a list ([`new_list`], [`list_len`], [`list_get`],
+//! [`list_set`] and [`list_append`]) keep its elements in a storage object,
+//! one entry of three words per element. A reference word is written through
+//! the barrier of LXR before its store, as the slot of a container is
+//! ([`store_storage`]); the other words are never slots. The growth of
+//! [`list_append`] allocates one storage object and copies the elements into
+//! it, and the old storage is left to the collector.
+
+use std::sync::atomic::Ordering;
 
 use mmtk::util::{Address, ObjectReference};
 use mmtk::{AllocationSemantics, Mutator, memory_manager};
@@ -23,7 +33,7 @@ use super::StringOperand;
 use super::binding::{AzroSlot, AzroVM};
 use super::object::{self, HEADER_BYTES, LIST_SLOT_OFFSET};
 use super::state;
-use super::{ManagedList, ManagedString, NO_HANDLE, STRING_CHAR_LIMIT};
+use super::{COLLECTION_LIMIT, Element, ManagedList, ManagedString, NO_HANDLE, STRING_CHAR_LIMIT};
 use crate::explicit::rooted::{ManagedRef, RootHandle, RootStructure, Rooted};
 use crate::explicit::status::Status;
 use crate::{AzroThread, kind};
@@ -195,7 +205,9 @@ pub fn concat(
             let characters = characters_of(a_bytes).checked_add(characters_of(b_bytes));
             match (total, characters) {
                 (Some(total), Some(characters)) if characters <= STRING_CHAR_LIMIT => Ok(total),
-                (_, Some(_)) => Err(HeapError::SizeLimit),
+                (_, Some(_)) => Err(HeapError::SizeLimit {
+                    limit: STRING_CHAR_LIMIT,
+                }),
                 _ => Err(HeapError::Runtime(
                     "the length of a string overflows".to_owned(),
                 )),
@@ -299,28 +311,299 @@ fn string_bytes_at(_ctx: &AzroThread, reference: ManagedRef) -> Result<&[u8], He
     Ok(unsafe { std::slice::from_raw_parts((address + HEADER_BYTES).to_ptr::<u8>(), length) })
 }
 
-/// Allocates a list container whose one reference slot names `target`, or no
-/// object, and roots it in a new handle slot of `ctx`.
-pub fn new_list(
-    ctx: &mut AzroThread,
-    target: Option<ManagedRef>,
-) -> Result<Rooted<ManagedList>, HeapError> {
-    let slot = target.map_or(0, |reference| reference.bits());
-    let address = alloc_object(ctx, kind::LIST, 0, object::LIST_BYTES, |address| {
+/// Creates a list holding no element, with a storage object of `capacity`
+/// elements, and roots its container in a new handle slot of `ctx`: the list
+/// is reachable from the call on. The container's count is zero and its slot
+/// names the storage; the storage is zero over its whole extent, so every
+/// reference word reads zero until a store (A3 of the plan).
+///
+/// The birth rule is kept twice (D-C11): the container is rooted before the
+/// storage is allocated, since that allocation may run a pause, and the
+/// storage is rooted in a temporary handle until the slot of the container
+/// names it through the barrier. A capacity over [`COLLECTION_LIMIT`] is the
+/// error 13, tested before anything is allocated. An exhausted heap is
+/// [`HeapError::OutOfMemory`]; when the storage cannot be allocated, the
+/// handle of the container is released first, so the creation roots nothing
+/// (A4) and the container, unreachable, is reclaimed by a later pause.
+pub fn new_list(ctx: &mut AzroThread, capacity: usize) -> Result<Rooted<ManagedList>, HeapError> {
+    if capacity > COLLECTION_LIMIT {
+        return Err(fail(
+            ctx,
+            HeapError::SizeLimit {
+                limit: COLLECTION_LIMIT,
+            },
+        ));
+    }
+    let container = alloc_object(ctx, kind::LIST, 0, object::LIST_BYTES, |address| {
         // SAFETY: the allocation covers the header word and the slot.
-        unsafe { (address + LIST_SLOT_OFFSET).store(slot) };
+        unsafe { (address + LIST_SLOT_OFFSET).store(0u64) };
     })?;
-    Ok(root_new_object(ctx, address))
+    let container = root_new_object::<ManagedList>(ctx, container);
+    let storage = match alloc_storage(ctx, capacity) {
+        Ok(address) => address,
+        Err(error) => {
+            // A4: nothing stays rooted for a list that was not created. The
+            // error of the allocation stays the error of the thread state.
+            let _ = container.remove(ctx);
+            return Err(fail(ctx, error));
+        }
+    };
+    let rooted_storage = root_new_object::<ManagedList>(ctx, storage);
+    let storage = ManagedRef::from_bits(storage.as_usize() as u64);
+    let named = container
+        .load(ctx)
+        .map_err(unknown_handle)
+        .and_then(|container| store_storage(ctx, container, storage));
+    // The slot of the container names the storage from here on: the
+    // temporary handle ends, and no pause can have fallen in between.
+    let _ = rooted_storage.remove(ctx);
+    named.map_err(|error| fail(ctx, error))?;
+    Ok(container)
 }
 
-/// The object the reference slot of the list container `container` names, or
-/// `None` when the slot is clear. The reference is valid until the next
-/// collection-capable call (M2). A null reference is an internal error.
+/// The number of elements of the list `list`: the count in the header word
+/// of its container, read through its handle. Allocates nothing, never
+/// collects (M3). A handle that names no live slot, or the slot of an object
+/// of another kind, is an internal error of the runtime.
+pub fn list_len(ctx: &mut AzroThread, list: &Rooted<ManagedList>) -> Result<usize, HeapError> {
+    let container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    count_of(container).map_err(|error| fail(ctx, error))
+}
+
+/// Reads the element at `index` of the list `list`: its two words, and the
+/// reference of its object when its kind carries a handle. A negative index
+/// is the service's to normalise (R25); out of range here is an internal
+/// error of the runtime. Allocates nothing on the managed heap and never
+/// collects (M3): the reference the element carries is valid until the next
+/// collection-capable call.
+pub fn list_get(
+    ctx: &mut AzroThread,
+    list: &Rooted<ManagedList>,
+    index: usize,
+) -> Result<Element, HeapError> {
+    let container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    let (storage, capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
+    let count = count_of(container).map_err(|error| fail(ctx, error))?;
+    if index >= count {
+        return Err(fail(ctx, out_of_range(index, count)));
+    }
+    let address = address_of(storage).map_err(|error| fail(ctx, error))?;
+    // SAFETY: `storage` names a live list storage of `capacity` elements and
+    // `index` is below the count, hence below the capacity: the three words
+    // are within the object. The reference word is loaded atomically, as its
+    // stores are.
+    Ok(unsafe {
+        Element {
+            meta: (address + object::list_meta_offset(capacity, index)).load::<u64>(),
+            payload: (address + object::list_payload_offset(capacity, index)).load::<u64>(),
+            reference: ManagedRef::from_bits(
+                atomic_word(address + object::list_reference_offset(capacity, index))
+                    .load(Ordering::Relaxed),
+            ),
+        }
+    })
+}
+
+/// Stores `element` at `index` of the list `list` (R26 in the heap): the
+/// reference word through the write barrier of LXR before its atomic store
+/// when the word holds a reference or will hold one, and the two other words
+/// as plain words, for the collector never loads them as slots (D-C5). Out of
+/// range is an internal error of the runtime and changes nothing.
+/// Allocates nothing, never collects (M3).
+pub fn list_set(
+    ctx: &mut AzroThread,
+    list: &Rooted<ManagedList>,
+    index: usize,
+    element: Element,
+) -> Result<(), HeapError> {
+    let container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    let (storage, capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
+    let count = count_of(container).map_err(|error| fail(ctx, error))?;
+    if index >= count {
+        return Err(fail(ctx, out_of_range(index, count)));
+    }
+    let address = address_of(storage).map_err(|error| fail(ctx, error))?;
+    store_element_words(
+        ctx,
+        address,
+        capacity,
+        index,
+        element.meta,
+        element.payload,
+        element.reference.bits(),
+    )
+    .map_err(|error| fail(ctx, error))
+}
+
+/// Appends `element` to the list `list`, whose count grows by one. When the
+/// count equals the capacity, the list grows first: a storage object of
+/// `max(2 × capacity, needed)` elements is allocated, which is the only
+/// collection-capable call of the growth; the elements are copied into it,
+/// each reference word through the barrier before its store (D-C7); the new
+/// storage is stored into the slot of the container through the barrier; the
+/// old storage is then named by nothing, and a later pause reclaims it. The
+/// container and the old storage are read again after the allocation, since
+/// the pause it may run moves either (M2). A reference the
+/// element carries is rooted across that pause and read again before its
+/// store, so a caller may pass a reference it read before the call.
+///
+/// The result is the storage object a growth replaced, `None` when the list
+/// did not grow: a reference that nothing names from the return on, which the
+/// tests of the reclamation read before the next collection-capable call
+/// (M2). A count that would pass [`COLLECTION_LIMIT`] is the error 13, tested
+/// before anything is allocated. An exhausted heap is
+/// [`HeapError::OutOfMemory`], with the list unchanged: its old storage still
+/// named by the container.
+pub fn list_append(
+    ctx: &mut AzroThread,
+    list: &Rooted<ManagedList>,
+    mut element: Element,
+) -> Result<Option<ManagedRef>, HeapError> {
+    let mut container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    let count = count_of(container).map_err(|error| fail(ctx, error))?;
+    let (mut storage, mut capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
+    let mut replaced = None;
+    if count == capacity {
+        if count == COLLECTION_LIMIT {
+            return Err(fail(
+                ctx,
+                HeapError::SizeLimit {
+                    limit: COLLECTION_LIMIT,
+                },
+            ));
+        }
+        let needed = count + 1;
+        let grown = capacity.saturating_mul(2).max(needed).min(COLLECTION_LIMIT);
+        // A reference the element carries does not survive the pause the
+        // allocation may run (M2): it is rooted for the growth and read
+        // again through its slot afterwards.
+        let kept =
+            (element.reference.bits() != 0).then(|| Rooted::<()>::register(ctx, element.reference));
+        let address = match alloc_storage(ctx, grown) {
+            Ok(address) => address,
+            Err(error) => {
+                if let Some(kept) = kept {
+                    let _ = kept.remove(ctx);
+                }
+                return Err(error);
+            }
+        };
+        let rooted = root_new_object::<ManagedList>(ctx, address);
+        // The allocation may have run a pause that moved the container and
+        // the old storage: both are read again, through the handle and the
+        // slot (M1, M2). No pause can fall from here to the release below.
+        container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+        let (old, old_capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
+        let copied = copy_elements(ctx, old, old_capacity, address, grown).and_then(|()| {
+            store_storage(
+                ctx,
+                container,
+                ManagedRef::from_bits(address.as_usize() as u64),
+            )
+        });
+        let _ = rooted.remove(ctx);
+        copied.map_err(|error| fail(ctx, error))?;
+        replaced = Some(old);
+        storage = ManagedRef::from_bits(address.as_usize() as u64);
+        capacity = grown;
+        if let Some(kept) = kept {
+            element.reference = kept
+                .load(ctx)
+                .map_err(unknown_handle)
+                .map_err(|error| fail(ctx, error))?;
+            let _ = kept.remove(ctx);
+        }
+    }
+    let address = address_of(storage).map_err(|error| fail(ctx, error))?;
+    store_element_words(
+        ctx,
+        address,
+        capacity,
+        count,
+        element.meta,
+        element.payload,
+        element.reference.bits(),
+    )
+    .map_err(|error| fail(ctx, error))?;
+    // The element is in place; the count follows it, as a plain word store:
+    // the header word is not a slot.
+    store_count(
+        address_of(container).map_err(|error| fail(ctx, error))?,
+        count + 1,
+    );
+    Ok(replaced)
+}
+
+/// The reference of the list container the handle of `list` names, through
+/// its slot (M1). The kind is read from the object, not from the wrapper.
+fn list_container(
+    ctx: &mut AzroThread,
+    list: &Rooted<ManagedList>,
+) -> Result<ManagedRef, HeapError> {
+    let reference = list.load(ctx).map_err(unknown_handle)?;
+    let address = address_of(reference)?;
+    if object::header_kind(header_at(address)) != kind::LIST {
+        return Err(HeapError::Runtime(
+            "a handle to a list names another kind".to_owned(),
+        ));
+    }
+    Ok(reference)
+}
+
+/// The count of the list container `container`: the data bits of its header
+/// word.
+fn count_of(container: ManagedRef) -> Result<usize, HeapError> {
+    Ok(object::header_data(header_at(address_of(container)?)) as usize)
+}
+
+/// The storage object the slot of the list container `container` names, and
+/// its capacity. The reference is valid until the next collection-capable
+/// call (M2).
+fn storage_of(container: ManagedRef) -> Result<(ManagedRef, usize), HeapError> {
+    let storage = load_slot(container)?
+        .ok_or_else(|| HeapError::Runtime("a list container names no storage object".to_owned()))?;
+    let word = header_at(address_of(storage)?);
+    if object::header_kind(word) != kind::LIST_STORAGE {
+        return Err(HeapError::Runtime(
+            "a list container names an object of another kind".to_owned(),
+        ));
+    }
+    Ok((storage, object::header_data(word) as usize))
+}
+
+fn out_of_range(index: usize, count: usize) -> HeapError {
+    HeapError::Runtime(format!("index out of range: {index}, length {count}"))
+}
+
+/// Allocates the storage object of a list of `capacity` elements: the
+/// complete zero fill of its payload runs inside `init`, before
+/// `post_alloc` (A3), so no pause and no scan can meet a word of it that
+/// holds anything but zero: the unused reference words included.
+fn alloc_storage(ctx: &mut AzroThread, capacity: usize) -> Result<Address, HeapError> {
+    let size = object::list_storage_bytes(capacity);
+    alloc_object(ctx, kind::LIST_STORAGE, capacity as u64, size, |address| {
+        // SAFETY: the allocation covers `size` bytes: the header word, which
+        // is written already, then the arrays, which are zeroed here over
+        // their whole extent.
+        unsafe {
+            std::ptr::write_bytes(
+                (address + HEADER_BYTES).to_mut_ptr::<u8>(),
+                0,
+                size - HEADER_BYTES,
+            );
+        }
+    })
+}
+
+/// The object the reference slot of the list container `container` names:
+/// its storage object, or `None` when the slot is clear. The reference is
+/// valid until the next collection-capable call (M2). A null reference is an
+/// internal error.
 pub fn load_slot(container: ManagedRef) -> Result<Option<ManagedRef>, HeapError> {
     let address = address_of(container)?;
     // SAFETY: `container` names a live list container, whose slot is its
     // second word; the read is atomic because the store into the slot is.
-    let word = unsafe { slot_pointer(address).load(std::sync::atomic::Ordering::Relaxed) };
+    let word = unsafe { slot_pointer(address).load(Ordering::Relaxed) };
     Ok((word != 0).then(|| ManagedRef::from_bits(word)))
 }
 
@@ -336,31 +619,119 @@ unsafe fn slot_pointer(address: Address) -> &'static std::sync::atomic::AtomicU6
     unsafe { &*((address + LIST_SLOT_OFFSET).to_mut_ptr::<std::sync::atomic::AtomicU64>()) }
 }
 
-/// Stores `target` into the reference slot of the list container `container`,
-/// through the write barrier of the collector: the barrier runs before the
-/// store, as the plan LXR requires, and records the old target and the slot.
-pub fn store_slot(
+/// The word at `address` as an atomic word: a reference word of a storage
+/// object or the header word of a container, which the workers of a pause
+/// read while the mutator may store.
+///
+/// # Safety
+///
+/// `address` must be the address of a word of a live managed object.
+unsafe fn atomic_word(address: Address) -> &'static std::sync::atomic::AtomicU64 {
+    unsafe { &*(address.to_mut_ptr::<std::sync::atomic::AtomicU64>()) }
+}
+
+/// Stores `storage` into the reference slot of the list container
+/// `container`, through the write barrier of the collector: the barrier runs
+/// before the store, as the plan LXR requires, and records the old target and
+/// the slot.
+fn store_storage(
     ctx: &mut AzroThread,
     container: ManagedRef,
-    target: Option<ManagedRef>,
+    storage: ManagedRef,
 ) -> Result<(), HeapError> {
     let mutator = bound_mutator(ctx)?;
     let address = address_of(container)?;
     let source = AzroVM::reference_at(address);
     let slot = AzroSlot::from_address(address + LIST_SLOT_OFFSET);
-    let target_object = match target {
-        Some(reference) => Some(AzroVM::reference_at(address_of(reference)?)),
-        None => None,
-    };
-    memory_manager::object_reference_write_pre(mutator, source, slot, target_object);
+    let target = AzroVM::reference_at(address_of(storage)?);
+    memory_manager::object_reference_write_pre(mutator, source, slot, Some(target));
     // SAFETY: the slot is the second word of a live list container; the
     // store is atomic, as the workers of a pause read it atomically.
+    unsafe { slot_pointer(address).store(storage.bits(), Ordering::Relaxed) };
+    Ok(())
+}
+
+/// Stores the count of a list container into the data bits of its header
+/// word: a word store with no barrier, for the header word is not a slot.
+/// The kind bits do not change, and the two low bits stay clear.
+fn store_count(address: Address, count: usize) {
+    let word = object::header_word(kind::LIST, count as u64);
+    // SAFETY: `address` is the start of a live list container; the store is
+    // a whole aligned word, which the workers of a pause read as such.
+    unsafe { atomic_word(address).store(word, Ordering::Relaxed) };
+}
+
+/// Stores the three words of one element into the entry `index` of the list
+/// storage at `address`, of `capacity` elements: `meta` and `payload` as
+/// plain words, and the reference word through the barrier of LXR before its
+/// atomic store. The barrier runs when the word holds a reference or will
+/// hold one (D-C5): a word that stays zero was never a slot the collector
+/// counts, and nothing is recorded for it.
+fn store_element_words(
+    ctx: &mut AzroThread,
+    address: Address,
+    capacity: usize,
+    index: usize,
+    meta: u64,
+    payload: u64,
+    reference: u64,
+) -> Result<(), HeapError> {
+    let reference_word = object::list_reference_offset(capacity, index);
+    // SAFETY: the entry `index` is within a live list storage of `capacity`
+    // elements; its reference word is loaded atomically, as its stores are.
+    let old = unsafe { atomic_word(address + reference_word).load(Ordering::Relaxed) };
+    if old != 0 || reference != 0 {
+        let mutator = bound_mutator(ctx)?;
+        let target = (reference != 0).then(|| {
+            // SAFETY: any integer is a valid address value; `reference` is
+            // not zero here.
+            let target = unsafe { Address::from_usize(reference as usize) };
+            AzroVM::reference_at(target)
+        });
+        memory_manager::object_reference_write_pre(
+            mutator,
+            AzroVM::reference_at(address),
+            AzroSlot::from_address(address + reference_word),
+            target,
+        );
+    }
+    // SAFETY: the three words of the entry are within the object; the
+    // reference word is stored atomically, after the barrier.
     unsafe {
-        slot_pointer(address).store(
-            target.map_or(0, ManagedRef::bits),
-            std::sync::atomic::Ordering::Relaxed,
-        )
-    };
+        (address + object::list_meta_offset(capacity, index)).store(meta);
+        (address + object::list_payload_offset(capacity, index)).store(payload);
+        atomic_word(address + reference_word).store(reference, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Copies the `capacity` elements of the list storage `from` into the list
+/// storage `to`, which holds more: the two words of each element as plain
+/// words, and each reference word through [`store_element_words`], so every
+/// edge of the new storage goes through the barrier (D-C7). The bulk copy of
+/// MMTk is not used: it would enqueue the `meta` and `payload` words as slots.
+fn copy_elements(
+    ctx: &mut AzroThread,
+    from: ManagedRef,
+    capacity: usize,
+    to: Address,
+    to_capacity: usize,
+) -> Result<(), HeapError> {
+    let source = address_of(from)?;
+    for index in 0..capacity {
+        // SAFETY: both objects are live list storages, of `capacity` and
+        // `to_capacity` elements, and `index` is below both capacities: the
+        // three words of the entry are within each of them.
+        let (meta, payload, reference) = unsafe {
+            (
+                (source + object::list_meta_offset(capacity, index)).load::<u64>(),
+                (source + object::list_payload_offset(capacity, index)).load::<u64>(),
+                atomic_word(source + object::list_reference_offset(capacity, index))
+                    .load(Ordering::Relaxed),
+            )
+        };
+        store_element_words(ctx, to, to_capacity, index, meta, payload, reference)?;
+    }
     Ok(())
 }
 

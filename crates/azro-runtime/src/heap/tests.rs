@@ -232,19 +232,25 @@ mod scenarios {
         });
     }
 
+    /// An element kept alive only by the reference word of a storage survives
+    /// a pause after its own handle is released, and the list and its element
+    /// are reclaimed together (T3 of the review of VERIFY-18).
     #[test]
     fn acyclic_pair_survives_and_is_reclaimed_together() {
         in_child_process("acyclic_pair_survives_and_is_reclaimed_together", || {
             let mut ctx = bound(HEAP_BYTES);
             let text = b"the element";
             let string = heap::new_string(&mut ctx, text).expect("the string is allocated");
-            let element = reference_of(&mut ctx, &string);
-            let list = heap::new_list(&mut ctx, Some(element)).expect("the list is allocated");
+            let list = heap::new_list(&mut ctx, 4).expect("the list is allocated");
+            let element =
+                heap::Element::referenced(crate::kind::STR, reference_of(&mut ctx, &string));
+            assert_eq!(heap::list_append(&mut ctx, &list, element), Ok(None));
             heap::collect(&mut ctx).expect("the collection runs");
-            // The handle slot and the field were both rewritten to the moved object.
+            // The handle slot and the reference word were both rewritten to
+            // the moved objects.
             assert_eq!(
-                heap::load_slot(reference_of(&mut ctx, &list)).expect("the slot reads"),
-                Some(reference_of(&mut ctx, &string))
+                heap::list_get(&mut ctx, &list, 0).expect("the element reads"),
+                heap::Element::referenced(crate::kind::STR, reference_of(&mut ctx, &string))
             );
             assert_eq!(bytes_of(&mut ctx, &string), text);
             let list_reference = reference_of(&mut ctx, &list);
@@ -257,26 +263,40 @@ mod scenarios {
         });
     }
 
-    /// Two containers that name each other hold a reference count each; only
+    /// Two lists that contain each other hold a reference count each; only
     /// the tracing of a full pause finds the pair unreachable.
     #[test]
     fn cycle_is_reclaimed_by_a_full_pause() {
         in_child_process("cycle_is_reclaimed_by_a_full_pause", || {
             let mut ctx = bound(HEAP_BYTES);
-            let first = heap::new_list(&mut ctx, None).expect("the first container");
-            let second = heap::new_list(&mut ctx, None).expect("the second container");
+            let first = heap::new_list(&mut ctx, 4).expect("the first list");
+            let second = heap::new_list(&mut ctx, 4).expect("the second list");
             let a = reference_of(&mut ctx, &first);
             let b = reference_of(&mut ctx, &second);
-            // The field store runs the write barrier of LXR, which reaches
-            // the per-field side metadata through the address of the slot.
-            heap::store_slot(&mut ctx, a, Some(b)).expect("the store");
-            heap::store_slot(&mut ctx, b, Some(a)).expect("the store");
+            // The store of each reference word runs the write barrier of LXR,
+            // which reaches the per-field side metadata through the address
+            // of the slot.
+            heap::list_append(
+                &mut ctx,
+                &first,
+                heap::Element::referenced(crate::kind::LIST, b),
+            )
+            .expect("the first store");
+            heap::list_append(
+                &mut ctx,
+                &second,
+                heap::Element::referenced(crate::kind::LIST, a),
+            )
+            .expect("the second store");
             heap::collect(&mut ctx).expect("the collection runs");
             // The addresses the pause gave the two containers.
             let a = reference_of(&mut ctx, &first);
             let b = reference_of(&mut ctx, &second);
             assert!(heap::is_live(a) && heap::is_live(b));
-            assert_eq!(heap::load_slot(a).expect("the slot reads"), Some(b));
+            assert_eq!(
+                heap::list_get(&mut ctx, &first, 0).expect("reads"),
+                heap::Element::referenced(crate::kind::LIST, b)
+            );
             assert_eq!(first.remove(&mut ctx), Status::Ok);
             assert_eq!(second.remove(&mut ctx), Status::Ok);
             heap::collect(&mut ctx).expect("the full pause runs");
@@ -639,7 +659,7 @@ mod scenarios {
                 assert_eq!(ctx.pending_error, err::TYPE);
                 assert_eq!(ctx.roots().live_slots(), 1);
                 // A handle to a list container, in a box of kind `AZVK_STR`.
-                let list = heap::new_list(&mut ctx, None).expect("the list");
+                let list = heap::new_list(&mut ctx, 4).expect("the list");
                 let wrong = crate::AzroValue {
                     meta: u64::from(crate::kind::STR) | (1 << 8),
                     payload: list.handle().bits(),
@@ -1279,7 +1299,7 @@ mod scenarios {
                     "the failed concatenation rooted nothing"
                 );
                 // A handle to an object of another kind: a list container.
-                let list = heap::new_list(&mut ctx, None).expect("the list");
+                let list = heap::new_list(&mut ctx, 4).expect("the list");
                 let list_handle = list.handle().bits();
                 assert!(matches!(
                     heap::with_string_handle(&mut ctx, list_handle, |_| 1),
@@ -1301,10 +1321,6 @@ mod scenarios {
                 // A null reference.
                 let null = ManagedRef::from_bits(0);
                 assert!(matches!(heap::load_slot(null), Err(HeapError::Runtime(_))));
-                assert!(matches!(
-                    heap::store_slot(&mut ctx, null, None),
-                    Err(HeapError::Runtime(_))
-                ));
                 // The all-zero handle names no slot: a release of it is not
                 // an error, and the other entries refuse it.
                 assert!(matches!(
@@ -1539,6 +1555,363 @@ mod scenarios {
             assert_eq!(ctx.roots().live_slots(), 0);
         });
     }
+
+    // The storage objects of a list (slice 4a): every scenario runs with a
+    // collection before every allocation, then without the hook.
+
+    /// Appends the string `string` names to `list` as a reference element.
+    fn append_string(
+        ctx: &mut AzroThread,
+        list: &crate::explicit::rooted::Rooted<crate::heap::ManagedList>,
+        string: &crate::explicit::rooted::Rooted<ManagedString>,
+    ) -> Result<Option<ManagedRef>, HeapError> {
+        let element = heap::Element::referenced(crate::kind::STR, reference_of(ctx, string));
+        heap::list_append(ctx, list, element)
+    }
+
+    /// An integer element.
+    fn int(value: u64) -> heap::Element {
+        heap::Element::immediate(u64::from(crate::kind::INT), value)
+    }
+
+    /// The word at `offset` of the live object `reference` names.
+    fn word_at(reference: ManagedRef, offset: usize) -> u64 {
+        // SAFETY: the reference names a live object whose extent covers the
+        // word at `offset`.
+        unsafe { std::ptr::read((reference.bits() as usize + offset) as *const u64) }
+    }
+
+    /// The strings of `list` from `first`, each read through a new root, and
+    /// compared with `texts`.
+    fn strings_read_back(
+        ctx: &mut AzroThread,
+        list: &crate::explicit::rooted::Rooted<crate::heap::ManagedList>,
+        first: usize,
+        texts: &[&[u8]],
+    ) {
+        for (position, text) in texts.iter().enumerate() {
+            let element = heap::list_get(ctx, list, first + position).expect("the element reads");
+            assert_eq!(element.meta, u64::from(crate::kind::STR));
+            let again =
+                crate::explicit::rooted::Rooted::<ManagedString>::register(ctx, element.reference);
+            assert_eq!(&bytes_of(ctx, &again)[..], *text);
+            assert_eq!(again.remove(ctx), Status::Ok);
+        }
+    }
+
+    /// (1) An object kept alive only by the reference word of a storage
+    /// survives a pause after its own handle is released, and goes with the
+    /// list when nothing names it.
+    fn element_kept_by_a_storage_survives() {
+        let mut ctx = bound(HEAP_BYTES);
+        let text = b"kept by the storage alone";
+        let string = heap::new_string(&mut ctx, text).expect("the string");
+        let list = heap::new_list(&mut ctx, 4).expect("the list");
+        append_string(&mut ctx, &list, &string).expect("the append");
+        assert_eq!(string.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), 1);
+        heap::collect(&mut ctx).expect("the pause");
+        heap::collect(&mut ctx).expect("a second pause");
+        strings_read_back(&mut ctx, &list, 0, &[&text[..]]);
+        let string_address = heap::list_get(&mut ctx, &list, 0).expect("reads").reference;
+        let list_address = reference_of(&mut ctx, &list);
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+        heap::collect(&mut ctx).expect("the pause");
+        assert!(!heap::is_live(list_address));
+        assert!(!heap::is_live(string_address));
+    }
+
+    /// (2) A list filled and grown four times reads back in order, and the
+    /// handle of its container resolves after every growth.
+    fn a_list_grows_four_times_and_reads_back() {
+        let mut ctx = bound(HEAP_BYTES);
+        let list = heap::new_list(&mut ctx, 4).expect("the list");
+        let mut growths = 0;
+        for value in 0..40u64 {
+            if heap::list_append(&mut ctx, &list, int(value))
+                .expect("the append")
+                .is_some()
+            {
+                growths += 1;
+                assert_eq!(
+                    heap::list_len(&mut ctx, &list).expect("the handle resolves"),
+                    (value + 1) as usize
+                );
+            }
+        }
+        assert_eq!(growths, 4);
+        for value in 0..40u64 {
+            let element = heap::list_get(&mut ctx, &list, value as usize).expect("reads");
+            assert_eq!(
+                (element.meta, element.payload, element.reference.bits()),
+                (u64::from(crate::kind::INT), value, 0)
+            );
+        }
+        // Reference elements across the growths: their handles are released
+        // before the list reads them again.
+        let texts: Vec<Vec<u8>> = (0..6u8).map(|i| vec![b'a' + i; 3]).collect();
+        for text in &texts {
+            let string = heap::new_string(&mut ctx, text).expect("the string");
+            append_string(&mut ctx, &list, &string).expect("the append");
+            assert_eq!(string.remove(&mut ctx), Status::Ok);
+        }
+        heap::collect(&mut ctx).expect("the pause");
+        let texts: Vec<&[u8]> = texts.iter().map(Vec::as_slice).collect();
+        strings_read_back(&mut ctx, &list, 40, &texts);
+        assert_eq!(heap::list_len(&mut ctx, &list), Ok(46));
+        assert!(matches!(
+            heap::list_get(&mut ctx, &list, 46),
+            Err(HeapError::Runtime(_))
+        ));
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+    }
+
+    /// (3) The old storage of a growth is named by nothing after the growth:
+    /// the next pause reclaims it, and the list is intact (A6).
+    fn the_old_storage_of_a_growth_is_reclaimed() {
+        let mut ctx = bound(HEAP_BYTES);
+        let list = heap::new_list(&mut ctx, 4).expect("the list");
+        for value in 0..4u64 {
+            assert_eq!(heap::list_append(&mut ctx, &list, int(value)), Ok(None));
+        }
+        let old = heap::list_append(&mut ctx, &list, int(4))
+            .expect("the growth")
+            .expect("the list grew");
+        // The reference the growth returned is the address the old storage
+        // has after the pause that preceded the allocation: a forwarded copy
+        // would answer live for ever (RTMEM-16 F5).
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        assert!(!heap::is_live(old), "the old storage is reclaimed");
+        assert_eq!(heap::list_len(&mut ctx, &list), Ok(5));
+        for value in 0..5u64 {
+            assert_eq!(
+                heap::list_get(&mut ctx, &list, value as usize)
+                    .expect("reads")
+                    .payload,
+                value
+            );
+        }
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+    }
+
+    /// (4) A list that contains itself, kept by nothing, is reclaimed by a
+    /// full pause: the container and its storage (A6).
+    fn a_list_that_contains_itself_is_reclaimed() {
+        let mut ctx = bound(HEAP_BYTES);
+        let list = heap::new_list(&mut ctx, 4).expect("the list");
+        let itself = reference_of(&mut ctx, &list);
+        heap::list_append(
+            &mut ctx,
+            &list,
+            heap::Element::referenced(crate::kind::LIST, itself),
+        )
+        .expect("the append");
+        heap::collect(&mut ctx).expect("the pause");
+        let container = reference_of(&mut ctx, &list);
+        let storage = heap::load_slot(container)
+            .expect("the slot reads")
+            .expect("the storage");
+        assert!(heap::is_live(container) && heap::is_live(storage));
+        assert_eq!(
+            heap::list_get(&mut ctx, &list, 0).expect("reads"),
+            heap::Element::referenced(crate::kind::LIST, container)
+        );
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        heap::collect(&mut ctx).expect("the full pause");
+        assert!(!heap::is_live(container));
+        assert!(!heap::is_live(storage));
+    }
+
+    /// (5) A storage above 16 KiB takes the large-object space, survives a
+    /// pause and keeps its content; the surviving element is reachable only
+    /// through the large storage, and a dead large storage is not live after
+    /// a pause (A5).
+    fn a_large_storage_survives_and_keeps_its_content() {
+        let mut ctx = bound(HEAP_BYTES);
+        let list = heap::new_list(&mut ctx, 1024).expect("the list");
+        let text = b"inside a large storage";
+        let string = heap::new_string(&mut ctx, text).expect("the string");
+        for value in 0..1023u64 {
+            assert_eq!(heap::list_append(&mut ctx, &list, int(value)), Ok(None));
+        }
+        append_string(&mut ctx, &list, &string).expect("the append");
+        assert_eq!(string.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), 1);
+        heap::collect(&mut ctx).expect("the pause");
+        heap::collect(&mut ctx).expect("a second pause");
+        strings_read_back(&mut ctx, &list, 1023, &[&text[..]]);
+        for value in [0usize, 1, 511, 1022] {
+            assert_eq!(
+                heap::list_get(&mut ctx, &list, value)
+                    .expect("reads")
+                    .payload,
+                value as u64
+            );
+        }
+        let storage = heap::load_slot(reference_of(&mut ctx, &list))
+            .expect("the slot reads")
+            .expect("the storage");
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+        heap::collect(&mut ctx).expect("the pause");
+        assert!(
+            !heap::is_live(storage),
+            "the dead large storage is reclaimed"
+        );
+    }
+
+    /// (6) Under the smallest heap a creation that fails roots nothing
+    /// (A4), and appends end with the error 15 with the list unchanged and
+    /// usable. The failing growth asks for more than the whole heap, which
+    /// is refused before any collection: a gradual fill of the smallest heap
+    /// hangs the collector at the pinned revision (RTMEM-18 F1).
+    fn under_the_smallest_heap_appends_end_with_the_error_15() {
+        let mut ctx = bound(heap::MIN_HEAP_BYTES);
+        assert_eq!(
+            heap::new_list(&mut ctx, 20_000),
+            Err(HeapError::OutOfMemory)
+        );
+        assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "a failed creation roots nothing"
+        );
+        assert_eq!(
+            heap::new_list(&mut ctx, heap::COLLECTION_LIMIT + 1),
+            Err(HeapError::SizeLimit {
+                limit: heap::COLLECTION_LIMIT
+            })
+        );
+        assert_eq!(ctx.pending_error, err::SIZE_LIMIT);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        let list = heap::new_list(&mut ctx, 8_000).expect("the list fits");
+        for value in 0..8_000u64 {
+            assert_eq!(heap::list_append(&mut ctx, &list, int(value)), Ok(None));
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                heap::list_append(&mut ctx, &list, int(8_000)),
+                Err(HeapError::OutOfMemory)
+            );
+            assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
+            assert_eq!(ctx.roots().live_slots(), 1);
+            assert_eq!(heap::list_len(&mut ctx, &list), Ok(8_000));
+        }
+        for index in [0usize, 4_000, 7_999] {
+            assert_eq!(
+                heap::list_get(&mut ctx, &list, index)
+                    .expect("reads")
+                    .payload,
+                index as u64
+            );
+        }
+        assert_eq!(heap::list_set(&mut ctx, &list, 3, int(99)), Ok(()));
+        assert_eq!(
+            heap::list_get(&mut ctx, &list, 3).expect("reads").payload,
+            99
+        );
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+        let small = heap::new_string(&mut ctx, b"served").expect("the heap serves again");
+        assert_eq!(small.remove(&mut ctx), Status::Ok);
+    }
+
+    /// (7) and A3: a fresh storage reads zero in every reference word, and a
+    /// grown storage in the ones above its count.
+    fn every_unused_reference_word_of_a_storage_reads_zero() {
+        let mut ctx = bound(HEAP_BYTES);
+        let list = heap::new_list(&mut ctx, 8).expect("the list");
+        let storage = heap::load_slot(reference_of(&mut ctx, &list))
+            .expect("the slot reads")
+            .expect("the storage");
+        assert_eq!(crate::heap::object::header_data(word_at(storage, 0)), 8);
+        for index in 0..8 {
+            assert_eq!(
+                word_at(
+                    storage,
+                    crate::heap::object::list_reference_offset(8, index)
+                ),
+                0
+            );
+        }
+        let texts: Vec<Vec<u8>> = (0..9u8).map(|i| vec![b's'; 2 + usize::from(i)]).collect();
+        for text in &texts {
+            let string = heap::new_string(&mut ctx, text).expect("the string");
+            append_string(&mut ctx, &list, &string).expect("the append");
+            assert_eq!(string.remove(&mut ctx), Status::Ok);
+        }
+        let storage = heap::load_slot(reference_of(&mut ctx, &list))
+            .expect("the slot reads")
+            .expect("the storage");
+        assert_eq!(crate::heap::object::header_data(word_at(storage, 0)), 16);
+        assert_eq!(heap::list_len(&mut ctx, &list), Ok(9));
+        for index in 0..9 {
+            assert_ne!(
+                word_at(
+                    storage,
+                    crate::heap::object::list_reference_offset(16, index)
+                ),
+                0
+            );
+        }
+        for index in 9..16 {
+            assert_eq!(
+                word_at(
+                    storage,
+                    crate::heap::object::list_reference_offset(16, index)
+                ),
+                0,
+                "ref[{index}] of the grown storage"
+            );
+            assert_eq!(
+                word_at(storage, crate::heap::object::list_meta_offset(16, index)),
+                0
+            );
+            assert_eq!(
+                word_at(storage, crate::heap::object::list_payload_offset(16, index)),
+                0
+            );
+        }
+        let texts: Vec<&[u8]> = texts.iter().map(Vec::as_slice).collect();
+        strings_read_back(&mut ctx, &list, 0, &texts);
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+    }
+
+    macro_rules! under_the_hook {
+        ($($scenario:ident => $test:ident),* $(,)?) => {$(
+            #[test]
+            fn $test() {
+                in_child_process_with(stringify!($test), &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")], $scenario);
+            }
+        )*};
+    }
+    macro_rules! without_the_hook {
+        ($($scenario:ident => $test:ident),* $(,)?) => {$(
+            #[test]
+            fn $test() {
+                in_child_process_with(stringify!($test), &[], $scenario);
+            }
+        )*};
+    }
+    under_the_hook! {
+        element_kept_by_a_storage_survives => storage_keeps_its_element_under_the_hook,
+        a_list_grows_four_times_and_reads_back => a_list_grows_under_the_hook,
+        the_old_storage_of_a_growth_is_reclaimed => the_old_storage_is_reclaimed_under_the_hook,
+        a_list_that_contains_itself_is_reclaimed => a_self_containing_list_is_reclaimed_under_the_hook,
+        a_large_storage_survives_and_keeps_its_content => a_large_storage_survives_under_the_hook,
+        under_the_smallest_heap_appends_end_with_the_error_15 => appends_fail_under_the_hook_on_the_smallest_heap,
+        every_unused_reference_word_of_a_storage_reads_zero => the_unused_reference_words_are_zero_under_the_hook,
+    }
+    without_the_hook! {
+        element_kept_by_a_storage_survives => storage_keeps_its_element,
+        a_list_grows_four_times_and_reads_back => a_list_grows,
+        the_old_storage_of_a_growth_is_reclaimed => the_old_storage_is_reclaimed,
+        a_list_that_contains_itself_is_reclaimed => a_self_containing_list_is_reclaimed,
+        a_large_storage_survives_and_keeps_its_content => a_large_storage_survives,
+        under_the_smallest_heap_appends_end_with_the_error_15 => appends_fail_on_the_smallest_heap,
+        every_unused_reference_word_of_a_storage_reads_zero => the_unused_reference_words_are_zero,
+    }
 }
 
 /// On a target without MMTk the heap fails closed: no entry reaches a
@@ -1546,7 +1919,7 @@ mod scenarios {
 #[cfg(not(all(unix, feature = "managed-heap")))]
 #[test]
 fn heap_fails_closed_on_an_unsupported_target() {
-    use super::{HEAP_SUPPORTED, ManagedString};
+    use super::{HEAP_SUPPORTED, ManagedList, ManagedString};
     use crate::err;
     use crate::explicit::rooted::Rooted;
 
@@ -1574,17 +1947,22 @@ fn heap_fails_closed_on_an_unsupported_target() {
         Err(HeapError::UnsupportedTarget)
     ));
     assert!(matches!(
-        super::new_list(&mut ctx, None),
-        Err(HeapError::UnsupportedTarget)
-    ));
-    assert!(matches!(
-        super::store_slot(&mut ctx, ManagedRef::from_bits(8), None),
+        super::new_list(&mut ctx, 4),
         Err(HeapError::UnsupportedTarget)
     ));
     assert_eq!(
         super::load_slot(ManagedRef::from_bits(8)),
         Err(HeapError::UnsupportedTarget)
     );
+    let list = Rooted::<ManagedList>::register(&mut ctx, ManagedRef::from_bits(8));
+    for refusal in [
+        super::list_len(&mut ctx, &list).map(|_| ()),
+        super::list_get(&mut ctx, &list, 0).map(|_| ()),
+        super::list_set(&mut ctx, &list, 0, super::Element::immediate(0, 0)),
+        super::list_append(&mut ctx, &list, super::Element::immediate(0, 0)).map(|_| ()),
+    ] {
+        assert_eq!(refusal, Err(HeapError::UnsupportedTarget));
+    }
     assert_eq!(super::collect(&mut ctx), Err(HeapError::UnsupportedTarget));
     assert!(!super::is_live(ManagedRef::from_bits(8)));
     super::unbind(&mut ctx);
