@@ -1451,16 +1451,16 @@ fn the_str_comparisons_of_two_boxes_compare_inline_without_a_service() {
             ("call i32 @azro_err_raise(ptr %0, i32 5)", 1),
             ("call ", 2),
         ]);
-        rows.push((format!(" = icmp {predicate} i32 "), 1));
         if order {
             rows.extend(owned(&[
                 (" = icmp slt i32 ", 1),
                 (" = icmp sgt i32 ", 1),
-                (" = select i64 ", 5),
+                (" = select i1 ", 5),
             ]));
             rows.push((format!(" = icmp {predicate} i64 "), predicate_rows));
         } else {
             rows.extend(owned(&[(" = icmp eq i64 ", 1), (" = phi i1 ", 1)]));
+            rows.push((format!(" = icmp {predicate} i32 "), 1));
         }
         let rows: Vec<(&str, usize)> = rows
             .iter()

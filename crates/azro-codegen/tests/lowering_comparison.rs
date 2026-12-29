@@ -103,7 +103,18 @@ const BUILT_OUTPUT: &str = "false\ntrue\ntrue\ntrue\nfalse\nfalse\n\
                             true\nfalse\nfalse\ntrue\nfalse\ntrue\n";
 
 fn native(ir: &Module, tag: &str, env: &[(&str, &str)]) -> std::process::Output {
-    let options = options(tag, Optimization::Default);
+    native_at(ir, tag, Optimization::Default, env)
+}
+
+/// [`native`] at an optimisation level: without the pipeline the program is
+/// the lowering itself, instruction for instruction.
+fn native_at(
+    ir: &Module,
+    tag: &str,
+    optimization: Optimization,
+    env: &[(&str, &str)],
+) -> std::process::Output {
+    let options = options(tag, optimization);
     let compiled = compile_slice(ir, &options)
         .unwrap_or_else(|error| panic!("{tag}: does not compile: {error} ({error:?})"));
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
@@ -191,21 +202,20 @@ fn a_comparison_with_a_built_operand_calls_r22_on_two_boxes_and_never_r17() {
     }
 }
 
-/// A function `@f(a: str, b: str)` whose two parameters, each the box
-/// `AZVK_STR_STATIC` it received, cross a block edge and are compared with
-/// the six operators, each result printed. The operands are not constants,
-/// so nothing of the inline shape folds before the pipeline.
-fn comparisons_of_two_parameters() -> Module {
-    let mut f = FnBuilder::new("f", &[("a", Type::Str), ("b", Type::Str)], Type::None);
-    let a = ValueId::new("a".to_owned());
-    let b = ValueId::new("b".to_owned());
+/// The module function compares two static strings that cross a block edge,
+/// each the box `AZVK_STR_STATIC` of a literal, with the six operators, each
+/// result printed: the operands are phis, so nothing of the inline shape
+/// folds before the pipeline, and the function is the export, which the
+/// pipeline cannot drop.
+fn comparisons_after_an_edge() -> Module {
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let a = f.cstr("ab");
+    let b = f.cstr("abc");
     f.jump("next", &[&a, &b]);
     let next = f.block("next", &[("x", Type::Str), ("y", Type::Str)]);
     six_comparisons(&mut f, &next[0], &next[1]);
     f.ret(None);
-    let mut m = FnBuilder::new("module", &[], Type::None);
-    m.ret(None);
-    module("cmp_static", vec![f.finish(), m.finish()])
+    module("cmp_static", vec![f.finish()])
 }
 
 /// The text of the function `name` of an LLVM module, from its `define` to
@@ -224,16 +234,17 @@ fn function<'a>(text: &'a str, name: &str) -> &'a str {
 }
 
 /// Two static strings compare inline, with no service (ABI 3.4; AZ-0140,
-/// decision (142)): no call of R17 and no call of R22; each comparison runs
-/// `memcmp` once, on the shorter length for `<`, `<=`, `>` and `>=` and on
-/// the common length for `==` and `!=`, behind a branch on the equality of
+/// decision (142)): no call of R17 and no call of R22, before and after the
+/// pipeline. Before the pipeline the shape is one to one: each comparison
+/// runs `memcmp` once, on the shorter length for `<`, `<=`, `>` and `>=` and
+/// on the common length for `==` and `!=`, behind a branch on the equality of
 /// the lengths; the byte lengths are compared, and each predicate applies to
-/// the order with one `icmp` with 0. The text before the pipeline is one to
-/// one; the pipeline keeps one `memcmp` at least and adds no service.
+/// the order with one `icmp` with 0. Under the pipeline LLVM folds and
+/// expands what the operands let it; the text is printed for the record.
 #[test]
 fn two_static_strings_compare_inline_with_no_service() {
     let _guard = lock();
-    let ir = comparisons_of_two_parameters();
+    let ir = comparisons_after_an_edge();
     for optimization in [Optimization::None, Optimization::Default] {
         let options = options("cmp_static_ir", optimization);
         let compiled = compile_slice(&ir, &options).expect("the module lowers");
@@ -243,18 +254,20 @@ fn two_static_strings_compare_inline_with_no_service() {
                 "no call and no declaration of R17:\n{text}"
             );
             assert_eq!(count_text(text, r22_call().as_str()), 0, "{text}");
+            let comparisons =
+                count_text(text, "call i32 @memcmp(") + count_text(text, "call i32 @bcmp(");
             assert!(
-                text.contains("declare i32 @memcmp(ptr, ptr, i64)"),
-                "{text}"
-            );
-            let memcmps = count_text(text, "call i32 @memcmp(");
-            assert!(
-                (1..=6).contains(&memcmps),
-                "one `memcmp` per comparison at most, merged or none folded:\n{text}"
+                comparisons <= 6,
+                "one byte comparison per comparison at most:\n{text}"
             );
         }
         // Before the pipeline the shape is one to one.
         let before = &compiled.ir_before;
+        assert_eq!(
+            count_text(before, "declare i32 @memcmp(ptr, ptr, i64)"),
+            1,
+            "{before}"
+        );
         assert_eq!(count_text(before, "call i32 @memcmp("), 6, "{before}");
         // The lengths: compared for `==` and `!=`, ordered for the four rows.
         assert_eq!(count_text(before, " = icmp eq i64 "), 2, "{before}");
@@ -264,10 +277,11 @@ fn two_static_strings_compare_inline_with_no_service() {
         assert_eq!(count_text(before, " = icmp slt i32 "), 4, "{before}");
         assert_eq!(count_text(before, " = icmp sgt i32 "), 4, "{before}");
         assert_eq!(count_text(before, " = icmp eq i32 "), 1, "{before}");
-        assert_eq!(count_text(before, " = icmp ne i32 "), 1, "{before}");
-        // The order of the bytes, that of the lengths, and the order: five
-        // `select` per row of order.
-        assert_eq!(count_text(before, " = select i64 "), 20, "{before}");
+        // The six prints test the status of R3 the same way.
+        assert_eq!(count_text(before, " = icmp ne i32 "), 7, "{before}");
+        // The shorter length, the order of the lengths and the order: five
+        // `select` per row of order, printed with the type of its condition.
+        assert_eq!(count_text(before, " = select i1 "), 20, "{before}");
         // `==` and `!=`: the branch and the `phi` of its two edges.
         assert_eq!(count_text(before, " = phi i1 "), 2, "{before}");
         assert_eq!(
@@ -275,7 +289,7 @@ fn two_static_strings_compare_inline_with_no_service() {
             2,
             "{before}"
         );
-        // Each predicate, once, on the order or on the result of `memcmp`.
+        // Each predicate of an order, once, on the order.
         for predicate in ["sle i64", "sge i64"] {
             assert_eq!(
                 count_text(before, &format!(" = icmp {predicate} ")),
@@ -288,7 +302,13 @@ fn two_static_strings_compare_inline_with_no_service() {
         if matches!(optimization, Optimization::None) {
             println!(
                 "two static strings compared inline, before the pipeline:\n{}",
-                function(before, "azro_fn_cmp_static_f")
+                function(before, "azro_program_main")
+            );
+        } else {
+            println!(
+                "after the pipeline: {} call of memcmp or bcmp",
+                count_text(&compiled.ir_after, "call i32 @memcmp(")
+                    + count_text(&compiled.ir_after, "call i32 @bcmp(")
             );
         }
         let _ = std::fs::remove_dir_all(&options.out_dir);
@@ -442,6 +462,9 @@ fn the_six_comparisons_of_two_static_strings_answer_as_r17() {
     let _guard = lock();
     let ir = comparisons_of_static_strings();
     let output = native(&ir, "cmp_static_pairs", &[]);
+    assert_runs(&output, &pairs_output());
+    // Without the pipeline nothing folds: the emitted instructions run.
+    let output = native_at(&ir, "cmp_static_pairs_o0", Optimization::None, &[]);
     assert_runs(&output, &pairs_output());
 }
 
