@@ -1,0 +1,1388 @@
+//! The release of a pure-memory owner at its last use (decision D-AZ-0142-1;
+//! `docs/architecture/EXPLICIT_RELEASE_AND_LOANS_REVISION.md`, revision 2):
+//! the fixtures F1 to F7 and M1 to M8 with their twins, bound by the tests
+//! T-S1-1 to T-S1-20.
+//!
+//! Each fixture is a `BodyBuilder` program in the style of `tests/cleanup.rs`;
+//! `owner` is a local of kind `Owner` whose release effect is `Free` unless
+//! said, a handle owner (`rooted<T>`, a foreign handle, an `arena`) has the
+//! effect `Exit` and keeps its release on each exit. The positions are lines.
+
+use azro_ownership::*;
+
+fn position(line: usize) -> Position {
+    Position::new(line, 5)
+}
+
+struct Fixture {
+    builder: BodyBuilder,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        Self {
+            builder: BodyBuilder::new(name, "test.az"),
+        }
+    }
+
+    /// `let c = ...`: a copied value, used as a condition.
+    fn condition(&mut self, name: &str, line: usize) -> LocalId {
+        let id = self.builder.local(name, LocalKind::Copy, position(line));
+        self.builder.init(Place::local(id), position(line));
+        id
+    }
+
+    /// `own v = alloc`: an owner of pure memory, initialized.
+    fn owner(&mut self, name: &str, line: usize) -> LocalId {
+        let id = self.declared(name, line);
+        self.builder.init(Place::local(id), position(line));
+        id
+    }
+
+    /// `let v`: an owner of pure memory, uninitialized.
+    fn declared(&mut self, name: &str, line: usize) -> LocalId {
+        self.builder.local(name, LocalKind::Owner, position(line))
+    }
+
+    /// `let h = handle_owner(..)`: an owner of a handle, initialized.
+    fn handle(&mut self, name: &str, line: usize) -> LocalId {
+        let id = self.builder.handle_owner(name, position(line));
+        self.builder.init(Place::local(id), position(line));
+        id
+    }
+
+    /// A reference parameter: the caller's reference, initialized on entry.
+    fn reference_parameter(&mut self, name: &str, line: usize) -> LocalId {
+        self.builder
+            .parameter(name, LocalKind::SharedRef, position(line))
+    }
+
+    /// `let r = &p`.
+    fn shared(&mut self, name: &str, place: Place, line: usize) -> LocalId {
+        let id = self
+            .builder
+            .local(name, LocalKind::SharedRef, position(line));
+        self.builder.shared_borrow(id, place, position(line));
+        id
+    }
+
+    /// `let m = &mut p`.
+    fn exclusive(&mut self, name: &str, place: Place, line: usize) -> LocalId {
+        let id = self
+            .builder
+            .local(name, LocalKind::ExclusiveRef, position(line));
+        self.builder.exclusive_borrow(id, place, position(line));
+        id
+    }
+
+    /// `let r`: a shared reference, uninitialized.
+    fn shared_declared(&mut self, name: &str, line: usize) -> LocalId {
+        self.builder
+            .local(name, LocalKind::SharedRef, position(line))
+    }
+
+    fn use_(&mut self, place: Place, line: usize) {
+        self.builder.read(place, position(line));
+    }
+
+    fn finish(self) -> Body {
+        self.builder.finish(position(99))
+    }
+}
+
+// ----- the fixtures -----
+
+/// F1: `own v = alloc (2); let r = &v.x (3); use(r) (4); return (99)`.
+fn f1() -> Body {
+    let mut f = Fixture::new("f1");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v).field(0, "x"), 3);
+    f.use_(Place::local(r), 4);
+    f.finish()
+}
+
+/// The twin of F1 with a second use: the site follows the last use.
+fn f1_second_use() -> Body {
+    let mut f = Fixture::new("f1_second_use");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v).field(0, "x"), 3);
+    f.use_(Place::local(r), 4);
+    f.use_(Place::local(r), 5);
+    f.finish()
+}
+
+/// The refused twin of F1: `let r = &v.x; return r` escapes.
+fn f1_returned() -> Body {
+    let mut f = Fixture::new("f1_returned");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v).field(0, "x"), 3);
+    f.builder
+        .return_(Operand::Place(Place::local(r)), position(4));
+    f.finish()
+}
+
+/// T-S1-2: a copy of the holder keeps the owner live.
+fn holder_copied() -> Body {
+    let mut f = Fixture::new("holder_copied");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v).field(0, "x"), 3);
+    let r2 = f.shared_declared("r2", 4);
+    f.builder
+        .copy(Place::local(r2), Place::local(r), position(4));
+    f.use_(Place::local(r2), 5);
+    f.finish()
+}
+
+/// F2: `own a = alloc (2); own b = alloc (3); use(a) (4); use(b) (5)`.
+fn f2() -> Body {
+    let mut f = Fixture::new("f2");
+    let a = f.owner("a", 2);
+    let b = f.owner("b", 3);
+    f.use_(Place::local(a), 4);
+    f.use_(Place::local(b), 5);
+    f.finish()
+}
+
+/// The reversed text of F2: `use(b) (4); use(a) (5)`.
+fn f2_reversed() -> Body {
+    let mut f = Fixture::new("f2_reversed");
+    let a = f.owner("a", 2);
+    let b = f.owner("b", 3);
+    f.use_(Place::local(b), 4);
+    f.use_(Place::local(a), 5);
+    f.finish()
+}
+
+/// F3: `let h = handle_owner("h") (2); own p = alloc (3); return (99)`.
+fn f3() -> Body {
+    let mut f = Fixture::new("f3");
+    f.handle("h", 2);
+    f.owner("p", 3);
+    f.finish()
+}
+
+/// A handle owner on each of the four exits: `k` in the function, `h` in a
+/// scope that a `fail` leaves and that a call that may fail precedes.
+fn handle_four_exits() -> Body {
+    let mut f = Fixture::new("handle_four_exits");
+    let k = f.handle("k", 2);
+    let c = f.condition("c", 3);
+    f.builder.scoped(position(4), |b| {
+        let h = b.handle_owner("h", position(5));
+        b.init(Place::local(h), position(5));
+        b.if_only(c, position(6), |b| {
+            b.fail(position(7));
+        });
+    });
+    f.builder.call("g", Vec::new(), true, position(10));
+    let _ = k;
+    f.finish()
+}
+
+/// F4: `own v = alloc (2); release(v) (3); return (99)`.
+fn f4() -> Body {
+    let mut f = Fixture::new("f4");
+    let v = f.owner("v", 2);
+    f.builder.release(Place::local(v), position(3));
+    f.finish()
+}
+
+/// The refused twin of F4: `release(v) (3); use(v) (4)`.
+fn f4_use_after_release() -> Body {
+    let mut f = Fixture::new("f4_use_after_release");
+    let v = f.owner("v", 2);
+    f.builder.release(Place::local(v), position(3));
+    f.use_(Place::local(v), 4);
+    f.finish()
+}
+
+/// F5: `let c (2); let a (3); if c { a = alloc (5); use(a) (6) }; return (99)`.
+fn f5() -> Body {
+    let mut f = Fixture::new("f5");
+    let c = f.condition("c", 2);
+    let a = f.declared("a", 3);
+    f.builder.if_only(c, position(4), |b| {
+        b.init(Place::local(a), position(5));
+        b.read(Place::local(a), position(6));
+    });
+    f.finish()
+}
+
+/// F6: `own a = alloc (2); let c (3); loop { use(a) (5); if c { break (7) } }`.
+fn f6() -> Body {
+    let mut f = Fixture::new("f6");
+    let a = f.owner("a", 2);
+    let c = f.condition("c", 3);
+    f.builder.loop_(position(4), |b| {
+        b.read(Place::local(a), position(5));
+        b.if_only(c, position(6), |b| {
+            b.break_(position(7));
+        });
+    });
+    f.finish()
+}
+
+/// The loop variant of F6: the owner is used after the `break` too.
+fn f6_used_after_the_loop() -> Body {
+    let mut f = Fixture::new("f6_used_after_the_loop");
+    let a = f.owner("a", 2);
+    let c = f.condition("c", 3);
+    f.builder.loop_(position(4), |b| {
+        b.read(Place::local(a), position(5));
+        b.if_only(c, position(6), |b| {
+            b.break_(position(7));
+        });
+    });
+    f.use_(Place::local(a), 9);
+    f.finish()
+}
+
+/// F6b: `let c (2); loop { own a = alloc (4); use(a) (5); if c { break (7) } }`.
+fn f6b() -> Body {
+    let mut f = Fixture::new("f6b");
+    let c = f.condition("c", 2);
+    f.builder.loop_(position(3), |b| {
+        let a = b.local("a", LocalKind::Owner, position(4));
+        b.init(Place::local(a), position(4));
+        b.read(Place::local(a), position(5));
+        b.if_only(c, position(6), |b| {
+            b.break_(position(7));
+        });
+    });
+    f.finish()
+}
+
+/// The loop variant of F6b: the owner is live at the branch and dead in the
+/// block of the `break`, which has no statement: released on that edge.
+fn f6b_live_at_the_break() -> Body {
+    let mut f = Fixture::new("f6b_live_at_the_break");
+    let c = f.condition("c", 2);
+    f.builder.loop_(position(3), |b| {
+        let a = b.local("a", LocalKind::Owner, position(4));
+        b.init(Place::local(a), position(4));
+        b.if_only(c, position(5), |b| {
+            b.break_(position(6));
+        });
+        b.read(Place::local(a), position(8));
+    });
+    f.finish()
+}
+
+/// An owner of the body of a loop that is never used: released right after
+/// its allocation.
+fn loop_owner_never_used() -> Body {
+    let mut f = Fixture::new("loop_owner_never_used");
+    let c = f.condition("c", 2);
+    f.builder.loop_(position(3), |b| {
+        let a = b.local("a", LocalKind::Owner, position(4));
+        b.init(Place::local(a), position(4));
+        b.if_only(c, position(5), |b| {
+            b.break_(position(6));
+        });
+    });
+    f.finish()
+}
+
+/// F7: `own a = alloc (2); g() that may fail (3); own b = alloc (4); return`.
+fn f7() -> Body {
+    let mut f = Fixture::new("f7");
+    f.owner("a", 2);
+    f.builder.call("g", Vec::new(), true, position(3));
+    f.owner("b", 4);
+    f.finish()
+}
+
+/// M1 (X1): `r` a reference parameter (1); `let o` (2); `let c` (3);
+/// `if c { o = alloc (4); r = &o.x (5) }`; `use(r)` (7); `return` (99).
+fn m1() -> Body {
+    let mut f = Fixture::new("m1");
+    let r = f.reference_parameter("r", 1);
+    let o = f.declared("o", 2);
+    let c = f.condition("c", 3);
+    f.builder.if_only(c, position(4), |b| {
+        b.init(Place::local(o), position(4));
+        b.shared_borrow(r, Place::local(o).field(0, "x"), position(5));
+    });
+    f.use_(Place::local(r), 7);
+    f.finish()
+}
+
+/// M1b: M1 followed by `o = alloc (9)`.
+fn m1b() -> Body {
+    let mut f = Fixture::new("m1b");
+    let r = f.reference_parameter("r", 1);
+    let o = f.declared("o", 2);
+    let c = f.condition("c", 3);
+    f.builder.if_only(c, position(4), |b| {
+        b.init(Place::local(o), position(4));
+        b.shared_borrow(r, Place::local(o).field(0, "x"), position(5));
+    });
+    f.use_(Place::local(r), 7);
+    f.builder.init(Place::local(o), position(9));
+    f.finish()
+}
+
+/// M1c: `r` a reference parameter (1); `let o` (2); `let d` (3);
+/// `loop { if d { use(r) (6) }; o = alloc (8); r = &o.x (9); if d { break (11) } }`.
+fn m1c() -> Body {
+    let mut f = Fixture::new("m1c");
+    let r = f.reference_parameter("r", 1);
+    let o = f.declared("o", 2);
+    let d = f.condition("d", 3);
+    f.builder.loop_(position(4), |b| {
+        b.if_only(d, position(5), |b| {
+            b.read(Place::local(r), position(6));
+        });
+        b.init(Place::local(o), position(8));
+        b.shared_borrow(r, Place::local(o).field(0, "x"), position(9));
+        b.if_only(d, position(10), |b| {
+            b.break_(position(11));
+        });
+    });
+    f.finish()
+}
+
+/// M2: `own v = alloc (2); m = &mut v (3); m2 = &mut *m (4); use(m2) (5)`.
+fn m2() -> Body {
+    let mut f = Fixture::new("m2");
+    let v = f.owner("v", 2);
+    let m = f.exclusive("m", Place::local(v), 3);
+    let m2 = f.exclusive("m2", Place::local(m).deref(), 4);
+    f.use_(Place::local(m2), 5);
+    f.finish()
+}
+
+/// M3: `own v = alloc (2); let r = &v.x (3); g(r) (4)`, an `Argument::Ref(r)`.
+fn m3_ref() -> Body {
+    let mut f = Fixture::new("m3_ref");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v).field(0, "x"), 3);
+    f.builder
+        .call("g", vec![Argument::Ref(r)], false, position(4));
+    f.finish()
+}
+
+/// The other half of M3: `own v = alloc (2); g(&v) (3)`, an `Argument::shared(v)`.
+fn m3_borrow() -> Body {
+    let mut f = Fixture::new("m3_borrow");
+    let v = f.owner("v", 2);
+    f.builder.call(
+        "g",
+        vec![Argument::shared(Place::local(v))],
+        false,
+        position(3),
+    );
+    f.finish()
+}
+
+/// M4: `let rec (2); scoped (3) { own v = alloc (4); let r = &v.x (5);
+/// rec.f = r (6) }; use(rec.f) (8); return (99)`.
+fn m4() -> Body {
+    let mut f = Fixture::new("m4");
+    let rec = f.builder.local("rec", LocalKind::Copy, position(2));
+    f.builder.init(Place::local(rec), position(2));
+    f.builder.scoped(position(3), |b| {
+        let v = b.local("v", LocalKind::Owner, position(4));
+        b.init(Place::local(v), position(4));
+        let r = b.local("r", LocalKind::SharedRef, position(5));
+        b.shared_borrow(r, Place::local(v).field(0, "x"), position(5));
+        b.copy(
+            Place::local(rec).field(0, "f"),
+            Place::local(r),
+            position(6),
+        );
+    });
+    f.use_(Place::local(rec).field(0, "f"), 8);
+    f.finish()
+}
+
+/// The second form of M4: `rec.f = m`, a move of an exclusive reference.
+fn m4_move() -> Body {
+    let mut f = Fixture::new("m4_move");
+    let rec = f.builder.local("rec", LocalKind::Copy, position(2));
+    f.builder.init(Place::local(rec), position(2));
+    f.builder.scoped(position(3), |b| {
+        let v = b.local("v", LocalKind::Owner, position(4));
+        b.init(Place::local(v), position(4));
+        let m = b.local("m", LocalKind::ExclusiveRef, position(5));
+        b.exclusive_borrow(m, Place::local(v), position(5));
+        b.move_(
+            Place::local(rec).field(0, "f"),
+            Place::local(m),
+            position(6),
+        );
+    });
+    f.finish()
+}
+
+/// The third form of M4: `(*p).f = r`, a copy through a reference parameter.
+fn m4_through_reference() -> Body {
+    let mut f = Fixture::new("m4_through_reference");
+    let p = f
+        .builder
+        .parameter("p", LocalKind::ExclusiveRef, position(1));
+    f.builder.scoped(position(3), |b| {
+        let v = b.local("v", LocalKind::Owner, position(4));
+        b.init(Place::local(v), position(4));
+        let r = b.local("r", LocalKind::SharedRef, position(5));
+        b.shared_borrow(r, Place::local(v).field(0, "x"), position(5));
+        b.copy(
+            Place::local(p).deref().field(0, "f"),
+            Place::local(r),
+            position(6),
+        );
+    });
+    f.finish()
+}
+
+/// M5: `own v = alloc (2); let c (3); let d (4); let r (5);
+/// loop { r = &v.x (7); if c { continue (9) }; use(r) (11); if d { break (13) } }`.
+fn m5() -> Body {
+    let mut f = Fixture::new("m5");
+    let v = f.owner("v", 2);
+    let c = f.condition("c", 3);
+    let d = f.condition("d", 4);
+    let r = f.shared_declared("r", 5);
+    f.builder.loop_(position(6), |b| {
+        b.shared_borrow(r, Place::local(v).field(0, "x"), position(7));
+        b.if_only(c, position(8), |b| {
+            b.continue_(position(9));
+        });
+        b.read(Place::local(r), position(11));
+        b.if_only(d, position(12), |b| {
+            b.break_(position(13));
+        });
+    });
+    f.finish()
+}
+
+/// The twin of M5 with the holder declared in the body.
+fn m5_twin() -> Body {
+    let mut f = Fixture::new("m5_twin");
+    let v = f.owner("v", 2);
+    let c = f.condition("c", 3);
+    f.builder.loop_(position(4), |b| {
+        let r = b.local("r", LocalKind::SharedRef, position(5));
+        b.shared_borrow(r, Place::local(v).field(0, "x"), position(5));
+        b.read(Place::local(r), position(6));
+        b.if_only(c, position(7), |b| {
+            b.break_(position(8));
+        });
+    });
+    f.finish()
+}
+
+/// M6: `own a = alloc (2); let c (3); let d (4); if c { use(a) (6); return (7) };
+/// use(a) (9); if d { fail (11) }; use(a) (13); return (99)`.
+fn m6() -> Body {
+    let mut f = Fixture::new("m6");
+    let a = f.owner("a", 2);
+    let c = f.condition("c", 3);
+    let d = f.condition("d", 4);
+    f.builder.if_only(c, position(5), |b| {
+        b.read(Place::local(a), position(6));
+        b.return_(Operand::None, position(7));
+    });
+    f.use_(Place::local(a), 9);
+    f.builder.if_only(d, position(10), |b| {
+        b.fail(position(11));
+    });
+    f.use_(Place::local(a), 13);
+    f.finish()
+}
+
+/// The twin of M6 whose arm holds no use: the exit releases the owner.
+fn m6_twin() -> Body {
+    let mut f = Fixture::new("m6_twin");
+    let a = f.owner("a", 2);
+    let c = f.condition("c", 3);
+    let d = f.condition("d", 4);
+    f.builder.if_only(c, position(5), |b| {
+        b.return_(Operand::None, position(6));
+    });
+    f.use_(Place::local(a), 8);
+    f.builder.if_only(d, position(9), |b| {
+        b.fail(position(10));
+    });
+    f.use_(Place::local(a), 12);
+    f.finish()
+}
+
+/// M7: `own a = alloc (2); use(a) (3); a = alloc (5); return (99)`.
+fn m7() -> Body {
+    let mut f = Fixture::new("m7");
+    let a = f.owner("a", 2);
+    f.use_(Place::local(a), 3);
+    f.builder.init(Place::local(a), position(5));
+    f.finish()
+}
+
+/// The twin of M7 whose last use is a borrow that is never used after.
+fn m7_twin_borrow() -> Body {
+    let mut f = Fixture::new("m7_twin_borrow");
+    let a = f.owner("a", 2);
+    f.shared("r", Place::local(a).field(0, "x"), 3);
+    f.builder.init(Place::local(a), position(5));
+    f.finish()
+}
+
+/// The twin of M7 where the reference is used after the new initialization:
+/// refused today and under S1 (`E-MEM-MOVED-LOAN`).
+fn m7_twin_loan_live() -> Body {
+    let mut f = Fixture::new("m7_twin_loan_live");
+    let a = f.owner("a", 2);
+    let r = f.shared("r", Place::local(a).field(0, "x"), 3);
+    f.builder.init(Place::local(a), position(5));
+    f.use_(Place::local(r), 7);
+    f.finish()
+}
+
+/// The twin of M7 where the owner is used after its new initialization.
+fn m7_twin_used_again() -> Body {
+    let mut f = Fixture::new("m7_twin_used_again");
+    let a = f.owner("a", 2);
+    f.use_(Place::local(a), 3);
+    f.builder.init(Place::local(a), position(5));
+    f.use_(Place::local(a), 7);
+    f.finish()
+}
+
+/// M8 (a): `own a = alloc (2); use(a) (3); g() that may fail (4); return (99)`.
+fn m8_a() -> Body {
+    let mut f = Fixture::new("m8_a");
+    let a = f.owner("a", 2);
+    f.use_(Place::local(a), 3);
+    f.builder.call("g", Vec::new(), true, position(4));
+    f.finish()
+}
+
+/// M8 (b): `own a = alloc (2); g() that may fail (3); use(a) (4); return (99)`.
+fn m8_b() -> Body {
+    let mut f = Fixture::new("m8_b");
+    let a = f.owner("a", 2);
+    f.builder.call("g", Vec::new(), true, position(3));
+    f.use_(Place::local(a), 4);
+    f.finish()
+}
+
+/// M8 (c): `own a = alloc (2); let r = &a.x (3); g(r) that may fail (4)`.
+fn m8_c() -> Body {
+    let mut f = Fixture::new("m8_c");
+    let a = f.owner("a", 2);
+    let r = f.shared("r", Place::local(a).field(0, "x"), 3);
+    f.builder
+        .call("g", vec![Argument::Ref(r)], true, position(4));
+    f.finish()
+}
+
+/// M8 (c) with an owner initialized on one path: the ladder keeps the owner
+/// under a flag and the site reads the same flag.
+fn m8_conditional() -> Body {
+    let mut f = Fixture::new("m8_conditional");
+    let r = f.reference_parameter("r", 1);
+    let a = f.declared("a", 2);
+    let c = f.condition("c", 3);
+    f.builder.if_only(c, position(4), |b| {
+        b.init(Place::local(a), position(5));
+        b.shared_borrow(r, Place::local(a).field(0, "x"), position(6));
+    });
+    f.builder
+        .call("g", vec![Argument::Ref(r)], true, position(8));
+    f.finish()
+}
+
+/// Every fixture of this file, by name.
+fn fixtures() -> Vec<(&'static str, Body)> {
+    vec![
+        ("f1", f1()),
+        ("f1_second_use", f1_second_use()),
+        ("f1_returned", f1_returned()),
+        ("holder_copied", holder_copied()),
+        ("f2", f2()),
+        ("f2_reversed", f2_reversed()),
+        ("f3", f3()),
+        ("handle_four_exits", handle_four_exits()),
+        ("f4", f4()),
+        ("f4_use_after_release", f4_use_after_release()),
+        ("f5", f5()),
+        ("f6", f6()),
+        ("f6_used_after_the_loop", f6_used_after_the_loop()),
+        ("f6b", f6b()),
+        ("f6b_live_at_the_break", f6b_live_at_the_break()),
+        ("loop_owner_never_used", loop_owner_never_used()),
+        ("f7", f7()),
+        ("m1", m1()),
+        ("m1b", m1b()),
+        ("m1c", m1c()),
+        ("m2", m2()),
+        ("m3_ref", m3_ref()),
+        ("m3_borrow", m3_borrow()),
+        ("m4", m4()),
+        ("m4_move", m4_move()),
+        ("m4_through_reference", m4_through_reference()),
+        ("m5", m5()),
+        ("m5_twin", m5_twin()),
+        ("m6", m6()),
+        ("m6_twin", m6_twin()),
+        ("m7", m7()),
+        ("m7_twin_borrow", m7_twin_borrow()),
+        ("m7_twin_loan_live", m7_twin_loan_live()),
+        ("m7_twin_used_again", m7_twin_used_again()),
+        ("m8_a", m8_a()),
+        ("m8_b", m8_b()),
+        ("m8_c", m8_c()),
+        ("m8_conditional", m8_conditional()),
+    ]
+}
+
+// ----- the tables, as the tests read them -----
+
+type Site = (String, Point, usize, ReleaseMode);
+
+/// The last-use release sites: the leaf released, the point of the site and
+/// the line of the statement after which it runs, with its mode.
+fn sites(analysis: &Analysis) -> Vec<Site> {
+    analysis
+        .last_use_releases
+        .iter()
+        .map(|site| {
+            (
+                site.place.clone(),
+                site.point,
+                site.position.line,
+                site.mode,
+            )
+        })
+        .collect()
+}
+
+/// The cleanup of the exits: the kind of exit, its line and its actions.
+type ExitTable = Vec<(ExitKind, usize, Vec<(String, ReleaseMode)>)>;
+
+fn exits(analysis: &Analysis) -> ExitTable {
+    analysis
+        .cleanup
+        .iter()
+        .map(|cleanup| {
+            (
+                cleanup.exit,
+                cleanup.position.line,
+                cleanup
+                    .actions
+                    .iter()
+                    .map(|action| (action.place.clone(), action.mode))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The drop flags: the leaf, the lines where the flag is set and the lines
+/// where it is cleared.
+fn flags(analysis: &Analysis) -> Vec<(String, Vec<usize>, Vec<usize>)> {
+    analysis
+        .drop_flags
+        .iter()
+        .map(|flag| {
+            (
+                flag.place.clone(),
+                flag.set_at.iter().map(|p| p.line).collect(),
+                flag.clear_at.iter().map(|p| p.line).collect(),
+            )
+        })
+        .collect()
+}
+
+/// The assignments that release the old value of their target: the leaf, the
+/// line and the mode.
+fn implicit(analysis: &Analysis) -> Vec<(String, usize, ReleaseMode)> {
+    analysis
+        .implicit_releases
+        .iter()
+        .map(|release| (release.place.clone(), release.position.line, release.mode))
+        .collect()
+}
+
+/// Prints the tables of a body, for the record of today and the probes.
+fn tables(name: &str, body: &Body) -> String {
+    let analysis = analyze(body);
+    format!(
+        "{name}: {:?}\n  sites: {:?}\n  exits: {:?}\n  flags: {:?}\n  implicit: {:?}\n",
+        analysis.identifiers(),
+        sites(&analysis),
+        exits(&analysis),
+        flags(&analysis),
+        implicit(&analysis)
+    )
+}
+
+/// The state of initialization at the entry of the statement of `line`.
+fn state_at_line<'a>(
+    analysis: &'a Analysis,
+    body: &Body,
+    line: usize,
+) -> Option<&'a azro_ownership::moves::InitState> {
+    analysis.init_states.iter().find(|state| {
+        let block = &body.blocks[state.point.block.0];
+        block
+            .statements
+            .get(state.point.index)
+            .is_some_and(|s| s.position.line == line)
+    })
+}
+
+fn pt(block: usize, index: usize) -> Point {
+    Point::new(BlockId(block), index)
+}
+
+fn always(place: &str) -> (String, ReleaseMode) {
+    (place.to_string(), ReleaseMode::Always)
+}
+
+fn flagged(place: &str, flag: usize) -> (String, ReleaseMode) {
+    (place.to_string(), ReleaseMode::IfFlag(flag))
+}
+
+#[test]
+fn probe_the_tables_of_every_fixture() {
+    // Run with `--nocapture` to read the tables of every fixture.
+    for (name, body) in fixtures() {
+        print!("{}", tables(name, &body));
+    }
+}
+
+// T-S1-1 (F1): the counterexample of the first reading.
+#[test]
+fn t_s1_01_the_owner_is_released_after_the_last_use_of_its_reference() {
+    let analysis = analyze(&f1());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    // `v` is live through `r` at line 4 and dead at the entry of the
+    // terminator: one site after line 4, never between the borrow and the use.
+    assert_eq!(
+        sites(&analysis),
+        vec![("v.x".to_string(), pt(0, 3), 4, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert!(analysis.drop_flags.is_empty());
+    assert!(analysis.implicit_releases.is_empty());
+
+    // The twin with a second use: the site follows the last use.
+    let analysis = analyze(&f1_second_use());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("v.x".to_string(), pt(0, 4), 5, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+
+    // The twin that must stay refused: `let r = &v.x; return r`.
+    let analysis = analyze(&f1_returned());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ESCAPE"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(4));
+    assert_eq!(diagnostic.message, "borrow of `v.x` escapes its owner");
+    let texts: Vec<&str> = diagnostic.labels.iter().map(|l| l.text.as_str()).collect();
+    assert!(texts.contains(&"shared borrow of `v.x` here"));
+    assert!(sites(&analysis).is_empty());
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::Return, 4, vec![always("v.x")])]
+    );
+}
+
+// T-S1-2 (R1): a copy of the holder is a holder.
+#[test]
+fn t_s1_02_a_copy_of_the_holder_keeps_the_owner_live() {
+    let analysis = analyze(&holder_copied());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("v.x".to_string(), pt(0, 4), 5, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+}
+
+// T-S1-3 (F2): two owners in the order of their last uses.
+#[test]
+fn t_s1_03_two_owners_are_released_in_the_order_of_their_last_uses() {
+    let analysis = analyze(&f2());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(0, 3), 4, ReleaseMode::Always),
+            ("b".to_string(), pt(0, 4), 5, ReleaseMode::Always),
+        ]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert!(analysis.drop_flags.is_empty());
+
+    // The reversed text gives the other order.
+    let analysis = analyze(&f2_reversed());
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("b".to_string(), pt(0, 3), 4, ReleaseMode::Always),
+            ("a".to_string(), pt(0, 4), 5, ReleaseMode::Always),
+        ]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+}
+
+// T-S1-4 (F3): a handle owner keeps its release on each exit; a pure owner
+// has its site.
+#[test]
+fn t_s1_04_a_handle_owner_keeps_its_exits_and_a_pure_owner_has_its_site() {
+    let analysis = analyze(&f3());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("p".to_string(), pt(0, 2), 3, ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::Return, 99, vec![always("h")])]
+    );
+    assert!(analysis.drop_flags.is_empty());
+
+    let analysis = analyze(&handle_four_exits());
+    assert!(analysis.is_accepted());
+    assert!(sites(&analysis).is_empty(), "a handle owner has no site");
+    assert_eq!(
+        exits(&analysis),
+        vec![
+            (ExitKind::ScopeExit, 4, vec![always("h")]),
+            (ExitKind::ReturnError, 7, vec![always("h"), always("k")]),
+            (ExitKind::ErrorBlock, 10, vec![always("k")]),
+            (ExitKind::Return, 99, vec![always("k")]),
+        ]
+    );
+    assert!(analysis.drop_flags.is_empty());
+}
+
+// T-S1-5 (F4): an explicit release, where the rule does not apply.
+#[test]
+fn t_s1_05_an_explicit_release_has_no_site() {
+    let analysis = analyze(&f4());
+    assert!(analysis.is_accepted());
+    assert!(sites(&analysis).is_empty());
+    assert_eq!(exits(&analysis), vec![]);
+
+    // The twin `release(v); use(v)`.
+    let analysis = analyze(&f4_use_after_release());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-MOVED"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(4));
+    assert_eq!(diagnostic.message, "use of moved value `v`");
+    assert_eq!(diagnostic.labels[0].text, "`v` released here");
+    assert!(sites(&analysis).is_empty());
+}
+
+// T-S1-6 (F5): the drop flag that disappears.
+#[test]
+fn t_s1_06_an_owner_whose_last_use_is_on_its_initialization_path_needs_no_flag() {
+    let analysis = analyze(&f5());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(1, 2), 6, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert!(analysis.drop_flags.is_empty(), "no flag");
+
+    // The same text without the use: the owner is released right after its
+    // allocation, unconditionally, and the flag disappears too (the rule D5
+    // and its third deduction; the test T-S1-6 of the design said otherwise).
+    let mut f = Fixture::new("f5_no_use");
+    let c = f.condition("c", 2);
+    let a = f.declared("a", 3);
+    f.builder.if_only(c, position(4), |b| {
+        b.init(Place::local(a), position(5));
+    });
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(1, 1), 5, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert!(analysis.drop_flags.is_empty());
+
+    // A flag stays where the initialization differs by path at a release
+    // point that is not a site: the ladder of a failing call reads it, and
+    // the site reads the same flag.
+    let analysis = analyze(&m8_conditional());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        flags(&analysis),
+        vec![("a.x".to_string(), vec![5], vec![8])]
+    );
+}
+
+// T-S1-7 (F6 and F6b): the loop.
+#[test]
+fn t_s1_07_the_owner_of_a_loop_body_is_released_at_its_last_use() {
+    // Declared outside the loop: live across the back edge, released at the
+    // return as today, by no scope exit.
+    let analysis = analyze(&f6());
+    assert!(analysis.is_accepted());
+    assert!(sites(&analysis).is_empty());
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::Return, 99, vec![always("a")])]
+    );
+
+    // Declared in the body: one site after the last use; the two scope exits
+    // release nothing.
+    let analysis = analyze(&f6b());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(2, 2), 5, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+
+    // Never used in the body: the site follows the allocation.
+    let analysis = analyze(&loop_owner_never_used());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(2, 1), 4, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+
+    // Live at the branch and dead in the block of the `break`: released by
+    // the scope exit of the `break`, since no statement lies in between.
+    let analysis = analyze(&f6b_live_at_the_break());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(5, 1), 8, ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::ScopeExit, 6, vec![always("a")])]
+    );
+
+    // Used after the loop: released after that use.
+    let analysis = analyze(&f6_used_after_the_loop());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(6, 1), 9, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+}
+
+// T-S1-8 (F7): an owner dead before a failing call is freed before it.
+#[test]
+fn t_s1_08_the_ladder_of_an_owner_dead_before_the_call_is_empty() {
+    let analysis = analyze(&f7());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(0, 1), 2, ReleaseMode::Always),
+            ("b".to_string(), pt(0, 3), 4, ReleaseMode::Always),
+        ]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![],
+        "the ladder and the return release nothing"
+    );
+}
+
+// T-S1-9 (R6): the walk of the sites reports nothing on an accepted body,
+// and the escapes of today stay.
+#[test]
+fn t_s1_09_the_walk_of_the_sites_reports_no_escape() {
+    let mut with_sites_and_loans = 0;
+    for (name, body) in fixtures() {
+        let analysis = analyze(&body);
+        if !analysis.is_accepted() {
+            continue;
+        }
+        if !analysis.last_use_releases.is_empty() && !analysis.loans.is_empty() {
+            with_sites_and_loans += 1;
+        }
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.kind != DiagnosticKind::Escape),
+            "{name}"
+        );
+    }
+    assert!(
+        with_sites_and_loans >= 6,
+        "the corpus covers bodies with sites and loans: {with_sites_and_loans}"
+    );
+    // `research_02_d2_a_borrow_stored_in_an_outer_place_escapes_at_the_scope_exit`
+    // keeps its `E-MEM-ESCAPE` in `tests/borrows.rs`; here the returned
+    // reference of F1 keeps its own (T-S1-1).
+}
+
+// T-S1-10 and T-S1-20: the verdicts of the corpus.
+#[test]
+fn t_s1_10_the_verdicts_of_the_fixtures() {
+    let refused: &[(&str, &[&str])] = &[
+        ("f1_returned", &["E-MEM-ESCAPE"]),
+        ("f4_use_after_release", &["E-MEM-MOVED"]),
+        ("m4", &["E-MEM-ESCAPE"]),
+        ("m4_move", &["E-MEM-ESCAPE"]),
+        ("m4_through_reference", &["E-MEM-ESCAPE"]),
+        ("m7_twin_loan_live", &["E-MEM-ACCESS", "E-MEM-MOVED-LOAN"]),
+    ];
+    for (name, body) in fixtures() {
+        let analysis = analyze(&body);
+        let expected: Vec<&str> = refused
+            .iter()
+            .find(|(refused, _)| *refused == name)
+            .map_or(Vec::new(), |(_, ids)| ids.to_vec());
+        assert_eq!(analysis.identifiers(), expected, "{name}");
+    }
+    // The three forms of M4 are the only bodies of this corpus whose verdict
+    // differs from today's: refused for the rule L1, at the store.
+    for (name, body, kind, place) in [
+        ("m4", m4(), "shared", "v.x"),
+        ("m4_move", m4_move(), "exclusive", "v"),
+        (
+            "m4_through_reference",
+            m4_through_reference(),
+            "shared",
+            "v.x",
+        ),
+    ] {
+        let analysis = analyze(&body);
+        let diagnostic = &analysis.diagnostics[0];
+        assert_eq!(diagnostic.position, position(6), "{name}");
+        assert_eq!(
+            diagnostic.message,
+            format!("borrow of `{place}` escapes its owner"),
+            "{name}"
+        );
+        assert_eq!(diagnostic.labels[0].position, position(5), "{name}");
+        assert_eq!(
+            diagnostic.labels[0].text,
+            format!("{kind} borrow of `{place}` here"),
+            "{name}"
+        );
+        assert!(
+            diagnostic.labels[1].text.contains("plain local alone"),
+            "{name}"
+        );
+    }
+}
+
+// T-S1-12 (M1, M1b, M1c): the mode of a site.
+#[test]
+fn t_s1_12_the_mode_of_a_site_is_read_from_the_initialization_tables() {
+    // M1: released exactly once on each path where the owner was allocated,
+    // never where it was not.
+    let analysis = analyze(&m1());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("o.x".to_string(), pt(3, 1), 7, ReleaseMode::IfFlag(0))]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert_eq!(
+        flags(&analysis),
+        vec![("o.x".to_string(), vec![4], vec![7])]
+    );
+
+    // M1b: the same, then a new allocation. The site releases the first
+    // value under the flag, the assignment releases nothing, and the second
+    // value has its own site (the third deduction of the design: an owner
+    // never used is released right after its allocation).
+    let body = m1b();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("o.x".to_string(), pt(3, 1), 7, ReleaseMode::IfFlag(0)),
+            ("o.x".to_string(), pt(3, 2), 9, ReleaseMode::Always),
+        ]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert_eq!(
+        flags(&analysis),
+        vec![("o.x".to_string(), vec![4, 9], vec![7, 9])]
+    );
+    assert!(implicit(&analysis).is_empty(), "no implicit release at 9");
+    let state = state_at_line(&analysis, &body, 9).expect("the entry of line 9");
+    assert!(
+        state.moved.contains(&"o.x".to_string()),
+        "released at the entry of 9: {:?}",
+        state
+    );
+
+    // M1c: the loop form. On the first iteration the flag is clear; from the
+    // second the previous allocation is released after the use of `r` when
+    // the arm runs, and by the assignment at 8 otherwise, under one flag.
+    let analysis = analyze(&m1c());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("o.x".to_string(), pt(3, 1), 6, ReleaseMode::IfFlag(0))]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::Return, 99, vec![always("o.x")])]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![("o.x".to_string(), vec![8], vec![6])]
+    );
+    assert_eq!(
+        implicit(&analysis),
+        vec![("o.x".to_string(), 8, ReleaseMode::IfFlag(0))]
+    );
+}
+
+// T-S1-13 (M2): a chain of reborrows.
+#[test]
+fn t_s1_13_a_chain_of_reborrows_keeps_the_owner_live_to_the_last_use() {
+    let analysis = analyze(&m2());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("v".to_string(), pt(0, 4), 5, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+}
+
+// T-S1-14 (M3): a reference passed to a call.
+#[test]
+fn t_s1_14_a_reference_passed_to_a_call_keeps_the_owner_live_to_the_call() {
+    let analysis = analyze(&m3_ref());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("v.x".to_string(), pt(0, 3), 4, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+
+    let analysis = analyze(&m3_borrow());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("v".to_string(), pt(0, 2), 3, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+}
+
+// T-S1-16 (M5): a loan across a `continue`.
+#[test]
+fn t_s1_16_a_loan_across_a_continue_keeps_the_owner_to_the_return() {
+    for body in [m5(), m5_twin()] {
+        let analysis = analyze(&body);
+        assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+        assert!(sites(&analysis).is_empty());
+        assert_eq!(
+            exits(&analysis),
+            vec![(ExitKind::Return, 99, vec![always("v.x")])]
+        );
+    }
+}
+
+// T-S1-17 (M6): a return and a fail between two uses.
+#[test]
+fn t_s1_17_a_return_between_two_uses_takes_the_release_of_its_path() {
+    let analysis = analyze(&m6());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(1, 1), 6, ReleaseMode::Always),
+            ("a".to_string(), pt(7, 1), 13, ReleaseMode::Always),
+        ]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::ReturnError, 11, vec![always("a")])]
+    );
+
+    // The twin whose arm holds no use: the exit releases the owner.
+    let analysis = analyze(&m6_twin());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(7, 1), 12, ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![
+            (ExitKind::Return, 6, vec![always("a")]),
+            (ExitKind::ReturnError, 10, vec![always("a")]),
+        ]
+    );
+}
+
+// T-S1-18 (M7): a new initialization after a site.
+#[test]
+fn t_s1_18_a_new_initialization_after_a_site_releases_no_old_value() {
+    let body = m7();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(0, 2), 3, ReleaseMode::Always),
+            ("a".to_string(), pt(0, 3), 5, ReleaseMode::Always),
+        ]
+    );
+    assert!(implicit(&analysis).is_empty(), "no implicit release at 5");
+    assert_eq!(
+        exits(&analysis),
+        vec![],
+        "the second value has its own site"
+    );
+    let state = state_at_line(&analysis, &body, 5).expect("the entry of line 5");
+    assert!(
+        state.moved.contains(&"a".to_string()),
+        "released at the entry of 5: {:?}",
+        state
+    );
+
+    // The twin whose last use is a borrow that is never used after.
+    let analysis = analyze(&m7_twin_borrow());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a.x".to_string(), pt(0, 2), 3, ReleaseMode::Always),
+            ("a.x".to_string(), pt(0, 3), 5, ReleaseMode::Always),
+        ]
+    );
+    assert!(implicit(&analysis).is_empty());
+
+    // The twin where the owner is used after its new initialization: the
+    // first value is released at its last use, before the assignment.
+    let analysis = analyze(&m7_twin_used_again());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(0, 2), 3, ReleaseMode::Always),
+            ("a".to_string(), pt(0, 4), 7, ReleaseMode::Always),
+        ]
+    );
+    assert!(implicit(&analysis).is_empty());
+
+    // The twin where the reference is used after the new initialization.
+    let analysis = analyze(&m7_twin_loan_live());
+    assert_eq!(
+        analysis.identifiers(),
+        vec!["E-MEM-ACCESS", "E-MEM-MOVED-LOAN"]
+    );
+}
+
+// T-S1-19 (M8): a call that may fail at the last use.
+#[test]
+fn t_s1_19_a_call_that_may_fail_at_the_last_use() {
+    // (a) The owner is dead before the call: the ladder is empty.
+    let analysis = analyze(&m8_a());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(0, 2), 3, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+
+    // (b) The owner is live at the call: the ladder keeps it.
+    let analysis = analyze(&m8_b());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(0, 3), 4, ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::ErrorBlock, 3, vec![always("a")])]
+    );
+
+    // (c) The last use is the call itself: the site follows the call and
+    // the ladder keeps the owner for the error path.
+    let analysis = analyze(&m8_c());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a.x".to_string(), pt(0, 3), 4, ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::ErrorBlock, 4, vec![always("a.x")])]
+    );
+
+    // With an owner initialized on one path: one flag, read at the site and
+    // at the ladder.
+    let analysis = analyze(&m8_conditional());
+    assert!(analysis.is_accepted());
+    assert_eq!(
+        sites(&analysis),
+        vec![("a.x".to_string(), pt(3, 1), 8, ReleaseMode::IfFlag(0))]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::ErrorBlock, 8, vec![flagged("a.x", 0)])]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![("a.x".to_string(), vec![5], vec![8])]
+    );
+}
+
+// T-S1-11: exactly once, on every path. The model of `tests/model/mod.rs`
+// walks every path of every fixture from the entry to an exit and executes
+// the releases the analysis published: the sites, the assignments, the
+// explicit releases and the cleanup of the exits. Each release must free an
+// owner that holds a value, each exit must leave no owner that holds a value
+// in the scopes it leaves, and each use through a reference must find the
+// owner it refers to.
+#[path = "last_use_release/model.rs"]
+mod model;
+
+#[test]
+fn t_s1_11_every_path_releases_each_initialization_exactly_once() {
+    let mut accepted = 0;
+    for (name, body) in fixtures() {
+        let analysis = analyze(&body);
+        if !analysis.is_accepted() {
+            continue;
+        }
+        accepted += 1;
+        model::check(name, &body, &analysis);
+    }
+    assert!(accepted >= 30, "{accepted} accepted fixtures walked");
+}
+
+/// The traces the native programs of `azro-codegen/tests/last_use_release.rs`
+/// must print, derived here by the model: the same fixtures, the same
+/// numbering of the owners, the same alphabet.
+#[test]
+fn the_traces_of_the_native_programs() {
+    for (name, body, expected) in [
+        ("f1", f1(), vec!["a0u0r0L0;"]),
+        ("f2", f2(), vec!["a0a1u0r0u1r1L0;"]),
+        ("f5", f5(), vec!["L0;", "a1u1r1L0;"]),
+        ("m1", m1(), vec!["u?L0;", "a1u1r1L0;"]),
+        ("f6b", f6b(), vec!["a1u1r1L0;"]),
+        ("m6", m6(), vec!["a0u0u0r0L0;", "a0u0r0L0;", "a0u0r0FL0;"]),
+        ("m8_a", m8_a(), vec!["a0u0r0L0;", "a0u0r0EL0;"]),
+        ("m8_b", m8_b(), vec!["a0u0r0L0;", "a0r0EL0;"]),
+    ] {
+        let analysis = analyze(&body);
+        assert!(analysis.is_accepted(), "{name}");
+        model::check(name, &body, &analysis);
+        let paths = model::paths();
+        for trace in expected {
+            assert!(
+                paths.contains(trace),
+                "{name}: {trace} is a path; the paths are {paths:?}"
+            );
+        }
+    }
+}

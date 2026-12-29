@@ -1,5 +1,12 @@
 //! The cleanup on the four exits and the drop flags (research document 03,
-//! sections 3, 6 and 7; proposal, section 3.2, rules 6 and 7).
+//! sections 3, 6 and 7; decision D-AZ-0142-1 for the release at the last use).
+//!
+//! An owner of a handle (`handle` below) is released on each exit of its
+//! scope while it holds a value there, as every owner was before the
+//! decision: the tests of the exits use one. An owner of pure memory
+//! (`owner` below) is released at its last use on each path
+//! (`tests/last_use_release.rs`), and an exit lists it only when it still
+//! holds a value there.
 
 use azro_ownership::*;
 
@@ -24,10 +31,23 @@ impl Function {
         id
     }
 
+    /// An owner of pure memory, initialized: released at its last use.
     fn owner(&mut self, name: &str, line: usize) -> LocalId {
         let id = self.builder.local(name, LocalKind::Owner, position(line));
         self.builder.init(Place::local(id), position(line));
         id
+    }
+
+    /// An owner of a handle, initialized: released on each exit.
+    fn handle(&mut self, name: &str, line: usize) -> LocalId {
+        let id = self.builder.handle_owner(name, position(line));
+        self.builder.init(Place::local(id), position(line));
+        id
+    }
+
+    /// An owner of a handle, uninitialized.
+    fn handle_declared(&mut self, name: &str, line: usize) -> LocalId {
+        self.builder.handle_owner(name, position(line))
     }
 
     fn declared(&mut self, name: &str, line: usize) -> LocalId {
@@ -51,35 +71,63 @@ fn places(cleanup: Option<&Cleanup>) -> Vec<(String, ReleaseMode)> {
         .unwrap_or_default()
 }
 
+/// The last-use sites of an analysis: the leaf, the point, the line after
+/// which the release runs and the mode.
+fn sites(analysis: &Analysis) -> Vec<(String, Point, usize, ReleaseMode)> {
+    analysis
+        .last_use_releases
+        .iter()
+        .map(|site| {
+            (
+                site.place.clone(),
+                site.point,
+                site.position.line,
+                site.mode,
+            )
+        })
+        .collect()
+}
+
+fn pt(block: usize, index: usize) -> Point {
+    Point::new(BlockId(block), index)
+}
+
+/// T-S1-3 (F2 of the decision): two owners are released in the order of
+/// their last uses, not in the reverse order of their declarations.
 #[test]
-fn research_03_normal_return_releases_in_reverse_order() {
+fn two_owners_are_released_at_their_last_uses_in_that_order() {
     let mut f = Function::new("f");
     let a = f.owner("a", 2);
     f.owner("b", 3);
     f.builder.read(Place::local(a), position(4));
     let analysis = analyze(&f.finish());
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
-    let returns = analysis.cleanup_of(ExitKind::Return);
-    assert_eq!(returns.len(), 1);
-    assert_eq!(returns[0].position, position(99));
+    // `b` is never used: released right after its allocation; `a` after its
+    // read at line 4. Nothing is left for the return.
     assert_eq!(
-        places(returns.first().copied()),
+        sites(&analysis),
         vec![
-            ("b".to_string(), ReleaseMode::Always),
-            ("a".to_string(), ReleaseMode::Always)
+            ("b".to_string(), pt(0, 2), 3, ReleaseMode::Always),
+            ("a".to_string(), pt(0, 3), 4, ReleaseMode::Always),
         ]
     );
+    assert!(analysis.cleanup.is_empty());
     assert!(analysis.drop_flags.is_empty());
 }
 
 #[test]
 fn exit_return_is_released_before_the_return() {
     let mut f = Function::new("f");
-    let a = f.owner("a", 2);
-    let b = f.declared("b", 3);
+    f.handle("a", 2);
+    let b = f.handle_declared("b", 3);
     f.builder.init(Place::local(b), position(3));
     f.builder.return_(Operand::None, position(4));
     let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(
+        analysis.last_use_releases.is_empty(),
+        "a handle owner has no site"
+    );
     let returns = analysis.cleanup_of(ExitKind::Return);
     assert_eq!(returns.len(), 1);
     assert_eq!(returns[0].position, position(4));
@@ -90,7 +138,6 @@ fn exit_return_is_released_before_the_return() {
             ("a".to_string(), ReleaseMode::Always)
         ]
     );
-    let _ = a;
 }
 
 #[test]
@@ -116,10 +163,14 @@ fn exit_error_return_releases_the_owners() {
 #[test]
 fn exit_error_block_releases_the_owners_of_the_call_that_failed() {
     let mut f = Function::new("f");
-    f.owner("a", 2);
+    f.handle("a", 2);
     f.builder.call("g", Vec::new(), true, position(3));
-    f.owner("b", 4);
+    f.handle("b", 4);
     let analysis = analyze(&f.finish());
+    assert!(
+        analysis.last_use_releases.is_empty(),
+        "a handle owner has no site"
+    );
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
     let ladder = analysis.cleanup_of(ExitKind::ErrorBlock);
     assert_eq!(ladder.len(), 1);
@@ -139,11 +190,35 @@ fn exit_error_block_releases_the_owners_of_the_call_that_failed() {
 }
 
 #[test]
-fn exit_scope_jump_releases_the_owners_of_the_scope() {
+fn a_pure_owner_of_a_scope_is_released_at_its_last_use_not_at_the_scope_exit() {
     let mut f = Function::new("f");
     let outer = f.owner("outer", 2);
     f.builder.scoped(position(3), |b| {
         let inner = b.local("inner", LocalKind::Owner, position(4));
+        b.init(Place::local(inner), position(4));
+        b.read(Place::local(inner), position(5));
+    });
+    f.builder.read(Place::local(outer), position(7));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    // The inner owner is dead at the entry of the jump that leaves the
+    // scope: released after its read; the outer owner after its own.
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("inner".to_string(), pt(1, 2), 5, ReleaseMode::Always),
+            ("outer".to_string(), pt(2, 1), 7, ReleaseMode::Always),
+        ]
+    );
+    assert!(analysis.cleanup.is_empty(), "{:?}", analysis.cleanup);
+}
+
+#[test]
+fn exit_scope_jump_releases_the_handle_owner_of_the_scope() {
+    let mut f = Function::new("f");
+    let outer = f.handle("outer", 2);
+    f.builder.scoped(position(3), |b| {
+        let inner = b.handle_owner("inner", position(4));
         b.init(Place::local(inner), position(4));
         b.read(Place::local(inner), position(5));
     });
@@ -168,17 +243,21 @@ fn exit_scope_jump_on_break_and_continue() {
     let mut f = Function::new("f");
     let c = f.condition("c", 2);
     f.builder.loop_(position(3), |b| {
-        let a = b.local("a", LocalKind::Owner, position(4));
+        let a = b.handle_owner("a", position(4));
         b.init(Place::local(a), position(4));
         b.if_only(c, position(5), |b| {
             b.break_(position(6));
         });
-        let d = b.local("d", LocalKind::Owner, position(7));
+        let d = b.handle_owner("d", position(7));
         b.init(Place::local(d), position(7));
         b.read(Place::local(d), position(8));
     });
     let analysis = analyze(&f.finish());
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(
+        analysis.last_use_releases.is_empty(),
+        "a handle owner has no site"
+    );
     let jumps = analysis.cleanup_of(ExitKind::ScopeExit);
     let all: Vec<Vec<(String, ReleaseMode)>> = jumps.iter().map(|j| places(Some(j))).collect();
     // The break leaves the loop body with `a` initialized; the back edge of
@@ -218,12 +297,12 @@ fn exit_continue_leaves_the_loop_body() {
 #[test]
 fn nested_scopes_release_the_inner_owners_first() {
     let mut f = Function::new("f");
-    let outer = f.owner("outer", 2);
+    let outer = f.handle("outer", 2);
     f.builder.scoped(position(3), |b| {
-        let middle = b.local("middle", LocalKind::Owner, position(4));
+        let middle = b.handle_owner("middle", position(4));
         b.init(Place::local(middle), position(4));
         b.scoped(position(5), |b| {
-            let inner = b.local("inner", LocalKind::Owner, position(6));
+            let inner = b.handle_owner("inner", position(6));
             b.init(Place::local(inner), position(6));
         });
         b.read(Place::local(middle), position(8));
@@ -231,6 +310,10 @@ fn nested_scopes_release_the_inner_owners_first() {
     f.builder.read(Place::local(outer), position(10));
     let analysis = analyze(&f.finish());
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(
+        analysis.last_use_releases.is_empty(),
+        "a handle owner has no site"
+    );
     let jumps = analysis.cleanup_of(ExitKind::ScopeExit);
     assert_eq!(jumps.len(), 2);
     assert_eq!(jumps[0].position, position(3));
@@ -245,11 +328,34 @@ fn nested_scopes_release_the_inner_owners_first() {
     );
 }
 
+/// T-S1-6 (F5 of the decision): an owner initialized on one path whose last
+/// use lies on that path is released there unconditionally; the flag that
+/// the exit needed disappears. The same holds without the use: the release
+/// follows the allocation (the third deduction of the decision).
 #[test]
-fn a_conditional_initialization_needs_a_drop_flag() {
+fn a_conditionally_initialized_pure_owner_is_released_at_its_last_use_without_a_flag() {
     let mut f = Function::new("f");
     let c = f.condition("c", 2);
     let a = f.declared("a", 3);
+    f.builder.if_only(c, position(4), |b| {
+        b.init(Place::local(a), position(5));
+        b.read(Place::local(a), position(6));
+    });
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("a".to_string(), pt(1, 2), 6, ReleaseMode::Always)]
+    );
+    assert!(analysis.cleanup.is_empty());
+    assert!(analysis.drop_flags.is_empty());
+}
+
+#[test]
+fn a_conditionally_initialized_handle_owner_needs_a_drop_flag() {
+    let mut f = Function::new("f");
+    let c = f.condition("c", 2);
+    let a = f.handle_declared("a", 3);
     f.builder.if_only(c, position(4), |b| {
         b.init(Place::local(a), position(5));
     });
@@ -279,20 +385,20 @@ fn a_flag_is_set_by_the_initialization_and_cleared_by_the_move() {
     });
     let analysis = analyze(&f.finish());
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
-    let returns = analysis.cleanup_of(ExitKind::Return);
+    // `b` receives the value and is never used: released right after the
+    // move, unconditionally. `a` is live at the branch through the arm that
+    // moves it, and dead in the other arm, which has no statement: the
+    // return releases it under a flag, as before the decision.
     assert_eq!(
-        places(returns.first().copied()),
-        vec![
-            ("b".to_string(), ReleaseMode::IfFlag(0)),
-            ("a".to_string(), ReleaseMode::IfFlag(1))
-        ]
+        sites(&analysis),
+        vec![("b".to_string(), pt(1, 1), 6, ReleaseMode::Always)]
     );
-    assert_eq!(analysis.drop_flags.len(), 2);
-    let b_flag = &analysis.drop_flags[0];
-    assert_eq!(b_flag.place, "b");
-    assert_eq!(b_flag.set_at, vec![position(6)]);
-    assert!(b_flag.clear_at.is_empty());
-    let a_flag = &analysis.drop_flags[1];
+    assert_eq!(
+        places(analysis.cleanup_of(ExitKind::Return).first().copied()),
+        vec![("a".to_string(), ReleaseMode::IfFlag(0))]
+    );
+    assert_eq!(analysis.drop_flags.len(), 1);
+    let a_flag = &analysis.drop_flags[0];
     assert_eq!(a_flag.place, "a");
     assert_eq!(a_flag.set_at, vec![position(2)]);
     assert_eq!(a_flag.clear_at, vec![position(6)]);
@@ -309,10 +415,16 @@ fn a_reinitialization_clears_the_need_for_a_flag() {
     f.builder.init(Place::local(a), position(7));
     let analysis = analyze(&f.finish());
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    // Each value is released right after the initialization that created it,
+    // since neither is used: no flag anywhere.
     assert_eq!(
-        places(analysis.cleanup_of(ExitKind::Return).first().copied()),
-        vec![("a".to_string(), ReleaseMode::Always)]
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(1, 1), 5, ReleaseMode::Always),
+            ("a".to_string(), pt(3, 1), 7, ReleaseMode::Always),
+        ]
     );
+    assert!(analysis.cleanup.is_empty());
     assert!(analysis.drop_flags.is_empty());
 }
 
@@ -347,11 +459,13 @@ fn owners_that_hold_nothing_are_not_released() {
         .move_(Place::local(c), Place::local(b), position(6));
     let analysis = analyze(&f.finish());
     assert_eq!(analysis.identifiers(), vec!["E-MEM-MOVED"]);
-    let returns = analysis.cleanup_of(ExitKind::Return);
+    // `c` holds the value of `b` and is never used: released right after the
+    // move that initialized it.
     assert_eq!(
-        places(returns.first().copied()),
-        vec![("c".to_string(), ReleaseMode::Always)]
+        sites(&analysis),
+        vec![("c".to_string(), pt(0, 5), 6, ReleaseMode::Always)]
     );
+    assert!(analysis.cleanup.is_empty());
 }
 
 #[test]
@@ -368,22 +482,26 @@ fn a_field_that_moved_is_not_released_with_its_owner() {
     );
     let analysis = analyze(&f.finish());
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    // The owner is used by the move of its field and never after: the leaf
+    // that still holds a value is released after the move, as is `x`, which
+    // receives the moved field and is never used.
     assert_eq!(
-        places(analysis.cleanup_of(ExitKind::Return).first().copied()),
+        sites(&analysis),
         vec![
-            ("x".to_string(), ReleaseMode::Always),
-            ("rec.b".to_string(), ReleaseMode::Always)
+            ("rec.b".to_string(), pt(0, 3), 5, ReleaseMode::Always),
+            ("x".to_string(), pt(0, 3), 5, ReleaseMode::Always),
         ]
     );
+    assert!(analysis.cleanup.is_empty());
 }
 
 #[test]
 fn every_exit_has_its_cleanup_side_table() {
     let mut f = Function::new("f");
     let c = f.condition("c", 2);
-    let a = f.owner("a", 3);
+    let a = f.handle("a", 3);
     f.builder.scoped(position(4), |b| {
-        let inner = b.local("inner", LocalKind::Owner, position(5));
+        let inner = b.handle_owner("inner", position(5));
         b.init(Place::local(inner), position(5));
         b.read(Place::local(a), position(6));
     });
@@ -394,6 +512,10 @@ fn every_exit_has_its_cleanup_side_table() {
     f.builder.read(Place::local(a), position(11));
     let analysis = analyze(&f.finish());
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(
+        analysis.last_use_releases.is_empty(),
+        "a handle owner has no site"
+    );
     for exit in ALL_EXITS {
         assert!(
             !analysis.cleanup_of(exit).is_empty(),

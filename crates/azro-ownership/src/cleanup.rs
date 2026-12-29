@@ -1,37 +1,52 @@
-//! The cleanup on the four exits and the drop flags (research document 03,
-//! sections 3, 6 and 7).
+//! The releases and the drop flags (research document 03, sections 3, 6 and
+//! 7; decision D-AZ-0142-1 for the release at the last use).
 //!
-//! Every owner initialized on a path is released on each exit of its scope:
-//! before a return, before the return of an error, in the block of error
-//! handling and on each jump that leaves the scope. The release is
-//! unconditional when the owner is initialized on every path that reaches the
-//! exit, and guarded by a drop flag when some paths initialize it and others
-//! do not. The analysis records the releases in a side table; it never
-//! changes the body. The same walk reports the borrows that escape their
-//! owner: a reference that survives the release of the place it borrows.
+//! Every owner is released exactly once per initialization on each path. An
+//! owner of a handle is released on each exit of its scope: before a return,
+//! before the return of an error, in the block of error handling and on each
+//! jump that leaves the scope. An owner of pure memory is released after its
+//! last use on each path ([`LastUseRelease`]), and on an exit only when it
+//! still holds a value there: the cleanup of the exits reads the
+//! initialization tables of a second pass in which every site is a move out.
+//! At every release point the mode is read from the two initialization tables
+//! by the same three cases ([`release_condition`]): unconditional when the
+//! owner holds a value on every path that reaches the point, guarded by a
+//! drop flag when some paths hold a value and others do not, and no release
+//! when no path does. The analysis records the releases in side tables; it
+//! never changes the body. The walk of the exits reports the borrows that
+//! escape their owner, and the walk of the sites reports none: it is the
+//! invariant that binds the liveness through the loans to the sites.
 
 use crate::access::{definition, moves_on_read, place_name, statement_accesses};
 use crate::borrows::{BorrowAnalysis, LoanId};
-use crate::cfg::{Cfg, Edge, ExitKind};
+use crate::cfg::{Cfg, Edge, ExitKind, Point};
 use crate::dataflow::BitSet;
 use crate::diagnostics::{Diagnostic, DiagnosticKind, borrow_name};
-use crate::facts::{Body, LocalId, Operand, Place, Position, ScopeId, TerminatorKind};
+use crate::facts::{
+    Body, BorrowKind, LocalId, Operand, Place, Position, ReleaseEffect, ScopeId, Statement,
+    StatementKind, TerminatorKind,
+};
 use crate::move_paths::{MovePathId, MovePaths};
 use std::collections::HashMap;
 
-/// How a release is done on an exit.
+/// How a release is done at a release point: an exit, a last-use site of an
+/// owner of pure memory, or an assignment that releases the old value of its
+/// target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseMode {
-    /// The owner is initialized on every path that reaches the exit.
+    /// The owner holds a value on every path that reaches the release point.
     Always,
-    /// The owner is initialized on some paths only: the release runs when the
-    /// drop flag with this index is set.
+    /// The owner holds a value on some paths only: the release runs when the
+    /// drop flag with this index is set; on a path without an allocation the
+    /// flag is clear and nothing is released.
     IfFlag(usize),
 }
 
 /// One release of the cleanup of an exit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupAction {
+    /// The owner released.
+    pub local: LocalId,
     /// The leaf place released, by its name in the source.
     pub place: String,
     pub mode: ReleaseMode,
@@ -47,18 +62,176 @@ pub struct Cleanup {
     pub actions: Vec<CleanupAction>,
 }
 
+/// One release of an owner of pure memory at its last use (rule D5 of
+/// decision D-AZ-0142-1): the release runs at `point`, the entry of the
+/// point that follows the last use, before the statement or the terminator
+/// of that point. The lowering emits the release of today (one call to the
+/// service that releases the block) with the mode: nothing guarded for
+/// [`ReleaseMode::Always`], a test of the drop flag for
+/// [`ReleaseMode::IfFlag`], which clears the flag. Several leaves of one
+/// owner at one point form one release of that owner, as the actions of a
+/// cleanup do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastUseRelease {
+    /// The owner released.
+    pub local: LocalId,
+    /// The leaf place released, by its name in the source, as the cleanup of
+    /// an exit names it.
+    pub place: String,
+    /// The point of the site: the entry of the point after the last use.
+    pub point: crate::cfg::Point,
+    /// The position of the statement after which the release runs.
+    pub position: Position,
+    pub mode: ReleaseMode,
+}
+
+/// An assignment that releases the old value of its target before it stores
+/// the new one (`a = alloc` while `a` holds a value on some path). The
+/// tables of the analysis are read after the last-use sites, so an owner
+/// released at a site is not released again by the assignment that follows
+/// the site. The lowering emits the release under the mode, then stores the
+/// new value and sets the flag when the leaf has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplicitRelease {
+    /// The owner released.
+    pub local: LocalId,
+    /// The leaf place released, by its name in the source.
+    pub place: String,
+    /// The point of the assignment.
+    pub point: crate::cfg::Point,
+    /// The position of the assignment.
+    pub position: Position,
+    pub mode: ReleaseMode,
+}
+
 /// A drop flag: whether a place holds a value on the path that reached a
-/// cleanup.
+/// release point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropFlag {
     pub id: usize,
+    /// The owner whose leaf the flag tracks.
+    pub local: LocalId,
     pub place: String,
     /// The positions where the flag is set: the initializations of the
     /// place or of a place that contains it.
     pub set_at: Vec<Position>,
-    /// The positions where the flag is cleared: the moves and the releases
-    /// of the place or of a place that contains it.
+    /// The positions where the flag is cleared: the moves, the releases and
+    /// the last-use releases of the place or of a place that contains it.
     pub clear_at: Vec<Position>,
+}
+
+/// Whether an owner holds a value at a release point on every path or on
+/// some paths only: the mode of a release before its drop flag is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseCondition {
+    /// The owner holds a value on every path that reaches the point.
+    Always,
+    /// The owner holds a value on some paths only: the release runs under
+    /// the drop flag of the leaf.
+    IfFlag,
+}
+
+/// A last-use site of an owner of pure memory before its drop flag is
+/// known (rule R2): the leaf released, the owner, the point of the site, the
+/// position of the last use and the condition of the release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Site {
+    pub leaf: MovePathId,
+    pub local: LocalId,
+    /// The point of the site: the entry of the point after the last use.
+    pub point: Point,
+    /// The position of the statement after which the release runs.
+    pub position: Position,
+    pub condition: ReleaseCondition,
+}
+
+/// The three cases of a release point (rule D5m of decision D-AZ-0142-1),
+/// applied to a leaf and the two initialization tables at the point: the
+/// owner holds a value on every path ([`ReleaseCondition::Always`]), or on
+/// some paths only ([`ReleaseCondition::IfFlag`], under the one drop flag of
+/// the leaf), or on none, and then there is no release.
+fn release_condition(
+    uninit_at: &BitSet,
+    maybe_at: &BitSet,
+    leaf: MovePathId,
+) -> Option<ReleaseCondition> {
+    if !uninit_at.contains(leaf.0) {
+        Some(ReleaseCondition::Always)
+    } else if maybe_at.contains(leaf.0) {
+        Some(ReleaseCondition::IfFlag)
+    } else {
+        None
+    }
+}
+
+/// The position of the statement of `point`, or of its terminator.
+fn position_at(body: &Body, point: Point) -> Position {
+    let block = &body.blocks[point.block.0];
+    block
+        .statements
+        .get(point.index)
+        .map_or(block.terminator.position, |statement| statement.position)
+}
+
+/// The last-use sites of the owners of pure memory (rules D5 and D5m): a
+/// point `Q` is a site of an owner `o` when `Q` follows a statement `P` of
+/// the same block, `o` is live-in at `P` or `P` defines `o`, `o` is not
+/// live-in at `Q`, and `o` may hold a value at `Q`. The condition of the site
+/// is read from the tables of the first pass at `Q`, which are exact there:
+/// an owner is dead at every point after a site, so a later use on the same
+/// path needs a new initialization, which is later than the site. The sites
+/// are in the order of the points, then of the owners.
+pub fn last_use_sites(
+    body: &Body,
+    cfg: &Cfg,
+    paths: &MovePaths,
+    owner_live: &[BitSet],
+    uninit: &[BitSet],
+    maybe_init: &[BitSet],
+) -> Vec<Site> {
+    let mut sites = Vec::new();
+    for (index, &point) in cfg.points.iter().enumerate() {
+        // A site lies at `P + 1` inside a block, never at the entry of a
+        // block: a passage from live to dead that crosses an edge into a
+        // block without a statement is released by the next exit.
+        if point.index == 0 {
+            continue;
+        }
+        let block = &body.blocks[point.block.0];
+        let previous = Point {
+            block: point.block,
+            index: point.index - 1,
+        };
+        let defines = definition(&block.statements[previous.index].kind)
+            .filter(Place::is_plain_local)
+            .map(|target| target.base);
+        let live_before = &owner_live[cfg.index_of(previous)];
+        for (local, owner) in body.locals.iter().enumerate() {
+            if !(owner.kind.needs_release() && owner.release == ReleaseEffect::Free) {
+                continue;
+            }
+            let local = LocalId(local);
+            if !(live_before.contains(local.0) || defines == Some(local)) {
+                continue;
+            }
+            if owner_live[index].contains(local.0) {
+                continue;
+            }
+            for leaf in paths.leaves(paths.root[local.0]) {
+                if let Some(condition) = release_condition(&uninit[index], &maybe_init[index], leaf)
+                {
+                    sites.push(Site {
+                        leaf,
+                        local,
+                        point,
+                        position: position_at(body, previous),
+                        condition,
+                    });
+                }
+            }
+        }
+    }
+    sites
 }
 
 /// The result of the analysis of the cleanup.
@@ -67,6 +240,12 @@ pub struct CleanupAnalysis {
     pub cleanups: Vec<Cleanup>,
     pub drop_flags: Vec<DropFlag>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The last-use release sites of the owners of pure memory, in the order
+    /// of the points, then of the owners.
+    pub last_use_releases: Vec<LastUseRelease>,
+    /// The assignments that release the old value of their target, with the
+    /// mode of that release.
+    pub implicit_releases: Vec<ImplicitRelease>,
 }
 
 /// The state of initialization at an exit, after the value of a return has
@@ -116,12 +295,8 @@ fn releases(
                 continue;
             }
             for leaf in paths.leaves(paths.root[local.0]) {
-                if !uninit_at.contains(leaf.0) {
-                    releases.push((leaf, ReleaseMode::Always));
-                } else if maybe_at.contains(leaf.0) {
-                    let next = flags.len();
-                    let flag = *flags.entry(leaf).or_insert(next);
-                    releases.push((leaf, ReleaseMode::IfFlag(flag)));
+                if let Some((leaf, mode)) = mode_of(leaf, uninit_at, maybe_at, flags) {
+                    releases.push((leaf, mode));
                 }
             }
         }
@@ -129,7 +304,36 @@ fn releases(
     releases
 }
 
-/// Analyses the cleanup of each exit, the drop flags and the escapes.
+/// The release of a leaf at a release point: the three cases of
+/// [`release_condition`], the drop flag of the leaf created on the first
+/// release that needs it, so that a leaf has at most one flag whether it is
+/// read at an exit, at a site, at an assignment or at several of them.
+fn mode_of(
+    leaf: MovePathId,
+    uninit_at: &BitSet,
+    maybe_at: &BitSet,
+    flags: &mut HashMap<MovePathId, usize>,
+) -> Option<(MovePathId, ReleaseMode)> {
+    let condition = release_condition(uninit_at, maybe_at, leaf)?;
+    let mode = match condition {
+        ReleaseCondition::Always => ReleaseMode::Always,
+        ReleaseCondition::IfFlag => {
+            let next = flags.len();
+            let flag = *flags.entry(leaf).or_insert(next);
+            ReleaseMode::IfFlag(flag)
+        }
+    };
+    Some((leaf, mode))
+}
+
+/// Analyses the releases: the last-use sites and their drop flags first
+/// (rule R2), then the assignments that release the old value of their
+/// target, then the cleanup of each exit, and the escapes.
+///
+/// `uninit` and `maybe_init` are the tables of the second pass, where every
+/// site of `sites` is a move out; `assignments` are the assignments that may
+/// release the old value of their target in the first pass, as
+/// [`crate::moves::check_moves`] records them.
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_cleanup(
     body: &Body,
@@ -139,9 +343,51 @@ pub fn analyze_cleanup(
     maybe_init: &[BitSet],
     live: &[BitSet],
     borrows: &BorrowAnalysis,
+    sites: &[Site],
+    assignments: &[(Point, Place)],
 ) -> CleanupAnalysis {
     let mut result = CleanupAnalysis::default();
     let mut flags: HashMap<MovePathId, usize> = HashMap::new();
+    // The sites create the drop flags they read; their condition is the one
+    // the first pass decided (rule D5m), not one read from the tables of the
+    // second pass, where every site has moved its leaf out.
+    for site in sites {
+        let mode = match site.condition {
+            ReleaseCondition::Always => ReleaseMode::Always,
+            ReleaseCondition::IfFlag => {
+                let next = flags.len();
+                ReleaseMode::IfFlag(*flags.entry(site.leaf).or_insert(next))
+            }
+        };
+        result.last_use_releases.push(LastUseRelease {
+            local: site.local,
+            place: place_name(body, &paths.paths[site.leaf.0].place),
+            point: site.point,
+            position: site.position,
+            mode,
+        });
+    }
+    // An assignment releases the old value of its target when the target
+    // still holds one after the sites (the tables of the second pass).
+    for &(point, ref target) in assignments {
+        let index = cfg.index_of(point);
+        let Some(path) = paths.get(target) else {
+            continue;
+        };
+        for leaf in paths.leaves(path) {
+            let Some((_, mode)) = mode_of(leaf, &uninit[index], &maybe_init[index], &mut flags)
+            else {
+                continue;
+            };
+            result.implicit_releases.push(ImplicitRelease {
+                local: paths.paths[leaf.0].place.base,
+                place: place_name(body, &paths.paths[leaf.0].place),
+                point,
+                position: position_at(body, point),
+                mode,
+            });
+        }
+    }
     let mut cleanups: Vec<Cleanup> = Vec::new();
     let mut ladder: Vec<(MovePathId, Vec<ReleaseMode>)> = Vec::new();
     let mut ladder_position: Option<Position> = None;
@@ -198,6 +444,7 @@ pub fn analyze_cleanup(
                     ReleaseMode::IfFlag(flag?)
                 };
                 Some(CleanupAction {
+                    local: paths.paths[leaf.0].place.base,
                     place: place_name(body, &paths.paths[leaf.0].place),
                     mode,
                 })
@@ -218,8 +465,8 @@ pub fn analyze_cleanup(
     }
     cleanups.sort_by_key(|cleanup| cleanup.position);
     result.cleanups = cleanups;
-    result.drop_flags = drop_flags(body, cfg, paths, &flags);
-    result.diagnostics = check_escapes(body, cfg, live, borrows);
+    result.drop_flags = drop_flags(body, cfg, paths, &flags, sites);
+    result.diagnostics = check_escapes(body, cfg, live, borrows, sites);
     result
 }
 
@@ -231,6 +478,7 @@ fn actions(
     releases
         .iter()
         .map(|(leaf, mode)| CleanupAction {
+            local: paths.paths[leaf.0].place.base,
             place: place_name(body, &paths.paths[leaf.0].place),
             mode: *mode,
         })
@@ -242,6 +490,7 @@ fn drop_flags(
     cfg: &Cfg,
     paths: &MovePaths,
     flags: &HashMap<MovePathId, usize>,
+    sites: &[Site],
 ) -> Vec<DropFlag> {
     let mut sorted: Vec<(MovePathId, usize)> =
         flags.iter().map(|(path, id)| (*path, *id)).collect();
@@ -252,6 +501,14 @@ fn drop_flags(
             let mut set_at = Vec::new();
             let mut clear_at = Vec::new();
             for &point in &cfg.points {
+                // A last-use site of the leaf at this point clears the flag
+                // after its release (rule R5), whatever the mode of the
+                // site; the site of a terminator entry is visited here too.
+                for site in sites {
+                    if site.leaf == leaf && site.point == point {
+                        clear_at.push(site.position);
+                    }
+                }
                 let block = &body.blocks[point.block.0];
                 if point.index == block.statements.len() {
                     if let TerminatorKind::Return(Operand::Place(place)) = &block.terminator.kind {
@@ -275,6 +532,7 @@ fn drop_flags(
             }
             DropFlag {
                 id,
+                local: paths.paths[leaf.0].place.base,
                 place: place_name(body, &paths.paths[leaf.0].place),
                 set_at,
                 clear_at,
@@ -290,13 +548,59 @@ fn is_at_or_above(paths: &MovePaths, place: &Place, leaf: MovePathId) -> bool {
 }
 
 /// Reports the borrows that escape the release of the place they borrow.
+///
+/// The walk of the exits is the one of today. The walk of the last-use sites
+/// (rule R6) is an invariant: at a site, a loan in scope whose resolved place
+/// is based on the owner, with a holder live there, would be a reference that
+/// survives the release of the place it borrows. By the rules D3 and D5 the
+/// walk reports nothing: a live holder makes the owner live, and the owner of
+/// a site is dead at the site. It binds the liveness through the loans to the
+/// sites; the rule L1 (a reference is held by a plain local alone) is checked
+/// here too: a copy or a move of a reference local into a place that is not
+/// a plain local is refused, since no holder would follow it.
 fn check_escapes(
     body: &Body,
     cfg: &Cfg,
     live: &[BitSet],
     borrows: &BorrowAnalysis,
+    sites: &[Site],
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    for site in sites {
+        let index = cfg.index_of(site.point);
+        for loan in borrows.scope_at[index].clone() {
+            let borrowed = &borrows.loans[loan.0];
+            let based = borrowed
+                .resolved
+                .iter()
+                .any(|place| place.base == site.local);
+            let held = borrows.holders[loan.0]
+                .iter()
+                .any(|holder| live[index].contains(holder.0));
+            if !(based && held) {
+                continue;
+            }
+            let name = place_name(body, &borrowed.place);
+            let mut diagnostic = Diagnostic::new(
+                DiagnosticKind::Escape,
+                site.position,
+                name.clone(),
+                format!("borrow of `{name}` escapes its owner"),
+            );
+            diagnostic = diagnostic.with_label(
+                borrowed.position,
+                format!("{} of `{name}` here", borrow_name(borrowed.kind)),
+            );
+            diagnostic = diagnostic.with_label(site.position, "owner released here");
+            if let Some(use_position) =
+                crate::borrows::later_use_from(body, cfg, &borrows.holders[loan.0], index)
+            {
+                diagnostic = diagnostic.with_label(use_position, "borrow later used here");
+            }
+            diagnostics.push(diagnostic);
+        }
+    }
+    diagnostics.extend(check_reference_copies(body, cfg, borrows));
     for edge in &cfg.edges {
         let Some(exit) = edge.exit else { continue };
         let from = cfg.index_of(edge.from);
@@ -383,6 +687,73 @@ fn check_escapes(
                 }
             }
         }
+    }
+    diagnostics
+}
+
+/// The rule L1: a reference into an owner is held by a plain local alone. A
+/// copy or a move of a reference local into a field, an element or a place
+/// through a reference stores the reference where no holder follows it, and
+/// the owner would be released at its last use while the place still refers
+/// to it: refused with `E-MEM-ESCAPE`, the event of a borrow that escapes
+/// its owner.
+fn check_reference_copies(body: &Body, cfg: &Cfg, borrows: &BorrowAnalysis) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for (index, &point) in cfg.points.iter().enumerate() {
+        let block = &body.blocks[point.block.0];
+        if point.index == block.statements.len() {
+            continue;
+        }
+        let statement: &Statement = &block.statements[point.index];
+        let (target, source) = match &statement.kind {
+            StatementKind::Move { target, source } | StatementKind::Copy { target, source } => {
+                (target, source)
+            }
+            _ => continue,
+        };
+        if target.is_plain_local() || !source.is_plain_local() {
+            continue;
+        }
+        if !body.locals[source.base.0].kind.is_reference() {
+            continue;
+        }
+        let source_name = &body.locals[source.base.0].name;
+        let target_name = place_name(body, target);
+        // The borrows whose reference `source` may hold here name the place;
+        // a reference parameter has none.
+        let held: Vec<(Place, BorrowKind, Position)> = borrows.scope_at[index]
+            .iter()
+            .map(|loan| &borrows.loans[loan.0])
+            .filter(|borrowed| borrows.holders[borrowed.id.0].contains(&source.base))
+            .map(|borrowed| (borrowed.place.clone(), borrowed.kind, borrowed.position))
+            .collect();
+        let (place, message) = match held.first() {
+            Some((place, ..)) => {
+                let name = place_name(body, place);
+                (
+                    name.clone(),
+                    format!("borrow of `{name}` escapes its owner"),
+                )
+            }
+            None => (
+                source_name.clone(),
+                format!("reference of `{source_name}` escapes its local"),
+            ),
+        };
+        let mut diagnostic =
+            Diagnostic::new(DiagnosticKind::Escape, statement.position, place, message);
+        for (place, kind, position) in &held {
+            let name = place_name(body, place);
+            diagnostic = diagnostic.with_label(
+                *position,
+                format!("{} of `{name}` here", borrow_name(*kind)),
+            );
+        }
+        diagnostic = diagnostic.with_label(
+            statement.position,
+            format!("stored into `{target_name}`: a reference is held by a plain local alone"),
+        );
+        diagnostics.push(diagnostic);
     }
     diagnostics
 }
