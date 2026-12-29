@@ -32,3 +32,13 @@ thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 unicode-ident = "1"
 libc = "0.2"
+
+# The debug assertions of the collector are off in every debug build. In a
+# debug build of mmtk-core at the pinned revision, the sweeper of dead cycles
+# of LXR writes `0xdead` over the header word of a dead object before it asks
+# the binding for the size of that object, and the size of an Azro object is
+# decoded from that word: the assertion of the binding then stops a GC worker.
+# The release builds never write there, and with this line a debug build does
+# not either. The `test` profile inherits the line from `dev`.
+[profile.dev.package.mmtk]
+debug-assertions = false

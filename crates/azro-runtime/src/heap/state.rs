@@ -134,7 +134,18 @@ pub(crate) fn mmtk() -> Result<&'static MMTK<AzroVM>, HeapError> {
 /// call finds it. The heap size is fixed deliberately: MMTk triggers a
 /// collection when the reserved pages reach it, and an allocation the heap
 /// cannot hold is the error 15, never a request for more memory.
+///
+/// A size below [`super::MIN_HEAP_BYTES`] is refused before anything is
+/// created, and the refusal leaves the heap uninitialised: the plan at the
+/// pinned revision never ends a pause on such a heap for some workloads,
+/// which no caller could recover from (RTMEM-17, finding F3; RTMEM-18, F1).
 pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
+    if heap_bytes < super::MIN_HEAP_BYTES {
+        return Err(HeapError::HeapTooSmall {
+            requested: heap_bytes,
+            minimum: super::MIN_HEAP_BYTES,
+        });
+    }
     let outcome = STATE.initialised.get_or_init(|| {
         COLLECT_BEFORE_ALLOC.store(
             std::env::var_os(COLLECT_BEFORE_ALLOC_ENV).is_some_and(|value| value != "0"),

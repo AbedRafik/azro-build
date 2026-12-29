@@ -481,6 +481,26 @@ pub unsafe extern "C" fn azro_rt_init(abi_version: i32) -> *mut AzroThread {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    // The size of the heap comes from the environment of the program, which
+    // R1 alone reads (6.1), before the heap exists. A value outside the
+    // contract ends the start here: one line that names the variable and the
+    // value. The value is cut and sanitised like the text of R8, since it is
+    // not the runtime's.
+    let heap_bytes = match std::env::var_os(heap::HEAP_BYTES_ENV) {
+        None => heap::DEFAULT_HEAP_BYTES,
+        Some(value) => {
+            let value = value.to_string_lossy();
+            match heap::parse_heap_bytes(&value) {
+                Ok(bytes) => bytes,
+                Err(error) => runtime_fatal(format_args!(
+                    "unsupported heap size: {}={}: {}",
+                    heap::HEAP_BYTES_ENV,
+                    sanitize_terminal_text(&value, 64),
+                    error.text()
+                )),
+            }
+        }
+    };
     // The state is boxed before the heap binds the thread: the collector
     // knows a mutator thread by the address of its state, which must not
     // move until R2.
@@ -488,8 +508,7 @@ pub unsafe extern "C" fn azro_rt_init(abi_version: i32) -> *mut AzroThread {
     // On a target that has no collector the heap fails closed and the program
     // runs without it: the entries that need a heap refuse, the lifecycle
     // does not fail the start.
-    if let Err(error) =
-        heap::initialize(heap::DEFAULT_HEAP_BYTES).and_then(|()| heap::bind(&mut ctx))
+    if let Err(error) = heap::initialize(heap_bytes).and_then(|()| heap::bind(&mut ctx))
         && error != heap::HeapError::UnsupportedTarget
     {
         runtime_fatal(format_args!(

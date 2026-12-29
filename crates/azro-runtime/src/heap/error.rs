@@ -23,6 +23,17 @@ pub enum HeapError {
     /// bound to it as a mutator: a runtime fault, never a condition of the
     /// program. Code 7, `AZ_ERR_INTERNAL`.
     Unavailable,
+    /// The size asked for the heap is below [`super::MIN_HEAP_BYTES`]: the
+    /// collector would hang at its first allocation, so the heap refuses the
+    /// size before the collector exists. R1 refuses it earlier from the value
+    /// of the environment ([`super::HeapSizeError`]). Code 14,
+    /// `AZ_ERR_UNSUPPORTED`.
+    HeapTooSmall {
+        /// The size asked for, in bytes.
+        requested: usize,
+        /// The smallest size served, in bytes.
+        minimum: usize,
+    },
     /// The heap cannot hold the request. A request larger than the whole
     /// heap is refused before any collection; a request that fits the heap
     /// but not the free memory is refused after the collection MMTk ran for
@@ -43,7 +54,7 @@ impl HeapError {
     #[must_use]
     pub fn code(&self) -> i32 {
         match self {
-            Self::UnsupportedTarget => err::UNSUPPORTED,
+            Self::UnsupportedTarget | Self::HeapTooSmall { .. } => err::UNSUPPORTED,
             Self::Unavailable | Self::Runtime(_) => err::INTERNAL,
             Self::OutOfMemory => err::OUT_OF_MEMORY,
             Self::SizeLimit => err::SIZE_LIMIT,
@@ -57,6 +68,9 @@ impl HeapError {
             Self::UnsupportedTarget => {
                 "unsupported on this target: the managed heap has no collector here".to_owned()
             }
+            Self::HeapTooSmall { requested, minimum } => format!(
+                "unsupported heap size: a heap of {requested} bytes is below the minimum of {minimum} bytes"
+            ),
             Self::Unavailable => {
                 "internal error: the managed heap is not available on this thread".to_owned()
             }
@@ -76,6 +90,8 @@ mod tests {
 
     #[test]
     fn an_exhausted_heap_is_the_error_15_and_an_unsupported_target_the_14() {
+        use super::super::MIN_HEAP_BYTES;
+
         assert_eq!(err::OUT_OF_MEMORY, 15);
         assert_eq!(err::UNSUPPORTED, 14);
         assert_eq!(HeapError::OutOfMemory.code(), err::OUT_OF_MEMORY);
@@ -99,6 +115,19 @@ mod tests {
         assert_eq!(
             HeapError::Runtime("worker".to_owned()).text(),
             "internal error: the managed heap failed: worker"
+        );
+        let too_small = HeapError::HeapTooSmall {
+            requested: 2 * MIN_HEAP_BYTES - 1,
+            minimum: 2 * MIN_HEAP_BYTES,
+        };
+        assert_eq!(too_small.code(), err::UNSUPPORTED);
+        assert_eq!(
+            too_small.text(),
+            format!(
+                "unsupported heap size: a heap of {} bytes is below the minimum of {} bytes",
+                2 * MIN_HEAP_BYTES - 1,
+                2 * MIN_HEAP_BYTES
+            )
         );
     }
 }

@@ -27,6 +27,10 @@
 //!   ([`store_slot`]).
 //! - **An exhausted heap is an error, never a panic**: code 15
 //!   `AZ_ERR_OUT_OF_MEMORY`, through [`HeapError`].
+//! - **The heap is never too small**: below [`MIN_HEAP_BYTES`] the collector at
+//!   the pinned revision hangs at its first allocation, so [`initialize`]
+//!   refuses such a size, and R1 refuses it before, from the value of
+//!   [`HEAP_BYTES_ENV`] ([`parse_heap_bytes`]).
 //! - **One heap per process**: [`initialize`] creates it once; [`shutdown`]
 //!   stops its GC workers and joins them under a watchdog.
 //!
@@ -39,6 +43,7 @@ mod fallback;
 #[cfg(all(unix, feature = "managed-heap"))]
 mod imp;
 mod object;
+mod size;
 #[cfg(test)]
 mod tests;
 
@@ -58,6 +63,7 @@ pub use imp::{
     bind, collect, concat, initialize, is_live, load_slot, new_list, new_string, release, shutdown,
     store_slot, unbind, with_string_bytes, with_string_handle,
 };
+pub use size::{HEAP_BYTES_ENV, HeapSizeError, parse_heap_bytes};
 
 /// Whether this build carries a managed heap: the feature is on and the
 /// target is one MMTk implements.
@@ -91,10 +97,26 @@ pub const fn heap_supported() -> bool {
     cfg!(all(unix, feature = "managed-heap"))
 }
 
-/// The default size of the heap of a program, in bytes. MMTk reserves it
-/// lazily and collects when the reserved pages reach it; an allocation the
-/// heap cannot hold is the error 15.
+/// The default size of the heap of a program, in bytes: the value of
+/// [`HEAP_BYTES_ENV`] when the variable is not set. MMTk reserves it lazily
+/// and collects when the reserved pages reach it; an allocation the heap
+/// cannot hold is the error 15.
 pub const DEFAULT_HEAP_BYTES: usize = 256 * 1024 * 1024;
+
+/// The smallest heap the collector serves, in bytes. Below it the plan LXR at
+/// the pinned revision of MMTk never ends a pause for some workloads: the
+/// mutator is parked and the GC workers spin, so the program hangs (the
+/// smallest heaps hang at the first allocation already). The limit depends
+/// on the workload and is not monotonic in the size: a loop of garbage hangs
+/// from 84 to 100 KiB, a large object allocated after a churn of small strings
+/// hangs at sizes up to 308 KiB, while other workloads pass below. The number
+/// is the smallest size at which no workload hung, in runs from it to 64 MiB
+/// and at the default size; it is a multiple of the page of MMTk (4 KiB), the
+/// unit the heap is counted in. At this size a string is allocated and
+/// survives a collection, a loop of garbage is collected, large objects are
+/// served, and live data that fills the heap is refused with the error 15
+/// (the test `the_smallest_heap_allocates_and_collects`).
+pub const MIN_HEAP_BYTES: usize = 312 * 1024;
 
 /// The longest string of the language, in characters (RUNTIME_ABI.md 3.2,
 /// the interpreter's LIM-1): a concatenation whose result would be longer is
