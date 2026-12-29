@@ -216,14 +216,18 @@ fn a_last_use_in_the_header_of_a_conditional_is_released_before_the_branch_nativ
     let (compiled, output) = native(HEADER, "header");
     assert_eq!(stdout(&output, "header"), "3\n2\n");
     let f = function_text(&compiled.ir_before, "header", "f");
-    // In the first block of the body: the release of the header, then the
-    // branch; two releases for three allocations.
-    let body = f.find("body:").expect("the first block of the body");
-    let release = f[body..].find(R21_CALL).expect("the release of the header") + body;
-    let branch = f[body..].find("br i1").expect("the branch of the header") + body;
+    // The release of the header lies in the block that reads the header:
+    // after its comparison and before any branch of that block.
+    let release = f.find(R21_CALL).expect("the release of the header");
+    let block = f[..release].rfind("\n\n").map_or(0, |at| at + 2);
+    let header = &f[block..release];
     assert!(
-        release < branch,
-        "the release of the header precedes its branch: {f}"
+        header.contains("icmp ne i64"),
+        "the block holds the comparison of the header: {f}"
+    );
+    assert!(
+        !header.contains("br "),
+        "no branch between the read of the header and its release: {f}"
     );
     assert_eq!(f.matches(R21_CALL).count(), 2, "{f}");
     assert_eq!(f.matches(R20_CALL).count(), 3, "{f}");
@@ -231,15 +235,15 @@ fn a_last_use_in_the_header_of_a_conditional_is_released_before_the_branch_nativ
     let (compiled, output) = native(HEADER_EXIT, "header_exit");
     assert_eq!(stdout(&output, "header_exit"), "0\n1\n");
     let g = function_text(&compiled.ir_before, "header_exit", "g");
-    // One release on the exit of the arm, one after the last read.
+    // One release on the exit of the arm, one after the last read, and none
+    // in the block of the header: both follow its comparison.
     assert_eq!(g.matches(R21_CALL).count(), 2, "{g}");
     assert_eq!(g.matches(R20_CALL).count(), 1, "{g}");
-    // The release of the exit lies in the arm, after the branch of the
-    // header: nothing is released in the header.
-    let body = g.find("body:").expect("the first block of the body");
-    let release = g[body..].find(R21_CALL).expect("the release of the exit") + body;
-    let branch = g[body..].find("br i1").expect("the branch of the header") + body;
-    assert!(branch < release, "the exit releases after the branch: {g}");
+    let comparison = g.find("icmp ne i64").expect("the comparison of the header");
+    assert!(
+        !g[..comparison].contains(R21_CALL),
+        "nothing is released before the header is read: {g}"
+    );
 }
 
 /// The calls of the two services in a function are as many as its forms:

@@ -1820,7 +1820,7 @@ fn a_release_clears_every_flag_of_its_owner_the_entry_names() {
         let (size, align) = layout();
         let leaf = Leaf {
             owner,
-            flag: guarded.then_some(0),
+            flag: Some(0),
             clears: vec![1],
             size,
             align,
