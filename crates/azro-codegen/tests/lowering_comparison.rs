@@ -345,11 +345,20 @@ fn two_literals_compare_inline_through_memcmp() {
 }
 
 /// The pair of VERIFY-31 (Q5): the left literal longer than the right one,
-/// so that a mutant passing the left length as the third argument fails:
-/// `memcmp` receives the shorter length, the one of the right literal, once
-/// per comparison.
+/// so that a mutant passing the left length as the third argument of
+/// `memcmp` in the four order rows fails. `<`, `<=`, `>` and `>=` call
+/// `memcmp` on the shorter length, whichever operand is the shorter one:
+/// here `i64 2`, the length of the right literal. `==` and `!=` call it on
+/// the left length, `i64 3`, inside the block that a branch on the equality
+/// of the two lengths enters (decision (197) of the Director): where the
+/// lengths are equal the left length is the common length, and on these two
+/// constants the builder folds the equality to `false`, so the block is
+/// dead for this pair.
 #[test]
 fn two_literals_compare_inline_through_memcmp_right_shorter() {
+    fn memcmp(length: u8) -> String {
+        format!("call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 {length})")
+    }
     let _guard = lock();
     let mut f = FnBuilder::new("module", &[], Type::None);
     let abc = f.cstr("abc");
@@ -360,22 +369,30 @@ fn two_literals_compare_inline_through_memcmp_right_shorter() {
     let options = options("cmp_static_literals_pair", Optimization::None);
     let compiled = compile_slice(&ir, &options).expect("the module lowers");
     let text = &compiled.ir_before;
-    assert_eq!(
-        count_text(
-            text,
-            "call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 2)"
-        ),
-        6,
-        "`memcmp` on the shorter length, the one of the right literal:\n{text}"
-    );
-    assert_eq!(
-        count_text(
-            text,
-            "call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 3)"
-        ),
-        0,
-        "no comparison reads past the right literal:\n{text}"
-    );
+    // The four order rows: the shorter length, the one of the right literal.
+    assert_eq!(count_text(text, &memcmp(2)), 4, "{text}");
+    // The two equality rows: the left length, and no other call.
+    assert_eq!(count_text(text, &memcmp(3)), 2, "{text}");
+    assert_eq!(count_text(text, "call i32 @memcmp("), 6, "{text}");
+    // The guard of the two calls on the left length: the branch on the
+    // equality of the lengths, folded to `false` on the constants 3 and 2,
+    // enters the block of the bytes from the line above its label.
+    let guard = "br i1 false, label %str.bytes.";
+    assert_eq!(count_text(text, guard), 2, "{text}");
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    for (index, line) in lines.iter().enumerate() {
+        if line.contains(memcmp(3).as_str()) {
+            let guarded = lines[..index]
+                .iter()
+                .rev()
+                .take(3)
+                .any(|before| before.starts_with(guard));
+            assert!(
+                guarded,
+                "the call on the left length follows the branch on the equality of the lengths:\n{text}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
