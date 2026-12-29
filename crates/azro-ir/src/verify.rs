@@ -410,15 +410,17 @@ fn binary_operand(op: BinaryOp) -> Option<Type> {
 }
 
 /// Whether a type is admitted as an operand of the six comparisons of
-/// strings, `seq` to `sge` (AZ-0140): a `str` value (or a union whose every
-/// member is `str`), which is a static string, or a `dynamic`, which is a
-/// box the producer asserts to be a string box, static or managed. The
-/// verifier types values and never the kinds of the boxes: it cannot tell a
-/// string box from another among `dynamic` values without the string
-/// analysis of the translation, which it does not repeat. The row is sound
-/// without it because the lowering reads no `dynamic` operand itself (it
-/// calls R22 with the two boxes) and the service refuses a box of another
-/// kind at run time with the code of a type error (RUNTIME_ABI.md, R22).
+/// strings, `seq` to `sge` (AZ-0140), by its type alone: a `str` value (or a
+/// union whose every member is `str`), which is a static string, or a
+/// `dynamic`, which `operand_types` admits only when the string analysis of
+/// the function proves that value a string box on every edge
+/// (`strings::string_plan`). The verifier types values and never the kinds
+/// of the boxes; the analysis reads the module alone. A `dynamic` it cannot
+/// prove (a parameter of the function, the result of a call, a block
+/// parameter with a mixed edge) is refused with its reason, so that no box
+/// of another kind reaches the service R22 through a row the verifier
+/// admitted: the exception of the type model is a proved fact of the
+/// function (TYPED_IR.md, V2; RUNTIME_ABI.md, R22).
 fn string_comparison_operand(ty: &Type) -> bool {
     matches!(ty, Type::Dynamic) || compatible(ty, &Type::Str)
 }
@@ -671,9 +673,15 @@ impl FnFacts<'_> {
 }
 
 /// V2: every operand has the type its row declares, under the compatibility
-/// of T3; a typed operation never consumes a `dynamic` value; a slot
-/// receives a box.
+/// of T3; a typed operation never consumes a `dynamic` value, with one
+/// exception: an operand of the six comparisons of strings `seq` to `sge`
+/// may be `dynamic` when the string analysis of the function proves that
+/// value a string box on every edge (`strings::string_plan`), and is refused
+/// otherwise; a slot receives a box.
 fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> {
+    // The string analysis of the function, computed when a comparison of
+    // strings reads a `dynamic` operand.
+    let mut strings: Option<crate::strings::StringPlan<'_>> = None;
     for block in facts.function.blocks.iter() {
         for (index, instr) in block.instrs.iter().enumerate() {
             let position = at(&facts.function.name, block.label.as_str(), index);
@@ -722,8 +730,9 @@ fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> 
                 Op::Unary { op, operand } => {
                     want(Use::numbered(operand, "operand", 1), &unary_operand(*op))?;
                 }
-                // The six comparisons of strings: a `str` or a box of a string
-                // on either operand (AZ-0140; `string_comparison_operand`).
+                // The six comparisons of strings: a `str` on either operand,
+                // or a `dynamic` the string analysis of the function proves a
+                // string box on every edge (AZ-0140; `string_comparison_operand`).
                 Op::Binary {
                     op:
                         BinaryOp::SEq
@@ -739,12 +748,29 @@ fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> 
                         Use::numbered(lhs, "operand", 1),
                         Use::numbered(rhs, "operand", 2),
                     ] {
-                        if let Some(actual) = facts.type_of(u.value)
-                            && !string_comparison_operand(actual)
-                        {
+                        let Some(actual) = facts.type_of(u.value) else {
+                            continue;
+                        };
+                        if !string_comparison_operand(actual) {
                             let message = format!(
                                 "{name} needs str or dynamic for {} and got {actual}",
                                 u.named()
+                            );
+                            return Err(failure(V2, position.clone(), message));
+                        }
+                        if matches!(actual, Type::Dynamic) {
+                            let plan = strings
+                                .get_or_insert_with(|| crate::strings::string_plan(facts.function));
+                            if plan.is_string_box(u.value) {
+                                continue;
+                            }
+                            let message = format!(
+                                "{name} needs a string box for {}: {} is dynamic, {}; \
+                                 a dynamic operand of a comparison of strings must be a \
+                                 string box on every edge",
+                                u.named(),
+                                u.value.as_str(),
+                                unproven_string(facts, plan, u.value)
                             );
                             return Err(failure(V2, position.clone(), message));
                         }
@@ -1565,6 +1591,76 @@ const A_BOX: &str = "a box, union(...) or dynamic";
 
 /// R5: the operands of an instruction match the operand kinds of its row,
 /// which the compatibility of T3 alone does not ensure.
+/// Why the string analysis does not prove `value`, a `dynamic` operand of
+/// the six comparisons of strings, a string box: the definition of the value
+/// and, for a block parameter, an edge that reaches it with a value that is
+/// not one.
+fn unproven_string(
+    facts: &FnFacts,
+    plan: &crate::strings::StringPlan<'_>,
+    value: &ValueId,
+) -> String {
+    let function = facts.function;
+    let Some(def) = facts.defs.get(value.as_str()) else {
+        return format!("defined by nothing in {}", function.name);
+    };
+    match def.site {
+        Site::Param(0) => format!("defined by a parameter of @{}", function.name.as_str()),
+        Site::Param(b) => {
+            let label = function.blocks[b].label.as_str();
+            let Some(position) = function.blocks[b]
+                .params
+                .iter()
+                .position(|param| param.name == *value)
+            else {
+                return format!("defined by the parameter of block {label}");
+            };
+            // The first edge into the block that passes the parameter a value
+            // the analysis does not prove a string box (a `str` value is one
+            // on its edge: the lowering boxes it there).
+            for p in &facts.preds[b] {
+                let from = &function.blocks[*p];
+                let reaches = |target: &str| target == label;
+                let edges: [Option<&[ValueId]>; 2] = match &from.term {
+                    Terminator::Jump { target, args, .. } => {
+                        [reaches(target.as_str()).then_some(args.as_slice()), None]
+                    }
+                    Terminator::Br {
+                        then_edge,
+                        else_edge,
+                        ..
+                    } => [
+                        reaches(then_edge.target.as_str()).then_some(then_edge.args.as_slice()),
+                        reaches(else_edge.target.as_str()).then_some(else_edge.args.as_slice()),
+                    ],
+                    _ => [None, None],
+                };
+                for args in edges.into_iter().flatten() {
+                    if let Some(arg) = args.get(position)
+                        && !plan.is_string_box(arg)
+                        && facts.type_of(arg) != Some(&Type::Str)
+                    {
+                        return format!(
+                            "defined by the parameter of block {label}, which an edge from block \
+                             {} reaches with a value that is not a string box",
+                            from.label.as_str()
+                        );
+                    }
+                }
+            }
+            format!("defined by the parameter of block {label}, which no edge reaches")
+        }
+        Site::Instr(b, i) => {
+            let instruction = &function.blocks[b].instrs[i];
+            format!(
+                "defined by `{}` at {}",
+                op_name(&instruction.op),
+                def.position
+            )
+        }
+    }
+}
+
 fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
     for block in &facts.function.blocks {
         for (index, instr) in block.instrs.iter().enumerate() {

@@ -1474,6 +1474,10 @@ impl<'a> Builder<'a> {
         for name in carried {
             let ty = match self.type_of(&before[name]) {
                 Type::Int | Type::Bool => self.type_of(&before[name]),
+                // A built string the loop carries (AZ-0140): a `dynamic`
+                // parameter; the verifier decides whether every edge into the
+                // header passes a string box.
+                Type::Dynamic if self.built_strings.contains(&before[name]) => Type::Dynamic,
                 Type::Dynamic if self.provisional => Type::Int,
                 ty => {
                     return Err(Outside::new(
@@ -1487,6 +1491,9 @@ impl<'a> Builder<'a> {
             };
             let value = self.fresh_value(&format!("{name}."));
             self.types.insert(value.clone(), ty.clone());
+            if ty == Type::Dynamic {
+                self.built_strings.insert(value.clone());
+            }
             params.push(Param { name: value, ty });
         }
         Ok(params)
@@ -2858,6 +2865,13 @@ impl<'a> Builder<'a> {
                         ty: ty.clone(),
                     });
                     self.types.insert(value.clone(), ty);
+                    // A built string that crosses the edge (AZ-0140): the
+                    // parameter is a string when an arm passes one; the
+                    // verifier decides whether every edge into the block
+                    // passes a string box.
+                    if self.is_string(then_value) || self.is_string(else_value) {
+                        self.built_strings.insert(value.clone());
+                    }
                     then_args.push(then_value.clone());
                     else_args.push(else_value.clone());
                     // A2: a binding of an owner local is known to the lowering
@@ -2986,6 +3000,11 @@ impl<'a> Builder<'a> {
         self.types.insert(value.clone(), ty.clone());
         if unknown {
             self.unknown.insert(value.clone());
+        }
+        // Both arms pass a string (AZ-0140): the parameter is a built string
+        // the comparisons and the concatenations read.
+        if self.is_string(&then_value) && self.is_string(&else_value) {
+            self.built_strings.insert(value.clone());
         }
         let jump = |args| Terminator::Jump {
             target: end.clone(),

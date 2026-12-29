@@ -11,8 +11,7 @@
 //! which exits release the handles. The lowering follows the plan, so the
 //! tests without LLVM bind it through the plan.
 
-use std::collections::BTreeSet;
-
+pub use azro_ir::strings::StringPlan;
 use azro_ir::{ErrorCode, Kind};
 
 /// The one export of the generated object (4.2, 6.5).
@@ -237,141 +236,22 @@ pub fn mangle_function(module: &str, function: &str) -> String {
     )
 }
 
-/// What a function does with strings of the managed heap, as the lowering
-/// reads it from the Typed IR alone (the Typed IR has no concatenation row:
-/// `+` on two strings is `dyn.binop Add` on two boxes, 4.11, and the lowering
-/// builds it as the concatenation R18 when it knows both operands are
-/// strings).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct StringPlan<'a> {
-    /// The values a concatenation defines: each registers a handle, and the
-    /// function releases every one of them on each of its exits.
-    pub concatenations: BTreeSet<&'a str>,
-    /// The values that may carry a handle: a concatenation result, or a block
-    /// parameter one of them reaches through an edge. Such a value stays in
-    /// its function: the lowering refuses it as an argument or a returned
-    /// value, since the function releases the handle on its exit.
-    pub managed: BTreeSet<&'a str>,
-    /// The values that are boxes of a string, static (`AZVK_STR_STATIC`,
-    /// the `box` of a `str`) or managed: the operands R18 admits.
-    pub strings: BTreeSet<&'a str>,
-    /// The blocks whose terminator exits the function (`ret`, `ret_err` or
-    /// `raise`): each releases every handle the function registered.
-    pub exits: BTreeSet<&'a str>,
-}
-
-/// The type a definition writes, as the verifier fixes it: the written
-/// `-> T`, else the type of its row for the rows the plan reads.
-fn definition_type(instruction: &azro_ir::Instruction) -> Option<azro_ir::Type> {
-    instruction.ty.clone().or(match &instruction.op {
-        azro_ir::Op::ConstStr(_) => Some(azro_ir::Type::Str),
-        azro_ir::Op::DynBinop { .. } | azro_ir::Op::DynUnop { .. } => Some(azro_ir::Type::Dynamic),
-        _ => None,
-    })
-}
-
-/// The string plan of `function`: the fixpoint over its blocks of three rules.
-/// A `box` of a `str` is a string box; a `dyn.binop Add` whose two operands
-/// are string boxes is a concatenation, and its result is a string box that
-/// may carry a handle; a block parameter is what the edges into its block
-/// pass it. Every block whose terminator exits the function is an exit. The
-/// plan is computed to a fixpoint because a loop header receives its own
-/// parameter back through its back edge.
+/// The string plan of `function`: [`azro_ir::strings::string_plan`], the
+/// every-edge analysis of the Typed IR, free of LLVM, that decides which
+/// values of a function are string boxes. The verifier's row of the six
+/// comparisons of strings admits a `dynamic` operand by it, and the lowering
+/// follows the same plan: it builds as the concatenation R18 each
+/// `dyn.binop Add` whose two operands the plan proves string boxes, and
+/// releases a handle on each exit the plan names. The delegation keeps the
+/// callers of the lowering unchanged.
 #[must_use]
 pub fn string_plan(function: &azro_ir::Function) -> StringPlan<'_> {
-    let by_label: std::collections::HashMap<&str, &azro_ir::Block> = function
-        .blocks
-        .iter()
-        .map(|block| (block.label.as_str(), block))
-        .collect();
-    let types: std::collections::HashMap<&str, azro_ir::Type> = function
-        .blocks
-        .iter()
-        .flat_map(|block| {
-            block
-                .params
-                .iter()
-                .map(|param| (param.name.as_str(), param.ty.clone()))
-                .chain(block.instrs.iter().filter_map(|instruction| {
-                    instruction
-                        .result
-                        .as_ref()
-                        .zip(definition_type(instruction))
-                        .map(|(id, ty)| (id.as_str(), ty))
-                }))
-        })
-        .collect();
-    let mut plan = StringPlan::default();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &function.blocks {
-            for instruction in &block.instrs {
-                let Some(id) = instruction.result.as_ref().map(azro_ir::ValueId::as_str) else {
-                    continue;
-                };
-                match &instruction.op {
-                    azro_ir::Op::Box { operand }
-                        if types.get(operand.as_str()) == Some(&azro_ir::Type::Str) =>
-                    {
-                        changed |= plan.strings.insert(id);
-                    }
-                    azro_ir::Op::DynBinop {
-                        op: azro_ir::OperatorCode::Add,
-                        lhs,
-                        rhs,
-                    } if plan.strings.contains(lhs.as_str())
-                        && plan.strings.contains(rhs.as_str()) =>
-                    {
-                        changed |= plan.strings.insert(id);
-                        changed |= plan.managed.insert(id);
-                        changed |= plan.concatenations.insert(id);
-                    }
-                    _ => {}
-                }
-            }
-            let edges: Vec<(&azro_ir::Label, &[azro_ir::ValueId])> = match &block.term {
-                azro_ir::Terminator::Jump { target, args, .. } => vec![(target, args.as_slice())],
-                azro_ir::Terminator::Br {
-                    then_edge,
-                    else_edge,
-                    ..
-                } => vec![
-                    (&then_edge.target, then_edge.args.as_slice()),
-                    (&else_edge.target, else_edge.args.as_slice()),
-                ],
-                azro_ir::Terminator::Ret { .. }
-                | azro_ir::Terminator::RetErr
-                | azro_ir::Terminator::Raise { .. } => {
-                    changed |= plan.exits.insert(block.label.as_str());
-                    Vec::new()
-                }
-                azro_ir::Terminator::RaiseType { .. }
-                | azro_ir::Terminator::RaiseUndefined { .. } => Vec::new(),
-            };
-            for (target, args) in edges {
-                let Some(target) = by_label.get(target.as_str()) else {
-                    continue;
-                };
-                for (param, arg) in target.params.iter().zip(args) {
-                    let (param, arg) = (param.name.as_str(), arg.as_str());
-                    if plan.strings.contains(arg) {
-                        changed |= plan.strings.insert(param);
-                    }
-                    if plan.managed.contains(arg) {
-                        changed |= plan.managed.insert(param);
-                    }
-                }
-            }
-        }
-    }
-    plan
+    azro_ir::strings::string_plan(function)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use azro_ir::{Instruction, Terminator, ValueId};
 
     #[test]
     fn kinds_and_codes_follow_the_tables() {
@@ -470,173 +350,5 @@ mod tests {
         assert_eq!(error_code(ErrorCode::OutOfMemory), 15);
         assert_eq!(NO_HANDLE, 0);
         assert_eq!(kind_code(Kind::Str), 17);
-    }
-
-    /// A function of the plan: its blocks, each ended by its terminator.
-    fn plan_function(blocks: Vec<(&str, Vec<Instruction>, Terminator)>) -> azro_ir::Function {
-        let blocks = blocks
-            .into_iter()
-            .map(|(label, instrs, term)| azro_ir::Block {
-                label: azro_ir::Label::new(label.to_owned()),
-                params: Vec::new(),
-                instrs,
-                term,
-            })
-            .collect();
-        azro_ir::Function {
-            name: azro_ir::FnName::new("f".to_owned()),
-            params: Vec::new(),
-            result: azro_ir::Type::None,
-            loc: None,
-            slots: Vec::new(),
-            blocks,
-        }
-    }
-
-    fn str(value: &str, text: &str) -> Instruction {
-        Instruction {
-            result: Some(ValueId::new(value.to_owned())),
-            ty: None,
-            op: azro_ir::Op::ConstStr(text.to_owned()),
-            loc: azro_ir::SourceLoc::new(1, 1),
-        }
-    }
-
-    fn boxed(value: &str, operand: &str) -> Instruction {
-        Instruction {
-            result: Some(ValueId::new(value.to_owned())),
-            ty: Some(azro_ir::Type::Dynamic),
-            op: azro_ir::Op::Box {
-                operand: ValueId::new(operand.to_owned()),
-            },
-            loc: azro_ir::SourceLoc::new(1, 1),
-        }
-    }
-
-    fn add(value: &str, lhs: &str, rhs: &str) -> Instruction {
-        Instruction {
-            result: Some(ValueId::new(value.to_owned())),
-            ty: Some(azro_ir::Type::Dynamic),
-            op: azro_ir::Op::DynBinop {
-                op: azro_ir::OperatorCode::Add,
-                lhs: ValueId::new(lhs.to_owned()),
-                rhs: ValueId::new(rhs.to_owned()),
-            },
-            loc: azro_ir::SourceLoc::new(1, 1),
-        }
-    }
-
-    fn int(value: &str, number: i64) -> Instruction {
-        Instruction {
-            result: Some(ValueId::new(value.to_owned())),
-            ty: None,
-            op: azro_ir::Op::ConstInt(number),
-            loc: azro_ir::SourceLoc::new(1, 1),
-        }
-    }
-
-    /// `? "a" + "b"`: two literals boxed, one `dyn.binop Add` that the plan
-    /// makes a concatenation; the block that returns is the one exit.
-    #[test]
-    fn the_plan_names_the_concatenations_and_the_exits() {
-        use azro_ir::Terminator::RetErr;
-        let function = plan_function(vec![(
-            "entry",
-            vec![
-                str("a", "a"),
-                str("b", "b"),
-                boxed("ba", "a"),
-                boxed("bb", "b"),
-                add("c", "ba", "bb"),
-            ],
-            RetErr,
-        )]);
-        let plan = string_plan(&function);
-        assert_eq!(plan.concatenations, BTreeSet::from(["c"]));
-        assert_eq!(plan.managed, BTreeSet::from(["c"]));
-        assert_eq!(plan.strings, BTreeSet::from(["ba", "bb", "c"]));
-        assert_eq!(plan.exits, BTreeSet::from(["entry"]));
-    }
-
-    /// A `dyn.binop Add` on an operand that is not a string box (an integer
-    /// box) is not a concatenation: it stays the dynamic operation the
-    /// lowering refuses, and no exit releases anything for it.
-    #[test]
-    fn the_plan_refuses_a_dynamic_addition_that_is_not_a_concatenation() {
-        use azro_ir::Terminator::RetErr;
-        let function = plan_function(vec![(
-            "entry",
-            vec![
-                str("a", "a"),
-                int("one", 1),
-                boxed("ba", "a"),
-                boxed("bone", "one"),
-                add("c", "ba", "bone"),
-            ],
-            RetErr,
-        )]);
-        let plan = string_plan(&function);
-        assert_eq!(plan.concatenations, BTreeSet::from([]));
-        assert_eq!(plan.managed, BTreeSet::from([]));
-        assert_eq!(plan.strings, BTreeSet::from(["ba"]));
-    }
-
-    /// A concatenation result that crosses a block edge reaches the block
-    /// parameter, which is a string that may carry a handle; a loop header
-    /// receives its own parameter back through the back edge, which the
-    /// fixpoint resolves; every block that returns is an exit.
-    #[test]
-    fn the_plan_follows_a_managed_string_across_block_edges() {
-        use azro_ir::{Edge, SourceLoc, Terminator};
-        let mut function = plan_function(vec![
-            (
-                "entry",
-                vec![str("a", "a"), boxed("ba", "a"), add("c", "ba", "ba")],
-                Terminator::Jump {
-                    target: azro_ir::Label::new("loop".to_owned()),
-                    args: vec![ValueId::new("c".to_owned())],
-                    loc: SourceLoc::new(1, 1),
-                },
-            ),
-            (
-                "loop",
-                vec![add("d", "loop_s", "ba2")],
-                Terminator::Br {
-                    cond: ValueId::new("cond".to_owned()),
-                    then_edge: Edge {
-                        target: azro_ir::Label::new("loop".to_owned()),
-                        args: vec![ValueId::new("d".to_owned())],
-                    },
-                    else_edge: Edge {
-                        target: azro_ir::Label::new("exit".to_owned()),
-                        args: vec![ValueId::new("d".to_owned())],
-                    },
-                    loc: SourceLoc::new(1, 1),
-                },
-            ),
-            (
-                "exit",
-                vec![],
-                Terminator::Ret {
-                    value: None,
-                    loc: SourceLoc::new(1, 1),
-                },
-            ),
-        ]);
-        // `ba2` is the boxed literal the loop concatenates again.
-        function.blocks[0].instrs.push(str("b", "b"));
-        function.blocks[0].instrs.push(boxed("ba2", "b"));
-        function.blocks[1].params.push(azro_ir::Param {
-            name: ValueId::new("loop_s".to_owned()),
-            ty: azro_ir::Type::Dynamic,
-        });
-        function.blocks[2].params.push(azro_ir::Param {
-            name: ValueId::new("exit_s".to_owned()),
-            ty: azro_ir::Type::Dynamic,
-        });
-        let plan = string_plan(&function);
-        assert_eq!(plan.concatenations, BTreeSet::from(["c", "d"]));
-        assert_eq!(plan.managed, BTreeSet::from(["c", "d", "loop_s", "exit_s"]));
-        assert_eq!(plan.exits, BTreeSet::from(["exit"]));
     }
 }

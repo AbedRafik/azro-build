@@ -94,8 +94,10 @@ pub struct ReleaseContext<'ctx> {
     pub pointer_type: inkwell::types::PointerType<'ctx>,
     /// The type of a drop flag: one byte of the frame.
     pub flag_type: IntType<'ctx>,
-    /// The frame slot of every drop flag of the function, by the index the
-    /// analysis gave it: an `alloca` of the flag type, zero on entry.
+    /// The frame slot of every drop flag of the function: an `alloca` of the
+    /// flag type, zero on entry. A flag id names its slot through the map of
+    /// the function and not through its position here (AZ-0147, BACKEND-60):
+    /// the plan lists each flag once, and a duplicated id is refused.
     pub flags: Vec<PointerValue<'ctx>>,
 }
 
