@@ -26,7 +26,10 @@
 //! and the release clears every one of them. A leaf holds a value only
 //! inside the block of its owner, so the block exists on a path exactly
 //! when one of its leaves does (the counterexample X4 of the review
-//! VERIFY-19).
+//! VERIFY-19), or when the owner itself does: a leaf that moves out empties
+//! that leaf alone, and an owner whose every named leaf moved out still
+//! holds its block, which a release point then names by the owner itself
+//! (AZ-0147, [`released_paths`]).
 
 use crate::access::{definition, moves_on_read, place_name, statement_accesses};
 use crate::borrows::{BorrowAnalysis, LoanId};
@@ -175,6 +178,41 @@ fn release_condition(
     }
 }
 
+/// The paths a release point names for an owner, each with the condition of
+/// its release: the leaves of the owner that may hold a value there or, when
+/// none does while the block may still exist, the owner itself (AZ-0147).
+///
+/// The block of an owner exists on a path as long as the owner was
+/// initialized as a whole and was not moved or released as a whole: a leaf
+/// that moves out (`x = move rec.a`) empties that leaf alone, and an owner
+/// whose every named leaf moved out still holds its block. The tables of the
+/// analysis say so at the path of the owner itself, which an initialization
+/// as a whole marks and a move or a release as a whole clears, while its
+/// leaves are marked and cleared one by one. The tables name leaves, since a
+/// leaf is initialized, moved and flagged on its own; the owner itself is
+/// named when it is the only path that still holds a value, and its drop
+/// flag, when it has one, is set by its initialization as a whole. An owner
+/// without a part is its only leaf, and the two cases coincide.
+fn released_paths(
+    paths: &MovePaths,
+    local: LocalId,
+    uninit_at: &BitSet,
+    maybe_at: &BitSet,
+) -> Vec<(MovePathId, ReleaseCondition)> {
+    let root = paths.root[local.0];
+    let mut released: Vec<(MovePathId, ReleaseCondition)> = paths
+        .leaves(root)
+        .into_iter()
+        .filter_map(|leaf| release_condition(uninit_at, maybe_at, leaf).map(|c| (leaf, c)))
+        .collect();
+    if released.is_empty()
+        && let Some(condition) = release_condition(uninit_at, maybe_at, root)
+    {
+        released.push((root, condition));
+    }
+    released
+}
+
 /// The position of the statement of `point`, or of its terminator.
 fn position_at(body: &Body, point: Point) -> Position {
     let block = &body.blocks[point.block.0];
@@ -187,11 +225,16 @@ fn position_at(body: &Body, point: Point) -> Position {
 /// The last-use sites of the owners of pure memory (rules D5 and D5m): a
 /// point `Q` is a site of an owner `o` when `Q` follows a statement `P` of
 /// the same block, `o` is live-in at `P` or `P` defines `o`, `o` is not
-/// live-in at `Q`, and `o` may hold a value at `Q`. The condition of the site
-/// is read from the tables of the first pass at `Q`, which are exact there:
-/// an owner is dead at every point after a site, so a later use on the same
-/// path needs a new initialization, which is later than the site. The sites
-/// are in the order of the points, then of the owners.
+/// live-in at `Q`, and the block of `o` may exist at `Q`. The condition of
+/// each site is read from the tables of the first pass at `Q`, which are
+/// exact there: an owner is dead at every point after a site, so a later use
+/// on the same path needs a new initialization, which is later than the
+/// site. A site names a leaf of its owner that may hold a value at `Q`, or
+/// the owner itself when none does while its block may exist
+/// ([`released_paths`]): an owner whose last leaf moved out is released right
+/// after that move, unconditionally, since the move needs the block on every
+/// path that reaches it. The sites are in the order of the points, then of
+/// the owners.
 pub fn last_use_sites(
     body: &Body,
     cfg: &Cfg,
@@ -228,17 +271,16 @@ pub fn last_use_sites(
             if owner_live[index].contains(local.0) {
                 continue;
             }
-            for leaf in paths.leaves(paths.root[local.0]) {
-                if let Some(condition) = release_condition(&uninit[index], &maybe_init[index], leaf)
-                {
-                    sites.push(Site {
-                        leaf,
-                        local,
-                        point,
-                        position: position_at(body, previous),
-                        condition,
-                    });
-                }
+            for (leaf, condition) in
+                released_paths(paths, local, &uninit[index], &maybe_init[index])
+            {
+                sites.push(Site {
+                    leaf,
+                    local,
+                    point,
+                    position: position_at(body, previous),
+                    condition,
+                });
             }
         }
     }
@@ -290,7 +332,9 @@ fn edge_state(
 
 /// The leaf places of the owners declared in the scopes an exit leaves, in
 /// the order of the cleanup: innermost scope first, reverse order of
-/// declaration, with the mode of their release.
+/// declaration, with the mode of their release. An owner none of whose
+/// leaves holds a value while its block may still exist is released by an
+/// entry that names the owner itself ([`released_paths`]).
 fn releases(
     body: &Body,
     paths: &MovePaths,
@@ -305,36 +349,34 @@ fn releases(
             if !body.locals[local.0].kind.needs_release() {
                 continue;
             }
-            for leaf in paths.leaves(paths.root[local.0]) {
-                if let Some((leaf, mode)) = mode_of(leaf, uninit_at, maybe_at, flags) {
-                    releases.push((leaf, mode));
-                }
+            for (path, condition) in released_paths(paths, local, uninit_at, maybe_at) {
+                let Some((_, mode)) = mode_of(condition, path, flags) else {
+                    continue;
+                };
+                releases.push((path, mode));
             }
         }
     }
     releases
 }
 
-/// The release of a leaf at a release point: the three cases of
-/// [`release_condition`], the drop flag of the leaf created on the first
-/// release that needs it, so that a leaf has at most one flag whether it is
-/// read at an exit, at a site, at an assignment or at several of them.
+/// The mode of the release of a path at a release point: the drop flag of
+/// the path created on the first release that needs it, so that a path has
+/// at most one flag whether it is read at an exit, at a site, at an
+/// assignment or at several of them.
 fn mode_of(
-    leaf: MovePathId,
-    uninit_at: &BitSet,
-    maybe_at: &BitSet,
+    condition: ReleaseCondition,
+    path: MovePathId,
     flags: &mut HashMap<MovePathId, usize>,
 ) -> Option<(MovePathId, ReleaseMode)> {
-    let condition = release_condition(uninit_at, maybe_at, leaf)?;
     let mode = match condition {
         ReleaseCondition::Always => ReleaseMode::Always,
         ReleaseCondition::IfFlag => {
             let next = flags.len();
-            let flag = *flags.entry(leaf).or_insert(next);
-            ReleaseMode::IfFlag(flag)
+            ReleaseMode::IfFlag(*flags.entry(path).or_insert(next))
         }
     };
-    Some((leaf, mode))
+    Some((path, mode))
 }
 
 /// Analyses the releases: the last-use sites and their drop flags first
@@ -392,8 +434,11 @@ pub fn analyze_cleanup(
             continue;
         }
         for leaf in paths.leaves(path) {
-            let Some((_, mode)) = mode_of(leaf, &uninit[index], &maybe_init[index], &mut flags)
+            let Some(condition) = release_condition(&uninit[index], &maybe_init[index], leaf)
             else {
+                continue;
+            };
+            let Some((_, mode)) = mode_of(condition, leaf, &mut flags) else {
                 continue;
             };
             result.implicit_releases.push(ImplicitRelease {

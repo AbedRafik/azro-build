@@ -365,9 +365,14 @@ fn a_write_through_a_shared_borrow_is_refused() {
     f.builder.read(Place::local(r), position(5));
     let analysis = analyze(&f.finish());
     assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    // The message names the access; the label names the shared borrow.
     assert_eq!(
         analysis.diagnostics[0].message,
-        "write of `v` through a shared borrow"
+        "write of `(*r).x` through a shared borrow"
+    );
+    assert_eq!(
+        analysis.diagnostics[0].labels[0].text,
+        "shared borrow of `v` here"
     );
 }
 
@@ -728,4 +733,116 @@ impl Origin for LocalId {
     fn x(self) -> Place {
         Place::local(self).field(0, "x")
     }
+}
+
+// ----- the remarks of the review VERIFY-22 (AZ-0147) -----
+
+// A reference local defined again as a whole no longer holds the reference
+// it held: the rows of the holders lose it, as the liveness of the locals
+// does. `p: &mut T (1); own v = alloc (2); m = p (3); r = &mut (*m).x (4);
+// m = &mut v (5); (*m).x = 1 (6); use(r) (7)`: the write of line 6 goes
+// through the reference of line 5, into `v`; the loan of line 4, rooted at
+// `p.x`, is still in scope and is not crossed. rustc accepts the twin.
+#[test]
+fn a_reference_local_defined_again_no_longer_holds_the_reference_it_held() {
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+    let v = f.owner("v", 2);
+    let m = f.builder.local("m", LocalKind::ExclusiveRef, position(3));
+    f.builder
+        .move_(Place::local(m), Place::local(p), position(3));
+    let r = f.exclusive("r", Place::local(m).deref().field(0, "x"), 4);
+    f.builder.exclusive_borrow(m, Place::local(v), position(5));
+    f.builder
+        .write(Place::local(m).deref().field(0, "x"), position(6));
+    f.builder.read(Place::local(r), position(7));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    // The summary over the whole body is unchanged: `m` held the caller's
+    // reference up to line 5.
+    assert_eq!(analysis.parameter_holders, vec![vec![p, m]]);
+    assert_eq!(analysis.loans.len(), 2);
+    assert_eq!(analysis.loans[0].resolved, vec![p.x()]);
+    assert_eq!(analysis.loans[1].resolved, vec![Place::local(v)]);
+    assert!(analysis.conflicts.is_empty(), "{:?}", analysis.conflicts);
+
+    // The same by a copy of another reference: `q: &mut T (1); m = p (2);
+    // r = &mut (*m).x (3); m = q (4); (*m).x = 1 (5); use(r) (6)`. The
+    // local receives the rows of `q` and keeps none of `p`.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+    let q = reference_parameter(&mut f, "q", LocalKind::ExclusiveRef);
+    let m = f.builder.local("m", LocalKind::ExclusiveRef, position(2));
+    f.builder
+        .move_(Place::local(m), Place::local(p), position(2));
+    let r = f.exclusive("r", Place::local(m).deref().field(0, "x"), 3);
+    f.builder
+        .move_(Place::local(m), Place::local(q), position(4));
+    f.builder
+        .write(Place::local(m).deref().field(0, "x"), position(5));
+    f.builder.read(Place::local(r), position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(analysis.loans[0].resolved, vec![p.x()]);
+    assert!(analysis.conflicts.is_empty(), "{:?}", analysis.conflicts);
+
+    // The control: the local that keeps the reference of the parameter is
+    // still protected (`a_reborrow_through_an_exclusive_reference_parameter_
+    // is_protected`): the rows are lost at a definition alone.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+    let m = f.builder.local("m", LocalKind::ExclusiveRef, position(2));
+    f.builder
+        .move_(Place::local(m), Place::local(p), position(2));
+    let r = f.exclusive("r", Place::local(m).deref().field(0, "x"), 3);
+    f.builder.read(Place::local(m), position(4));
+    f.builder
+        .write(Place::local(m).deref().field(0, "x"), position(5));
+    f.builder.read(Place::local(r), position(6));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    assert_eq!(analysis.conflicts.len(), 1);
+}
+
+// The message of an access that writes through a shared borrow, or through
+// the shared reference of a caller, names the access: an exclusive borrow is
+// not a write. The label names the shared borrow or the shared parameter.
+#[test]
+fn the_message_of_an_access_through_a_shared_borrow_names_the_access() {
+    // `p: &T (1); r = &mut (*p).x (2)`.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::SharedRef);
+    f.exclusive("r", Place::local(p).deref().field(0, "x"), 2);
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(2));
+    assert_eq!(
+        diagnostic.message,
+        "exclusive borrow of `(*p).x` through a shared reference"
+    );
+    assert_eq!(diagnostic.labels[0].position, position(1));
+    assert_eq!(
+        diagnostic.labels[0].text,
+        "`p` is a shared reference of the caller"
+    );
+
+    // `own v = alloc (1); r = &v (2); m = &mut (*r).x (3); use(r) (4)`.
+    let mut f = Function::new("f");
+    let v = f.owner("v", 1);
+    let r = f.shared("r", Place::local(v), 2);
+    f.exclusive("m", Place::local(r).deref().field(0, "x"), 3);
+    f.builder.read(Place::local(r), position(4));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(3));
+    assert_eq!(
+        diagnostic.message,
+        "exclusive borrow of `(*r).x` through a shared borrow"
+    );
+    assert_eq!(diagnostic.labels[0].position, position(2));
+    assert_eq!(diagnostic.labels[0].text, "shared borrow of `v` here");
+    assert_eq!(diagnostic.labels[1].position, position(4));
+    assert_eq!(diagnostic.labels[1].text, "the borrow later used here");
 }

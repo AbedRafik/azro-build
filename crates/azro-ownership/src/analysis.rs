@@ -84,14 +84,21 @@ pub fn analyze(body: &Body) -> Analysis {
     // The last-use sites.
     let owner_live = backward_fixpoint(&cfg, &OwnerLiveness::new(body, &cfg, &borrows, &live));
     let sites = last_use_sites(body, &cfg, &paths, &owner_live, &uninit, &maybe_init);
-    // Every site releases its leaf after the statement that precedes it.
+    // Every site releases the block of its owner after the statement that
+    // precedes it: the owner itself moves out, with every leaf (rule R4),
+    // whatever leaves the site names. An exit then releases nothing a site
+    // released, and an owner whose every named leaf moved out is not
+    // released twice (AZ-0147).
     let mut released_after: ReleasedAfter = HashMap::new();
     for site in &sites {
         let after = Point {
             block: site.point.block,
             index: site.point.index - 1,
         };
-        released_after.entry(after).or_default().push(site.leaf);
+        released_after
+            .entry(after)
+            .or_default()
+            .push(paths.root[site.local.0]);
     }
     // The second pass.
     let uninit = forward_fixpoint(
