@@ -1599,26 +1599,70 @@ mod scenarios {
         }
     }
 
+    /// The reference of the element at `index` of `list`, as the heap holds
+    /// it: what the scan of a storage hands the collector.
+    fn reference_at(
+        ctx: &mut AzroThread,
+        list: &crate::explicit::rooted::Rooted<crate::heap::ManagedList>,
+        index: usize,
+    ) -> ManagedRef {
+        heap::list_get(ctx, list, index)
+            .expect("the element reads")
+            .reference
+    }
+
     /// (1) An object kept alive only by the reference word of a storage
     /// survives a pause after its own handle is released, and goes with the
     /// list when nothing names it.
+    ///
+    /// C1 of the review VERIFY-32 binds the barrier of `store_element_words`:
+    /// one allocation falls between `new_list` and the first append, so under
+    /// the hook a pause promotes the storage before any store into it, and the
+    /// barrier is the only thing that counts the edge (the promotion scan of a
+    /// storage allocated since the last pause would count it without the
+    /// barrier). C2 binds the first and the last word of the scan: a reference
+    /// element sits at index 0 and at the last slot of the capacity, each
+    /// live through the storage alone after a pause.
     fn element_kept_by_a_storage_survives() {
         let mut ctx = bound(HEAP_BYTES);
         let text = b"kept by the storage alone";
-        let string = heap::new_string(&mut ctx, text).expect("the string");
+        let last_text = b"kept by the last word of the storage";
         let list = heap::new_list(&mut ctx, 4).expect("the list");
+        // C1: an allocation between the creation and the stores.
+        let filler = heap::new_string(&mut ctx, b"filler").expect("the filler");
+        assert_eq!(filler.remove(&mut ctx), Status::Ok);
+        let string = heap::new_string(&mut ctx, text).expect("the string");
         append_string(&mut ctx, &list, &string).expect("the append");
         assert_eq!(string.remove(&mut ctx), Status::Ok);
+        for value in 0..2u64 {
+            heap::list_append(&mut ctx, &list, int(value)).expect("the append");
+        }
+        let last = heap::new_string(&mut ctx, last_text).expect("the last string");
+        append_string(&mut ctx, &list, &last).expect("the append");
+        assert_eq!(last.remove(&mut ctx), Status::Ok);
         assert_eq!(ctx.roots().live_slots(), 1);
         heap::collect(&mut ctx).expect("the pause");
         heap::collect(&mut ctx).expect("a second pause");
         strings_read_back(&mut ctx, &list, 0, &[&text[..]]);
-        let string_address = heap::list_get(&mut ctx, &list, 0).expect("reads").reference;
+        strings_read_back(&mut ctx, &list, 3, &[&last_text[..]]);
+        let string_address = reference_at(&mut ctx, &list, 0);
+        let last_address = reference_at(&mut ctx, &list, 3);
+        // C2: the first and the last reference words of the storage are
+        // scanned: both elements are live through the storage alone.
+        assert!(
+            heap::is_live(string_address),
+            "the first reference word keeps its element"
+        );
+        assert!(
+            heap::is_live(last_address),
+            "the last reference word keeps its element"
+        );
         let list_address = reference_of(&mut ctx, &list);
         assert_eq!(list.remove(&mut ctx), Status::Ok);
         heap::collect(&mut ctx).expect("the pause");
         assert!(!heap::is_live(list_address));
         assert!(!heap::is_live(string_address));
+        assert!(!heap::is_live(last_address));
     }
 
     /// (2) A list filled and grown four times reads back in order, and the
@@ -1727,27 +1771,36 @@ mod scenarios {
     /// (5) A storage above 16 KiB takes the large-object space, survives a
     /// pause and keeps its content; the surviving element is reachable only
     /// through the large storage, and a dead large storage is not live after
-    /// a pause (A5).
+    /// a pause (A5). C2: a reference element at the first and at the last
+    /// slot of the capacity, each live through the large storage alone after
+    /// a pause.
     fn a_large_storage_survives_and_keeps_its_content() {
         let mut ctx = bound(HEAP_BYTES);
         let list = heap::new_list(&mut ctx, 1024).expect("the list");
+        let first_text = b"the first word of a large storage";
         let text = b"inside a large storage";
-        let string = heap::new_string(&mut ctx, text).expect("the string");
-        for value in 0..1023u64 {
+        let first = heap::new_string(&mut ctx, first_text).expect("the string");
+        append_string(&mut ctx, &list, &first).expect("the append");
+        assert_eq!(first.remove(&mut ctx), Status::Ok);
+        for value in 0..1022u64 {
             assert_eq!(heap::list_append(&mut ctx, &list, int(value)), Ok(None));
         }
+        let string = heap::new_string(&mut ctx, text).expect("the string");
         append_string(&mut ctx, &list, &string).expect("the append");
         assert_eq!(string.remove(&mut ctx), Status::Ok);
         assert_eq!(ctx.roots().live_slots(), 1);
         heap::collect(&mut ctx).expect("the pause");
         heap::collect(&mut ctx).expect("a second pause");
+        strings_read_back(&mut ctx, &list, 0, &[&first_text[..]]);
         strings_read_back(&mut ctx, &list, 1023, &[&text[..]]);
-        for value in [0usize, 1, 511, 1022] {
+        assert!(heap::is_live(reference_at(&mut ctx, &list, 0)));
+        assert!(heap::is_live(reference_at(&mut ctx, &list, 1023)));
+        for value in [1usize, 2, 511, 1022] {
             assert_eq!(
                 heap::list_get(&mut ctx, &list, value)
                     .expect("reads")
                     .payload,
-                value as u64
+                (value - 1) as u64
             );
         }
         let storage = heap::load_slot(reference_of(&mut ctx, &list))
@@ -1878,6 +1931,121 @@ mod scenarios {
         assert_eq!(list.remove(&mut ctx), Status::Ok);
     }
 
+    /// (8) C3 of the review VERIFY-32: a reference element overwritten on a
+    /// promoted storage. The pause before the store counted the edge of the
+    /// old element; the barrier of the overwrite records its decrement, and
+    /// the next pause reclaims it. Without the `old != 0` arm of the barrier
+    /// the old element would stay live for ever (a leak). The new element is
+    /// kept, then overwritten by an immediate, which decrements it as well.
+    fn an_overwritten_reference_element_is_reclaimed() {
+        let mut ctx = bound(HEAP_BYTES);
+        let list = heap::new_list(&mut ctx, 4).expect("the list");
+        let old = heap::new_string(&mut ctx, b"the overwritten element").expect("the old element");
+        append_string(&mut ctx, &list, &old).expect("the append");
+        assert_eq!(old.remove(&mut ctx), Status::Ok);
+        heap::collect(&mut ctx).expect("the pause promotes the storage");
+        assert!(
+            heap::is_live(reference_at(&mut ctx, &list, 0)),
+            "kept by the storage alone"
+        );
+        let new = heap::new_string(&mut ctx, b"the new element").expect("the new element");
+        let new_reference = reference_of(&mut ctx, &new);
+        // The address is read after the last pause that can move the old
+        // element (under the hook, the one before the allocation above): an
+        // address read earlier names a forwarded copy, which `is_live` reports
+        // live until it is reclaimed (RTMEM-16 F5).
+        let old_address = reference_at(&mut ctx, &list, 0);
+        assert!(heap::is_live(old_address));
+        heap::list_set(
+            &mut ctx,
+            &list,
+            0,
+            heap::Element::referenced(crate::kind::STR, new_reference),
+        )
+        .expect("the store");
+        assert_eq!(new.remove(&mut ctx), Status::Ok);
+        heap::collect(&mut ctx).expect("the pause");
+        heap::collect(&mut ctx).expect("a second pause");
+        assert!(
+            !heap::is_live(old_address),
+            "the decrement of the overwritten reference was recorded"
+        );
+        strings_read_back(&mut ctx, &list, 0, &[b"the new element"]);
+        let new_address = reference_at(&mut ctx, &list, 0);
+        assert!(heap::is_live(new_address));
+        heap::list_set(&mut ctx, &list, 0, int(7)).expect("the store");
+        heap::collect(&mut ctx).expect("the pause");
+        assert!(
+            !heap::is_live(new_address),
+            "a reference overwritten by an immediate is decremented too"
+        );
+        assert_eq!(
+            heap::list_get(&mut ctx, &list, 0).expect("reads").payload,
+            7
+        );
+        assert_eq!(ctx.roots().live_slots(), 1);
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+    }
+
+    /// (9) C5 of the review VERIFY-32: a list of capacity zero. Its storage
+    /// is a header word alone and scans as no word; the first append grows
+    /// it from 0 to 1 and the second from 1 to 2, and the content reads back.
+    fn a_list_of_capacity_zero_grows_from_zero_to_one() {
+        let mut ctx = bound(HEAP_BYTES);
+        let list = heap::new_list(&mut ctx, 0).expect("the list");
+        assert_eq!(heap::list_len(&mut ctx, &list), Ok(0));
+        let storage = heap::load_slot(reference_of(&mut ctx, &list))
+            .expect("the slot reads")
+            .expect("the storage");
+        assert_eq!(crate::heap::object::header_data(word_at(storage, 0)), 0);
+        assert_eq!(crate::heap::object::list_storage_bytes(0), 8);
+        assert_eq!(
+            crate::heap::object::list_reference_offsets(0),
+            (8, 8),
+            "an empty storage has no reference word"
+        );
+        assert!(matches!(
+            heap::list_get(&mut ctx, &list, 0),
+            Err(HeapError::Runtime(_))
+        ));
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        heap::collect(&mut ctx).expect("the pause scans the empty storage");
+        assert!(heap::is_live(reference_of(&mut ctx, &list)));
+        let replaced = heap::list_append(&mut ctx, &list, int(5))
+            .expect("the growth from 0 to 1")
+            .expect("the list grew");
+        assert_eq!(heap::list_len(&mut ctx, &list), Ok(1));
+        let storage = heap::load_slot(reference_of(&mut ctx, &list))
+            .expect("the slot reads")
+            .expect("the storage");
+        assert_eq!(crate::heap::object::header_data(word_at(storage, 0)), 1);
+        heap::collect(&mut ctx).expect("the pause");
+        assert!(!heap::is_live(replaced), "the empty storage is reclaimed");
+        // The second append grows from 1 to 2 and the third from 2 to 4:
+        // each returns the storage it replaced.
+        assert!(
+            heap::list_append(&mut ctx, &list, int(6))
+                .expect("the growth")
+                .is_some()
+        );
+        assert!(
+            heap::list_append(&mut ctx, &list, int(7))
+                .expect("the growth")
+                .is_some()
+        );
+        assert_eq!(heap::list_len(&mut ctx, &list), Ok(3));
+        for (index, value) in [5u64, 6, 7].into_iter().enumerate() {
+            assert_eq!(
+                heap::list_get(&mut ctx, &list, index)
+                    .expect("reads")
+                    .payload,
+                value
+            );
+        }
+        assert_eq!(ctx.roots().live_slots(), 1);
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+    }
+
     macro_rules! under_the_hook {
         ($($scenario:ident => $test:ident),* $(,)?) => {$(
             #[test]
@@ -1902,6 +2070,8 @@ mod scenarios {
         a_large_storage_survives_and_keeps_its_content => a_large_storage_survives_under_the_hook,
         under_the_smallest_heap_appends_end_with_the_error_15 => appends_fail_under_the_hook_on_the_smallest_heap,
         every_unused_reference_word_of_a_storage_reads_zero => the_unused_reference_words_are_zero_under_the_hook,
+        an_overwritten_reference_element_is_reclaimed => an_overwritten_reference_is_reclaimed_under_the_hook,
+        a_list_of_capacity_zero_grows_from_zero_to_one => a_list_of_capacity_zero_grows_under_the_hook,
     }
     without_the_hook! {
         element_kept_by_a_storage_survives => storage_keeps_its_element,
@@ -1911,6 +2081,8 @@ mod scenarios {
         a_large_storage_survives_and_keeps_its_content => a_large_storage_survives,
         under_the_smallest_heap_appends_end_with_the_error_15 => appends_fail_on_the_smallest_heap,
         every_unused_reference_word_of_a_storage_reads_zero => the_unused_reference_words_are_zero,
+        an_overwritten_reference_element_is_reclaimed => an_overwritten_reference_is_reclaimed,
+        a_list_of_capacity_zero_grows_from_zero_to_one => a_list_of_capacity_zero_grows,
     }
 }
 
