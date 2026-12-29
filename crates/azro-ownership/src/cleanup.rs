@@ -29,7 +29,13 @@
 //! VERIFY-19), or when the owner itself does: a leaf that moves out empties
 //! that leaf alone, and an owner whose every named leaf moved out still
 //! holds its block, which a release point then names by the owner itself
-//! (AZ-0147, [`released_paths`]).
+//! (AZ-0147, [`released_paths`]). The owner itself is named as well when
+//! its leaves hold a value on some paths and not on others because they
+//! moved out: on the paths where none does the block still exists, and no
+//! flag of a leaf is set there (O2 of the review VERIFY-35). The entry of
+//! the owner makes the release unconditional when the block exists on every
+//! path, and otherwise guards it by the drop flag of the owner, which the
+//! moves of its leaves do not clear.
 //!
 //! The block of error handling releases the owners of every call that may
 //! fail with one table, its ladder. A path the ladder names is released
@@ -197,9 +203,44 @@ fn release_condition(
     }
 }
 
+/// The owners a statement of `body` moves a leaf out of.
+///
+/// A leaf holds a value only after its owner was initialized as a whole (a
+/// write into a part of an owner that holds no block is refused), and it
+/// holds none while its owner still holds its block only after a move out of
+/// that leaf: a leaf that moves out empties that leaf alone. So on a path
+/// where the owner holds its block and no leaf holds a value, a leaf of the
+/// owner moved out somewhere on that path. An owner no statement moves a
+/// leaf out of has no such path, whatever its tables say at a point where
+/// paths meet ([`released_paths`]).
+fn owners_with_a_leaf_moved_out(body: &Body) -> Vec<bool> {
+    let mut moved = vec![false; body.locals.len()];
+    let mut record = |place: &Place| {
+        if !place.is_plain_local() && body.locals[place.base.0].kind.needs_release() {
+            moved[place.base.0] = true;
+        }
+    };
+    for block in &body.blocks {
+        for statement in &block.statements {
+            for access in statement_accesses(&statement.kind) {
+                if access.is_move_of(body) {
+                    record(&access.place);
+                }
+            }
+        }
+        if let TerminatorKind::Return(Operand::Place(place)) = &block.terminator.kind
+            && moves_on_read(body, place)
+        {
+            record(place);
+        }
+    }
+    moved
+}
+
 /// The paths a release point names for an owner, each with the condition of
-/// its release: the leaves of the owner that may hold a value there or, when
-/// none does while the block may still exist, the owner itself (AZ-0147).
+/// its release: the leaves of the owner that may hold a value there, and the
+/// owner itself when no leaf holds a value on every path while its block may
+/// exist (AZ-0147; O2 of the review VERIFY-35).
 ///
 /// The block of an owner exists on a path as long as the owner was
 /// initialized as a whole and was not moved or released as a whole: a leaf
@@ -208,13 +249,31 @@ fn release_condition(
 /// analysis say so at the path of the owner itself, which an initialization
 /// as a whole marks and a move or a release as a whole clears, while its
 /// leaves are marked and cleared one by one. The tables name leaves, since a
-/// leaf is initialized, moved and flagged on its own; the owner itself is
-/// named when it is the only path that still holds a value, and its drop
-/// flag, when it has one, is set by its initialization as a whole. An owner
-/// without a part is its only leaf, and the two cases coincide.
+/// leaf is initialized, moved and flagged on its own. An owner without a
+/// part is its own leaf, and the two cases coincide.
+///
+/// The leaves release the block on a path exactly when one of them holds a
+/// value there. The owner itself is named when that leaves a path on which
+/// its block may exist: when no leaf may hold a value there, and when no leaf
+/// holds one on every path although a leaf of the owner moves out in the
+/// body (`leaf_moved_out`). The second case is the one the tables cannot
+/// tell apart at a point where paths meet: a leaf that holds a value on some
+/// paths and not on others was moved out on some of them, where the owner
+/// still holds its block, or the owner was never initialized on some of them.
+/// Only a move out of a leaf makes the first (AZ-0147,
+/// [`owners_with_a_leaf_moved_out`]). An owner whose leaves moved out on one
+/// arm of a branch leaked its block on that arm: no leaf held a value there,
+/// so no flag of a leaf was set, while the block still existed (O2, for an
+/// owner of a handle, which has no last-use site; and for an owner of pure
+/// memory when a later branch keeps the owner live past its last move). The
+/// entry of the owner itself releases the block unconditionally when it
+/// exists on every path, and otherwise under the drop flag of the owner,
+/// which its initialization as a whole sets, a move or a release as a whole
+/// clears and the moves of its leaves do not clear.
 fn released_paths(
     paths: &MovePaths,
     local: LocalId,
+    leaf_moved_out: bool,
     uninit_at: &BitSet,
     maybe_at: &BitSet,
 ) -> Vec<(MovePathId, ReleaseCondition)> {
@@ -224,9 +283,15 @@ fn released_paths(
         .into_iter()
         .filter_map(|leaf| release_condition(uninit_at, maybe_at, leaf).map(|c| (leaf, c)))
         .collect();
-    if released.is_empty()
-        && let Some(condition) = release_condition(uninit_at, maybe_at, root)
-    {
+    let Some(condition) = release_condition(uninit_at, maybe_at, root) else {
+        return released;
+    };
+    let named = released.iter().any(|(path, _)| *path == root);
+    let no_leaf_on_every_path = released
+        .iter()
+        .all(|(_, condition)| *condition == ReleaseCondition::IfFlag);
+    // An owner without a part is its own leaf: it is named already.
+    if !named && (released.is_empty() || (leaf_moved_out && no_leaf_on_every_path)) {
         released.push((root, condition));
     }
     released
@@ -262,6 +327,7 @@ pub fn last_use_sites(
     uninit: &[BitSet],
     maybe_init: &[BitSet],
 ) -> Vec<Site> {
+    let moved_out = owners_with_a_leaf_moved_out(body);
     let mut sites = Vec::new();
     for (index, &point) in cfg.points.iter().enumerate() {
         // A site lies at `P + 1` inside a block, never at the entry of a
@@ -290,9 +356,13 @@ pub fn last_use_sites(
             if owner_live[index].contains(local.0) {
                 continue;
             }
-            for (leaf, condition) in
-                released_paths(paths, local, &uninit[index], &maybe_init[index])
-            {
+            for (leaf, condition) in released_paths(
+                paths,
+                local,
+                moved_out[local.0],
+                &uninit[index],
+                &maybe_init[index],
+            ) {
                 sites.push(Site {
                     leaf,
                     local,
@@ -361,6 +431,7 @@ fn releases(
     body: &Body,
     paths: &MovePaths,
     left: &[ScopeId],
+    moved_out: &[bool],
     uninit_at: &BitSet,
     maybe_at: &BitSet,
     flags: &mut HashMap<MovePathId, usize>,
@@ -371,7 +442,9 @@ fn releases(
             if !body.locals[local.0].kind.needs_release() {
                 continue;
             }
-            for (path, condition) in released_paths(paths, local, uninit_at, maybe_at) {
+            for (path, condition) in
+                released_paths(paths, local, moved_out[local.0], uninit_at, maybe_at)
+            {
                 let Some((_, mode)) = mode_of(condition, path, flags) else {
                     continue;
                 };
@@ -442,6 +515,9 @@ pub fn analyze_cleanup(
             mode,
         });
     }
+    // Whether a leaf of each owner moves out in the body: the second case
+    // of the owner itself at a release point ([`released_paths`]).
+    let moved_out = owners_with_a_leaf_moved_out(body);
     // An assignment releases the old value of its target when the target
     // still holds one after the sites (the tables of the second pass). The
     // element type of an owner of pure memory has no release (rule D1): an
@@ -464,7 +540,13 @@ pub fn analyze_cleanup(
             continue;
         }
         let released = if target.is_plain_local() {
-            released_paths(paths, target.base, &uninit[index], &maybe_init[index])
+            released_paths(
+                paths,
+                target.base,
+                moved_out[target.base.0],
+                &uninit[index],
+                &maybe_init[index],
+            )
         } else {
             paths
                 .leaves(path)
@@ -509,6 +591,7 @@ pub fn analyze_cleanup(
             body,
             paths,
             &edge.left_scopes,
+            &moved_out,
             &uninit_at,
             &maybe_at,
             &mut flags,

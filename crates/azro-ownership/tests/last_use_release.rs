@@ -1137,6 +1137,128 @@ fn x6_owner_parameter_released_between_two_calls() -> Body {
     f.finish()
 }
 
+// ----- O2 (the review VERIFY-35): a handle owner whose leaves all moved out
+// on one arm of a branch -----
+
+/// O2, the body of the review: `let h = handle (2); let x = 0 (3); let y = 0
+/// (4); let c (5); if c (6) { x = move h.a (7); y = move h.b (8) }; g() that
+/// may fail (9); return (99)`. After the branch a leaf of `h` holds a value
+/// on one path alone, so each leaf is released under its flag; on the arm of
+/// the moves every flag is clear while the block of `h` still exists. The
+/// exits name `h` itself as well: its block exists on every path, and the
+/// release is unconditional. A handle owner has no last-use site, so nothing
+/// else releases the block on that arm.
+fn o2_handle_leaves_moved_on_one_arm() -> Body {
+    let mut f = Fixture::new("o2_handle_leaves_moved_on_one_arm");
+    let h = f.handle("h", 2);
+    let x = copied(&mut f, "x", 3);
+    let y = copied(&mut f, "y", 4);
+    let c = f.condition("c", 5);
+    f.builder.if_only(c, position(6), |b| {
+        b.move_(Place::local(x), Place::local(h).field(0, "a"), position(7));
+        b.move_(Place::local(y), Place::local(h).field(1, "b"), position(8));
+    });
+    f.builder.call("g", Vec::new(), true, position(9));
+    f.finish()
+}
+
+/// O2 with the owner initialized in the arm: `let h (2); let x = 0 (3); let y
+/// = 0 (4); let c (5); if c (6) { h = handle (7); x = move h.a (8); y = move
+/// h.b (9) }; g() that may fail (10); return (99)`. The block exists on the
+/// arm alone: the exits release it under the flag of `h` itself, which its
+/// initialization as a whole sets and the moves of its leaves do not clear.
+fn o2_handle_initialized_in_the_arm() -> Body {
+    let mut f = Fixture::new("o2_handle_initialized_in_the_arm");
+    let h = f.builder.handle_owner("h", position(2));
+    let x = copied(&mut f, "x", 3);
+    let y = copied(&mut f, "y", 4);
+    let c = f.condition("c", 5);
+    f.builder.if_only(c, position(6), |b| {
+        b.init(Place::local(h), position(7));
+        b.move_(Place::local(x), Place::local(h).field(0, "a"), position(8));
+        b.move_(Place::local(y), Place::local(h).field(1, "b"), position(9));
+    });
+    f.builder.call("g", Vec::new(), true, position(10));
+    f.finish()
+}
+
+/// O2 at an assignment: `let h = handle (2); let x = 0 (3); let y = 0 (4);
+/// let c (5); if c (6) { x = move h.a (7); y = move h.b (8) }; h = handle
+/// (9); return (99)`. The whole definition of line 9 releases the old block
+/// of `h`: by the owner itself too, since no leaf holds a value on every
+/// path.
+fn o2_handle_rebound_after_the_arm() -> Body {
+    let mut f = Fixture::new("o2_handle_rebound_after_the_arm");
+    let h = f.handle("h", 2);
+    let x = copied(&mut f, "x", 3);
+    let y = copied(&mut f, "y", 4);
+    let c = f.condition("c", 5);
+    f.builder.if_only(c, position(6), |b| {
+        b.move_(Place::local(x), Place::local(h).field(0, "a"), position(7));
+        b.move_(Place::local(y), Place::local(h).field(1, "b"), position(8));
+    });
+    f.builder.init(Place::local(h), position(9));
+    f.finish()
+}
+
+/// The control of O2 with an owner of pure memory: `own rec = alloc (2); let
+/// x = 0 (3); let y = 0 (4); let c (5); if c (6) { x = move rec.a (7); y =
+/// move rec.b (8) }; return (99)`. The owner is dead after its last use on
+/// the arm: a site releases its block there, and the exit releases it on the
+/// other path under the flags of its leaves.
+fn o2_pure_memory_owner() -> Body {
+    let mut f = Fixture::new("o2_pure_memory_owner");
+    let rec = f.owner("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    let y = copied(&mut f, "y", 4);
+    let c = f.condition("c", 5);
+    f.builder.if_only(c, position(6), |b| {
+        b.move_(
+            Place::local(x),
+            Place::local(rec).field(0, "a"),
+            position(7),
+        );
+        b.move_(
+            Place::local(y),
+            Place::local(rec).field(1, "b"),
+            position(8),
+        );
+    });
+    f.finish()
+}
+
+/// O2 with an owner of pure memory and a second branch: `own rec = alloc
+/// (2); let x = 0 (3); let y = 0 (4); let c (5); if c (6) { x = move rec.a
+/// (7); y = move rec.b (8) }; if c (10) { rec.a = g() (11) }; return (99)`.
+/// The second branch keeps `rec` live past its last move, so no site follows
+/// the arm; on the path through that arm and the empty other arm the exit
+/// found no leaf holding a value and released nothing. The owner itself is
+/// named at the exit, under the flag of `rec` that its initialization sets
+/// and the moves of its leaves do not clear.
+fn o2_pure_memory_two_branches() -> Body {
+    let mut f = Fixture::new("o2_pure_memory_two_branches");
+    let rec = f.owner("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    let y = copied(&mut f, "y", 4);
+    let c = f.condition("c", 5);
+    f.builder.if_only(c, position(6), |b| {
+        b.move_(
+            Place::local(x),
+            Place::local(rec).field(0, "a"),
+            position(7),
+        );
+        b.move_(
+            Place::local(y),
+            Place::local(rec).field(1, "b"),
+            position(8),
+        );
+    });
+    f.builder.if_only(c, position(10), |b| {
+        b.init(Place::local(rec).field(0, "a"), position(11));
+    });
+    f.finish()
+}
+
 /// Every fixture of this file, by name.
 fn fixtures() -> Vec<(&'static str, Body)> {
     vec![
@@ -1259,6 +1381,20 @@ fn fixtures() -> Vec<(&'static str, Body)> {
             "x6_owner_parameter_released_between_two_calls",
             x6_owner_parameter_released_between_two_calls(),
         ),
+        (
+            "o2_handle_leaves_moved_on_one_arm",
+            o2_handle_leaves_moved_on_one_arm(),
+        ),
+        (
+            "o2_handle_initialized_in_the_arm",
+            o2_handle_initialized_in_the_arm(),
+        ),
+        (
+            "o2_handle_rebound_after_the_arm",
+            o2_handle_rebound_after_the_arm(),
+        ),
+        ("o2_pure_memory_owner", o2_pure_memory_owner()),
+        ("o2_pure_memory_two_branches", o2_pure_memory_two_branches()),
     ]
 }
 
@@ -1986,6 +2122,11 @@ fn t_s1_19_a_call_that_may_fail_at_the_last_use() {
 // owner it refers to.
 #[path = "last_use_release/model.rs"]
 mod model;
+
+// The property of the decision (198) (AZ-0148): every action of a cleanup
+// clears the flag of its path at the position of that cleanup.
+#[path = "last_use_release/property.rs"]
+mod property;
 
 #[test]
 fn t_s1_11_every_path_releases_each_initialization_exactly_once() {
@@ -3057,5 +3198,183 @@ fn t_s1_25_the_ladder_releases_each_owner_once_on_every_error_edge() {
         model::paths(),
         BTreeSet::from(["r0EL0;".to_string(), "r0L0;".to_string()]),
         "released by the ladder when the first call fails, by the release before the second"
+    );
+}
+
+// O2 (the review VERIFY-35, AZ-0147): an owner whose leaves all moved out on
+// one arm of a branch is released by the owner itself at a release point
+// where no leaf holds a value on every path. The entry of the owner makes
+// the release unconditional when its block exists on every path, and runs
+// otherwise under the drop flag of the owner, which its initialization as a
+// whole sets and the moves of its leaves do not clear. The model walks each
+// path: no owner holds a value at an exit (`L0` on every path).
+#[test]
+fn t_o2_an_owner_whose_leaves_moved_out_on_one_arm_is_released_by_itself() {
+    // The body of the review, an owner of a handle: the block exists on every
+    // path, so the ladder and the return release it unconditionally. A handle
+    // owner has no site; before the rule the two exits named the leaves under
+    // their flags alone and the block leaked on the arm of the moves.
+    let body = o2_handle_leaves_moved_on_one_arm();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(sites(&analysis).is_empty());
+    assert_eq!(
+        exits(&analysis),
+        vec![
+            (
+                ExitKind::ErrorBlock,
+                9,
+                vec![flagged("h.a", 0), flagged("h.b", 1), always("h")]
+            ),
+            (
+                ExitKind::Return,
+                99,
+                vec![flagged("h.a", 0), flagged("h.b", 1), always("h")]
+            ),
+        ]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![
+            ("h.a".to_string(), vec![2], vec![7, 99]),
+            ("h.b".to_string(), vec![2], vec![8, 99])
+        ]
+    );
+    assert!(implicit(&analysis).is_empty());
+    model::check("o2_handle_leaves_moved_on_one_arm", &body, &analysis);
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from([
+            "a0u0u0r0EL0;".to_string(),
+            "a0u0u0r0L0;".to_string(),
+            "a0r0EL0;".to_string(),
+            "a0r0L0;".to_string(),
+        ]),
+        "the arm of the moves releases the block by the owner itself"
+    );
+
+    // The same body at an assignment: the whole definition releases the old
+    // block by the owner itself too.
+    let body = o2_handle_rebound_after_the_arm();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        implicit(&analysis),
+        vec![
+            ("h.a".to_string(), 9, ReleaseMode::IfFlag(0)),
+            ("h.b".to_string(), 9, ReleaseMode::IfFlag(1)),
+            ("h".to_string(), 9, ReleaseMode::Always)
+        ]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::Return, 99, vec![always("h.a"), always("h.b")])]
+    );
+    model::check("o2_handle_rebound_after_the_arm", &body, &analysis);
+    // The path through the empty arm reaches the assignment with the leaves
+    // held and the path through the moves without them; both release the old
+    // block there and merge into one state, which the walk meets once.
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from(["a0u0u0r0a0r0L0;".to_string()])
+    );
+
+    // The owner initialized in the arm: the block exists on one path alone
+    // and no leaf ever held a value on the other, so the owner itself was the
+    // only path named already (AZ-0147), under the flag of its initialization.
+    let body = o2_handle_initialized_in_the_arm();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        exits(&analysis),
+        vec![
+            (ExitKind::ErrorBlock, 10, vec![flagged("h", 0)]),
+            (ExitKind::Return, 99, vec![flagged("h", 0)])
+        ]
+    );
+    assert_eq!(flags(&analysis), vec![("h".to_string(), vec![7], vec![99])]);
+    model::check("o2_handle_initialized_in_the_arm", &body, &analysis);
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from([
+            "a0u0u0r0EL0;".to_string(),
+            "a0u0u0r0L0;".to_string(),
+            "EL0;".to_string(),
+            "L0;".to_string(),
+        ])
+    );
+
+    // The control with an owner of pure memory: the site of the arm releases
+    // the block there and the exit releases it on the other path; the owner
+    // itself is named at the exit under the flag the site clears.
+    let body = o2_pure_memory_owner();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("rec".to_string(), pt(1, 2), 8, ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(
+            ExitKind::Return,
+            99,
+            vec![flagged("rec.a", 0), flagged("rec.b", 1), flagged("rec", 2)]
+        )]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![
+            ("rec.a".to_string(), vec![2], vec![7, 8, 99]),
+            ("rec.b".to_string(), vec![2], vec![8, 8, 99]),
+            ("rec".to_string(), vec![2], vec![8, 99])
+        ]
+    );
+    model::check("o2_pure_memory_owner", &body, &analysis);
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from(["a0r0L0;".to_string(), "a0u0u0r0L0;".to_string()])
+    );
+
+    // An owner of pure memory and a second branch: the second branch keeps
+    // the owner live past its last move, so no site follows the arm; on the
+    // path through the arm and the empty other arm the exit released nothing
+    // before the rule. The owner itself releases the block there.
+    let body = o2_pure_memory_two_branches();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("rec.a".to_string(), pt(4, 1), 11, ReleaseMode::Always),
+            ("rec.b".to_string(), pt(4, 1), 11, ReleaseMode::IfFlag(0))
+        ]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(
+            ExitKind::Return,
+            99,
+            vec![flagged("rec.a", 1), flagged("rec.b", 0), flagged("rec", 2)]
+        )]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![
+            ("rec.b".to_string(), vec![2], vec![8, 11, 11, 99]),
+            ("rec.a".to_string(), vec![2, 11], vec![7, 11, 11, 99]),
+            ("rec".to_string(), vec![2], vec![11, 11, 99])
+        ]
+    );
+    model::check("o2_pure_memory_two_branches", &body, &analysis);
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from([
+            "a0r0L0;".to_string(),
+            "a0u0u0r0L0;".to_string(),
+            "a0u0u0u0r0L0;".to_string(),
+        ]),
+        "the path through the arm and the empty second arm (`a0u0u0r0L0;`) releases the block by \
+         the owner at the exit, with no site between"
     );
 }
