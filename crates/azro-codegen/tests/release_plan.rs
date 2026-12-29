@@ -1,0 +1,465 @@
+//! The plan of the releases of a `mem explicit` function, without LLVM
+//! (AZ-0145, slice 1; `src/release_plan.rs`): the tables the ownership
+//! analysis publishes, resolved to the points of the Typed IR, for the first
+//! program, for M1 and for the two programs of A6; the refusals of a plan
+//! that cannot be built; and the native entry from source, which refuses a
+//! program the analysis refuses before LLVM is needed.
+
+use std::collections::BTreeMap;
+
+use azro_codegen::{CodegenError, SourceError, compile_source, release_plan};
+use azro_ir::verify::verify_module;
+use azro_ir::{Label, ValueId};
+use azro_ownership::{Analysis, Cleanup, ExitKind, Position, ReleaseMode};
+use azro_verify_pipeline::{
+    ExplicitFunction, IrPoint, OwnerLocal, StatementPoint, TranslateError,
+    translate_module_with_ownership,
+};
+
+mod common;
+
+use common::source::options;
+
+/// The first program of the plan (its section 4.1).
+const PROBE: &str = "fn probe() mem explicit -> int:\n    own o = alloc int(21)\n    let r = &o\n    \
+                     let d = *o\n    let t = *r\n    return d + t\n\n? probe()\n";
+
+/// The fixture M1 of the design, in its source form for the slice.
+const M1: &str = "fn m1(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    let r = &a\n    \
+                  own o\n    if c != 0\n        o = alloc int(7)\n        r = &o\n    \
+                  let t = *r\n    return t\n\n? m1(0)\n? m1(1)\n";
+
+/// The two programs of A6.
+const ASSIGNMENT: &str = "fn reassign(c: int) mem explicit -> int:\n    own o = alloc int(1)\n    \
+                          if c != 0\n        o = alloc int(2)\n    let t = *o\n    return t\n\n\
+                          ? reassign(0)\n? reassign(1)\n";
+const ON_EXIT: &str = "fn early(c: int) mem explicit -> int:\n    own o = alloc int(1)\n    \
+                       if c != 0\n        return c\n    let t = *o\n    return t\n\n\
+                       ? early(0)\n? early(1)\n";
+
+fn translated(source: &str, name: &str) -> azro_verify_pipeline::TranslatedModule {
+    let module = azro_parser::parse(source).unwrap_or_else(|error| panic!("{name}: {error}"));
+    translate_module_with_ownership(&module, name, source)
+        .unwrap_or_else(|error| panic!("{name} does not translate: {error:?}"))
+}
+
+/// The plan of the explicit function `function` of `source`.
+fn plan_of(source: &str, tag: &str, function: &str) -> release_plan::ReleasePlan {
+    let translated = translated(source, tag);
+    let explicit = translated
+        .explicit_of(function)
+        .expect("the function is published");
+    let ir = translated
+        .module
+        .functions
+        .iter()
+        .find(|f| f.name.as_str() == function)
+        .expect("the function is in the module");
+    release_plan::plan(ir, explicit).unwrap_or_else(|error| panic!("{tag}: {error}"))
+}
+
+fn point(block: &str, index: usize) -> IrPoint {
+    IrPoint {
+        block: block.to_owned(),
+        index,
+    }
+}
+
+fn entry(owner: &str, mode: ReleaseMode) -> release_plan::ReleaseEntry {
+    release_plan::ReleaseEntry {
+        owner: owner.to_owned(),
+        element: azro_ir::Type::Int,
+        align: 8,
+        mode,
+    }
+}
+
+fn at(releases: &[release_plan::ReleasesAt], point: &IrPoint) -> Vec<release_plan::ReleaseEntry> {
+    releases
+        .iter()
+        .find(|at| &at.point == point)
+        .map(|at| at.entries.clone())
+        .unwrap_or_else(|| {
+            panic!(
+                "no release at {point:?} in {:?}",
+                releases
+                    .iter()
+                    .map(|at| format!("{:?}", at.point))
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+#[test]
+fn the_plan_of_probe_is_one_site_and_nothing_else() {
+    let plan = plan_of(PROBE, "probe", "probe");
+    // One owner, one value bound to it; no drop flag.
+    assert_eq!(plan.owners.len(), 1);
+    assert_eq!(plan.owners[0].name, "o");
+    assert_eq!(plan.owners[0].element, azro_ir::Type::Int);
+    assert_eq!(plan.owners[0].align, 8);
+    assert_eq!(plan.owners[0].values, vec![ValueId::from("o2")]);
+    assert!(plan.flags.is_empty());
+    // The site follows the read of `r`: before the `iadd` of the return.
+    assert_eq!(plan.sites.len(), 1);
+    assert_eq!(
+        at(&plan.sites, &point("entry", 5)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert!(plan.assignments.is_empty());
+    assert!(plan.exits.is_empty());
+    assert!(plan.sets.is_empty());
+    assert!(plan.clears.is_empty());
+    assert_eq!(plan.release_count, 1);
+    assert!(!plan.is_empty());
+}
+
+#[test]
+fn the_plan_of_m1_is_two_sites_at_one_point_under_one_flag() {
+    let plan = plan_of(M1, "m1", "m1");
+    assert_eq!(
+        plan.owners
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "o"]
+    );
+    // A2: the owner `o` has the one value of its allocation in the arm.
+    assert_eq!(plan.owners[1].values, vec![ValueId::from("o8")]);
+    assert_eq!(plan.flags.len(), 1);
+    assert_eq!(plan.flags[0].id, 0);
+    assert_eq!(plan.flags[0].owner, "o");
+    // Both sites lie before the terminator of the merge block: `a` always,
+    // `o` under flag 0.
+    let sites = at(&plan.sites, &point("b3", 1));
+    assert_eq!(
+        sites,
+        vec![
+            entry("a", ReleaseMode::Always),
+            entry("o", ReleaseMode::IfFlag(0)),
+        ]
+    );
+    assert_eq!(plan.sites.len(), 1);
+    // The flag is set after the allocation in the arm; the clear of the
+    // site is the clear of its release and is not repeated.
+    assert_eq!(plan.sets_at(&point("b1", 2)), &[0]);
+    assert_eq!(plan.sets.len(), 1);
+    assert!(plan.clears.is_empty(), "{:?}", plan.clears);
+    assert!(plan.assignments.is_empty());
+    assert!(plan.exits.is_empty());
+    assert_eq!(plan.release_count, 2);
+}
+
+#[test]
+fn the_plan_of_an_assignment_release_and_of_a_release_on_an_exit() {
+    // A6: `o = alloc int(2)` in the arm releases the first block of `o`
+    // before the allocation.
+    let plan = plan_of(ASSIGNMENT, "reassign", "reassign");
+    assert_eq!(
+        at(&plan.assignments, &point("b1", 0)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.assignments.len(), 1);
+    assert_eq!(
+        at(&plan.sites, &point("b3", 1)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert!(plan.exits.is_empty());
+    assert_eq!(plan.release_count, 2);
+    // A2: the three values bound to `o`: two allocations and the parameter
+    // of the block where they merge.
+    assert_eq!(plan.owners[0].values.len(), 3);
+
+    // A6: the `return c` of the arm releases `o` before it returns.
+    let plan = plan_of(ON_EXIT, "early", "early");
+    assert_eq!(
+        at(&plan.exits, &point("b1", 0)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.exits.len(), 1);
+    assert_eq!(
+        at(&plan.sites, &point("b3", 1)),
+        vec![entry("o", ReleaseMode::Always)]
+    );
+    assert!(plan.assignments.is_empty());
+    assert_eq!(plan.release_count, 2);
+}
+
+#[test]
+fn a_function_without_an_owner_is_not_published() {
+    let translated = translated(
+        "fn twice(x: int) -> int:\n    x + x\n\n? twice(2)\n",
+        "twice",
+    );
+    assert!(translated.explicit.is_empty());
+    let plan = release_plan::ReleasePlan::default();
+    assert!(plan.is_empty());
+    assert_eq!(plan.release_count, 0);
+}
+
+#[test]
+fn the_explicit_programs_translate_to_a_module_the_verifier_accepts() {
+    for (source, tag) in [
+        (PROBE, "probe"),
+        (M1, "m1"),
+        (ASSIGNMENT, "reassign"),
+        (ON_EXIT, "early"),
+    ] {
+        let translated = translated(source, tag);
+        let verified = verify_module(&translated.module);
+        assert!(verified.is_ok(), "{tag}: {verified:?}");
+        assert_eq!(translated.explicit.len(), 1);
+        // Without LLVM the module reaches the stub: the translation and the
+        // plan are decided before the backend is needed. With LLVM the module
+        // lowers to an object (`tests/explicit_native.rs` runs it).
+        let compiled = compile_source(source, tag, &options(tag));
+        if cfg!(feature = "llvm23-1") {
+            assert!(compiled.is_ok(), "{tag}: {:?}", compiled.err());
+        } else {
+            let error = compiled.expect_err("no LLVM");
+            assert!(
+                matches!(error, SourceError::Codegen(CodegenError::LlvmNotCompiledIn)),
+                "{tag}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_program_the_analysis_refuses_is_refused_before_llvm() {
+    let source = "fn f() mem explicit:\n    own o = alloc int(1)\n    release(o)\n    let t = *o\n";
+    let error = compile_source(source, "use_after_release", &options("use_after_release"))
+        .expect_err("the analysis refuses the function");
+    let SourceError::Ownership(refusal) = &error else {
+        panic!("an ownership refusal, got {error}");
+    };
+    assert_eq!(refusal.function, "f");
+    assert_eq!(refusal.diagnostics.len(), 1);
+    assert_eq!(refusal.diagnostics[0].kind.identifier(), "E-MEM-MOVED");
+    assert_eq!(refusal.diagnostics[0].position, Position::new(4, 14));
+    assert_eq!(
+        error.to_string(),
+        "4:14: f: E-MEM-MOVED use of moved value `o`"
+    );
+
+    // A construct outside the subset is a refusal of the translation.
+    let source = "fn f() mem explicit:\n    own o = alloc int(1)\n    while true\n        ? *o\n";
+    let error = compile_source(source, "loop", &options("loop")).expect_err("refused");
+    let SourceError::Translate(diagnostics) = &error else {
+        panic!("a refusal of the translation, got {error}");
+    };
+    assert!(diagnostics[0].message.contains("`while` loop"), "{error}");
+    assert!(error.to_string().contains("`while` loop"), "{error}");
+}
+
+/// A publication whose statements name a block the IR does not hold.
+fn publication(
+    name: &str,
+    analysis: Analysis,
+    statements: Vec<StatementPoint>,
+    owners: Vec<OwnerLocal>,
+) -> ExplicitFunction {
+    ExplicitFunction {
+        name: name.to_owned(),
+        analysis,
+        statements,
+        end: IrPoint {
+            block: "entry".to_owned(),
+            index: 0,
+        },
+        owners,
+    }
+}
+
+fn owner(name: &str) -> OwnerLocal {
+    OwnerLocal {
+        name: name.to_owned(),
+        element: azro_ir::Type::Int,
+        align: 8,
+        values: vec![],
+    }
+}
+
+fn statement(after: IrPoint) -> StatementPoint {
+    StatementPoint {
+        start: Position::new(2, 5),
+        end: Position::new(2, 30),
+        at: after.clone(),
+        after,
+    }
+}
+
+fn function_with_entry() -> azro_ir::Function {
+    azro_ir::Function {
+        name: azro_ir::FnName::from("f"),
+        params: Vec::new(),
+        result: azro_ir::Type::None,
+        loc: None,
+        slots: Vec::new(),
+        blocks: vec![azro_ir::Block {
+            label: Label::from("entry"),
+            params: Vec::new(),
+            instrs: Vec::new(),
+            term: azro_ir::Terminator::Ret {
+                value: None,
+                loc: azro_ir::SourceLoc::new(3, 1),
+            },
+        }],
+    }
+}
+
+/// An analysis with one site of `o` at the position `2:10`, in `mode`.
+fn site_analysis(mode: ReleaseMode) -> Analysis {
+    let mut analysis = Analysis::default();
+    analysis
+        .last_use_releases
+        .push(azro_ownership::LastUseRelease {
+            local: azro_ownership::LocalId(0),
+            place: "o".to_owned(),
+            point: azro_ownership::Point::new(azro_ownership::BlockId(0), 1),
+            position: Position::new(2, 10),
+            mode,
+        });
+    analysis
+}
+
+#[test]
+fn a_site_whose_point_the_ir_does_not_hold_is_an_error_of_the_compiler() {
+    let function = function_with_entry();
+    // The statement resolves to a block the IR does not hold.
+    let nowhere = publication(
+        "f",
+        site_analysis(ReleaseMode::Always),
+        vec![statement(point("nowhere", 0))],
+        vec![owner("o")],
+    );
+    let error = release_plan::plan(&function, &nowhere).expect_err("no such point");
+    assert_eq!(
+        error,
+        release_plan::PlanError::NoPoint {
+            function: "f".to_owned(),
+            position: "2:10".to_owned(),
+            point: "nowhere/0".to_owned(),
+        }
+    );
+    assert!(error.to_string().contains("nowhere/0"), "{error}");
+    // An index above the number of the instructions of the block.
+    let too_far = publication(
+        "f",
+        site_analysis(ReleaseMode::Always),
+        vec![statement(point("entry", 3))],
+        vec![owner("o")],
+    );
+    assert!(matches!(
+        release_plan::plan(&function, &too_far),
+        Err(release_plan::PlanError::NoPoint { .. })
+    ));
+    // The entry of the terminator of the block is a point of the IR.
+    let terminator = publication(
+        "f",
+        site_analysis(ReleaseMode::Always),
+        vec![statement(point("entry", 0))],
+        vec![owner("o")],
+    );
+    let plan = release_plan::plan(&function, &terminator).expect("the terminator entry");
+    assert_eq!(plan.sites.len(), 1);
+    assert_eq!(plan.sites[0].point, point("entry", 0));
+}
+
+/// An analysis with one cleanup of the owner `p` on a `Return` exit.
+fn exit_analysis() -> Analysis {
+    let mut analysis = Analysis::default();
+    analysis.cleanup.push(Cleanup {
+        exit: ExitKind::Return,
+        point: azro_ownership::Point::new(azro_ownership::BlockId(0), 0),
+        position: Position::new(3, 1),
+        actions: vec![azro_ownership::CleanupAction {
+            local: azro_ownership::LocalId(0),
+            place: "p".to_owned(),
+            mode: ReleaseMode::Always,
+        }],
+    });
+    analysis
+}
+
+#[test]
+fn an_analysis_that_names_a_local_the_function_does_not_declare_is_an_error() {
+    let function = function_with_entry();
+    let analysis = exit_analysis();
+    let no_owner = publication("f", exit_analysis(), Vec::new(), Vec::new());
+    let error = release_plan::plan(&function, &no_owner).expect_err("no such owner");
+    assert_eq!(
+        error,
+        release_plan::PlanError::NotAnOwner {
+            function: "f".to_owned(),
+            place: "p".to_owned(),
+        }
+    );
+    // The position of the exit lies inside no statement: the end of the
+    // function, the entry of the terminator, which the cleanup names.
+    let declared = publication("f", analysis, Vec::new(), vec![owner("p")]);
+    let plan = release_plan::plan(&function, &declared).expect("the owner is declared");
+    assert_eq!(plan.exits.len(), 1);
+    assert_eq!(plan.exits[0].point, point("entry", 0));
+    assert_eq!(plan.release_count, 1);
+}
+
+#[test]
+fn a_cleanup_of_an_exit_the_slice_does_not_lower_is_refused() {
+    let function = function_with_entry();
+    for (exit, kind) in [
+        (ExitKind::ScopeExit, "ScopeExit"),
+        (ExitKind::ErrorBlock, "ErrorBlock"),
+        (ExitKind::ReturnError, "ReturnError"),
+    ] {
+        let mut analysis = Analysis::default();
+        analysis.cleanup.push(Cleanup {
+            exit,
+            point: azro_ownership::Point::new(azro_ownership::BlockId(0), 0),
+            position: Position::new(3, 1),
+            actions: vec![azro_ownership::CleanupAction {
+                local: azro_ownership::LocalId(0),
+                place: "o".to_owned(),
+                mode: ReleaseMode::Always,
+            }],
+        });
+        let publication = publication("f", analysis, Vec::new(), vec![owner("o")]);
+        let error = release_plan::plan(&function, &publication).expect_err("not lowered");
+        assert!(
+            matches!(&error, release_plan::PlanError::ExitNotLowered { exit, .. } if exit.contains(kind)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_release_under_a_flag_the_analysis_did_not_publish_is_named() {
+    let function = function_with_entry();
+    let analysis = site_analysis(ReleaseMode::IfFlag(3));
+    // The flag 3 is not published: the plan still names the release under
+    // it, and the lowering refuses it when it finds no slot for the flag
+    // (`lower.rs`, rule 10 of section 3.6).
+    let publication = publication(
+        "f",
+        analysis,
+        vec![statement(point("entry", 0))],
+        vec![owner("o")],
+    );
+    let plan = release_plan::plan(&function, &publication).expect("the plan is built");
+    assert_eq!(plan.flags.len(), 0);
+    assert_eq!(plan.sites[0].entries[0].mode, ReleaseMode::IfFlag(3));
+}
+
+#[test]
+fn the_module_body_and_the_ordinary_functions_are_never_published() {
+    let translated = translated(M1, "m1");
+    let names: BTreeMap<&str, &ExplicitFunction> = translated
+        .explicit
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    assert_eq!(names.len(), 1);
+    assert!(names.contains_key("m1"));
+    assert!(!names.contains_key("module"));
+    let _ = TranslateError::Outside(Vec::new());
+}

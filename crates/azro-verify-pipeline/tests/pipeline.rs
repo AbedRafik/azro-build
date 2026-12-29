@@ -763,3 +763,664 @@ fn a_parameter_without_annotation_enters_the_fragment() {
         assert!(!report.artifact_permitted, "{source}");
     }
 }
+
+// ----- the explicit memory domain (AZ-0145, slice 1) -----
+
+use azro_ir::printer::print_function;
+use azro_ownership::{ExitKind, ReleaseMode};
+use azro_verify_pipeline::{
+    ExplicitFunction, StatementPoint, TranslateError, translate_module,
+    translate_module_with_ownership,
+};
+
+/// The first program of the plan (its section 4.1).
+const PROBE: &str = "fn probe() mem explicit -> int:\n    own o = alloc int(21)\n    let r = &o\n    \
+                     let d = *o\n    let t = *r\n    return d + t\n\n? probe()\n";
+
+/// The fixture M1 of the design, in its source form for the slice (the
+/// reference parameter of the fixture itself waits for a later slice).
+const M1: &str = "fn m1(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    let r = &a\n    \
+                  own o\n    if c != 0\n        o = alloc int(7)\n        r = &o\n    \
+                  let t = *r\n    return t\n\n? m1(0)\n? m1(1)\n";
+
+/// The two programs of A6: one with an assignment release, one with a
+/// release on an exit.
+const ASSIGNMENT: &str = "fn reassign(c: int) mem explicit -> int:\n    own o = alloc int(1)\n    \
+                          if c != 0\n        o = alloc int(2)\n    let t = *o\n    return t\n\n\
+                          ? reassign(0)\n? reassign(1)\n";
+const ON_EXIT: &str = "fn early(c: int) mem explicit -> int:\n    own o = alloc int(1)\n    \
+                       if c != 0\n        return c\n    let t = *o\n    return t\n\n\
+                       ? early(0)\n? early(1)\n";
+
+fn translate_ok(source: &str, name: &str) -> azro_verify_pipeline::TranslatedModule {
+    let module = azro_parser::parse(source).unwrap_or_else(|error| panic!("{name}: {error}"));
+    translate_module_with_ownership(&module, name, source)
+        .unwrap_or_else(|error| panic!("{name} does not translate: {error:?}"))
+}
+
+/// The publication of `name`, borrowed from the module it was translated to.
+fn published<'a>(
+    translated: &'a azro_verify_pipeline::TranslatedModule,
+    name: &str,
+) -> &'a ExplicitFunction {
+    translated
+        .explicit_of(name)
+        .unwrap_or_else(|| panic!("{name} is not published"))
+}
+
+/// The sites of the analysis as `(place, position, mode)`.
+fn sites(explicit: &ExplicitFunction) -> Vec<(String, String, ReleaseMode)> {
+    explicit
+        .analysis
+        .last_use_releases
+        .iter()
+        .map(|site| (site.place.clone(), site.position.to_string(), site.mode))
+        .collect()
+}
+
+/// One cleanup of an exit: its kind, its position and its releases.
+type ExitRow = (ExitKind, String, Vec<(String, ReleaseMode)>);
+
+fn exits(explicit: &ExplicitFunction) -> Vec<ExitRow> {
+    explicit
+        .analysis
+        .cleanup
+        .iter()
+        .map(|cleanup| {
+            (
+                cleanup.exit,
+                cleanup.position.to_string(),
+                cleanup
+                    .actions
+                    .iter()
+                    .map(|action| (action.place.clone(), action.mode))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The statement of the publication that holds `line:column`, and its
+/// `after` point.
+fn statement_after(explicit: &ExplicitFunction, line: usize, column: usize) -> StatementPoint {
+    let position = azro_ownership::Position::new(line, column);
+    explicit
+        .statements
+        .iter()
+        .filter(|statement| statement.contains(position))
+        .min_by_key(|statement| (statement.end, std::cmp::Reverse(statement.start)))
+        .cloned()
+        .unwrap_or_else(|| panic!("no statement holds {line}:{column}"))
+}
+
+/// The refusals of the translation, as `(function, line, column, message)`.
+fn refusals(source: &str, name: &str) -> Vec<(String, u32, u32, String)> {
+    let module = azro_parser::parse(source).unwrap_or_else(|error| panic!("{name}: {error}"));
+    match translate_module_with_ownership(&module, name, source) {
+        Ok(_) => panic!("{name} translates"),
+        Err(TranslateError::Outside(diagnostics)) => diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.function.clone(),
+                    diagnostic.line,
+                    diagnostic.column,
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect(),
+        Err(TranslateError::Ownership(refusal)) => {
+            panic!("{name}: an ownership refusal: {:?}", refusal.describe())
+        }
+    }
+}
+
+/// The translation is refused and its first diagnostic names `construct` at
+/// `line:column`.
+fn refused_at(source: &str, name: &str, construct: &str, line: u32, column: u32) {
+    let diagnostics = refusals(source, name);
+    let first = &diagnostics[0];
+    assert!(
+        first.3.contains(construct) && first.1 == line && first.2 == column,
+        "{name}: {:?} does not name {construct:?} at {line}:{column}",
+        diagnostics
+    );
+}
+
+#[test]
+fn probe_translates_with_one_site_after_the_statement_that_reads_the_reference() {
+    let translated = translate_ok(PROBE, "probe");
+    let probe = translated
+        .module
+        .functions
+        .iter()
+        .find(|f| f.name.as_str() == "probe")
+        .expect("probe");
+    let text = print_function(probe);
+    for form in [
+        "%o2 = mem.block.alloc %k1, align 8 -> own<int, 8>",
+        "%r3 = mem.block.borrow %o2 -> ref<int>",
+        "%t4 = mem.block.read %o2 -> int",
+        "%t5 = mem.block.read %r3 -> int",
+    ] {
+        assert!(text.contains(form), "{form:?} is not in\n{text}");
+    }
+    assert!(!text.contains("mem.block.release"), "{text}");
+    let explicit = translated.explicit_of("probe").expect("published");
+    assert!(
+        explicit.analysis.is_accepted(),
+        "{}",
+        explicit.analysis.render("probe")
+    );
+    assert_eq!(explicit.analysis.diagnostics, Vec::new());
+    // One site: `o`, after the statement that reads `r`, unconditional; the
+    // exit releases nothing; no drop flag.
+    assert_eq!(
+        sites(explicit),
+        vec![("o".to_owned(), "5:14".to_owned(), ReleaseMode::Always)]
+    );
+    assert_eq!(exits(explicit), Vec::new());
+    assert!(explicit.analysis.drop_flags.is_empty());
+    assert!(explicit.analysis.implicit_releases.is_empty());
+    // A1: the position of the site is the column of the name `r` in
+    // `let t = *r` (the facts carry the position of the token), and the
+    // containment resolves it to the `after` point of that statement: the
+    // entry block, before its fifth instruction, the `iadd` of the return.
+    assert_eq!(
+        statement_after(explicit, 5, 14).start,
+        azro_ownership::Position::new(5, 5)
+    );
+    let after = statement_after(explicit, 5, 14).after;
+    assert_eq!((after.block.as_str(), after.index), ("entry", 5));
+    assert_eq!(
+        probe.blocks[0].instrs[4].op,
+        azro_ir::Op::MemBlockRead {
+            pointer: azro_ir::ValueId::from("r3")
+        }
+    );
+    assert_eq!(
+        probe.blocks[0].instrs[5].op,
+        azro_ir::Op::Binary {
+            op: azro_ir::BinaryOp::IAdd,
+            lhs: azro_ir::ValueId::from("t4"),
+            rhs: azro_ir::ValueId::from("t5")
+        }
+    );
+    // A2: one owner local, one value bound to it.
+    assert_eq!(explicit.owners.len(), 1);
+    assert_eq!(explicit.owners[0].name, "o");
+    assert_eq!(
+        explicit.owners[0].values,
+        vec![azro_ir::ValueId::from("o2")]
+    );
+    // The module body calls the function as any other.
+    assert!(translated.explicit_of("module").is_none());
+}
+
+#[test]
+fn m1_translates_with_two_sites_at_one_point_and_one_drop_flag() {
+    let translated = translate_ok(M1, "m1");
+    let m1 = translated
+        .module
+        .functions
+        .iter()
+        .find(|f| f.name.as_str() == "m1")
+        .expect("m1");
+    let text = print_function(m1);
+    // A2: the local `o`, initialized in one arm only, is neither refused nor
+    // merged; the reference `r` merges through a block parameter of `ref<int>`.
+    assert!(text.contains("b3(%r.10: ref<int>):"), "{text}");
+    assert!(
+        !text.contains(": own<int, 8>)"),
+        "no block parameter of an owner: {text}"
+    );
+    assert!(
+        text.contains("%o8 = mem.block.alloc %k7, align 8 -> own<int, 8>"),
+        "{text}"
+    );
+    let explicit = translated.explicit_of("m1").expect("published");
+    assert!(
+        explicit.analysis.is_accepted(),
+        "{}",
+        explicit.analysis.render("m1")
+    );
+    // `a` keeps a site `Always` at the same point as `o`, which is released
+    // under flag 0: a reference local reassigned to another owner keeps the
+    // first owner live as long as it is live.
+    assert_eq!(
+        sites(explicit),
+        vec![
+            ("a".to_owned(), "8:14".to_owned(), ReleaseMode::Always),
+            ("o".to_owned(), "8:14".to_owned(), ReleaseMode::IfFlag(0)),
+        ]
+    );
+    assert_eq!(exits(explicit), Vec::new());
+    let flags = &explicit.analysis.drop_flags;
+    assert_eq!(flags.len(), 1);
+    assert_eq!(flags[0].id, 0);
+    assert_eq!(flags[0].place, "o");
+    assert_eq!(flags[0].set_at, vec![azro_ownership::Position::new(6, 9)]);
+    assert_eq!(
+        flags[0].clear_at,
+        vec![azro_ownership::Position::new(8, 14)]
+    );
+    // The flag is set after the allocation of `o` in the arm (`b1`, before
+    // its third instruction) and the sites lie before the read of `r` in the
+    // merge block (`b3`, before its first instruction).
+    let set = statement_after(explicit, 6, 9).after;
+    assert_eq!((set.block.as_str(), set.index), ("b1", 2));
+    // The sites lie after the read of `r`, before the terminator of the
+    // merge block.
+    let site = statement_after(explicit, 8, 14).after;
+    assert_eq!((site.block.as_str(), site.index), ("b3", 1));
+    assert_eq!(explicit.owners.len(), 2);
+    assert_eq!(explicit.owners[0].name, "a");
+    assert_eq!(explicit.owners[1].name, "o");
+    assert_eq!(
+        explicit.owners[1].values,
+        vec![azro_ir::ValueId::from("o8")]
+    );
+}
+
+#[test]
+fn the_two_programs_of_a6_have_an_assignment_release_and_a_release_on_an_exit() {
+    let translated = translate_ok(ASSIGNMENT, "reassign");
+    let assignment = published(&translated, "reassign");
+    assert!(
+        assignment.analysis.is_accepted(),
+        "{}",
+        assignment.analysis.render("reassign")
+    );
+    assert_eq!(
+        sites(assignment),
+        vec![("o".to_owned(), "5:14".to_owned(), ReleaseMode::Always)]
+    );
+    // The assignment `o = alloc int(2)` releases the block of the first
+    // allocation, which `o` holds on every path that reaches it.
+    let implicit = &assignment.analysis.implicit_releases;
+    assert_eq!(implicit.len(), 1);
+    assert_eq!(implicit[0].place, "o");
+    assert_eq!(implicit[0].position, azro_ownership::Position::new(4, 9));
+    assert_eq!(implicit[0].mode, ReleaseMode::Always);
+    // A2: the local bound in both arms merges through a block parameter,
+    // which is a value bound to the owner.
+    assert_eq!(assignment.owners[0].values.len(), 3);
+    assert!(assignment.analysis.drop_flags.is_empty());
+
+    let translated = translate_ok(ON_EXIT, "early");
+    let on_exit = published(&translated, "early");
+    assert!(
+        on_exit.analysis.is_accepted(),
+        "{}",
+        on_exit.analysis.render("early")
+    );
+    assert_eq!(
+        sites(on_exit),
+        vec![("o".to_owned(), "5:14".to_owned(), ReleaseMode::Always)]
+    );
+    // The `return c` of the arm releases `o` before it returns: the exit is
+    // at the `after` point of the `return`, the entry of the terminator of
+    // the block of the arm.
+    assert_eq!(
+        exits(on_exit),
+        vec![(
+            ExitKind::Return,
+            "4:9".to_owned(),
+            vec![("o".to_owned(), ReleaseMode::Always)]
+        )]
+    );
+    let exit = statement_after(on_exit, 4, 9).after;
+    assert_eq!((exit.block.as_str(), exit.index), ("b1", 0));
+}
+
+#[test]
+fn a_mem_explicit_block_is_refused_by_its_span() {
+    let source =
+        "let x = 1\nmem explicit:\n    let buffer = allocate(1024)\n    x = read(buffer)\n? x\n";
+    let module = azro_parser::parse(source).expect("parses");
+    let block = module.mem_explicit_blocks[0].span;
+    let error = translate_module(&module, "block", source).expect_err("the block is refused");
+    // The block comes first; the statements it holds in the module body are
+    // refused too, by the rules of the body.
+    assert!(!error.is_empty());
+    assert_eq!(error[0].function, "module");
+    assert!(
+        error[0].message.contains("`mem explicit` block"),
+        "{}",
+        error[0].message
+    );
+    assert_eq!(error[0].span, block);
+    assert_eq!((error[0].line, error[0].column), (2, 1));
+    // Nothing is produced for the file, and the same refusal goes through
+    // the publication.
+    assert!(matches!(
+        translate_module_with_ownership(&module, "block", source),
+        Err(TranslateError::Outside(_))
+    ));
+}
+
+#[test]
+fn an_explicit_form_outside_a_mem_explicit_function_is_e_mem_exit() {
+    for (source, construct) in [
+        ("fn f():\n    own o = alloc int(1)\n", "an owner"),
+        ("fn f():\n    own o\n", "an owner declared"),
+        ("fn f():\n    let r = &o\n", "a borrow"),
+        ("fn f():\n    let d = *o\n", "a read"),
+        ("fn f(o):\n    o = alloc int(1)\n", "an allocation"),
+        ("own o = alloc int(1)\n? 1\n", "an owner"),
+        ("let r = &o\n? 1\n", "a borrow"),
+        ("? *o\n", "a read"),
+    ] {
+        let diagnostics = refusals(source, "exit");
+        assert!(!diagnostics.is_empty(), "{source:?}");
+        for diagnostic in &diagnostics {
+            assert!(
+                diagnostic.3.contains("E-MEM-EXIT"),
+                "{source:?}: {:?}",
+                diagnostic.3
+            );
+            assert!(
+                diagnostic.3.contains(construct),
+                "{source:?}: {:?}",
+                diagnostic.3
+            );
+            assert!(
+                diagnostic.1 >= 1 && diagnostic.2 >= 1,
+                "{source:?}: no position"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_owner_or_a_reference_crosses_no_function_boundary() {
+    refused_at(
+        "fn f(o: own[int]) mem explicit -> int:\n    let t = *o\n    return t\n",
+        "parameter",
+        "an owner `own<T, A>` of the explicit memory domain",
+        1,
+        1,
+    );
+    refused_at(
+        "fn f(r: ref[int]) mem explicit -> int:\n    let t = *r\n    return t\n",
+        "ref_parameter",
+        "a reference `ref<T>` of the explicit memory domain",
+        1,
+        1,
+    );
+    refused_at(
+        "fn f() mem explicit -> own[int]:\n    own o = alloc int(1)\n    return o\n",
+        "result",
+        "a return type other than `int`",
+        1,
+        1,
+    );
+    // A returned owner, a reference as an argument, and a printed owner.
+    refused_at(
+        "fn g(x: int):\n    ? x\nfn f() mem explicit -> int:\n    own o = alloc int(1)\n    return o\n",
+        "returned",
+        "an owner `own<int, 8>`",
+        5,
+        12,
+    );
+    refused_at(
+        "fn g(x):\n    ? x\nfn f() mem explicit:\n    own o = alloc int(1)\n    g(o)\n    ? 1\n",
+        "argument",
+        "as an argument of the call of `g`",
+        5,
+        7,
+    );
+    refused_at(
+        "fn f() mem explicit:\n    own o = alloc int(1)\n    ? o\n",
+        "printed",
+        "printed",
+        3,
+        7,
+    );
+}
+
+#[test]
+fn a_program_the_analysis_refuses_does_not_compile_a3() {
+    // A use after `release(v)`: the analysis refuses it (E-MEM-MOVED), and
+    // the refusal carries the position of the use and of the release.
+    let source = "fn f() mem explicit:\n    own o = alloc int(1)\n    release(o)\n    let t = *o\n";
+    let module = azro_parser::parse(source).expect("parses");
+    let error = translate_module_with_ownership(&module, "use_after_release", source)
+        .expect_err("the analysis refuses the function");
+    let TranslateError::Ownership(refusal) = &error else {
+        panic!("an ownership refusal, got {error:?}");
+    };
+    assert_eq!(refusal.function, "f");
+    assert_eq!(refusal.diagnostics.len(), 1);
+    assert_eq!(refusal.diagnostics[0].kind.identifier(), "E-MEM-MOVED");
+    assert_eq!(
+        refusal.diagnostics[0].position,
+        azro_ownership::Position::new(4, 14)
+    );
+    assert_eq!(
+        refusal.diagnostics[0].labels[0].position,
+        azro_ownership::Position::new(3, 5)
+    );
+    let rendered = refusal.render("file.az");
+    assert!(
+        rendered.starts_with("error E-MEM-MOVED at file.az:4:14: use of moved value `o`"),
+        "{rendered}"
+    );
+    // Through `translate_module` the refusal is a diagnostic of the
+    // translation at the same position; nothing is translated.
+    let diagnostics = translate_module(&module, "use_after_release", source).expect_err("refused");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!((diagnostics[0].line, diagnostics[0].column), (4, 14));
+    assert!(
+        diagnostics[0].message.contains("use of moved value `o`"),
+        "{}",
+        diagnostics[0].message
+    );
+    // A use of the released owner in a print is refused as well.
+    let twice = "fn f() mem explicit:\n    own o = alloc int(1)\n    release(o)\n    ? *o\n";
+    let module = azro_parser::parse(twice).expect("parses");
+    let error = translate_module_with_ownership(&module, "twice", twice).expect_err("refused");
+    let TranslateError::Ownership(refusal) = error else {
+        panic!("an ownership refusal, got {error:?}");
+    };
+    assert_eq!(refusal.diagnostics.len(), 1);
+    assert_eq!(
+        refusal.diagnostics[0].position,
+        azro_ownership::Position::new(4, 8)
+    );
+    assert_eq!(
+        refusal.describe(),
+        vec!["f 4:8: use of moved value `o`".to_owned()]
+    );
+    assert_eq!(diagnostics[0].position(), "4:14");
+}
+
+#[test]
+fn a_read_of_an_owner_not_initialized_on_every_path_is_refused_with_a_position() {
+    refused_at(
+        "fn f(c: int) mem explicit -> int:\n    own o\n    if c != 0\n        o = alloc int(7)\n    \
+         let t = *o\n    return t\n",
+        "uninitialized",
+        "a use of the owner `o`, which is not initialized on every path that reaches it",
+        5,
+        14,
+    );
+    refused_at(
+        "fn f() mem explicit -> int:\n    own o\n    let t = *o\n    return t\n",
+        "never_initialized",
+        "which is not initialized on every path",
+        3,
+        14,
+    );
+    // Initialized in both arms: the read is admitted.
+    let both = "fn f(c: int) mem explicit -> int:\n    own o\n    if c != 0\n        o = alloc int(7)\n    \
+                else\n        o = alloc int(8)\n    let t = *o\n    return t\n\n? f(0)\n? f(1)\n";
+    let translated = translate_ok(both, "both");
+    let explicit = translated.explicit_of("f").expect("published");
+    assert!(
+        explicit.analysis.is_accepted(),
+        "{}",
+        explicit.analysis.render("both")
+    );
+    assert_eq!(explicit.owners[0].values.len(), 3);
+}
+
+#[test]
+fn a_move_between_owners_is_refused_by_name_a4() {
+    refused_at(
+        "fn f(c: int) mem explicit:\n    own a = alloc int(1)\n    own b\n    if c != 0\n        b = a\n",
+        "move",
+        "a move between owners is refused",
+        5,
+        9,
+    );
+    refused_at(
+        "fn f() mem explicit:\n    own a = alloc int(1)\n    let b = a\n",
+        "copy",
+        "an owner is moved between owners by no form of this slice",
+        3,
+        13,
+    );
+}
+
+#[test]
+fn two_layouts_into_one_owner_are_refused_a5() {
+    refused_at(
+        "fn f() mem explicit:\n    own o = alloc int(1)\n    o = alloc float(2.0)\n",
+        "layouts",
+        "one layout per owner",
+        3,
+        5,
+    );
+    refused_at(
+        "fn f() mem explicit:\n    own o: int\n    o = alloc float(2.0)\n",
+        "annotated",
+        "which holds `int`",
+        3,
+        5,
+    );
+}
+
+#[test]
+fn the_constructs_the_slice_does_not_cover_are_refused_by_name() {
+    for (source, construct, line, column) in [
+        // A loop: the ownership facts of a loop wait for a later slice.
+        (
+            "fn f() mem explicit:\n    own o = alloc int(1)\n    while true\n        ? *o\n",
+            "a `while` loop, which the first slice refuses inside a `mem explicit` function",
+            3,
+            5,
+        ),
+        (
+            "fn f() mem explicit:\n    own o = alloc int(1)\n    until false\n        ? *o\n",
+            "an `until` loop",
+            3,
+            5,
+        ),
+        (
+            "fn f() mem explicit:\n    own o = alloc int(1)\n    repeat 3\n        ? *o\n",
+            "a `repeat` loop",
+            3,
+            5,
+        ),
+        // A written alignment waits for its slice.
+        (
+            "fn f() mem explicit:\n    own o = alloc int(1) align 16\n",
+            "`align 16`",
+            2,
+            5,
+        ),
+        // The element types of the first slice.
+        (
+            "fn f() mem explicit:\n    own o = alloc str(\"a\")\n",
+            "an explicit block of `str`",
+            2,
+            5,
+        ),
+        (
+            "fn f() mem explicit:\n    own o = alloc int(\"a\")\n",
+            "which is a `str`",
+            2,
+            5,
+        ),
+        // An allocation outside an owner; a borrow of something else.
+        (
+            "fn f() mem explicit:\n    let x = alloc int(1)\n",
+            "`alloc T(v)` outside the initialization of an owner",
+            2,
+            13,
+        ),
+        (
+            "fn f() mem explicit:\n    own o = alloc int(1)\n    x = alloc int(2)\n",
+            "which is not an owner declared with `own`",
+            3,
+            5,
+        ),
+        (
+            "fn f() mem explicit:\n    let o = 1\n    let r = &o\n",
+            "is not an owner declared with `own`",
+            3,
+            14,
+        ),
+        (
+            "fn f() mem explicit:\n    own o = alloc int(1)\n    let r = 5\n    r = &o\n",
+            "which holds a value that is not a reference",
+            4,
+            5,
+        ),
+        (
+            "fn f() mem explicit:\n    own o = alloc int(1)\n    let r = &o\n    r = 5\n",
+            "a value that is not a reference assigned to `r`",
+            4,
+            5,
+        ),
+        (
+            "fn f() mem explicit:\n    let o = 1\n    let t = *o\n",
+            "is neither an owner nor a reference",
+            3,
+            14,
+        ),
+        // The release.
+        (
+            "fn f() mem explicit:\n    own o = alloc int(1)\n    let x = release(o)\n",
+            "the value of `release(...)`",
+            3,
+            13,
+        ),
+        (
+            "fn f() mem explicit:\n    let o = 1\n    release(o)\n    ? 1\n",
+            "is not an owner declared with `own`",
+            3,
+            13,
+        ),
+        // The owner is declared once.
+        (
+            "fn f() mem explicit:\n    own o = alloc int(1)\n    own o\n",
+            "which is declared already",
+            3,
+            5,
+        ),
+        // A local read inside the arm that declares it: a local defined in
+        // one arm only is refused as before (the scope-exit releases of an
+        // owner declared in an arm are the slice 2).
+        (
+            "fn f(c: int) mem explicit -> int:\n    if c != 0\n        own o = alloc int(1)\n        \
+             let t = *o\n    return c\n",
+            "defined in one arm of an `if` only",
+            2,
+            5,
+        ),
+    ] {
+        refused_at(source, "constructs", construct, line, column);
+    }
+}
+
+#[test]
+fn an_ordinary_file_publishes_no_explicit_function() {
+    let translated = translate_ok(
+        "fn twice(x: int) -> int:\n    x + x\n\n? twice(2)\n",
+        "twice",
+    );
+    assert!(translated.explicit.is_empty());
+    assert_eq!(translated.module.functions.len(), 2);
+}

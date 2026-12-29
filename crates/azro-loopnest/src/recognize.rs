@@ -708,6 +708,12 @@ impl<'a> Recognizer<'a> {
             | Op::DynBinop { .. }
             | Op::DynUnop { .. } => Err(at!(Dynamic)),
             Op::ConstBool(_) | Op::ConstStr(_) | Op::ConstNone => Err(at!(Unsupported)),
+            // The explicit domain (AZ-0145, `EXPLICIT_DOMAIN_WIRING_PLAN.md`): a function
+            // that holds one of its forms is refused, as every construct outside the subset.
+            Op::MemBlockAlloc { .. }
+            | Op::MemBlockBorrow { .. }
+            | Op::MemBlockRead { .. }
+            | Op::MemBlockRelease { .. } => Err(at!(Unsupported)),
         }
     }
 

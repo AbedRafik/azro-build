@@ -472,8 +472,15 @@ pub fn drive(
             _ => {}
         }
     };
-    let compiled = match compile_slice_observed(accepted.module(), &compile_options, &mut observer)
-    {
+    // The driver lowers a module of the fixtures, which holds no `mem
+    // explicit` function: a form of the explicit domain is refused by the
+    // lowering (AZ-0145), which never releases an owner without a plan.
+    let compiled = match compile_slice_observed(
+        accepted.module(),
+        &Default::default(),
+        &compile_options,
+        &mut observer,
+    ) {
         Ok(compiled) => compiled,
         Err(error) => {
             let failed = match &error {

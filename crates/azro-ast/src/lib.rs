@@ -327,7 +327,9 @@ fn collect_functions<'a>(stmts: &'a [Stmt], functions: &mut Vec<ScopedFn<'a>>) {
             | StmtKind::Raise(_)
             | StmtKind::Import { .. }
             | StmtKind::FromImport { .. }
-            | StmtKind::Export { .. } => {}
+            | StmtKind::Export { .. }
+            | StmtKind::OwnAlloc { .. }
+            | StmtKind::OwnDecl { .. } => {}
         }
     }
 }
@@ -407,7 +409,9 @@ fn erase_contracts(stmts: &mut [Stmt]) {
             | StmtKind::Raise(_)
             | StmtKind::Import { .. }
             | StmtKind::FromImport { .. }
-            | StmtKind::Export { .. } => {}
+            | StmtKind::Export { .. }
+            | StmtKind::OwnAlloc { .. }
+            | StmtKind::OwnDecl { .. } => {}
         }
     }
 }
@@ -493,6 +497,22 @@ pub enum StmtKind {
     /// from the module. Imported modules only see exported bindings.
     Export {
         name: String,
+    },
+    /// `own name = alloc T(value) [align A]`: an owner of the explicit memory
+    /// domain (decision D-01, AZ-0145) declared and initialized with a block
+    /// of one `T`. `align A` is parsed and refused by the native entry until
+    /// its slice.
+    OwnAlloc {
+        name: String,
+        ty: TypeExpr,
+        value: Expr,
+        align: Option<u32>,
+    },
+    /// `own name [: T]`: an owner declared and not initialized; its first
+    /// allocation (`name = alloc T(value)`) fixes its element type.
+    OwnDecl {
+        name: String,
+        ty: Option<TypeExpr>,
     },
 }
 
@@ -644,6 +664,23 @@ pub enum ExprKind {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    /// `alloc T(value) [align A]`: the allocation of the explicit domain, the
+    /// initializer of an owner (`own v = alloc T(v)` or `v = alloc T(v)` for
+    /// an owner declared alone). Outside the initialization of an owner the
+    /// native entry refuses it by name.
+    Alloc {
+        ty: TypeExpr,
+        value: Box<Expr>,
+        align: Option<u32>,
+    },
+    /// `&place`: the shared borrow of a place (rule 3 of the proposal). An
+    /// exclusive borrow `&mut` waits for a later slice and is a parse error.
+    Borrow {
+        place: Box<Expr>,
+    },
+    /// `*place`: a read through an owner or a reference of the explicit
+    /// domain. `*` is otherwise a binary operator only.
+    Deref(Box<Expr>),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum InterpPart {
@@ -771,6 +808,7 @@ fn stmt_async(s: &Stmt) -> bool {
                     .map(|b| b.iter().any(stmt_async))
                     .unwrap_or(false)
         }
+        StmtKind::OwnAlloc { value, .. } => expr_async(value),
         _ => false,
     }
 }
@@ -816,6 +854,8 @@ fn expr_async(e: &Expr) -> bool {
             extra_args,
         } => expr_async(input) || expr_async(callee) || extra_args.iter().any(expr_async),
         ExprKind::NullCoalesce { left, right } => expr_async(left) || expr_async(right),
+        ExprKind::Alloc { value, .. } => expr_async(value),
+        ExprKind::Borrow { place } | ExprKind::Deref(place) => expr_async(place),
         _ => false,
     }
 }

@@ -3,7 +3,8 @@
 //! positions, and the names `mem` and `explicit` stay names elsewhere.
 
 use azro_ast::{
-    AssignTarget, ExprKind, FnDef, MemExplicitBlock, Module, Span, Spanned, StmtKind, TypeExpr,
+    AssignTarget, BinOp, ExprKind, FnDef, MemExplicitBlock, Module, Span, Spanned, StmtKind,
+    TypeExpr, UnaryOp,
 };
 use azro_parser::parse;
 
@@ -268,5 +269,244 @@ fn the_names_mem_and_explicit_stay_names_outside_the_construct() {
     match parse("let x = mem explicit\n") {
         Ok(module) => assert!(module.mem_explicit_blocks.is_empty()),
         Err(error) => panic!("two names are not an error: {error}"),
+    }
+}
+
+// ----- the surface forms of the explicit domain (AZ-0145, slice 1) -----
+
+/// The body of the first program and of M1 as the plan writes them, in a
+/// function under the modifier: the four forms parse, with the shapes and
+/// the spans the AST fixes for them.
+#[test]
+fn the_forms_of_the_explicit_domain_parse_inside_a_function() {
+    let source = "fn probe() mem explicit -> int:\n    own o = alloc int(21)\n    let r = &o\n    let d = *o\n    let t = *r\n    return d + t\n";
+    let module = parse(source).unwrap();
+    let function = fn_def(&module, 0);
+    assert_eq!(function.body.len(), 5);
+
+    // `own o = alloc int(21)`.
+    match &function.body[0].node {
+        StmtKind::OwnAlloc {
+            name,
+            ty,
+            value,
+            align,
+        } => {
+            assert_eq!(name, "o");
+            assert_eq!(ty, &TypeExpr::Name("int".to_string()));
+            assert_eq!(value.node, ExprKind::Int(21));
+            assert_eq!(*align, None);
+        }
+        other => panic!("the first statement is {other:?}"),
+    }
+    assert_eq!(
+        function.body[0].span,
+        Span::new(
+            source.find("own").unwrap(),
+            source.find("int(21)").unwrap() + 7
+        )
+    );
+
+    // `let r = &o`: the shared borrow of the place `o`.
+    match &function.body[1].node {
+        StmtKind::Let { name, ty, value } => {
+            assert_eq!(name, "r");
+            assert!(ty.is_none());
+            assert!(
+                matches!(&value.node, ExprKind::Borrow { place } if place.node == ExprKind::Name("o".to_string())),
+                "{:?}",
+                value.node
+            );
+            assert_eq!(value.span, span_of(source, "&o"));
+        }
+        other => panic!("the second statement is {other:?}"),
+    }
+
+    // `let d = *o` and `let t = *r`: a read through the owner and through
+    // the reference.
+    for (index, name, operand) in [(2, "d", "*o"), (3, "t", "*r")] {
+        match &function.body[index].node {
+            StmtKind::Let {
+                name: bound, value, ..
+            } => {
+                assert_eq!(bound, name);
+                assert!(
+                    matches!(&value.node, ExprKind::Deref(inner) if matches!(&inner.node, ExprKind::Name(_)))
+                );
+                assert_eq!(value.span, span_of(source, operand));
+            }
+            other => panic!("statement {index} is {other:?}"),
+        }
+    }
+
+    // M1: an owner declared alone, then initialized by an assignment.
+    let source = "fn m1(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    let r = &a\n    own o\n    if c != 0\n        o = alloc int(7)\n        r = &o\n    let t = *r\n    return t\n";
+    let module = parse(source).unwrap();
+    let function = fn_def(&module, 0);
+    match &function.body[2].node {
+        StmtKind::OwnDecl { name, ty } => {
+            assert_eq!(name, "o");
+            assert_eq!(*ty, None);
+        }
+        other => panic!("the third statement is {other:?}"),
+    }
+    assert_eq!(function.body[2].span, span_of(source, "own o"));
+    let StmtKind::If { then_body, .. } = &function.body[3].node else {
+        panic!("the fourth statement is an if");
+    };
+    match &then_body[0].node {
+        StmtKind::Assign { target, value } => {
+            assert_eq!(target, &AssignTarget::Name("o".to_string()));
+            assert!(
+                matches!(
+                    &value.node,
+                    ExprKind::Alloc { ty, value: init, align: None }
+                        if *ty == TypeExpr::Name("int".to_string()) && init.node == ExprKind::Int(7)
+                ),
+                "{:?}",
+                value.node
+            );
+            assert_eq!(value.span, span_of(source, "alloc int(7)"));
+        }
+        other => panic!("the first statement of the arm is {other:?}"),
+    }
+}
+
+/// `align A` is parsed into the allocation; a written element type on an
+/// owner must be the one of its allocation; `own` stays a name elsewhere.
+#[test]
+fn the_alignment_and_the_annotation_of_an_owner_parse() {
+    let source = "fn f() mem explicit:\n    own o: int = alloc int(1) align 16\n    own p: float\n    own = 1\n";
+    let module = parse(source).unwrap();
+    let function = fn_def(&module, 0);
+    match &function.body[0].node {
+        StmtKind::OwnAlloc {
+            name, ty, align, ..
+        } => {
+            assert_eq!(name, "o");
+            assert_eq!(ty, &TypeExpr::Name("int".to_string()));
+            assert_eq!(*align, Some(16));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        function.body[0].span,
+        Span::new(
+            source.find("own").unwrap(),
+            source.find("align 16").unwrap() + 8
+        )
+    );
+    match &function.body[1].node {
+        StmtKind::OwnDecl { name, ty } => {
+            assert_eq!(name, "p");
+            assert_eq!(ty, &Some(TypeExpr::Name("float".to_string())));
+        }
+        other => panic!("{other:?}"),
+    }
+    // `own` alone is a local of that name: the assignment stays one.
+    assert!(matches!(
+        &function.body[2].node,
+        StmtKind::Assign {
+            target: AssignTarget::Name(name),
+            ..
+        } if name == "own"
+    ));
+}
+
+/// The forms outside a `mem explicit` function parse as well: the parser is
+/// not told the policy, the translation refuses them by name.
+#[test]
+fn the_forms_parse_outside_the_modifier_too() {
+    let module = parse("fn f():\n    own o = alloc int(1)\n    ? *o\n").unwrap();
+    assert_eq!(fn_def(&module, 0).mem_explicit, None);
+    assert!(matches!(
+        fn_def(&module, 0).body[0].node,
+        StmtKind::OwnAlloc { .. }
+    ));
+}
+
+/// What is refused at the parse: an owner initialized by anything but an
+/// allocation, an annotation that disagrees with the allocation, the
+/// exclusive borrow, an alignment that is not a positive integer literal.
+#[test]
+fn the_malformed_forms_are_refused_at_their_position() {
+    assert!(diagnostic("fn f():\n    own o = 5\n").contains("`alloc T(o)`"));
+    assert!(diagnostic("fn f():\n    own o: float = alloc int(1)\n").contains("`int`"));
+    assert!(diagnostic("fn f():\n    let r = &mut o\n").contains("`&mut`"));
+    assert!(
+        diagnostic("fn f():\n    own o = alloc int(1) align 0\n")
+            .contains("an alignment between 1 and 4294967295, got 0")
+    );
+    assert!(diagnostic("fn f():\n    own o = alloc int(1) align x\n").contains("integer literal"));
+    assert!(
+        diagnostic("fn f():\n    own o = alloc int(1) align 4294967296\n").contains("4294967295")
+    );
+}
+
+/// The operators the forms borrow stay what they were: `*` binary, `**` the
+/// power, `&` the bit-and, a call of a function named `alloc`. `? e` is
+/// `print(e)`: the printed value is the one argument of the call.
+#[test]
+fn the_operators_the_forms_borrow_keep_their_meaning() {
+    let module = parse(
+        "fn f(a, b):\n    ? a * b\n    ? a ** b\n    ? a & b\n    ? alloc(a)\n    ? -a * b\n",
+    )
+    .unwrap();
+    let function = fn_def(&module, 0);
+    // The last statement is the implicit return of the print.
+    let printed = |index: usize| -> &azro_ast::Expr {
+        let expr = match &function.body[index].node {
+            StmtKind::Expr(expr) => expr,
+            StmtKind::Return(Some(expr)) => expr,
+            other => panic!("statement {index} is {other:?}"),
+        };
+        let ExprKind::Call { callee, args, .. } = &expr.node else {
+            panic!("statement {index} is the print of one value");
+        };
+        assert_eq!(callee.node, ExprKind::Name("print".to_string()));
+        &args[0]
+    };
+    for (index, op) in [(0, BinOp::Mul), (1, BinOp::Pow), (2, BinOp::BitAnd)] {
+        assert!(
+            matches!(&printed(index).node, ExprKind::BinOp { op: written, .. } if *written == op),
+            "statement {index}"
+        );
+    }
+    assert!(
+        matches!(&printed(3).node, ExprKind::Call { callee, .. } if callee.node == ExprKind::Name("alloc".to_string()))
+    );
+    // `-a * b` is `(-a) * b`: the unary minus binds tighter than `*`.
+    assert!(
+        matches!(&printed(4).node, ExprKind::BinOp { op: BinOp::Mul, left, .. } if matches!(&left.node, ExprKind::UnaryOp { op: UnaryOp::Neg, .. }))
+    );
+}
+
+/// The borrow takes the operand a unary operator takes: `&a.b`, `&a[0]`,
+/// `&*r` borrow the place; `&a + b` is `(&a) + b`; `*r + 1` is `(*r) + 1`.
+#[test]
+fn the_borrow_and_the_dereference_bind_like_a_unary_operator() {
+    let source = "fn f(a, r):\n    let x = &*r\n    let y = *r + 1\n    let z = &a + 1\n";
+    let module = parse(source).unwrap();
+    let function = fn_def(&module, 0);
+    match &function.body[0].node {
+        StmtKind::Let { value, .. } => {
+            assert!(
+                matches!(&value.node, ExprKind::Borrow { place } if matches!(&place.node, ExprKind::Deref(_)))
+            );
+            assert_eq!(value.span, span_of(source, "&*r"));
+        }
+        other => panic!("{other:?}"),
+    }
+    for (index, text) in [(1, "*r + 1"), (2, "&a + 1")] {
+        match &function.body[index].node {
+            StmtKind::Let { value, .. } => {
+                assert!(
+                    matches!(&value.node, ExprKind::BinOp { op: BinOp::Add, .. }),
+                    "{text}"
+                );
+                assert_eq!(value.span, span_of(source, text));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

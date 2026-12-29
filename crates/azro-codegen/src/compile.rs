@@ -14,7 +14,7 @@ use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
 };
 
-use crate::lower::lower_module;
+use crate::lower;
 use crate::{
     CodegenError, CompileOptions, CompiledSlice, IR_EXTENSION, OBJECT_EXTENSION, Optimization,
     Stage,
@@ -93,20 +93,15 @@ pub(crate) fn native_target(target_triple: Option<&str>) -> Result<(String, Stri
     Ok((triple, data_layout))
 }
 
-/// The compiled slice of one module.
-pub fn compile_slice(
-    ir: &azro_ir::Module,
-    options: &CompileOptions,
-) -> Result<CompiledSlice, CodegenError> {
-    compile_slice_observed(ir, options, &mut |_, _| {})
-}
-
 /// [`compile_slice`] with an observer: the driver receives the LLVM IR of
 /// the module as lowered (`lowered`), as verified before the pipeline
 /// (`verified-before`), as optimised and verified again (`optimized`), and
-/// the path of the object (`object`).
+/// the path of the object (`object`). `explicit` is the publication of each
+/// `mem explicit` function of the module (AZ-0145), from which the releases
+/// are lowered.
 pub fn compile_slice_observed(
     ir: &azro_ir::Module,
+    explicit: &std::collections::BTreeMap<String, crate::ExplicitFunction>,
     options: &CompileOptions,
     observer: &mut dyn FnMut(&str, &str),
 ) -> Result<CompiledSlice, CodegenError> {
@@ -125,7 +120,8 @@ pub fn compile_slice_observed(
     let object_path = out_dir.join(format!("{}.{OBJECT_EXTENSION}", options.stem));
 
     let context = inkwell::context::Context::create();
-    let module = lower_module(&context, ir).map_err(CodegenError::Lowering)?;
+    let module = lower::lower_module_with_releases(&context, ir, explicit)
+        .map_err(CodegenError::Lowering)?;
     let level = match options.optimization {
         Optimization::Default => OptimizationLevel::Default,
         Optimization::None => OptimizationLevel::None,

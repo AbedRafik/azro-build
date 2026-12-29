@@ -750,7 +750,7 @@ mod tests {
             arena.alloc_bytes(&mut ctx, 1_u64 << 62).err(),
             Some(Status::OutOfMemory)
         );
-        assert_eq!(ctx.pending_error, err::INTERNAL);
+        assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
         assert_eq!(arena.allocations(), 0);
         assert!(
             order
@@ -940,7 +940,7 @@ mod tests {
             arena.alloc_bytes(&mut ctx, 1_u64 << 62).err(),
             Some(Status::OutOfMemory)
         );
-        assert_eq!(ctx.pending_error, err::INTERNAL);
+        assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
         assert_eq!(arena.allocations(), 0);
         assert!(
             order

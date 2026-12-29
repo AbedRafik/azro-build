@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::{
-    BinaryOp, Block, FnName, Function, Instruction, Label, Module, Op, SlotId, SourceLoc,
-    Terminator, Type, UnaryOp, ValueId,
+    BLOCK_ALIGN, BinaryOp, Block, FnName, Function, Instruction, Label, Module, Op, Param, SlotId,
+    SourceLoc, Terminator, Type, UnaryOp, ValueId,
 };
 
 const V1: (&str, &str) = ("V1", "definition before use");
@@ -20,6 +20,15 @@ const V6: (&str, &str) = ("V6", "error block");
 const V7: (&str, &str) = ("V7", "return and entry");
 const V9: (&str, &str) = ("V9", "slots");
 const V10: (&str, &str) = ("V10", "power with an int result");
+/// V11 (AZ-0145, slice 1; the slice V11 of `NOGC_EXPLICIT_PATH.md` for the
+/// five forms of the explicit domain): the operand and result types of each
+/// form, a constant power-of-two alignment of at least 8, and an element
+/// type without a release at any depth.
+const V11: (&str, &str) = ("V11", "explicit block forms");
+/// V12 (AZ-0145, slice 1): no value of `own<T, A>` or `ref<T>` reaches a
+/// box, a slot, a dynamic operation, `print`, a call, a function boundary or
+/// a `ret`.
+const V12: (&str, &str) = ("V12", "explicit values stay in their function");
 const R1: (&str, &str) = ("R1", "written result type");
 const R2: (&str, &str) = ("R2", "union members");
 const R3: (&str, &str) = ("R3", "source location");
@@ -32,7 +41,7 @@ const R6: (&str, &str) = ("R6", "block structure");
 /// Its `Display` writes `typed-ir error <id> (<name>) at <position>: <message>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierError {
-    /// `V1` to `V10`, or `R1` to `R6`.
+    /// `V1` to `V12`, or `R1` to `R6`.
     pub id: &'static str,
     /// The name of the invariant of section 7, or of the additional rule.
     pub name: &'static str,
@@ -97,6 +106,12 @@ pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
         operand_kinds(facts)?;
     }
     block_structure(module)?;
+    // The explicit domain (AZ-0145, slice 1), after the rules of the slice 0:
+    // its rules read the types the rules above proved consistent.
+    for facts in &facts {
+        explicit_forms(facts)?;
+    }
+    explicit_values(module, &facts)?;
     Ok(())
 }
 
@@ -158,7 +173,21 @@ fn rank(ty: &Type) -> Option<usize> {
         Type::None => Some(4),
         Type::Function => Some(5),
         Type::Union(_) | Type::Dynamic => None,
+        // Never members of a union: V12 keeps them out of every box.
+        Type::Own { .. } | Type::Ref { .. } => None,
     }
+}
+
+/// Whether a type is an element type of an explicit block of the first slice
+/// (`int` or `float`): a scalar of 8 bytes whose release is nothing (V11).
+fn is_block_element(ty: &Type) -> bool {
+    matches!(ty, Type::Int | Type::Float)
+}
+
+/// Whether an alignment is one the first slice admits: a power of two of at
+/// least the natural alignment of its element types, 8 (V11).
+fn is_block_align(align: u32) -> bool {
+    align >= BLOCK_ALIGN && align.is_power_of_two()
 }
 
 /// A value an operation reads, and how a message names it: `role` alone
@@ -216,7 +245,13 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::DynTruthy { operand }
         | Op::Unary { operand, .. }
         | Op::DynUnop { operand, .. }
-        | Op::Print { operand } => vec![Use::numbered(operand, "operand", 1)],
+        | Op::Print { operand }
+        | Op::MemBlockAlloc { value: operand, .. }
+        | Op::MemBlockBorrow { owner: operand }
+        | Op::MemBlockRead { pointer: operand }
+        | Op::MemBlockRelease { owner: operand } => {
+            vec![Use::numbered(operand, "operand", 1)]
+        }
         Op::Binary { lhs, rhs, .. } | Op::DynBinop { lhs, rhs, .. } => {
             vec![
                 Use::numbered(lhs, "operand", 1),
@@ -316,6 +351,10 @@ fn op_name(op: &Op) -> String {
         Op::Print { .. } => "print",
         Op::DynBinop { .. } => "dyn.binop",
         Op::DynUnop { .. } => "dyn.unop",
+        Op::MemBlockAlloc { .. } => "mem.block.alloc",
+        Op::MemBlockBorrow { .. } => "mem.block.borrow",
+        Op::MemBlockRead { .. } => "mem.block.read",
+        Op::MemBlockRelease { .. } => "mem.block.release",
         Op::Unary { op, .. } => return op.to_string(),
         Op::Binary { op, .. } => return op.to_string(),
     };
@@ -399,7 +438,10 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::Binary { op, .. } => binary_result(*op),
         Op::DynCall { .. } | Op::DynBinop { .. } | Op::DynUnop { .. } => Some(Type::Dynamic),
         Op::Box { .. } | Op::Unbox { .. } | Op::Call { .. } => None,
-        Op::StoreBox { .. } | Op::Print { .. } => None,
+        // The three forms of the explicit domain with a result write it; the
+        // release has none (V11).
+        Op::MemBlockAlloc { .. } | Op::MemBlockBorrow { .. } | Op::MemBlockRead { .. } => None,
+        Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. } => None,
     }
 }
 
@@ -932,6 +974,8 @@ fn raises(op: &Op) -> bool {
         | Op::Print { .. }
         | Op::DynBinop { .. }
         | Op::DynUnop { .. } => true,
+        // R20 returns a status: a failed allocation takes the error edge.
+        Op::MemBlockAlloc { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -1217,22 +1261,28 @@ fn written_result_types(facts: &[FnFacts]) -> Result<(), VerifierError> {
             for (index, instr) in block.instrs.iter().enumerate() {
                 let position = at(&facts.function.name, block.label.as_str(), index);
                 let name = op_name(&instr.op);
-                if instr.result.is_none()
-                    && !matches!(instr.op, Op::StoreBox { .. } | Op::Print { .. })
-                {
+                // The release of the explicit domain defines no value, as
+                // `store.box` and `print`.
+                let no_result = matches!(
+                    instr.op,
+                    Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. }
+                );
+                if instr.result.is_none() && !no_result {
                     let message = format!("{name} defines no value and its row has one");
                     return Err(failure(R1, position, message));
                 }
                 let message = match &instr.op {
-                    Op::StoreBox { .. } | Op::Print { .. } => match (&instr.ty, &instr.result) {
-                        (Some(written), _) => Some(format!(
-                            "{name} writes the result type {written} and its row has no result"
-                        )),
-                        (None, Some(result)) => {
-                            Some(format!("{name} defines {result} and its row has no result"))
+                    Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. } => {
+                        match (&instr.ty, &instr.result) {
+                            (Some(written), _) => Some(format!(
+                                "{name} writes the result type {written} and its row has no result"
+                            )),
+                            (None, Some(result)) => {
+                                Some(format!("{name} defines {result} and its row has no result"))
+                            }
+                            (None, None) => None,
                         }
-                        (None, None) => None,
-                    },
+                    }
                     Op::Box { .. } => match &instr.ty {
                         None => Some(format!(
                             "{name} writes no result type; its row requires one after ->"
@@ -1243,6 +1293,11 @@ fn written_result_types(facts: &[FnFacts]) -> Result<(), VerifierError> {
                         )),
                     },
                     Op::Unbox { .. } | Op::Call { .. } => instr.ty.is_none().then(|| {
+                        format!("{name} writes no result type; its row requires one after ->")
+                    }),
+                    Op::MemBlockAlloc { .. }
+                    | Op::MemBlockBorrow { .. }
+                    | Op::MemBlockRead { .. } => instr.ty.is_none().then(|| {
                         format!("{name} writes no result type; its row requires one after ->")
                     }),
                     Op::Binary {
@@ -1322,6 +1377,11 @@ fn check_union(ty: &Type, position: String) -> Result<(), VerifierError> {
             Type::Dynamic => Some(format!("{ty} has dynamic as member {}", n + 1)),
             Type::Union(_) => Some(format!(
                 "{ty} has a union as member {}; a union never contains a union",
+                n + 1
+            )),
+            Type::Own { .. } | Type::Ref { .. } => Some(format!(
+                "{ty} has {} as member {}; an owner or a reference of the explicit domain is never boxed (V12)",
+                member,
                 n + 1
             )),
             _ => None,
@@ -1617,6 +1677,286 @@ fn block_structure(module: &Module) -> Result<(), VerifierError> {
                 function.name
             );
             return Err(failure(R6, position, message));
+        }
+    }
+    Ok(())
+}
+
+/// V11 (AZ-0145, slice 1): the structural rule of each form of the explicit
+/// domain. `mem.block.alloc %v, align A -> own<T, A>` takes a `T` and writes
+/// `own<T, A>` with the alignment of the instruction, a power of two of at
+/// least 8; `mem.block.borrow %o -> ref<T>` takes an `own<T, A>`; `mem.block.read
+/// %p -> T` takes an `own<T, A>` or a `ref<T>`; `mem.block.release %o` takes an
+/// `own<T, A>`. `T` is `int` or `float`: an element type with a release at any
+/// depth (`rooted<T>`, another `own`, `in_arena<T>`), and every other type, is
+/// refused here. A written type the row does not give is refused (R1 reports
+/// a missing one first).
+fn explicit_forms(facts: &FnFacts) -> Result<(), VerifierError> {
+    for block in &facts.function.blocks {
+        for (index, instr) in block.instrs.iter().enumerate() {
+            let position = at(&facts.function.name, block.label.as_str(), index);
+            let name = op_name(&instr.op);
+            let written = instr.ty.as_ref();
+            let operand = |value: &ValueId| facts.type_of(value).cloned();
+            match &instr.op {
+                Op::MemBlockAlloc { value, align } => {
+                    let Some(Type::Own {
+                        element,
+                        align: written_align,
+                    }) = written
+                    else {
+                        let got = written.map_or("no result type".to_owned(), ToString::to_string);
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!("{name} writes {got}; its row gives own<T, A>"),
+                        ));
+                    };
+                    if !is_block_align(*align) {
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!(
+                                "{name} with the alignment {align}: not a power of two of at least {BLOCK_ALIGN}"
+                            ),
+                        ));
+                    }
+                    if written_align != align {
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!(
+                                "{name} writes the alignment {written_align} and the instruction aligns to {align}"
+                            ),
+                        ));
+                    }
+                    if !is_block_element(element) {
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!(
+                                "{name} of {element}: the element type has a release at any depth or is not a scalar of 8 bytes; the first slice admits int and float"
+                            ),
+                        ));
+                    }
+                    if let Some(actual) = operand(value)
+                        && actual != **element
+                    {
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!("{name} needs {element} for operand 1 and got {actual}"),
+                        ));
+                    }
+                }
+                Op::MemBlockBorrow { owner } => {
+                    let Some(Type::Ref { element }) = written else {
+                        let got = written.map_or("no result type".to_owned(), ToString::to_string);
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!("{name} writes {got}; its row gives ref<T>"),
+                        ));
+                    };
+                    if !is_block_element(element) {
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!("{name} of {element}: the first slice admits int and float"),
+                        ));
+                    }
+                    match operand(owner) {
+                        Some(Type::Own {
+                            element: actual, ..
+                        }) if &actual == element => {}
+                        Some(actual) => {
+                            return Err(failure(
+                                V11,
+                                position,
+                                format!(
+                                    "{name} needs own<{element}, A> for operand 1 and got {actual}"
+                                ),
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+                Op::MemBlockRead { pointer } => {
+                    let Some(element) = written else {
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!("{name} writes no result type; its row requires one after ->"),
+                        ));
+                    };
+                    if !is_block_element(element) {
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!("{name} of {element}: the first slice admits int and float"),
+                        ));
+                    }
+                    match operand(pointer) {
+                        Some(Type::Own {
+                            element: actual, ..
+                        }) if *actual == *element => {}
+                        Some(Type::Ref { element: actual }) if *actual == *element => {}
+                        Some(actual) => {
+                            return Err(failure(
+                                V11,
+                                position,
+                                format!(
+                                    "{name} needs own<{element}, A> or ref<{element}> for operand 1 and got {actual}"
+                                ),
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+                Op::MemBlockRelease { owner } => {
+                    if let Some(actual) = operand(owner)
+                        && !matches!(actual, Type::Own { .. })
+                    {
+                        return Err(failure(
+                            V11,
+                            position,
+                            format!("{name} needs an own<T, A> for operand 1 and got {actual}"),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// V12 (AZ-0145, slice 1): a value of `own<T, A>` or `ref<T>` stays in its
+/// function and never becomes a box. It reaches no `box`, `store.box`,
+/// `kind.test`, `truthy`, `unbox`, no typed or dynamic operation, no `print`,
+/// no argument of a `call`, no function parameter or result and no `ret`;
+/// across an edge it goes to a block parameter of the same type. The four
+/// forms of the explicit domain are the only instructions that read it.
+fn explicit_values(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError> {
+    for (function, facts) in module.functions.iter().zip(facts) {
+        let entry_label = function
+            .blocks
+            .first()
+            .map_or("entry", |block| block.label.as_str());
+        for param in &function.params {
+            if param.ty.is_explicit() {
+                return Err(failure(
+                    V12,
+                    at_block(&function.name, entry_label),
+                    format!(
+                        "the parameter {} of {} has the type {}: an owner or a reference of the explicit domain does not cross a function boundary",
+                        param.name, function.name, param.ty
+                    ),
+                ));
+            }
+        }
+        if function.result.is_explicit() {
+            return Err(failure(
+                V12,
+                at_function(&function.name),
+                format!(
+                    "{} returns {}: an owner or a reference of the explicit domain does not cross a function boundary",
+                    function.name, function.result
+                ),
+            ));
+        }
+        let params_of = |label: &str| -> &[Param] {
+            function
+                .blocks
+                .iter()
+                .find(|block| block.label.as_str() == label)
+                .map_or(&[], |block| block.params.as_slice())
+        };
+        for block in &function.blocks {
+            let label = block.label.as_str();
+            for (index, instr) in block.instrs.iter().enumerate() {
+                let position = at(&function.name, label, index);
+                let name = op_name(&instr.op);
+                if matches!(
+                    instr.op,
+                    Op::MemBlockAlloc { .. }
+                        | Op::MemBlockBorrow { .. }
+                        | Op::MemBlockRead { .. }
+                        | Op::MemBlockRelease { .. }
+                ) {
+                    continue;
+                }
+                for u in op_uses(&instr.op) {
+                    if let Some(actual) = facts.type_of(u.value)
+                        && actual.is_explicit()
+                    {
+                        return Err(failure(
+                            V12,
+                            position,
+                            format!(
+                                "{name} takes no owner or reference of the explicit domain for {} and got {actual}",
+                                u.named()
+                            ),
+                        ));
+                    }
+                }
+            }
+            let index = block.instrs.len();
+            let position = at(&function.name, label, index);
+            // V12 for the arguments of an edge: a value of the explicit domain
+            // goes to a block parameter of the same type, never to a parameter
+            // typed `dynamic` or a union, which the compatibility of T3 alone
+            // would admit.
+            let edge = |args: &[ValueId],
+                        params: &[Param],
+                        what: &str|
+             -> Result<(), VerifierError> {
+                for (arg, param) in args.iter().zip(params) {
+                    if let Some(actual) = facts.type_of(arg)
+                        && actual.is_explicit()
+                        && &param.ty != actual
+                    {
+                        return Err(failure(
+                            V12,
+                            position.clone(),
+                            format!(
+                                "{what} passes {actual} to the parameter {} of the target block, which takes {}",
+                                param.name, param.ty
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            match &block.term {
+                Terminator::Ret {
+                    value: Some(value), ..
+                } => {
+                    if let Some(actual) = facts.type_of(value)
+                        && actual.is_explicit()
+                    {
+                        return Err(failure(
+                            V12,
+                            position,
+                            format!(
+                                "ret returns {actual}: an owner or a reference of the explicit domain does not leave its function"
+                            ),
+                        ));
+                    }
+                }
+                Terminator::Jump { target, args, .. } => {
+                    edge(args, params_of(target.as_str()), "jump")?;
+                }
+                Terminator::Br {
+                    then_edge,
+                    else_edge,
+                    ..
+                } => {
+                    edge(&then_edge.args, params_of(then_edge.target.as_str()), "br")?;
+                    edge(&else_edge.args, params_of(else_edge.target.as_str()), "br")?;
+                }
+                _ => {}
+            }
         }
     }
     Ok(())

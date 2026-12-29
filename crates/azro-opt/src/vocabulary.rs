@@ -10,7 +10,7 @@
 use azro_ir::{BinaryOp, Function, Instruction, Module, Op, Terminator, Type, UnaryOp};
 
 /// The twelve instruction families of `TYPED_IR.md`, sections 4.1 to 4.12.
-pub const FAMILIES: [&str; 12] = [
+pub const FAMILIES: [&str; 13] = [
     "constants",
     "boxes",
     "storage",
@@ -23,12 +23,17 @@ pub const FAMILIES: [&str; 12] = [
     "calls",
     "dynamic-operations",
     "raising",
+    // The explicit domain (AZ-0145, `EXPLICIT_DOMAIN_WIRING_PLAN.md`): a
+    // family of its own; no transformation names it in its precondition, so a
+    // function that holds one of its forms is outside every candidate's subset.
+    "explicit-memory",
 ];
 
-/// The eight types of `TYPED_IR.md`, section 3. `error` and `never` are
-/// analysis types and are not values of `azro_ir::Type`.
-pub const TYPES: [&str; 8] = [
-    "int", "float", "bool", "str", "none", "function", "union", "dynamic",
+/// The eight types of `TYPED_IR.md`, section 3, and the two of the explicit
+/// domain (AZ-0145). `error` and `never` are analysis types and are not
+/// values of `azro_ir::Type`.
+pub const TYPES: [&str; 10] = [
+    "int", "float", "bool", "str", "none", "function", "union", "dynamic", "own", "ref",
 ];
 
 /// The family of one instruction.
@@ -118,6 +123,12 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         } => "comparisons",
         Op::Call { .. } | Op::DynCall { .. } | Op::Print { .. } => "calls",
         Op::DynBinop { .. } | Op::DynUnop { .. } => "dynamic-operations",
+        // The explicit domain (AZ-0145, `EXPLICIT_DOMAIN_WIRING_PLAN.md`): a family of its
+        // own, which no transformation of the optimizer names in its precondition.
+        Op::MemBlockAlloc { .. }
+        | Op::MemBlockBorrow { .. }
+        | Op::MemBlockRead { .. }
+        | Op::MemBlockRelease { .. } => "explicit-memory",
     }
 }
 
@@ -152,6 +163,15 @@ pub fn type_identifiers(ty: &Type, out: &mut Vec<&'static str>) {
             }
         }
         Type::Dynamic => out.push("dynamic"),
+        // The explicit domain (AZ-0145, `EXPLICIT_DOMAIN_WIRING_PLAN.md`).
+        Type::Own { element, align: _ } => {
+            out.push("own");
+            type_identifiers(element, out);
+        }
+        Type::Ref { element } => {
+            out.push("ref");
+            type_identifiers(element, out);
+        }
     }
 }
 
@@ -315,10 +335,10 @@ pub fn count_relation(
 
 #[cfg(test)]
 mod tests {
-    use azro_ir::{FnName, Op, SourceLoc, Terminator, Type};
+    use azro_ir::{FnName, Module, Op, SourceLoc, Terminator, Type};
 
     use super::{
-        FAMILIES, TYPES, count, count_relation, families_present, has_err_block,
+        FAMILIES, TYPES, count, count_family, count_relation, families_present, has_err_block,
         instruction_family, outside_subset, slot_declared, terminator_family, types_present,
     };
     use crate::test_support;
@@ -449,7 +469,53 @@ mod tests {
             }),
             "raising"
         );
-        assert_eq!(TYPES.len(), 8);
+        assert_eq!(TYPES.len(), 10);
+        assert_eq!(FAMILIES.len(), 13);
+    }
+
+    /// The forms of the explicit domain (AZ-0145, `EXPLICIT_DOMAIN_WIRING_PLAN.md`)
+    /// have a family of their own and their types have identifiers, so the
+    /// tables stay total: a function that holds one is outside the subset of
+    /// every pass, which refuses it; nothing panics.
+    #[test]
+    fn the_explicit_forms_are_a_family_of_their_own_outside_every_subset() {
+        let mut function = test_support::sum_module()
+            .functions
+            .into_iter()
+            .next()
+            .unwrap();
+        let owner = instruction(
+            Op::MemBlockAlloc {
+                value: test_support::value("a"),
+                align: 8,
+            },
+            Some(Type::Own {
+                element: Box::new(Type::Int),
+                align: 8,
+            }),
+        );
+        function.blocks[0].instrs.push(owner);
+        let read = instruction(
+            Op::MemBlockRead {
+                pointer: test_support::value("1"),
+            },
+            Some(Type::Int),
+        );
+        function.blocks[0].instrs.push(read);
+        let module = Module {
+            name: "explicit".to_owned(),
+            slots: Vec::new(),
+            functions: vec![function],
+        };
+        let families = families_present(&module);
+        assert!(families.contains(&"explicit-memory"), "{families:?}");
+        let types = types_present(&module);
+        assert!(types.contains(&"own"), "{types:?}");
+        let supported = ["constants", "control-flow", "integer-arithmetic"].map(String::from);
+        let (outside, _) = outside_subset(&module, &supported, &[String::from("int")]);
+        assert!(outside.contains(&"explicit-memory"), "{outside:?}");
+        assert_eq!(count_family(&module, "explicit-memory"), Ok(2));
+        assert!(count_family(&module, "no-such-family").is_err());
     }
 
     #[test]

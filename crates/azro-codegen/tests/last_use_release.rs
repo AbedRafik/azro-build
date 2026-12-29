@@ -19,72 +19,13 @@
 //! exactly once on every input: no second release, no use after the
 //! release, nothing left allocated at the exit.
 //!
-//! This file includes the sources of `azro-ownership` and `src/lower/block.rs`
-//! by their paths: the codegen crate depends on neither yet.
+//! The codegen crate depends on `azro-ownership` since AZ-0145 (slice 1),
+//! and `src/lower/block.rs` is its module `lower::block`: the tests use both
+//! directly, and the release they call is the five-argument service of the
+//! ABI, R21 `azro_mem_block_release(ctx, address, size, align, allocator)`,
+//! here `azro_test_release`, written in the module like the other services.
 
 #![cfg(feature = "llvm23-1")]
-
-// The sources of the ownership crate, included as they are. The crate names
-// its modules `crate::…`, so each one is a module of the root of this test
-// crate. The allowances are those of `azro-ownership/src/lib.rs`, and what
-// the tests do not use is not dead code.
-macro_rules! ownership_module {
-    ($name:ident, $file:literal) => {
-        #[allow(
-            dead_code,
-            clippy::collapsible_if,
-            clippy::collapsible_match,
-            clippy::len_without_is_empty,
-            clippy::needless_ifs,
-            clippy::needless_range_loop,
-            clippy::redundant_closure,
-            clippy::redundant_else,
-            clippy::too_many_arguments
-        )]
-        #[path = $file]
-        mod $name;
-    };
-}
-
-ownership_module!(access, "../../azro-ownership/src/access.rs");
-ownership_module!(analysis, "../../azro-ownership/src/analysis.rs");
-ownership_module!(borrows, "../../azro-ownership/src/borrows.rs");
-ownership_module!(builder, "../../azro-ownership/src/builder.rs");
-ownership_module!(cfg, "../../azro-ownership/src/cfg.rs");
-ownership_module!(cleanup, "../../azro-ownership/src/cleanup.rs");
-ownership_module!(dataflow, "../../azro-ownership/src/dataflow.rs");
-ownership_module!(diagnostics, "../../azro-ownership/src/diagnostics.rs");
-ownership_module!(facts, "../../azro-ownership/src/facts.rs");
-ownership_module!(move_paths, "../../azro-ownership/src/move_paths.rs");
-ownership_module!(moves, "../../azro-ownership/src/moves.rs");
-
-/// The ownership crate under one name, with the exports of its root. The
-/// tests name some of them only.
-#[allow(dead_code, unused_imports)]
-mod azro_ownership {
-    pub use crate::analysis::{Analysis, analyze};
-    pub use crate::borrows::{Loan, LoanId, LoansAtPoint};
-    pub use crate::builder::BodyBuilder;
-    pub use crate::cfg::{ALL_EXITS, Cfg, ExitKind, Point};
-    pub use crate::cleanup::{
-        Cleanup, CleanupAction, DropFlag, ImplicitRelease, LastUseRelease, ReleaseMode,
-    };
-    pub use crate::diagnostics::{Diagnostic, DiagnosticKind, Label};
-    pub use crate::facts::{
-        Argument, Block, BlockId, Body, BorrowKind, Local, LocalId, LocalKind, Operand, Place,
-        Position, Projection, ReleaseEffect, Scope, ScopeId, Statement, StatementKind, Terminator,
-        TerminatorKind,
-    };
-    // The modules themselves are private here: they are re-exported for this
-    // crate alone.
-    pub(crate) use crate::{analysis, cfg};
-}
-
-// The lowering of the release points, included by its path for the same
-// reason: what the tests do not use is not dead code.
-#[allow(dead_code)]
-#[path = "../src/lower/block.rs"]
-mod block;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -92,12 +33,12 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
+use azro_codegen::lower::block::{Leaf, ReleaseContext, ReleaseMode, lower_releases};
 use azro_ownership::cfg::Cfg;
 use azro_ownership::{
     Analysis, Argument, BlockId, Body, BodyBuilder, ExitKind, LocalId, LocalKind, Operand, Place,
-    Point, Position, ReleaseMode as Mode, StatementKind, TerminatorKind,
+    Point, Position, StatementKind, TerminatorKind,
 };
-use block::{Leaf, ReleaseContext, ReleaseMode, lower_releases};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
@@ -121,16 +62,17 @@ fn position(line: usize) -> Position {
     Position::new(line, 5)
 }
 
-fn to_mode(mode: Mode) -> ReleaseMode {
-    match mode {
-        Mode::Always => ReleaseMode::Always,
-        Mode::IfFlag(_) => ReleaseMode::IfFlag,
-    }
+/// The layout of a block of the fixtures: one word, as an `int` of the ABI
+/// (8 bytes, aligned 8).
+fn layout() -> (i64, i64) {
+    (8, 8)
 }
 
-/// One released leaf as the lowering takes it: the slot of its owner and
-/// the index of its drop flag, which the release clears, when it has one.
+/// One released leaf as the lowering takes it: the slot of its owner, the
+/// index of its drop flag, which the release clears, when it has one, and
+/// the layout of its block.
 fn leaf<'ctx>(analysis: &Analysis, frame: &Frame<'ctx>, local: LocalId, place: &str) -> Leaf<'ctx> {
+    let (size, align) = layout();
     Leaf {
         owner: frame.slots[local.0],
         flag: analysis
@@ -138,6 +80,8 @@ fn leaf<'ctx>(analysis: &Analysis, frame: &Frame<'ctx>, local: LocalId, place: &
             .iter()
             .find(|flag| flag.place == place)
             .map(|flag| flag.id),
+        size,
+        align,
     }
 }
 
@@ -145,9 +89,12 @@ fn leaf<'ctx>(analysis: &Analysis, frame: &Frame<'ctx>, local: LocalId, place: &
 /// value out or releases it: the builder clears the flags of the owner
 /// itself afterwards (`set_flags`).
 fn whole<'ctx>(frame: &Frame<'ctx>, local: LocalId) -> Leaf<'ctx> {
+    let (size, align) = layout();
     Leaf {
         owner: frame.slots[local.0],
         flag: None,
+        size,
+        align,
     }
 }
 
@@ -422,9 +369,15 @@ impl<'ctx> Lowering<'ctx> {
             context.void_type().fn_type(&[ptr.into()], false),
             None,
         );
+        // The signature of R21: the thread state, the address, the size,
+        // the alignment and the allocator. The service reads the address
+        // alone.
         let release = module.add_function(
             "azro_test_release",
-            context.void_type().fn_type(&[ptr.into()], false),
+            context.void_type().fn_type(
+                &[ptr.into(), ptr.into(), i64.into(), i64.into(), i32.into()],
+                false,
+            ),
             None,
         );
         let fails = module.add_function("azro_test_fails", i1.fn_type(&[], false), None);
@@ -721,7 +674,10 @@ impl<'ctx> Lowering<'ctx> {
         let function = self.services.release;
         let entry = self.block(function, "entry");
         self.builder.position_at_end(entry);
-        let pointer = function.get_nth_param(0).expect("p").into_pointer_value();
+        let pointer = function
+            .get_nth_param(1)
+            .expect("the address")
+            .into_pointer_value();
         let owner = self.sub(self.token_of(pointer), self.i64(2));
         let freed = self.freed.as_pointer_value();
         let bit = self.shift_left(self.i64(1), owner);
@@ -801,8 +757,13 @@ impl<'ctx> Lowering<'ctx> {
                 .map_err(|error| error.to_string())?;
             frame.flags.push(slot);
         }
+        // The services of the fixtures read no thread state: the first
+        // argument of R21 is the null pointer. The allocator is the host
+        // allocator, `0`.
         let release_context = ReleaseContext {
             release: self.services.release,
+            ctx: self.services.ptr.const_null(),
+            allocator: 0,
             pointer_type: self.services.ptr,
             flag_type: self.services.i8,
             flags: frame.flags.clone(),
@@ -829,12 +790,7 @@ impl<'ctx> Lowering<'ctx> {
                     .last_use_releases
                     .iter()
                     .filter(|site| site.point == point)
-                    .map(|site| {
-                        (
-                            leaf(analysis, &frame, site.local, &site.place),
-                            to_mode(site.mode),
-                        )
-                    })
+                    .map(|site| (leaf(analysis, &frame, site.local, &site.place), site.mode))
                     .collect();
                 lower_releases(
                     self.context,
@@ -891,7 +847,7 @@ impl<'ctx> Lowering<'ctx> {
             .map(|action| {
                 (
                     leaf(analysis, frame, action.local, &action.place),
-                    to_mode(action.mode),
+                    action.mode,
                 )
             })
             .collect()
@@ -908,7 +864,7 @@ impl<'ctx> Lowering<'ctx> {
             .map(|action| {
                 (
                     leaf(analysis, frame, action.local, &action.place),
-                    to_mode(action.mode),
+                    action.mode,
                 )
             })
             .collect()
@@ -954,7 +910,7 @@ impl<'ctx> Lowering<'ctx> {
                     .map(|release| {
                         (
                             leaf(analysis, frame, release.local, &release.place),
-                            to_mode(release.mode),
+                            release.mode,
                         )
                     })
                     .collect();
@@ -1014,6 +970,11 @@ impl<'ctx> Lowering<'ctx> {
                 }
                 if matches!(kind, StatementKind::Move { .. }) {
                     self.set_flags(analysis, source.base, false, frame);
+                    if body.locals[target.base.0].kind.needs_release() {
+                        // The target holds the value now: its drop flags are
+                        // set, so that an exit releases it (VERIFY-20).
+                        self.set_flags(analysis, target.base, true, frame);
+                    }
                 }
             }
             StatementKind::Release { place } => {
@@ -1544,7 +1505,7 @@ fn the_ir_of_a_site() {
     let fixture = function_text(&text, "fixture");
     let site = fixture
         .find("call void @azro_test_release")
-        .expect("the site emits the release of today");
+        .expect("the site emits one call of the release service");
     let before = &fixture[..site];
     assert!(
         before

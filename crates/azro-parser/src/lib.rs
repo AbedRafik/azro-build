@@ -360,6 +360,14 @@ impl Parser {
         let start = self.span();
         match self.peek().clone() {
             TokenKind::Let => self.parse_let_or_destruct(),
+            // An owner of the explicit domain: `own name = alloc T(v)` or
+            // `own name`. `own` is a name everywhere else (`own = 1` stays
+            // an assignment to a local of that name).
+            TokenKind::Ident(word)
+                if word == "own" && matches!(self.peek_at(1), TokenKind::Ident(_)) =>
+            {
+                self.parse_own()
+            }
             TokenKind::Def | TokenKind::Async => self.parse_fn(),
             TokenKind::Class => self.parse_class(),
             TokenKind::If => self.parse_if(),
@@ -519,6 +527,123 @@ impl Parser {
                 ))
             }
         }
+    }
+
+    /// An owner of the explicit memory domain (decision D-01; AZ-0145,
+    /// slice 1): `own name = alloc T(value) [align A]` declares and
+    /// initializes it, `own name [: T]` declares it alone. The parser is not
+    /// told the memory policy of the function: the translation refuses the
+    /// forms outside a `mem explicit` function by name.
+    fn parse_own(&mut self) -> Result<Stmt, ParseError> {
+        let start = self.span();
+        self.advance(); // consume `own`
+        let name = self.expect_ident()?;
+        let ty = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        if !self.eat(&TokenKind::Assign) {
+            let end = self.last_span();
+            self.eat_nl();
+            return Ok(Spanned::new(
+                StmtKind::OwnDecl { name, ty },
+                start.merge(end),
+            ));
+        }
+        if !self.at_alloc() {
+            return Err(ParseError::Expected {
+                loc: self.loc(),
+                expected: format!("`alloc T({name})`, the only initializer of the owner `{name}`"),
+                got: format!("{:?}", self.peek()),
+            });
+        }
+        let init = self.parse_alloc()?;
+        let ExprKind::Alloc {
+            ty: init_ty,
+            value,
+            align,
+        } = init.node
+        else {
+            unreachable!("`at_alloc` was checked");
+        };
+        if let Some(written) = ty
+            && written != init_ty
+        {
+            return Err(ParseError::Expected {
+                loc: self.loc(),
+                expected: format!(
+                    "the element type `{}` of the allocation, which the owner `{name}` declares",
+                    type_text(&init_ty)
+                ),
+                got: format!("`{}`", type_text(&written)),
+            });
+        }
+        let end = init.span;
+        self.eat_nl();
+        Ok(Spanned::new(
+            StmtKind::OwnAlloc {
+                name,
+                ty: init_ty,
+                value: *value,
+                align,
+            },
+            start.merge(end),
+        ))
+    }
+
+    /// True when an allocation starts at the current token: the name `alloc`
+    /// followed by a type name and a parenthesis, `alloc T(v)`. A call of a
+    /// function named `alloc` (`alloc(v)`) stays a call.
+    fn at_alloc(&self) -> bool {
+        self.at_name("alloc")
+            && matches!(self.peek_at(1), TokenKind::Ident(_))
+            && matches!(self.peek_at(2), TokenKind::LParen)
+    }
+
+    /// `alloc T(value) [align A]`: the allocation of the explicit domain. The
+    /// alignment is a positive integer literal; the translation decides which
+    /// ones it admits.
+    fn parse_alloc(&mut self) -> Result<Expr, ParseError> {
+        let start = self.span();
+        self.advance(); // consume `alloc`
+        let ty = self.parse_type()?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        let value = self.parse_expr()?;
+        self.expect(TokenKind::RParen, "`)`")?;
+        let mut end = self.last_span();
+        let align = if self.at_name("align") {
+            self.advance();
+            let TokenKind::Int(number) = self.peek().clone() else {
+                return Err(ParseError::Expected {
+                    loc: self.loc(),
+                    expected: "a positive integer literal after `align`".to_owned(),
+                    got: format!("{:?}", self.peek()),
+                });
+            };
+            self.advance();
+            end = self.last_span();
+            match u32::try_from(number).ok().filter(|align| *align > 0) {
+                Some(align) => Some(align),
+                None => {
+                    return Err(ParseError::Expected {
+                        loc: offset_to_location(&self.src, end.start),
+                        expected: "an alignment between 1 and 4294967295".to_owned(),
+                        got: format!("{number}"),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Spanned::new(
+            ExprKind::Alloc {
+                ty,
+                value: Box::new(value),
+                align,
+            },
+            start.merge(end),
+        ))
     }
 
     /// `? expr` desugars to `print(expr)` — a concise print shorthand.
@@ -1569,6 +1694,39 @@ impl Parser {
                 let e = o.span;
                 Ok(Spanned::new(ExprKind::Await(Box::new(o)), s.merge(e)))
             }
+            // `&place`: the shared borrow of the explicit domain. It takes the
+            // operand a unary operator takes, so `&a.b`, `&a[0]` and `&*r`
+            // borrow the place and `&a + b` is `(&a) + b`. The exclusive
+            // borrow `&mut` waits for a later slice: refused at its `mut`.
+            TokenKind::Amp => {
+                let s = self.span();
+                self.advance();
+                if self.at_name("mut") {
+                    return Err(ParseError::Expected {
+                        loc: self.loc(),
+                        expected: "a place after `&`: the exclusive borrow `&mut` is not \
+                                  admitted yet, the shared borrow `&place` is"
+                            .to_owned(),
+                        got: "`mut`".to_owned(),
+                    });
+                }
+                let o = self.parse_nested(Self::parse_unary)?;
+                let e = o.span;
+                Ok(Spanned::new(
+                    ExprKind::Borrow { place: Box::new(o) },
+                    s.merge(e),
+                ))
+            }
+            // `*place`: a read through an owner or a reference of the explicit
+            // domain. `*` is a binary operator otherwise, so a prefix `*` is
+            // never ambiguous; `**` is the power, a token of its own.
+            TokenKind::Star => {
+                let s = self.span();
+                self.advance();
+                let o = self.parse_nested(Self::parse_unary)?;
+                let e = o.span;
+                Ok(Spanned::new(ExprKind::Deref(Box::new(o)), s.merge(e)))
+            }
             _ => self.parse_power(),
         }
     }
@@ -1713,6 +1871,11 @@ impl Parser {
         Ok((start.map(Box::new), end, step))
     }
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+        // `alloc T(v) [align A]`, the initializer of an owner of the explicit
+        // domain; a call of a function named `alloc` is a call.
+        if self.at_alloc() {
+            return self.parse_alloc();
+        }
         let start = self.span();
         match self.peek().clone() {
             TokenKind::Int(n) => {
@@ -2084,6 +2247,24 @@ impl Parser {
 /// `ensures` clause: any expression of the language does (card AZ-0097), also
 /// one in parentheses, a list and a negation, although after a name these
 /// three also start a call, an index and a subtraction.
+/// A type annotation as the source writes it, for a diagnostic.
+fn type_text(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Name(name) => name.clone(),
+        TypeExpr::Generic { base, args } => format!(
+            "{}<{}>",
+            base,
+            args.iter().map(type_text).collect::<Vec<_>>().join(", ")
+        ),
+        TypeExpr::Optional(inner) => format!("{}?", type_text(inner)),
+        TypeExpr::Fn { params, ret } => format!(
+            "({}) -> {}",
+            params.iter().map(type_text).collect::<Vec<_>>().join(", "),
+            type_text(ret)
+        ),
+    }
+}
+
 fn starts_clause_expression(kind: &TokenKind) -> bool {
     starts_expression_after_a_name(kind)
         || matches!(
@@ -2148,8 +2329,14 @@ fn expr_depth(expr: &Expr) -> usize {
                 pending.push((&**left, child));
                 pending.push((&**right, child));
             }
-            ExprKind::UnaryOp { operand, .. } | ExprKind::Await(operand) => {
+            ExprKind::UnaryOp { operand, .. }
+            | ExprKind::Await(operand)
+            | ExprKind::Borrow { place: operand }
+            | ExprKind::Deref(operand) => {
                 pending.push((&**operand, child));
+            }
+            ExprKind::Alloc { value, .. } => {
+                pending.push((&**value, child));
             }
             ExprKind::Attr { object, .. } | ExprKind::Lambda { body: object, .. } => {
                 pending.push((&**object, child));

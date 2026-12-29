@@ -225,6 +225,61 @@ impl<A: Allocator> Block<[u8], A> {
     }
 }
 
+/// The host allocator, the only one the first slice of the explicit domain
+/// admits: the allocator number `0` of the ABI services R20 and R21
+/// (`RUNTIME_ABI.md`, 6.3).
+pub const HOST_ALLOCATOR: i32 = 0;
+
+/// The raw allocation of the ABI service R20 (`azro_mem_block_alloc`): `size`
+/// bytes placed at a multiple of `align`, through the host allocator
+/// [`Global`]. The layout is built by [`BlockLayout::new`], so an alignment that
+/// is not a power of two is [`Status::Layout`] and a size that overflows
+/// `isize` once rounded up is [`Status::SizeLimit`]; a size of zero allocates
+/// nothing and gives a dangling address, as a block of zero bytes owns no
+/// memory. The failure, if any, is stored in the thread state. The memory is
+/// not initialized: generated code stores the value into the block.
+pub fn raw_alloc(ctx: &mut AzroThread, size: usize, align: usize) -> Result<NonNull<u8>, Status> {
+    let layout = match BlockLayout::new(size, align, 1) {
+        Ok(layout) => layout,
+        Err(status) => {
+            return Err(fail(
+                ctx,
+                status,
+                format_args!("{size} bytes with alignment {align}"),
+            ));
+        }
+    };
+    raw(ctx, layout, Global).map(|allocated| allocated.pointer)
+}
+
+/// The raw release of the ABI service R21 (`azro_mem_block_release`): the
+/// memory of one live block returns to the host allocator. It frees memory
+/// only: the release of the value and of what the block holds is done by the
+/// instructions that precede the call, and for an owner of pure memory there
+/// is nothing to release but the memory.
+///
+/// # Safety
+///
+/// `address` must be the pointer [`raw_alloc`] returned for exactly the
+/// layout of `size` and `align`, and it must not have been released yet: the
+/// [`Allocator`] contract binds the deallocation to the layout of the
+/// allocation. The invariant of the explicit domain that makes this hold is
+/// *one layout per owner local*: every allocation into one owner local has
+/// the same element type and alignment, so the layout recomputed from the
+/// type at the release is the layout of the allocation; the translation
+/// refuses a local that would take two layouts (AZ-0145, A5).
+pub unsafe fn raw_release(address: NonNull<u8>, size: usize, align: usize) -> Result<(), Status> {
+    let layout = BlockLayout::new(size, align, 1)?;
+    if layout.size() == 0 {
+        // A block of zero bytes owns no memory.
+        return Ok(());
+    }
+    // SAFETY: the caller guarantees that `address` is the pointer `raw_alloc`
+    // returned for exactly this layout, and that it was not released yet.
+    unsafe { Global.deallocate(address, layout) };
+    Ok(())
+}
+
 /// Allocates `layout` through `allocator`, or stores the failure.
 fn raw<A: Allocator>(
     ctx: &mut AzroThread,
@@ -351,6 +406,20 @@ mod tests {
         empty.release();
     }
 
+    /// An allocator whose memory is exhausted: it refuses every request.
+    struct Exhausted;
+
+    // SAFETY: it allocates nothing, so nothing is ever released through it.
+    unsafe impl Allocator for Exhausted {
+        fn allocate(&self, _: BlockLayout) -> Result<NonNull<u8>, Status> {
+            Err(Status::OutOfMemory)
+        }
+
+        unsafe fn deallocate(&self, _: NonNull<u8>, _: BlockLayout) {
+            unreachable!("an exhausted allocator allocated nothing to release")
+        }
+    }
+
     #[test]
     fn an_invalid_layout_or_a_refused_allocation_is_a_status() {
         let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
@@ -370,18 +439,18 @@ mod tests {
             ctx.text,
             "size limit exceeded: 18446744073709551615 bytes with alignment 1"
         );
+        // An exhausted memory is the code 15 of the ABI with the text of its
+        // row (AZ-0145, A5). The refusal comes from an allocator that refuses
+        // every request: a request the host refuses that the test then drops
+        // is not one a build in release mode keeps, since the block it would
+        // hold is removed with its release (the real path of R20 is exercised
+        // by `r20_stores_13_for_a_size_that_overflows_and_15_for_an_exhausted_host`).
         assert_eq!(
-            Block::<[u8]>::alloc_bytes(&mut ctx, i64::MAX as u64, 1).err(),
+            Block::<[u8], Exhausted>::alloc_bytes_with(&mut ctx, 8, 1, Exhausted).err(),
             Some(Status::OutOfMemory)
         );
-        assert_eq!(ctx.pending_error, err::INTERNAL);
-        assert!(
-            ctx.text.starts_with(
-                "internal error: explicit allocation failed: 9223372036854775807 bytes"
-            ),
-            "{}",
-            ctx.text
-        );
+        assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
+        assert_eq!(ctx.text, "memory error: out of memory");
         // The failures registered nothing.
         assert_eq!(ctx.roots().live_slots(), 0);
         // A success leaves the pending error unchanged.
@@ -547,5 +616,182 @@ mod tests {
         );
         assert_eq!(ledger.allocations.load(Ordering::SeqCst), 1);
         assert_eq!(ledger.releases.load(Ordering::SeqCst), 1);
+    }
+    // ----- the ABI services R20 and R21 (AZ-0145, slice 1) -----
+
+    /// The address an output slot holds before R20 runs: R20 writes the slot
+    /// on `AZ_OK` only.
+    const SENTINEL: *mut std::ffi::c_void = 0xdead as *mut std::ffi::c_void;
+
+    #[test]
+    fn r20_allocates_through_the_host_allocator_and_r21_frees() {
+        let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        let mut out = SENTINEL;
+        // SAFETY: `ctx` is live and owned by this test; `out` is a live slot.
+        let status =
+            unsafe { crate::azro_mem_block_alloc(&mut ctx, &mut out, 8, 8, HOST_ALLOCATOR) };
+        assert_eq!(status, err::OK);
+        assert_eq!(ctx.pending_error, err::OK);
+        let address = out as usize;
+        assert_ne!(address, SENTINEL as usize);
+        assert_eq!(address % 8, 0, "placed at a multiple of the alignment");
+        // A block is host memory, not a managed object: nothing was registered
+        // as a root, and no value was released (the probe records nothing).
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(
+            probe::order()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            0
+        );
+        // SAFETY: `ctx` is live; `out` holds the pointer R20 returned for the
+        // layout (8, 8), released here once.
+        unsafe { crate::azro_mem_block_release(&mut ctx, out, 8, 8, HOST_ALLOCATOR) };
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
+    #[test]
+    fn r20_refuses_a_negative_size_or_alignment_and_an_allocator_other_than_the_host_one_with_14() {
+        let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        for (size, align, allocator) in [(-8i64, 8i64, 0i32), (8, -8, 0), (8, 8, 1), (8, 8, -1)] {
+            let mut out = SENTINEL;
+            // SAFETY: `ctx` is live and owned by this test; `out` is a live slot.
+            let status =
+                unsafe { crate::azro_mem_block_alloc(&mut ctx, &mut out, size, align, allocator) };
+            assert_eq!(
+                status,
+                err::UNSUPPORTED,
+                "size {size}, alignment {align}, allocator {allocator}"
+            );
+            assert_eq!(ctx.pending_error, err::UNSUPPORTED);
+            assert_eq!(ctx.text, crate::unsupported_block(size, align, allocator));
+            assert_eq!(out, SENTINEL, "the slot is written only on AZ_OK");
+            assert!(
+                ctx.text.starts_with("unsupported explicit block: "),
+                "{}",
+                ctx.text
+            );
+        }
+        // R21 frees nothing and records the same code: the next failing step
+        // or the end of the program reports it (6.5).
+        let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        let mut out = SENTINEL;
+        // SAFETY: `ctx` is live; `out` is a live slot.
+        unsafe {
+            crate::azro_mem_block_alloc(&mut ctx, &mut out, 8, 8, HOST_ALLOCATOR);
+            crate::azro_mem_block_release(&mut ctx, out, 8, 8, 7);
+        }
+        assert_eq!(ctx.pending_error, err::UNSUPPORTED);
+        // The block is still live: releasing it with the host allocator is
+        // the one release it receives.
+        // SAFETY: `out` holds the pointer R20 returned for the layout (8, 8).
+        unsafe { crate::azro_mem_block_release(&mut ctx, out, 8, 8, HOST_ALLOCATOR) };
+    }
+
+    #[test]
+    fn r20_stores_13_for_a_size_that_overflows_and_15_for_an_exhausted_host() {
+        let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        let mut out = SENTINEL;
+        // SAFETY: `ctx` is live and owned by this test; `out` is a live slot.
+        let status =
+            unsafe { crate::azro_mem_block_alloc(&mut ctx, &mut out, i64::MAX, 2, HOST_ALLOCATOR) };
+        assert_eq!(status, err::SIZE_LIMIT);
+        assert_eq!(ctx.pending_error, err::SIZE_LIMIT);
+        assert_eq!(
+            ctx.text,
+            "size limit exceeded: 9223372036854775807 bytes with alignment 2"
+        );
+        assert_eq!(out, SENTINEL);
+        // SAFETY: `ctx` is live; `out` is a live slot.
+        let status =
+            unsafe { crate::azro_mem_block_alloc(&mut ctx, &mut out, i64::MAX, 1, HOST_ALLOCATOR) };
+        assert_eq!(status, err::OUT_OF_MEMORY);
+        assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
+        assert_eq!(ctx.text, "memory error: out of memory");
+        assert_eq!(out, SENTINEL);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    #[test]
+    fn r20_refuses_an_alignment_that_is_not_a_power_of_two_with_7() {
+        let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        for (size, align) in [(8i64, 3i64), (8, 0), (8, 12)] {
+            let mut out = SENTINEL;
+            // SAFETY: `ctx` is live and owned by this test; `out` is a live slot.
+            let status = unsafe {
+                crate::azro_mem_block_alloc(&mut ctx, &mut out, size, align, HOST_ALLOCATOR)
+            };
+            assert_eq!(status, err::INTERNAL, "alignment {align}");
+            assert_eq!(out, SENTINEL);
+            assert!(
+                ctx.text
+                    .starts_with("internal error: invalid explicit layout: "),
+                "{}",
+                ctx.text
+            );
+        }
+        // A null output slot is a fault of the caller: code 7, nothing written.
+        // SAFETY: `ctx` is live; the slot is null on purpose.
+        let status = unsafe {
+            crate::azro_mem_block_alloc(&mut ctx, std::ptr::null_mut(), 8, 8, HOST_ALLOCATOR)
+        };
+        assert_eq!(status, err::INTERNAL);
+        assert!(ctx.text.contains("azro_mem_block_alloc"), "{}", ctx.text);
+    }
+
+    #[test]
+    fn a_size_of_zero_allocates_nothing_and_releases_nothing() {
+        let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        let mut out = SENTINEL;
+        // SAFETY: `ctx` is live and owned by this test; `out` is a live slot.
+        let status =
+            unsafe { crate::azro_mem_block_alloc(&mut ctx, &mut out, 0, 8, HOST_ALLOCATOR) };
+        assert_eq!(status, err::OK);
+        assert_eq!(
+            out as usize, 1,
+            "the dangling address of a block of zero bytes"
+        );
+        // SAFETY: `out` is the dangling address R20 gave for (0, 8).
+        unsafe { crate::azro_mem_block_release(&mut ctx, out, 0, 8, HOST_ALLOCATOR) };
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
+    #[test]
+    fn r21_records_7_for_a_null_address_and_refuses_a_layout_that_matches_no_allocation() {
+        let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        // SAFETY: `ctx` is live; the address is null on purpose.
+        unsafe {
+            crate::azro_mem_block_release(&mut ctx, std::ptr::null_mut(), 8, 8, HOST_ALLOCATOR)
+        };
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        assert!(ctx.text.contains("azro_mem_block_release"), "{}", ctx.text);
+        // A layout no allocation can have (an alignment that is not a power
+        // of two) frees nothing: it names no block the host allocator holds.
+        let dangling = NonNull::<u8>::dangling();
+        // SAFETY: the layout is refused before any memory is touched.
+        let refused = unsafe { raw_release(dangling, 8, 3) };
+        assert_eq!(refused, Err(Status::Layout));
+        // SAFETY: the layout (0, 8) owns no memory.
+        let empty = unsafe { raw_release(dangling, 0, 8) };
+        assert_eq!(empty, Ok(()));
+    }
+
+    /// The invariant of one layout per owner local: the layout of the
+    /// release is the layout of the allocation. The ledger allocator counts
+    /// a release whose layout matches no live allocation; two allocations of
+    /// different layouts into one local would make the release after their
+    /// join a mismatch, which the translation refuses before any code runs.
+    #[test]
+    fn two_blocks_of_different_layouts_are_released_with_their_own_layouts() {
+        let ledger: &'static Ledger = Box::leak(Box::default());
+        let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        let first = Block::with_allocator(&mut ctx, 0_u64, 8, ledger).unwrap();
+        let second = Block::with_allocator(&mut ctx, 0_u128, 16, ledger).unwrap();
+        assert_eq!(ledger.allocations.load(Ordering::SeqCst), 2);
+        drop(first);
+        drop(second);
+        assert_eq!(ledger.releases.load(Ordering::SeqCst), 2);
+        assert_eq!(ledger.mismatched.load(Ordering::SeqCst), 0);
     }
 }

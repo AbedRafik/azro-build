@@ -109,13 +109,37 @@
 //! lowering refuses it as an argument or a returned value, because the
 //! function releases its handle on its exit. Every other `dyn.binop` stays
 //! refused, as before.
+//!
+//! The explicit memory domain (AZ-0145, slice 1): inside a `mem explicit`
+//! function, `mem.block.alloc` calls R20, `azro_mem_block_alloc`, with the
+//! constant layout of the element type (`int` and `float`: 8 bytes, aligned
+//! 8) and the host allocator, tests the status, stores the value into the
+//! block and the address into the frame slot of its owner local (A2: one
+//! `alloca` per owner local, which every allocation into it fills);
+//! `mem.block.borrow` loads that slot, and the reference is the address;
+//! `mem.block.read` loads the element through an owner's slot or a
+//! reference; `mem.block.release` calls R21, `azro_mem_block_release`, with
+//! the same layout. The releases the ownership analysis places are not
+//! instructions of the IR: the pipeline publishes its side tables beside the
+//! module ([`azro_verify_pipeline::ExplicitFunction`]),
+//! [`release_plan::plan`] resolves their positions to points of the IR, and
+//! the lowering emits them through [`block::lower_releases`]: the sites and
+//! the flag stores before the instruction of their point, the assignment
+//! releases before the first instruction of theirs, and the cleanup of a
+//! return before it. A function that holds a `mem.*` instruction with no
+//! plan is refused: the translation and the lowering never disagree
+//! silently. A `ref<T>` block parameter is a `phi` of `ptr`.
 
-use std::collections::{HashMap, HashSet};
+pub mod block;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use azro_ir::{
     BinaryOp, Block, ErrorCode, Function, Instruction, Kind, Label, Module as IrModule, Op,
     OperatorCode, Terminator, Type, UnaryOp, ValueId,
 };
+use azro_ownership::ReleaseMode as Mode;
+use azro_verify_pipeline::{ExplicitFunction, IrPoint};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::{Builder, BuilderError};
 use inkwell::context::Context;
@@ -131,6 +155,9 @@ use inkwell::{FloatPredicate, IntPredicate};
 
 use crate::LoweringError;
 use crate::abi;
+use crate::release_plan::{self, PlanError, ReleaseEntry, ReleasePlan};
+
+use block::{Leaf, ReleaseContext, lower_releases};
 
 fn unsupported(
     position: impl Into<String>,
@@ -144,6 +171,13 @@ fn unsupported(
     }
 }
 
+/// A reason the lowering composes at run time, kept for the process: a
+/// [`LoweringError::Unsupported`] names its reason by a `&'static str`, and
+/// the process reports the refusal and ends.
+fn leaked(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
 /// The reason a type is outside the slice.
 fn type_reason(ty: &Type) -> Option<&'static str> {
     match ty {
@@ -153,10 +187,18 @@ fn type_reason(ty: &Type) -> Option<&'static str> {
         | Type::Float
         | Type::Str
         | Type::Dynamic
-        | Type::Union(_) => None,
+        | Type::Union(_)
+        // The explicit domain (AZ-0145): an owner or a reference lives
+        // inside its function, never at a boundary ([`Abi::boundary`]).
+        | Type::Own { .. }
+        | Type::Ref { .. } => None,
         Type::Function => Some("function values are outside the slice"),
     }
 }
+
+/// Why a value of the explicit domain does not cross a function boundary
+/// (AZ-0145, section 3.6, rule 3).
+const EXPLICIT_BOUNDARY: &str = "an owner or a reference of the explicit memory domain does not cross a function boundary: it is released by its function, and no form passes it";
 
 /// Why a shift of another count than a constant in `0..=63` is refused.
 const SHIFT_COUNT: &str = "a shift whose count is not a constant in 0..=63: its error edge goes through R12, which the runtime does not implement";
@@ -194,6 +236,13 @@ enum Val<'ctx> {
         data: PointerValue<'ctx>,
         len: IntValue<'ctx>,
     },
+    /// An owner of the explicit domain, `own<T, A>` (AZ-0145, A2): the frame
+    /// slot of its owner local, an `alloca` of `ptr` that holds the address
+    /// of its block. Every value bound to the local lowers to that slot.
+    Slot(PointerValue<'ctx>),
+    /// A reference of the explicit domain, `ref<T>`: the address of the
+    /// block it refers into, as R20 returned it.
+    Ptr(PointerValue<'ctx>),
 }
 
 impl<'ctx> Val<'ctx> {
@@ -205,6 +254,9 @@ impl<'ctx> Val<'ctx> {
             Self::Float(_) => Type::Float,
             Self::Box(_) => Type::Dynamic,
             Self::Str { .. } => Type::Str,
+            Self::Slot(_) | Self::Ptr(_) => {
+                unreachable!("a value of the explicit domain writes its type (V11)")
+            }
         }
     }
 
@@ -216,6 +268,8 @@ impl<'ctx> Val<'ctx> {
             Self::Int(value) | Self::Bool(value) => BasicValueEnum::IntValue(value),
             Self::Float(value) => BasicValueEnum::FloatValue(value),
             Self::Box(value) => BasicValueEnum::StructValue(value),
+            // A slot or an address crosses an edge as the pointer it is.
+            Self::Slot(slot) | Self::Ptr(slot) => BasicValueEnum::PointerValue(slot),
             Self::Str { .. } => unreachable!("a str crosses as its box"),
         }
     }
@@ -244,10 +298,17 @@ struct Abi<'ctx> {
     concat: FunctionValue<'ctx>,
     /// R19, the release of a handle.
     release: FunctionValue<'ctx>,
+    /// R20, the allocation of an explicit block: the address goes to a
+    /// caller's slot on `AZ_OK`.
+    mem_alloc: FunctionValue<'ctx>,
+    /// R21, the release of an explicit block; it returns nothing.
+    mem_release: FunctionValue<'ctx>,
     /// The intrinsic `llvm.floor.f64`, for `fmod` and `ffloor_div`.
     floor: FunctionValue<'ctx>,
     /// The intrinsic `llvm.pow.f64`, for `fpow`.
     pow: FunctionValue<'ctx>,
+    /// The type of a pointer, for the slots of the owners and the addresses.
+    ptr: inkwell::types::PointerType<'ctx>,
 }
 
 impl<'ctx> Abi<'ctx> {
@@ -366,6 +427,28 @@ impl<'ctx> Abi<'ctx> {
             Self::fn_type(&void, &[f64.into(), f64.into()], Some(f64.into())),
             None,
         );
+        // R20: `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
+        // int64_t size, int64_t align, int32_t allocator)` (AZ-0145).
+        let mem_alloc = module.add_function(
+            abi::R20_MEM_BLOCK_ALLOC,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), i64.into(), i32.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R21: `void azro_mem_block_release(azro_thread_t* ctx, void* address,
+        // int64_t size, int64_t align, int32_t allocator)`.
+        let mem_release = module.add_function(
+            abi::R21_MEM_BLOCK_RELEASE,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), i64.into(), i32.into()],
+                None,
+            ),
+            None,
+        );
         Self {
             i1,
             i8,
@@ -382,12 +465,17 @@ impl<'ctx> Abi<'ctx> {
             str_cmp,
             concat,
             release,
+            mem_alloc,
+            mem_release,
             floor,
             pow,
+            ptr,
         }
     }
 
-    /// The LLVM type of a value inside a function, `None` for `none`.
+    /// The LLVM type of a value inside a function, `None` for `none`. An
+    /// owner or a reference of the explicit domain is a pointer: the slot
+    /// of the owner local, or the address of the reference.
     fn scalar(&self, ty: &Type) -> Result<Option<BasicTypeEnum<'ctx>>, &'static str> {
         match ty {
             Type::Int => Ok(Some(self.i64.into())),
@@ -395,15 +483,18 @@ impl<'ctx> Abi<'ctx> {
             Type::Float => Ok(Some(self.f64.into())),
             Type::Dynamic | Type::Union(_) | Type::Str => Ok(Some(self.value.into())),
             Type::None => Ok(None),
+            Type::Own { .. } | Type::Ref { .. } => Ok(Some(self.ptr.into())),
             other => Err(type_reason(other).expect("a type outside the slice has a reason")),
         }
     }
 
     /// The LLVM type of a value at a function boundary (ABI 4.1): a `bool`
-    /// is one byte.
+    /// is one byte. An owner or a reference of the explicit domain never
+    /// crosses one (V12; AZ-0145, section 3.6, rule 3).
     fn boundary(&self, ty: &Type) -> Result<Option<BasicTypeEnum<'ctx>>, &'static str> {
         match ty {
             Type::Bool => Ok(Some(self.i8.into())),
+            Type::Own { .. } | Type::Ref { .. } => Err(EXPLICIT_BOUNDARY),
             other => self.scalar(other),
         }
     }
@@ -434,6 +525,8 @@ fn raises(op: &Op) -> bool {
             | Op::Print { .. }
             | Op::DynBinop { .. }
             | Op::DynUnop { .. }
+            // R20 returns a status: a failed allocation takes the error edge.
+            | Op::MemBlockAlloc { .. }
     )
 }
 
@@ -517,9 +610,29 @@ fn string_literals(ir: &IrModule) -> Vec<&str> {
 }
 
 /// Lowers one verified Typed IR module to an LLVM module of `context`.
+///
+/// The module holds no plan of releases: a function that holds a `mem.*`
+/// instruction of the explicit domain is refused, since the lowering never
+/// releases an owner without the tables of the ownership analysis
+/// ([`lower_module_with_releases`] lowers a module with them).
 pub fn lower_module<'ctx>(
     context: &'ctx Context,
     ir: &IrModule,
+) -> Result<Module<'ctx>, LoweringError> {
+    lower_module_with_releases(context, ir, &BTreeMap::new())
+}
+
+/// Lowers one verified Typed IR module to an LLVM module of `context`, with
+/// the publication of each `mem explicit` function of the module: its
+/// ownership analysis and the correspondence with the IR
+/// (`azro_verify_pipeline::translate_module_with_ownership`). A function
+/// that holds a `mem.*` instruction and has no publication is refused: the
+/// plan of its releases cannot be built, and nothing is lowered through a
+/// fallback.
+pub fn lower_module_with_releases<'ctx>(
+    context: &'ctx Context,
+    ir: &IrModule,
+    explicit: &BTreeMap<String, ExplicitFunction>,
 ) -> Result<Module<'ctx>, LoweringError> {
     if let Err(report) = azro_ir::verify::verify_module(ir) {
         return Err(LoweringError::TypedIr(report.to_string()));
@@ -581,6 +694,60 @@ pub fn lower_module<'ctx>(
         );
         functions.insert(function.name.as_str(), value);
     }
+    // The plan of the releases of each explicit function, built before any
+    // function lowers: a function that holds a form of the domain without a
+    // publication is refused here (AZ-0145, section 3.6, rule 11).
+    let mut plans: BTreeMap<&str, ReleasePlan> = BTreeMap::new();
+    for function in &ir.functions {
+        let holds = function
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .any(|instruction| {
+                matches!(
+                    instruction.op,
+                    Op::MemBlockAlloc { .. }
+                        | Op::MemBlockBorrow { .. }
+                        | Op::MemBlockRead { .. }
+                        | Op::MemBlockRelease { .. }
+                )
+            });
+        let position = format!("@{}", function.name.as_str());
+        match (explicit.get(function.name.as_str()), holds) {
+            (Some(published), _) => {
+                let plan =
+                    release_plan::plan(function, published).map_err(|error| match error {
+                        PlanError::ExitNotLowered { .. } => unsupported(
+                            position,
+                            format!("the ownership analysis of {}", function.name.as_str()),
+                            "the analysis places a release on an exit this slice does not lower: \
+                         an owner still held where the scope it is declared in ends, or on the \
+                         edge of a call that may fail",
+                        ),
+                        // The other failures of the plan are errors of the compiler:
+                        // the translation and the analysis disagree.
+                        error => unsupported(
+                            position,
+                            format!("the plan of the releases of {}", function.name.as_str()),
+                            leaked(format!("the plan of the releases cannot be built: {error}")),
+                        ),
+                    })?;
+                plans.insert(function.name.as_str(), plan);
+            }
+            (None, true) => {
+                return Err(unsupported(
+                    position,
+                    format!(
+                        "a form of the explicit memory domain in {}",
+                        function.name.as_str()
+                    ),
+                    "a `mem.*` instruction in a function the ownership analysis does not cover: \
+                     translate the module with `translate_module_with_ownership`",
+                ));
+            }
+            (None, false) => {}
+        }
+    }
     // The private constant of every string literal of the module (ABI 3.2):
     // one per distinct text, numbered in order of first use and read by
     // every function. Like `functions`, the map is built here and only read
@@ -626,6 +793,10 @@ pub fn lower_module<'ctx>(
             plan: abi::string_plan(function),
             handle_slots: Vec::new(),
             handle_of: HashMap::new(),
+            release_plan: plans.remove(function.name.as_str()),
+            owner_slots: HashMap::new(),
+            owner_of_value: HashMap::new(),
+            flag_slots: Vec::new(),
         }
         .lower()?;
     }
@@ -672,6 +843,16 @@ struct FunctionLowerer<'f, 'ctx> {
     handle_slots: Vec<PointerValue<'ctx>>,
     /// The handle slot of each concatenation, by the value it defines.
     handle_of: HashMap<&'f str, PointerValue<'ctx>>,
+    /// The plan of the releases of a `mem explicit` function (AZ-0145);
+    /// `None` for every other function.
+    release_plan: Option<ReleasePlan>,
+    /// The frame slot of each owner local, by name (A2: one per owner local).
+    owner_slots: HashMap<String, PointerValue<'ctx>>,
+    /// The frame slot of the owner local each value of `own<T, A>` is bound
+    /// to, by value: the slot the value lowers to.
+    owner_of_value: HashMap<String, PointerValue<'ctx>>,
+    /// The frame slot of each drop flag, by the index the analysis gave it.
+    flag_slots: Vec<PointerValue<'ctx>>,
 }
 
 impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
@@ -847,6 +1028,18 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 "a managed string does not cross a function boundary in this slice: the function \
                  releases its handle on every exit (rule M5), so an argument or a returned value \
                  would carry a released handle",
+            ));
+        }
+        // AZ-0145, section 3.6, rule 3: an owner or a reference of the explicit
+        // domain does not cross a function boundary either (V12).
+        if matches!(
+            self.types.get(id.as_str()),
+            Some(Type::Own { .. } | Type::Ref { .. })
+        ) {
+            return Err(unsupported(
+                position,
+                format!("the value {id} of the explicit memory domain"),
+                EXPLICIT_BOUNDARY,
             ));
         }
         Ok(())
@@ -1038,12 +1231,238 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             self.handle_slots.push(slot);
             self.handle_of.insert(id, slot);
         }
+        // The frame slot of every owner local and of every drop flag exists
+        // before any block lowers (A2): a release in any block reads them,
+        // whatever the order of the blocks. A slot starts empty: the owner
+        // holds no block before its first allocation, and a path that
+        // reaches a release under a flag without allocating finds the flag
+        // clear.
+        if let Some(plan) = &self.release_plan {
+            let owners: Vec<(String, Vec<String>)> = plan
+                .owners
+                .iter()
+                .map(|owner| {
+                    (
+                        owner.name.clone(),
+                        owner
+                            .values
+                            .iter()
+                            .map(|value| value.as_str().to_owned())
+                            .collect(),
+                    )
+                })
+                .collect();
+            let flags = plan.flags.len();
+            for (name, values) in owners {
+                let slot = self.entry_null_slot(&format!("owner.{name}."))?;
+                for value in values {
+                    self.owner_of_value.insert(value, slot);
+                }
+                self.owner_slots.insert(name, slot);
+            }
+            for _ in 0..flags {
+                let slot = self.entry_flag_slot()?;
+                self.flag_slots.push(slot);
+            }
+        }
         for block in &self.ir.blocks {
             if self.reachable.contains(block.label.as_str()) {
                 self.lower_block(block)?;
             }
         }
         Ok(())
+    }
+
+    /// An `alloca` of a pointer in the prologue `entry` that holds the null
+    /// pointer from the start of the function: the slot of an owner local,
+    /// empty until its first allocation stores the address of a block.
+    fn entry_null_slot(&mut self, prefix: &str) -> Result<PointerValue<'ctx>, LoweringError> {
+        let slot = self.entry_alloca(self.abi.ptr, prefix)?;
+        let current = self.builder.get_insert_block();
+        let term = self
+            .entry_term
+            .expect("the prologue is built before any instruction");
+        self.builder.position_before(&term);
+        let null = self.abi.ptr.const_null();
+        let stored = self
+            .builder
+            .build_store(slot, null)
+            .map_err(|error| self.llvm(format!("@{}", self.ir.name.as_str()), error));
+        if let Some(current) = current {
+            self.builder.position_at_end(current);
+        }
+        stored?;
+        Ok(slot)
+    }
+
+    /// An `alloca` of a byte in the prologue `entry` that holds zero from
+    /// the start of the function: the slot of a drop flag.
+    fn entry_flag_slot(&mut self) -> Result<PointerValue<'ctx>, LoweringError> {
+        let slot = self.entry_alloca(self.abi.i8, "flag.")?;
+        let current = self.builder.get_insert_block();
+        let term = self
+            .entry_term
+            .expect("the prologue is built before any instruction");
+        self.builder.position_before(&term);
+        let stored = self
+            .builder
+            .build_store(slot, self.abi.i8.const_zero())
+            .map_err(|error| self.llvm(format!("@{}", self.ir.name.as_str()), error));
+        if let Some(current) = current {
+            self.builder.position_at_end(current);
+        }
+        stored?;
+        Ok(slot)
+    }
+
+    /// The frame slot of the owner local that the `own<T, A>` value `id` is
+    /// bound to (A2): every allocation into the local stored its address
+    /// there. Missing only if the plan and the IR disagree.
+    fn owner_slot(
+        &self,
+        id: &ValueId,
+        position: &str,
+    ) -> Result<PointerValue<'ctx>, LoweringError> {
+        self.owner_of_value
+            .get(id.as_str())
+            .copied()
+            .ok_or_else(|| {
+                self.internal(
+                    position,
+                    format!(
+                        "the owner {id} is bound to no owner local: the plan and the IR disagree"
+                    ),
+                )
+            })
+    }
+
+    /// What the lowering of a release point needs for this function.
+    fn release_context(&self) -> ReleaseContext<'ctx> {
+        ReleaseContext {
+            release: self.abi.mem_release,
+            ctx: self.ctx(),
+            allocator: abi::HOST_ALLOCATOR,
+            pointer_type: self.abi.ptr,
+            flag_type: self.abi.i8,
+            flags: self.flag_slots.clone(),
+        }
+    }
+
+    /// The leaf of one released owner of the plan: the slot of its local,
+    /// its drop flag when it has one, and its layout.
+    fn leaf_of(&self, entry: &ReleaseEntry, position: &str) -> Result<Leaf<'ctx>, LoweringError> {
+        let owner = *self.owner_slots.get(&entry.owner).ok_or_else(|| {
+            self.internal(
+                position,
+                format!(
+                    "the owner `{}` has no frame slot: the plan and the IR disagree",
+                    entry.owner
+                ),
+            )
+        })?;
+        let flag = match entry.mode {
+            Mode::Always => None,
+            Mode::IfFlag(flag) => {
+                if flag >= self.flag_slots.len() {
+                    return Err(unsupported(
+                        position,
+                        format!("the release of `{}`", entry.owner),
+                        "a release under a drop flag the analysis did not publish",
+                    ));
+                }
+                Some(flag)
+            }
+        };
+        Ok(Leaf {
+            owner,
+            flag,
+            size: abi::ELEMENT_SIZE,
+            align: i64::from(entry.align),
+        })
+    }
+
+    /// Emits the releases of `entries` at the position of the builder, one
+    /// per owner, through [`lower_releases`]: the builder continues after
+    /// them, in the last continuation block when a release was under a flag.
+    fn lower_release_entries(
+        &mut self,
+        entries: &[ReleaseEntry],
+        prefix: &str,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut leaves = Vec::with_capacity(entries.len());
+        for entry in entries {
+            leaves.push((self.leaf_of(entry, position)?, entry.mode));
+        }
+        let context = self.release_context();
+        lower_releases(
+            self.context,
+            self.builder,
+            self.value,
+            &context,
+            &leaves,
+            prefix,
+        )
+        .map_err(|error| LoweringError::Llvm {
+            position: position.to_owned(),
+            message: error.to_string(),
+        })
+    }
+
+    /// Stores `value` into the slot of a drop flag.
+    fn store_flag(&mut self, flag: usize, set: bool, position: &str) -> Result<(), LoweringError> {
+        let Some(slot) = self.flag_slots.get(flag).copied() else {
+            return Err(unsupported(
+                position,
+                format!("the drop flag {flag}"),
+                "a drop flag the analysis did not publish",
+            ));
+        };
+        let value = self.abi.i8.const_int(u64::from(set), false);
+        self.builder
+            .build_store(slot, value)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
+    }
+
+    /// Emits what the plan places at `point` (AZ-0145, section 3.5): the
+    /// flags set there first, so that a release under a flag reads the value
+    /// of its path; the releases of the last-use sites; the flags cleared
+    /// there; then, before an instruction, the assignment releases of the
+    /// statement that begins there, and, before a `ret`, the cleanup of the
+    /// exit of that block. The releases may end the current block with a
+    /// branch around a release under a flag: the builder then continues in
+    /// the block that follows.
+    fn lower_plan_at(&mut self, point: &IrPoint, terminator: bool) -> Result<(), LoweringError> {
+        let Some(plan) = &self.release_plan else {
+            return Ok(());
+        };
+        let position = format!("@{}/{}/{}", self.ir.name.as_str(), point.block, point.index);
+        let sets = plan.sets_at(point).to_vec();
+        let clears = plan.clears_at(point).to_vec();
+        let sites: Vec<ReleaseEntry> = plan.sites_at(point).to_vec();
+        let assignments: Vec<ReleaseEntry> = if terminator {
+            Vec::new()
+        } else {
+            plan.assignments_at(point).to_vec()
+        };
+        let exits: Vec<ReleaseEntry> = if terminator {
+            plan.exit_at(point).to_vec()
+        } else {
+            Vec::new()
+        };
+        for flag in sets {
+            self.store_flag(flag, true, &position)?;
+        }
+        self.lower_release_entries(&sites, "site.", &position)?;
+        for flag in clears {
+            self.store_flag(flag, false, &position)?;
+        }
+        self.lower_release_entries(&assignments, "assign.", &position)?;
+        self.lower_release_entries(&exits, "exit.", &position)
     }
 
     /// The prologue `entry`: for a function the call-depth bracket of 5.2,
@@ -1237,13 +1656,36 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     Type::Dynamic | Type::Union(_) | Type::Str,
                     BasicValueEnum::StructValue(struct_),
                 ) => Val::Box(struct_),
+                // The explicit domain (AZ-0145, A2): the parameter of a block
+                // where two bindings of a reference, or of an owner local,
+                // merge is a pointer: the address of the reference, or the
+                // slot of the owner local, the same on every edge.
+                (Type::Ref { .. }, BasicValueEnum::PointerValue(address)) => Val::Ptr(address),
+                (Type::Own { .. }, BasicValueEnum::PointerValue(slot)) => Val::Slot(slot),
                 _ => unreachable!("a phi has the type of its parameter"),
             };
             self.define(&param.name, param.ty.clone(), lowered);
         }
         for (index, instruction) in block.instrs.iter().enumerate() {
+            // What the plan places before this instruction (AZ-0145).
+            self.lower_plan_at(
+                &IrPoint {
+                    block: label.to_owned(),
+                    index,
+                },
+                false,
+            )?;
             self.lower_instruction(instruction, &self.position(label, index))?;
         }
+        // The sites, the flag stores and the cleanup of the exit that lie at
+        // the entry of the terminator.
+        self.lower_plan_at(
+            &IrPoint {
+                block: label.to_owned(),
+                index: block.instrs.len(),
+            },
+            true,
+        )?;
         self.lower_terminator(&block.term, &self.position(label, block.instrs.len()))
     }
 
@@ -1305,10 +1747,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .map_err(build)?;
                 (meta, address)
             }
-            Val::Box(_) => {
+            Val::Box(_) | Val::Slot(_) | Val::Ptr(_) => {
                 return Err(self.internal(
                     position,
-                    "a box is boxed again where the verifier admitted a scalar",
+                    "a box, an owner or a reference is boxed again where the verifier admitted a scalar",
                 ));
             }
         };
@@ -1568,6 +2010,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                             position,
                             instruction_text(instruction),
                             "truthiness of a float is outside the slice",
+                        ));
+                    }
+                    Val::Slot(_) | Val::Ptr(_) => {
+                        return Err(unsupported(
+                            position,
+                            instruction_text(instruction),
+                            "an owner or a reference of the explicit memory domain has no truthiness",
                         ));
                     }
                 };
@@ -1958,6 +2407,160 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 // R3 returns AZ_ERR_OUTPUT on a failing standard output.
                 let status = self.status(call, position)?;
                 self.branch_on_error(status, position)?;
+            }
+            // The explicit memory domain (AZ-0145, section 2.3). R20
+            // allocates the block and writes its address into the slot of the
+            // owner local, its `out` argument, on `AZ_OK` alone: one slot per
+            // owner local (A2), filled by every allocation into it. The status
+            // is tested, then the value is stored into the block. The layout
+            // is the one of the element type: 8 bytes, aligned as written.
+            Op::MemBlockAlloc { value, align } => {
+                let slot = result
+                    .map(|id| self.owner_slot(id, position))
+                    .transpose()?
+                    .ok_or_else(|| self.internal(position, "mem.block.alloc defines no value"))?;
+                let written = ty.clone().expect("V11: the result type is written");
+                let Type::Own {
+                    align: written_align,
+                    ..
+                } = &written
+                else {
+                    return Err(self.internal(
+                        position,
+                        "mem.block.alloc writes a type other than own<T, A>",
+                    ));
+                };
+                if *written_align != *align {
+                    return Err(self.internal(
+                        position,
+                        "mem.block.alloc aligns otherwise than its result type says",
+                    ));
+                }
+                // The value is a scalar of 8 bytes (V11: the type of the
+                // element); a pointer is opaque in LLVM, so the store through
+                // the address takes its type from the value.
+                let stored = match self.value(value)? {
+                    Val::Int(int) => BasicValueEnum::IntValue(int),
+                    Val::Float(float) => BasicValueEnum::FloatValue(float),
+                    _ => {
+                        return Err(self.internal(
+                            position,
+                            "the value of an explicit block is not a scalar of 8 bytes",
+                        ));
+                    }
+                };
+                let size = self.abi.i64.const_int(abi::ELEMENT_SIZE as u64, false);
+                let alignment = self.abi.i64.const_int(u64::from(*align), false);
+                let allocator = self.abi.i32.const_int(abi::HOST_ALLOCATOR as u64, true);
+                let call = self
+                    .builder
+                    .build_call(
+                        self.abi.mem_alloc,
+                        &[
+                            self.ctx().into(),
+                            slot.into(),
+                            size.into(),
+                            alignment.into(),
+                            allocator.into(),
+                        ],
+                        "",
+                    )
+                    .map_err(|error| self.llvm(position, error))?;
+                // R20 returns its status: the error 13, the error 15 on an
+                // exhausted host memory, the error 14; the error edge follows.
+                let status = self.status(call, position)?;
+                self.branch_on_error(status, position)?;
+                let address = self
+                    .builder
+                    .build_load(self.abi.ptr, slot, "mem.block")
+                    .map_err(|error| self.llvm(position, error))?
+                    .into_pointer_value();
+                self.builder
+                    .build_store(address, stored)
+                    .map_err(|error| self.llvm(position, error))?;
+                if let Some(id) = result {
+                    self.define(id, written, Val::Slot(slot));
+                }
+            }
+            // The reference is the address in the slot of the owner; no
+            // service is called.
+            Op::MemBlockBorrow { owner } => {
+                let slot = self.owner_slot(owner, position)?;
+                let address = self
+                    .builder
+                    .build_load(self.abi.ptr, slot, &name)
+                    .map_err(|error| self.llvm(position, error))?
+                    .into_pointer_value();
+                define(self, Val::Ptr(address));
+            }
+            // A load through the slot of an owner or through a reference: a
+            // plain load through a pointer an explicit service wrote.
+            Op::MemBlockRead { pointer } => {
+                let address = match self.value(pointer)? {
+                    Val::Slot(slot) => self
+                        .builder
+                        .build_load(self.abi.ptr, slot, "")
+                        .map_err(|error| self.llvm(position, error))?
+                        .into_pointer_value(),
+                    Val::Ptr(address) => address,
+                    _ => {
+                        return Err(self.internal(
+                            position,
+                            format!("operand {pointer} is not an owner or a reference"),
+                        ));
+                    }
+                };
+                let ty = instruction
+                    .ty
+                    .clone()
+                    .expect("V11: the result type is written");
+                let lowered = match ty {
+                    Type::Int => Val::Int(
+                        self.builder
+                            .build_load(self.abi.i64, address, &name)
+                            .map_err(|error| self.llvm(position, error))?
+                            .into_int_value(),
+                    ),
+                    Type::Float => Val::Float(
+                        self.builder
+                            .build_load(self.abi.f64, address, &name)
+                            .map_err(|error| self.llvm(position, error))?
+                            .into_float_value(),
+                    ),
+                    _ => {
+                        return Err(unsupported(
+                            position,
+                            instruction_text(instruction),
+                            "the element type of an explicit block is int or float in this slice",
+                        ));
+                    }
+                };
+                define(self, lowered);
+            }
+            // The explicit `release(o)`: R21 on the address in the slot. The
+            // service returns nothing; nothing is tested after the call.
+            Op::MemBlockRelease { owner } => {
+                let slot = self.owner_slot(owner, position)?;
+                let leaf = Leaf {
+                    owner: slot,
+                    flag: None,
+                    size: abi::ELEMENT_SIZE,
+                    align: i64::from(azro_ir::BLOCK_ALIGN),
+                };
+                let context = self.release_context();
+                block::lower_release(
+                    self.context,
+                    self.builder,
+                    self.value,
+                    &context,
+                    leaf,
+                    Mode::Always,
+                    "explicit.",
+                )
+                .map_err(|error| LoweringError::Llvm {
+                    position: position.to_owned(),
+                    message: error.to_string(),
+                })?;
             }
         }
         Ok(())

@@ -169,8 +169,17 @@ named_codes! {
         WrongArgCount => "AZ_ERR_WRONG_ARG_COUNT",
         SizeLimit => "AZ_ERR_SIZE_LIMIT",
         Unsupported => "AZ_ERR_UNSUPPORTED",
+        OutOfMemory => "AZ_ERR_OUT_OF_MEMORY",
     }
 }
+
+/// The host allocator of the explicit domain, the only one of the first
+/// slice (`RUNTIME_ABI.md`, R20): `0`.
+pub const ALLOCATOR_GLOBAL: i32 = 0;
+
+/// The alignment of every explicit block of the first slice: the natural
+/// alignment of `int` and `float`, the two element types it admits.
+pub const BLOCK_ALIGN: u32 = 8;
 
 /// A source location `@line:column`, with a 1-based line and column: the
 /// position of the one source token that section 4.13 assigns to the family of
@@ -216,6 +225,32 @@ pub enum Type {
     Union(Vec<Type>),
     /// `dynamic`: a box of any kind.
     Dynamic,
+    /// `own<T, A>`: the address of an owned block of the explicit domain that
+    /// holds one `T`, placed at a multiple of `A`. The value is one word; the
+    /// owner of a block releases it exactly once (AZ-0145, slice 1). `T` is
+    /// `int` or `float`: an element type with a release at any depth is
+    /// refused by the verifier (V11).
+    Own { element: Box<Type>, align: u32 },
+    /// `ref<T>`: a shared reference into an owner of a `T`, the address of its
+    /// block. It holds no value and releases nothing (AZ-0145, slice 1).
+    Ref { element: Box<Type> },
+}
+
+impl Type {
+    /// The element type of an `own<T, A>` or a `ref<T>`.
+    pub fn element(&self) -> Option<&Type> {
+        match self {
+            Type::Own { element, .. } | Type::Ref { element } => Some(element),
+            _ => None,
+        }
+    }
+
+    /// Whether the type is an owner or a reference of the explicit domain: a
+    /// value that does not cross a function boundary and never reaches a box
+    /// (V12).
+    pub fn is_explicit(&self) -> bool {
+        matches!(self, Type::Own { .. } | Type::Ref { .. })
+    }
 }
 
 impl fmt::Display for Type {
@@ -237,6 +272,8 @@ impl fmt::Display for Type {
                     .join(", ")
             ),
             Self::Dynamic => f.write_str("dynamic"),
+            Self::Own { element, align } => write!(f, "own<{element}, {align}>"),
+            Self::Ref { element } => write!(f, "ref<{element}>"),
         }
     }
 }
@@ -356,6 +393,24 @@ pub enum Op {
     },
     /// `dyn.unop O %a -> dynamic` (4.11).
     DynUnop { op: OperatorCode, operand: ValueId },
+    /// `mem.block.alloc %v, align A -> own<T, A>`: the explicit domain
+    /// allocates a block of one `T` through the host allocator (R20), stores
+    /// `v` into it and gives its owner. The element type is the written result
+    /// type; `A` is a power of two of at least 8 (V11). Raises: the error
+    /// edge of a failed allocation.
+    MemBlockAlloc { value: ValueId, align: u32 },
+    /// `mem.block.borrow %o -> ref<T>`: the shared reference into the owner
+    /// `%o`; the reference is the address of the block, no service is called.
+    MemBlockBorrow { owner: ValueId },
+    /// `mem.block.read %p -> T`: the element of the owner or of the reference
+    /// `%p`, a load through a pointer an explicit service wrote. Raises
+    /// nothing.
+    MemBlockRead { pointer: ValueId },
+    /// `mem.block.release %o`: the explicit `release(o)`: R21 returns the
+    /// memory of the block to the host allocator. The releases the ownership
+    /// analysis places are not instructions of the IR; they are a side table
+    /// the lowering reads.
+    MemBlockRelease { owner: ValueId },
 }
 
 /// The opcodes with one operand.

@@ -163,6 +163,10 @@ fn op_text(op: &Op) -> String {
         Op::Print { operand } => format!("print {operand}"),
         Op::DynBinop { op, lhs, rhs } => format!("dyn.binop {op} {lhs}, {rhs}"),
         Op::DynUnop { op, operand } => format!("dyn.unop {op} {operand}"),
+        Op::MemBlockAlloc { value, align } => format!("mem.block.alloc {value}, align {align}"),
+        Op::MemBlockBorrow { owner } => format!("mem.block.borrow {owner}"),
+        Op::MemBlockRead { pointer } => format!("mem.block.read {pointer}"),
+        Op::MemBlockRelease { owner } => format!("mem.block.release {owner}"),
     }
 }
 
