@@ -138,10 +138,6 @@ dependencies = [
 [[package]]
 name = "azro-pkg"
 version = "0.1.0"
-dependencies = [
- "azro-ast",
- "azro-diagnostics",
-]
 
 [[package]]
 name = "azro-runtime"

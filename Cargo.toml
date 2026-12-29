@@ -30,6 +30,5 @@ repository = "https://github.com/AbedRafik/azro-lang"
 [workspace.dependencies]
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
-colored = "3"
 unicode-ident = "1"
 libc = "0.2"
