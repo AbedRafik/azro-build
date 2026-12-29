@@ -151,7 +151,7 @@ pub fn lower_releases<'ctx>(
 ) -> Result<(), ReleaseError> {
     let mut groups: Vec<Group<'ctx>> = Vec::new();
     for (leaf, mode) in releases {
-        if *mode == ReleaseMode::IfFlag && leaf.flag.is_none() {
+        if matches!(mode, ReleaseMode::IfFlag(_)) && leaf.flag.is_none() {
             return Err(ReleaseError(
                 "a release under a flag for a leaf that has none".to_string(),
             ));
