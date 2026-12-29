@@ -2,7 +2,11 @@
 //!
 //! A place is used only when it is initialized on every path that reaches the
 //! use, and a place that was moved from or released is not used before a new
-//! initialization. The checks read the three initialization dataflows at the
+//! initialization. The target of an assignment receives a value and is not a
+//! use, with one exception: a write into a part of an owner (`o.f = g()`,
+//! `write(o.f)`) is a use of the block of the owner, which must hold a value
+//! there, since the part has no storage of its own (rule D2 of decision
+//! D-AZ-0142-1). The checks read the three initialization dataflows at the
 //! entry of each point; they change nothing in the body.
 
 use crate::access::{definition, place_name, statement_accesses, terminator_accesses};
@@ -135,11 +139,21 @@ pub fn check_moves(
         }
 
         for access in &accesses {
-            // The target of an assignment receives a value; it is not a use.
-            if kind
+            let assigned = kind
                 .and_then(definition)
-                .is_some_and(|target| target == access.place)
-            {
+                .is_some_and(|target| target == access.place);
+            // A write into a part of an owner (`o.f = g()`, by `Init`, `Copy`,
+            // `Move` or `Write`) is a use of the block of the owner (rule D2
+            // of decision D-AZ-0142-1), as the model of the release at the
+            // last use reads it: the block must hold a value, and the check
+            // names the owner. Otherwise the owner would be written through
+            // a block never allocated, or released already.
+            let owner_block = access.kind == crate::access::AccessKind::Write
+                && !access.place.through_reference()
+                && !access.place.is_plain_local()
+                && body.locals[access.place.base.0].kind.needs_release();
+            // The target of an assignment receives a value; it is not a use.
+            if assigned && !owner_block {
                 continue;
             }
             let name = place_name(body, &access.place);
@@ -150,11 +164,28 @@ pub fn check_moves(
                 paths.get(&access.place)
             };
             let Some(path) = root else { continue };
-            // A place that may be uninitialized was moved or released when it
-            // was initialized once and holds no value on any path; it was
-            // never initialized, or not on every path, otherwise.
-            let moved = ever[index].contains(path.0) && !maybe_init[index].contains(path.0);
-            if uninit[index].contains(path.0) {
+            // The owner of the block a write goes into, checked first: its
+            // name, its path, and the part written.
+            let block = owner_block.then(|| {
+                (
+                    place_name(body, &Place::local(access.place.base)),
+                    paths.root[access.place.base.0],
+                    name.clone(),
+                )
+            });
+            // A plain write then checks the part itself, as a read would.
+            let part = (!assigned).then_some((name.clone(), path, name.clone()));
+            let mut reported = false;
+            for (name, path, written) in block.into_iter().chain(part) {
+                // A place that may be uninitialized was moved or released
+                // when it was initialized once and holds no value on any
+                // path; it was never initialized, or not on every path,
+                // otherwise.
+                let moved = ever[index].contains(path.0) && !maybe_init[index].contains(path.0);
+                if !uninit[index].contains(path.0) {
+                    continue;
+                }
+                reported = true;
                 if moved {
                     let moved = last_move_reaching(paths, &moves_at, &reaches, path, index);
                     let role = access.role;
@@ -188,11 +219,17 @@ pub fn check_moves(
                             diagnostic
                         }
                         _ => {
+                            // A write into a part of an owner uses the owner.
+                            let message = if written == name {
+                                format!("use of moved value `{name}`")
+                            } else {
+                                format!("write into `{written}` uses moved value `{name}`")
+                            };
                             let mut diagnostic = Diagnostic::new(
                                 DiagnosticKind::Moved,
                                 position,
                                 name.clone(),
-                                format!("use of moved value `{name}`"),
+                                message,
                             );
                             if let Some(moved) = &moved {
                                 let text = if released {
@@ -207,11 +244,16 @@ pub fn check_moves(
                     };
                     result.diagnostics.push(diagnostic);
                 } else {
+                    let message = if written == name {
+                        format!("`{name}` is not initialized on every path")
+                    } else {
+                        format!("write into `{written}`: `{name}` is not initialized on every path")
+                    };
                     let mut diagnostic = Diagnostic::new(
                         DiagnosticKind::Uninitialized,
                         position,
                         name.clone(),
-                        format!("`{name}` is not initialized on every path"),
+                        message,
                     );
                     if let Some(branch) = skipping_branch(
                         body,
@@ -229,6 +271,9 @@ pub fn check_moves(
                     }
                     result.diagnostics.push(diagnostic);
                 }
+                break;
+            }
+            if reported {
                 continue;
             }
             if access.kind == crate::access::AccessKind::Write {

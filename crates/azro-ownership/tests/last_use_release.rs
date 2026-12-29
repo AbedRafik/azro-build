@@ -684,9 +684,9 @@ fn x4() -> Body {
 }
 
 /// X4 as the review wrote it, the owner never initialized as a whole:
-/// `let rec (2); rec.a = g() (3); rec.b = h() (4); use(rec.a) (5)`. Its
-/// tables alone are read (T-S1-23): the model refuses the body, since the
-/// first write uses a block that was never allocated.
+/// `let rec (2); rec.a = g() (3); rec.b = h() (4); use(rec.a) (5)`. Refused
+/// at its first write, which uses a block that was never allocated
+/// (`x4_unallocated_is_refused_at_its_first_write`).
 fn x4_unallocated() -> Body {
     let mut f = Fixture::new("x4_unallocated");
     let rec = f.declared("rec", 2);
@@ -1768,26 +1768,37 @@ fn t_s1_23_two_leaves_of_one_owner_form_one_release() {
 }
 
 /// The body of X4 as the review wrote it, the owner never initialized as a
-/// whole: prints the tables of the analysis and the verdict of the model.
-/// The analysis accepts the body; the model refuses it at the first write,
-/// which uses a block that was never allocated (a gap of the move checker
-/// that predates the decision, recorded in the findings of TYPES-09). Run
-/// with `--nocapture` to read it.
+/// whole: `let rec (2); rec.a = g() (3); rec.b = h() (4); use(rec.a) (5)`.
+/// A write into a part of an owner is a use of its block: the analysis
+/// refuses the body at its first write, as the model does, and no table
+/// releases a block that was never allocated. Before the rule, the analysis
+/// accepted the body with two `Always` sites.
 #[test]
-fn probe_x4_unallocated() {
+fn x4_unallocated_is_refused_at_its_first_write() {
     let body = x4_unallocated();
     let analysis = analyze(&body);
-    print!("{}", tables("x4_unallocated", &body));
+    assert_eq!(
+        analysis.identifiers(),
+        vec!["E-MEM-UNINIT", "E-MEM-UNINIT"],
+        "{}",
+        analysis.render("test.az")
+    );
+    assert_eq!(analysis.diagnostics[0].position, position(3));
+    assert_eq!(
+        analysis.diagnostics[0].message,
+        "write into `rec.a`: `rec` is not initialized on every path"
+    );
+    assert_eq!(analysis.diagnostics[1].position, position(4));
+    // The model refuses the body at the same write.
     let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         model::check("x4_unallocated", &body, &analysis)
     }));
-    match verdict {
-        Ok(()) => println!("  model: accepted"),
-        Err(payload) => println!(
-            "  model: refused: {}",
-            payload
-                .downcast_ref::<String>()
-                .map_or_else(String::new, Clone::clone)
-        ),
-    }
+    let refused = verdict
+        .err()
+        .and_then(|payload| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    assert!(
+        refused.contains("use of `rec` that holds no value"),
+        "the model refuses the first write: {refused}"
+    );
 }

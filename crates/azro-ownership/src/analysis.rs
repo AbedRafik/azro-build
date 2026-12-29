@@ -13,7 +13,7 @@ use crate::dataflow::{
     backward_fixpoint, forward_fixpoint,
 };
 use crate::diagnostics::Diagnostic;
-use crate::facts::{Body, Place};
+use crate::facts::{Body, LocalId, Place};
 use crate::move_paths::MovePaths;
 use crate::moves::{InitState, MoveOut, check_moves, init_states};
 use std::collections::HashMap;
@@ -32,6 +32,11 @@ pub struct Analysis {
     pub moves: Vec<MoveOut>,
     /// The loans: one per borrow statement.
     pub loans: Vec<Loan>,
+    /// The reference parameters of the body: each holds the reference the
+    /// caller passed, the root of the loans that borrow through it.
+    pub parameters: Vec<LocalId>,
+    /// The locals that may hold the reference of each reference parameter.
+    pub parameter_holders: Vec<Vec<LocalId>>,
     /// The loans in scope at the entry of each reachable point.
     pub loans_in_scope: Vec<LoansAtPoint>,
     /// The conflicts between an access and a loan in scope.
@@ -117,6 +122,8 @@ pub fn analyze(body: &Body) -> Analysis {
         init_states: init_states(body, &cfg, &paths, &uninit, &ever),
         moves: moves.moves,
         loans: borrows.loans,
+        parameters: borrows.parameters,
+        parameter_holders: borrows.parameter_holders,
         loans_in_scope: borrows.loans_in_scope,
         conflicts: borrows.conflicts,
         cleanup: cleanup.cleanups,

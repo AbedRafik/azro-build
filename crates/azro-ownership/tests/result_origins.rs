@@ -219,6 +219,36 @@ fn the_parameter_reference_returned_as_it_is() {
     assert_eq!(table(&analysis), vec![(3, vec![Place::local(p)])]);
 }
 
+#[test]
+fn a_reference_parameter_passed_on_keeps_its_origin() {
+    // `q = p (2); return q (3)`: the local holds the reference of the caller.
+    let mut f = Fixture::new("f");
+    let p = f.reference_parameter("p", LocalKind::SharedRef, 1);
+    let q = f.builder.local("q", LocalKind::SharedRef, position(2));
+    f.builder
+        .copy(Place::local(q), Place::local(p), position(2));
+    f.builder
+        .return_(Operand::Place(Place::local(q)), position(3));
+    let body = f.finish();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(table(&analysis), vec![(3, vec![Place::local(p)])]);
+    assert_eq!(analysis.parameter_holders, vec![vec![p, q]]);
+
+    // The reference of an exclusive parameter moves: `q = move p`.
+    let mut f = Fixture::new("f");
+    let p = f.reference_parameter("p", LocalKind::ExclusiveRef, 1);
+    let q = f.builder.local("q", LocalKind::ExclusiveRef, position(2));
+    f.builder
+        .move_(Place::local(q), Place::local(p), position(2));
+    f.builder
+        .return_(Operand::Place(Place::local(q)), position(3));
+    let body = f.finish();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(table(&analysis), vec![(3, vec![Place::local(p)])]);
+}
+
 // ----- no reference returned -----
 
 #[test]
@@ -359,7 +389,8 @@ fn a_reborrow_of_a_local_owner_returned_in_a_branch_stays_refused() {
 #[test]
 fn a_reborrow_of_a_reference_parameter() {
     // `r = &mut (*m).y` with `m` a reference parameter: the loan extends no
-    // loan of the function; its origin is the path into the parameter.
+    // loan of the function; its root is the parameter, so its resolved place
+    // is the path into it.
     let mut f = Fixture::new("f");
     let m = f.reference_parameter("m", LocalKind::ExclusiveRef, 1);
     let r = f.exclusive("r", Place::local(m).deref().field(1, "y"), 3);
@@ -369,10 +400,14 @@ fn a_reborrow_of_a_reference_parameter() {
     let analysis = analyze(&body);
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
     assert_eq!(table(&analysis), vec![(5, vec![m.y()])]);
-    assert!(
-        analysis.loans[0].resolved.is_empty(),
-        "the resolved places of the crate stay those of today"
+    assert_eq!(
+        analysis.loans[0].resolved,
+        vec![m.y()],
+        "the root of a loan through a reference parameter is the parameter"
     );
+    assert!(analysis.loans[0].parents.is_empty());
+    assert_eq!(analysis.parameters, vec![m]);
+    assert_eq!(analysis.parameter_holders, vec![vec![m]]);
 }
 
 #[test]

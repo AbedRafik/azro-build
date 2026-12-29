@@ -6,9 +6,14 @@
 //! reference, or a reference derived from it by a reborrow, is still live
 //! there: it ends after the last use of the reference. An access or a move
 //! that overlaps a loan in scope conflicts with it, unless both are shared.
-//! The loans in scope at a return give the origins of the value returned
-//! there ([`result_origins`]): a projection of these tables, which a caller
-//! will read (decision D-AZ-0143-1).
+//! A reference parameter is the holder of the reference the caller passed: a
+//! loan that borrows through it is rooted at the parameter ([`Loan::resolved`]
+//! names `p.x` for `(*p).x`), and an access through it, or through a local
+//! that received its reference, resolves to the same places, so that a
+//! reborrow through a parameter is protected like a reborrow through a local
+//! owner. The loans in scope at a return give the origins of the value
+//! returned there ([`result_origins`]): a projection of these tables, which a
+//! caller will read (decision D-AZ-0143-1).
 
 use crate::access::{AccessKind, place_name, statement_accesses, terminator_accesses};
 use crate::cfg::{Cfg, ExitKind, Point};
@@ -33,7 +38,10 @@ pub struct Loan {
     /// The borrowed place as the statement writes it.
     pub place: Place,
     /// The places the loan borrows once the dereferences are resolved: one
-    /// per loan it is derived from, or the place itself.
+    /// per loan it is derived from, or the place itself. A loan that borrows
+    /// through a reference parameter, or through a local that holds the
+    /// reference of a parameter, is rooted at the parameter: `p.x` names the
+    /// place `(*p).x` in the referent of the caller's reference.
     pub resolved: Vec<Place>,
     /// The loans a reborrow extends.
     pub parents: Vec<LoanId>,
@@ -68,12 +76,62 @@ pub struct BorrowAnalysis {
     pub loans: Vec<Loan>,
     /// The locals that may hold the reference of each loan.
     pub holders: Vec<Vec<LocalId>>,
+    /// The reference parameters of the body, in the order of the locals.
+    pub parameters: Vec<LocalId>,
+    /// The locals that may hold the reference of each reference parameter:
+    /// the reference the caller passed, which no loan of this function
+    /// created. A parameter holds its own; a copy or a move of a reference
+    /// local adds holders, as for a loan. A reborrow through it is a loan of
+    /// this function, rooted at the parameter.
+    pub parameter_holders: Vec<Vec<LocalId>>,
     pub loans_in_scope: Vec<LoansAtPoint>,
     pub conflicts: Vec<Conflict>,
     pub diagnostics: Vec<Diagnostic>,
     /// The loans in scope at the entry of each point, before the loan a
     /// borrow creates there.
     pub scope_at: Vec<Vec<LoanId>>,
+}
+
+/// Whether `local` is a reference parameter: the reference the caller passed,
+/// which no loan of this function created.
+fn is_reference_parameter(body: &Body, local: LocalId) -> bool {
+    let local = &body.locals[local.0];
+    local.is_parameter && local.kind.is_reference()
+}
+
+/// The reference parameters of the body, in the order of the locals.
+fn reference_parameters(body: &Body) -> Vec<LocalId> {
+    (0..body.locals.len())
+        .map(LocalId)
+        .filter(|&local| is_reference_parameter(body, local))
+        .collect()
+}
+
+/// The reference parameters whose reference `local` may hold at the point of
+/// index `index`: the callers' references a loan through `local` borrows
+/// through. Each row of the holder states after the rows of the loans is one
+/// reference parameter.
+fn callers_held(
+    holder_states: &[BitSet],
+    parameters: &[LocalId],
+    loan_count: usize,
+    locals: usize,
+    index: usize,
+    local: LocalId,
+) -> Vec<LocalId> {
+    parameters
+        .iter()
+        .enumerate()
+        .filter(|(row, _)| holder_states[index].contains((loan_count + row) * locals + local.0))
+        .map(|(_, parameter)| *parameter)
+        .collect()
+}
+
+/// Adds `place` to `places` unless it is there already.
+fn push_unique(places: &mut Vec<Place>, place: Place) {
+    if !places.contains(&place) {
+        places.push(place);
+    }
 }
 
 /// The loans a point may create: one per borrow statement.
@@ -123,25 +181,37 @@ pub fn places_overlap(a: &Place, b: &Place) -> bool {
 /// The forward problem of the holders: the pairs (loan, local) such that the
 /// local may hold the reference of the loan. A reborrow through a reference
 /// and a copy or a move of a reference local add holders; nothing removes
-/// them, since the liveness of the local ends the loan.
+/// them, since the liveness of the local ends the loan. A reference parameter
+/// is the holder of the reference the caller passed, from the entry of the
+/// function: one row per reference parameter follows the rows of the loans,
+/// spread by a copy or a move of a reference local as a loan is. A reborrow
+/// through the caller's reference creates a loan of this function, rooted at
+/// the parameter ([`Loan::resolved`]), and adds no holder of the row.
 struct Holders<'a> {
     body: &'a Body,
     cfg: &'a Cfg,
     issues: &'a [Option<LoanId>],
     loan_count: usize,
+    parameters: &'a [LocalId],
 }
 
 impl ForwardProblem for Holders<'_> {
     fn bits(&self) -> usize {
-        self.loan_count * self.body.locals.len()
+        (self.loan_count + self.parameters.len()) * self.body.locals.len()
     }
 
     fn initial(&self) -> BitSet {
-        BitSet::new(self.bits())
+        let locals = self.body.locals.len();
+        let mut state = BitSet::new(self.bits());
+        for (row, parameter) in self.parameters.iter().enumerate() {
+            state.set((self.loan_count + row) * locals + parameter.0);
+        }
+        state
     }
 
     fn statement(&self, point: Point, state: &mut BitSet) {
         let locals = self.body.locals.len();
+        let rows = self.loan_count + self.parameters.len();
         let block = &self.body.blocks[point.block.0];
         if point.index == block.statements.len() {
             return;
@@ -164,9 +234,9 @@ impl ForwardProblem for Holders<'_> {
             }
             StatementKind::Move { target, source } | StatementKind::Copy { target, source } => {
                 if target.is_plain_local() && source.is_plain_local() {
-                    for loan in 0..self.loan_count {
-                        if state.contains(loan * locals + source.base.0) {
-                            state.set(loan * locals + target.base.0);
+                    for row in 0..rows {
+                        if state.contains(row * locals + source.base.0) {
+                            state.set(row * locals + target.base.0);
                         }
                     }
                 }
@@ -232,21 +302,33 @@ pub fn analyze_borrows(
 ) -> BorrowAnalysis {
     let issues = loan_issues(body, cfg);
     let loan_count = issues.iter().flatten().count();
+    let parameters = reference_parameters(body);
     let holders_problem = Holders {
         body,
         cfg,
         issues: &issues,
         loan_count,
+        parameters: &parameters,
     };
     let holder_states = forward_fixpoint(cfg, &holders_problem);
     let locals = body.locals.len();
     let mut holders: Vec<Vec<LocalId>> = vec![Vec::new(); loan_count];
+    let mut parameter_holders: Vec<Vec<LocalId>> = vec![Vec::new(); parameters.len()];
     for state in &holder_states {
         for loan in 0..loan_count {
             for local in 0..locals {
                 if state.contains(loan * locals + local) && !holders[loan].contains(&LocalId(local))
                 {
                     holders[loan].push(LocalId(local));
+                }
+            }
+        }
+        for row in 0..parameters.len() {
+            for local in 0..locals {
+                if state.contains((loan_count + row) * locals + local)
+                    && !parameter_holders[row].contains(&LocalId(local))
+                {
+                    parameter_holders[row].push(LocalId(local));
                 }
             }
         }
@@ -296,12 +378,15 @@ pub fn analyze_borrows(
             });
         }
     }
-    // The resolved places of a reborrow come from its parents; a loop may
-    // create a parent after its derived loan in the order of the points.
+    // The resolved places of a reborrow come from its parents; a loan that
+    // borrows through the reference of a parameter, directly or through a
+    // local that holds it, is rooted at the parameter; a loop may create a
+    // parent after its derived loan in the order of the points.
     loop {
         let mut changed = false;
         for loan in 0..loan_count {
             let (place, parents) = (loans[loan].place.clone(), loans[loan].parents.clone());
+            let index = cfg.index_of(loans[loan].point);
             let resolved = if place.through_reference() {
                 let tail = &place.projections[1..];
                 let mut resolved = Vec::new();
@@ -309,6 +394,16 @@ pub fn analyze_borrows(
                     for borrowed in &loans[parent.0].resolved {
                         resolved.push(borrowed.clone().append(tail));
                     }
+                }
+                for parameter in callers_held(
+                    &holder_states,
+                    &parameters,
+                    loan_count,
+                    locals,
+                    index,
+                    place.base,
+                ) {
+                    push_unique(&mut resolved, Place::local(parameter).append(tail));
                 }
                 resolved
             } else {
@@ -351,6 +446,8 @@ pub fn analyze_borrows(
     let mut analysis = BorrowAnalysis {
         loans,
         holders,
+        parameters,
+        parameter_holders,
         loans_in_scope,
         conflicts: Vec::new(),
         diagnostics: Vec::new(),
@@ -448,79 +545,24 @@ pub struct ResultOrigins {
     pub origins: Vec<Place>,
 }
 
-/// Whether `local` is a reference parameter: the reference the caller passed,
-/// which no loan of this function created.
-fn is_reference_parameter(body: &Body, local: LocalId) -> bool {
-    let local = &body.locals[local.0];
-    local.is_parameter && local.kind.is_reference()
-}
-
-/// Adds `place` to `places` unless it is there already.
-fn push_unique(places: &mut Vec<Place>, place: Place) {
-    if !places.contains(&place) {
-        places.push(place);
-    }
-}
-
-/// The places each loan borrows, as [`Loan::resolved`] with the root that
-/// `resolved` leaves empty. A loan that borrows through a reference parameter
-/// extends no loan of this function, so its parents are empty and so is
-/// `resolved`; the referent of the parameter has the parameter itself as its
-/// origin, and a reborrow of that loan borrows the path into it. The loop is
-/// the one that resolves the loans: a loop may create a parent after the loan
-/// derived from it in the order of the points.
-fn loan_origins(body: &Body, loans: &[Loan]) -> Vec<Vec<Place>> {
-    let mut origins: Vec<Vec<Place>> = vec![Vec::new(); loans.len()];
-    loop {
-        let mut changed = false;
-        for loan in loans {
-            let mut next = Vec::new();
-            if loan.place.through_reference() {
-                let tail = &loan.place.projections[1..];
-                for parent in &loan.parents {
-                    for place in &origins[parent.0] {
-                        push_unique(&mut next, place.clone().append(tail));
-                    }
-                }
-                if loan.parents.is_empty() && is_reference_parameter(body, loan.place.base) {
-                    push_unique(&mut next, Place::local(loan.place.base).append(tail));
-                }
-            } else {
-                next.push(loan.place.clone());
-            }
-            if next != origins[loan.id.0] {
-                origins[loan.id.0] = next;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    origins
-}
-
 /// The places the reference `local` may hold at the point of index `index`
-/// points into: the origins of every loan in scope there whose reference
-/// `local` may hold, and, for a reference parameter, the parameter itself,
-/// since the reference the caller passed points into its own referent.
-fn reference_origins(
-    body: &Body,
-    borrows: &BorrowAnalysis,
-    loan_origins: &[Vec<Place>],
-    index: usize,
-    local: LocalId,
-) -> Vec<Place> {
+/// points into: the resolved places of every loan in scope there whose
+/// reference `local` may hold, and, for a local that may hold the reference
+/// of a parameter, the parameter itself, since the reference the caller
+/// passed points into its own referent.
+fn reference_origins(borrows: &BorrowAnalysis, index: usize, local: LocalId) -> Vec<Place> {
     let mut origins = Vec::new();
     for loan in &borrows.scope_at[index] {
         if borrows.holders[loan.0].contains(&local) {
-            for place in &loan_origins[loan.0] {
+            for place in &borrows.loans[loan.0].resolved {
                 push_unique(&mut origins, place.clone());
             }
         }
     }
-    if is_reference_parameter(body, local) {
-        push_unique(&mut origins, Place::local(local));
+    for (row, holders) in borrows.parameter_holders.iter().enumerate() {
+        if holders.contains(&local) {
+            push_unique(&mut origins, Place::local(borrows.parameters[row]));
+        }
     }
     origins
 }
@@ -541,7 +583,6 @@ fn reference_origins(
 ///
 /// The entries are in the order of the points of the exits.
 pub fn result_origins(body: &Body, cfg: &Cfg, borrows: &BorrowAnalysis) -> Vec<ResultOrigins> {
-    let loan_origins = loan_origins(body, &borrows.loans);
     let mut result = Vec::new();
     for edge in &cfg.edges {
         if edge.exit != Some(ExitKind::Return) {
@@ -551,14 +592,13 @@ pub fn result_origins(body: &Body, cfg: &Cfg, borrows: &BorrowAnalysis) -> Vec<R
         let block = &body.blocks[edge.from.block.0];
         let origins = match &block.terminator.kind {
             TerminatorKind::Return(Operand::Place(place)) if place.is_plain_local() => {
-                reference_origins(body, borrows, &loan_origins, index, place.base)
+                reference_origins(borrows, index, place.base)
             }
             TerminatorKind::Return(Operand::Borrow { place, .. }) => {
                 if place.through_reference() {
                     let tail = &place.projections[1..];
                     let mut origins = Vec::new();
-                    for origin in reference_origins(body, borrows, &loan_origins, index, place.base)
-                    {
+                    for origin in reference_origins(borrows, index, place.base) {
                         push_unique(&mut origins, origin.append(tail));
                     }
                     origins
@@ -595,6 +635,8 @@ fn check_conflicts(
     analysis: &mut BorrowAnalysis,
 ) {
     let locals = body.locals.len();
+    let loan_count = analysis.loans.len();
+    let parameters = reference_parameters(body);
     let mut reported: Vec<(usize, LoanId, String)> = Vec::new();
     for (index, &point) in cfg.points.iter().enumerate() {
         let block = &body.blocks[point.block.0];
@@ -620,18 +662,32 @@ fn check_conflicts(
         }
         for access in &accesses {
             let through = access.place.through_reference();
+            // An access through a reference goes into the referent of the
+            // reference its base holds: the places of the loans the base may
+            // hold, and the referent of a reference parameter whose reference
+            // the base may hold (the parameter itself, or a local that
+            // received it by a copy, a move or a reborrow).
+            let held =
+                |row: usize| holder_states[index].contains(row * locals + access.place.base.0);
             let own: Vec<LoanId> = if through {
-                (0..analysis.loans.len())
-                    .filter(|loan| {
-                        holder_states[index].contains(loan * locals + access.place.base.0)
-                            && analysis.scope_at[index].contains(&LoanId(*loan))
-                    })
+                (0..loan_count)
+                    .filter(|loan| held(*loan) && analysis.scope_at[index].contains(&LoanId(*loan)))
                     .map(LoanId)
                     .collect()
             } else {
                 Vec::new()
             };
-            let resolved: Vec<Place> = if through {
+            let callers: Vec<LocalId> = if through {
+                parameters
+                    .iter()
+                    .enumerate()
+                    .filter(|(row, _)| held(loan_count + row))
+                    .map(|(_, parameter)| *parameter)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut resolved: Vec<Place> = if through {
                 own.iter()
                     .flat_map(|loan| {
                         analysis.loans[loan.0]
@@ -643,12 +699,42 @@ fn check_conflicts(
             } else {
                 vec![access.place.clone()]
             };
+            for parameter in &callers {
+                push_unique(
+                    &mut resolved,
+                    Place::local(*parameter).append(&access.place.projections[1..]),
+                );
+            }
             let access_name = match access.role {
                 "shared borrow" | "exclusive borrow" => {
                     borrow_name(access_kind_to_borrow(access.kind))
                 }
                 _ => access.role,
             };
+            // A write through a shared reference of the caller: the rule of
+            // a write through a shared borrow, for a reference no loan of
+            // this function created.
+            if access.kind == AccessKind::Write
+                && let Some(parameter) = callers.iter().find(|parameter| {
+                    body.locals[parameter.0].kind == crate::facts::LocalKind::SharedRef
+                })
+            {
+                let name = place_name(body, &access.place);
+                let reference = &body.locals[parameter.0];
+                let mut diagnostic = Diagnostic::new(
+                    DiagnosticKind::Access,
+                    position,
+                    name.clone(),
+                    format!("write of `{name}` through a shared reference"),
+                );
+                diagnostic = diagnostic.with_label(
+                    reference.position,
+                    format!("`{}` is a shared reference of the caller", reference.name),
+                );
+                analysis.diagnostics.push(diagnostic);
+                // One diagnostic per access.
+                continue;
+            }
             for loan in analysis.scope_at[index].clone() {
                 let borrowed = &analysis.loans[loan.0];
                 if own.contains(&loan) {
