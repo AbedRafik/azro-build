@@ -10,14 +10,16 @@
 //! static strings, is a service of the design (slice R1e): 6.2 lists its
 //! prototype and 6.3 describes it.
 //!
-//! Nothing here creates a managed heap object: there is no GC and no heap.
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
-//! Rust type crosses the boundary (7).
+//! Rust type crosses the boundary (7). No service of version 1 creates a
+//! managed object (M3); the managed heap lives in [`heap`], which R1 starts
+//! and R2 stops.
 //!
 //! The services of the explicit domain (decision D-05) live in [`explicit`]:
 //! they are Rust services beside the ABI services and add no C symbol.
 
 pub mod explicit;
+pub mod heap;
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -60,6 +62,14 @@ pub mod kind {
     /// produces none; the `rooted<T>` wrapper of the explicit domain carries
     /// this kind.
     pub const REF: u8 = 16;
+    /// `AZVK_LIST` (3.3): a rooted handle to a managed list. No box of this
+    /// kind is produced; the number is the kind of the list container, an
+    /// object of the managed heap ([`heap`]).
+    pub const LIST: u8 = 6;
+    /// `AZVK_STR` (3.3): a rooted handle to a managed string. No box of this
+    /// kind is produced; the number is the kind of a managed string, an
+    /// object of the managed heap ([`heap::new_string`]).
+    pub const STR: u8 = 17;
 }
 
 /// Error codes of 6.1.
@@ -83,6 +93,12 @@ pub mod err {
     /// 13: `size limit exceeded: <limit>` (6.1). No service of version 1
     /// raises it; the explicit domain raises it for a size that overflows.
     pub const SIZE_LIMIT: i32 = 13;
+    /// 14: `unsupported in slice 0: <detail>` (6.1). The managed heap raises
+    /// it on a target that has no collector.
+    pub const UNSUPPORTED: i32 = 14;
+    /// 15: `memory error: out of memory`: the managed heap cannot hold a
+    /// request, after every collection it could run.
+    pub const OUT_OF_MEMORY: i32 = 15;
 }
 
 /// The default `max_call_depth` (5.2): 1000 nested calls.
@@ -180,6 +196,11 @@ pub struct AzroThread {
     /// Appended after the text (M6: the thread state grows at the end): the
     /// root structure the `rooted<T>` handles name and the collector scans.
     roots: RootStructure,
+    /// Appended after the roots (M6): the mutator context of the managed heap,
+    /// once R1 has bound this thread; `None` before and on a target that has
+    /// no heap.
+    #[cfg(all(unix, feature = "managed-heap"))]
+    mutator: Option<Box<heap::MutatorContext>>,
 }
 
 impl AzroThread {
@@ -194,6 +215,8 @@ impl AzroThread {
             max_call_depth,
             text: String::new(),
             roots: RootStructure::new(),
+            #[cfg(all(unix, feature = "managed-heap"))]
+            mutator: None,
         }
     }
 
@@ -208,6 +231,19 @@ impl AzroThread {
     /// domain.
     pub fn roots_mut(&mut self) -> &mut RootStructure {
         &mut self.roots
+    }
+
+    /// Installs the mutator context of the managed heap on this thread, when
+    /// the heap binds it.
+    #[cfg(all(unix, feature = "managed-heap"))]
+    pub(crate) fn set_mutator(&mut self, mutator: Box<heap::MutatorContext>) {
+        self.mutator = Some(mutator);
+    }
+
+    /// The mutator context of this thread, when it is bound to the heap.
+    #[cfg(all(unix, feature = "managed-heap"))]
+    pub(crate) fn mutator_mut(&mut self) -> Option<&mut heap::MutatorContext> {
+        self.mutator.as_deref_mut()
     }
 }
 
@@ -436,7 +472,19 @@ pub unsafe extern "C" fn azro_rt_init(abi_version: i32) -> *mut AzroThread {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    Box::into_raw(Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH)))
+    // The state is boxed before the heap binds the thread: the collector
+    // knows a mutator thread by the address of its state, which must not
+    // move until R2.
+    let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+    if let Err(error) =
+        heap::initialize(heap::DEFAULT_HEAP_BYTES).and_then(|()| heap::bind(&mut ctx))
+    {
+        runtime_fatal(format_args!(
+            "cannot start the managed heap: {}",
+            error.text()
+        ));
+    }
+    Box::into_raw(ctx)
 }
 
 /// R2: `void azro_rt_shutdown(azro_thread_t* ctx)`.
@@ -450,8 +498,20 @@ pub unsafe extern "C" fn azro_rt_shutdown(ctx: *mut AzroThread) {
         return;
     }
     let _ = std::io::stdout().flush();
-    // SAFETY: `ctx` is the pointer R1 returned and is not used after this call.
-    drop(unsafe { Box::from_raw(ctx) });
+    // The mutator ends before the workers stop, and the workers stop before
+    // the state is freed: a worker may still reach a mutator until it exits.
+    // SAFETY: `ctx` is the pointer R1 returned; it is used for the last time
+    // by the two calls below.
+    unsafe {
+        heap::unbind(&mut *ctx);
+        if let Err(error) = heap::shutdown() {
+            runtime_fatal(format_args!(
+                "cannot stop the managed heap: {}",
+                error.text()
+            ));
+        }
+        drop(Box::from_raw(ctx));
+    }
 }
 
 /// R3: `azro_status_t azro_io_print_value(azro_thread_t* ctx, const azro_value_t* value)`.

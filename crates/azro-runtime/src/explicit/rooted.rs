@@ -19,11 +19,16 @@
 //!   the call, and the handle that named it is refused afterwards with
 //!   [`Status::UnknownHandle`].
 //!
-//! Version 1 of the runtime has no collector and creates no managed object:
-//! the default write barrier does nothing, and [`ManagedRef`] is an opaque
-//! 64-bit reference that the runtime never dereferences. A managed reference
-//! crosses into explicit storage only as [`Rooted`], whose representation is
-//! the box of kind `AZVK_REF` (proposal 2.2 and 5.3, decision D-09).
+//! The managed heap of the runtime ([`crate::heap`]) is the collector that
+//! scans these slots: a [`ManagedRef`] is the address of a managed object as
+//! the collector sees it, and the live slots of the structure are the roots of
+//! the thread. The explicit domain itself never dereferences a reference and
+//! depends on no collector: the slots are words, and the heap reads them. A
+//! store into a root slot needs no write barrier under LXR, which recounts the
+//! roots at every pause, so the default barrier does nothing. A managed
+//! reference crosses into explicit storage only as [`Rooted`], whose
+//! representation is the box of kind `AZVK_REF` (proposal 2.2 and 5.3,
+//! decision D-09).
 
 use std::marker::PhantomData;
 
@@ -31,9 +36,10 @@ use crate::{AzroThread, AzroValue, kind};
 
 use super::status::{Status, fail};
 
-/// The reference of a managed object as the collector sees it. The runtime of
-/// version 1 never dereferences it: it stores it, hands it to the barrier and
-/// to the scan, and compares its bits.
+/// The reference of a managed object as the collector sees it: the address of
+/// its header word, or zero for no object. This module never dereferences it:
+/// it stores it, hands it to the scan, and compares its bits. Only the managed
+/// heap reads through it, and only between collections (rule M2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct ManagedRef(u64);
@@ -191,6 +197,18 @@ impl RootStructure {
                 visit(&mut slot.reference);
             }
         }
+    }
+
+    /// The addresses of the words that hold the references of the live slots,
+    /// in order of registration. The collector scans and rewrites these words
+    /// in place at a pause, which is how a handle survives a moving object:
+    /// the address of a word is stable while the thread is bound (the vector
+    /// grows only from the mutator thread, which is parked during a pause).
+    pub fn live_slot_addresses(&self) -> impl Iterator<Item = *mut ManagedRef> + '_ {
+        self.slots
+            .iter()
+            .filter(|slot| slot.live)
+            .map(|slot| std::ptr::from_ref(&slot.reference).cast_mut())
     }
 
     /// The number of live slots.

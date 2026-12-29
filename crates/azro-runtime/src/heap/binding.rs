@@ -1,0 +1,379 @@
+//! The binding of Azro to MMTk: the seven traits MMTk calls, implemented for
+//! [`AzroVM`].
+//!
+//! MMTk reaches the VM through static traits, so the binding has no state of
+//! its own: the process-wide state (the MMTk instance, the bound mutator
+//! threads and their parking, the GC worker threads) lives in [`super::state`]
+//! and the thread state of each mutator.
+//!
+//! The contracts the binding keeps:
+//!
+//! - **Layout.** A reference is the object start ([`super::object`]). The
+//!   forwarding pointer and its two bits are the two low bits and the body of
+//!   the header word; every other per-object bit of the collector is side
+//!   metadata, so the collector never writes into a live object's header.
+//! - **Scanning.** An object's reference slots are those of its kind and only
+//!   those; the roots of a thread are the live slots of its root structure,
+//!   which the collector rewrites in place (rule M1).
+//! - **Threads.** A mutator parks in `block_for_gc` until `resume_mutators`;
+//!   the GC worker threads are joined at shutdown by [`super::state`]. A panic
+//!   in a GC worker would leave every mutator parked for ever, so the worker
+//!   ends the process instead.
+//! - **Memory.** An allocation MMTk cannot satisfy is reported through
+//!   `out_of_memory`, which returns: `alloc` then returns a zero address and
+//!   the entry turns it into the error 15. Nothing in the binding panics on a
+//!   condition of the program.
+
+use std::ops::Range;
+
+use mmtk::Mutator;
+use mmtk::util::copy::{CopySemantics, GCWorkerCopyContext};
+use mmtk::util::opaque_pointer::{VMMutatorThread, VMThread, VMWorkerThread};
+use mmtk::util::{Address, ObjectReference};
+use mmtk::vm::slot::{MemorySlice, SimpleSlot};
+use mmtk::vm::{
+    ActivePlan, Collection, GCThreadContext, ObjectModel, ReferenceGlue, RootsWorkFactory,
+    Scanning, SlotVisitor, VMBinding, VMGlobalFieldUnlogBitSpec, VMGlobalLogBitSpec,
+    VMLocalForwardingBitsSpec, VMLocalForwardingPointerSpec, VMLocalLOSMarkNurserySpec,
+    VMLocalMarkBitSpec,
+};
+
+use super::{object, state};
+
+/// The VM binding of Azro: a type with no state, as the traits of MMTk are
+/// static. `MMTK<AzroVM>` is the collector of the managed heap.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AzroVM;
+
+impl VMBinding for AzroVM {
+    type VMActivePlan = Self;
+    type VMCollection = Self;
+    type VMObjectModel = Self;
+    type VMReferenceGlue = Self;
+    type VMScanning = Self;
+    /// A reference slot is a word holding the address of the object it names,
+    /// or zero.
+    type VMSlot = SimpleSlot;
+    type VMMemorySlice = AzroMemorySlice;
+
+    /// Every object is one word aligned, so a request of the size of an object
+    /// reserves exactly that size: no alignment gap is ever needed.
+    const MIN_ALIGNMENT: usize = object::OBJECT_ALIGN;
+    const MAX_ALIGNMENT: usize = object::OBJECT_ALIGN;
+    /// A reference is the object start: no allocation offset.
+    const USE_ALLOCATION_OFFSET: bool = false;
+}
+
+/// A range of heap memory whose words are reference slots ([`SimpleSlot`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AzroMemorySlice {
+    range: Range<Address>,
+}
+
+impl MemorySlice for AzroMemorySlice {
+    type SlotType = SimpleSlot;
+    type SlotIterator = std::vec::IntoIter<SimpleSlot>;
+
+    fn iter_slots(&self) -> Self::SlotIterator {
+        let mut slots = Vec::new();
+        let mut cursor = self.range.start;
+        while cursor < self.range.end {
+            slots.push(SimpleSlot::from_address(cursor));
+            cursor += object::OBJECT_ALIGN;
+        }
+        slots.into_iter()
+    }
+
+    fn object(&self) -> Option<ObjectReference> {
+        None
+    }
+
+    fn start(&self) -> Address {
+        self.range.start
+    }
+
+    fn bytes(&self) -> usize {
+        self.range.end.as_usize() - self.range.start.as_usize()
+    }
+
+    fn copy(src: &Self, tgt: &Self) {
+        let length = src.bytes();
+        // SAFETY: the two ranges are disjoint heap memory of the same length.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.range.start.to_ptr::<u8>(),
+                tgt.range.start.to_mut_ptr::<u8>(),
+                length,
+            );
+        }
+    }
+}
+
+impl ObjectModel<AzroVM> for AzroVM {
+    // The per-object bits of the collector are side metadata, except the
+    // forwarding pointer and its bits: those are written only into objects
+    // that are being evacuated, whose header word is dead by then. The log bit,
+    // the field unlog bits, the mark bit and the large-object bits are all
+    // written into live objects, so none of them may share the header word
+    // with the kind and the length.
+    const GLOBAL_LOG_BIT_SPEC: VMGlobalLogBitSpec = VMGlobalLogBitSpec::side_first();
+    const GLOBAL_FIELD_UNLOG_BIT_SPEC: VMGlobalFieldUnlogBitSpec =
+        VMGlobalFieldUnlogBitSpec::side_after(Self::GLOBAL_LOG_BIT_SPEC.as_spec());
+    const LOCAL_FORWARDING_POINTER_SPEC: VMLocalForwardingPointerSpec =
+        VMLocalForwardingPointerSpec::in_header(0);
+    const LOCAL_FORWARDING_BITS_SPEC: VMLocalForwardingBitsSpec =
+        VMLocalForwardingBitsSpec::in_header(0);
+    const LOCAL_MARK_BIT_SPEC: VMLocalMarkBitSpec = VMLocalMarkBitSpec::side_first();
+    const LOCAL_LOS_MARK_NURSERY_SPEC: VMLocalLOSMarkNurserySpec =
+        VMLocalLOSMarkNurserySpec::side_after(Self::LOCAL_MARK_BIT_SPEC.as_spec());
+    /// A reference is always the lowest address of its object.
+    const OBJECT_REF_OFFSET_LOWER_BOUND: isize = 0;
+    const UNIFIED_OBJECT_REFERENCE_ADDRESS: bool = true;
+
+    /// Copies the whole object, header word first: the payload is plain bytes
+    /// to the collector, which never interprets it.
+    fn copy(
+        from: ObjectReference,
+        semantics: CopySemantics,
+        copy_context: &mut GCWorkerCopyContext<Self>,
+    ) -> ObjectReference {
+        let bytes = Self::get_size_when_copied(from);
+        let destination = copy_context.alloc_copy(from, bytes, object::OBJECT_ALIGN, 0, semantics);
+        // SAFETY: `bytes` is the size of the object at `from` (its layout is
+        // fixed for its whole life), the destination was reserved for exactly
+        // that many bytes, and the two do not overlap (one is in the space
+        // being evacuated, the other in the space receiving it).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                from.to_raw_address().to_ptr::<u8>(),
+                destination.to_mut_ptr::<u8>(),
+                bytes,
+            );
+        }
+        let to = Self::reference_at(destination);
+        copy_context.post_copy(to, bytes, semantics);
+        to
+    }
+
+    /// Nothing in the layout prevents a copy, so an attempt is a copy.
+    fn try_copy(
+        from: ObjectReference,
+        semantics: CopySemantics,
+        copy_context: &mut GCWorkerCopyContext<Self>,
+    ) -> Option<ObjectReference> {
+        Some(Self::copy(from, semantics, copy_context))
+    }
+
+    fn copy_to(from: ObjectReference, to: ObjectReference, _region: Address) -> Address {
+        let bytes = Self::get_size_when_copied(from);
+        let destination = to.to_raw_address();
+        // SAFETY: as for `copy`: the region was reserved for `bytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                from.to_raw_address().to_ptr::<u8>(),
+                destination.to_mut_ptr::<u8>(),
+                bytes,
+            );
+        }
+        destination + bytes
+    }
+
+    /// The size follows from the header word, which the layout fixes for the
+    /// whole life of the object.
+    fn get_current_size(object: ObjectReference) -> usize {
+        let word = Self::header(object);
+        debug_assert!(object::object_bytes(word).is_some(), "{object:?}");
+        object::object_bytes(word).unwrap_or(object::HEADER_BYTES)
+    }
+
+    fn get_size_when_copied(object: ObjectReference) -> usize {
+        Self::get_current_size(object)
+    }
+
+    fn get_align_when_copied(_object: ObjectReference) -> usize {
+        object::OBJECT_ALIGN
+    }
+
+    fn get_align_offset_when_copied(_object: ObjectReference) -> usize {
+        0
+    }
+
+    /// MMTk does not use this; an empty descriptor stands for no type name.
+    fn get_type_descriptor(_reference: ObjectReference) -> &'static [i8] {
+        &[]
+    }
+
+    fn get_reference_when_copied_to(_from: ObjectReference, to: Address) -> ObjectReference {
+        Self::reference_at(to)
+    }
+
+    fn ref_to_object_start(object: ObjectReference) -> Address {
+        object.to_raw_address()
+    }
+
+    /// The header word is the first word of the object.
+    fn ref_to_header(object: ObjectReference) -> Address {
+        object.to_raw_address()
+    }
+
+    fn dump_object(object: ObjectReference) {
+        let word = Self::header(object);
+        crate::write_stderr_line(&format!(
+            "managed object {object:?}: kind {}, data {}, {} bytes\n",
+            object::header_kind(word),
+            object::header_data(word),
+            object::object_bytes(word).unwrap_or(0)
+        ));
+    }
+}
+
+impl AzroVM {
+    /// The reference of the object that starts at `start`: the start itself.
+    pub(crate) fn reference_at(start: Address) -> ObjectReference {
+        debug_assert!(!start.is_zero(), "a reference is never null");
+        // SAFETY: callers hold the start address of an object, which MMTk
+        // aligns to the word; `debug_assert` is the check a release build
+        // leaves out, and a null start here would mean a binding fault.
+        unsafe { ObjectReference::from_raw_address_unchecked(start) }
+    }
+
+    /// The header word of `object`.
+    pub(crate) fn header(object: ObjectReference) -> u64 {
+        // SAFETY: `object` is the start of a live object, whose first word is
+        // the header.
+        unsafe { object.to_raw_address().load::<u64>() }
+    }
+}
+
+impl Scanning<AzroVM> for AzroVM {
+    /// Every object reports its slots, so MMTk enqueues slots and never needs
+    /// the edge-tracing form of the scan.
+    fn support_slot_enqueuing(_tls: VMWorkerThread, _object: ObjectReference) -> bool {
+        true
+    }
+
+    /// Hands the visitor the reference slots of the kind of the object, and
+    /// nothing else: the bytes of a string are not references.
+    fn scan_object(
+        _tls: VMWorkerThread,
+        object: ObjectReference,
+        slot_visitor: &mut impl SlotVisitor<SimpleSlot>,
+    ) {
+        let start = object.to_raw_address();
+        let kind = object::header_kind(Self::header(object));
+        debug_assert!(object::object_bytes(object::header_word(kind, 0)).is_some());
+        for offset in object::reference_slot_offsets(kind) {
+            slot_visitor.visit_slot(SimpleSlot::from_address(start + *offset));
+        }
+    }
+
+    /// The roots of a mutator thread are the live slots of its root structure
+    /// (rule M1): the collector reads each slot, and rewrites it in place when
+    /// the object it names moves.
+    fn scan_roots_in_mutator_thread(
+        _tls: VMWorkerThread,
+        mutator: &mut Mutator<Self>,
+        mut factory: impl RootsWorkFactory<SimpleSlot>,
+    ) {
+        let slots = state::root_slots(mutator.mutator_tls);
+        if !slots.is_empty() {
+            factory.create_process_roots_work(slots);
+        }
+    }
+
+    /// The runtime keeps no global reference to a managed object in this
+    /// slice, so there is no other root to scan.
+    fn scan_vm_specific_roots(_tls: VMWorkerThread, _factory: impl RootsWorkFactory<SimpleSlot>) {}
+
+    fn notify_initial_thread_scan_complete(_partial_scan: bool, _tls: VMWorkerThread) {}
+
+    fn supports_return_barrier() -> bool {
+        false
+    }
+
+    /// The root set is the live slots of the root structure at the call, so
+    /// every round of a pause sees the same roots without preparation.
+    fn prepare_for_roots_re_scanning() {}
+}
+
+impl Collection<AzroVM> for AzroVM {
+    /// Waits until every bound mutator thread is parked, then hands each of
+    /// them to MMTk. A thread parks only in [`Self::block_for_gc`], at a point
+    /// where its root structure is consistent.
+    fn stop_all_mutators<F>(_tls: VMWorkerThread, mut mutator_visitor: F)
+    where
+        F: FnMut(&'static mut Mutator<Self>),
+    {
+        state::wait_all_mutators_parked();
+        for tls in state::bound_mutators() {
+            mutator_visitor(state::mutator_of(tls));
+        }
+    }
+
+    fn resume_mutators(_tls: VMWorkerThread) {
+        state::unpark_all_mutators();
+    }
+
+    /// Parks the calling mutator until the pause that requested it is over.
+    /// Nothing may park a thread between the birth of an object and its first
+    /// rooting (the birth rule); the assertion is the check of that rule.
+    fn block_for_gc(tls: VMMutatorThread) {
+        state::assert_no_unrooted_birth();
+        state::park_mutator(tls);
+    }
+
+    /// Starts a GC worker on a thread of its own; the thread is joined at
+    /// shutdown by [`super::state::shutdown`].
+    fn spawn_gc_thread(_tls: VMThread, context: GCThreadContext<Self>) {
+        state::spawn_worker(context);
+    }
+
+    /// Returns, so that `alloc` returns a zero address and the entry reports
+    /// the error 15. The thread-local flag tells the two apart from an
+    /// allocation refused for another reason.
+    fn out_of_memory(_tls: VMThread, _error: mmtk::util::alloc::AllocationError) {
+        state::record_out_of_memory();
+    }
+}
+
+impl ActivePlan<AzroVM> for AzroVM {
+    fn is_mutator(tls: VMThread) -> bool {
+        state::is_mutator(tls)
+    }
+
+    fn mutator(tls: VMMutatorThread) -> &'static mut Mutator<Self> {
+        state::mutator_of(tls)
+    }
+
+    /// The set is fixed for the whole pause: a thread is bound or unbound only
+    /// by R1 and R2, and R2 joins the workers before it unbinds.
+    fn mutators<'a>() -> Box<dyn Iterator<Item = &'a mut Mutator<Self>> + 'a> {
+        let mutators: Vec<&'a mut Mutator<Self>> = state::bound_mutators()
+            .into_iter()
+            .map(state::mutator_of)
+            .collect();
+        Box::new(mutators.into_iter())
+    }
+
+    fn number_of_mutators() -> usize {
+        state::number_of_mutators()
+    }
+}
+
+impl ReferenceGlue<AzroVM> for AzroVM {
+    type FinalizableType = ObjectReference;
+
+    // Azro exposes no weak reference and no finalizer in this slice, so no
+    // object of a weak kind exists and none of these is reachable; the bodies
+    // exist so that a later slice finds the seam, and they do nothing.
+
+    fn clear_referent(_new_reference: ObjectReference) {}
+
+    fn get_referent(_object: ObjectReference) -> Option<ObjectReference> {
+        None
+    }
+
+    fn set_referent(_reference: ObjectReference, _referent: ObjectReference) {}
+
+    fn enqueue_references(_references: &[ObjectReference], _tls: VMWorkerThread) {}
+}

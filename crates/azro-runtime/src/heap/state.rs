@@ -1,0 +1,369 @@
+//! The process-wide state of the managed heap: the MMTk instance, the bound
+//! mutator threads and their parking, and the GC worker threads.
+//!
+//! One process holds one MMTk instance: MMTk keeps process-wide state of its
+//! own (the map of its spaces), so the instance is created once, by the first
+//! R1, and lives until the process ends. [`shutdown`] stops the GC workers and
+//! joins them under a watchdog; after it, every entry refuses.
+//!
+//! A mutator thread is known to MMTk by an opaque thread pointer, which for
+//! Azro is the address of the thread state: the mutator context hangs off the
+//! state (rule M6), and so does the root structure the collector scans.
+
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use mmtk::util::Address;
+use mmtk::util::opaque_pointer::{OpaquePointer, VMMutatorThread, VMThread, VMWorkerThread};
+use mmtk::util::options::{GCTriggerSelector, PlanSelector};
+use mmtk::vm::GCThreadContext;
+use mmtk::vm::slot::SimpleSlot;
+use mmtk::{MMTK, MMTKBuilder, Mutator, memory_manager};
+
+use super::HeapError;
+use super::binding::AzroVM;
+use crate::AzroThread;
+
+/// How long shutdown waits for the GC workers to stop before it fails.
+pub(crate) const SHUTDOWN_WATCHDOG: Duration = Duration::from_secs(10);
+
+/// The bound mutator threads and whether each is parked in a pause.
+struct Mutators {
+    /// `(thread state address, parked)`, in order of binding.
+    threads: Vec<(usize, bool)>,
+}
+
+/// The GC worker threads that have not exited yet.
+struct Workers {
+    live: usize,
+}
+
+/// The state of the heap of the process. Every field is lock-free or behind
+/// a mutex because MMTk calls the binding from its worker threads while the
+/// mutator runs.
+struct HeapState {
+    /// The size the heap was initialised with, or the message of the failure.
+    initialised: OnceLock<Result<usize, String>>,
+    mmtk: OnceLock<&'static MMTK<AzroVM>>,
+    mutators: Mutex<Mutators>,
+    /// Signals a change of the parking state of a mutator.
+    parked: Condvar,
+    workers: Mutex<Workers>,
+    /// Signals the exit of a GC worker.
+    exited: Condvar,
+    worker_ids: AtomicUsize,
+    /// The message of a GC worker that could not start or was requested too
+    /// early; `initialize` reports it.
+    failure: Mutex<Option<String>>,
+    /// Set by `shutdown` once the workers have joined.
+    shut_down: Mutex<bool>,
+}
+
+static STATE: HeapState = HeapState {
+    initialised: OnceLock::new(),
+    mmtk: OnceLock::new(),
+    mutators: Mutex::new(Mutators {
+        threads: Vec::new(),
+    }),
+    parked: Condvar::new(),
+    workers: Mutex::new(Workers { live: 0 }),
+    exited: Condvar::new(),
+    worker_ids: AtomicUsize::new(1),
+    failure: Mutex::new(None),
+    shut_down: Mutex::new(false),
+};
+
+thread_local! {
+    /// Set when MMTk reports an allocation it could not satisfy on this
+    /// thread, so that the entry which asked can tell it from a refusal.
+    static OUT_OF_MEMORY: Cell<bool> = const { Cell::new(false) };
+    /// Set between the return of an allocation and the first rooting of the
+    /// object it returned: the birth rule forbids a pause in that interval.
+    static UNROOTED_BIRTH: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The collector of the process, or the error of an entry that cannot be
+/// served: the heap was never initialised, or it is shut down.
+pub(crate) fn mmtk() -> Result<&'static MMTK<AzroVM>, HeapError> {
+    if *lock(&STATE.shut_down) {
+        return Err(HeapError::Unavailable);
+    }
+    STATE.mmtk.get().copied().ok_or(HeapError::Unavailable)
+}
+
+/// Creates the MMTk instance of the process with the plan LXR and a heap of
+/// `heap_bytes`, and starts its GC workers. The first call creates it; a later
+/// call finds it. The heap size is fixed deliberately: MMTk triggers a
+/// collection when the reserved pages reach it, and an allocation the heap
+/// cannot hold is the error 15, never a request for more memory.
+pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
+    let outcome = STATE.initialised.get_or_init(|| {
+        let mut builder = MMTKBuilder::new_no_env_vars();
+        builder.options.plan.set(PlanSelector::LXR);
+        builder
+            .options
+            .gc_trigger
+            .set(GCTriggerSelector::FixedHeapSize(heap_bytes));
+        let mmtk = Box::leak(memory_manager::mmtk_init::<AzroVM>(&builder));
+        STATE
+            .mmtk
+            .set(mmtk)
+            .map_err(|_| "the collector was initialised twice".to_owned())?;
+        // The workers start through `spawn_gc_thread`, which records a
+        // thread it could not start.
+        memory_manager::initialize_collection(mmtk, VMThread::UNINITIALIZED);
+        match lock(&STATE.failure).clone() {
+            Some(message) => Err(message),
+            None => Ok(heap_bytes),
+        }
+    });
+    outcome.clone().map(|_| ()).map_err(HeapError::Runtime)
+}
+
+/// Binds `ctx` as a mutator of the heap: the thread state must not move until
+/// [`unbind`] on the same thread, since MMTk knows the thread by its address.
+pub(crate) fn bind(ctx: &mut AzroThread) -> Result<(), HeapError> {
+    let mmtk = mmtk()?;
+    let tls = tls_of(ctx);
+    let mutator = memory_manager::bind_mutator(mmtk, tls);
+    ctx.set_mutator(mutator);
+    lock(&STATE.mutators)
+        .threads
+        .push((tls.0.0.to_address().as_usize(), false));
+    Ok(())
+}
+
+/// Ends the mutator of `ctx`: its buffers are flushed into the collector. The
+/// thread stays registered until the workers have joined ([`shutdown`]), so
+/// that no worker reaches a mutator that was freed.
+pub(crate) fn unbind(ctx: &mut AzroThread) {
+    if let Some(mutator) = ctx.mutator_mut() {
+        memory_manager::destroy_mutator(mutator);
+    }
+}
+
+/// Stops the GC workers and joins them, under [`SHUTDOWN_WATCHDOG`]. After a
+/// failure the heap is left as it is: a worker that did not stop may still
+/// reach the mutators, so nothing is freed.
+pub(crate) fn shutdown() -> Result<(), HeapError> {
+    let Some(mmtk) = STATE.mmtk.get().copied() else {
+        return Ok(());
+    };
+    memory_manager::mmtk_shutdown(mmtk);
+    let deadline = Instant::now() + SHUTDOWN_WATCHDOG;
+    let mut workers = lock(&STATE.workers);
+    while workers.live > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HeapError::Runtime(format!(
+                "a GC worker did not stop within {} ms",
+                SHUTDOWN_WATCHDOG.as_millis()
+            )));
+        }
+        let (guard, _) = STATE
+            .exited
+            .wait_timeout(workers, deadline - now)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        workers = guard;
+    }
+    drop(workers);
+    lock(&STATE.mutators).threads.clear();
+    *lock(&STATE.shut_down) = true;
+    Ok(())
+}
+
+/// The opaque pointer MMTk knows a thread by: the address of its state.
+pub(crate) fn tls_of(ctx: &mut AzroThread) -> VMMutatorThread {
+    VMMutatorThread(VMThread(OpaquePointer::from_mut_ptr(ctx)))
+}
+
+/// The reference slots of the live root slots of the mutator thread `tls`: the
+/// addresses of the words the handles name. The collector rewrites a slot in
+/// place when the object it names moves.
+pub(crate) fn root_slots(tls: VMMutatorThread) -> Vec<SimpleSlot> {
+    // SAFETY: `tls` is the address of a thread state that is bound, hence
+    // alive and not moved (the binding contract), and the thread is parked or
+    // the one calling, so its root structure is not being changed.
+    let ctx = unsafe { &*ctx_of(tls.0) };
+    ctx.roots()
+        .live_slot_addresses()
+        .map(|address| SimpleSlot::from_address(Address::from_mut_ptr(address)))
+        .collect()
+}
+
+pub(crate) fn is_mutator(tls: VMThread) -> bool {
+    let address = tls.0.to_address().as_usize();
+    lock(&STATE.mutators)
+        .threads
+        .iter()
+        .any(|(known, _)| *known == address)
+}
+
+/// The mutator threads bound at the call, in order of binding.
+pub(crate) fn bound_mutators() -> Vec<VMMutatorThread> {
+    lock(&STATE.mutators)
+        .threads
+        .iter()
+        .map(|(address, _)| {
+            VMMutatorThread(VMThread(OpaquePointer::from_address(
+                // SAFETY: any integer is a valid address value for a thread token.
+                unsafe { Address::from_usize(*address) },
+            )))
+        })
+        .collect()
+}
+
+pub(crate) fn number_of_mutators() -> usize {
+    lock(&STATE.mutators).threads.len()
+}
+
+/// The mutator context of a bound thread.
+pub(crate) fn mutator_of(tls: VMMutatorThread) -> &'static mut Mutator<AzroVM> {
+    // SAFETY: the thread is bound, so its state is alive and unmoved, and it
+    // holds its mutator context until R2; the set of bound threads does not
+    // change during a pause, so no other caller obtains the same context.
+    let ctx = unsafe { &mut *ctx_of(tls.0) };
+    ctx.mutator_mut()
+        .expect("a bound thread holds its mutator context")
+}
+
+fn ctx_of(tls: VMThread) -> *mut AzroThread {
+    tls.0.as_mut_ptr()
+}
+
+/// Blocks the calling thread (a GC worker) until every bound mutator is
+/// parked. A thread with no bound mutator returns at once.
+pub(crate) fn wait_all_mutators_parked() {
+    let mutators = lock(&STATE.mutators);
+    if mutators.threads.iter().all(|(_, parked)| *parked) {
+        return;
+    }
+    let _parked = STATE
+        .parked
+        .wait_while(mutators, |mutators| {
+            mutators.threads.iter().any(|(_, parked)| !parked)
+        })
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+}
+
+pub(crate) fn park_mutator(tls: VMMutatorThread) {
+    let address = tls.0.0.to_address().as_usize();
+    let mut mutators = lock(&STATE.mutators);
+    if let Some(parked) = mutators
+        .threads
+        .iter_mut()
+        .find(|(known, _)| *known == address)
+        .map(|(_, parked)| parked)
+    {
+        *parked = true;
+    } else {
+        // A thread MMTk asked to park that was never bound: nothing waits for
+        // it, and parking it would never end.
+        return;
+    }
+    STATE.parked.notify_all();
+    let _resumed = STATE
+        .parked
+        .wait_while(mutators, |mutators| {
+            mutators
+                .threads
+                .iter()
+                .any(|(known, parked)| *known == address && *parked)
+        })
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+}
+
+pub(crate) fn unpark_all_mutators() {
+    let mut mutators = lock(&STATE.mutators);
+    for (_, parked) in &mut mutators.threads {
+        *parked = false;
+    }
+    STATE.parked.notify_all();
+}
+
+/// Starts a GC worker on a thread of its own. A panic in a worker would leave
+/// every mutator parked for ever and the program hanging: the worker ends the
+/// process instead, with a line that says why.
+pub(crate) fn spawn_worker(context: GCThreadContext<AzroVM>) {
+    let Some(mmtk) = STATE.mmtk.get().copied() else {
+        record_failure("a GC worker was requested before the collector existed");
+        return;
+    };
+    let id = STATE.worker_ids.fetch_add(1, Ordering::Relaxed);
+    lock(&STATE.workers).live += 1;
+    let spawned = std::thread::Builder::new()
+        .name("mmtk-gc-worker".to_owned())
+        .spawn(move || {
+            let tls = VMWorkerThread(VMThread(OpaquePointer::from_address(
+                // SAFETY: any integer is a valid address value for a thread token.
+                unsafe { Address::from_usize(id) },
+            )));
+            let GCThreadContext::Worker(worker) = context;
+            let run = || memory_manager::start_worker(mmtk, tls, worker);
+            let outcome = catch_unwind(AssertUnwindSafe(run));
+            worker_exited();
+            if outcome.is_err() {
+                crate::write_stderr_line(
+                    "error: azro runtime: a GC worker of the managed heap panicked; aborting\n",
+                );
+                std::process::abort();
+            }
+        });
+    if let Err(error) = spawned {
+        worker_exited();
+        record_failure(format!("cannot start a GC worker: {error}"));
+    }
+}
+
+fn worker_exited() {
+    lock(&STATE.workers).live -= 1;
+    STATE.exited.notify_all();
+}
+
+fn record_failure(message: impl Into<String>) {
+    let mut failure = lock(&STATE.failure);
+    if failure.is_none() {
+        *failure = Some(message.into());
+    }
+}
+
+pub(crate) fn record_out_of_memory() {
+    OUT_OF_MEMORY.with(|flag| flag.set(true));
+}
+
+/// Whether MMTk reported an unsatisfied allocation on this thread since the
+/// last call.
+pub(crate) fn take_out_of_memory() -> bool {
+    OUT_OF_MEMORY.with(|flag| flag.replace(false))
+}
+
+/// Marks the birth of an object that is not rooted yet.
+pub(crate) fn birth_unrooted() {
+    UNROOTED_BIRTH.with(|flag| flag.set(true));
+}
+
+/// Marks the first rooting of the object whose birth [`birth_unrooted`] marked.
+pub(crate) fn birth_rooted() {
+    UNROOTED_BIRTH.with(|flag| flag.set(false));
+}
+
+/// The birth rule: no pause may fall between the birth of an object and its
+/// first rooting, for an object born with no reference count is swept by a
+/// pause that does not see it rooted.
+pub(crate) fn assert_no_unrooted_birth() {
+    UNROOTED_BIRTH.with(|flag| {
+        debug_assert!(
+            !flag.get(),
+            "a collection was requested between the birth of an object and its rooting"
+        );
+    });
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
