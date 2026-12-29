@@ -18,9 +18,9 @@ mod common;
 
 use azro_codegen::abi::mangle_function;
 use azro_codegen::link::{link_executable, locate_runtime_staticlib};
-use azro_codegen::{compile_source, release_plan};
+use azro_codegen::{CompileOptions, compile_source, release_plan};
 use azro_verify_pipeline::translate_module_with_ownership;
-use common::source::options;
+use common::source;
 use common::{PROGRAM_LIMIT_SECONDS, run_program};
 
 /// The first program of the plan (its section 4.1).
@@ -42,6 +42,18 @@ const ON_EXIT: &str = "fn early(c: int) mem explicit -> int:\n    own o = alloc 
 
 const R20_CALL: &str = "call i32 @azro_mem_block_alloc";
 const R21_CALL: &str = "call void @azro_mem_block_release";
+
+/// The options of a compilation named `tag`. The output directory is named
+/// after the tag and after the test that compiles: the tests of this file run
+/// in parallel threads, and two of them compile the same program under the
+/// same tag, so the tag alone would give them one `program` to write and run.
+fn options(tag: &str) -> CompileOptions {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("test")
+        .replace('/', "_");
+    source::options(&format!("{tag}.{test}"))
+}
 
 /// Compiles `source` (named `tag`), links it with the runtime and runs it.
 fn native(source: &str, tag: &str) -> (azro_codegen::CompiledSlice, std::process::Output) {
@@ -185,11 +197,13 @@ fn the_two_programs_of_a6_run_natively() {
 /// entries. The lowering follows the plan and releases nothing else.
 #[test]
 fn the_calls_of_the_services_are_the_allocations_and_the_entries_of_the_plan() {
+    // A tag of its own for each program: the tests that run them compile the
+    // same sources under "probe", "m1", "reassign" and "early".
     for (source, tag, function, allocations) in [
-        (PROBE, "probe", "probe", 1),
-        (M1, "m1", "m1", 2),
-        (ASSIGNMENT, "reassign", "reassign", 2),
-        (ON_EXIT, "early", "early", 1),
+        (PROBE, "probe_plan", "probe", 1),
+        (M1, "m1_plan", "m1", 2),
+        (ASSIGNMENT, "reassign_plan", "reassign", 2),
+        (ON_EXIT, "early_plan", "early", 1),
     ] {
         let plan = plan_of(source, tag, function);
         let (compiled, _) = native(source, tag);
