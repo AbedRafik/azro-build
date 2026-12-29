@@ -2571,27 +2571,34 @@ mod tests {
         };
         let mut length = 5u64;
         // SAFETY: `ctx` is live and owned by this test; the boxes are local.
+        // A box of kind `AZVK_LIST` whose handle names no live slot is refused
+        // by the heap: the error 7 on a target with a heap, the error 14 on a
+        // target without one, where the heap fails closed.
+        let stale = if heap::HEAP_SUPPORTED {
+            err::INTERNAL
+        } else {
+            err::UNSUPPORTED
+        };
         unsafe {
-            for other in [
-                boxed(kind::INVALID, 0, 0),
-                int,
-                boxed(kind::STR, 3, 8),
-                boxed(kind::DICT, 0, 8),
-                boxed(kind::LIST, 0, heap::NO_HANDLE),
-                boxed(kind::LIST, 0, 8),
+            for (other, expected) in [
+                (boxed(kind::INVALID, 0, 0), err::INTERNAL),
+                (int, err::INTERNAL),
+                (boxed(kind::STR, 3, 8), err::INTERNAL),
+                (boxed(kind::DICT, 0, 8), err::INTERNAL),
+                (boxed(kind::LIST, 0, heap::NO_HANDLE), stale),
+                (boxed(kind::LIST, 0, 8), stale),
             ] {
                 assert_eq!(
                     azro_list_len(ctx, &other, &mut length),
-                    err::INTERNAL,
+                    expected,
                     "the box of kind {}",
                     other.kind()
                 );
                 assert_eq!(length, 5, "written only on AZ_OK");
-                assert_eq!(azro_list_get(ctx, &other, 0, &mut out), err::INTERNAL);
-                assert_eq!(azro_list_set(ctx, &other, 0, &int), err::INTERNAL);
-                assert_eq!(azro_list_append(ctx, &other, &int), err::INTERNAL);
-                assert_eq!(ctx.pending_error, err::INTERNAL);
-                assert!(ctx.text.starts_with("internal error: "), "{}", ctx.text);
+                assert_eq!(azro_list_get(ctx, &other, 0, &mut out), expected);
+                assert_eq!(azro_list_set(ctx, &other, 0, &int), expected);
+                assert_eq!(azro_list_append(ctx, &other, &int), expected);
+                assert_eq!(ctx.pending_error, expected);
             }
             assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
         }

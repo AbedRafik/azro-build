@@ -280,6 +280,7 @@ impl<T> Rooted<T> {
     /// The managed heap uses it to read the object a box of generated code
     /// names, the `payload` of a box of kind `AZVK_LIST` (M1): the slot stays
     /// the caller's, and the handle is released by the frame that created it.
+    #[cfg(all(unix, feature = "managed-heap"))]
     pub(crate) const fn from_handle(handle: RootHandle) -> Self {
         Self {
             box_: AzroValue {

@@ -13,7 +13,11 @@ use crate::ABI_VERSION_1;
 use crate::AzroThread;
 use crate::DEFAULT_MAX_CALL_DEPTH;
 use crate::azro_rt_init;
-use crate::explicit::rooted::{ManagedRef, RootHandle};
+use crate::explicit::rooted::ManagedRef;
+// Used by the scenarios alone, which exist on a target with a heap.
+#[cfg(all(unix, feature = "managed-heap"))]
+use crate::explicit::rooted::RootHandle;
+#[cfg(all(unix, feature = "managed-heap"))]
 use crate::explicit::status::Status;
 
 use super::HeapError;
@@ -2706,15 +2710,28 @@ fn heap_fails_closed_on_an_unsupported_target() {
         payload: 9,
     };
     let mut length = 5u64;
-    for refusal in [
-        super::list_of_handle(&mut ctx, 8).map(|_| ()),
+    // Each entry refuses with the error of the target, whatever its Ok type:
+    // the two that return a value are asserted apart from the others.
+    assert!(matches!(
+        super::list_of_handle(&mut ctx, 8),
+        Err(HeapError::UnsupportedTarget)
+    ));
+    assert!(matches!(
         super::element_of_box(&mut ctx, &int),
+        Err(HeapError::UnsupportedTarget)
+    ));
+    assert!(matches!(
         super::box_of_element(&mut ctx, super::Element::immediate(1, 1)),
+        Err(HeapError::UnsupportedTarget)
+    ));
+    assert_eq!(
         super::with_list_reference(&mut ctx, ManagedRef::from_bits(8), |_, _| ()),
+        Err(HeapError::UnsupportedTarget)
+    );
+    assert_eq!(
         super::with_string_reference(&mut ctx, ManagedRef::from_bits(8), |_| ()),
-    ] {
-        assert_eq!(refusal, Err(HeapError::UnsupportedTarget));
-    }
+        Err(HeapError::UnsupportedTarget)
+    );
     // SAFETY: `ctx` is live and owned by this test; the boxes are local and
     // `out` and `length` are its own slots.
     unsafe {
