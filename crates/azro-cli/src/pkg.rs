@@ -1,4 +1,5 @@
-// azro — package manager and runner for azro lang
+// azro — the package manager of Azro; `azro run` is the native entry of the
+// compiler
 //
 // The results go to the output stream; the notes, the warnings and the
 // failures go to the error stream. Both speak through the roles of `term`
@@ -94,7 +95,7 @@ impl From<Failure> for CommandFailure {
     name = "azro",
     version = env!("AZRO_BUILD_VERSION"),
     author = "Abed Rafik",
-    about = "azro package manager and runner"
+    about = "azro package manager and native compiler entry"
 )]
 struct Cli {
     /// Skip the confirmation prompt of a native package build; its security warning remains visible.
@@ -528,18 +529,25 @@ fn cmd_add(
 
     let message = package(azro_pkg::install_from_git(&source, &pkg_name))?;
     println!("{} {message}", streams.results.success("✓"));
-    // The installation builds nothing: a native package is installed as its
-    // source, and no program can load it.
-    if let Some(kind) = azro_pkg::installed_package_dir(&pkg_name)
+    warn_if_native(&pkg_name, streams);
+    Ok(())
+}
+
+/// The warning of `azro add` and of `azro update` once the package is
+/// installed: the installation builds nothing, so a native package is
+/// installed as its source, and no program can load it. A package of Azro
+/// source, a directory without a readable manifest and a package which is
+/// not there print nothing.
+fn warn_if_native(package_name: &str, streams: &Streams) {
+    if let Some(kind) = azro_pkg::installed_package_dir(package_name)
         .ok()
         .and_then(|dir| native_kind_in(&dir))
     {
         streams.warn(&format!(
             "'{}' is a native package (kind = {kind}): the installation built no library, and loading a native module into a program is not available until the Native Extension is redesigned",
-            safe(&pkg_name, 128)
+            safe(package_name, 128)
         ));
     }
-    Ok(())
 }
 
 /// The kind of the package in `dir` when its manifest declares a native
@@ -638,12 +646,13 @@ fn update_failure(name: &str, source: &str, message: &str, previous: Previous) -
 /// version moved to its backup before the installation starts; the
 /// installation leaves the journal alone; the transaction is finished when it
 /// succeeded and aborted, which puts the previous version back, when it
-/// failed. The line of the result is printed on the output stream; the
-/// failure, when there is one, is returned for the report.
+/// failed. The line of the result is printed on the output stream, and the
+/// warning of a native package on the error stream, as `azro add` prints it;
+/// the failure, when there is one, is returned for the report.
 fn update_package(name: &str, source: &str, streams: &Streams) -> Result<(), Failure> {
     let backup = azro_pkg::begin_update(name)
         .map_err(|message| update_failure(name, source, &message, Previous::Untouched))?;
-    match azro_pkg::install_update(source, name) {
+    let updated = match azro_pkg::install_update(source, name) {
         Ok(message) => match azro_pkg::finish_update(name) {
             Ok(()) => {
                 println!("{}", streams.results.success("updated"));
@@ -683,7 +692,13 @@ fn update_package(name: &str, source: &str, streams: &Streams) -> Result<(), Fai
                 Err(update_failure(name, source, &error, Previous::Kept(backup)))
             }
         }
+    };
+    // The new version is in place: as `azro add` does, the update says when
+    // the package is a native one.
+    if updated.is_ok() {
+        warn_if_native(name, streams);
     }
+    updated
 }
 
 fn cmd_update(streams: &Streams) -> Result<(), CommandFailure> {
@@ -1621,28 +1636,28 @@ fn generate_template(name: &str, template: &str) -> Vec<(&'static str, String)> 
             (
                 "package.toml",
                 format!(
-                    r#"# azro package: {}
-name = "{}"
+                    r#"# azro package: {name}
+name = "{name}"
 version = "0.1.0"
 description = "A minimal azro package"
 entry = "lib.az"
 
 [dependencies]
 "#,
-                    name, name
+                    name = name
                 ),
             ),
             (
                 "lib.az",
                 format!(
-                    r#"# {} — minimal azro package
+                    r#"# {name} — minimal azro package
 
 fn hello()
-    "Hello from {}!"
+    "Hello from {name}!"
 
-export hello
+? hello()
 "#,
-                    name, name
+                    name = name
                 ),
             ),
         ],
@@ -1650,8 +1665,8 @@ export hello
             (
                 "package.toml",
                 format!(
-                    r#"# azro package: {}
-name = "{}"
+                    r#"# azro package: {name}
+name = "{name}"
 version = "0.1.0"
 description = "An azro application"
 author = ""
@@ -1661,44 +1676,49 @@ entry = "main.az"
 
 [dependencies]
 "#,
-                    name, name
+                    name = name
                 ),
             ),
             (
                 "main.az",
                 format!(
-                    r#"# {} — azro application
+                    r#"# {name} — azro application
 # Run with: azro run main.az
 
-fn main()
-    ? "Welcome to {}!"
-    ? "This is an azro application."
-    name = "World"
-    ? $"Hello, $name!"
+# A function returns the value of its last expression (no `return` keyword needed).
+fn greet(positive)
+    if positive > 0
+        "Hello, {name}!"
+    else
+        "Goodbye, {name}!"
 
-main()
+# The functions are defined before they are called.
+? "Welcome to {name}!"
+? greet(1)
+? "This is an azro application."
 "#,
-                    name, name
+                    name = name
                 ),
             ),
             (
                 "README.md",
                 format!(
-                    r#"# {}
+                    r#"# {name}
 
 An azro application.
 
 ## Usage
 
 ```bash
-azro run main.az
+azro run main.az     # run the entry file
+azro verify          # verify package structure
 ```
 
 ## License
 
 Apache-2.0
 "#,
-                    name
+                    name = name
                 ),
             ),
             (".gitignore", "/target/\n*.az.bk\noutput.txt\n".to_string()),
@@ -2166,10 +2186,10 @@ pub unsafe extern "C" fn azro_native_release_module(
             (
                 "package.toml",
                 format!(
-                    r#"# azro package: {}
+                    r#"# azro package: {name}
 # See https://github.com/AbedRafik/azro-lang for documentation
 
-name = "{}"
+name = "{name}"
 version = "0.1.0"
 description = "An azro library package"
 author = ""
@@ -2179,82 +2199,74 @@ entry = "lib.az"
 
 [dependencies]
 "#,
-                    name, name
+                    name = name
                 ),
             ),
             (
                 "lib.az",
                 format!(
-                    r#"# {} — azro library
+                    r#"# {name} — azro library
 #
-# This is the entry point of your package.
-# Other azro scripts can import it with:
-#   import {}
+# This is the entry file of the package: `azro run lib.az` runs it.
+# The native compiler builds one file: a function is called by its name
+# from the file which defines it. `import` and `export` are not available
+# yet.
 #
-# Use `export name` to mark which bindings are part of the public API.
+# A function returns the value of its last expression (no `return` keyword
+# is needed). The functions are defined before they are called.
 
-# Example public function (implicit return — no `return` keyword needed)
-fn greet(name)
-    $"Hello, $name!"
+# A greeting: the function returns a string.
+fn greet()
+    "Hello from {name}!"
 
-# Example with default parameter
-fn repeat_str(s, n = 3)
-    s * n
+# A function of integers: twice its argument.
+fn double(n)
+    n * 2
 
-# Example using pipeline operator
-fn process_list(items)
-    items |> sum
-
-# Mark functions as exported (public API)
-export greet
-export repeat_str
-export process_list
-
-# Test: uncomment to try
-# ? greet("World")
-# ? repeat_str("az", 4)
+# The program of this file: the functions are called and the lines printed.
+? greet()
+? double(21)
 "#,
-                    name, name
+                    name = name
                 ),
             ),
             (
                 "README.md",
                 format!(
-                    r#"# {}
+                    r#"# {name}
 
 An azro library package.
 
 ## Installation
 
 ```bash
-azro add YOUR_USERNAME/{}
+azro add YOUR_USERNAME/{name}
 ```
 
 ## Usage
 
-```python
-import {}
-
-? {}.greet("World")         # Hello, World!
-? {}.repeat_str("ab", 3)    # ababab
+```bash
+azro run lib.az
 ```
+
+The entry file `lib.az` defines the functions of the library and the
+program which calls them. The native compiler builds one file at a time:
+a function is called by its name from the file which defines it, and
+`import` and `export` are not available yet.
 
 ## API
 
-### `greet(name)` → string
-Returns a greeting string.
+### `greet()` → string
+Returns a greeting.
 
-### `repeat_str(s, n = 3)` → string
-Repeats string `s` exactly `n` times.
-
-### `process_list(items)` → number
-Returns the sum of a list of numbers using the pipeline operator.
+### `double(n)` → int
+Returns twice `n`.
 
 ## License
 
 Apache-2.0
 "#,
-                    name, name, name, name, name
+                    name = name
                 ),
             ),
             (".gitignore", "/target/\n*.az.bk\noutput.txt\n".to_string()),
