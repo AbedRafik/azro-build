@@ -155,7 +155,7 @@ fn a_comparison_with_a_built_operand_calls_r22_on_two_boxes_and_never_r17() {
         for text in [&compiled.ir_before, &compiled.ir_after] {
             assert!(text.contains(abi::R22_DECLARE), "{text}");
             assert_eq!(
-                count_text(text, &r22_call()),
+                count_text(text, r22_call().as_str()),
                 24,
                 "one call of R22 per comparison, before and after the pipeline\n{text}"
             );
@@ -184,7 +184,7 @@ fn a_comparison_with_a_built_operand_calls_r22_on_two_boxes_and_never_r17() {
         // operand, as R18 receives its operands.
         let calls: Vec<&str> = before
             .lines()
-            .filter(|line| line.contains(&r22_call()))
+            .filter(|line| line.contains(r22_call().as_str()))
             .collect();
         assert_eq!(calls.len(), 24, "{before}");
         assert!(
@@ -216,7 +216,7 @@ fn two_static_strings_keep_the_call_of_r17() {
         6,
         "{text}"
     );
-    assert_eq!(count_text(text, &r22_call()), 0, "{text}");
+    assert_eq!(count_text(text, r22_call().as_str()), 0, "{text}");
     let predicates = text
         .lines()
         .filter(|line| {
@@ -324,7 +324,7 @@ fn a_built_string_compares_inside_a_condition_of_a_function() {
     let options = options("cmp_function", Optimization::None);
     let compiled = compile_slice(&ir, &options).expect("the module lowers");
     assert_eq!(
-        count_text(&compiled.ir_before, &r22_call()),
+        count_text(&compiled.ir_before, r22_call().as_str()),
         1,
         "{}",
         compiled.ir_before

@@ -2840,9 +2840,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?;
         match call.try_as_basic_value() {
             ValueKind::Basic(BasicValueEnum::IntValue(order)) => Ok(order),
-            _ => {
-                return Err(self.internal(position, "azro_str_cmp did not return its i64 order"));
-            }
+            _ => Err(self.internal(position, "azro_str_cmp did not return its i64 order")),
         }
     }
 
