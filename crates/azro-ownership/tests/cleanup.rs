@@ -470,10 +470,12 @@ fn owners_that_hold_nothing_are_not_released() {
 
 #[test]
 fn a_field_that_moved_is_not_released_with_its_owner() {
+    // The owner is initialized as a whole: a write into a part of an owner
+    // that holds no block is refused (`tests/moves.rs`). Its two leaves are
+    // named, so the analysis knows the block outlives the move of `rec.a`.
     let mut f = Function::new("f");
-    let rec = f.declared("rec", 2);
-    f.builder.init(Place::local(rec).field(0, "a"), position(3));
-    f.builder.init(Place::local(rec).field(1, "b"), position(4));
+    let rec = f.owner("rec", 2);
+    f.builder.read(Place::local(rec).field(1, "b"), position(4));
     let x = f.declared("x", 5);
     f.builder.move_(
         Place::local(x),

@@ -495,3 +495,237 @@ fn the_side_tables_of_the_loans() {
     assert!(!in_scope[in_scope.len() - 1]);
     assert!(analysis.conflicts.is_empty());
 }
+
+// ----- the loans through a reference parameter -----
+
+/// A reference parameter: the reference the caller passed, which no loan of
+/// this function created.
+fn reference_parameter(f: &mut Function, name: &str, kind: LocalKind) -> LocalId {
+    f.builder.parameter(name, kind, position(1))
+}
+
+fn condition(f: &mut Function, name: &str, line: usize) -> LocalId {
+    let id = f.builder.local(name, LocalKind::Copy, position(line));
+    f.builder.init(Place::local(id), position(line));
+    id
+}
+
+// `p: &mut T; r = &mut (*p).x (3); (*p).x = 1 (4 or 5); use(r)`: Rust
+// refuses it (E0499). The reborrow through the parameter is a loan rooted at
+// the parameter, and the access through the parameter resolves to the same
+// place, as for a local owner.
+#[test]
+fn a_reborrow_through_an_exclusive_reference_parameter_is_protected() {
+    for branch in [false, true] {
+        let mut f = Function::new("f");
+        let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+        let c = condition(&mut f, "c", 2);
+        let r = f.exclusive("r", Place::local(p).deref().field(0, "x"), 3);
+        let write = if branch {
+            f.builder.if_only(c, position(4), |b| {
+                b.write(Place::local(p).deref().field(0, "x"), position(5));
+            });
+            5
+        } else {
+            f.builder
+                .write(Place::local(p).deref().field(0, "x"), position(4));
+            4
+        };
+        let use_line = if branch { 7 } else { 5 };
+        f.builder.read(Place::local(r), position(use_line));
+        let analysis = analyze(&f.finish());
+        assert_eq!(
+            analysis.identifiers(),
+            vec!["E-MEM-ACCESS"],
+            "branch = {branch}: {}",
+            analysis.render("test.az")
+        );
+        let diagnostic = &analysis.diagnostics[0];
+        assert_eq!(diagnostic.position, position(write));
+        assert_eq!(
+            diagnostic.message,
+            "assignment to `(*p).x` while it is exclusive borrowed"
+        );
+        assert_eq!(diagnostic.labels[0].position, position(3));
+        assert_eq!(
+            diagnostic.labels[0].text,
+            "exclusive borrow of `(*p).x` here"
+        );
+        assert_eq!(diagnostic.labels[1].position, position(use_line));
+        assert_eq!(diagnostic.labels[1].text, "the borrow later used here");
+        // The root of the loan is the parameter.
+        assert_eq!(analysis.loans.len(), 1);
+        assert!(analysis.loans[0].parents.is_empty());
+        assert_eq!(analysis.loans[0].resolved, vec![p.x()]);
+        assert_eq!(analysis.parameters, vec![p]);
+        assert_eq!(analysis.parameter_holders, vec![vec![p]]);
+        assert_eq!(analysis.conflicts.len(), 1);
+        assert_eq!(analysis.conflicts[0].loan, LoanId(0));
+    }
+}
+
+// The shared reborrow of an exclusive parameter: the write is refused as a
+// write under a shared loan (E0506 in Rust).
+#[test]
+fn a_shared_reborrow_through_an_exclusive_reference_parameter_is_protected() {
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+    let r = f.shared("r", Place::local(p).deref().field(0, "x"), 3);
+    f.builder
+        .write(Place::local(p).deref().field(0, "x"), position(4));
+    f.builder.read(Place::local(r), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(4));
+    assert_eq!(
+        diagnostic.message,
+        "assignment to `(*p).x` while it is shared borrowed"
+    );
+    assert_eq!(analysis.loans[0].resolved, vec![p.x()]);
+}
+
+// A shared parameter gives a shared reference: a write through it is refused
+// as a write through a shared borrow is, with or without a live reborrow.
+#[test]
+fn a_write_through_a_shared_reference_parameter_is_refused() {
+    for reborrow in [false, true] {
+        let mut f = Function::new("f");
+        let p = reference_parameter(&mut f, "p", LocalKind::SharedRef);
+        let r = reborrow.then(|| f.shared("r", Place::local(p).deref().field(0, "x"), 3));
+        let line = if reborrow { 4 } else { 3 };
+        f.builder
+            .write(Place::local(p).deref().field(0, "x"), position(line));
+        if let Some(r) = r {
+            f.builder.read(Place::local(r), position(5));
+        }
+        let analysis = analyze(&f.finish());
+        assert_eq!(
+            analysis.identifiers(),
+            vec!["E-MEM-ACCESS"],
+            "reborrow = {reborrow}: {}",
+            analysis.render("test.az")
+        );
+        let diagnostic = &analysis.diagnostics[0];
+        assert_eq!(diagnostic.position, position(line));
+        assert_eq!(
+            diagnostic.message,
+            "write of `(*p).x` through a shared reference"
+        );
+        assert_eq!(diagnostic.labels[0].position, position(1));
+        assert_eq!(
+            diagnostic.labels[0].text,
+            "`p` is a shared reference of the caller"
+        );
+    }
+}
+
+// The parameter's reference moved into a local (`m = p`), then the reborrow
+// through `m`: the root is still the parameter.
+#[test]
+fn a_reference_parameter_moved_into_a_local_keeps_its_root() {
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+    let m = f.builder.local("m", LocalKind::ExclusiveRef, position(2));
+    f.builder
+        .move_(Place::local(m), Place::local(p), position(2));
+    let r = f.exclusive("r", Place::local(m).deref().field(0, "x"), 3);
+    f.builder
+        .write(Place::local(m).deref().field(0, "x"), position(4));
+    f.builder.read(Place::local(r), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(4));
+    assert_eq!(
+        diagnostic.message,
+        "assignment to `(*m).x` while it is exclusive borrowed"
+    );
+    assert_eq!(analysis.loans[0].resolved, vec![p.x()]);
+    assert_eq!(analysis.parameter_holders, vec![vec![p, m]]);
+}
+
+// `r = &mut (*p).x (2); q = &mut (*p) (3); use(r) (5)`: a whole reborrow of
+// the referent conflicts with the loan into its field (E0499 in Rust), and
+// the write through `q` with the loan into it.
+#[test]
+fn a_whole_reborrow_of_a_reference_parameter_conflicts_with_a_loan_into_it() {
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+    let r = f.exclusive("r", Place::local(p).deref().field(0, "x"), 2);
+    let q = f.exclusive("q", Place::local(p).deref(), 3);
+    f.builder
+        .write(Place::local(q).deref().field(0, "x"), position(4));
+    f.builder.read(Place::local(r), position(5));
+    let analysis = analyze(&f.finish());
+    assert_eq!(
+        analysis.identifiers(),
+        vec!["E-MEM-CONFLICT", "E-MEM-ACCESS"],
+        "{}",
+        analysis.render("test.az")
+    );
+    assert_eq!(
+        analysis.diagnostics[0].message,
+        "conflicting exclusive borrow of `(*p)`"
+    );
+    assert_eq!(analysis.diagnostics[0].position, position(3));
+    assert_eq!(analysis.diagnostics[1].position, position(4));
+    assert_eq!(analysis.loans[1].resolved, vec![Place::local(p)]);
+    let _ = q;
+}
+
+// The accepted forms stay accepted: the loan ends with the last use of its
+// reference, and a place disjoint from the loan is not a conflict.
+#[test]
+fn the_accepted_forms_through_a_reference_parameter_stay_accepted() {
+    // `r = &mut (*p).x (3); use(r) (4); (*p).x = 1 (5)`.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+    let r = f.exclusive("r", Place::local(p).deref().field(0, "x"), 3);
+    f.builder.read(Place::local(r), position(4));
+    f.builder
+        .write(Place::local(p).deref().field(0, "x"), position(5));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+
+    // `r = &(*p).x (3); (*p).y = 1 (4); use(r) (5)`: disjoint fields.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+    let r = f.shared("r", Place::local(p).deref().field(0, "x"), 3);
+    f.builder
+        .write(Place::local(p).deref().field(1, "y"), position(4));
+    f.builder.read(Place::local(r), position(5));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+
+    // `r = &(*p).x (3); use(r) (4); m = &mut (*p).x (5); use(m) (6)`.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::ExclusiveRef);
+    let r = f.shared("r", Place::local(p).deref().field(0, "x"), 3);
+    f.builder.read(Place::local(r), position(4));
+    let m = f.exclusive("m", Place::local(p).deref().field(0, "x"), 5);
+    f.builder.read(Place::local(m), position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+
+    // `r = &(*p).x (3); g(p) (4); use(r) (5)`: a shared reference passed on.
+    let mut f = Function::new("f");
+    let p = reference_parameter(&mut f, "p", LocalKind::SharedRef);
+    let r = f.shared("r", Place::local(p).deref().field(0, "x"), 3);
+    f.builder
+        .call("g", vec![Argument::Ref(p)], false, position(4));
+    f.builder.read(Place::local(r), position(5));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+}
+
+/// The places of the assertions, by the names of the design.
+trait Origin {
+    fn x(self) -> Place;
+}
+
+impl Origin for LocalId {
+    fn x(self) -> Place {
+        Place::local(self).field(0, "x")
+    }
+}

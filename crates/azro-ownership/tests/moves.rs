@@ -176,8 +176,25 @@ fn initialization_on_both_paths_is_accepted() {
 
 #[test]
 fn field_initialization_leaves_the_whole_uninitialized() {
+    // An owner has no storage of its own for a part: a write into a part of
+    // an owner that holds no block is refused at the write (the model of the
+    // release at the last use reads it the same way).
     let mut b = BodyBuilder::new("f", "test.az");
     let rec = owner(&mut b, "rec", 2);
+    b.init(place(rec).field(0, "a"), position(3));
+    b.read(place(rec).field(0, "a"), position(4));
+    let body = b.finish(position(5));
+    let analysis = analyze(&body);
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-UNINIT"]);
+    assert_eq!(analysis.diagnostics[0].position, position(3));
+    assert_eq!(
+        analysis.diagnostics[0].message,
+        "write into `rec.a`: `rec` is not initialized on every path"
+    );
+
+    // A copied aggregate is built part by part: the parts are its storage.
+    let mut b = BodyBuilder::new("f", "test.az");
+    let rec = b.local("rec", LocalKind::Copy, position(2));
     b.init(place(rec).field(0, "a"), position(3));
     b.read(place(rec).field(0, "a"), position(4));
     let body = b.finish(position(5));
@@ -185,7 +202,7 @@ fn field_initialization_leaves_the_whole_uninitialized() {
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
 
     let mut b = BodyBuilder::new("f", "test.az");
-    let rec = owner(&mut b, "rec", 2);
+    let rec = b.local("rec", LocalKind::Copy, position(2));
     b.init(place(rec).field(0, "a"), position(3));
     b.read(place(rec), position(4));
     let body = b.finish(position(5));
@@ -199,6 +216,10 @@ fn field_initialization_leaves_the_whole_uninitialized() {
 
 #[test]
 fn a_part_never_initialized_blocks_the_whole() {
+    // The whole `rec` was never initialized as a whole, and an owner is
+    // initialized as a whole or not at all: the first write into a part of
+    // it is refused. (Before the rule, the body was refused at its read of
+    // the whole alone.)
     let mut b = BodyBuilder::new("f", "test.az");
     let rec = owner(&mut b, "rec", 2);
     b.init(place(rec).field(0, "a"), position(3));
@@ -211,13 +232,145 @@ fn a_part_never_initialized_blocks_the_whole() {
     b.read(place(rec), position(6));
     let body = b.finish(position(7));
     let analysis = analyze(&body);
-    // The whole `rec` was never initialized as a whole: a place used as a
-    // whole must be initialized as a whole (PROPOSED choice of the subset).
+    assert_eq!(
+        analysis.identifiers(),
+        vec![
+            "E-MEM-UNINIT",
+            "E-MEM-UNINIT",
+            "E-MEM-UNINIT",
+            "E-MEM-UNINIT"
+        ]
+    );
+    assert_eq!(analysis.diagnostics[0].position, position(3));
+}
+
+// A write into a part of an owner is a use of the block of the owner (rule
+// D2 of decision D-AZ-0142-1): the owner must hold a value there. The three
+// assignment forms were accepted before, and the tables then released a
+// block that was never allocated, or released a block a second time.
+#[test]
+fn a_write_into_a_part_of_an_owner_never_initialized_is_refused() {
+    // `let rec (2); rec.a = g() (3)`: the form `Init`.
+    let mut b = BodyBuilder::new("f", "test.az");
+    let rec = owner(&mut b, "rec", 2);
+    b.init(place(rec).field(0, "a"), position(3));
+    let body = b.finish(position(4));
+    let analysis = analyze(&body);
     assert_eq!(analysis.identifiers(), vec!["E-MEM-UNINIT"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(3));
+    assert_eq!(diagnostic.place, "rec");
+    assert_eq!(
+        diagnostic.message,
+        "write into `rec.a`: `rec` is not initialized on every path"
+    );
+    assert!(
+        diagnostic.labels.is_empty(),
+        "{}",
+        analysis.render("test.az")
+    );
+
+    // `let rec (2); let c (3); rec.a = c (4)`: the form `Copy`.
+    let mut b = BodyBuilder::new("f", "test.az");
+    let rec = owner(&mut b, "rec", 2);
+    let c = copy(&mut b, "c", 3);
+    b.copy(place(rec).field(0, "a"), place(c), position(4));
+    let body = b.finish(position(5));
+    let analysis = analyze(&body);
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-UNINIT"]);
+    assert_eq!(analysis.diagnostics[0].position, position(4));
     assert_eq!(
         analysis.diagnostics[0].message,
-        "`rec` is not initialized on every path"
+        "write into `rec.a`: `rec` is not initialized on every path"
     );
+
+    // `let rec (2); own x = alloc (3); rec.a = move x (4)`: the form `Move`.
+    let mut b = BodyBuilder::new("f", "test.az");
+    let rec = owner(&mut b, "rec", 2);
+    let x = owner(&mut b, "x", 3);
+    b.init(place(x), position(3));
+    b.move_(place(rec).field(0, "a"), place(x), position(4));
+    let body = b.finish(position(5));
+    let analysis = analyze(&body);
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-UNINIT"]);
+    assert_eq!(analysis.diagnostics[0].position, position(4));
+
+    // A whole assignment initializes the owner: accepted, as before.
+    let mut b = BodyBuilder::new("f", "test.az");
+    let rec = owner(&mut b, "rec", 2);
+    b.init(place(rec), position(3));
+    b.init(place(rec).field(0, "a"), position(4));
+    let body = b.finish(position(5));
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+}
+
+#[test]
+fn a_write_into_a_part_of_an_owner_initialized_on_one_path_names_the_path() {
+    // `let rec (2); if c { rec = alloc (4) }; rec.a = g() (6)`.
+    let mut b = BodyBuilder::new("f", "test.az");
+    let c = copy(&mut b, "c", 1);
+    let rec = owner(&mut b, "rec", 2);
+    b.if_only(c, position(3), |b| {
+        b.init(place(rec), position(4));
+    });
+    b.init(place(rec).field(0, "a"), position(6));
+    let body = b.finish(position(7));
+    let analysis = analyze(&body);
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-UNINIT"]);
+    let diagnostic = &analysis.diagnostics[0];
+    assert_eq!(diagnostic.position, position(6));
+    assert_eq!(diagnostic.labels[0].position, position(3));
+    assert_eq!(
+        diagnostic.labels[0].text,
+        "path that skips the initialization"
+    );
+}
+
+// The same rule after a release: `release(o); o.f = g()` moves nothing in
+// the eyes of the move checker before, and the tables then released the
+// block a second time after the write.
+#[test]
+fn a_write_into_a_part_of_a_released_owner_is_refused() {
+    for (name, write) in [("init", 0usize), ("copy", 1), ("move", 2), ("write", 3)] {
+        let mut b = BodyBuilder::new("f", "test.az");
+        let o = owner(&mut b, "o", 2);
+        b.init(place(o), position(2));
+        let c = copy(&mut b, "c", 3);
+        let x = owner(&mut b, "x", 3);
+        b.init(place(x), position(3));
+        b.release(place(o), position(4));
+        let target = place(o).field(0, "f");
+        match write {
+            0 => b.init(target, position(5)),
+            1 => b.copy(target, place(c), position(5)),
+            2 => b.move_(target, place(x), position(5)),
+            _ => b.write(target, position(5)),
+        }
+        let body = b.finish(position(6));
+        let analysis = analyze(&body);
+        assert_eq!(analysis.identifiers(), vec!["E-MEM-MOVED"], "{name}");
+        let diagnostic = &analysis.diagnostics[0];
+        assert_eq!(diagnostic.position, position(5), "{name}");
+        assert_eq!(diagnostic.place, "o", "{name}");
+        assert_eq!(
+            diagnostic.message, "write into `o.f` uses moved value `o`",
+            "{name}"
+        );
+        assert_eq!(diagnostic.labels[0].position, position(4), "{name}");
+        assert_eq!(diagnostic.labels[0].text, "`o` released here", "{name}");
+    }
+
+    // A whole assignment after a release initializes the owner again.
+    let mut b = BodyBuilder::new("f", "test.az");
+    let o = owner(&mut b, "o", 2);
+    b.init(place(o), position(2));
+    b.release(place(o), position(3));
+    b.init(place(o), position(4));
+    b.init(place(o).field(0, "f"), position(5));
+    let body = b.finish(position(6));
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
 }
 
 #[test]
