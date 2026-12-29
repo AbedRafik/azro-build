@@ -371,7 +371,8 @@ fn a_conditionally_initialized_handle_owner_needs_a_drop_flag() {
     assert_eq!(flag.id, 0);
     assert_eq!(flag.place, "a");
     assert_eq!(flag.set_at, vec![position(5)]);
-    assert!(flag.clear_at.is_empty());
+    // The return releases `a` under the flag: it clears it there.
+    assert_eq!(flag.clear_at, vec![position(99)]);
 }
 
 #[test]
@@ -401,7 +402,8 @@ fn a_flag_is_set_by_the_initialization_and_cleared_by_the_move() {
     let a_flag = &analysis.drop_flags[0];
     assert_eq!(a_flag.place, "a");
     assert_eq!(a_flag.set_at, vec![position(2)]);
-    assert_eq!(a_flag.clear_at, vec![position(6)]);
+    // The move at line 6 and the release of the return, under the flag.
+    assert_eq!(a_flag.clear_at, vec![position(6), position(99)]);
 }
 
 #[test]
@@ -495,10 +497,9 @@ fn a_handle_acquired_after_a_call_is_released_by_the_error_block_under_its_flag(
             ("h".to_string(), ReleaseMode::IfFlag(0)),
         ]
     );
-    assert_eq!(
-        flags(&analysis),
-        vec![("h".to_string(), vec![5], Vec::new())]
-    );
+    // The flag is set by the acquisition at line 5; the ordinary return
+    // releases `h` unconditionally, which clears it.
+    assert_eq!(flags(&analysis), vec![("h".to_string(), vec![5], vec![99])]);
     // The ordinary return releases both owners, unconditionally.
     assert_eq!(
         places(analysis.cleanup_of(ExitKind::Return).first().copied()),
@@ -606,6 +607,50 @@ fn two_error_edges_naming_different_paths_of_one_owner_release_it_once() {
     );
     // The block has its site: nothing is left for the return.
     assert!(analysis.cleanup_of(ExitKind::Return).is_empty());
+}
+
+/// V34-1 (VERIFY-34, Q2): a handle released at the exit of its scope before
+/// a second call that may fail. `{ let k = handle (3); g() that may fail (4) }
+/// (5); h() that may fail (6); return (99)`. The first error edge releases
+/// `k` unconditionally and the second does not name it (its scope is closed):
+/// the ladder releases it under its flag. The flag is set at line 3 and must
+/// be cleared by the release of the scope exit at line 5, or the ladder
+/// frees the block a second time on the edge of line 6.
+#[test]
+fn a_release_at_the_exit_of_a_scope_clears_the_flag_of_its_path() {
+    let mut f = Function::new("v34_1_scope_exit_then_a_call");
+    f.builder.scoped(position(5), |b| {
+        let k = b.handle_owner("k", position(3));
+        b.init(Place::local(k), position(3));
+        b.call("g", Vec::new(), true, position(4));
+    });
+    f.builder.call("h", Vec::new(), true, position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(
+        analysis.last_use_releases.is_empty(),
+        "a handle owner has no site"
+    );
+    let exits: Vec<(ExitKind, usize)> = analysis
+        .cleanup
+        .iter()
+        .map(|cleanup| (cleanup.exit, cleanup.position.line))
+        .collect();
+    assert_eq!(
+        exits,
+        vec![(ExitKind::ScopeExit, 5), (ExitKind::ErrorBlock, 6)]
+    );
+    assert_eq!(
+        places(analysis.cleanup_of(ExitKind::ScopeExit).first().copied()),
+        vec![("k".to_string(), ReleaseMode::Always)]
+    );
+    assert_eq!(
+        places(analysis.cleanup_of(ExitKind::ErrorBlock).first().copied()),
+        vec![("k".to_string(), ReleaseMode::IfFlag(0))]
+    );
+    // The scope exit releases `k` unconditionally: it clears the flag the
+    // ladder of the error block reads.
+    assert_eq!(flags(&analysis), vec![("k".to_string(), vec![3], vec![5])]);
 }
 
 #[test]

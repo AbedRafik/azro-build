@@ -1773,9 +1773,10 @@ fn t_s1_12_the_mode_of_a_site_is_read_from_the_initialization_tables() {
         exits(&analysis),
         vec![(ExitKind::Return, 99, vec![always("o.x")])]
     );
+    // The return releases `o.x`, which clears the flag of the path.
     assert_eq!(
         flags(&analysis),
-        vec![("o.x".to_string(), vec![8], vec![6])]
+        vec![("o.x".to_string(), vec![8], vec![6, 99])]
     );
     assert_eq!(
         implicit(&analysis),
@@ -2076,7 +2077,8 @@ fn as_handle_owners(body: &Body) -> Body {
 // the analysis computes when no owner is of pure memory, anchored to the
 // exit tables TYPES-07 recorded at `23c212e`
 // (`scratch/AZ-0142/types-07/tables-of-today-23c212e.txt`) for the fixtures
-// whose text did not change since.
+// whose text did not change since. The flags list since VERIFY-34 (Q2) the
+// release of an exit among the clears of the path it names.
 #[test]
 fn t_s1_20_the_corpus_keeps_the_verdicts_and_the_released_owners_of_today() {
     type Today = (ExitTable, Vec<(String, Vec<usize>, Vec<usize>)>);
@@ -2106,7 +2108,7 @@ fn t_s1_20_the_corpus_keeps_the_verdicts_and_the_released_owners_of_today() {
             "f5",
             (
                 vec![(ExitKind::Return, 99, vec![flagged("a", 0)])],
-                vec![("a".to_string(), vec![5], Vec::new())],
+                vec![("a".to_string(), vec![5], vec![99])],
             ),
         ),
         (
@@ -2137,7 +2139,7 @@ fn t_s1_20_the_corpus_keeps_the_verdicts_and_the_released_owners_of_today() {
                     (ExitKind::ErrorBlock, 8, vec![flagged("a.x", 0)]),
                     (ExitKind::Return, 99, vec![flagged("a.x", 0)]),
                 ],
-                vec![("a.x".to_string(), vec![5], Vec::new())],
+                vec![("a.x".to_string(), vec![5], vec![99])],
             ),
         ),
     ];
@@ -2230,7 +2232,11 @@ fn t_s1_22_an_unconditional_site_clears_the_flag_of_its_leaf() {
         exits(&analysis),
         vec![(ExitKind::Return, 99, vec![flagged("a", 0)])]
     );
-    assert_eq!(flags(&analysis), vec![("a".to_string(), vec![2], vec![6])]);
+    // The site at line 6 and the release of the return, under the flag.
+    assert_eq!(
+        flags(&analysis),
+        vec![("a".to_string(), vec![2], vec![6, 99])]
+    );
     model::check("x3", &body, &analysis);
     let paths = model::paths();
     assert_eq!(
@@ -2643,7 +2649,7 @@ fn t_p5_the_drop_flag_of_an_owner_parameter_is_set_on_entry() {
             p4_owner_parameter_dead_on_one_arm(),
             vec![("p".to_string(), pt(1, 1), 4, ReleaseMode::Always)],
             vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
-            vec![("p".to_string(), Vec::new(), vec![4])],
+            vec![("p".to_string(), Vec::new(), vec![4, 99])],
             Vec::new(),
         ),
         // P5: the release of the `then` arm takes the block away there; the
@@ -2653,19 +2659,20 @@ fn t_p5_the_drop_flag_of_an_owner_parameter_is_set_on_entry() {
             p5_owner_parameter_released_on_one_arm(),
             Vec::new(),
             vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
-            vec![("p".to_string(), Vec::new(), vec![4])],
+            vec![("p".to_string(), Vec::new(), vec![4, 99])],
             Vec::new(),
         ),
         // P6: the assignment releases the block of the parameter and the
         // site releases the new block, on the `then` path; the exit releases
         // the block of the parameter on the `else` path, under the flag the
-        // assignment sets and the site clears again.
+        // assignment sets and the site clears again; the release of the exit
+        // clears it there.
         (
             "p6_owner_parameter_rebound_on_one_arm",
             p6_owner_parameter_rebound_on_one_arm(),
             vec![("p".to_string(), pt(1, 1), 4, ReleaseMode::Always)],
             vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
-            vec![("p".to_string(), vec![4], vec![4])],
+            vec![("p".to_string(), vec![4], vec![4, 99])],
             vec![("p".to_string(), 4, ReleaseMode::Always)],
         ),
     ];
@@ -2787,7 +2794,7 @@ fn t_p7_the_flag_of_a_handle_owner_parameter_is_set_on_entry() {
             "p5_owner_parameter_released_on_one_arm",
             p5_owner_parameter_released_on_one_arm(),
             vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
-            vec![("p".to_string(), Vec::new(), vec![4])],
+            vec![("p".to_string(), Vec::new(), vec![4, 99])],
             vec![0],
         ),
         (
@@ -2808,7 +2815,7 @@ fn t_p7_the_flag_of_a_handle_owner_parameter_is_set_on_entry() {
             "p8_owner_parameter_released_on_every_path",
             p8_owner_parameter_released_on_every_path(),
             vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
-            vec![("p".to_string(), Vec::new(), vec![4])],
+            vec![("p".to_string(), Vec::new(), vec![4, 99])],
             vec![0],
         ),
     ] {
@@ -2907,9 +2914,10 @@ fn t_s1_24_a_site_clears_the_flag_of_every_path_of_its_owner() {
         exits(&analysis),
         vec![(ExitKind::Return, 99, vec![flagged("rec", 0)])]
     );
+    // The site at line 7 and the release of the return, under the flag.
     assert_eq!(
         flags(&analysis),
-        vec![("rec".to_string(), vec![2], vec![7])],
+        vec![("rec".to_string(), vec![2], vec![7, 99])],
         "the flag of the owner is cleared by the site that released its block"
     );
     assert!(implicit(&analysis).is_empty());
@@ -2943,10 +2951,9 @@ fn t_s1_25_the_ladder_releases_each_owner_once_on_every_error_edge() {
             (ExitKind::Return, 99, vec![always("h"), always("k")]),
         ]
     );
-    assert_eq!(
-        flags(&analysis),
-        vec![("h".to_string(), vec![5], Vec::new())]
-    );
+    // The flag is set by the acquisition at line 5 and cleared by the
+    // release of the return, which is unconditional.
+    assert_eq!(flags(&analysis), vec![("h".to_string(), vec![5], vec![99])]);
     model::check("x6_handle_after_a_call", &body, &analysis);
     assert_eq!(
         model::paths(),
