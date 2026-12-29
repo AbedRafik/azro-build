@@ -1726,7 +1726,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     self.builder
                         .build_store(slot, block)
                         .map_err(|error| self.llvm(position, error))?;
-                    self.owner_of_value.insert(param.name.as_str(), slot);
+                    self.owner_of_value.insert(param.name.as_str().to_owned(), slot);
                     Val::Slot(slot)
                 }
                 _ => unreachable!("a parameter has the type of its declaration"),
