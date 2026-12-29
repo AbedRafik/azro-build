@@ -473,10 +473,12 @@ fn a_field_that_moved_is_not_released_with_its_owner() {
     // The owner is initialized as a whole: a write into a part of an owner
     // that holds no block is refused (`tests/moves.rs`). Its two leaves are
     // named, so the analysis knows the block outlives the move of `rec.a`.
+    // The value of a leaf of an owner of pure memory has no release of its
+    // own: `x` is a copied local, not an owner (the review VERIFY-22).
     let mut f = Function::new("f");
     let rec = f.owner("rec", 2);
     f.builder.read(Place::local(rec).field(1, "b"), position(4));
-    let x = f.declared("x", 5);
+    let x = f.builder.local("x", LocalKind::Copy, position(5));
     f.builder.move_(
         Place::local(x),
         Place::local(rec).field(0, "a"),
@@ -485,14 +487,11 @@ fn a_field_that_moved_is_not_released_with_its_owner() {
     let analysis = analyze(&f.finish());
     assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
     // The owner is used by the move of its field and never after: the leaf
-    // that still holds a value is released after the move, as is `x`, which
-    // receives the moved field and is never used.
+    // that still holds a value is released after the move. A copied local
+    // holds no block and has no site.
     assert_eq!(
         sites(&analysis),
-        vec![
-            ("rec.b".to_string(), pt(0, 3), 5, ReleaseMode::Always),
-            ("x".to_string(), pt(0, 3), 5, ReleaseMode::Always),
-        ]
+        vec![("rec.b".to_string(), pt(0, 3), 5, ReleaseMode::Always)]
     );
     assert!(analysis.cleanup.is_empty());
 }

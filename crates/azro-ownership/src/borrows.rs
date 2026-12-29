@@ -15,7 +15,9 @@
 //! returned there ([`result_origins`]): a projection of these tables, which a
 //! caller will read (decision D-AZ-0143-1).
 
-use crate::access::{AccessKind, place_name, statement_accesses, terminator_accesses};
+use crate::access::{
+    Access, AccessKind, definition, place_name, statement_accesses, terminator_accesses,
+};
 use crate::cfg::{Cfg, ExitKind, Point};
 use crate::dataflow::{BitSet, ForwardProblem, forward_fixpoint};
 use crate::diagnostics::{Diagnostic, DiagnosticKind, borrow_name};
@@ -180,13 +182,20 @@ pub fn places_overlap(a: &Place, b: &Place) -> bool {
 
 /// The forward problem of the holders: the pairs (loan, local) such that the
 /// local may hold the reference of the loan. A reborrow through a reference
-/// and a copy or a move of a reference local add holders; nothing removes
-/// them, since the liveness of the local ends the loan. A reference parameter
-/// is the holder of the reference the caller passed, from the entry of the
-/// function: one row per reference parameter follows the rows of the loans,
-/// spread by a copy or a move of a reference local as a loan is. A reborrow
-/// through the caller's reference creates a loan of this function, rooted at
-/// the parameter ([`Loan::resolved`]), and adds no holder of the row.
+/// and a copy or a move of a reference local add holders. A local that a
+/// statement defines as a whole loses the reference it held: every row of
+/// the state loses the local there, as the liveness of the local ends at a
+/// definition, and the local then holds what the statement gives it alone
+/// (the rows of the source of a copy or a move of a reference local, or the
+/// loan a borrow creates; a reborrow through the local itself keeps the rows
+/// it had, since the new reference derives from them). The rows a local
+/// keeps between two definitions end with the liveness of the local. A
+/// reference parameter is the holder of the reference the caller passed,
+/// from the entry of the function: one row per reference parameter follows
+/// the rows of the loans, spread by a copy or a move of a reference local as
+/// a loan is. A reborrow through the caller's reference creates a loan of
+/// this function, rooted at the parameter ([`Loan::resolved`]), and adds no
+/// holder of the row.
 struct Holders<'a> {
     body: &'a Body,
     cfg: &'a Cfg,
@@ -217,7 +226,37 @@ impl ForwardProblem for Holders<'_> {
             return;
         }
         let index = self.cfg.index_of(point);
-        match &block.statements[point.index].kind {
+        let kind = &block.statements[point.index].kind;
+        // The local the statement defines as a whole loses the reference it
+        // held, unless the statement borrows through that local itself.
+        let defined = definition(kind).filter(Place::is_plain_local);
+        let borrows_through_itself = matches!(
+            kind,
+            StatementKind::SharedBorrow { place, .. } | StatementKind::ExclusiveBorrow { place, .. }
+            if defined.as_ref() == Some(&Place::local(place.base))
+        );
+        if let Some(target) = defined
+            && !borrows_through_itself
+        {
+            let from_source: Vec<usize> = match kind {
+                StatementKind::Move { source, .. } | StatementKind::Copy { source, .. }
+                    if source.is_plain_local()
+                        && self.body.locals[source.base.0].kind.is_reference() =>
+                {
+                    (0..rows)
+                        .filter(|row| state.contains(row * locals + source.base.0))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            for row in 0..rows {
+                state.clear(row * locals + target.base.0);
+            }
+            for row in from_source {
+                state.set(row * locals + target.base.0);
+            }
+        }
+        match kind {
             StatementKind::SharedBorrow { result, place }
             | StatementKind::ExclusiveBorrow { result, place } => {
                 if place.through_reference() {
@@ -713,19 +752,21 @@ fn check_conflicts(
             };
             // A write through a shared reference of the caller: the rule of
             // a write through a shared borrow, for a reference no loan of
-            // this function created.
+            // this function created. The message names the access; an
+            // exclusive borrow is not a write. The table of the conflicts
+            // records nothing here: its entries name a loan, and the
+            // reference of a caller is none (AZ-0147, FINDINGS F2.4).
             if access.kind == AccessKind::Write
                 && let Some(parameter) = callers.iter().find(|parameter| {
                     body.locals[parameter.0].kind == crate::facts::LocalKind::SharedRef
                 })
             {
-                let name = place_name(body, &access.place);
                 let reference = &body.locals[parameter.0];
                 let mut diagnostic = Diagnostic::new(
                     DiagnosticKind::Access,
                     position,
-                    name.clone(),
-                    format!("write of `{name}` through a shared reference"),
+                    place_name(body, &access.place),
+                    format!("{} through a shared reference", write_name(body, access)),
                 );
                 diagnostic = diagnostic.with_label(
                     reference.position,
@@ -743,8 +784,8 @@ fn check_conflicts(
                         let mut diagnostic = Diagnostic::new(
                             DiagnosticKind::Access,
                             position,
-                            name.clone(),
-                            format!("write of `{name}` through a shared borrow"),
+                            place_name(body, &access.place),
+                            format!("{} through a shared borrow", write_name(body, access)),
                         );
                         diagnostic = diagnostic.with_label(
                             borrowed.position,
@@ -873,5 +914,18 @@ fn access_kind_to_borrow(kind: AccessKind) -> BorrowKind {
     match kind {
         AccessKind::Write => BorrowKind::Exclusive,
         _ => BorrowKind::Shared,
+    }
+}
+
+/// How an access that writes is named in a message: what it does and the
+/// place it does it to. An exclusive borrow is a write for the rules, and
+/// the message says so (the review VERIFY-22).
+fn write_name(body: &Body, access: &Access) -> String {
+    let name = place_name(body, &access.place);
+    match access.role {
+        "exclusive borrow" => format!("exclusive borrow of `{name}`"),
+        "assignment" => format!("assignment to `{name}`"),
+        "returned borrow" => format!("returned exclusive borrow of `{name}`"),
+        _ => format!("write of `{name}`"),
     }
 }

@@ -14,9 +14,9 @@
 //!
 //! The analysis runs the two initialization problems twice: once without the
 //! last-use sites (pass 1: the checks on moves and the sites themselves read
-//! these tables), once with every site as a move out of its leaf (pass 2: the
-//! cleanup of the exits reads these tables, so that an exit releases nothing
-//! a site released).
+//! these tables), once with every site as a move out of the block of its
+//! owner, the owner with every leaf (pass 2: the cleanup of the exits reads
+//! these tables, so that an exit releases nothing a site released).
 
 use crate::access::{definition, moves_on_read, statement_accesses, terminator_accesses};
 use crate::borrows::BorrowAnalysis;
@@ -199,10 +199,11 @@ fn forget_paths(paths: &MovePaths, locals: &[LocalId], state: &mut BitSet) {
     }
 }
 
-/// The leaves the last-use sites release after each statement, by the point
-/// of that statement: the second pass of the initialization problems treats
-/// each as a move out at the end of the statement, so that the state entering
-/// the next point, and every edge that leaves it, carries the release.
+/// The owners whose block the last-use sites release after each statement,
+/// by the point of that statement: the second pass of the initialization
+/// problems treats each as a move out of the owner, with every leaf, at the
+/// end of the statement, so that the state entering the next point, and
+/// every edge that leaves it, carries the release.
 pub type ReleasedAfter = HashMap<Point, Vec<MovePathId>>;
 
 /// The places that may be uninitialized: a place is in the set when some

@@ -13,6 +13,13 @@
 //! the release). An initialization of an owner is therefore released exactly
 //! once, moved out or returned on every path.
 //!
+//! The model reads a leaf of an owner as the analysis does (AZ-0147): the
+//! block of an owner exists as long as the owner was initialized as a whole
+//! and was not moved or released as a whole, a leaf that moves out empties
+//! that leaf alone, a release point names the leaves that hold a value or
+//! the owner itself when none does while the block may exist, and a release
+//! of a part of an owner is refused.
+//!
 //! The walk explores every path, with both arms of every branch and every
 //! number of iterations of every loop; a state already met at a point ends
 //! the walk. The value of an owner is identified by the point of its
@@ -204,6 +211,19 @@ impl Model<'_> {
         self.paths.leaves(self.paths.root[local.0])
     }
 
+    /// The paths whose value is the block of an owner: the owner itself and
+    /// each of its leaves. The block exists as long as the owner was
+    /// initialized as a whole and was not moved or released as a whole; a
+    /// leaf that moves out empties that leaf alone (AZ-0147). A release
+    /// point names a leaf that holds a value, or the owner itself when none
+    /// does while the block may exist, so the owner has a value and a flag
+    /// of its own.
+    fn block(&self, local: LocalId) -> Vec<MovePathId> {
+        let mut paths = vec![self.paths.root[local.0]];
+        paths.extend(self.leaves(local));
+        paths
+    }
+
     fn record(&mut self, event: String) {
         self.trace.push(event);
     }
@@ -217,8 +237,8 @@ impl Model<'_> {
         }
     }
 
-    /// Releases the block of `local`: it must hold a value. No leaf of the
-    /// owner holds one afterwards and every flag of its leaves is clear.
+    /// Releases the block of `local`: it must hold a value. No path of the
+    /// owner holds one afterwards and every flag of them is clear.
     fn release(&mut self, local: LocalId, state: &mut State, what: &str) {
         if !matches!(state.owners[local.0], Owner::Held(_)) {
             self.fail(&format!(
@@ -229,13 +249,19 @@ impl Model<'_> {
         self.record(format!("{what} `{}`", self.body.locals[local.0].name));
         self.compact.push_str(&format!("r{}", local.0));
         state.owners[local.0] = Owner::Gone;
-        for below in self.leaves(local) {
+        self.clear_block(local, state);
+        self.releases += 1;
+    }
+
+    /// No path of the owner holds a value: the owner and its leaves, and
+    /// the flags of them.
+    fn clear_block(&self, local: LocalId, state: &mut State) {
+        for below in self.block(local) {
             state.held[below.0] = false;
             if let Some(flag) = self.flag_of.get(&below) {
                 state.flags[*flag] = false;
             }
         }
-        self.releases += 1;
     }
 
     fn name_of(&self, leaf: MovePathId) -> String {
@@ -307,7 +333,11 @@ impl Model<'_> {
     }
 
     /// A use of a place: the owner it designates must hold a value, and a
-    /// reference must refer to a value that is still held.
+    /// reference must refer to a value that is still held. A move out of the
+    /// whole of an owner takes its block away; a move out of one of its
+    /// leaves (`x = move rec.a`) empties that leaf alone, and the owner holds
+    /// its block until a release point names a leaf that holds a value or the
+    /// owner itself.
     fn use_place(&mut self, place: &Place, moves_out: bool, state: &mut State) {
         if place.through_reference() {
             self.use_reference(place.base, state);
@@ -325,14 +355,29 @@ impl Model<'_> {
                     self.body.locals[base.0].name
                 ));
             }
-            if moves_out {
+            if place.is_plain_local() {
+                // A use of the whole needs every part of it.
+                if let Some(empty) = self
+                    .leaves(base)
+                    .into_iter()
+                    .find(|leaf| !state.held[leaf.0])
+                {
+                    self.fail(&format!(
+                        "use of `{}` whose part `{}` was moved",
+                        self.body.locals[base.0].name,
+                        self.name_of(empty)
+                    ));
+                }
+                if moves_out {
+                    self.record(format!("move out of `{}`", self.body.locals[base.0].name));
+                    state.owners[base.0] = Owner::Gone;
+                    self.clear_block(base, state);
+                }
+            } else if moves_out && let Some(leaf) = self.paths.get(place) {
                 self.record(format!("move out of `{}`", self.body.locals[base.0].name));
-                state.owners[base.0] = Owner::Gone;
-                for below in self.leaves(base) {
-                    state.held[below.0] = false;
-                    if let Some(flag) = self.flag_of.get(&below) {
-                        state.flags[*flag] = false;
-                    }
+                state.held[leaf.0] = false;
+                if let Some(flag) = self.flag_of.get(&leaf) {
+                    state.flags[*flag] = false;
                 }
             }
             return;
@@ -407,7 +452,7 @@ impl Model<'_> {
             return;
         }
         state.owners[target.base.0] = Owner::Held(index);
-        for leaf in self.leaves(target.base) {
+        for leaf in self.block(target.base) {
             self.mark(leaf, state);
         }
         self.record(format!(
@@ -440,10 +485,18 @@ impl Model<'_> {
             StatementKind::Write { target } => self.use_place(target, false, state),
             StatementKind::Read { place } => self.use_place(place, false, state),
             StatementKind::Release { place } => {
-                if self.owner(place.base) {
-                    // The release of a leaf releases the block of its owner.
-                    self.release(place.base, state, "release");
+                if !self.owner(place.base) {
+                    return;
                 }
+                // A release of a part of an owner is refused by the analysis:
+                // an owner is released as a whole (AZ-0147).
+                if !place.is_plain_local() {
+                    self.fail(&format!(
+                        "release of a part of `{}`: refused by the analysis",
+                        self.body.locals[place.base.0].name
+                    ));
+                }
+                self.release(place.base, state, "release");
             }
             StatementKind::SharedBorrow { result, place }
             | StatementKind::ExclusiveBorrow { result, place } => {
@@ -546,12 +599,7 @@ impl Model<'_> {
             for local in self.body.locals_of_scope_rev(*scope) {
                 if self.owner(local) {
                     state.owners[local.0] = Owner::Empty;
-                    for leaf in self.leaves(local) {
-                        state.held[leaf.0] = false;
-                        if let Some(flag) = self.flag_of.get(&leaf) {
-                            state.flags[*flag] = false;
-                        }
-                    }
+                    self.clear_block(local, state);
                 }
             }
         }
@@ -644,12 +692,7 @@ impl Model<'_> {
                     for local in self.body.locals_of_scope_rev(*scope) {
                         if self.owner(local) {
                             next.owners[local.0] = Owner::Empty;
-                            for leaf in self.leaves(local) {
-                                next.held[leaf.0] = false;
-                                if let Some(flag) = self.flag_of.get(&leaf) {
-                                    next.flags[*flag] = false;
-                                }
-                            }
+                            self.clear_block(local, &mut next);
                         }
                     }
                 }

@@ -6,14 +6,16 @@
 //! use, with one exception: a write into a part of an owner (`o.f = g()`,
 //! `write(o.f)`) is a use of the block of the owner, which must hold a value
 //! there, since the part has no storage of its own (rule D2 of decision
-//! D-AZ-0142-1). The checks read the three initialization dataflows at the
-//! entry of each point; they change nothing in the body.
+//! D-AZ-0142-1). A release of a part of an owner (`release(o.f)`) is refused:
+//! an owner is released as a whole (AZ-0147). The checks read the three
+//! initialization dataflows at the entry of each point; they change nothing
+//! in the body.
 
 use crate::access::{definition, place_name, statement_accesses, terminator_accesses};
 use crate::cfg::{Cfg, Point};
 use crate::dataflow::BitSet;
 use crate::diagnostics::{Diagnostic, DiagnosticKind};
-use crate::facts::{Body, Place, Position, TerminatorKind};
+use crate::facts::{Body, Place, Position, StatementKind, TerminatorKind};
 use crate::move_paths::{MovePathId, MovePaths};
 use std::collections::VecDeque;
 
@@ -102,6 +104,26 @@ pub fn check_moves(
             Some(kind) => statement_accesses(kind),
             None => terminator_accesses(&block.terminator.kind),
         };
+        // A release of a part of an owner is refused (AZ-0147): an owner is
+        // released as a whole, by `release(owner)` or by the release at its
+        // last use, and nothing releases a record in part. A part has no
+        // storage of its own outside the block of its owner, so there is
+        // nothing to release; the statement records no move and no release.
+        if let Some(StatementKind::Release { place }) = kind
+            && !place.is_plain_local()
+            && !place.through_reference()
+            && body.locals[place.base.0].kind.needs_release()
+        {
+            let owner = place_name(body, &Place::local(place.base));
+            let name = place_name(body, place);
+            result.diagnostics.push(Diagnostic::new(
+                DiagnosticKind::Access,
+                position,
+                name.clone(),
+                format!("release of a part of `{owner}`: `{name}` is released with `{owner}`"),
+            ));
+            continue;
+        }
         if let Some(target) = kind.and_then(|kind| definition(kind)) {
             if let Some(path) = paths.get(&target) {
                 for below in paths.descendants_or_self(path) {

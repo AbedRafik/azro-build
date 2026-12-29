@@ -707,6 +707,155 @@ fn two_leaves_at_an_exit() -> Body {
     f.finish()
 }
 
+// ----- the two latent gaps of AZ-0147: a leaf of an owner moved out or
+// released by name -----
+
+/// `let x = 0`: a copied local, initialized.
+fn copied(f: &mut Fixture, name: &str, line: usize) -> LocalId {
+    let id = f.builder.local(name, LocalKind::Copy, position(line));
+    f.builder.init(Place::local(id), position(line));
+    id
+}
+
+/// G1, the body of the card: `own rec = alloc (2); let x = 0 (3); x = move
+/// rec.a (4); return (99)`. The owner is initialized as a whole and its only
+/// named leaf moves out: no leaf of `rec` holds a value afterwards while its
+/// block still exists. The value of a leaf of an owner of pure memory has no
+/// release of its own, so `x` is a copied local.
+fn g1_only_leaf_moved() -> Body {
+    let mut f = Fixture::new("g1_only_leaf_moved");
+    let rec = f.owner("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    f.builder.move_(
+        Place::local(x),
+        Place::local(rec).field(0, "a"),
+        position(4),
+    );
+    f.finish()
+}
+
+/// G1 with the other leaf named and used after the move: `own rec = alloc
+/// (2); let x = 0 (3); x = move rec.a (4); use(rec.b) (5); return (99)`.
+fn g1_other_leaf_used() -> Body {
+    let mut f = Fixture::new("g1_other_leaf_used");
+    let rec = f.owner("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    f.builder.move_(
+        Place::local(x),
+        Place::local(rec).field(0, "a"),
+        position(4),
+    );
+    f.use_(Place::local(rec).field(1, "b"), 5);
+    f.finish()
+}
+
+/// G1 with both leaves moved out: `own rec = alloc (2); let x = 0 (3);
+/// let y = 0 (4); x = move rec.a (5); y = move rec.b (6); return (99)`.
+fn g1_both_leaves_moved() -> Body {
+    let mut f = Fixture::new("g1_both_leaves_moved");
+    let rec = f.owner("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    let y = copied(&mut f, "y", 4);
+    f.builder.move_(
+        Place::local(x),
+        Place::local(rec).field(0, "a"),
+        position(5),
+    );
+    f.builder.move_(
+        Place::local(y),
+        Place::local(rec).field(1, "b"),
+        position(6),
+    );
+    f.finish()
+}
+
+/// G1 with the owner initialized on one path: `let rec (2); let x = 0 (3);
+/// if c (4) { rec = alloc (5); x = move rec.a (6) }; use(x) (8); return (99)`.
+/// The block exists on one path only: the exit releases it under its flag.
+fn g1_conditional() -> Body {
+    let mut f = Fixture::new("g1_conditional");
+    let rec = f.declared("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    let c = f.condition("c", 4);
+    f.builder.if_only(c, position(4), |b| {
+        b.init(Place::local(rec), position(5));
+        b.move_(
+            Place::local(x),
+            Place::local(rec).field(0, "a"),
+            position(6),
+        );
+    });
+    f.use_(Place::local(x), 8);
+    f.finish()
+}
+
+/// G1 with an owner of a handle: `let h = handle (2); let x = 0 (3);
+/// x = move h.a (4); return (99)`. An owner of a handle keeps its release on
+/// the exits.
+fn g1_handle() -> Body {
+    let mut f = Fixture::new("g1_handle");
+    let h = f.handle("h", 2);
+    let x = copied(&mut f, "x", 3);
+    f.builder
+        .move_(Place::local(x), Place::local(h).field(0, "a"), position(4));
+    f.finish()
+}
+
+/// The refused twin of G1: the whole is used after a part of it moved,
+/// `use(rec) (5)`, as after any partial move (`own rec = alloc (2); let x = 0
+/// (3); x = move rec.a (4); use(rec) (5)`).
+fn g1_whole_used_after() -> Body {
+    let mut f = Fixture::new("g1_whole_used_after");
+    let rec = f.owner("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    f.builder.move_(
+        Place::local(x),
+        Place::local(rec).field(0, "a"),
+        position(4),
+    );
+    f.use_(Place::local(rec), 5);
+    f.finish()
+}
+
+/// G2, the body of the review: `own rec = alloc (2); release(rec.a) (3);
+/// use(rec.b) (4); return (99)`.
+fn g2_release_a_leaf() -> Body {
+    let mut f = Fixture::new("g2_release_a_leaf");
+    let rec = f.owner("rec", 2);
+    f.builder
+        .release(Place::local(rec).field(0, "a"), position(3));
+    f.use_(Place::local(rec).field(1, "b"), 4);
+    f.finish()
+}
+
+/// G2 with the release alone: `own rec = alloc (2); release(rec.a) (3);
+/// return (99)`.
+fn g2_release_a_leaf_alone() -> Body {
+    let mut f = Fixture::new("g2_release_a_leaf_alone");
+    let rec = f.owner("rec", 2);
+    f.builder
+        .release(Place::local(rec).field(0, "a"), position(3));
+    f.finish()
+}
+
+/// G2 with an owner of a handle: `let h = handle (2); release(h.a) (3);
+/// return (99)`.
+fn g2_release_a_leaf_of_a_handle() -> Body {
+    let mut f = Fixture::new("g2_release_a_leaf_of_a_handle");
+    let h = f.handle("h", 2);
+    f.builder
+        .release(Place::local(h).field(0, "a"), position(3));
+    f.finish()
+}
+
+/// The control of G2: `release(rec)` releases the owner as a whole (F4).
+fn g2_release_the_owner() -> Body {
+    let mut f = Fixture::new("g2_release_the_owner");
+    let rec = f.owner("rec", 2);
+    f.builder.release(Place::local(rec), position(3));
+    f.finish()
+}
+
 /// Every fixture of this file, by name.
 fn fixtures() -> Vec<(&'static str, Body)> {
     vec![
@@ -756,6 +905,19 @@ fn fixtures() -> Vec<(&'static str, Body)> {
         ("x3", x3()),
         ("x4", x4()),
         ("two_leaves_at_an_exit", two_leaves_at_an_exit()),
+        ("g1_only_leaf_moved", g1_only_leaf_moved()),
+        ("g1_other_leaf_used", g1_other_leaf_used()),
+        ("g1_both_leaves_moved", g1_both_leaves_moved()),
+        ("g1_conditional", g1_conditional()),
+        ("g1_handle", g1_handle()),
+        ("g1_whole_used_after", g1_whole_used_after()),
+        ("g2_release_a_leaf", g2_release_a_leaf()),
+        ("g2_release_a_leaf_alone", g2_release_a_leaf_alone()),
+        (
+            "g2_release_a_leaf_of_a_handle",
+            g2_release_a_leaf_of_a_handle(),
+        ),
+        ("g2_release_the_owner", g2_release_the_owner()),
     ]
 }
 
@@ -1157,6 +1319,10 @@ fn t_s1_10_the_verdicts_of_the_fixtures() {
         ("m4_move", &["E-MEM-ESCAPE"]),
         ("m4_through_reference", &["E-MEM-ESCAPE"]),
         ("m7_twin_loan_live", &["E-MEM-ACCESS", "E-MEM-MOVED-LOAN"]),
+        ("g1_whole_used_after", &["E-MEM-MOVED"]),
+        ("g2_release_a_leaf", &["E-MEM-ACCESS"]),
+        ("g2_release_a_leaf_alone", &["E-MEM-ACCESS"]),
+        ("g2_release_a_leaf_of_a_handle", &["E-MEM-ACCESS"]),
     ];
     for (name, body) in fixtures() {
         let analysis = analyze(&body);
@@ -1801,4 +1967,152 @@ fn x4_unallocated_is_refused_at_its_first_write() {
         refused.contains("use of `rec` that holds no value"),
         "the model refuses the first write: {refused}"
     );
+}
+
+// ----- the two latent gaps of AZ-0147 (TYPES-11) -----
+
+// T-G1: an owner whose last leaf moved out is released at that point. The
+// block of an owner exists on a path as long as the owner was initialized as
+// a whole and was not moved or released as a whole: a leaf that moves out
+// empties that leaf alone. A site names the leaves of its owner that hold a
+// value there; when none does while the block may still exist, the site
+// names the owner itself, and the mode is read at the owner.
+#[test]
+fn t_g1_an_owner_whose_last_leaf_moved_out_is_released_there() {
+    // The body of the card: one site after the move, naming the owner.
+    let body = g1_only_leaf_moved();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("rec".to_string(), pt(0, 3), 4, ReleaseMode::Always)],
+        "the block is released right after the move of its last leaf"
+    );
+    assert_eq!(exits(&analysis), vec![], "the return releases nothing");
+    assert!(analysis.drop_flags.is_empty());
+    assert!(implicit(&analysis).is_empty());
+    model::check("g1_only_leaf_moved", &body, &analysis);
+    assert_eq!(model::paths(), BTreeSet::from(["a0u0r0L0;".to_string()]));
+
+    // The other leaf used after the move: the site follows that use and
+    // names the leaf that held a value.
+    let body = g1_other_leaf_used();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("rec.b".to_string(), pt(0, 4), 5, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    model::check("g1_other_leaf_used", &body, &analysis);
+    assert_eq!(model::paths(), BTreeSet::from(["a0u0u0r0L0;".to_string()]));
+
+    // Both leaves moved out: the site follows the last move.
+    let body = g1_both_leaves_moved();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("rec".to_string(), pt(0, 5), 6, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    model::check("g1_both_leaves_moved", &body, &analysis);
+
+    // Initialized on one path only: the site is in the arm, unconditional,
+    // since the move needs the block on every path that reaches it.
+    let body = g1_conditional();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("rec".to_string(), pt(1, 2), 6, ReleaseMode::Always)]
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert!(analysis.drop_flags.is_empty());
+    model::check("g1_conditional", &body, &analysis);
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from(["L0;".to_string(), "a0u0r0L0;".to_string()])
+    );
+
+    // An owner of a handle keeps the release on its exits: the exit releases
+    // the block by an entry that names the owner.
+    let body = g1_handle();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(
+        sites(&analysis).is_empty(),
+        "an owner of a handle has no site"
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::Return, 99, vec![always("h")])]
+    );
+    model::check("g1_handle", &body, &analysis);
+    assert_eq!(model::paths(), BTreeSet::from(["a0u0r0L0;".to_string()]));
+
+    // The refused twin: the whole after a partial move.
+    let analysis = analyze(&g1_whole_used_after());
+    assert_eq!(analysis.identifiers(), vec!["E-MEM-MOVED"]);
+}
+
+// T-G2: a release of a part of an owner is refused. An owner is released as
+// a whole, by `release(owner)` or by the release at its last use; a part has
+// no storage of its own outside the block of its owner, and nothing releases
+// a record in part (`NOGC_EXPLICIT_PATH.md`, section 1.3a).
+#[test]
+fn t_g2_a_release_of_a_part_is_refused() {
+    for (name, body, owner) in [
+        ("g2_release_a_leaf", g2_release_a_leaf(), "rec"),
+        ("g2_release_a_leaf_alone", g2_release_a_leaf_alone(), "rec"),
+        (
+            "g2_release_a_leaf_of_a_handle",
+            g2_release_a_leaf_of_a_handle(),
+            "h",
+        ),
+    ] {
+        let analysis = analyze(&body);
+        assert_eq!(
+            analysis.identifiers(),
+            vec!["E-MEM-ACCESS"],
+            "{name}: {}",
+            analysis.render("test.az")
+        );
+        let diagnostic = &analysis.diagnostics[0];
+        assert_eq!(diagnostic.position, position(3), "{name}");
+        assert_eq!(
+            diagnostic.message,
+            format!("release of a part of `{owner}`: `{owner}.a` is released with `{owner}`"),
+            "{name}"
+        );
+        // The statement releases nothing: no table records a move of the part.
+        assert!(
+            analysis
+                .moves
+                .iter()
+                .all(|moved| moved.place != format!("{owner}.a")),
+            "{name}: {:?}",
+            analysis.moves
+        );
+        // The model reads the body the same way: it refuses the release.
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model::check(name, &body, &analysis)
+        }));
+        let refused = verdict
+            .err()
+            .and_then(|payload| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            refused.contains(&format!("release of a part of `{owner}`")),
+            "{name}: the model refuses the release: {refused}"
+        );
+    }
+
+    // The control: the owner released as a whole (F4).
+    let body = g2_release_the_owner();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert!(sites(&analysis).is_empty());
+    assert!(analysis.cleanup.is_empty());
+    model::check("g2_release_the_owner", &body, &analysis);
 }
