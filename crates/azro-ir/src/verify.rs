@@ -415,8 +415,8 @@ fn binary_operand(op: BinaryOp) -> Option<Type> {
 /// `dynamic`, which `operand_types` admits only when the string analysis of
 /// the function proves that value a string box on every edge
 /// (`strings::string_plan`). The verifier types values and never the kinds
-/// of the boxes; the analysis reads the module alone. A `dynamic` it cannot
-/// prove (a parameter of the function, the result of a call, a block
+/// of the boxes; the analysis reads the function alone. A `dynamic` it
+/// cannot prove (a parameter of the function, the result of a call, a block
 /// parameter with a mixed edge) is refused with its reason, so that no box
 /// of another kind reaches the service R22 through a row the verifier
 /// admitted: the exception of the type model is a proved fact of the
@@ -1589,8 +1589,6 @@ fn is_scalar(ty: &Type) -> bool {
 
 const A_BOX: &str = "a box, union(...) or dynamic";
 
-/// R5: the operands of an instruction match the operand kinds of its row,
-/// which the compatibility of T3 alone does not ensure.
 /// Why the string analysis does not prove `value`, a `dynamic` operand of
 /// the six comparisons of strings, a string box: the definition of the value
 /// and, for a block parameter, an edge that reaches it with a value that is
@@ -1661,6 +1659,8 @@ fn unproven_string(
     }
 }
 
+/// R5: the operands of an instruction match the operand kinds of its row,
+/// which the compatibility of T3 alone does not ensure.
 fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
     for block in &facts.function.blocks {
         for (index, instr) in block.instrs.iter().enumerate() {
