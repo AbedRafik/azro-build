@@ -337,6 +337,35 @@ fn two_literals_compare_inline_through_memcmp() {
         6,
         "one `memcmp` per comparison, on the shorter length:\n{text}"
     );
+    // The pair of VERIFY-31 (Q5): the left literal longer than the right one,
+    // so that a mutant passing the left length as the third argument fails:
+    // `memcmp` receives the shorter length, the one of the right literal.
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let abc = f.cstr("abc");
+    let ab = f.cstr("ab");
+    six_comparisons(&mut f, &abc, &ab);
+    f.ret(None);
+    let ir = module("cmp_static_literals_pair", vec![f.finish()]);
+    let options = options("cmp_static_literals_pair", Optimization::None);
+    let compiled = compile_slice(&ir, &options).expect("the module lowers");
+    let text = &compiled.ir_before;
+    assert_eq!(
+        count_text(
+            text,
+            "call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 2)"
+        ),
+        6,
+        "`memcmp` on the shorter length, the one of the right literal:\n{text}"
+    );
+    assert_eq!(
+        count_text(
+            text,
+            "call i32 @memcmp(ptr @azro.str.1, ptr @azro.str.2, i64 3)"
+        ),
+        0,
+        "no comparison reads past the right literal:\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
     println!(
         "two literals compared inline, before the pipeline:\n{}",
         function(text, "azro_program_main")
@@ -601,5 +630,30 @@ fn a_built_string_compares_inside_a_condition_of_a_function() {
     link_executable(&compiled.object_path, &runtime, &program).expect("the link");
     let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
     assert_runs(&output, "yes\n");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// A built string that crosses a block edge compares natively (AZ-0140): a
+/// conditional expression that chooses one, an `if` that assigns one in each
+/// arm and a loop that carries one; the translation marks the parameter of
+/// the block, the verifier admits the rows because every edge passes a string
+/// box, and the answers are those of R17.
+#[test]
+fn a_built_string_across_a_block_edge_compiles_from_source_and_runs_natively() {
+    let _guard = lock();
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let source = "s = \"a\" + \"b\"\nt = \"a\" + \"bc\"\n\
+                  d = s if 1 else t\n? d == \"ab\"\n? d == \"abc\"\n\
+                  if 1:\n    e = s\nelse:\n    e = \"xyz\"\n? e == \"ab\"\n? e < \"b\"\n\
+                  n = 0\nwhile n < 2:\n    s = s + \"c\"\n    n = n + 1\n\
+                  ? s == \"abcc\"\n? s < \"abcc\"\n? s > \"ab\"\n";
+    let options = source::options("cmp_source_edge");
+    let compiled = compile_source(source, "cmp_source_edge", &options)
+        .unwrap_or_else(|error| panic!("the source does not compile: {error}"));
+    let program = options.out_dir.join("program");
+    link_executable(&compiled.object_path, &runtime, &program)
+        .unwrap_or_else(|error| panic!("the link failed: {error:?}"));
+    let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+    assert_runs(&output, "true\nfalse\ntrue\ntrue\ntrue\nfalse\ntrue\n");
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
