@@ -284,11 +284,8 @@ fn two_static_strings_compare_inline_with_no_service() {
         assert_eq!(count_text(before, " = select i1 "), 20, "{before}");
         // `==` and `!=`: the branch and the `phi` of its two edges.
         assert_eq!(count_text(before, " = phi i1 "), 2, "{before}");
-        assert_eq!(
-            count_text(before, "br i1 %str.len.eq, label %str.bytes."),
-            2,
-            "{before}"
-        );
+        // LLVM numbers the second name (`%str.len.eq1`): the label alone.
+        assert_eq!(count_text(before, ", label %str.bytes."), 2, "{before}");
         // Each predicate of an order, once, on the order.
         for predicate in ["sle i64", "sge i64"] {
             assert_eq!(
