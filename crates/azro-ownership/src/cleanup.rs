@@ -147,7 +147,9 @@ pub struct DropFlag {
     /// [`crate::Analysis::flags_on_entry`] lists it.
     pub set_at: Vec<Position>,
     /// The positions where the flag is cleared: the moves, the releases and
-    /// the last-use releases of the place or of a place that contains it.
+    /// the last-use releases of the place or of a place that contains it,
+    /// and the cleanup of every exit other than the block of error handling
+    /// that names the place.
     pub clear_at: Vec<Position>,
 }
 
@@ -487,6 +489,11 @@ pub fn analyze_cleanup(
         }
     }
     let mut cleanups: Vec<Cleanup> = Vec::new();
+    // The paths the cleanup of an exit releases, with the position of the
+    // release: it clears the drop flag of the path ([`drop_flags`]). The
+    // ladder is not among them: its position is the one of the last call
+    // that may fail, a point of the ordinary path where nothing is released.
+    let mut released_at: Vec<(MovePathId, Position)> = Vec::new();
     let mut ladder: Vec<Rung> = Vec::new();
     let mut error_edges = 0usize;
     let mut ladder_position: Option<Position> = None;
@@ -529,6 +536,7 @@ pub fn analyze_cleanup(
         if releases.is_empty() {
             continue;
         }
+        released_at.extend(releases.iter().map(|(path, _)| (*path, edge.position)));
         cleanups.push(Cleanup {
             exit,
             point: edge.from,
@@ -560,7 +568,7 @@ pub fn analyze_cleanup(
     }
     cleanups.sort_by_key(|cleanup| cleanup.position);
     result.cleanups = cleanups;
-    result.drop_flags = drop_flags(body, cfg, paths, &flags, sites);
+    result.drop_flags = drop_flags(body, cfg, paths, &flags, sites, &released_at);
     result.flags_on_entry = flags_on_entry(body, &result.drop_flags);
     result.diagnostics = ladder_flags_never_set(
         result
@@ -595,8 +603,9 @@ struct Rung {
 /// last use before it: it is released under its drop flag, the one every
 /// other release point of the path reads (created here when none needed
 /// it). That flag is set by the definitions of the path and cleared by
-/// its moves, its releases and the last-use sites of its owner
-/// ([`DropFlag`]), or on entry for a path of an owner parameter
+/// its moves, its releases, the last-use sites of its owner and the
+/// cleanup of every other exit that names the path ([`DropFlag`]), or on
+/// entry for a path of an owner parameter
 /// ([`CleanupAnalysis::flags_on_entry`]), so it is clear on every path
 /// that reaches an edge which does not name the path, and the release
 /// runs on the edges that hold it alone. Several paths of one owner form
@@ -709,6 +718,7 @@ fn drop_flags(
     paths: &MovePaths,
     flags: &HashMap<MovePathId, usize>,
     sites: &[Site],
+    released_at: &[(MovePathId, Position)],
 ) -> Vec<DropFlag> {
     let mut sorted: Vec<(MovePathId, usize)> =
         flags.iter().map(|(path, id)| (*path, *id)).collect();
@@ -718,6 +728,17 @@ fn drop_flags(
         .map(|(leaf, id)| {
             let mut set_at = Vec::new();
             let mut clear_at = Vec::new();
+            // The cleanup of an exit releases the path at its position
+            // (VERIFY-34, Q2), whatever the mode of the action, as a site
+            // does: an unconditional release takes no flag of its own, so
+            // this clear alone stops a later release of the path under its
+            // flag (the ladder of the error block, on an edge that does not
+            // name the path) from freeing the block a second time.
+            for &(path, position) in released_at {
+                if path == leaf {
+                    clear_at.push(position);
+                }
+            }
             for &point in &cfg.points {
                 // A last-use site of the owner at this point clears the flag
                 // after its release (rule R5), whatever the mode of the site
@@ -755,6 +776,10 @@ fn drop_flags(
                     }
                 }
             }
+            // The positions in the order of the source: a scope exit lies
+            // between the statements around it. The sort is stable: the
+            // order of the points is kept for equal positions.
+            clear_at.sort();
             DropFlag {
                 id,
                 local: paths.paths[leaf.0].place.base,
