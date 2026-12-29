@@ -1160,25 +1160,28 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// later slice moves the release to the receiver.
     fn crosses_no_boundary(&self, id: &ValueId, position: &str) -> Result<(), LoweringError> {
         if self.plan.managed.contains(id.as_str()) {
-            let (what, rule) = if self.plan.concatenations.contains(id.as_str()) {
+            // A list value (the result of a `list.new` or of a `list.get`
+            // that reached a block parameter) is refused like a string.
+            const RELEASED: &str = ": the function releases its handle on every exit (rule M5), so \
+                                     an argument or a returned value would carry a released handle";
+            let (what, reason) = if self.plan.concatenations.contains(id.as_str()) {
                 (
                     format!("the managed string {id}"),
-                    "a managed string does not cross a function boundary in this slice",
+                    concat!(
+                        "a managed string does not cross a function boundary in this slice",
+                        RELEASED
+                    ),
                 )
             } else {
                 (
                     format!("the list {id}"),
-                    "a list does not cross a function boundary in this slice",
+                    concat!(
+                        "a list does not cross a function boundary in this slice",
+                        RELEASED
+                    ),
                 )
             };
-            return Err(unsupported(
-                position,
-                what,
-                format!(
-                    "{rule}: the function releases its handle on every exit (rule M5), so an \
-                         argument or a returned value would carry a released handle"
-                ),
-            ));
+            return Err(unsupported(position, what, reason));
         }
         // AZ-0145, section 3.6, rule 3: an owner or a reference of the explicit
         // domain does not cross a function boundary either (V12).
@@ -2287,7 +2290,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 _ => unreachable!("an insertvalue on an array gives an array"),
             };
         }
-        let slots = self.entry_alloca(elements_ty.as_basic_type_enum(), "list.elements.")?;
+        let slots = self.entry_alloca(elements_ty, "list.elements.")?;
         self.builder
             .build_store(slots, array)
             .map_err(|error| self.llvm(position, error))?;
