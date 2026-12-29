@@ -1,8 +1,9 @@
 //! The commands `verify`, `check`, `run` and `build` of `azroc` on a verified
 //! file (decisions D0022, D0023 and D0026). Every test runs the binary. The
 //! verification gate comes first on every route: a file it refuses is never
-//! executed and never built. A file it admits goes to the native entry, which
-//! erases its proof evidence and translates it as its ordinary twin (slice
+//! executed and never built, and `run` and `build` print the same report of
+//! its findings. A file it admits goes to the native entry with that report,
+//! which verifies it once and translates it as its ordinary twin (slice
 //! R5): with the feature `llvm23-1` the program runs, and `build` produces
 //! its executable; without the feature nothing runs (`LLVM_NOT_COMPILED_IN`).
 
@@ -29,6 +30,16 @@ fn azroc(args: &[&str]) -> (bool, String, String) {
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+/// The lines of the report of the verification in the error stream of a
+/// command that refuses a verified file: the lines before its refusal.
+fn report_lines(stderr: &str) -> Vec<&str> {
+    let end = stderr
+        .lines()
+        .position(|line| line.starts_with("error:"))
+        .unwrap_or(stderr.lines().count());
+    stderr.lines().take(end).collect()
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -214,6 +225,51 @@ fn plain_twin(text: &str) -> String {
         .collect()
 }
 
+/// `azroc build` of a verified file the gate refuses: the report of the
+/// findings, on the error stream, exactly as `azroc run` prints it; then the
+/// refusal of the build. The command exits 1 and writes no executable,
+/// whatever the obligation that fails, with or without LLVM in the binary:
+/// the gate comes before the native entry.
+#[test]
+fn build_refuses_a_verified_file_the_gate_refuses_with_the_report_of_run() {
+    let dir = temp_dir("build-refused-report");
+    for (name, body, finding, function) in [
+        ("false", FALSE, "VIOLATION", "inc"),
+        ("unknown", UNKNOWN, "UNKNOWN", "twice"),
+        ("outside", OUTSIDE, "translation", "total"),
+    ] {
+        let file = write(&dir, &format!("{name}.az"), &format!("{DIRECTIVE}{body}"));
+        let (ok, out, err) = azroc(&["build", &file]);
+        assert!(!ok, "`build` of {name} exits 1: {out}{err}");
+        assert!(out.is_empty(), "nothing is built: {out}");
+        assert!(
+            !dir.join(name).exists(),
+            "no executable is written for {name}"
+        );
+        assert!(
+            err.contains("no artifact is built"),
+            "the refusal of the build: {err}"
+        );
+        let report = report_lines(&err);
+        assert!(
+            report
+                .iter()
+                .any(|line| line.contains(finding) && line.contains(function)),
+            "`build` of {name} names the finding `{finding}` of `{function}`: {err}"
+        );
+
+        // The same report as `run`, line for line.
+        let (ok, out, run_err) = azroc(&["run", &file]);
+        assert!(!ok, "`run` of {name} exits 1: {out}{run_err}");
+        assert_eq!(
+            report,
+            report_lines(&run_err),
+            "`build` and `run` of {name}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "llvm23-1")]
 mod native_build {
     use super::*;
@@ -255,7 +311,8 @@ mod native_build {
     }
 
     /// A verified file the gate refuses blocks the artifact of `build`: the
-    /// command fails, nothing is written, whatever the obligation that fails.
+    /// command fails with the report of the gate, nothing is written,
+    /// whatever the obligation that fails.
     #[test]
     fn build_of_a_verified_file_the_gate_refuses_writes_no_artifact() {
         let dir = temp_dir("build-refused");
@@ -265,8 +322,13 @@ mod native_build {
             assert!(!ok, "`build` of {name} exits 1: {out}{err}");
             assert!(out.is_empty(), "nothing is built: {out}");
             assert!(
-                err.contains("a verified file the verification refuses"),
+                err.contains("a verified file that the verification refuses")
+                    && err.contains("no artifact is built"),
                 "the refusal names the verification: {err}"
+            );
+            assert!(
+                !report_lines(&err).is_empty(),
+                "the report of the findings precedes the refusal: {err}"
             );
             assert!(
                 !dir.join(name).exists(),
@@ -284,6 +346,40 @@ mod native_build {
         let (ok, out, err) = azroc(&["build", &plain]);
         assert!(ok, "`build` of the plain file exits 0: {out}{err}");
         assert!(dir.join("plain").exists(), "the executable is written");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The routes of `run` and of `build` verify an admitted verified file
+    /// once: the gate of the command runs for its report, and the translation
+    /// takes that report without running the gate again. The counter of the
+    /// gate is read in this process: no other test of this binary runs the
+    /// gate in process, every other one runs the `azroc` executable.
+    #[test]
+    fn run_and_build_verify_an_admitted_file_once() {
+        let dir = temp_dir("gate-once");
+        let source = format!("{DIRECTIVE}{HOLDS}");
+        let file = write(&dir, "holds.az", &source);
+
+        let before = azro_verify_pipeline::gate_runs();
+        let code = azro_cli::native::run_file(Path::new(&file), "azroc").expect("the program runs");
+        assert_eq!(code, 0, "the exit code of the program");
+        assert_eq!(
+            azro_verify_pipeline::gate_runs(),
+            before + 1,
+            "`run` verifies the file once"
+        );
+
+        let before = azro_verify_pipeline::gate_runs();
+        let output = dir.join("holds");
+        let built =
+            azro_cli::native::build(Path::new(&file), &source, Some(&output)).expect("the build");
+        assert_eq!(built, output);
+        assert!(output.exists(), "the executable is written");
+        assert_eq!(
+            azro_verify_pipeline::gate_runs(),
+            before + 1,
+            "`build` verifies the file once"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

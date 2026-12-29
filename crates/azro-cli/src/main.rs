@@ -58,7 +58,7 @@ struct Cli {
 enum Command {
     /// Run a file through the native entry; a verified file is verified before it runs
     Run { file: PathBuf },
-    /// Compile a script file to a native executable (LLVM 23.1)
+    /// Compile a script file to a native executable; a verified file is verified before it is built (LLVM 23.1)
     Build {
         file: PathBuf,
         /// Where to write the executable; by default next to the source
@@ -158,6 +158,10 @@ fn cmd_run(path: &Path) -> Result<(), Failure> {
     std::process::exit(code);
 }
 
+/// `azroc build`: the file goes through the verification gate of the library
+/// (a verified file the gate refuses builds nothing, and the report of its
+/// findings is printed), then through the native entry. The exit code is 0
+/// when the executable is written.
 fn cmd_build(path: &Path, output: Option<&Path>, streams: &Streams) -> Result<(), Failure> {
     let src = read_source(path)?;
     let output = azro_cli::native::build(path, &src, output)?;

@@ -2,13 +2,15 @@
 //! native executable, and [`run_file`] is the route of `azroc run` and of
 //! `azro run`: the file is parsed (a contract clause that requires the
 //! directive `@verify` is the error E-VFY-DIRECTIVE, decision D0023), a
-//! verified file is verified before anything runs (D0022 and D0026: a file the
-//! verification refuses is not executed), then every file the gate admits goes
-//! to [`run`], which compiles it to a temporary executable and runs it. A
-//! file outside the subset the native entry translates is refused, with the
-//! construct and its position; the interpreter is never a route (slice R5).
-//! Without the feature `llvm23-1` every build and every run is refused by
-//! [`LLVM_NOT_COMPILED_IN`] and nothing runs.
+//! verified file is verified before anything runs or is built (D0022 and
+//! D0026: a file the verification refuses is neither executed nor built, and
+//! the report of its findings is printed), then every file the gate admits
+//! goes to the native entry with the report of that verification, so that the
+//! file is verified once: [`run_file`] compiles it to a temporary executable
+//! and runs it, and [`build`] writes the executable. A file outside the subset
+//! the native entry translates is refused, with the construct and its
+//! position; the interpreter is never a route (slice R5). Without the feature `llvm23-1` every build and every run
+//! is refused by [`LLVM_NOT_COMPILED_IN`] and nothing runs.
 
 use std::path::{Path, PathBuf};
 #[cfg(feature = "llvm23-1")]
@@ -97,21 +99,21 @@ pub fn reason(report: &FileReport) -> &'static str {
 }
 
 /// Whether the verification refuses a verified file (decisions D0022 and
-/// D0026). `run`, `check` and `verify` agree on this answer.
+/// D0026). `run`, `check`, `verify` and `build` agree on this answer.
 pub fn refused(report: &FileReport) -> bool {
     report.is_verified() && (!report.artifact_permitted || !report.diagnostics.is_empty())
 }
 
-/// The error of `run` and `check` on a verified file that the verification
-/// refuses. `consequence` ends the message: what the command refuses. The
-/// report of the pipeline is printed before it.
+/// The error of `run`, `check` and `build` on a verified file that the
+/// verification refuses. `consequence` ends the message: what the command
+/// refuses. The report of the pipeline is printed before it.
 pub fn refusal(path: &Path, report: &FileReport, consequence: &str) -> Failure {
     report::verification_refused(path, reason(report), consequence)
 }
 
 /// The lines of the report of the verification, on the output stream
-/// (`check`, `verify`) or on the error stream (`run`): the output stream is
-/// the program's.
+/// (`check`, `verify`) or on the error stream (`run`, `build`): the output
+/// stream is the program's.
 pub fn print_report(report: &FileReport, on_stdout: bool) {
     for line in report.describe() {
         let line = azro_pkg::sanitize_terminal_text(&line, 4096);
@@ -126,9 +128,10 @@ pub fn print_report(report: &FileReport, on_stdout: bool) {
 /// The route of `azroc run` and of `azro run`, one implementation for the two
 /// binaries: `input` is read as written, parsed (E-VFY-DIRECTIVE) and
 /// verified; a verified file the verification refuses is not executed; every
-/// other file goes to the native entry, whose exit status is returned: the
-/// exit code of a program that runs is its own. `program` names the program of
-/// the next step of a syntax error.
+/// other file goes to the native entry with the report of that verification
+/// (the file is verified once), whose exit status is returned: the exit code
+/// of a program that runs is its own. `program` names the program of the next
+/// step of a syntax error.
 pub fn run_file(input: &Path, program: &str) -> Result<i32, Failure> {
     let src = read_source(input)?;
     // The program is parsed once, here. The error of the lexer or of the parser keeps its own
@@ -142,7 +145,8 @@ pub fn run_file(input: &Path, program: &str) -> Result<i32, Failure> {
         print_report(&report, false);
         return Err(refusal(input, &report, "the file is not executed"));
     }
-    run(input, &src, &module)
+    // The gate ran once: its report goes to the translation, which runs none.
+    run_with(input, &src, &module, Some(&report))
 }
 
 /// Where [`build`] writes the executable of `input` when no path is given:
@@ -223,28 +227,54 @@ fn stem(input: &Path) -> String {
 /// Compiles the source of `input` to a native executable and returns its
 /// path: `output`, or next to the source ([`default_output`]). The text is
 /// parsed here; a syntax error is reported as `run` reports it.
+///
+/// The verification gate comes first, as it does on [`run_file`] (decision
+/// D0022): a verified file the gate refuses builds nothing, and the report of
+/// its findings goes to the error stream; a file the gate admits is translated
+/// with that report, without a second verification.
 pub fn build(input: &Path, source: &str, output: Option<&Path>) -> Result<PathBuf, Failure> {
     let module = parse(input, source)?;
-    compile(input, source, &module, output)
+    let report = verify_parsed(&module, source);
+    if refused(&report) {
+        print_report(&report, false);
+        return Err(refusal(input, &report, "no artifact is built"));
+    }
+    // The gate ran once: its report goes to the translation, which runs none.
+    compile(input, source, &module, Some(&report), output)
 }
 
 /// The step that needs LLVM, or its refusal without it.
 #[cfg(not(feature = "llvm23-1"))]
-fn compile(_: &Path, _: &str, _: &Module, _: Option<&Path>) -> Result<PathBuf, Failure> {
+fn compile(
+    _: &Path,
+    _: &str,
+    _: &Module,
+    _: Option<&FileReport>,
+    _: Option<&Path>,
+) -> Result<PathBuf, Failure> {
     Err(not_compiled_in())
 }
 
+/// Compiles the parsed file `module` to the executable `output` (next to the
+/// source when `None`). `gate` is the answer of the verification gate on
+/// `module` when the caller ran it ([`run_file`], [`build`]): the translation
+/// takes it and runs no gate. Without it the translation runs the gate itself
+/// on a verified file.
 #[cfg(feature = "llvm23-1")]
 fn compile(
     input: &Path,
     source: &str,
     module: &Module,
+    gate: Option<&FileReport>,
     output: Option<&Path>,
 ) -> Result<PathBuf, Failure> {
     let stem = stem(input);
     let output = output.map_or_else(|| default_output(input), Path::to_path_buf);
-    let translated = azro_verify_pipeline::translate_module(module, &stem, source)
-        .map_err(|diagnostics| outside(input, &diagnostics))?;
+    let translated = match gate {
+        Some(report) => azro_verify_pipeline::translate_admitted(module, &stem, source, report),
+        None => azro_verify_pipeline::translate_module(module, &stem, source),
+    }
+    .map_err(|diagnostics| outside(input, &diagnostics))?;
     let work = temp("build");
     std::fs::create_dir_all(&work)
         .map_err(|error| Failure::new(format!("cannot create {}: {error}", work.display())))?;
@@ -276,14 +306,28 @@ fn compile(
 }
 
 /// Compiles a parsed file to a temporary executable and returns its path;
-/// the caller removes its directory.
+/// the caller removes its directory. The caller holds no report of the file:
+/// a verified file goes through the gate inside the translation.
 #[cfg(feature = "llvm23-1")]
 pub fn compile_to_temp(input: &Path, source: &str, module: &Module) -> Result<PathBuf, Failure> {
+    compile_to_temp_with(input, source, module, None)
+}
+
+/// [`compile_to_temp`] for a caller that may have verified the file: `gate`
+/// is then the answer of the gate, which the translation takes without
+/// running it again.
+#[cfg(feature = "llvm23-1")]
+fn compile_to_temp_with(
+    input: &Path,
+    source: &str,
+    module: &Module,
+    gate: Option<&FileReport>,
+) -> Result<PathBuf, Failure> {
     let dir = temp("run");
     std::fs::create_dir_all(&dir)
         .map_err(|error| Failure::new(format!("cannot create {}: {error}", dir.display())))?;
     let program = dir.join("program");
-    compile(input, source, module, Some(&program))?;
+    compile(input, source, module, gate, Some(&program))?;
     Ok(program)
 }
 
@@ -293,7 +337,19 @@ pub fn compile_to_temp(input: &Path, source: &str, module: &Module) -> Result<Pa
 /// is refused and nothing runs.
 #[cfg(feature = "llvm23-1")]
 pub fn run(input: &Path, source: &str, module: &Module) -> Result<i32, Failure> {
-    let program = compile_to_temp(input, source, module)?;
+    run_with(input, source, module, None)
+}
+
+/// [`run`] for the route of a command that verified the file: `gate` is the
+/// answer of the gate, which the translation takes without running it again.
+#[cfg(feature = "llvm23-1")]
+fn run_with(
+    input: &Path,
+    source: &str,
+    module: &Module,
+    gate: Option<&FileReport>,
+) -> Result<i32, Failure> {
+    let program = compile_to_temp_with(input, source, module, gate)?;
     let status = std::process::Command::new(&program)
         .status()
         .map_err(|error| Failure::new(format!("cannot run {}: {error}", program.display())));
@@ -307,5 +363,11 @@ pub fn run(input: &Path, source: &str, module: &Module) -> Result<i32, Failure> 
 /// nothing runs.
 #[cfg(not(feature = "llvm23-1"))]
 pub fn run(_: &Path, _: &str, _: &Module) -> Result<i32, Failure> {
+    Err(not_compiled_in())
+}
+
+/// [`run_with`] without LLVM: refused, and nothing runs.
+#[cfg(not(feature = "llvm23-1"))]
+fn run_with(_: &Path, _: &str, _: &Module, _: Option<&FileReport>) -> Result<i32, Failure> {
     Err(not_compiled_in())
 }
