@@ -157,7 +157,11 @@
 //! releases before the first instruction of theirs, and the cleanup of a
 //! return before it. A function that holds a `mem.*` instruction with no
 //! plan is refused: the translation and the lowering never disagree
-//! silently. A `ref<T>` block parameter is a `phi` of `ptr`.
+//! silently. A `ref<T>` block parameter is a `phi` of `ptr`. The drop flags
+//! of the owner parameters are set to `1` in the prologue, after the zero
+//! store of every flag and before its terminator, and the block a caller
+//! passes to an owner parameter is stored into the slot of its owner local
+//! before the first instruction of `body` (AZ-0147).
 
 pub mod block;
 
@@ -1267,7 +1271,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             self.phis.insert(block.label.as_str(), phis);
         }
         self.lower_prologue(is_module_body)?;
-        self.lower_parameters()?;
         // The slot of every handle the function may register exists before
         // any block lowers: an exit, the error edge or a block that raises
         // releases every slot, whatever the order of the blocks.
@@ -1299,6 +1302,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 })
                 .collect();
             let flags = plan.flags.len();
+            let on_entry = plan.flags_on_entry().to_vec();
             for (name, values) in owners {
                 let slot = self.entry_null_slot(&format!("owner.{name}."))?;
                 for value in values {
@@ -1310,7 +1314,25 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let slot = self.entry_flag_slot()?;
                 self.flag_slots.push(slot);
             }
+            // The drop flags set on entry (AZ-0147): those of the owner
+            // parameters, which hold their block from the entry. One store of
+            // `1` into each, after every zero store and before the terminator
+            // of the prologue, in the order of the plan.
+            for flag in on_entry {
+                let slot = self.flag_slots.get(flag).copied().ok_or_else(|| {
+                    self.internal(
+                        format!("@{}", self.ir.name.as_str()),
+                        format!(
+                            "the drop flag {flag} is set on entry but the plan published no slot for it"
+                        ),
+                    )
+                })?;
+                self.entry_flag_set(slot)?;
+            }
         }
+        // The parameters bind in `body` once the slots exist: an owner
+        // parameter stores its block into the slot of its owner local.
+        self.lower_parameters()?;
         for block in &self.ir.blocks {
             if self.reachable.contains(block.label.as_str()) {
                 self.lower_block(block)?;
@@ -1359,6 +1381,25 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
         stored?;
         Ok(slot)
+    }
+
+    /// Stores `1` into the drop flag `slot` before the terminator of the
+    /// prologue: a flag set on entry to the function (AZ-0147), after the
+    /// zero store of every flag.
+    fn entry_flag_set(&mut self, slot: PointerValue<'ctx>) -> Result<(), LoweringError> {
+        let current = self.builder.get_insert_block();
+        let term = self
+            .entry_term
+            .expect("the prologue is built before any instruction");
+        self.builder.position_before(&term);
+        let stored = self
+            .builder
+            .build_store(slot, self.abi.i8.const_int(1, false))
+            .map_err(|error| self.llvm(format!("@{}", self.ir.name.as_str()), error));
+        if let Some(current) = current {
+            self.builder.position_at_end(current);
+        }
+        stored.map(|_| ())
     }
 
     /// The frame slot of the owner local that the `own<T, A>` value `id` is
@@ -1641,7 +1682,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// The parameters of the function, bound in `body` before the first IR
-    /// instruction; a `bool` parameter arrives as one byte (4.1).
+    /// instruction; a `bool` parameter arrives as one byte (4.1); an owner
+    /// parameter stores the block the caller passed into the slot of its
+    /// owner local (AZ-0147).
     fn lower_parameters(&mut self) -> Result<(), LoweringError> {
         self.builder.position_at_end(self.blocks["entry"]);
         for (index, param) in self.ir.params.iter().enumerate() {
@@ -1661,6 +1704,31 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     Type::Dynamic | Type::Union(_) | Type::Str,
                     BasicValueEnum::StructValue(struct_),
                 ) => Val::Box(struct_),
+                // An owner parameter (AZ-0147): the caller passed the address
+                // of its block. It goes into the frame slot of the owner
+                // local of the parameter, the slot every release of the
+                // parameter loads, and the value lowers to that slot (A2).
+                (Type::Own { .. }, BasicValueEnum::PointerValue(block)) => {
+                    let position = format!("@{}", self.ir.name.as_str());
+                    let slot = self
+                        .owner_slots
+                        .get(param.name.as_str())
+                        .copied()
+                        .ok_or_else(|| {
+                            self.internal(
+                                position.clone(),
+                                format!(
+                                    "the parameter {} is an owner the plan did not publish: the plan and the IR disagree",
+                                    param.name
+                                ),
+                            )
+                        })?;
+                    self.builder
+                        .build_store(slot, block)
+                        .map_err(|error| self.llvm(position, error))?;
+                    self.owner_of_value.insert(param.name.as_str(), slot);
+                    Val::Slot(slot)
+                }
                 _ => unreachable!("a parameter has the type of its declaration"),
             };
             self.define(&param.name, param.ty.clone(), lowered);
@@ -3155,5 +3223,149 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
         }
         Ok(())
+    }
+}
+
+/// The lowering of a function with an owner parameter, on the real prologue
+/// (AZ-0147). No translated program has an owner parameter today: the
+/// verifier (V12) and the ABI of a boundary refuse one before the lowering,
+/// so the function is built in LLVM by hand and the lowering is driven
+/// through `lower`; the day a parameter of `own<T, A>` is admitted at a
+/// boundary, an integration test lowers a module instead.
+#[cfg(all(test, feature = "llvm23-1"))]
+mod owner_parameter_tests {
+    use super::*;
+    use crate::release_plan::{PlanFlag, PlanOwner, ReleasesAt};
+
+    /// The line of `text` that holds `needle`.
+    fn line(text: &str, needle: &str) -> usize {
+        text.lines()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no line holds {needle:?}:\n{text}"))
+    }
+
+    /// The name of the pointer operand of the line, after its last `ptr `.
+    fn slot(text: &str, line: usize) -> &str {
+        text.lines()
+            .nth(line)
+            .and_then(|line| line.trim().rsplit_once("ptr "))
+            .map_or("", |(_, slot)| slot.trim_end_matches(','))
+    }
+
+    #[test]
+    fn an_owner_parameter_fills_its_slot_and_its_flag_is_set_on_entry() {
+        let context = Context::create();
+        let module = context.create_module("owner_parameter");
+        let abi = Abi::declare(&context, &module);
+        let builder = context.create_builder();
+        // `fn f(p: own<int, 8>)`: the body releases nothing, the exit does.
+        let ir = Function {
+            name: azro_ir::FnName::from("f"),
+            params: vec![azro_ir::Param {
+                name: ValueId::from("p"),
+                ty: Type::Own {
+                    element: Box::new(Type::Int),
+                    align: 8,
+                },
+            }],
+            result: Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks: vec![Block {
+                label: Label::from("entry"),
+                params: Vec::new(),
+                instrs: Vec::new(),
+                term: Terminator::Ret {
+                    value: None,
+                    loc: azro_ir::SourceLoc::new(3, 1),
+                },
+            }],
+        };
+        // The parameter arrives as the address of its block, as R20 returns it.
+        let value =
+            module.add_function("f", Abi::fn_type(&abi.void, &[abi.ptr.into()], None), None);
+        value
+            .get_nth_param(1)
+            .expect("the parameter follows the context")
+            .set_name("p");
+        let functions = HashMap::new();
+        let strings = HashMap::new();
+        // The plan of the analysis of a parameter dead on every path but the
+        // exit: its flag (id 0) is set on entry and the exit releases it
+        // under that flag.
+        let plan = ReleasePlan {
+            owners: vec![PlanOwner {
+                name: "p".to_owned(),
+                element: Type::Int,
+                align: 8,
+                values: vec![ValueId::from("p")],
+            }],
+            flags: vec![PlanFlag {
+                id: 0,
+                owner: "p".to_owned(),
+            }],
+            on_entry: vec![0],
+            exits: vec![ReleasesAt {
+                point: IrPoint {
+                    block: "entry".to_owned(),
+                    index: 0,
+                },
+                entries: vec![ReleaseEntry {
+                    owner: "p".to_owned(),
+                    element: Type::Int,
+                    align: 8,
+                    mode: Mode::IfFlag(0),
+                    clears: vec![0],
+                }],
+            }],
+            ..ReleasePlan::default()
+        };
+        FunctionLowerer {
+            context: &context,
+            builder: &builder,
+            abi: &abi,
+            functions: &functions,
+            strings: &strings,
+            ir: &ir,
+            value,
+            prologue: None,
+            values: HashMap::new(),
+            types: HashMap::new(),
+            blocks: HashMap::new(),
+            phis: HashMap::new(),
+            reachable: reachable_blocks(&ir),
+            err_block: None,
+            old_depth: None,
+            entry_term: None,
+            fresh: 0,
+            plan: abi::string_plan(&ir),
+            handle_slots: Vec::new(),
+            handle_of: HashMap::new(),
+            release_plan: Some(plan),
+            owner_slots: HashMap::new(),
+            owner_of_value: HashMap::new(),
+            flag_slots: Vec::new(),
+        }
+        .lower()
+        .expect("the function lowers");
+        let text = module.print_to_string().to_string();
+        // The store of `1` follows the zero store of the same flag and
+        // precedes the terminator of the prologue.
+        let zero = line(&text, "store i8 0, ptr %flag.");
+        let one = line(&text, "store i8 1, ptr %flag.");
+        assert_eq!(slot(&text, zero), slot(&text, one), "{text}");
+        assert!(zero < one, "{text}");
+        assert!(one < line(&text, "br i1 %depth_over"), "{text}");
+        // The incoming block is the first instruction of `body`.
+        let body = line(&text, "body:");
+        let store = line(&text, "store ptr %p, ptr %owner.");
+        assert_eq!(store, body + 1, "{text}");
+        // The release of the exit loads that slot, under the flag.
+        let guard = line(&text, "load i8, ptr %flag.");
+        let load = line(&text, "load ptr, ptr %owner.");
+        let release = line(&text, "call void @azro_mem_block_release");
+        assert!(store < guard && guard < load && load < release, "{text}");
+        assert_eq!(slot(&text, store), slot(&text, load), "{text}");
+        assert_eq!(slot(&text, one), slot(&text, guard), "{text}");
     }
 }

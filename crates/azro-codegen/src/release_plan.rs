@@ -126,6 +126,12 @@ pub struct ReleasePlan {
     /// The cleanup of each exit by `return`: the block whose terminator
     /// returns and the releases that precede it.
     pub exits: Vec<ReleasesAt>,
+    /// The drop flags set on entry to the function (AZ-0147): those of the
+    /// owner parameters, which hold their block from the entry and that no
+    /// statement of the body initializes. Their `DropFlag::id`, as every flag
+    /// of the plan, in the order of `Analysis::flags_on_entry`. The lowering
+    /// stores `1` into each after the zero stores of the prologue.
+    pub on_entry: Vec<usize>,
     /// The flags set at a point, before the releases of that point.
     pub sets: BTreeMap<IrPoint, Vec<usize>>,
     /// The flags cleared at a point, after the releases of that point.
@@ -164,6 +170,12 @@ impl ReleasePlan {
             .iter()
             .find(|at| &at.point == point)
             .map_or(&[], |at| at.entries.as_slice())
+    }
+
+    /// The drop flags set on entry to the function, in the order of the
+    /// analysis (AZ-0147): empty for the 65 common fixtures.
+    pub fn flags_on_entry(&self) -> &[usize] {
+        &self.on_entry
     }
 
     /// The flags set at `point`.
@@ -270,6 +282,19 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
             id: flag.id,
             owner: flag.place.clone(),
         });
+    }
+    // The flags set on entry (AZ-0147): the list of the analysis holds the
+    // `id` of each flag, which the plan keeps as it keeps every flag; an id
+    // the analysis did not publish is an error of the compiler, since the
+    // lowering would store `1` into the slot of another flag.
+    for &flag in &explicit.analysis.flags_on_entry {
+        if !result.flags.iter().any(|candidate| candidate.id == flag) {
+            return Err(PlanError::NoFlag {
+                function: name.clone(),
+                flag,
+            });
+        }
+        result.on_entry.push(flag);
     }
     // The owner local of a place of the tables: the place itself when it
     // names one, its first projection otherwise (`o.f` is a leaf of `o`).
