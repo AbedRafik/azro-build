@@ -19,16 +19,69 @@
 //! exactly once on every input: no second release, no use after the
 //! release, nothing left allocated at the exit.
 //!
-//! This file includes `azro-ownership/src/lib.rs` and `src/lower/block.rs`
+//! This file includes the sources of `azro-ownership` and `src/lower/block.rs`
 //! by their paths: the codegen crate depends on neither yet.
 
 #![cfg(feature = "llvm23-1")]
 
-// The included sources are libraries seen from a private module: what the
-// tests do not use is not dead code.
-#[allow(dead_code)]
-#[path = "../../azro-ownership/src/lib.rs"]
-mod azro_ownership;
+// The sources of the ownership crate, included as they are. The crate names
+// its modules `crate::…`, so each one is a module of the root of this test
+// crate. The allowances are those of `azro-ownership/src/lib.rs`, and what
+// the tests do not use is not dead code.
+macro_rules! ownership_module {
+    ($name:ident, $file:literal) => {
+        #[allow(
+            dead_code,
+            clippy::collapsible_if,
+            clippy::collapsible_match,
+            clippy::len_without_is_empty,
+            clippy::needless_ifs,
+            clippy::needless_range_loop,
+            clippy::redundant_closure,
+            clippy::redundant_else,
+            clippy::too_many_arguments
+        )]
+        #[path = $file]
+        mod $name;
+    };
+}
+
+ownership_module!(access, "../../azro-ownership/src/access.rs");
+ownership_module!(analysis, "../../azro-ownership/src/analysis.rs");
+ownership_module!(borrows, "../../azro-ownership/src/borrows.rs");
+ownership_module!(builder, "../../azro-ownership/src/builder.rs");
+ownership_module!(cfg, "../../azro-ownership/src/cfg.rs");
+ownership_module!(cleanup, "../../azro-ownership/src/cleanup.rs");
+ownership_module!(dataflow, "../../azro-ownership/src/dataflow.rs");
+ownership_module!(diagnostics, "../../azro-ownership/src/diagnostics.rs");
+ownership_module!(facts, "../../azro-ownership/src/facts.rs");
+ownership_module!(move_paths, "../../azro-ownership/src/move_paths.rs");
+ownership_module!(moves, "../../azro-ownership/src/moves.rs");
+
+/// The ownership crate under one name, with the exports of its root. The
+/// tests name some of them only.
+#[allow(dead_code, unused_imports)]
+mod azro_ownership {
+    pub use crate::analysis::{Analysis, analyze};
+    pub use crate::borrows::{Loan, LoanId, LoansAtPoint};
+    pub use crate::builder::BodyBuilder;
+    pub use crate::cfg::{ALL_EXITS, Cfg, ExitKind, Point};
+    pub use crate::cleanup::{
+        Cleanup, CleanupAction, DropFlag, ImplicitRelease, LastUseRelease, ReleaseMode,
+    };
+    pub use crate::diagnostics::{Diagnostic, DiagnosticKind, Label};
+    pub use crate::facts::{
+        Argument, Block, BlockId, Body, BorrowKind, Local, LocalId, LocalKind, Operand, Place,
+        Position, Projection, ReleaseEffect, Scope, ScopeId, Statement, StatementKind, Terminator,
+        TerminatorKind,
+    };
+    // The modules themselves are private here: they are re-exported for this
+    // crate alone.
+    pub(crate) use crate::{analysis, cfg};
+}
+
+// The lowering of the release points, included by its path for the same
+// reason: what the tests do not use is not dead code.
 #[allow(dead_code)]
 #[path = "../src/lower/block.rs"]
 mod block;
@@ -799,7 +852,7 @@ impl<'ctx> Lowering<'ctx> {
                 let base = target.base;
                 if body.locals[base.0].kind.needs_release() {
                     let pointer = self
-                        .call(self.services.alloc, &[self.i64(base.0 as i64).into()])
+                        .call_value(self.services.alloc, &[self.i64(base.0 as i64).into()])
                         .into_pointer_value();
                     self.store_ptr(slots[base.0], pointer);
                     self.set_flags(analysis, base, true, frame);
@@ -814,7 +867,7 @@ impl<'ctx> Lowering<'ctx> {
                     self.store_ptr(slots[base.0], pointer);
                 }
             }
-            StatementKind::Read { place } | StatementKind::Write { place } => {
+            StatementKind::Read { place } | StatementKind::Write { target: place } => {
                 let pointer = self.load_ptr(slots[place.base.0]);
                 self.call(self.services.use_, &[pointer.into()]);
             }
@@ -846,6 +899,7 @@ impl<'ctx> Lowering<'ctx> {
             StatementKind::Call {
                 arguments,
                 can_fail,
+                ..
             } => {
                 for argument in arguments {
                     match argument {
@@ -894,7 +948,10 @@ impl<'ctx> Lowering<'ctx> {
                         "ladder",
                     )
                     .map_err(|error| error.to_string())?;
-                    self.builder.position_at_end(error);
+                    // The builder stands where the ladder continues: the
+                    // block `error` itself when every release is
+                    // unconditional, the continuation of the last release
+                    // under a flag otherwise.
                     self.putchar(b'E');
                     self.return_live();
                     self.builder.position_at_end(ok);
@@ -910,6 +967,9 @@ impl<'ctx> Lowering<'ctx> {
         self.ret_int(live);
     }
 
+    // The tables of the analysis and the blocks of the body travel together
+    // through one lowering; the test builder passes them as they are.
+    #[allow(clippy::too_many_arguments)]
     fn lower_terminator(
         &mut self,
         body: &Body,
@@ -1159,7 +1219,7 @@ fn run(body: &Body, analysis: &Analysis, inputs: &[i64], tag: &str) -> String {
         "{tag}: the link failed: {}",
         String::from_utf8_lossy(&linked.stderr)
     );
-    let mut child = Command::new(&program)
+    let child = Command::new(&program)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1284,7 +1344,8 @@ fn m1_the_site_releases_under_the_flag_exactly_once_per_allocation() {
     assert_eq!(trace, "u?L0;a1u1r1L0;");
     let body = m1(true);
     let analysis = azro_ownership::analyze(&body);
-    let fixture = function_text(&lowered(&body, &analysis, &[0, 1]), "fixture");
+    let text = lowered(&body, &analysis, &[0, 1]);
+    let fixture = function_text(&text, "fixture");
     assert_eq!(fixture.matches("call void @azro_test_release").count(), 1);
     assert_eq!(
         fixture.matches("icmp ne i8").count(),
@@ -1302,7 +1363,8 @@ fn f5_the_flag_of_the_conditional_initialization_disappears() {
     assert_eq!(trace, "L0;a1u1r1L0;");
     let body = f5(true);
     let analysis = azro_ownership::analyze(&body);
-    let fixture = function_text(&lowered(&body, &analysis, &[0, 1]), "fixture");
+    let text = lowered(&body, &analysis, &[0, 1]);
+    let fixture = function_text(&text, "fixture");
     assert_eq!(fixture.matches("call void @azro_test_release").count(), 1);
     assert!(!fixture.contains("alloca i8"), "no drop flag: {fixture}");
     // The one conditional branch is the `if` of the program.
@@ -1345,7 +1407,8 @@ fn the_ir_of_a_site() {
     let _lock = lock();
     let body = f1(true);
     let analysis = azro_ownership::analyze(&body);
-    let fixture = function_text(&lowered(&body, &analysis, &[0]), "fixture");
+    let text = lowered(&body, &analysis, &[0]);
+    let fixture = function_text(&text, "fixture");
     let site = fixture
         .find("call void @azro_test_release")
         .expect("the site emits the release of today");
@@ -1364,7 +1427,8 @@ fn the_ir_of_a_site() {
 
     let body = m1(true);
     let analysis = azro_ownership::analyze(&body);
-    let fixture = function_text(&lowered(&body, &analysis, &[0]), "fixture");
+    let text = lowered(&body, &analysis, &[0]);
+    let fixture = function_text(&text, "fixture");
     let release = fixture
         .find("call void @azro_test_release")
         .expect("the site");
@@ -1404,7 +1468,8 @@ fn a_program_that_releases_nothing_implicitly_gets_the_code_of_today() {
             analysis.implicit_releases.is_empty(),
             "{tag}: no assignment release"
         );
-        let fixture = function_text(&lowered(&body, &analysis, &[0, 1]), "fixture");
+        let text = lowered(&body, &analysis, &[0, 1]);
+        let fixture = function_text(&text, "fixture");
         assert_eq!(
             fixture.matches("call void @azro_test_release").count(),
             releases,
