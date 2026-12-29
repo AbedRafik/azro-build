@@ -856,6 +856,136 @@ fn g2_release_the_owner() -> Body {
     f.finish()
 }
 
+// ----- the three conditions of the review VERIFY-23 and its two open forms
+// (TYPES-12) -----
+
+/// `p: own T`: an owner parameter, initialized on entry.
+fn owner_parameter(f: &mut Fixture, name: &str, line: usize) -> LocalId {
+    f.builder.parameter(name, LocalKind::Owner, position(line))
+}
+
+/// L1, the counterexample of the review: `own rec = alloc (2); let x = 0 (3);
+/// x = move rec.a (4); let c (5); if c (6) { rec.a = g() (7) } else { rec =
+/// alloc (8) }; return (99)`. The `then` arm keeps `rec` live at the branch,
+/// so no site follows the move of line 4. On the `else` path the whole
+/// definition of line 8 overwrites the block allocated at line 2, whose only
+/// named leaf holds no value: the assignment releases the block by naming the
+/// owner itself.
+fn l1_whole_definition_after_a_leaf_moved_out() -> Body {
+    let mut f = Fixture::new("l1_whole_definition_after_a_leaf_moved_out");
+    let rec = f.owner("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    f.builder.move_(
+        Place::local(x),
+        Place::local(rec).field(0, "a"),
+        position(4),
+    );
+    let c = f.condition("c", 5);
+    f.builder.if_else(
+        c,
+        position(6),
+        |b| b.init(Place::local(rec).field(0, "a"), position(7)),
+        |b| b.init(Place::local(rec), position(8)),
+    );
+    f.finish()
+}
+
+/// P1: `p` an owner parameter (1); `let x = 0 (2); x = move p.a (3);
+/// use(p.b) (4); return (99)`. The parameter holds a block on entry, every
+/// leaf initialized: the site names the leaf that holds a value.
+fn p1_owner_parameter() -> Body {
+    let mut f = Fixture::new("p1_owner_parameter");
+    let p = owner_parameter(&mut f, "p", 1);
+    let x = copied(&mut f, "x", 2);
+    f.builder
+        .move_(Place::local(x), Place::local(p).field(0, "a"), position(3));
+    f.use_(Place::local(p).field(1, "b"), 4);
+    f.finish()
+}
+
+/// P2: `p` an owner parameter (1); `let x = 0 (2); x = move p.a (3);
+/// return (99)`. The only named leaf moves out: the site names the owner.
+fn p2_owner_parameter_whole_released() -> Body {
+    let mut f = Fixture::new("p2_owner_parameter_whole_released");
+    let p = owner_parameter(&mut f, "p", 1);
+    let x = copied(&mut f, "x", 2);
+    f.builder
+        .move_(Place::local(x), Place::local(p).field(0, "a"), position(3));
+    f.finish()
+}
+
+/// P3: `p` an owner parameter (1); `p = alloc (3); return (99)`. The whole
+/// definition releases the block of the parameter; the new block has its
+/// site right after its allocation.
+fn p3_owner_parameter_redefined() -> Body {
+    let mut f = Fixture::new("p3_owner_parameter_redefined");
+    let p = owner_parameter(&mut f, "p", 1);
+    f.builder.init(Place::local(p), position(3));
+    f.finish()
+}
+
+/// G3: `p: &T (1); release((*p).a) (2); return (99)`. The place is reached
+/// through a reference: the function owns no block there.
+fn g3_release_through_a_reference() -> Body {
+    let mut f = Fixture::new("g3_release_through_a_reference");
+    let p = f.reference_parameter("p", 1);
+    f.builder
+        .release(Place::local(p).deref().field(0, "a"), position(2));
+    f.finish()
+}
+
+/// G3: `let x = 0 (2); release(x) (3); return (99)`. A copied local holds no
+/// block.
+fn g3_release_a_copied_local() -> Body {
+    let mut f = Fixture::new("g3_release_a_copied_local");
+    let x = copied(&mut f, "x", 2);
+    f.builder.release(Place::local(x), position(3));
+    f.finish()
+}
+
+/// G3 with the local used after the release: `let x = 0 (2); release(x) (3);
+/// use(x) (4)`. The refusal names the release, not the use.
+fn g3_release_a_copied_local_then_used() -> Body {
+    let mut f = Fixture::new("g3_release_a_copied_local_then_used");
+    let x = copied(&mut f, "x", 2);
+    f.builder.release(Place::local(x), position(3));
+    f.use_(Place::local(x), 4);
+    f.finish()
+}
+
+/// G3: `own v = alloc (2); let r = &v (3); release(r) (4); return (99)`. A
+/// reference local holds a reference, not a block.
+fn g3_release_a_reference_local() -> Body {
+    let mut f = Fixture::new("g3_release_a_reference_local");
+    let v = f.owner("v", 2);
+    let r = f.shared("r", Place::local(v), 3);
+    f.builder.release(Place::local(r), position(4));
+    f.finish()
+}
+
+/// X5: `own rec = alloc (2); let x = 0 (3); x = move rec.a (4); let c (5);
+/// if c (6) { rec.a = g() (7) }; return (99)`. The site of the `then` arm
+/// releases the block by the leaf `rec.a`; at the return the block may exist
+/// on the `else` path alone, held by no leaf: the exit names the owner itself,
+/// under its drop flag. The flag is set by the initialization of line 2 and
+/// must be cleared by the site, or the exit releases the block twice on the
+/// `then` path.
+fn x5_site_of_a_leaf_then_the_owner_at_the_exit() -> Body {
+    let mut f = Fixture::new("x5_site_of_a_leaf_then_the_owner_at_the_exit");
+    let rec = f.owner("rec", 2);
+    let x = copied(&mut f, "x", 3);
+    f.builder.move_(
+        Place::local(x),
+        Place::local(rec).field(0, "a"),
+        position(4),
+    );
+    let c = f.condition("c", 5);
+    f.builder.if_only(c, position(6), |b| {
+        b.init(Place::local(rec).field(0, "a"), position(7));
+    });
+    f.finish()
+}
+
 /// Every fixture of this file, by name.
 fn fixtures() -> Vec<(&'static str, Body)> {
     vec![
@@ -918,6 +1048,36 @@ fn fixtures() -> Vec<(&'static str, Body)> {
             g2_release_a_leaf_of_a_handle(),
         ),
         ("g2_release_the_owner", g2_release_the_owner()),
+        (
+            "l1_whole_definition_after_a_leaf_moved_out",
+            l1_whole_definition_after_a_leaf_moved_out(),
+        ),
+        ("p1_owner_parameter", p1_owner_parameter()),
+        (
+            "p2_owner_parameter_whole_released",
+            p2_owner_parameter_whole_released(),
+        ),
+        (
+            "p3_owner_parameter_redefined",
+            p3_owner_parameter_redefined(),
+        ),
+        (
+            "g3_release_through_a_reference",
+            g3_release_through_a_reference(),
+        ),
+        ("g3_release_a_copied_local", g3_release_a_copied_local()),
+        (
+            "g3_release_a_copied_local_then_used",
+            g3_release_a_copied_local_then_used(),
+        ),
+        (
+            "g3_release_a_reference_local",
+            g3_release_a_reference_local(),
+        ),
+        (
+            "x5_site_of_a_leaf_then_the_owner_at_the_exit",
+            x5_site_of_a_leaf_then_the_owner_at_the_exit(),
+        ),
     ]
 }
 
@@ -1323,6 +1483,10 @@ fn t_s1_10_the_verdicts_of_the_fixtures() {
         ("g2_release_a_leaf", &["E-MEM-ACCESS"]),
         ("g2_release_a_leaf_alone", &["E-MEM-ACCESS"]),
         ("g2_release_a_leaf_of_a_handle", &["E-MEM-ACCESS"]),
+        ("g3_release_through_a_reference", &["E-MEM-ACCESS"]),
+        ("g3_release_a_copied_local", &["E-MEM-ACCESS"]),
+        ("g3_release_a_copied_local_then_used", &["E-MEM-ACCESS"]),
+        ("g3_release_a_reference_local", &["E-MEM-ACCESS"]),
     ];
     for (name, body) in fixtures() {
         let analysis = analyze(&body);
@@ -2115,4 +2279,250 @@ fn t_g2_a_release_of_a_part_is_refused() {
     assert!(sites(&analysis).is_empty());
     assert!(analysis.cleanup.is_empty());
     model::check("g2_release_the_owner", &body, &analysis);
+}
+
+// ----- the three conditions of the review VERIFY-23 (TYPES-12) -----
+
+// T-L1 (condition 1): the assignment releases of a whole owner name the owner
+// itself when none of its leaves holds a value while its block may still
+// exist. The `then` arm keeps `rec` live, so no site follows the move of its
+// leaf; on the `else` path the assignment is the only release of the first
+// block.
+#[test]
+fn t_l1_a_whole_definition_releases_the_block_whose_leaf_moved_out() {
+    let body = l1_whole_definition_after_a_leaf_moved_out();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("rec.a".to_string(), pt(1, 1), 7, ReleaseMode::Always),
+            ("rec.a".to_string(), pt(2, 1), 8, ReleaseMode::Always),
+        ],
+        "each arm releases the value it leaves"
+    );
+    assert_eq!(exits(&analysis), vec![]);
+    assert!(analysis.drop_flags.is_empty());
+    assert_eq!(
+        implicit(&analysis),
+        vec![("rec".to_string(), 8, ReleaseMode::Always)],
+        "the assignment of line 8 releases the first block by the owner itself"
+    );
+    // The walk passes: the assignment releases the first block before the
+    // definition stores the new one. (The path of the `else` arm is not a
+    // trace of its own: after the site of line 8 its state is the state of
+    // the `then` arm at the join, so the walk ends there; T-L1b binds the
+    // check of the definition itself.)
+    model::check(
+        "l1_whole_definition_after_a_leaf_moved_out",
+        &body,
+        &analysis,
+    );
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from(["a0u0u0r0L0;".to_string()]),
+        "the path that completes releases the block once"
+    );
+}
+
+// T-L1b (condition 2): the model refuses a whole definition that overwrites a
+// block the tables did not release. The tables of the body without its
+// assignment release are those the analysis published before the fix
+// (VERIFY-23, F1): the walk must fail there instead of overwriting the owner.
+#[test]
+fn t_l1b_the_model_refuses_a_whole_definition_over_an_unreleased_block() {
+    let body = l1_whole_definition_after_a_leaf_moved_out();
+    let mut analysis = analyze(&body);
+    assert_eq!(implicit(&analysis).len(), 1);
+    analysis.implicit_releases.clear();
+    let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        model::check("l1 without its assignment release", &body, &analysis)
+    }));
+    let refused = verdict
+        .err()
+        .and_then(|payload| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    assert!(
+        refused.contains("definition of `rec` overwrites a block not released"),
+        "the model refuses the body: {refused}"
+    );
+}
+
+// T-P (condition 3): the model walks an owner parameter. Its paths hold a
+// value on entry, as an initialization as a whole marks them, so every
+// release point that names a leaf or the owner finds a value.
+#[test]
+fn t_p_the_model_walks_an_owner_parameter() {
+    for (name, body, expected_sites, expected_paths) in [
+        (
+            "p1_owner_parameter",
+            p1_owner_parameter(),
+            vec![("p.b".to_string(), pt(0, 3), 4, ReleaseMode::Always)],
+            BTreeSet::from(["u0u0r0L0;".to_string()]),
+        ),
+        (
+            "p2_owner_parameter_whole_released",
+            p2_owner_parameter_whole_released(),
+            vec![("p".to_string(), pt(0, 2), 3, ReleaseMode::Always)],
+            BTreeSet::from(["u0r0L0;".to_string()]),
+        ),
+        (
+            "p3_owner_parameter_redefined",
+            p3_owner_parameter_redefined(),
+            vec![("p".to_string(), pt(0, 1), 3, ReleaseMode::Always)],
+            BTreeSet::from(["r0a0r0L0;".to_string()]),
+        ),
+    ] {
+        let analysis = analyze(&body);
+        assert!(
+            analysis.is_accepted(),
+            "{name}: {}",
+            analysis.render("test.az")
+        );
+        assert_eq!(sites(&analysis), expected_sites, "{name}");
+        assert_eq!(exits(&analysis), vec![], "{name}");
+        assert!(analysis.drop_flags.is_empty(), "{name}");
+        model::check(name, &body, &analysis);
+        assert_eq!(model::paths(), expected_paths, "{name}");
+    }
+    // P3: the whole definition releases the block of the parameter first.
+    let analysis = analyze(&p3_owner_parameter_redefined());
+    assert_eq!(
+        implicit(&analysis),
+        vec![("p".to_string(), 3, ReleaseMode::Always)]
+    );
+
+    // The same bodies with an owner of a handle: no site, the release on the
+    // exit, naming a leaf or the owner itself.
+    for (name, body, expected_exits, expected_implicit) in [
+        (
+            "p1_owner_parameter",
+            p1_owner_parameter(),
+            vec![(ExitKind::Return, 99, vec![always("p.b")])],
+            Vec::new(),
+        ),
+        (
+            "p2_owner_parameter_whole_released",
+            p2_owner_parameter_whole_released(),
+            vec![(ExitKind::Return, 99, vec![always("p")])],
+            Vec::new(),
+        ),
+        (
+            "p3_owner_parameter_redefined",
+            p3_owner_parameter_redefined(),
+            vec![(ExitKind::Return, 99, vec![always("p")])],
+            vec![("p".to_string(), 3, ReleaseMode::Always)],
+        ),
+    ] {
+        let body = as_handle_owners(&body);
+        let analysis = analyze(&body);
+        assert!(
+            analysis.is_accepted(),
+            "{name}: {}",
+            analysis.render("test.az")
+        );
+        assert!(sites(&analysis).is_empty(), "{name}");
+        assert_eq!(exits(&analysis), expected_exits, "{name}");
+        assert_eq!(implicit(&analysis), expected_implicit, "{name}");
+        assert!(analysis.drop_flags.is_empty(), "{name}");
+        model::check(name, &body, &analysis);
+    }
+}
+
+// T-G3: a release of a place that holds no block is refused with
+// `E-MEM-ACCESS`, the message naming the cause: the analysis and its model
+// read the body the same way.
+#[test]
+fn t_g3_a_release_of_a_place_that_holds_no_block_is_refused() {
+    for (name, body, place, line, cause) in [
+        (
+            "g3_release_through_a_reference",
+            g3_release_through_a_reference(),
+            "(*p).a",
+            2,
+            "a place reached through a reference holds no block of its own",
+        ),
+        (
+            "g3_release_a_copied_local",
+            g3_release_a_copied_local(),
+            "x",
+            3,
+            "`x` holds no block, only an owner is released",
+        ),
+        (
+            "g3_release_a_copied_local_then_used",
+            g3_release_a_copied_local_then_used(),
+            "x",
+            3,
+            "`x` holds no block, only an owner is released",
+        ),
+        (
+            "g3_release_a_reference_local",
+            g3_release_a_reference_local(),
+            "r",
+            4,
+            "`r` holds no block, only an owner is released",
+        ),
+    ] {
+        let analysis = analyze(&body);
+        assert_eq!(analysis.identifiers(), vec!["E-MEM-ACCESS"], "{name}");
+        let diagnostic = &analysis.diagnostics[0];
+        assert_eq!(diagnostic.position, position(line), "{name}");
+        assert_eq!(diagnostic.place, place, "{name}");
+        assert_eq!(
+            diagnostic.message,
+            format!("release of `{place}`: {cause}"),
+            "{name}"
+        );
+        // The statement releases nothing and takes no value away.
+        assert!(analysis.moves.is_empty(), "{name}: {:?}", analysis.moves);
+        // The model refuses the body the same way.
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model::check(name, &body, &analysis)
+        }));
+        let refused = verdict
+            .err()
+            .and_then(|payload| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            refused.contains(&format!("release of `{place}`")),
+            "{name}: the model refuses the release: {refused}"
+        );
+    }
+}
+
+// T-S1-24 (X5): a last-use site releases the block of its owner, whatever
+// path it names: the flag of every path of the owner is cleared there (rule
+// R5), the owner's own flag when the site names a leaf. Otherwise a later
+// release point that names the owner under that flag would release the block
+// a second time on the path of the site.
+#[test]
+fn t_s1_24_a_site_clears_the_flag_of_every_path_of_its_owner() {
+    let body = x5_site_of_a_leaf_then_the_owner_at_the_exit();
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    assert_eq!(
+        sites(&analysis),
+        vec![("rec.a".to_string(), pt(1, 1), 7, ReleaseMode::Always)]
+    );
+    assert_eq!(
+        exits(&analysis),
+        vec![(ExitKind::Return, 99, vec![flagged("rec", 0)])]
+    );
+    assert_eq!(
+        flags(&analysis),
+        vec![("rec".to_string(), vec![2], vec![7])],
+        "the flag of the owner is cleared by the site that released its block"
+    );
+    assert!(implicit(&analysis).is_empty());
+    model::check(
+        "x5_site_of_a_leaf_then_the_owner_at_the_exit",
+        &body,
+        &analysis,
+    );
+    assert_eq!(
+        model::paths(),
+        BTreeSet::from(["a0u0r0L0;".to_string(), "a0u0u0r0L0;".to_string()]),
+        "each path releases the block once"
+    );
 }

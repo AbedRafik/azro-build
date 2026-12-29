@@ -18,7 +18,9 @@
 //! owner, the owner with every leaf (pass 2: the cleanup of the exits reads
 //! these tables, so that an exit releases nothing a site released).
 
-use crate::access::{definition, moves_on_read, statement_accesses, terminator_accesses};
+use crate::access::{
+    definition, holds_a_block, moves_on_read, statement_accesses, terminator_accesses,
+};
 use crate::borrows::BorrowAnalysis;
 use crate::cfg::{Cfg, Edge, EdgeKind, Point};
 use crate::facts::{Argument, Body, LocalId, Operand, Place, StatementKind, TerminatorKind};
@@ -314,12 +316,18 @@ fn assigns(kind: &StatementKind) -> Option<Place> {
     }
 }
 
-/// Whether the statement takes the value of a place away.
+/// Whether the statement takes the value of a place away. A release takes a
+/// block away only when the place holds one ([`holds_a_block`]): the release
+/// of a place that holds none is refused and marks nothing moved.
 fn moves_out(body: &Body, kind: &StatementKind) -> Vec<Place> {
     let mut places = Vec::new();
     match kind {
         StatementKind::Move { source, .. } => places.push(source.clone()),
-        StatementKind::Release { place } => places.push(place.clone()),
+        StatementKind::Release { place } => {
+            if holds_a_block(body, place) {
+                places.push(place.clone());
+            }
+        }
         StatementKind::Call { arguments, .. } => {
             for argument in arguments {
                 if let Argument::Move(place) = argument {

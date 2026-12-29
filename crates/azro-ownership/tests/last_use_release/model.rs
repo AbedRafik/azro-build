@@ -158,6 +158,19 @@ pub fn check(name: &str, body: &Body, analysis: &Analysis) {
             state.refs[index] = Some((LocalId(index), usize::MAX));
         }
     }
+    // The paths of an owner parameter hold its value on entry, as an
+    // initialization as a whole marks them: a release point that names one of
+    // its leaves or the owner itself finds a value there. Its drop flags are
+    // not set here: the tables set a flag at the definitions of its path
+    // alone (`set_at`), and the lowering zeroes every flag on entry, so a
+    // flag of a parameter that no definition sets is never set.
+    for (index, local) in body.locals.iter().enumerate() {
+        if local.is_parameter && local.kind.needs_release() {
+            for path in model.block(LocalId(index)) {
+                state.held[path.0] = true;
+            }
+        }
+    }
     let mut visited = HashSet::new();
     model.step(model.cfg.index_of(model.cfg.entry), state, &mut visited);
     assert!(!visited.is_empty(), "{name}: the walk visited a state");
@@ -265,7 +278,11 @@ impl Model<'_> {
     }
 
     fn name_of(&self, leaf: MovePathId) -> String {
-        azro_ownership::access::place_name(self.body, &self.paths.paths[leaf.0].place)
+        self.name_of_place(&self.paths.paths[leaf.0].place)
+    }
+
+    fn name_of_place(&self, place: &Place) -> String {
+        azro_ownership::access::place_name(self.body, place)
     }
 
     /// Executes one release of the block of `local` at a release point: one
@@ -451,6 +468,15 @@ impl Model<'_> {
             }
             return;
         }
+        // The published releases ran; the owner must hold nothing now. A
+        // block that survives them would be overwritten, not released: the
+        // tables leak it (VERIFY-23, condition 2).
+        if matches!(state.owners[target.base.0], Owner::Held(_)) {
+            self.fail(&format!(
+                "definition of `{}` overwrites a block not released",
+                self.body.locals[target.base.0].name
+            ));
+        }
         state.owners[target.base.0] = Owner::Held(index);
         for leaf in self.block(target.base) {
             self.mark(leaf, state);
@@ -485,11 +511,15 @@ impl Model<'_> {
             StatementKind::Write { target } => self.use_place(target, false, state),
             StatementKind::Read { place } => self.use_place(place, false, state),
             StatementKind::Release { place } => {
-                if !self.owner(place.base) {
-                    return;
+                // A release of a place that holds no block, or of a part of
+                // an owner, is refused by the analysis: an owner is released
+                // as a whole, and only an owner holds a block (AZ-0147).
+                if !self.owner(place.base) || place.through_reference() {
+                    self.fail(&format!(
+                        "release of `{}`: refused by the analysis, the place holds no block",
+                        self.name_of_place(place)
+                    ));
                 }
-                // A release of a part of an owner is refused by the analysis:
-                // an owner is released as a whole (AZ-0147).
                 if !place.is_plain_local() {
                     self.fail(&format!(
                         "release of a part of `{}`: refused by the analysis",

@@ -54,6 +54,14 @@ pub fn moves_on_read(body: &Body, place: &Place) -> bool {
     !place.through_reference() && body.locals[place.base.0].kind.moves_on_read()
 }
 
+/// Whether a release of `place` can take a block away: `place` is an owner or
+/// one of its parts, reached directly. A place through a reference, a copied
+/// local and a reference hold no block of their own; a release of such a
+/// place is refused (AZ-0147) and takes nothing away.
+pub fn holds_a_block(body: &Body, place: &Place) -> bool {
+    !place.through_reference() && body.locals[place.base.0].kind.needs_release()
+}
+
 /// The local a statement defines, when it defines one as a whole.
 pub fn definition(kind: &StatementKind) -> Option<Place> {
     match kind {

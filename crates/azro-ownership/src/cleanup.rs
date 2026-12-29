@@ -425,6 +425,14 @@ pub fn analyze_cleanup(
     // element type of an owner of pure memory has no release (rule D1): an
     // assignment into a part of such an owner releases no old value, the
     // block is released as a whole by a whole assignment, a site or an exit.
+    // A whole assignment names the paths of the owner that may hold a value
+    // there, the owner itself when none of its leaves does while its block
+    // may still exist ([`released_paths`]), as a site does: an owner whose
+    // named leaf moved out may stay live after the move (another path still
+    // uses it), so no site follows the move, and the assignment that then
+    // overwrites it is the only release of its block (VERIFY-23, F1). A part
+    // of a handle owner releases the old value of that part alone: the leaves
+    // of the part.
     for &(point, ref target) in assignments {
         let index = cfg.index_of(point);
         let Some(path) = paths.get(target) else {
@@ -433,11 +441,19 @@ pub fn analyze_cleanup(
         if body.locals[target.base.0].release == ReleaseEffect::Free && !target.is_plain_local() {
             continue;
         }
-        for leaf in paths.leaves(path) {
-            let Some(condition) = release_condition(&uninit[index], &maybe_init[index], leaf)
-            else {
-                continue;
-            };
+        let released = if target.is_plain_local() {
+            released_paths(paths, target.base, &uninit[index], &maybe_init[index])
+        } else {
+            paths
+                .leaves(path)
+                .into_iter()
+                .filter_map(|leaf| {
+                    release_condition(&uninit[index], &maybe_init[index], leaf)
+                        .map(|condition| (leaf, condition))
+                })
+                .collect()
+        };
+        for (leaf, condition) in released {
             let Some((_, mode)) = mode_of(condition, leaf, &mut flags) else {
                 continue;
             };
@@ -563,11 +579,18 @@ fn drop_flags(
             let mut set_at = Vec::new();
             let mut clear_at = Vec::new();
             for &point in &cfg.points {
-                // A last-use site of the leaf at this point clears the flag
-                // after its release (rule R5), whatever the mode of the
-                // site; the site of a terminator entry is visited here too.
+                // A last-use site of the owner at this point clears the flag
+                // after its release (rule R5), whatever the mode of the site
+                // and whatever path of the owner the site names: the site
+                // releases the block, so no path of the owner holds a value
+                // after it, and a release point that later names the owner
+                // itself under its own flag must not release the block again
+                // on the path of the site (the counterexample X5). The site
+                // of a terminator entry is visited here too.
                 for site in sites {
-                    if site.leaf == leaf && site.point == point {
+                    if site.point == point
+                        && paths.paths[site.leaf.0].place.base == paths.paths[leaf.0].place.base
+                    {
                         clear_at.push(site.position);
                     }
                 }
