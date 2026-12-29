@@ -30,6 +30,14 @@
 //! that leaf alone, and an owner whose every named leaf moved out still
 //! holds its block, which a release point then names by the owner itself
 //! (AZ-0147, [`released_paths`]).
+//!
+//! The drop flag of a path of an owner parameter is set on entry to the
+//! function ([`CleanupAnalysis::flags_on_entry`]): a parameter holds its
+//! block from the entry, as an initialization as a whole marks every path of
+//! it, and no statement of the body initializes it. A flag that no definition
+//! sets would never be set, and a release guarded by it would release nothing
+//! on the paths that keep the block: an owner parameter dead on one arm of a
+//! branch leaked on the other arm (AZ-0147).
 
 use crate::access::{definition, moves_on_read, place_name, statement_accesses};
 use crate::borrows::{BorrowAnalysis, LoanId};
@@ -127,7 +135,9 @@ pub struct DropFlag {
     pub local: LocalId,
     pub place: String,
     /// The positions where the flag is set: the initializations of the
-    /// place or of a place that contains it.
+    /// place or of a place that contains it. A flag of an owner parameter is
+    /// set on entry to the function as well, which no position names:
+    /// [`crate::Analysis::flags_on_entry`] lists it.
     pub set_at: Vec<Position>,
     /// The positions where the flag is cleared: the moves, the releases and
     /// the last-use releases of the place or of a place that contains it.
@@ -292,6 +302,9 @@ pub fn last_use_sites(
 pub struct CleanupAnalysis {
     pub cleanups: Vec<Cleanup>,
     pub drop_flags: Vec<DropFlag>,
+    /// The drop flags set on entry to the function, by their index in
+    /// `drop_flags`: those of the owner parameters.
+    pub flags_on_entry: Vec<usize>,
     pub diagnostics: Vec<Diagnostic>,
     /// The last-use release sites of the owners of pure memory, in the order
     /// of the points, then of the owners.
@@ -544,8 +557,36 @@ pub fn analyze_cleanup(
     cleanups.sort_by_key(|cleanup| cleanup.position);
     result.cleanups = cleanups;
     result.drop_flags = drop_flags(body, cfg, paths, &flags, sites);
+    result.flags_on_entry = flags_on_entry(body, &result.drop_flags);
     result.diagnostics = check_escapes(body, cfg, live, borrows, sites);
     result
+}
+
+/// The drop flags set on entry to the function, by their index: those of the
+/// owner parameters (AZ-0147).
+///
+/// A parameter holds its value from the entry to the function, as an
+/// initialization as a whole marks the owner and every path below it, and no
+/// statement of the body initializes it. A flag of a path of an owner
+/// parameter is therefore set on entry, wherever a definition in the body
+/// sets it again ([`DropFlag::set_at`]). Left to the definitions alone, a
+/// flag that none of them sets is never set: an owner parameter dead on one
+/// arm of a branch, or released or rebound there, still holds its block on
+/// the other arm, where the exit releases it under that flag alone, and the
+/// block leaked.
+///
+/// The lowering sets these flags before the first statement of the function,
+/// where it clears every other flag; each one is then cleared and set again
+/// as [`DropFlag::clear_at`] and [`DropFlag::set_at`] say.
+fn flags_on_entry(body: &Body, drop_flags: &[DropFlag]) -> Vec<usize> {
+    drop_flags
+        .iter()
+        .filter(|flag| {
+            let local = &body.locals[flag.local.0];
+            local.is_parameter && local.kind.needs_release()
+        })
+        .map(|flag| flag.id)
+        .collect()
 }
 
 fn actions(

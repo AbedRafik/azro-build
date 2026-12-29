@@ -3,9 +3,10 @@
 //! test.
 //!
 //! The model executes the tables the analysis published, as the lowering
-//! will: a last-use site at the entry of its point, an assignment under its
-//! published mode, an explicit release, and the cleanup of the exit edge,
-//! each release guarded by its drop flag when its mode says so. On every
+//! will: the drop flags set on entry, a last-use site at the entry of its
+//! point, an assignment under its published mode, an explicit release, and
+//! the cleanup of the exit edge, each release guarded by its drop flag when
+//! its mode says so. On every
 //! path it checks that each release frees an owner that holds a value (no
 //! double release, no release of an owner never allocated), that each exit
 //! leaves no owner holding a value in the scopes it leaves (no leak), and
@@ -160,16 +161,21 @@ pub fn check(name: &str, body: &Body, analysis: &Analysis) {
     }
     // The paths of an owner parameter hold its value on entry, as an
     // initialization as a whole marks them: a release point that names one of
-    // its leaves or the owner itself finds a value there. Its drop flags are
-    // not set here: the tables set a flag at the definitions of its path
-    // alone (`set_at`), and the lowering zeroes every flag on entry, so a
-    // flag of a parameter that no definition sets is never set.
+    // its leaves or the owner itself finds a value there.
     for (index, local) in body.locals.iter().enumerate() {
         if local.is_parameter && local.kind.needs_release() {
             for path in model.block(LocalId(index)) {
                 state.held[path.0] = true;
             }
         }
+    }
+    // The flags the tables set on entry are set here, as the lowering sets
+    // them before the first statement; every other flag is clear there. The
+    // walk reads the table and assumes nothing: a flag of a parameter the
+    // tables do not list stays clear while its leaf holds a value, and the
+    // release that reads it is refused (AZ-0147, the family of F5).
+    for &flag in &analysis.flags_on_entry {
+        state.flags[flag] = true;
     }
     let mut visited = HashSet::new();
     model.step(model.cfg.index_of(model.cfg.entry), state, &mut visited);

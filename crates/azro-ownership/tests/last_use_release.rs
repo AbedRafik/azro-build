@@ -924,6 +924,86 @@ fn p3_owner_parameter_redefined() -> Body {
     f.finish()
 }
 
+/// P4, the first fixture of the family of F5 (VERIFY-25, F6): `p` an owner
+/// parameter (1); `let c (2); if c (3) { use(p) (4) }; return (99)`. The
+/// `then` arm uses the parameter for the last time: its site releases the
+/// block after the use. On the `else` path nothing releases the block before
+/// the return, where the parameter holds a value on that path alone: the
+/// exit releases it under a drop flag. No statement of the body initializes
+/// a parameter, so no definition sets that flag: it is set on entry alone
+/// (AZ-0147, TYPES-13), or the exit releases nothing and the block leaks.
+fn p4_owner_parameter_dead_on_one_arm() -> Body {
+    let mut f = Fixture::new("p4_owner_parameter_dead_on_one_arm");
+    let p = owner_parameter(&mut f, "p", 1);
+    let c = f.condition("c", 2);
+    f.builder.if_only(c, position(3), |b| {
+        b.read(Place::local(p), position(4));
+    });
+    f.finish()
+}
+
+/// P5, the body of F5 (TYPES-12): `p` an owner parameter (1); `let c (2);
+/// if c (3) { release(p) (4) }; return (99)`. The release of the `then` arm
+/// takes the block away on that path alone; the exit releases it under a
+/// drop flag on the other path.
+fn p5_owner_parameter_released_on_one_arm() -> Body {
+    let mut f = Fixture::new("p5_owner_parameter_released_on_one_arm");
+    let p = owner_parameter(&mut f, "p", 1);
+    let c = f.condition("c", 2);
+    f.builder.if_only(c, position(3), |b| {
+        b.release(Place::local(p), position(4));
+    });
+    f.finish()
+}
+
+/// P6, a parameter rebound in the body: `p` an owner parameter (1); `let c
+/// (2); if c (3) { p = alloc (4) }; return (99)`. The assignment releases
+/// the block of the parameter and the site that follows it releases the new
+/// block, on the `then` path alone; the exit releases the block of the
+/// parameter on the `else` path, under a drop flag.
+fn p6_owner_parameter_rebound_on_one_arm() -> Body {
+    let mut f = Fixture::new("p6_owner_parameter_rebound_on_one_arm");
+    let p = owner_parameter(&mut f, "p", 1);
+    let c = f.condition("c", 2);
+    f.builder
+        .if_only(c, position(3), |b| b.init(Place::local(p), position(4)));
+    f.finish()
+}
+
+/// P7, a parameter released in both arms: `p` an owner parameter (1); `let
+/// c (2); if c (3) { release(p) (4) } else { release(p) (5) }; return (99)`.
+/// The parameter holds no value at the return on any path: the exit releases
+/// nothing and no flag is needed.
+fn p7_owner_parameter_released_in_both_arms() -> Body {
+    let mut f = Fixture::new("p7_owner_parameter_released_in_both_arms");
+    let p = owner_parameter(&mut f, "p", 1);
+    let c = f.condition("c", 2);
+    f.builder.if_else(
+        c,
+        position(3),
+        |b| b.release(Place::local(p), position(4)),
+        |b| b.release(Place::local(p), position(5)),
+    );
+    f.finish()
+}
+
+/// P8, a parameter released on every path, by two means: `p` an owner
+/// parameter (1); `let c (2); if c (3) { release(p) (4) } else { use(p) (5)
+/// }; return (99)`. The `then` arm releases the block; the `else` arm uses it
+/// for the last time and its site releases it. The exit releases nothing.
+fn p8_owner_parameter_released_on_every_path() -> Body {
+    let mut f = Fixture::new("p8_owner_parameter_released_on_every_path");
+    let p = owner_parameter(&mut f, "p", 1);
+    let c = f.condition("c", 2);
+    f.builder.if_else(
+        c,
+        position(3),
+        |b| b.release(Place::local(p), position(4)),
+        |b| b.read(Place::local(p), position(5)),
+    );
+    f.finish()
+}
+
 /// G3: `p: &T (1); release((*p).a) (2); return (99)`. The place is reached
 /// through a reference: the function owns no block there.
 fn g3_release_through_a_reference() -> Body {
@@ -1062,6 +1142,26 @@ fn fixtures() -> Vec<(&'static str, Body)> {
             p3_owner_parameter_redefined(),
         ),
         (
+            "p4_owner_parameter_dead_on_one_arm",
+            p4_owner_parameter_dead_on_one_arm(),
+        ),
+        (
+            "p5_owner_parameter_released_on_one_arm",
+            p5_owner_parameter_released_on_one_arm(),
+        ),
+        (
+            "p6_owner_parameter_rebound_on_one_arm",
+            p6_owner_parameter_rebound_on_one_arm(),
+        ),
+        (
+            "p7_owner_parameter_released_in_both_arms",
+            p7_owner_parameter_released_in_both_arms(),
+        ),
+        (
+            "p8_owner_parameter_released_on_every_path",
+            p8_owner_parameter_released_on_every_path(),
+        ),
+        (
             "g3_release_through_a_reference",
             g3_release_through_a_reference(),
         ),
@@ -1149,15 +1249,21 @@ fn implicit(analysis: &Analysis) -> Vec<(String, usize, ReleaseMode)> {
         .collect()
 }
 
+/// The drop flags set on entry to the function: their index.
+fn on_entry(analysis: &Analysis) -> Vec<usize> {
+    analysis.flags_on_entry.clone()
+}
+
 /// Prints the tables of a body, for the record of today and the probes.
 fn tables(name: &str, body: &Body) -> String {
     let analysis = analyze(body);
     format!(
-        "{name}: {:?}\n  sites: {:?}\n  exits: {:?}\n  flags: {:?}\n  implicit: {:?}\n",
+        "{name}: {:?}\n  sites: {:?}\n  exits: {:?}\n  flags: {:?}\n  on entry: {:?}\n  implicit: {:?}\n",
         analysis.identifiers(),
         sites(&analysis),
         exits(&analysis),
         flags(&analysis),
+        on_entry(&analysis),
         implicit(&analysis)
     )
 }
@@ -2425,6 +2531,217 @@ fn t_p_the_model_walks_an_owner_parameter() {
         assert_eq!(exits(&analysis), expected_exits, "{name}");
         assert_eq!(implicit(&analysis), expected_implicit, "{name}");
         assert!(analysis.drop_flags.is_empty(), "{name}");
+        model::check(name, &body, &analysis);
+    }
+}
+
+// T-P5 (AZ-0147, the family of F5 of TYPES-12; VERIFY-25, F6): the drop flag
+// of an owner parameter is set on entry. An owner parameter holds its block
+// from the entry and no statement of the body initializes it: dead on one
+// arm of a branch, released there or rebound there, it still holds the block
+// on the other arm, where the exit releases it under its drop flag. Red
+// before the fix: the flag was set nowhere (`set_at` was empty), so the exit
+// released nothing on the path that kept the block, and the model refused
+// the body (`exit release: the flag of `p` is clear and the leaf holds a
+// value`). The release tables are those of before; the flag is set on entry.
+#[test]
+fn t_p5_the_drop_flag_of_an_owner_parameter_is_set_on_entry() {
+    type Tables = (
+        &'static str,
+        Body,
+        Vec<Site>,
+        ExitTable,
+        Vec<(String, Vec<usize>, Vec<usize>)>,
+        Vec<(String, usize, ReleaseMode)>,
+    );
+    let cases: Vec<Tables> = vec![
+        // P4: the site of the `then` arm releases the block after its last
+        // use; the exit releases it on the `else` path alone, under the flag.
+        (
+            "p4_owner_parameter_dead_on_one_arm",
+            p4_owner_parameter_dead_on_one_arm(),
+            vec![("p".to_string(), pt(1, 1), 4, ReleaseMode::Always)],
+            vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
+            vec![("p".to_string(), Vec::new(), vec![4])],
+            Vec::new(),
+        ),
+        // P5: the release of the `then` arm takes the block away there; the
+        // exit releases it on the `else` path alone, under the flag.
+        (
+            "p5_owner_parameter_released_on_one_arm",
+            p5_owner_parameter_released_on_one_arm(),
+            Vec::new(),
+            vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
+            vec![("p".to_string(), Vec::new(), vec![4])],
+            Vec::new(),
+        ),
+        // P6: the assignment releases the block of the parameter and the
+        // site releases the new block, on the `then` path; the exit releases
+        // the block of the parameter on the `else` path, under the flag the
+        // assignment sets and the site clears again.
+        (
+            "p6_owner_parameter_rebound_on_one_arm",
+            p6_owner_parameter_rebound_on_one_arm(),
+            vec![("p".to_string(), pt(1, 1), 4, ReleaseMode::Always)],
+            vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
+            vec![("p".to_string(), vec![4], vec![4])],
+            vec![("p".to_string(), 4, ReleaseMode::Always)],
+        ),
+    ];
+    let expected_paths: [BTreeSet<String>; 3] = [
+        BTreeSet::from(["u0r0L0;".to_string(), "r0L0;".to_string()]),
+        BTreeSet::from(["r0L0;".to_string()]),
+        BTreeSet::from(["r0a0r0L0;".to_string(), "r0L0;".to_string()]),
+    ];
+    for (
+        (name, body, expected_sites, expected_exits, expected_flags, expected_implicit),
+        expected,
+    ) in cases.into_iter().zip(expected_paths)
+    {
+        let analysis = analyze(&body);
+        assert!(
+            analysis.is_accepted(),
+            "{name}: {}",
+            analysis.render("test.az")
+        );
+        assert_eq!(sites(&analysis), expected_sites, "{name}: the sites");
+        assert_eq!(exits(&analysis), expected_exits, "{name}: the exits");
+        assert_eq!(
+            flags(&analysis),
+            expected_flags,
+            "{name}: the flag is cleared where the block leaves"
+        );
+        assert_eq!(
+            implicit(&analysis),
+            expected_implicit,
+            "{name}: the assignments"
+        );
+        // The flag no definition sets on every path is set on entry.
+        assert_eq!(
+            on_entry(&analysis),
+            vec![0],
+            "{name}: the flag is set on entry"
+        );
+        assert_eq!(analysis.drop_flags.len(), 1, "{name}");
+        assert_eq!(analysis.drop_flags[0].local, LocalId(0), "{name}");
+        model::check(name, &body, &analysis);
+        assert_eq!(model::paths(), expected, "{name}: each path releases once");
+    }
+}
+
+// T-P5b: the model reads the table of the flags set on entry and assumes
+// nothing. Without the entry of `p`, the tables are those the analysis
+// published before the fix, and the walk refuses the exit release.
+#[test]
+fn t_p5b_the_model_refuses_the_tables_without_the_flag_set_on_entry() {
+    let body = p4_owner_parameter_dead_on_one_arm();
+    let mut analysis = analyze(&body);
+    assert_eq!(on_entry(&analysis), vec![0]);
+    analysis.flags_on_entry.clear();
+    let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        model::check("p4 without its flag set on entry", &body, &analysis)
+    }));
+    let refused = verdict
+        .err()
+        .and_then(|payload| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    assert!(
+        refused.contains("exit release: the flag of `p` is clear and the leaf holds a value"),
+        "the model refuses the tables: {refused}"
+    );
+}
+
+// T-P6: a parameter released on every path needs no flag: the exit releases
+// nothing, whether both arms release it (P7) or one releases it and the
+// other uses it for the last time (P8). Pinned: green before the fix.
+#[test]
+fn t_p6_a_parameter_released_on_every_path_needs_no_flag() {
+    for (name, body, expected_sites, expected_paths) in [
+        (
+            "p7_owner_parameter_released_in_both_arms",
+            p7_owner_parameter_released_in_both_arms(),
+            Vec::new(),
+            BTreeSet::from(["r0L0;".to_string()]),
+        ),
+        (
+            "p8_owner_parameter_released_on_every_path",
+            p8_owner_parameter_released_on_every_path(),
+            vec![("p".to_string(), pt(2, 1), 5, ReleaseMode::Always)],
+            // Both arms reach the join with the parameter released, a state
+            // the walk has met: the trace of the `else` arm is not one of
+            // its own, as for L1. Its release is the site of the table.
+            BTreeSet::from(["r0L0;".to_string()]),
+        ),
+    ] {
+        let analysis = analyze(&body);
+        assert!(
+            analysis.is_accepted(),
+            "{name}: {}",
+            analysis.render("test.az")
+        );
+        assert_eq!(sites(&analysis), expected_sites, "{name}");
+        assert_eq!(exits(&analysis), vec![], "{name}: nothing at the exit");
+        assert!(analysis.drop_flags.is_empty(), "{name}");
+        assert_eq!(on_entry(&analysis), Vec::<usize>::new(), "{name}");
+        model::check(name, &body, &analysis);
+        assert_eq!(model::paths(), expected_paths, "{name}");
+    }
+}
+
+// T-P7: the same parameters as owners of a handle. No site releases them:
+// the exit releases the block of P5 and of P8 under a flag set on entry,
+// since the use of the `else` arm of P8 releases nothing for a handle owner;
+// P4 and P6 hold a value on every path at the exit and P7 on none.
+#[test]
+fn t_p7_the_flag_of_a_handle_owner_parameter_is_set_on_entry() {
+    for (name, body, expected_exits, expected_flags, expected_on_entry) in [
+        (
+            "p4_owner_parameter_dead_on_one_arm",
+            p4_owner_parameter_dead_on_one_arm(),
+            vec![(ExitKind::Return, 99, vec![always("p")])],
+            Vec::new(),
+            Vec::<usize>::new(),
+        ),
+        (
+            "p5_owner_parameter_released_on_one_arm",
+            p5_owner_parameter_released_on_one_arm(),
+            vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
+            vec![("p".to_string(), Vec::new(), vec![4])],
+            vec![0],
+        ),
+        (
+            "p6_owner_parameter_rebound_on_one_arm",
+            p6_owner_parameter_rebound_on_one_arm(),
+            vec![(ExitKind::Return, 99, vec![always("p")])],
+            Vec::new(),
+            Vec::<usize>::new(),
+        ),
+        (
+            "p7_owner_parameter_released_in_both_arms",
+            p7_owner_parameter_released_in_both_arms(),
+            Vec::new(),
+            Vec::new(),
+            Vec::<usize>::new(),
+        ),
+        (
+            "p8_owner_parameter_released_on_every_path",
+            p8_owner_parameter_released_on_every_path(),
+            vec![(ExitKind::Return, 99, vec![flagged("p", 0)])],
+            vec![("p".to_string(), Vec::new(), vec![4])],
+            vec![0],
+        ),
+    ] {
+        let body = as_handle_owners(&body);
+        let analysis = analyze(&body);
+        assert!(
+            analysis.is_accepted(),
+            "{name}: {}",
+            analysis.render("test.az")
+        );
+        assert!(sites(&analysis).is_empty(), "{name}");
+        assert_eq!(exits(&analysis), expected_exits, "{name}");
+        assert_eq!(flags(&analysis), expected_flags, "{name}");
+        assert_eq!(on_entry(&analysis), expected_on_entry, "{name}");
         model::check(name, &body, &analysis);
     }
 }

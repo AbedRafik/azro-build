@@ -2,7 +2,7 @@
 //! function body.
 
 use crate::borrows::{
-    Conflict, Loan, LoansAtPoint, ResultOrigins, analyze_borrows, result_origins,
+    Conflict, Loan, LoansAtPoint, ParameterConflict, ResultOrigins, analyze_borrows, result_origins,
 };
 use crate::cfg::{Cfg, Point};
 use crate::cleanup::{
@@ -41,11 +41,22 @@ pub struct Analysis {
     pub loans_in_scope: Vec<LoansAtPoint>,
     /// The conflicts between an access and a loan in scope.
     pub conflicts: Vec<Conflict>,
+    /// The conflicts between an access that writes and the shared reference
+    /// of a caller: a write through a shared reference parameter (AZ-0147).
+    /// An entry of `conflicts` names a loan, and the reference of a caller
+    /// is none, so these conflicts are recorded apart.
+    pub parameter_conflicts: Vec<ParameterConflict>,
     /// The cleanup of each of the four exits: an owner of pure memory is
     /// listed only when it still holds a value at the exit.
     pub cleanup: Vec<Cleanup>,
     /// The drop flags of the release points.
     pub drop_flags: Vec<DropFlag>,
+    /// The drop flags set on entry to the function, by their index in
+    /// `drop_flags`: those of the owner parameters, which hold their block
+    /// from the entry and are initialized by no statement of the body
+    /// (AZ-0147). The lowering sets them before the first statement of the
+    /// function, where it clears every other flag.
+    pub flags_on_entry: Vec<usize>,
     /// The release of an owner of pure memory at its last use (decision
     /// D-AZ-0142-1), in the order of the points.
     pub last_use_releases: Vec<LastUseRelease>,
@@ -133,8 +144,10 @@ pub fn analyze(body: &Body) -> Analysis {
         parameter_holders: borrows.parameter_holders,
         loans_in_scope: borrows.loans_in_scope,
         conflicts: borrows.conflicts,
+        parameter_conflicts: borrows.parameter_conflicts,
         cleanup: cleanup.cleanups,
         drop_flags: cleanup.drop_flags,
+        flags_on_entry: cleanup.flags_on_entry,
         last_use_releases: cleanup.last_use_releases,
         implicit_releases: cleanup.implicit_releases,
         result_origins: origins,

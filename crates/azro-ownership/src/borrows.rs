@@ -14,6 +14,12 @@
 //! owner. The loans in scope at a return give the origins of the value
 //! returned there ([`result_origins`]): a projection of these tables, which a
 //! caller will read (decision D-AZ-0143-1).
+//!
+//! Each diagnostic of a conflict has its entry in a table: [`Conflict`] in
+//! [`BorrowAnalysis::conflicts`] names the loan of the access, and
+//! [`ParameterConflict`] in [`BorrowAnalysis::parameter_conflicts`] names the
+//! shared reference parameter of an access that writes through the reference
+//! of a caller, which no loan of this function is.
 
 use crate::access::{
     Access, AccessKind, definition, place_name, statement_accesses, terminator_accesses,
@@ -72,6 +78,24 @@ pub struct Conflict {
     pub access: String,
 }
 
+/// A conflict between an access that writes and the shared reference of a
+/// caller: a write through a shared reference parameter (AZ-0147). The
+/// reference the caller passed is no loan of this function, so
+/// [`Conflict`] cannot name it; this entry does, one per diagnostic of the
+/// access, as a [`Conflict`] is one per diagnostic of a loan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterConflict {
+    /// The shared reference parameter whose reference the access goes
+    /// through, directly or through a local that received it: the one the
+    /// diagnostic names.
+    pub parameter: LocalId,
+    pub point: Point,
+    pub position: Position,
+    pub kind: DiagnosticKind,
+    /// The access, as the messages name it.
+    pub access: String,
+}
+
 /// The result of the analysis of the loans.
 #[derive(Debug, Default)]
 pub struct BorrowAnalysis {
@@ -88,6 +112,9 @@ pub struct BorrowAnalysis {
     pub parameter_holders: Vec<Vec<LocalId>>,
     pub loans_in_scope: Vec<LoansAtPoint>,
     pub conflicts: Vec<Conflict>,
+    /// The conflicts of the accesses with the shared references of the
+    /// callers ([`ParameterConflict`]).
+    pub parameter_conflicts: Vec<ParameterConflict>,
     pub diagnostics: Vec<Diagnostic>,
     /// The loans in scope at the entry of each point, before the loan a
     /// borrow creates there.
@@ -489,6 +516,7 @@ pub fn analyze_borrows(
         parameter_holders,
         loans_in_scope,
         conflicts: Vec::new(),
+        parameter_conflicts: Vec::new(),
         diagnostics: Vec::new(),
         scope_at,
     };
@@ -753,9 +781,10 @@ fn check_conflicts(
             // A write through a shared reference of the caller: the rule of
             // a write through a shared borrow, for a reference no loan of
             // this function created. The message names the access; an
-            // exclusive borrow is not a write. The table of the conflicts
-            // records nothing here: its entries name a loan, and the
-            // reference of a caller is none (AZ-0147, FINDINGS F2.4).
+            // exclusive borrow is not a write. The reference of a caller is
+            // no loan, so `conflicts` records nothing here: the entry of the
+            // access is in the table of the conflicts of the callers
+            // (AZ-0147, [`ParameterConflict`]).
             if access.kind == AccessKind::Write
                 && let Some(parameter) = callers.iter().find(|parameter| {
                     body.locals[parameter.0].kind == crate::facts::LocalKind::SharedRef
@@ -773,6 +802,13 @@ fn check_conflicts(
                     format!("`{}` is a shared reference of the caller", reference.name),
                 );
                 analysis.diagnostics.push(diagnostic);
+                analysis.parameter_conflicts.push(ParameterConflict {
+                    parameter: *parameter,
+                    point,
+                    position,
+                    kind: DiagnosticKind::Access,
+                    access: access_name.to_string(),
+                });
                 // One diagnostic per access.
                 continue;
             }
