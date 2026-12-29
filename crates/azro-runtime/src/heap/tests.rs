@@ -3,12 +3,16 @@
 //! A process holds one collector, so every scenario that needs a heap runs in
 //! a process of its own: the test starts the test binary again with
 //! [`SCENARIO`] set to its name, and the child runs the scenario and exits.
-//! A scenario may also set the variables of the environment of its process.
+//! A scenario may also set the variables of the environment of its process;
+//! the start of R1 under a variable of the heap size runs in a process of its
+//! own too, since R1 ends the process when it refuses the value.
 
 use std::process::Command;
 
+use crate::ABI_VERSION_1;
 use crate::AzroThread;
 use crate::DEFAULT_MAX_CALL_DEPTH;
+use crate::azro_rt_init;
 use crate::explicit::rooted::{ManagedRef, RootHandle};
 use crate::explicit::status::Status;
 
@@ -32,22 +36,9 @@ fn in_child_process_with(name: &str, env: &[(&str, &str)], scenario: fn()) {
         println!("scenario {name} ran");
         std::process::exit(0);
     }
-    let mut command = Command::new(std::env::current_exe().expect("the test binary"));
-    command
-        .args([
-            "--exact",
-            // The scenarios live in the module `scenarios` of this module:
-            // the exact name must name them, or the child runs no test and
-            // exits successfully without running the scenario.
-            &format!("heap::tests::scenarios::{name}"),
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(SCENARIO, name);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command.output().expect("the child process starts");
+    let output = child_command(name, &format!("heap::tests::scenarios::{name}"), env)
+        .output()
+        .expect("the child process starts");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains(&format!("scenario {name} ran")),
@@ -55,6 +46,86 @@ fn in_child_process_with(name: &str, env: &[(&str, &str)], scenario: fn()) {
         output.status,
         stdout,
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The command that runs the test binary again on the test `path` (its exact
+/// name), with [`SCENARIO`] set to `name` and `env` added to its environment.
+fn child_command(name: &str, path: &str, env: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+    command.args(["--exact", path, "--nocapture", "--test-threads=1"]);
+    command.env(SCENARIO, name);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
+}
+
+/// The start of R1 under `env`, in a process of its own: the child calls R1
+/// and must not return from it. The process ends with status 1 and one line
+/// on stderr, `error: azro runtime: <expected>`.
+fn r1_refuses(name: &str, env: &[(&str, &str)], expected: &str) {
+    if std::env::var(SCENARIO).ok().as_deref() == Some(name) {
+        // SAFETY: R1 is called as a program calls it: once, before any other
+        // service, on this thread.
+        let ctx = unsafe { azro_rt_init(ABI_VERSION_1) };
+        // Not reached when R1 refuses the environment.
+        panic!("R1 returned a state ({ctx:p}) for the environment {env:?}");
+    }
+    let output = child_command(name, &format!("heap::tests::{name}"), env)
+        .output()
+        .expect("the child process starts");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the start fails with status 1\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("error: azro runtime: {expected}")),
+        "the diagnostic of R1 is missing\n{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "R1 writes one line\n{stderr}");
+}
+
+/// `AZRO_HEAP_BYTES` names a size in a format: a value that is not a number
+/// of bytes ends the start of the program before the collector exists, on
+/// every target, with a diagnostic that names the variable and the value.
+#[test]
+fn a_heap_size_that_is_not_a_number_of_bytes_ends_the_start() {
+    r1_refuses(
+        "a_heap_size_that_is_not_a_number_of_bytes_ends_the_start",
+        &[(super::HEAP_BYTES_ENV, "abc")],
+        "unsupported heap size: AZRO_HEAP_BYTES=abc: not a number of bytes: expected an \
+         integer, or an integer followed by k, m or g (each a power of two)",
+    );
+}
+
+/// A heap below the minimum of the collector is refused at R1, never handed
+/// to the collector, which would hang at its first allocation.
+#[test]
+fn a_heap_size_below_the_minimum_ends_the_start() {
+    let below = super::MIN_HEAP_BYTES - 1;
+    r1_refuses(
+        "a_heap_size_below_the_minimum_ends_the_start",
+        &[(super::HEAP_BYTES_ENV, &below.to_string())],
+        &format!(
+            "unsupported heap size: AZRO_HEAP_BYTES={below}: a heap of {below} bytes is below \
+             the minimum of {} bytes",
+            super::MIN_HEAP_BYTES
+        ),
+    );
+}
+
+/// A value that counts more bytes than the address space of the target can
+/// hold ends the start as well.
+#[test]
+fn a_heap_size_beyond_the_address_space_ends_the_start() {
+    r1_refuses(
+        "a_heap_size_beyond_the_address_space_ends_the_start",
+        &[(super::HEAP_BYTES_ENV, "18446744073709551616")],
+        "unsupported heap size: AZRO_HEAP_BYTES=18446744073709551616: more bytes than this \
+         target can address",
     );
 }
 
@@ -596,20 +667,17 @@ mod scenarios {
     /// other path: a request larger than the heap is refused before any
     /// collection.)
     ///
-    /// In a debug build of MMTk the scenario cannot run: the dead-cycle
-    /// sweeper overwrites the header word of a dead string with `0xdead`
-    /// before it asks the binding for the size of the object
-    /// (`SweepDeadCycles::process_dead_object`,
-    /// mmtk-core `plan/lxr/gc_work/mature_sweeping.rs` at the pinned
-    /// revision), and the size of an object is in that word. The assertion of
-    /// `get_current_size` then stops a GC worker, and the runtime aborts. MMTk
-    /// writes nothing there in a release build or without debug assertions
-    /// (`[profile.dev.package.mmtk] debug-assertions = false`), and the
-    /// scenario passes there.
-    #[cfg_attr(
-        debug_assertions,
-        ignore = "a debug build of MMTk overwrites the header of a dead object before it asks for its size (SweepDeadCycles::process_dead_object); the release build passes"
-    )]
+    /// The scenario runs in every build. In a debug build of MMTk itself the
+    /// dead-cycle sweeper overwrites the header word of a dead string with
+    /// `0xdead` before it asks the binding for the size of the object
+    /// (`SweepDeadCycles::process_dead_object`, mmtk-core
+    /// `plan/lxr/gc_work/mature_sweeping.rs` at the pinned revision), and the
+    /// size of an object is in that word: the assertion of `get_current_size`
+    /// then stops a GC worker, and the runtime aborts. The workspace manifest
+    /// turns the debug assertions of the `mmtk` package off in the dev profile
+    /// (`[profile.dev.package.mmtk] debug-assertions = false`, inherited by
+    /// the test profile), so MMTk writes nothing there in a debug build
+    /// either, as in a release build.
     #[test]
     fn live_data_fills_the_heap_and_the_error_15_follows_a_collection() {
         in_child_process(
@@ -1082,6 +1150,185 @@ mod scenarios {
                 assert_eq!(ctx.pending_error, err::OK);
             },
         );
+    }
+
+    /// The size of the heap comes from the environment of the program, which
+    /// R1 alone reads: with `AZRO_HEAP_BYTES=1m` the heap R1 starts holds
+    /// 512 KiB and refuses 2 MiB with the error 15, where the default of
+    /// 256 MiB serves both.
+    #[test]
+    fn the_heap_size_of_the_environment_reaches_the_collector() {
+        in_child_process_with(
+            "the_heap_size_of_the_environment_reaches_the_collector",
+            &[(heap::HEAP_BYTES_ENV, "1m")],
+            || {
+                // SAFETY: R1 is called as a program calls it: once, before
+                // any other service, on this thread.
+                let ctx = unsafe { crate::azro_rt_init(crate::ABI_VERSION_1) };
+                // SAFETY: `ctx` is the pointer R1 returned; it is live until
+                // R2 below, on this thread.
+                let ctx = unsafe { &mut *ctx };
+                let half = vec![7u8; 512 * 1024];
+                let string = heap::new_string(ctx, &half).expect("half of the heap");
+                assert_eq!(bytes_of(ctx, &string), half);
+                assert_eq!(string.remove(ctx), Status::Ok);
+                let twice = vec![7u8; 2 * 1024 * 1024];
+                let error = heap::new_string(ctx, &twice).expect_err("larger than the heap");
+                assert_eq!(error, HeapError::OutOfMemory);
+                assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
+                assert_eq!(ctx.text, "memory error: out of memory");
+                // SAFETY: `ctx` is the pointer R1 returned; R2 ends it.
+                unsafe { crate::azro_rt_shutdown(ctx) };
+            },
+        );
+    }
+
+    /// The heap refuses a size below its minimum itself, whoever asks: the
+    /// refusal comes before the collector exists, names the minimum, and
+    /// leaves the heap uninitialised, so the next size is served.
+    #[test]
+    fn a_size_below_the_minimum_is_refused_before_the_collector_exists() {
+        in_child_process(
+            "a_size_below_the_minimum_is_refused_before_the_collector_exists",
+            || {
+                let below = heap::MIN_HEAP_BYTES - 4096;
+                assert_eq!(
+                    heap::initialize(below),
+                    Err(HeapError::HeapTooSmall {
+                        requested: below,
+                        minimum: heap::MIN_HEAP_BYTES,
+                    })
+                );
+                assert_eq!(heap::number_of_mutators(), 0, "no collector was started");
+                let mut ctx = bound(heap::MIN_HEAP_BYTES);
+                let string = heap::new_string(&mut ctx, b"served").expect("the string");
+                assert!(heap::collect(&mut ctx).expect("the collection runs"));
+                assert_eq!(bytes_of(&mut ctx, &string), b"served");
+                assert_eq!(ctx.pending_error, err::OK);
+            },
+        );
+    }
+
+    /// The smallest heap the collector serves, at [`heap::MIN_HEAP_BYTES`]: a
+    /// string is allocated and survives a collection; a loop of garbage is
+    /// reclaimed by the pauses the heap requests by itself; a large object is
+    /// served after that churn and in a loop of its own; live data that fills
+    /// the heap, small or large, is refused with the error 15; and the heap
+    /// serves again. Below this size the collector at the pinned revision
+    /// never ends a pause for some of these workloads (the mutator parked,
+    /// the GC workers spinning), which is why every smaller size is refused.
+    #[test]
+    fn the_smallest_heap_allocates_and_collects() {
+        in_child_process("the_smallest_heap_allocates_and_collects", || {
+            let mut ctx = bound(heap::MIN_HEAP_BYTES);
+            let text = b"smallest";
+            let string = heap::new_string(&mut ctx, text).expect("the string is allocated");
+            assert!(heap::collect(&mut ctx).expect("the collection runs"));
+            assert_eq!(bytes_of(&mut ctx, &string), text);
+            assert!(heap::is_live(reference_of(&mut ctx, &string)));
+            assert_eq!(string.remove(&mut ctx), Status::Ok);
+            // Garbage: one string live at a time, far more allocated than the
+            // heap holds, so the pauses the heap requests reclaim it.
+            let mut keep: Option<crate::explicit::rooted::Rooted<ManagedString>> = None;
+            for round in 0..20_000u32 {
+                let next =
+                    heap::new_string(&mut ctx, &[round as u8; 64]).expect("the loop allocates");
+                if let Some(previous) = keep.replace(next) {
+                    assert_eq!(previous.remove(&mut ctx), Status::Ok);
+                }
+            }
+            if let Some(previous) = keep.take() {
+                assert_eq!(previous.remove(&mut ctx), Status::Ok);
+            }
+            // A large object after the churn, then a loop of large objects
+            // with churn of small strings: one of each live at a time.
+            let text = [b'L'; 20_000];
+            let (status, wide) = concat_boxes(&mut ctx, &static_box(&text), &static_box(&text));
+            assert_eq!(status, err::OK, "a large object after the churn");
+            assert_eq!(bytes_of_box(&mut ctx, &wide).len(), 2 * text.len());
+            // SAFETY: `ctx` is live and owned by this scenario.
+            assert_eq!(
+                unsafe { crate::azro_rt_release_handle(&mut *ctx, wide.payload) },
+                err::OK
+            );
+            let mut keep: Option<crate::AzroValue> = None;
+            for round in 0..400u32 {
+                let (status, next) = concat_boxes(&mut ctx, &static_box(&text), &static_box(&text));
+                assert_eq!(status, err::OK, "a large object in the loop, round {round}");
+                let small =
+                    heap::new_string(&mut ctx, &[round as u8; 64]).expect("the small string");
+                assert_eq!(small.remove(&mut ctx), Status::Ok);
+                if let Some(previous) = keep.replace(next) {
+                    // SAFETY: `ctx` is live and owned by this scenario.
+                    assert_eq!(
+                        unsafe { crate::azro_rt_release_handle(&mut *ctx, previous.payload) },
+                        err::OK
+                    );
+                }
+            }
+            if let Some(previous) = keep.take() {
+                // SAFETY: `ctx` is live and owned by this scenario.
+                assert_eq!(
+                    unsafe { crate::azro_rt_release_handle(&mut *ctx, previous.payload) },
+                    err::OK
+                );
+            }
+            // Live large objects fill the heap: the refusal is the error 15.
+            let mut strings = Vec::new();
+            let failure = loop {
+                let (status, next) = concat_boxes(&mut ctx, &static_box(&text), &static_box(&text));
+                if status != err::OK {
+                    break status;
+                }
+                strings.push(next);
+                assert!(strings.len() < 100, "the loop exhausts the heap");
+            };
+            assert_eq!(failure, err::OUT_OF_MEMORY);
+            assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
+            for string in &strings {
+                // SAFETY: `ctx` is live and owned by this scenario.
+                assert_eq!(
+                    unsafe { crate::azro_rt_release_handle(&mut *ctx, string.payload) },
+                    err::OK
+                );
+            }
+            heap::collect(&mut ctx).expect("the strings are reclaimed");
+            // Live small strings fill the heap as well.
+            let text = [b'l'; 4096];
+            let (status, first) = concat_boxes(&mut ctx, &static_box(&text), &static_box(&text));
+            assert_eq!(status, err::OK, "a string of 8 KiB");
+            let mut strings = vec![first];
+            let failure = loop {
+                let (status, next) = concat_boxes(&mut ctx, &static_box(&text), &static_box(&text));
+                if status != err::OK {
+                    break status;
+                }
+                strings.push(next);
+                assert!(strings.len() < 100, "the loop exhausts the heap");
+            };
+            assert_eq!(failure, err::OUT_OF_MEMORY);
+            assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
+            assert_eq!(ctx.text, "memory error: out of memory");
+            for string in &strings {
+                // SAFETY: `ctx` is live and owned by this scenario.
+                assert_eq!(
+                    unsafe { crate::azro_rt_release_handle(&mut *ctx, string.payload) },
+                    err::OK
+                );
+            }
+            heap::collect(&mut ctx).expect("the strings are reclaimed");
+            // The heap serves again.
+            let (status, small) =
+                concat_boxes(&mut ctx, &static_box(b"still "), &static_box(b"served"));
+            assert_eq!(status, err::OK, "the heap serves again");
+            assert_eq!(bytes_of_box(&mut ctx, &small), b"still served");
+            // SAFETY: `ctx` is live and owned by this scenario.
+            assert_eq!(
+                unsafe { crate::azro_rt_release_handle(&mut *ctx, small.payload) },
+                err::OK
+            );
+            assert_eq!(ctx.roots().live_slots(), 0);
+        });
     }
 }
 
