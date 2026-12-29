@@ -210,12 +210,18 @@ fn the_explicit_programs_translate_to_a_module_the_verifier_accepts() {
         assert!(verified.is_ok(), "{tag}: {verified:?}");
         assert_eq!(translated.explicit.len(), 1);
         // Without LLVM the module reaches the stub: the translation and the
-        // plan are decided before the backend is needed.
-        let error = compile_source(source, tag, &options(tag)).expect_err("no LLVM");
-        assert!(
-            matches!(error, SourceError::Codegen(CodegenError::LlvmNotCompiledIn)),
-            "{tag}: {error}"
-        );
+        // plan are decided before the backend is needed. With LLVM the module
+        // lowers to an object (`tests/explicit_native.rs` runs it).
+        let compiled = compile_source(source, tag, &options(tag));
+        if cfg!(feature = "llvm23-1") {
+            assert!(compiled.is_ok(), "{tag}: {:?}", compiled.err());
+        } else {
+            let error = compiled.expect_err("no LLVM");
+            assert!(
+                matches!(error, SourceError::Codegen(CodegenError::LlvmNotCompiledIn)),
+                "{tag}: {error}"
+            );
+        }
     }
 }
 

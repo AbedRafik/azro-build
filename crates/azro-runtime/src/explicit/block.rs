@@ -406,6 +406,20 @@ mod tests {
         empty.release();
     }
 
+    /// An allocator whose memory is exhausted: it refuses every request.
+    struct Exhausted;
+
+    // SAFETY: it allocates nothing, so nothing is ever released through it.
+    unsafe impl Allocator for Exhausted {
+        fn allocate(&self, _: BlockLayout) -> Result<NonNull<u8>, Status> {
+            Err(Status::OutOfMemory)
+        }
+
+        unsafe fn deallocate(&self, _: NonNull<u8>, _: BlockLayout) {
+            unreachable!("an exhausted allocator allocated nothing to release")
+        }
+    }
+
     #[test]
     fn an_invalid_layout_or_a_refused_allocation_is_a_status() {
         let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
@@ -425,10 +439,14 @@ mod tests {
             ctx.text,
             "size limit exceeded: 18446744073709551615 bytes with alignment 1"
         );
-        // An exhausted host memory is the code 15 of the ABI with the text of
-        // its row (AZ-0145, A5).
+        // An exhausted memory is the code 15 of the ABI with the text of its
+        // row (AZ-0145, A5). The refusal comes from an allocator that refuses
+        // every request: a request the host refuses that the test then drops
+        // is not one a build in release mode keeps, since the block it would
+        // hold is removed with its release (the real path of R20 is exercised
+        // by `r20_stores_13_for_a_size_that_overflows_and_15_for_an_exhausted_host`).
         assert_eq!(
-            Block::<[u8]>::alloc_bytes(&mut ctx, i64::MAX as u64, 1).err(),
+            Block::<[u8], Exhausted>::alloc_bytes_with(&mut ctx, 8, 1, Exhausted).err(),
             Some(Status::OutOfMemory)
         );
         assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
