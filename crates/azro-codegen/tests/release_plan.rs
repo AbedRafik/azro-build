@@ -726,3 +726,111 @@ fn the_module_body_and_the_ordinary_functions_are_never_published() {
     assert!(!names.contains_key("module"));
     let _ = TranslateError::Outside(Vec::new());
 }
+
+/// The analysis of a function whose only owner is the parameter `p`, as the
+/// ownership crate publishes it for a parameter dead on every path but the
+/// exit (the body P4 of its tests: `p: own T; if c { use(p) }; return`): one
+/// flag, id 0, of `p`, set on entry since no statement of the body sets it,
+/// and the exit releases `p` under it. Built by hand: no translated program
+/// has an owner parameter today, so no source reaches `plan_of` with one.
+fn owner_parameter_analysis() -> Analysis {
+    let mut analysis = Analysis::default();
+    analysis.drop_flags.push(azro_ownership::DropFlag {
+        id: 0,
+        local: azro_ownership::LocalId(0),
+        place: "p".to_owned(),
+        set_at: Vec::new(),
+        clear_at: vec![Position::new(3, 1)],
+    });
+    analysis.flags_on_entry = vec![0];
+    analysis.cleanup.push(Cleanup {
+        exit: ExitKind::Return,
+        point: azro_ownership::Point::new(azro_ownership::BlockId(0), 0),
+        position: Position::new(3, 1),
+        actions: vec![azro_ownership::CleanupAction {
+            local: azro_ownership::LocalId(0),
+            place: "p".to_owned(),
+            mode: ReleaseMode::IfFlag(0),
+        }],
+    });
+    analysis
+}
+
+/// The publication of the function above: the owner `p`, one statement whose
+/// `after` is the entry of the terminator, and the end position of its exit.
+fn owner_parameter_publication(analysis: Analysis) -> ExplicitFunction {
+    ExplicitFunction {
+        statements: vec![StatementPoint {
+            start: Position::new(2, 5),
+            end: Position::new(2, 30),
+            at: point("entry", 0),
+            after: point("entry", 0),
+        }],
+        end_position: Position::new(3, 1),
+        owners: vec![owner("p")],
+        ..publication("f", analysis, Vec::new(), Vec::new())
+    }
+}
+
+/// AZ-0147: the plan lists the flags set on entry, by the id the analysis
+/// gave them, and the exit release of the parameter under that flag. A test
+/// that read `set_at` and `clears_at` alone would keep the leak silent: no
+/// statement of the body sets the flag.
+#[test]
+fn the_plan_of_an_owner_parameter_lists_its_flag_on_entry_and_its_exit_release() {
+    let function = function_with_entry();
+    let plan = release_plan::plan(
+        &function,
+        &owner_parameter_publication(owner_parameter_analysis()),
+    )
+    .expect("the plan is built");
+    assert_eq!(plan.flags.len(), 1);
+    assert_eq!(plan.flags[0].id, 0);
+    assert_eq!(plan.flags[0].owner, "p");
+    assert_eq!(plan.flags_on_entry(), &[0]);
+    assert!(plan.sets.is_empty(), "no statement sets the flag");
+    assert!(plan.clears.is_empty(), "the clear belongs to the release");
+    assert_eq!(plan.exits.len(), 1);
+    assert_eq!(plan.exits[0].point, point("entry", 0));
+    assert_eq!(
+        plan.exits[0].entries,
+        vec![entry("p", ReleaseMode::IfFlag(0))]
+    );
+    assert_eq!(plan.release_count, 1);
+    assert!(!plan.is_empty());
+
+    // A parameter released on every path needs no flag: nothing on entry.
+    let mut released = owner_parameter_analysis();
+    released.cleanup.clear();
+    released.drop_flags.clear();
+    released.flags_on_entry.clear();
+    let plan = release_plan::plan(&function, &owner_parameter_publication(released))
+        .expect("the plan is built");
+    assert!(plan.flags_on_entry().is_empty());
+    assert!(plan.exits.is_empty());
+    assert_eq!(plan.release_count, 0);
+
+    // The 65 common fixtures have no owner parameter: the list stays empty.
+    for (source, tag, name) in [(PROBE, "probe", "probe"), (M1, "m1", "m1")] {
+        let plan = plan_of(source, tag, name);
+        assert!(plan.flags_on_entry().is_empty(), "{tag}");
+    }
+}
+
+/// A flag set on entry that the analysis did not publish is an error of the
+/// compiler: the lowering would store `1` into the slot of another flag.
+#[test]
+fn a_flag_set_on_entry_that_the_analysis_did_not_publish_is_named() {
+    let function = function_with_entry();
+    let mut analysis = owner_parameter_analysis();
+    analysis.flags_on_entry = vec![7];
+    let error = release_plan::plan(&function, &owner_parameter_publication(analysis))
+        .expect_err("no flag 7");
+    assert_eq!(
+        error,
+        release_plan::PlanError::NoFlag {
+            function: "f".to_owned(),
+            flag: 7,
+        }
+    );
+}
