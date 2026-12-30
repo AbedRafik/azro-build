@@ -372,9 +372,11 @@ fn a_received_list_a_callee_returns_is_not_taken_by_the_function_that_received_i
     // Two boxes give the handle they carry: the box the callee returned and
     // the parameter; the second is compared with the first, and the select
     // keeps the returned handle unless they are equal.
+    // Four since AZ-0066, slice 2: a function box flagged as a closure
+    // carries a handle too (two more `and`s).
     assert_eq!(
         count_text(&sink, "and i64"),
-        2,
+        4,
         "the returned box and the received parameter each give their kind:\n{sink}"
     );
     assert_eq!(

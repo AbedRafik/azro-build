@@ -1738,7 +1738,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Type::Bool => Some(BasicValueEnum::IntValue(self.abi.i8.const_zero())),
             // ABI 4.1: the zero of a float result is `0.0`.
             Type::Float => Some(BasicValueEnum::FloatValue(self.abi.f64.const_zero())),
-            Type::Dynamic | Type::Union(_) | Type::Str => {
+            // A `function` value is a box too (AZ-0066): a function that
+            // returns a closure gives the all-zero box on its error return.
+            Type::Dynamic | Type::Union(_) | Type::Str | Type::Function => {
                 Some(BasicValueEnum::StructValue(self.abi.value.const_zero()))
             }
             _ => unreachable!("a function of another type was refused before"),
@@ -2843,7 +2845,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         value: Val<'ctx>,
         position: &str,
     ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
-        let boxed_result = matches!(self.ir.result, Type::Dynamic | Type::Union(_));
+        // A `function` result is a box that may carry the handle of an
+        // environment (AZ-0066, slice 2).
+        let boxed_result = matches!(
+            self.ir.result,
+            Type::Dynamic | Type::Union(_) | Type::Function
+        );
         match (boxed_result, value) {
             (true, Val::Int(_) | Val::Float(_) | Val::Bool(_)) => Ok(BasicValueEnum::StructValue(
                 self.box_value(value, position)?,
