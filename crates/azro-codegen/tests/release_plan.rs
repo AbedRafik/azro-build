@@ -1379,7 +1379,7 @@ fn a_last_use_before_a_raising_operation_of_its_statement_is_released_before_it(
         assert!(plan.ladder.is_none(), "{name}: {plan:?}");
         assert!(plan.exits.is_empty(), "{name}: {plan:?}");
         // The allocation of another owner: that owner keeps its own site.
-        let expected = usize::from(name != "alloc") + 1;
+        let expected = if name == "alloc" { 2 } else { 1 };
         assert_eq!(plan.release_count, expected, "{name}: {plan:?}");
         let site = plan
             .sites
