@@ -744,3 +744,99 @@ fn every_exit_has_its_cleanup_side_table() {
         ]
     );
 }
+
+// The error edges of an allocation that may fail (AZ-0145), on a handle owner
+// rebound through a service: V6 and V7 of the review VERIFY-57.
+
+/// V7: a handle owner rebound through a service that may fail does not
+/// release the old handle twice. The assignment releases the old handle
+/// unconditionally before the service, and that release clears the drop
+/// flag; on the error edge of the service the target holds no value
+/// (`edge_state`), so the ladder names it under its flag alone, which it
+/// finds clear there. An unconditional rung would release the slot of the
+/// owner, which still names the released block.
+#[test]
+fn a_handle_owner_rebound_through_a_failing_service_is_not_released_twice() {
+    let mut f = Function::new("f");
+    let a = f.handle("a", 2);
+    f.builder.raising_init(Place::local(a), position(4));
+    f.builder.call("g", Vec::new(), true, position(5));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    let assignment = &analysis.implicit_releases;
+    assert_eq!(assignment.len(), 1, "{assignment:?}");
+    assert_eq!(assignment[0].place, "a");
+    assert_eq!(assignment[0].position, position(4));
+    assert_eq!(assignment[0].mode, ReleaseMode::Always, "{assignment:?}");
+    // Two error edges: the rebinding, where `a` holds nothing, and the call,
+    // where it holds its new handle. One rung, under the flag.
+    let ladder = analysis.cleanup_of(ExitKind::ErrorBlock);
+    assert_eq!(ladder.len(), 1, "{:?}", analysis.cleanup);
+    assert_eq!(
+        places(ladder.first().copied()),
+        vec![("a".to_string(), ReleaseMode::IfFlag(0))]
+    );
+    let flag = &analysis.drop_flags[0];
+    assert_eq!(flag.place, "a");
+    assert_eq!(flag.set_at, vec![position(2), position(4)]);
+    // The unconditional assignment release clears the flag: the ladder reads
+    // it clear on the error edge of the rebinding.
+    assert!(
+        flag.clear_at.contains(&position(4)),
+        "the assignment release clears the flag: {flag:?}"
+    );
+}
+
+/// V6: two statements of the ownership body on one line. The clear of an
+/// unconditional assignment release is not repeated when the tables already
+/// clear the flag at the same position, the statement of the release; a clear
+/// at another position of the same line is another statement's, and the
+/// release must still clear the flag: the ladder reads it on the error edge
+/// of the allocation, where the old value is released already. Before the
+/// comparison of positions, the rule compared the lines alone and the clear
+/// was hidden by the cleanup of the return of line 5.
+#[test]
+fn an_unconditional_assignment_release_clears_its_flag_beside_a_clear_of_the_same_line() {
+    let mut f = Function::new("f");
+    let a = f.handle("a", 2);
+    let c = f.condition("c", 3);
+    let returned = Position::new(5, 10);
+    f.builder.if_else(
+        c,
+        position(4),
+        |b| {
+            b.return_(Operand::None, returned);
+        },
+        |_| {},
+    );
+    let rebound = Position::new(5, 20);
+    f.builder.raising_init(Place::local(a), rebound);
+    f.builder.call("g", Vec::new(), true, position(6));
+    let analysis = analyze(&f.finish());
+    assert!(analysis.is_accepted(), "{}", analysis.render("test.az"));
+    // The return of the arm releases `a` unconditionally at its position,
+    // and the rebinding releases the old handle unconditionally in the block
+    // that follows the conditional, at another column of the same line.
+    let returns = analysis.cleanup_of(ExitKind::Return);
+    assert_eq!(returns.len(), 2, "{:?}", analysis.cleanup);
+    assert_eq!(returns[0].position, returned, "{:?}", analysis.cleanup);
+    let assignment = &analysis.implicit_releases;
+    assert_eq!(assignment.len(), 1, "{assignment:?}");
+    assert_eq!(assignment[0].position, rebound, "{assignment:?}");
+    assert_eq!(assignment[0].mode, ReleaseMode::Always, "{assignment:?}");
+    let ladder = analysis.cleanup_of(ExitKind::ErrorBlock);
+    assert_eq!(
+        places(ladder.first().copied()),
+        vec![("a".to_string(), ReleaseMode::IfFlag(0))]
+    );
+    let flag = &analysis.drop_flags[0];
+    assert_eq!(flag.place, "a");
+    assert!(
+        flag.clear_at.contains(&returned),
+        "the return of the arm clears the flag: {flag:?}"
+    );
+    assert!(
+        flag.clear_at.contains(&rebound),
+        "the assignment release clears the flag too, at its own position: {flag:?}"
+    );
+}
