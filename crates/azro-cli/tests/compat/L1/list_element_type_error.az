@@ -1,0 +1,5 @@
+# Freezes that an element of another kind beside a scalar stops the program with a type error.
+total = 0
+for n in [1, "a"]
+    total += n
+? total

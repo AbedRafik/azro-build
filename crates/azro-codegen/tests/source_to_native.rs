@@ -321,6 +321,14 @@ case!(
     "list_index_type_error"
 );
 case!(
+    list_element_type_error_compiles_from_source,
+    "list_element_type_error"
+);
+case!(
+    list_return_element_compiles_from_source,
+    "list_return_element"
+);
+case!(
     syntax_multiline_brackets_compiles_from_source,
     "syntax_multiline_brackets"
 );
@@ -329,7 +337,7 @@ case!(
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 37);
-    assert_eq!(source::ACCEPTED_L1.len(), 21);
+    assert_eq!(source::ACCEPTED_L1.len(), 25);
 }
 
 macro_rules! refused {

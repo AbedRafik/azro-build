@@ -156,6 +156,22 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0099, slice 4c): a list the caller owns and gets back is not taken twice; the driver waits for a hand-built fixture",
     ),
     (
+        "list_return_received",
+        "accepted from source by the native entry (AZ-0099): a list a function received and got back from a callee without keeping it is not taken, its release stays with its owner; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_return_branch",
+        "accepted from source by the native entry (AZ-0099): a list returned on one exit of a callee and replaced on another, received by that callee, is taken only when it was built; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_return_element",
+        "accepted from source by the native entry (AZ-0099): a function that returns an element or a scalar boxes the scalar at its ret, where it declares a box; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_element_type_error",
+        "accepted from source by the native entry (AZ-0099): an element of another kind beside a scalar stops the program with the type error R16 records; the driver waits for a hand-built fixture",
+    ),
+    (
         "list_return_loop",
         "accepted from source by the native entry (AZ-0099, slice 4c): a list built through 100000 appends in a loop reaches the caller whole; the driver waits for a hand-built fixture",
     ),

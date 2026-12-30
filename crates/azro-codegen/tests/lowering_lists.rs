@@ -313,6 +313,128 @@ fn lowered_ir(ir: &azro_ir::Module, tag: &str, line: u32) -> String {
     compiled.ir_before
 }
 
+/// The text of one function of a lowered module, from its `define` to the
+/// line before the next one; the module body is the program entry.
+fn function_text(text: &str, module: &str, function: &str) -> String {
+    let mangled = if function == "module" {
+        abi::PROGRAM_ENTRY.to_owned()
+    } else {
+        abi::mangle_function(module, function)
+    };
+    let starts = |line: &str| line.starts_with("define ") && line.contains(&format!("@{mangled}"));
+    let at = text
+        .lines()
+        .position(starts)
+        .unwrap_or_else(|| panic!("no function {mangled} in:\n{text}"));
+    let end = text
+        .lines()
+        .skip(at + 1)
+        .position(|line| line.starts_with("define ") || line.starts_with("declare "))
+        .map_or(text.lines().count(), |end| at + 1 + end);
+    text.lines()
+        .skip(at)
+        .take(end - at)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A list a function received and got back from a callee without keeping it
+/// (D-C10, AZ-0099): the function does not own that list, and a `list`
+/// parameter is in no slot of its frame, so the comparison of the returned
+/// handle covers the parameters of type `dynamic` as well. The handle the
+/// callee returns is the one the parameter carries: the slot of the call
+/// takes none, and the owner of the list reads it after the return.
+#[test]
+fn a_received_list_a_callee_returns_is_not_taken_by_the_function_that_received_it() {
+    let _guard = lock();
+    let xs = azro_ir::ValueId::new("xs".to_owned());
+    let mut echo = FnBuilder::new("echo", &[("xs", Type::Dynamic)], Type::Dynamic);
+    echo.ret(Some(&xs));
+    let mut sink = FnBuilder::new("sink", &[("xs", Type::Dynamic)], Type::Int);
+    let _discarded = sink.call("echo", &[&xs], Type::Dynamic);
+    let zero = sink.cint(0);
+    sink.ret(Some(&zero));
+    let mut body = FnBuilder::new("module", &[], Type::None);
+    let one = body.cint(1);
+    let boxed = body.boxed(&one, Type::Dynamic);
+    let list = body.list_new(&[&boxed]);
+    let _count = body.call("sink", &[&list], Type::Int);
+    body.ret(None);
+    let text = lowered_ir(
+        &module(
+            "list_received",
+            vec![body.finish(), sink.finish(), echo.finish()],
+        ),
+        "list_received",
+        line!(),
+    );
+    let sink = function_text(&text, "list_received", "sink");
+    // Two boxes give the handle they carry: the box the callee returned and
+    // the parameter; the second is compared with the first, and the select
+    // keeps the returned handle unless they are equal.
+    assert_eq!(
+        count_text(&sink, "and i64"),
+        2,
+        "the returned box and the received parameter each give their kind:\n{sink}"
+    );
+    assert_eq!(
+        count_text(&sink, "extractvalue"),
+        4,
+        "two kinds and two payloads:\n{sink}"
+    );
+    assert_eq!(
+        count_text(&sink, "icmp eq i64"),
+        7,
+        "three kinds per box and the comparison of the two handles:\n{sink}"
+    );
+    assert_eq!(
+        count_text(&sink, "select i1"),
+        3,
+        "the handle of each box and the transfer of the one returned:\n{sink}"
+    );
+    // The callee `echo` transfers the handle of the list it returns: its
+    // value exit releases nothing (the parameter is in no slot), and its
+    // error exit releases nothing either.
+    let echo = function_text(&text, "list_received", "echo");
+    for (releases, _) in exits(&echo) {
+        assert_eq!(releases, 0, "echo owns no slot:\n{echo}");
+    }
+    // The body owns one slot, its list (a call whose result is an int opens
+    // none), and releases it on its exit.
+    for (releases, _) in exits(&function_text(&text, "list_received", "module")) {
+        assert!(releases == 0 || releases == 1, "the body:\n{text}");
+    }
+}
+
+/// The corpus cases of a received list: the function that received the list
+/// and got it back from a callee without keeping it releases nothing of it,
+/// and the owner reads its list after the return; alone and under the hook
+/// of the collector, which would reuse a released slot at once.
+#[test]
+fn an_owner_reads_its_list_after_a_callee_returned_it_to_a_function_that_discarded_it() {
+    let _guard = lock();
+    for (case, expected) in [
+        ("list_return_received", "[1, 2]\n[3]\n"),
+        ("list_return_branch", "[1, 2]\n[7]\n[1, 2]\n"),
+    ] {
+        for env in RUNS {
+            let output = native_source(case, case, env);
+            assert_eq!(
+                stdout_of(&output),
+                expected,
+                "{case}: stderr: {}",
+                stderr_of(&output)
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{case}: stderr: {}",
+                stderr_of(&output)
+            );
+        }
+    }
+}
+
 /// A list passed as an argument keeps the handle of its caller (D-C10,
 /// AZ-0099 slice 4c): the lowering no longer refuses it, and a read element,
 /// which may carry a handle, crosses as well. The callee releases the
@@ -523,4 +645,134 @@ fn a_callee_that_created_a_handle_and_returns_on_an_error_releases_it() {
     );
     assert_ne!(output.status.code(), Some(0));
     assert!(output.stdout.is_empty(), "stderr: {}", stderr_of(&output));
+}
+
+/// A scalar passed to a parameter annotated `list` (VERIFY-48, C2 of
+/// AZ-0099): the argument is boxed at the call, the type of the parameter
+/// being read from the callee, where the verifier of LLVM refused the bare
+/// scalar before. The callee's list service then refuses the box of another
+/// kind at run time.
+#[test]
+fn a_scalar_passed_to_a_box_parameter_is_boxed_at_the_call() {
+    let _guard = lock();
+    let mut g = FnBuilder::new("g", &[("xs", Type::Dynamic)], Type::None);
+    g.ret(None);
+    let mut body = FnBuilder::new("module", &[], Type::None);
+    let five = body.cint(5);
+    body.call("g", &[&five], Type::None);
+    body.ret(None);
+    let text = lowered_ir(
+        &module("scalar_boxed", vec![body.finish(), g.finish()]),
+        "scalar_boxed",
+        line!(),
+    );
+    let mangled = abi::mangle_function("scalar_boxed", "g");
+    let call = text
+        .lines()
+        .find(|line| line.contains("call ") && line.contains(&format!("@{mangled}")))
+        .unwrap_or_else(|| panic!("no call of g in:\n{text}"));
+    assert!(
+        call.contains("%azro.value { i64 ") && call.contains("i64 5 }"),
+        "the scalar crosses as a box of its kind:\n{call}"
+    );
+    // A box passed to the same parameter is taken as it is, and a scalar
+    // passed to a scalar parameter stays bare.
+    let mut g = FnBuilder::new("g", &[("xs", Type::Dynamic)], Type::None);
+    g.ret(None);
+    let mut h = FnBuilder::new("h", &[("n", Type::Int)], Type::None);
+    h.ret(None);
+    let mut body = FnBuilder::new("module", &[], Type::None);
+    let one = body.cint(1);
+    let boxed = body.boxed(&one, Type::Dynamic);
+    body.call("g", &[&boxed], Type::None);
+    let two = body.cint(2);
+    body.call("h", &[&two], Type::None);
+    body.ret(None);
+    lowered_ir(
+        &module("as_declared", vec![body.finish(), g.finish(), h.finish()]),
+        "as_declared",
+        line!(),
+    );
+}
+
+/// A `ret` of a scalar in a function whose result is a box (VERIFY-48, C3 of
+/// AZ-0099): the function returns an element on one path and `0` on another;
+/// the scalar is boxed at its `ret`, where the verifier of LLVM refused it
+/// before, and every exit of the function returns a box.
+#[test]
+fn a_scalar_returned_where_the_function_declares_a_box_is_boxed_at_the_ret() {
+    let _guard = lock();
+    let xs = azro_ir::ValueId::new("xs".to_owned());
+    let flag = azro_ir::ValueId::new("flag".to_owned());
+    let mut f = FnBuilder::new(
+        "f",
+        &[("xs", Type::Dynamic), ("flag", Type::Bool)],
+        Type::Dynamic,
+    );
+    f.br(&flag, ("then", &[]), ("else", &[]));
+    f.block("then", &[]);
+    let zero = f.cint(0);
+    let element = f.list_get(&xs, &zero);
+    f.ret(Some(&element));
+    f.block("else", &[]);
+    let zero = f.cint(0);
+    f.ret(Some(&zero));
+    let text = lowered_ir(
+        &module("scalar_returned", vec![f.finish()]),
+        "scalar_returned",
+        line!(),
+    );
+    let f = function_text(&text, "scalar_returned", "f");
+    let returns: Vec<&str> = f
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("ret "))
+        .collect();
+    assert_eq!(
+        returns.len(),
+        4,
+        "an exit per path, the error exit and the exit of the depth bracket:\n{f}"
+    );
+    for ret in &returns {
+        assert!(
+            ret.starts_with("ret %azro.value "),
+            "every exit returns a box:\n{ret}\n{f}"
+        );
+    }
+    // The corpus case of the review (p6): a function that returns an element
+    // or `0`, read as a box by its caller.
+    for env in RUNS {
+        let output = native_source("list_return_element", "list_return_element", env);
+        assert_eq!(
+            stdout_of(&output),
+            "6\n0\n",
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_of(&output)
+        );
+    }
+}
+
+/// An element of another kind beside a scalar is refused by R16 before its
+/// payload is read (VERIFY-48, C5 of AZ-0099): the program stops with the
+/// type error the recorded status of the corpus case pins.
+#[test]
+fn an_element_of_another_kind_beside_a_scalar_stops_with_the_type_error() {
+    let _guard = lock();
+    for env in RUNS {
+        let output = native_source("list_element_type_error", "list_element_type_error", env);
+        assert_eq!(
+            stderr_of(&output),
+            "error: type error: expected int, got str\n",
+            "stdout: {}",
+            stdout_of(&output)
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
 }

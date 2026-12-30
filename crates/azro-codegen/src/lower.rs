@@ -2055,6 +2055,50 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
     }
 
+    /// The value of an argument at a call (ABI 4.1): a [`Self::boundary_value`],
+    /// boxed when the parameter of the callee is a box and the value is a
+    /// scalar. A scalar passed to a parameter annotated `list` (p4 of the
+    /// review of AZ-0099) then crosses as a box of its kind, which the list
+    /// service of the callee refuses at run time, instead of failing the
+    /// verifier of LLVM; the type of the parameter is read from the callee.
+    fn argument_value(
+        &mut self,
+        value: Val<'ctx>,
+        parameter: Option<&BasicMetadataTypeEnum<'ctx>>,
+        position: &str,
+    ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
+        match (parameter, value) {
+            (
+                Some(BasicMetadataTypeEnum::StructType(_)),
+                Val::Int(_) | Val::Float(_) | Val::Bool(_),
+            ) => Ok(BasicValueEnum::StructValue(
+                self.box_value(value, position)?,
+            )),
+            (_, other) => self.boundary_value(other, position),
+        }
+    }
+
+    /// The value a `ret` returns (ABI 4.1): a [`Self::boundary_value`], or
+    /// the box of a scalar when the result of the function is a box. A
+    /// function whose result is `dynamic` returns a list on one path and a
+    /// scalar on another (an element or `0`, p6 of the review of AZ-0099);
+    /// the verifier of LLVM refuses a scalar returned where the function
+    /// declares a box. The box of a scalar carries no handle, so the
+    /// transfer of D-C10 gives the caller nothing to release for it.
+    fn result_value(
+        &mut self,
+        value: Val<'ctx>,
+        position: &str,
+    ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
+        let boxed_result = matches!(self.ir.result, Type::Dynamic | Type::Union(_));
+        match (boxed_result, value) {
+            (true, Val::Int(_) | Val::Float(_) | Val::Bool(_)) => Ok(BasicValueEnum::StructValue(
+                self.box_value(value, position)?,
+            )),
+            (_, other) => self.boundary_value(other, position),
+        }
+    }
+
     /// The parameters of the function, bound in `body` before the first IR
     /// instruction; a `bool` parameter arrives as one byte (4.1); an owner
     /// parameter stores the block the caller passed into the slot of its
@@ -2743,10 +2787,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// D-C10: the caller stores the handle the returned box carries in the
-    /// slot of the call, unless a slot of the caller already holds it: such a
-    /// handle is a list the caller owns, one it passed and got back, directly
-    /// or through another callee, and its release stays the caller's. The
-    /// comparison is emitted inline, once per slot of the caller.
+    /// slot of the call, unless the caller already holds that handle: in a
+    /// slot of its frame, or in a parameter of type `dynamic` it received
+    /// (a parameter annotated `list` is in no slot: its box is bound as a
+    /// parameter, and its release stays with its owner). Such a handle is a
+    /// list the caller owns or received and got back, directly or through
+    /// another callee. The comparison is emitted inline, once per slot of
+    /// the caller and once per parameter that may carry a handle.
     fn take_returned_handle(
         &mut self,
         defined: &'f ValueId,
@@ -2756,15 +2803,34 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let build = |error: BuilderError| self.llvm(position, error);
         let mut handle = self.carried_handle(boxed, position)?;
         let own = self.handle_slot(Some(defined), position)?;
+        let mut held: Vec<IntValue<'ctx>> = Vec::new();
         for slot in &self.handle_slots {
             if *slot == own {
                 continue;
             }
-            let held = self
-                .builder
-                .build_load(self.abi.i64, *slot, "")
-                .map_err(build)?
-                .into_int_value();
+            held.push(
+                self.builder
+                    .build_load(self.abi.i64, *slot, "")
+                    .map_err(build)?
+                    .into_int_value(),
+            );
+        }
+        // The lists the function received (AZ-0099): the handle each box
+        // parameter carries, `NO_HANDLE` for a box of another kind.
+        let received: Vec<StructValue<'ctx>> = self
+            .ir
+            .params
+            .iter()
+            .filter(|param| matches!(param.ty, Type::Dynamic | Type::Union(_)))
+            .filter_map(|param| match self.values.get(param.name.as_str()) {
+                Some(Val::Box(value)) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        for value in received {
+            held.push(self.carried_handle(value, position)?);
+        }
+        for held in held {
             let same = self
                 .builder
                 .build_int_compare(IntPredicate::EQ, handle, held, "")
@@ -3293,9 +3359,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 })?;
                 let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
                     vec![self.ctx().into()];
-                for arg in args {
+                let parameters = callee_value.get_type().get_param_types();
+                for (index, arg) in args.iter().enumerate() {
                     self.crosses_no_boundary(arg, position)?;
-                    let value = self.boundary_value(self.value(arg)?, position)?;
+                    let value =
+                        self.argument_value(self.value(arg)?, parameters.get(index + 1), position)?;
                     arguments.push(value.into());
                 }
                 let call = self
@@ -4032,7 +4100,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 value: Some(value), ..
             } => {
                 self.crosses_no_boundary(value, position)?;
-                let returned = self.boundary_value(self.value(value)?, position)?;
+                let returned = self.result_value(self.value(value)?, position)?;
                 // D-C10 (AZ-0099, slice 4c): the box that leaves takes the
                 // release of the handle it carries over to the caller, so the
                 // slots its value may hold stay in place at this exit alone.
