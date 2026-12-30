@@ -35,7 +35,7 @@ use azro_ir::{Function, Op, SlotDecl, Type, ValueId};
 use azro_ownership::Analysis;
 
 use lines::Lines;
-use translate::{Refusal, check_signature, implicit_parameters, stub, translate_function};
+use translate::{Imports, Refusal, check_signature, implicit_parameters, stub, translate_function};
 
 /// How many times the gate ([`verify_module`]) ran in this process. The tests
 /// of the single verification read it: a route that verified a file twice
@@ -621,7 +621,10 @@ fn erased_admitted<'a>(
 /// mode of the native entry: a `while` loop with `break` and `continue`,
 /// `and` and `or`, and a call of a function defined before it, written with
 /// the result of that function. The statements of the top level are the module
-/// body `@module`, the last function as the fixtures of the backend are. A
+/// body `@module`, the last function as the fixtures of the backend are. An
+/// import statement at the top level binds a name for the file and is never
+/// translated ([`translate::Imported`], AZ-0121); one of a module the native
+/// path does not know is refused where it stands, by name. A
 /// construct outside the subset gives one diagnostic per function that holds
 /// one, with the function, the construct and its position, and no function is
 /// produced for it: the result is then `Err` with the diagnostics. A contract
@@ -720,12 +723,21 @@ fn top_level_outside(body: &[Stmt], mut outside: Outside) -> Outside {
 /// gate ([`verify_module`]) both translate it. It is `@module`
 /// ([`MODULE_BODY`]), without a parameter, without a declared result and
 /// without a clause; a function definition is a function of the file, not a
-/// statement of the body. The definition spans the whole file.
+/// statement of the body. An import statement the native path knows binds a
+/// name and does nothing (AZ-0121): it is not a statement of the body; one
+/// the native path refuses stays, so that the gate refuses the file on it.
+/// The definition spans the whole file.
 fn module_body(module: &Module, source: &str) -> (FnDef, Span) {
     let body: Vec<Stmt> = module
         .stmts
         .iter()
         .filter(|stmt| !matches!(stmt.node, StmtKind::FnDef(_)))
+        .filter(|stmt| {
+            !matches!(
+                stmt.node,
+                StmtKind::Import { .. } | StmtKind::FromImport { .. }
+            ) || translate::imported(stmt).is_err()
+        })
         .cloned()
         .collect();
     (
@@ -779,6 +791,11 @@ fn translate_plain(
     }
     let mut defs: Vec<&FnDef> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
+    // The names the import statements of the top level bind (AZ-0121): a
+    // binding of the translation, never an instruction. An import the native
+    // path refuses is refused here, where it stands, before anything
+    // translates.
+    let mut imports: Imports = BTreeMap::new();
     for stmt in &module.stmts {
         match &stmt.node {
             StmtKind::FnDef(def) => {
@@ -806,6 +823,14 @@ fn translate_plain(
                 // function under the modifier is refused above as `async`.
                 defs.push(def);
                 spans.push(stmt.span);
+            }
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } => {
+                match translate::imported(stmt) {
+                    Ok((name, imported)) => {
+                        imports.insert(name, imported);
+                    }
+                    Err(construct) => diagnostics.push(at_file(&construct, stmt.span)),
+                }
             }
             _ => {
                 if let Some(construct) = translate::describe_top_level(stmt) {
@@ -881,6 +906,7 @@ fn translate_plain(
                         def.mem_explicit.is_some(),
                         &dict_callees,
                         &dict_params,
+                        &imports,
                         &bindings,
                     )
                 });
@@ -932,7 +958,16 @@ fn translate_plain(
     }
     read = bindings.clone();
     read.retain(|name, _| declared.contains(&format!("global.{name}")));
-    let (module_def, module_span) = module_body(module, source);
+    let (mut module_def, module_span) = module_body(module, source);
+    // The import statements of the top level bound their names above and are
+    // refused above when the native path does not know them: the body of the
+    // native entry holds none, so that no import is translated twice.
+    module_def.body.retain(|stmt| {
+        !matches!(
+            stmt.node,
+            StmtKind::Import { .. } | StmtKind::FromImport { .. }
+        )
+    });
     match translate::translate_entry_annotated(
         &module_def,
         module_span,
@@ -944,6 +979,7 @@ fn translate_plain(
         false,
         &dict_callees,
         &dict_params,
+        &imports,
         &read,
     ) {
         Ok(translated) if translated.function.result == Type::None => {
@@ -1002,7 +1038,14 @@ fn translate_plain(
 /// A value of the explicit domain or a function names no binding a function
 /// reads.
 fn module_binding_types(module: &Module, source: &str, lines: &Lines) -> HashMap<String, Type> {
-    let (module_def, module_span) = module_body(module, source);
+    let (mut module_def, module_span) = module_body(module, source);
+    // The import statements are not statements of the body (LANG-25).
+    module_def.body.retain(|stmt| {
+        !matches!(
+            stmt.node,
+            StmtKind::Import { .. } | StmtKind::FromImport { .. }
+        )
+    });
     let callees: Vec<(String, usize)> = module
         .functions()
         .iter()
@@ -1020,6 +1063,7 @@ fn module_binding_types(module: &Module, source: &str, lines: &Lines) -> HashMap
         false,
         &std::collections::HashSet::new(),
         &HashMap::new(),
+        &Imports::new(),
         &empty,
     ) else {
         return HashMap::new();

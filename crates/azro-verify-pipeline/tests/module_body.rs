@@ -147,10 +147,12 @@ fn the_same_call_inside_a_function_is_still_refused_at_the_call() {
 
 #[test]
 fn a_construct_outside_the_fragment_at_the_top_level_is_refused_by_the_gate() {
-    // An import and a class: the gate does not know them. The module body
+    // An import of a module the native path does not know (AZ-0121: the
+    // import of `math` is a statement without an effect for the gate), and
+    // a class: the gate does not know them. The module body
     // is a stub, its obligations stay UNKNOWN and the file is refused.
     for (construct, top) in [
-        ("import", "import math\n\n"),
+        ("import", "import json\n\n"),
         ("class", "class Point:\n    pass\n\n"),
     ] {
         let source = format!("{DIRECTIVE}{top}{SMALL}? small(3)\n");
@@ -245,6 +247,27 @@ fn a_verified_file_whose_top_level_is_empty_is_admitted_with_its_module_body() {
         "{}",
         lines(&report)
     );
+}
+
+/// AZ-0121: an import statement of the top level binds a name and is a
+/// statement without an effect for the gate: a verified file that imports
+/// `math` and holds nothing else at its top level is admitted like a file
+/// whose module body is empty. A call of an imported name stays outside the
+/// fragment of the verification: the gate refuses the file on it.
+#[test]
+fn an_import_of_a_known_module_is_a_statement_without_an_effect_for_the_gate() {
+    let source = format!("{DIRECTIVE}import math as m\nfrom math import sqrt\n\n{SMALL}");
+    let report = report_of(&source);
+    assert!(report.diagnostics.is_empty(), "{}", lines(&report));
+    assert!(report.failed().is_empty(), "{}", lines(&report));
+    assert!(report.artifact_permitted, "{}", lines(&report));
+    let source = format!(
+        "{DIRECTIVE}import math\n\nfn root(x: int) -> int:\n    math.sqrt(x)\n\n? root(4)\n"
+    );
+    let report = report_of(&source);
+    assert!(!report.artifact_permitted, "{}", lines(&report));
+    assert_eq!(report.diagnostics.len(), 1, "{}", lines(&report));
+    assert_eq!(report.diagnostics[0].function, "root");
 }
 
 /// A user function named `module` (the condition C1 of VERIFY-40): the
@@ -498,17 +521,35 @@ fn a_non_empty_top_level_under_all_is_verified_like_a_function() {
 /// keeps the name of a function body.
 #[test]
 fn the_gate_names_a_construct_of_the_top_level_as_one_of_the_top_level() {
-    const IMPORT: &str = "an import or an export";
+    // AZ-0121: the import of `math` binds a name and is a statement without
+    // an effect for the gate; an import the native path refuses keeps the
+    // name of its refusal, with the list of what is known.
     const CLASS: &str = "a class definition";
+    const IMPORT_IN_A_BLOCK: &str = "an import inside a block of the top level: an import binds at the top level of the file alone";
     for (construct, top, name, position) in [
-        ("an import", "import math\n", IMPORT, (3, 1)),
-        ("a from-import", "from math import sqrt\n", IMPORT, (3, 1)),
-        ("an export", "export small\n", IMPORT, (3, 1)),
+        (
+            "an import",
+            "import json\n",
+            "an import: the module `json` is not known to the native path; `math` is",
+            (3, 1),
+        ),
+        (
+            "a from-import",
+            "from math import floor\n",
+            "an import: `floor` is not a name of the module `math`; `pi` and `sqrt` are",
+            (3, 1),
+        ),
+        (
+            "an export",
+            "export small\n",
+            "an export: the native path compiles one file alone",
+            (3, 1),
+        ),
         ("a class", "class Point:\n    pass\n", CLASS, (3, 1)),
         (
             "an import in a block of the top level",
             "let c = 1\nif c != 0:\n    import math\n",
-            IMPORT,
+            IMPORT_IN_A_BLOCK,
             (5, 5),
         ),
         (

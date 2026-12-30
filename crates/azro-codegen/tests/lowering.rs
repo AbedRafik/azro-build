@@ -915,7 +915,6 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
     };
     assert_refused(refused(&slotted, &options), "store.box $x", "@f/entry/2");
 }
-}
 
 /// The truthiness of a `str` stays outside the slice (a `str` crosses a
 /// boundary as its box: see `the_shifts_the_null_value_and_a_str_result_lower`).
@@ -1283,6 +1282,34 @@ fn the_power_of_two_floats_calls_the_pow_intrinsic() {
     // function: `fpow` raises nothing itself. R3, R5 and R6 are declared
     // whatever the program uses (the call form is counted, never the bare
     // symbol a declaration matches).
+    rows_of(
+        &text,
+        &[("call i32 @azro_num_", 0), ("call i32 @azro_io_", 0)],
+    );
+}
+
+/// AZ-0121: `fsqrt`, the `math.sqrt` of the language, is the intrinsic
+/// `llvm.sqrt.f64`: declared with one `double` and a `double`, called once,
+/// never a service of the runtime.
+#[test]
+fn the_square_root_of_a_float_calls_the_sqrt_intrinsic() {
+    let _guard = lock();
+    let mut f = FnBuilder::new("f", &[("a", Type::Float)], Type::Float);
+    let a = ValueId::new("a".to_owned());
+    f.jump("next", &[&a]);
+    let next = f.block("next", &[("x", Type::Float)]);
+    let root = f.unary(UnaryOp::FSqrt, &next[0]);
+    f.ret(Some(&root));
+    let mut m = FnBuilder::new("module", &[], Type::None);
+    m.ret(None);
+    let text = text_of(&module("m", vec![f.finish(), m.finish()]));
+    rows_of(
+        &text,
+        &[
+            ("declare double @llvm.sqrt.f64(double)", 1),
+            ("call double @llvm.sqrt.f64(double ", 1),
+        ],
+    );
     rows_of(
         &text,
         &[("call i32 @azro_num_", 0), ("call i32 @azro_io_", 0)],

@@ -534,14 +534,14 @@ fn an_import_is_refused_by_the_native_entry() {
     let dir = temp_dir("unknown-module");
     // The file is not named after the module: a file `math.az` next to the
     // program would be the module, found by a local import resolution.
-    let import = write(&dir, "unknown_module.az", "import math\n");
+    let import = write(&dir, "unknown_module.az", "import json\n");
     let outcome = azroc(&dir, &["run", &import], &[], None);
     assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
     let expected = if NATIVE {
         outside(
             "the top level of the file",
-            "an import or an export",
+            "an import: the module `json` is not known to the native path; `math` is",
             &import,
             1,
             1,
@@ -553,14 +553,14 @@ fn an_import_is_refused_by_the_native_entry() {
     assert!(outcome.stderr.ends_with(NEXT_STEP), "{outcome:?}");
 
     // The other spelling of the import is refused the same way.
-    let from = write(&dir, "from_unknown_module.az", "from math import pi\n");
+    let from = write(&dir, "from_unknown_module.az", "from json import pi\n");
     let outcome = azroc(&dir, &["run", &from], &[], None);
     assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
     let expected = if NATIVE {
         outside(
             "the top level of the file",
-            "an import or an export",
+            "an import: the module `json` is not known to the native path; `math` is",
             &from,
             1,
             1,

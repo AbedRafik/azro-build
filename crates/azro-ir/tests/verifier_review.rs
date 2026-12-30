@@ -1194,6 +1194,34 @@ fn v2_operand_types() {
                 "fneg needs float for operand 1 and got int"
             )
         ),
+        // AZ-0121: `fsqrt`, the square root of a `float` (4.7), has the row
+        // of `fneg`: a `float` operand, a `float` result. It raises nothing:
+        // a function without an `err` block holding one is admitted.
+        probe!(
+            "v2_fsqrt_of_a_float",
+            module_of(vec![plain(
+                "f",
+                Type::Float,
+                vec![cf("a", 4.0), un("r", UnaryOp::FSqrt, "a")],
+                ret(Some("r"))
+            )]),
+            accept!()
+        ),
+        probe!(
+            "v2_fsqrt_of_an_int",
+            module_of(vec![simple(
+                "f",
+                Type::Float,
+                vec![ci("a", 1), un("r", UnaryOp::FSqrt, "a")],
+                ret(Some("r"))
+            )]),
+            reject!(
+                "V2",
+                "operand types",
+                "@f/entry/1",
+                "fsqrt needs float for operand 1 and got int"
+            )
+        ),
         probe!(
             "v2_ishl_with_a_float_count",
             module_of(vec![simple(

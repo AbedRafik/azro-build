@@ -58,8 +58,8 @@ use crate::cfg::{Cfg, Edge, ExitKind, Point};
 use crate::dataflow::BitSet;
 use crate::diagnostics::{Diagnostic, DiagnosticKind, borrow_name};
 use crate::facts::{
-    Body, BorrowKind, LocalId, Operand, Place, Position, ReleaseEffect, ScopeId, Statement,
-    StatementKind, TerminatorKind,
+    BlockId, Body, BorrowKind, LocalId, Operand, Place, Position, ReleaseEffect, ScopeId,
+    Statement, StatementKind, TerminatorKind,
 };
 use crate::move_paths::{MovePathId, MovePaths};
 use std::collections::HashMap;
@@ -122,6 +122,16 @@ pub struct LastUseRelease {
     /// release runs before that statement, before its error edge leaves, and
     /// never after the operation that may fail. `None` at every other site.
     pub before_raise: Option<Position>,
+    /// The release runs at the entry of the terminator of the block of
+    /// `point` (AZ-0145, A8; C1 of the review VERIFY-64): the block of the
+    /// site holds no statement that may fail after it and no new definition
+    /// of the owner, and one of the blocks it reaches holds a statement that
+    /// may fail before one defines the owner. The owner is dead on every
+    /// outgoing path, so the release precedes the error edge of each of
+    /// them; a site after the join would follow the operation that may
+    /// fail. `point` is that entry of the terminator, and `position` stays
+    /// the one of the last use.
+    pub at_terminator: bool,
     pub mode: ReleaseMode,
 }
 
@@ -189,6 +199,9 @@ pub struct Site {
     /// The position of the statement that may fail at whose entry the site
     /// lies ([`LastUseRelease::before_raise`]).
     pub before_raise: Option<Position>,
+    /// Whether the release runs at the entry of the terminator of the block
+    /// of the site ([`LastUseRelease::at_terminator`]).
+    pub at_terminator: bool,
     pub condition: ReleaseCondition,
 }
 
@@ -327,6 +340,17 @@ fn position_at(body: &Body, point: Point) -> Position {
 /// after that move, unconditionally, since the move needs the block on every
 /// path that reaches it. The sites are in the order of the points, then of
 /// the owners.
+///
+/// A site precedes every statement that may fail that follows it (A8,
+/// AZ-0145): the first one in the rest of its block, before a new definition
+/// of the owner, is the one its release precedes ([`LastUseRelease::before_raise`]);
+/// when the rest of the block holds none, a statement that may fail in a
+/// block the block of the site reaches moves the release to the entry of its
+/// terminator ([`LastUseRelease::at_terminator`]; C1 of the review VERIFY-64:
+/// a conditional expression or a short-circuit operand of the statement of
+/// the last use raised after the join, and the owner was released after
+/// it). A new definition of the owner in the rest of the block keeps the
+/// site where it is: it releases the value the definition replaces.
 pub fn last_use_sites(
     body: &Body,
     cfg: &Cfg,
@@ -378,25 +402,67 @@ pub fn last_use_sites(
                 // the same statement, TYPES-20). A definition of the owner
                 // ends the search: it releases the old value itself.
                 let statements = &block.statements;
+                let defines_owner = |statement: &Statement| {
+                    definition(&statement.kind).is_some_and(|target| target.base == local)
+                };
                 let before_raise = statements[point.index..]
                     .iter()
-                    .take_while(|statement| {
-                        definition(&statement.kind).is_none_or(|target| target.base != local)
-                    })
+                    .take_while(|statement| !defines_owner(statement))
                     .find(|statement| statement.kind.can_fail())
                     .map(|statement| statement.position);
+                // No statement that may fail in the rest of the block: the
+                // release moves to the entry of the terminator when the block
+                // continues and a statement that may fail lies in a block it
+                // reaches, before a definition of the owner ends that path.
+                let at_terminator = before_raise.is_none()
+                    && !statements[point.index..].iter().any(defines_owner)
+                    && raises_ahead(body, point.block, local);
                 sites.push(Site {
                     leaf,
                     local,
-                    point,
+                    point: if at_terminator {
+                        Point {
+                            block: point.block,
+                            index: statements.len(),
+                        }
+                    } else {
+                        point
+                    },
                     position: position_at(body, previous),
                     before_raise,
+                    at_terminator,
                     condition,
                 });
             }
         }
     }
     sites
+}
+
+/// Whether a statement that may fail lies in a block reachable from `block`
+/// through its successors, before a path defines `owner`: the path that
+/// defines it ends there, since the definition replaces the value the site
+/// releases. The block of error handling is never a successor: an error edge
+/// is not a path of the ordinary flow.
+fn raises_ahead(body: &Body, block: BlockId, owner: LocalId) -> bool {
+    let mut seen = vec![false; body.blocks.len()];
+    let mut pending = body.successors(block);
+    'walk: while let Some(current) = pending.pop() {
+        if seen[current.0] {
+            continue;
+        }
+        seen[current.0] = true;
+        for statement in &body.blocks[current.0].statements {
+            if definition(&statement.kind).is_some_and(|target| target.base == owner) {
+                continue 'walk;
+            }
+            if statement.kind.can_fail() {
+                return true;
+            }
+        }
+        pending.extend(body.successors(current));
+    }
+    false
 }
 
 /// The result of the analysis of the cleanup.
@@ -564,6 +630,7 @@ pub fn analyze_cleanup(
             point: site.point,
             position: site.position,
             before_raise: site.before_raise,
+            at_terminator: site.at_terminator,
             mode,
         });
     }

@@ -397,6 +397,7 @@ fn site_analysis(mode: ReleaseMode) -> Analysis {
             position: Position::new(2, 10),
             mode,
             before_raise: None,
+            at_terminator: false,
         });
     analysis
 }
@@ -442,6 +443,114 @@ fn a_site_whose_point_the_ir_does_not_hold_is_an_error_of_the_compiler() {
     let plan = release_plan::plan(&function, &terminator).expect("the terminator entry");
     assert_eq!(plan.sites.len(), 1);
     assert_eq!(plan.sites[0].point, point("entry", 0));
+}
+
+/// A8 (C1 of the review VERIFY-64): a site the analysis places at the end of
+/// the block of its last use is refused by name when the Typed IR does not
+/// confirm that block: no instruction reads or allocates a value of the owner
+/// at or before the position, a later instruction of the block uses one, or
+/// the block ends the function. Nothing is lowered from a disagreement.
+#[test]
+fn a_site_at_the_end_of_its_block_that_the_ir_does_not_confirm_is_refused_by_name() {
+    let at_terminator = |position: Position| {
+        let mut analysis = site_analysis(ReleaseMode::Always);
+        analysis.last_use_releases[0].position = position;
+        analysis.last_use_releases[0].at_terminator = true;
+        analysis
+    };
+    let read = |pointer: &str, line: u32, column: u32| azro_ir::Instruction {
+        result: Some(ValueId::from("t")),
+        ty: Some(azro_ir::Type::Int),
+        op: azro_ir::Op::MemBlockRead {
+            pointer: ValueId::from(pointer),
+        },
+        loc: azro_ir::SourceLoc::new(line, column),
+    };
+    let value = "o.1";
+    let mut owner = owner("o");
+    owner.values = vec![ValueId::from(value)];
+    let function =
+        |instrs: Vec<azro_ir::Instruction>, term: azro_ir::Terminator| azro_ir::Function {
+            name: azro_ir::FnName::from("f"),
+            params: Vec::new(),
+            result: azro_ir::Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks: vec![azro_ir::Block {
+                label: Label::from("entry"),
+                params: Vec::new(),
+                instrs,
+                term,
+            }],
+        };
+    let ret = azro_ir::Terminator::Ret {
+        value: None,
+        loc: azro_ir::SourceLoc::new(3, 1),
+    };
+    let refuses = |function: &azro_ir::Function, cause: &'static str, what: &str| {
+        let explicit = publication(
+            "f",
+            at_terminator(Position::new(2, 20)),
+            vec![statement(point("entry", 0))],
+            vec![owner.clone()],
+        );
+        let error = release_plan::plan(function, &explicit).expect_err(what);
+        assert!(
+            matches!(
+                &error,
+                release_plan::PlanError::NoBlockEnd {
+                    cause: found,
+                    owner,
+                    position,
+                    ..
+                } if *found == cause && owner == "o" && position == "2:20"
+            ),
+            "{what}: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("released at the end of the block of its last use"),
+            "{error}"
+        );
+    };
+    // No instruction reads or allocates a value of the owner at or before
+    // the position: the read lies after it.
+    refuses(
+        &function(vec![read(value, 2, 25)], ret.clone()),
+        "the Typed IR holds no read, borrow or allocation of the owner there",
+        "a read after the site",
+    );
+    // A later instruction of the block reads the owner: it is not dead.
+    refuses(
+        &function(vec![read(value, 2, 12), read(value, 2, 25)], ret.clone()),
+        "a later instruction of that block reads or defines a value of the owner",
+        "a second read",
+    );
+    // The block ends the function: no statement that may fail follows it.
+    refuses(
+        &function(vec![read(value, 2, 12)], ret),
+        "that block ends the function instead of reaching the statement that may fail",
+        "a block that returns",
+    );
+    // The block continues after one read: the site is the entry of its
+    // terminator.
+    let continued = function(
+        vec![read(value, 2, 12)],
+        azro_ir::Terminator::Jump {
+            target: Label::from("next"),
+            args: Vec::new(),
+            loc: azro_ir::SourceLoc::new(2, 30),
+        },
+    );
+    let explicit = publication(
+        "f",
+        at_terminator(Position::new(2, 20)),
+        vec![statement(point("entry", 0))],
+        vec![owner],
+    );
+    let plan = release_plan::plan(&continued, &explicit).expect("the site is confirmed");
+    assert_eq!(plan.sites[0].point, point("entry", 1));
 }
 
 /// An analysis with one cleanup of the owner `p` on a `Return` exit.
@@ -792,6 +901,7 @@ fn an_owner_released_before_the_call_is_not_in_the_ladder() {
                 point: azro_ownership::Point::new(azro_ownership::BlockId(0), 5),
                 position: statement_at(explicit, 6),
                 before_raise: None,
+                at_terminator: false,
                 mode: ReleaseMode::Always,
             }],
         )
@@ -1442,4 +1552,123 @@ fn a_last_use_before_a_raising_operation_of_its_statement_is_released_before_it(
             "{name}: the release does not follow the read of the owner"
         );
     }
+}
+
+/// A8 (AZ-0145; C1 of the review VERIFY-64): a last use of the owner that
+/// precedes, in another block of the ownership body, an operation that may
+/// fail: a conditional expression or a short-circuit operand of the statement
+/// of the last use, with a division in an arm. The site is the entry of the
+/// terminator of the IR block of the last read, before its `br`. Before, the
+/// site of the whole statement stood after the join, and the error edge of
+/// the division leaked the block (`? hold(1)`: one allocation, no release).
+#[test]
+fn a_last_use_before_a_raising_operation_of_another_block_is_released_before_the_branch() {
+    let head = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    ";
+    for (name, lines, block, instructions) in [
+        (
+            "conditional",
+            "return *a + (4 // (c - 1) if c > 0 else 1)\n\n",
+            "entry",
+            5,
+        ),
+        (
+            "short_circuit",
+            "return *a + (1 if (c == 0 and 4 // c > 1) else 0)\n\n",
+            "entry",
+            5,
+        ),
+        (
+            "parenthesised",
+            "return *(a) + (4 // (c - 1) if c > 0 else 1)\n\n",
+            "entry",
+            5,
+        ),
+        (
+            "through_a_reference",
+            "let r = &a\n    return *r + (4 // (c - 1) if c > 0 else 1)\n\n",
+            "entry",
+            6,
+        ),
+        (
+            "borrow_alone",
+            "let r = &a\n    return 1 + (4 // c if c > 0 else 1)\n\n",
+            "entry",
+            6,
+        ),
+    ] {
+        let source = format!("{head}{lines}? hold(1)\n");
+        let plan = plan_of(&source, name, "hold");
+        assert_eq!(plan.sites.len(), 1, "{name}: {plan:?}");
+        assert_eq!(
+            at(&plan.sites, &point(block, instructions)),
+            vec![entry("a", ReleaseMode::Always)],
+            "{name}"
+        );
+        assert!(plan.flags.is_empty(), "{name}: {plan:?}");
+        assert!(plan.ladder.is_none(), "{name}: {plan:?}");
+        assert!(plan.exits.is_empty(), "{name}: {plan:?}");
+        assert_eq!(plan.release_count, 1, "{name}: {plan:?}");
+        // The site is the entry of the terminator of the block of the last
+        // read, and that terminator is the branch of the conditional.
+        let function = translated(&source, name)
+            .module
+            .functions
+            .into_iter()
+            .find(|f| f.name.as_str() == "hold")
+            .expect("`hold`");
+        let ir_block = function
+            .blocks
+            .iter()
+            .find(|candidate| candidate.label.as_str() == block)
+            .expect("the block of the site");
+        assert_eq!(instructions, ir_block.instrs.len(), "{name}");
+        assert!(
+            matches!(ir_block.term, azro_ir::Terminator::Br { .. }),
+            "{name}: {:?}",
+            ir_block.term
+        );
+        assert!(
+            ir_block.instrs.iter().any(|instruction| {
+                matches!(
+                    instruction.op,
+                    azro_ir::Op::MemBlockRead { .. } | azro_ir::Op::MemBlockBorrow { .. }
+                )
+            }),
+            "{name}: the block holds the last use of the owner"
+        );
+    }
+    // Both arms read the owner and the join divides: one site at the end of
+    // each arm, before its jump; before, the two resolved to one release
+    // after the division.
+    let plan = plan_of(
+        "fn hold(c: int, d: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+         return (*a if c else *a) + 4 // d\n\n? hold(1, 1)\n",
+        "two_arms",
+        "hold",
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b1", 1)),
+        vec![entry("a", ReleaseMode::Always)]
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b2", 1)),
+        vec![entry("a", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.sites.len(), 2);
+    assert!(plan.flags.is_empty() && plan.ladder.is_none(), "{plan:?}");
+    assert_eq!(plan.release_count, 2);
+    // The twin without an operation that may fail keeps its site after the
+    // join, before the `ret`.
+    let plan = plan_of(
+        "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+         return *a + (1 if c > 0 else 2)\n\n? hold(1)\n",
+        "no_raise",
+        "hold",
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b3", 1)),
+        vec![entry("a", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.sites.len(), 1);
+    assert_eq!(plan.release_count, 1);
 }

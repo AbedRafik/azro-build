@@ -216,8 +216,31 @@
 //! concatenation of two strings, which the lowering builds on the managed
 //! heap, and the four constructs of a list, the literal `[a, b, ...]`, the
 //! index `xs[i]`, the store `xs[i] = v` and the append `xs.append(v)`, each
-//! refused under the name of its form; the call path of an explicit program
+//! //! refused under the name of its form; the call path of an explicit program
 //! does no work of the collector (the decision (226) of the Director).
+//!
+//! # The import of a module (AZ-0121, slice 1)
+//!
+//! An import statement at the top level of the file is a binding of the
+//! translation, never an instruction: nothing of it reaches the Typed IR.
+//! The four forms of a module the native path knows bind a name for the
+//! whole file, as every function of the file is a callee for the whole file:
+//! `import math` and `import math as m` bind the name of the module, or its
+//! alias, to the module; `from math import sqrt` and
+//! `from math import sqrt as root` bind the imported name, or its alias, to
+//! the function. A call of a bound name is decided by the function it names:
+//! `math.sqrt(x)`, `m.sqrt(x)`, `sqrt(x)` and `root(x)` are `i2f` then
+//! `fsqrt` on an `int` `x`, and `fsqrt` on a `float`; `math.pi()`, `m.pi()`
+//! and `pi()` are the `const.float` of the constant. A parameter or a local
+//! that carries a bound name hides the import, and a function of the file
+//! that carries the name of an imported function is the callee. A bound
+//! name as a value, a name the module does not hold, another number of
+//! arguments and an operand of another type are refused by name. An import
+//! of a module the native path does not know, or of a name the module does
+//! not hold, is refused by name with the list of what is known. An import
+//! inside a function, or inside a block of the top level, stays refused. The
+//! verification binds nothing: an import statement of the module body is
+//! read as a statement without an effect.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -348,6 +371,58 @@ const FLOAT_CONVERSION: &str = "float";
 /// translation knows is the service R24; of any other value it stays a call
 /// of a built-in function, which no service answers.
 const LEN: &str = "len";
+
+/// The modules the native path knows and the names an import of them binds
+/// (AZ-0121, slice 1): `math` holds `pi` and `sqrt`. A module outside this
+/// table is refused by name, with the table.
+const KNOWN_MODULES: &[(&str, &[&str])] = &[("math", &["pi", "sqrt"])];
+
+/// The two names of `math` the native path lowers: `sqrt` and `pi`.
+const SQRT: &str = "sqrt";
+const PI: &str = "pi";
+
+/// What an import statement of the top level of a file binds a name to
+/// (AZ-0121): a binding of the translation, never an instruction of the
+/// Typed IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Imported {
+    /// `import math` or `import math as m`: the name is bound to the module.
+    Module(&'static str),
+    /// `from math import sqrt` or `from math import sqrt as root`: the name
+    /// is bound to the function `name` of the module `module`.
+    Function {
+        module: &'static str,
+        name: &'static str,
+    },
+}
+
+/// The names the import statements of the top level of a file bind, by name:
+/// the table the native entry hands to every function of the file and to its
+/// module body. A name bound twice keeps its last binding.
+pub type Imports = BTreeMap<String, Imported>;
+
+/// The names an import of the module `module` binds.
+fn names_of(module: &str) -> &'static [&'static str] {
+    match KNOWN_MODULES.iter().find(|(known, _)| *known == module) {
+        Some((_, names)) => names,
+        None => &[],
+    }
+}
+
+/// `` `a`, `b` and `c` ``: the names a refusal lists.
+fn quoted_list(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
+}
+
+/// `is` for one name, `are` for more: the verb of the list of a refusal.
+fn verb_of(count: usize) -> &'static str {
+    if count == 1 { "is" } else { "are" }
+}
 
 /// The power of an `int` base by a constant exponent of at least 0, as the
 /// interpreter computes it (`wrapping_pow_i64`): by squaring, every product
@@ -651,6 +726,7 @@ pub fn translate_function(
         false,
         &HashSet::new(),
         &HashMap::new(),
+        &Imports::new(),
         None,
     )
     .map_err(|refusal| match refusal {
@@ -717,6 +793,7 @@ pub fn translate_entry_with(
         explicit,
         &HashSet::new(),
         &HashMap::new(),
+        &Imports::new(),
         None,
     )
 }
@@ -726,6 +803,9 @@ pub fn translate_entry_with(
 /// Director): the result of a call of one of them is a value the translation
 /// knows to be a dict, as a parameter annotated `dict` is, without a new
 /// shape in the type model.
+///
+/// `imports` is the table of the names the import statements of the top
+/// level of the file bind (AZ-0121): the native entry alone builds it.
 #[allow(clippy::too_many_arguments)]
 pub fn translate_entry_annotated(
     def: &FnDef,
@@ -738,6 +818,7 @@ pub fn translate_entry_annotated(
     explicit: bool,
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
+    imports: &Imports,
     module_bindings: &HashMap<String, Type>,
 ) -> Result<Translated, Refusal> {
     translate_in(
@@ -751,6 +832,7 @@ pub fn translate_entry_annotated(
         explicit,
         dict_callees,
         dict_params,
+        imports,
         Some(module_bindings),
     )
 }
@@ -767,6 +849,7 @@ fn translate_in(
     explicit: bool,
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
+    imports: &Imports,
     module_bindings: Option<&HashMap<String, Type>>,
 ) -> Result<Translated, Refusal> {
     if explicit && results.is_none() {
@@ -798,6 +881,7 @@ fn translate_in(
         explicit,
         dict_callees,
         dict_params,
+        imports,
         module_bindings,
     );
     builder
@@ -986,6 +1070,54 @@ fn explicit_statement(stmt: &Stmt) -> &'static str {
     }
 }
 
+/// What the import statement `stmt` binds: the name and what it names. The
+/// path of the module is one name (`math`); a path of several names
+/// (`a.b`) is a module the native path does not know. `Err` is the construct
+/// of the refusal of the statement, with the list of what is known.
+pub fn imported(stmt: &Stmt) -> Result<(String, Imported), String> {
+    let (path, name, alias) = match &stmt.node {
+        StmtKind::Import { path, alias } => (path, None, alias),
+        StmtKind::FromImport { path, name, alias } => (path, Some(name), alias),
+        _ => unreachable!("an import statement"),
+    };
+    let written = path.join(".");
+    let (module, names): (&'static str, &'static [&'static str]) = KNOWN_MODULES
+        .iter()
+        .find(|(known, _)| *known == written)
+        .copied()
+        .ok_or_else(|| {
+            let known: Vec<&str> = KNOWN_MODULES.iter().map(|(known, _)| *known).collect();
+            format!(
+                "an import: the module `{written}` is not known to the native path; {} {}",
+                quoted_list(&known),
+                verb_of(known.len())
+            )
+        })?;
+    let Some(name) = name else {
+        let bound = alias.clone().unwrap_or_else(|| module.to_owned());
+        return Ok((bound, Imported::Module(module)));
+    };
+    let function = names
+        .iter()
+        .copied()
+        .find(|known| *known == name.as_str())
+        .ok_or_else(|| {
+            format!(
+                "an import: `{name}` is not a name of the module `{module}`; {} {}",
+                quoted_list(names),
+                verb_of(names.len())
+            )
+        })?;
+    let bound = alias.clone().unwrap_or_else(|| name.clone());
+    Ok((
+        bound,
+        Imported::Function {
+            module,
+            name: function,
+        },
+    ))
+}
+
 /// Names the construct of a statement outside the fragment.
 pub fn describe_stmt(stmt: &Stmt) -> String {
     match &stmt.node {
@@ -1049,8 +1181,20 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
             ),
             _ => Some(describe_stmt(stmt)),
         },
-        StmtKind::Import { .. } | StmtKind::FromImport { .. } | StmtKind::Export { .. } => {
-            Some("an import or an export".to_owned())
+        // An import of a module the native path knows binds its name for the
+        // file (AZ-0121): the pre-scan of the file records the binding and
+        // never asks here. Inside a block of the top level the statement is
+        // refused, named as one of the top level since the gate asks here
+        // for it; an import the native path refuses keeps the name of its
+        // refusal.
+        StmtKind::Import { .. } | StmtKind::FromImport { .. } => Some(match imported(stmt) {
+            Ok(_) => "an import inside a block of the top level: an import binds at the top \
+                      level of the file alone"
+                .to_owned(),
+            Err(construct) => construct,
+        }),
+        StmtKind::Export { .. } => {
+            Some("an export: the native path compiles one file alone".to_owned())
         }
         StmtKind::ClassDef(_) => Some("a class definition".to_owned()),
         // An owner at the top level of the file: outside a `mem explicit`
@@ -1493,7 +1637,7 @@ fn value_type(op: &Op) -> Type {
         Op::ConstStr(_) => Type::Str,
         Op::ConstNone => Type::None,
         Op::Unary { op, .. } => match op {
-            IrUnaryOp::I2F | IrUnaryOp::FNeg => Type::Float,
+            IrUnaryOp::I2F | IrUnaryOp::FNeg | IrUnaryOp::FSqrt => Type::Float,
             _ => Type::Int,
         },
         Op::Binary { op, .. } => match op {
@@ -1608,6 +1752,10 @@ struct Builder<'a> {
     /// The parameters of the file annotated `dict`, by function and by
     /// position (AZ-0099, TYPES-19; P11 of VERIFY-52).
     dict_params: HashMap<String, Vec<bool>>,
+    /// The names the import statements of the top level of the file bind
+    /// (AZ-0121): empty for the verification and for a function translated
+    /// alone.
+    imports: &'a Imports,
     /// The `while` loops being translated, innermost last.
     loops: Vec<Loop>,
     /// Whether a `return` gave a value whose type is open.
@@ -1669,6 +1817,7 @@ impl<'a> Builder<'a> {
         explicit: bool,
         dict_callees: &HashSet<String>,
         dict_params: &HashMap<String, Vec<bool>>,
+        imports: &'a Imports,
         module_bindings: Option<&'a HashMap<String, Type>>,
     ) -> Self {
         let mut env = HashMap::new();
@@ -1719,6 +1868,7 @@ impl<'a> Builder<'a> {
             dicts,
             dict_callees: dict_callees.clone(),
             dict_params: dict_params.clone(),
+            imports,
             loops: Vec::new(),
             returned_unknown: false,
             constants: HashMap::new(),
@@ -2563,6 +2713,26 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Why `name` is no value of the function: neither a parameter nor a
+    /// local, or a name an import bound (AZ-0121), which the native path
+    /// calls and never gives a value to.
+    fn unbound(&self, name: &str) -> String {
+        match self.imports.get(name) {
+            Some(Imported::Module(module)) => format!(
+                "`{name}`, which an import binds to the module `{module}`: the native path calls \
+                 its functions (`{name}.{SQRT}(x)`) and gives no value to a module"
+            ),
+            Some(Imported::Function {
+                module,
+                name: function,
+            }) => format!(
+                "`{name}`, which an import binds to `{function}` of the module `{module}`: the \
+                 native path calls it (`{name}(x)`) and gives no value to a function"
+            ),
+            None => format!("`{name}`, which is neither a parameter nor a local of the function"),
+        }
+    }
+
     fn name(&mut self, name: &str, span: Span, script: &mut Script) -> Result<ValueId, Outside> {
         let value = match self.env.get(name).cloned() {
             Some(value) => value,
@@ -2570,14 +2740,7 @@ impl<'a> Builder<'a> {
             // box of its module-level slot, unboxed to a scalar kind.
             None => match self.module_binding(name) {
                 Some(ty) => return Ok(self.module_load(name, ty, span)),
-                None => {
-                    return Err(Outside::new(
-                        &format!(
-                            "`{name}`, which is neither a parameter nor a local of the function"
-                        ),
-                        span,
-                    ));
-                }
+                None => return Err(Outside::new(&self.unbound(name), span)),
             },
         };
         script.read(name, self.lines.position(span.start));
@@ -4621,6 +4784,15 @@ impl<'a> Builder<'a> {
             if self.executable() && field == "append" && kwargs.is_empty() && args.len() == 1 {
                 return self.list_append(object, &args[0], expr.span, script);
             }
+            // `math.sqrt(x)`, `m.pi()` (AZ-0121): the attribute of a name an
+            // import bound to a module, unless a parameter or a local of the
+            // function carries the name.
+            if let ExprKind::Name(object) = &object.node
+                && !self.env.contains_key(object)
+                && let Some(Imported::Module(module)) = self.imports.get(object.as_str())
+            {
+                return self.module_call(module, field, args, kwargs.is_empty(), expr.span, script);
+            }
             return Err(Outside::new("a call whose callee is not a name", expr.span));
         }
         let ExprKind::Name(name) = &callee.node else {
@@ -4634,6 +4806,16 @@ impl<'a> Builder<'a> {
                 &format!("a call of `{name}`, which is a local of the function"),
                 expr.span,
             ));
+        }
+        // `sqrt(x)`, `root(x)`: a name an import bound to a function of a
+        // module (AZ-0121), when no function of the file carries the name.
+        if !self.is_function_of_file(name)
+            && let Some(Imported::Function {
+                module,
+                name: function,
+            }) = self.imports.get(name.as_str())
+        {
+            return self.module_call(module, function, args, kwargs.is_empty(), expr.span, script);
         }
         if let Some(args) = self.print_call(expr) {
             // The value of `print(...)` is the null value (PRN-1), which the
@@ -4811,6 +4993,95 @@ impl<'a> Builder<'a> {
             self.dicts.insert(value.clone());
         }
         Ok(value)
+    }
+
+    /// A call of the function `function` of the module `module` through a
+    /// name an import bound (AZ-0121): `math.sqrt(x)`, `m.sqrt(x)`, `sqrt(x)`
+    /// and `root(x)` are `fsqrt` on the `float` of `x`, an `int` converted
+    /// with `i2f` as the compiled `+` converts an operand; `math.pi()`,
+    /// `m.pi()` and `pi()` are the `const.float` of the constant. Another
+    /// name of the module, another number of arguments, a keyword argument
+    /// and an operand of another type are refused by name, so that nothing
+    /// is lowered wrongly.
+    fn module_call(
+        &mut self,
+        module: &'static str,
+        function: &str,
+        args: &[Expr],
+        no_keyword: bool,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if !no_keyword {
+            return Err(Outside::new("a call with keyword arguments", span));
+        }
+        match function {
+            SQRT => {
+                let [arg] = args else {
+                    return Err(Outside::new(
+                        &format!(
+                            "a call of `{module}.{SQRT}` with {} argument{}, where the square root \
+                             takes one",
+                            args.len(),
+                            if args.len() == 1 { "" } else { "s" }
+                        ),
+                        span,
+                    ));
+                };
+                let value = self.expr(arg, script)?;
+                let float = match self.type_of(&value) {
+                    Type::Float => value,
+                    Type::Int => self.compute(
+                        "t",
+                        Op::Unary {
+                            op: IrUnaryOp::I2F,
+                            operand: value,
+                        },
+                        span,
+                    ),
+                    ty => {
+                        return Err(Outside::new(
+                            &format!(
+                                "`{module}.{SQRT}` of {}, where it takes an `int` or a `float`",
+                                describe_type(&ty)
+                            ),
+                            arg.span,
+                        ));
+                    }
+                };
+                Ok(self.compute_typed(
+                    "t",
+                    Op::Unary {
+                        op: IrUnaryOp::FSqrt,
+                        operand: float,
+                    },
+                    Type::Float,
+                    span,
+                ))
+            }
+            PI => {
+                if !args.is_empty() {
+                    return Err(Outside::new(
+                        &format!(
+                            "a call of `{module}.{PI}` with {} argument{}, where it takes none",
+                            args.len(),
+                            if args.len() == 1 { "" } else { "s" }
+                        ),
+                        span,
+                    ));
+                }
+                Ok(self.compute("k", Op::ConstFloat(std::f64::consts::PI), span))
+            }
+            other => Err(Outside::new(
+                &format!(
+                    "a call of `{other}` of the module `{module}`: `{other}` is not a name of the \
+                     module; {} {}",
+                    quoted_list(names_of(module)),
+                    verb_of(names_of(module).len())
+                ),
+                span,
+            )),
+        }
     }
 
     /// The arguments of `expr` when it is a call of the built-in `print`
@@ -5023,6 +5294,22 @@ impl<'a> Builder<'a> {
             // `d["name"]` through `dict.get`; on anything else the field
             // access stays outside the subset.
             ExprKind::Attr { object, field } if self.executable() => {
+                // `math.sqrt` or `math.pi` as a value (AZ-0121): the native
+                // path calls the names of a module and binds no value to
+                // them.
+                if let ExprKind::Name(object) = &object.node
+                    && !self.env.contains_key(object)
+                    && let Some(Imported::Module(module)) = self.imports.get(object.as_str())
+                {
+                    return Err(Outside::new(
+                        &format!(
+                            "`{object}.{field}`, an attribute of the module `{module}`: the native \
+                             path calls its names (`{object}.{SQRT}(x)`, `{object}.{PI}()`) and \
+                             gives no value to a module or to its functions"
+                        ),
+                        span,
+                    ));
+                }
                 self.dict_attribute(object, field, span, script)
             }
             ExprKind::Slice {

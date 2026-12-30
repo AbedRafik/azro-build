@@ -24,7 +24,7 @@
 //!
 //! | Table of the analysis | Point of the IR | Where the lowering emits it |
 //! |---|---|---|
-//! | a last-use site ([`LastUseRelease`]) | `after` of the statement after which the release runs | before the instruction of that index, or before the terminator |
+//! | a last-use site ([`LastUseRelease`]) | `after` of the statement after which the release runs; before a statement that may fail of the same block (A8, `before_raise`), before its instruction; at the end of the block of the last use (A8, `at_terminator`), the entry of its terminator | before the instruction of that index, or before the terminator |
 //! | an assignment release ([`ImplicitRelease`]) | `at` of the assignment | before its first instruction |
 //! | the cleanup of a `Return` exit ([`Cleanup`]) | `after` of the `return`, or the end of the function | before the return, at the terminator of that block |
 //! | the ladder, the cleanup of the exit `ErrorBlock` ([`Cleanup`]) | the entry of the `err` block, whatever the position of the table | first in that block, before its `ret_err` |
@@ -273,6 +273,18 @@ pub enum PlanError {
         position: String,
         owner: String,
     },
+    /// A site the analysis places at the end of the block of its last use
+    /// (A8; C1 of the review VERIFY-64) that the Typed IR does not confirm:
+    /// no instruction reads or allocates a value of the owner at or before
+    /// the position of that use, a later instruction of the block reads or
+    /// defines one, or the block ends the function. The translation and the
+    /// ownership analysis disagree.
+    NoBlockEnd {
+        function: String,
+        position: String,
+        owner: String,
+        cause: &'static str,
+    },
 }
 
 impl std::fmt::Display for PlanError {
@@ -318,6 +330,16 @@ impl std::fmt::Display for PlanError {
                 f,
                 "{function}: the owner `{owner}` is released before the operation that may fail at \
                  {position}, where the Typed IR holds no such operation after its last read"
+            ),
+            Self::NoBlockEnd {
+                function,
+                position,
+                owner,
+                cause,
+            } => write!(
+                f,
+                "{function}: the owner `{owner}` is released at the end of the block of its last use at \
+                 {position}, where {cause}: the translation and the ownership analysis disagree"
             ),
         }
     }
@@ -420,23 +442,35 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
     // The last-use sites, grouped per point of the IR.
     let mut sites: BTreeMap<IrPoint, Vec<ReleaseEntry>> = BTreeMap::new();
     for site in &explicit.analysis.last_use_releases {
+        let owner = owner_of_place(&site.place).ok_or_else(|| not_an_owner(&site.place))?;
         let point = match site.before_raise {
             // A8: the release runs before the operation that may fail whose
             // entry is the point of the site, never after it.
-            Some(raise) => {
-                let owner = owner_of_place(&site.place).ok_or_else(|| not_an_owner(&site.place))?;
-                before_raise_of(
-                    function,
-                    explicit,
-                    &raise,
-                    owner,
-                    result
-                        .owners
-                        .iter()
-                        .find(|candidate| candidate.name == owner)
-                        .expect("an owner of the plan"),
-                )?
-            }
+            Some(raise) => before_raise_of(
+                function,
+                explicit,
+                &raise,
+                owner,
+                result
+                    .owners
+                    .iter()
+                    .find(|candidate| candidate.name == owner)
+                    .expect("an owner of the plan"),
+            )?,
+            // A8: a statement that may fail in a block the block of the site
+            // reaches: the release runs at the entry of the terminator of
+            // the IR block that holds the last read of the owner.
+            None if site.at_terminator => terminator_after_use(
+                function,
+                explicit,
+                &site.position,
+                owner,
+                result
+                    .owners
+                    .iter()
+                    .find(|candidate| candidate.name == owner)
+                    .expect("an owner of the plan"),
+            )?,
             None => after_of(function, explicit, &site.position)?,
         };
         let entry = entry_of(&site.place, site.mode, &site.position)?;
@@ -614,6 +648,99 @@ fn before_raise_of(
         position: position.to_string(),
         owner: owner.to_owned(),
     })
+}
+
+/// The entry of the terminator of the IR block that holds the last use of
+/// `owner` at or before `position` (A8; C1 of the review VERIFY-64): the
+/// analysis moves the release of a site to the end of its block when a
+/// statement that may fail lies in a block the block reaches. The block of
+/// the site is the one that holds the instruction of that last use: the
+/// last instruction of the function, by its position, that reads a value of
+/// the owner (`mem.block.read`, through the owner or through a reference
+/// its `mem.block.borrow` binds), borrows one, releases one or allocates
+/// one, at or before `position`. That position is the one of the statement
+/// of the last use in the ownership body, which the translation gives to a
+/// part of the expression whose instruction the Typed IR places at or
+/// before it. The rest of the block neither defines a new value of the
+/// owner nor reads one, since the owner is dead from the site, and the
+/// block continues: a disagreement of the IR is an error of the compiler.
+fn terminator_after_use(
+    function: &Function,
+    explicit: &ExplicitFunction,
+    position: &Position,
+    owner: &str,
+    plan_owner: &PlanOwner,
+) -> Result<IrPoint, PlanError> {
+    use azro_ir::Op;
+    let values = &plan_owner.values;
+    let references: HashSet<&ValueId> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter_map(|instruction| match &instruction.op {
+            Op::MemBlockBorrow { owner } if values.contains(owner) => instruction.result.as_ref(),
+            _ => None,
+        })
+        .collect();
+    let uses = |instruction: &azro_ir::Instruction| match &instruction.op {
+        Op::MemBlockRead { pointer } => values.contains(pointer) || references.contains(pointer),
+        Op::MemBlockBorrow { owner } | Op::MemBlockRelease { owner } => values.contains(owner),
+        Op::MemBlockAlloc { .. } => instruction
+            .result
+            .as_ref()
+            .is_some_and(|value| values.contains(value)),
+        _ => false,
+    };
+    let disagreement = |cause: &'static str| PlanError::NoBlockEnd {
+        function: explicit.name.clone(),
+        position: position.to_string(),
+        owner: owner.to_owned(),
+        cause,
+    };
+    let at = (
+        u32::try_from(position.line).unwrap_or(u32::MAX),
+        u32::try_from(position.column).unwrap_or(u32::MAX),
+    );
+    let (block, index) = function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instrs
+                .iter()
+                .enumerate()
+                .map(move |(index, instruction)| (block, index, instruction))
+        })
+        .filter(|(_, _, instruction)| {
+            uses(instruction) && (instruction.loc.line, instruction.loc.column) <= at
+        })
+        .max_by_key(|(_, _, instruction)| (instruction.loc.line, instruction.loc.column))
+        .map(|(block, index, _)| (block, index))
+        .ok_or_else(|| {
+            disagreement("the Typed IR holds no read, borrow or allocation of the owner there")
+        })?;
+    if block.instrs[index + 1..].iter().any(uses) {
+        return Err(disagreement(
+            "a later instruction of that block reads or defines a value of the owner",
+        ));
+    }
+    if !matches!(
+        block.term,
+        azro_ir::Terminator::Br { .. } | azro_ir::Terminator::Jump { .. }
+    ) {
+        return Err(disagreement(
+            "that block ends the function instead of reaching the statement that may fail",
+        ));
+    }
+    check(
+        function,
+        explicit,
+        position,
+        IrPoint {
+            block: block.label.to_string(),
+            index: block.instrs.len(),
+        },
+    )
 }
 
 /// The statement that holds `position`: the smallest one whose span contains

@@ -1,0 +1,364 @@
+//! The import of a module at the top level of a file (AZ-0121, slice 1): the
+//! four forms of a module the native path knows bind a name and reach no
+//! instruction of the Typed IR; a call of a bound name is `fsqrt` on the
+//! `float` of its argument, or the constant of `pi`; an unknown module, an
+//! unknown name, a bound name as a value, a local that hides the import and
+//! an import inside a function are refused by name, before LLVM.
+
+use azro_ir::verify::verify_module;
+use azro_ir::{Function, Module, Op};
+use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
+
+fn translated(source: &str) -> Result<Module, Vec<TranslationDiagnostic>> {
+    translate_module(
+        &azro_parser::parse(source).expect("the source parses"),
+        "program",
+        source,
+    )
+}
+
+/// The function `name` of `module`.
+fn function<'a>(module: &'a Module, name: &str) -> &'a Function {
+    module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == name)
+        .unwrap_or_else(|| panic!("no function `{name}`"))
+}
+
+/// One line per instruction of `function`, in the order of its blocks: its
+/// operation without the names of its values.
+fn shape(function: &Function) -> Vec<String> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .map(|instruction| match &instruction.op {
+            Op::ConstInt(n) => format!("const.int {n}"),
+            Op::ConstFloat(x) => format!("const.float {x}"),
+            Op::Unary { op, .. } => format!("unary {op}"),
+            Op::Binary { op, .. } => format!("binary {op}"),
+            Op::Box { .. } => "box".to_owned(),
+            Op::Print { .. } => "print".to_owned(),
+            Op::Call { callee, .. } => format!("call {callee}"),
+            other => panic!("an instruction outside the shapes of these tests: {other:?}"),
+        })
+        .collect()
+}
+
+/// The first diagnostic of the refusal of `source`: the construct the file
+/// is refused for. A refused function or import adds a diagnostic at each
+/// use of its name, which the tests that count read with [`refusal_alone`].
+fn refusal(source: &str) -> TranslationDiagnostic {
+    let mut diagnostics = translated(source).expect_err("the native entry refuses the file");
+    assert!(!diagnostics.is_empty(), "{source:?}");
+    diagnostics.remove(0)
+}
+
+/// The one diagnostic of the refusal of `source`.
+fn refusal_alone(source: &str) -> TranslationDiagnostic {
+    let diagnostics = translated(source).expect_err("the native entry refuses the file");
+    assert_eq!(diagnostics.len(), 1, "{source:?}: {diagnostics:?}");
+    diagnostics.into_iter().next().expect("one diagnostic")
+}
+
+const SQRT_OF_AN_INT: [&str; 5] = ["const.int 16", "unary i2f", "unary fsqrt", "box", "print"];
+
+/// The four forms bind their names for the module body: `math.sqrt(16)`
+/// under the name of the module, `m.pi()` under its alias, `sqrt(25)` under
+/// the imported name and `root(9)` under its alias. The import statements
+/// are bindings of the translation: the module body holds the instructions
+/// of the four prints alone, and no other function exists.
+#[test]
+fn the_four_import_forms_bind_their_names_and_reach_no_instruction() {
+    for (source, expected) in [
+        ("import math\n? math.sqrt(16)\n", SQRT_OF_AN_INT.to_vec()),
+        (
+            "import math as m\n? m.pi() > 3\n",
+            vec![
+                "const.float 3.141592653589793",
+                "const.int 3",
+                "unary i2f",
+                "binary fgt",
+                "box",
+                "print",
+            ],
+        ),
+        (
+            "from math import sqrt\n? sqrt(25)\n",
+            vec!["const.int 25", "unary i2f", "unary fsqrt", "box", "print"],
+        ),
+        (
+            "from math import sqrt as root\n? root(9)\n",
+            vec!["const.int 9", "unary i2f", "unary fsqrt", "box", "print"],
+        ),
+    ] {
+        let module = translated(source).unwrap_or_else(|diagnostics| {
+            panic!("{source:?}: refused: {diagnostics:?}");
+        });
+        verify_module(&module).unwrap_or_else(|report| panic!("{source:?}: {report}"));
+        assert_eq!(
+            module.functions.len(),
+            1,
+            "{source:?}: the module body alone"
+        );
+        assert_eq!(shape(function(&module, "module")), expected, "{source:?}");
+    }
+}
+
+/// The corpus case `syntax_import.az`: its four prints, and nothing else.
+#[test]
+fn the_corpus_case_translates_to_its_four_prints() {
+    let source = "import math\n? math.sqrt(16)\nimport math as m\n? m.pi() > 3\nfrom math import \
+                  sqrt\n? sqrt(25)\nfrom math import sqrt as root\n? root(9)\n";
+    let module = translated(source).expect("the native entry admits the case");
+    verify_module(&module).expect("the verifier admits the case");
+    assert_eq!(
+        shape(function(&module, "module")),
+        vec![
+            "const.int 16",
+            "unary i2f",
+            "unary fsqrt",
+            "box",
+            "print",
+            "const.float 3.141592653589793",
+            "const.int 3",
+            "unary i2f",
+            "binary fgt",
+            "box",
+            "print",
+            "const.int 25",
+            "unary i2f",
+            "unary fsqrt",
+            "box",
+            "print",
+            "const.int 9",
+            "unary i2f",
+            "unary fsqrt",
+            "box",
+            "print",
+        ]
+    );
+}
+
+/// A `float` argument takes no conversion; an `int` parameter takes `i2f`
+/// inside the function that calls the name.
+#[test]
+fn the_square_root_of_a_float_takes_no_conversion_and_one_of_a_parameter_is_taken_inside_a_function()
+ {
+    let module = translated("import math\n? math.sqrt(2.5)\n").expect("admitted");
+    assert_eq!(
+        shape(function(&module, "module")),
+        vec!["const.float 2.5", "unary fsqrt", "box", "print"]
+    );
+    let module =
+        translated("import math\nfn root(x)\n    math.sqrt(x)\n? root(16)\n").expect("admitted");
+    verify_module(&module).expect("the verifier admits the module");
+    assert_eq!(
+        shape(function(&module, "root")),
+        vec!["unary i2f", "unary fsqrt"]
+    );
+    assert_eq!(
+        shape(function(&module, "module")),
+        vec!["const.int 16", "call @root", "box", "print"]
+    );
+}
+
+/// The names bind for the whole file, as every function of the file is a
+/// callee for the whole file, and a name bound twice keeps its last binding.
+#[test]
+fn the_names_bind_for_the_whole_file_and_the_last_binding_of_a_name_wins() {
+    let module = translated("fn root(x)\n    math.sqrt(x)\nimport math\n? root(9)\n")
+        .expect("a function defined before the import uses it");
+    assert_eq!(
+        shape(function(&module, "root")),
+        vec!["unary i2f", "unary fsqrt"]
+    );
+    let module = translated("import math as m\nfrom math import sqrt as m\n? m(4)\n")
+        .expect("the last binding wins");
+    assert_eq!(
+        shape(function(&module, "module")),
+        vec!["const.int 4", "unary i2f", "unary fsqrt", "box", "print",]
+    );
+}
+
+/// A function of the file that carries the name of an imported function is
+/// the callee, as it is for the built-in `len` and `float`.
+#[test]
+fn a_function_of_the_file_that_carries_an_imported_name_is_the_callee() {
+    let module =
+        translated("from math import sqrt\nfn sqrt(x)\n    x * 2\n? sqrt(4)\n").expect("admitted");
+    assert_eq!(
+        shape(function(&module, "sqrt")),
+        vec!["const.int 2", "binary imul"]
+    );
+    assert_eq!(
+        shape(function(&module, "module")),
+        vec!["const.int 4", "call @sqrt", "box", "print"]
+    );
+}
+
+/// An import of a module the native path does not know is refused by name
+/// where it stands, with the list of what is known.
+#[test]
+fn an_import_of_a_module_the_native_path_does_not_know_is_refused_by_name() {
+    for (source, module) in [
+        ("import json\n", "json"),
+        ("import list\n? list.sum([1])\n", "list"),
+        ("import a.b\n", "a.b"),
+        ("from json import pi\n", "json"),
+    ] {
+        let diagnostic = refusal(source);
+        assert_eq!(diagnostic.function, "module", "{source:?}");
+        assert_eq!((diagnostic.line, diagnostic.column), (1, 1), "{source:?}");
+        assert_eq!(
+            diagnostic.message,
+            format!("an import: the module `{module}` is not known to the native path; `math` is"),
+            "{source:?}"
+        );
+    }
+    let diagnostic = refusal("? 1\nimport math\nimport math\nimport json\n");
+    assert_eq!((diagnostic.line, diagnostic.column), (4, 1));
+}
+
+/// An import of a name the module does not hold is refused by name, with
+/// the names it holds.
+#[test]
+fn an_import_of_a_name_the_module_does_not_hold_is_refused_by_name() {
+    let diagnostic = refusal_alone("from math import floor\n");
+    assert_eq!(diagnostic.function, "module");
+    assert_eq!((diagnostic.line, diagnostic.column), (1, 1));
+    assert_eq!(
+        diagnostic.message,
+        "an import: `floor` is not a name of the module `math`; `pi` and `sqrt` are"
+    );
+}
+
+/// An import inside a function stays refused, by name, at the import.
+#[test]
+fn an_import_inside_a_function_is_still_refused_by_name() {
+    let diagnostic = refusal_alone("import math\nfn f(x)\n    import math\n    x\n");
+    assert_eq!(diagnostic.function, "f");
+    assert_eq!((diagnostic.line, diagnostic.column), (3, 5));
+    assert_eq!(
+        diagnostic.message,
+        "an import or an export inside a function"
+    );
+}
+
+/// An import inside a block of the top level is refused: an import binds at
+/// the top level of the file alone.
+#[test]
+fn an_import_inside_a_block_of_the_top_level_is_refused_by_name() {
+    let diagnostic = refusal_alone("let c = 1\nif c != 0\n    import math\n");
+    assert_eq!(diagnostic.function, "module");
+    assert_eq!((diagnostic.line, diagnostic.column), (3, 5));
+    assert!(
+        diagnostic.message.contains("import"),
+        "{}",
+        diagnostic.message
+    );
+}
+
+/// A name of the module outside `sqrt` and `pi` is refused by name, never
+/// lowered wrongly.
+#[test]
+fn a_name_of_the_module_outside_the_two_is_refused_by_name() {
+    let diagnostic = refusal_alone("import math\n? math.floor(1.5)\n");
+    assert_eq!((diagnostic.line, diagnostic.column), (2, 3));
+    assert_eq!(
+        diagnostic.message,
+        "a call of `floor` of the module `math`: `floor` is not a name of the module; `pi` and \
+         `sqrt` are"
+    );
+}
+
+/// Another number of arguments, a keyword argument and an operand of another
+/// type are refused by name.
+#[test]
+fn another_number_of_arguments_or_another_type_is_refused_by_name() {
+    for (source, message, position) in [
+        (
+            "import math\n? math.sqrt()\n",
+            "a call of `math.sqrt` with 0 arguments, where the square root takes one",
+            (2, 3),
+        ),
+        (
+            "import math\n? math.sqrt(1, 2)\n",
+            "a call of `math.sqrt` with 2 arguments, where the square root takes one",
+            (2, 3),
+        ),
+        (
+            "import math as m\n? m.pi(1)\n",
+            "a call of `math.pi` with 1 argument, where it takes none",
+            (2, 3),
+        ),
+        (
+            "import math\n? math.sqrt(\"a\")\n",
+            "`math.sqrt` of a `str`, where it takes an `int` or a `float`",
+            (2, 13),
+        ),
+        (
+            "from math import sqrt\n? sqrt(x = 4)\n",
+            "a call with keyword arguments",
+            (2, 3),
+        ),
+    ] {
+        let diagnostic = refusal_alone(source);
+        assert_eq!((diagnostic.line, diagnostic.column), position, "{source:?}");
+        assert_eq!(diagnostic.message, message, "{source:?}");
+    }
+}
+
+/// A bound name as a value is refused by name: the native path calls the
+/// names of a module and binds no value to them.
+#[test]
+fn a_bound_name_as_a_value_is_refused_by_name() {
+    for (source, message) in [
+        (
+            "import math\n? math\n",
+            "`math`, which an import binds to the module `math`: the native path calls its \
+             functions (`math.sqrt(x)`) and gives no value to a module",
+        ),
+        (
+            "import math\n? math.sqrt\n",
+            "`math.sqrt`, an attribute of the module `math`: the native path calls its names \
+             (`math.sqrt(x)`, `math.pi()`) and gives no value to a module or to its functions",
+        ),
+        (
+            "from math import sqrt\n? sqrt\n",
+            "`sqrt`, which an import binds to `sqrt` of the module `math`: the native path calls \
+             it (`sqrt(x)`) and gives no value to a function",
+        ),
+    ] {
+        let diagnostic = refusal_alone(source);
+        assert_eq!(diagnostic.message, message, "{source:?}");
+    }
+}
+
+/// A parameter or a local that carries a bound name hides the import, as it
+/// hides `print`, `len` and `float`.
+#[test]
+fn a_local_that_carries_a_bound_name_hides_the_import() {
+    for (source, function_name, message) in [
+        (
+            "import math\nmath = 5\n? math.sqrt(16)\n",
+            "module",
+            "a call whose callee is not a name",
+        ),
+        (
+            "from math import sqrt\nsqrt = 5\n? sqrt(4)\n",
+            "module",
+            "a call of `sqrt`, which is a local of the function",
+        ),
+        (
+            "import math as m\nfn f(m)\n    m.sqrt(4)\n? f(1)\n",
+            "f",
+            "a call whose callee is not a name",
+        ),
+    ] {
+        let diagnostic = refusal(source);
+        assert_eq!(diagnostic.function, function_name, "{source:?}");
+        assert_eq!(diagnostic.message, message, "{source:?}");
+    }
+}
