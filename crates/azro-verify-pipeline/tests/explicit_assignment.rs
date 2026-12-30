@@ -6,7 +6,9 @@
 //! `d = "a"`, `d = "a" if 1 else "b"`), and panicked; a name the arms of an
 //! `if` define alone met a second panic at the merge. A concatenation, in an
 //! arm of a conditional expression or alone, stays refused by name. A merge
-//! nested in the else arm of an `if` (an `elif`) declares its own local.
+//! nested in the else arm of an `if` (an `elif`) declares its own local, in
+//! each of its two arms too (AZ-0140; F4 of VERIFY-58). An arm that returns
+//! is dead: the name the live arm defines alone merges (F1 of VERIFY-58).
 
 use azro_ir::Module;
 use azro_ir::verify::verify_module;
@@ -100,6 +102,79 @@ fn a_merge_nested_in_an_else_arm_declares_its_local_in_an_explicit_function() {
         refused.len(),
         refused.join("\n")
     );
+}
+
+/// An arm that returns is dead (AZ-0140; F1 of VERIFY-58): a name the live
+/// arm defines alone merges, as one both live arms define does. Before the
+/// repair the merge of the `if` matched the two environments without looking
+/// at the dead arm, and refused the program with "the local `d`, defined in
+/// one arm of an `if` only". The three placements of the `return` in a chain
+/// of three arms, in a `mem explicit` function; the same merge in a function
+/// of the automatic memory, where the `return` ends either arm.
+#[test]
+fn an_arm_that_returns_lets_the_live_arms_merge() {
+    let mut refused = Vec::new();
+    for source in [
+        // The `return` in the first arm.
+        "fn f(n) mem explicit -> int:\n    if n == 1:\n        return 5\n    elif n == 2:\n        d = 6\n    else:\n        d = 7\n    return d\n? f(1)\n? f(2)\n? f(0)\n",
+        // The `return` in the middle arm.
+        "fn f(n) mem explicit -> int:\n    if n == 1:\n        d = 5\n    elif n == 2:\n        return 6\n    else:\n        d = 7\n    return d\n? f(1)\n? f(2)\n? f(0)\n",
+        // The `return` in the last arm.
+        "fn f(n) mem explicit -> int:\n    if n == 1:\n        d = 5\n    elif n == 2:\n        d = 6\n    else:\n        return 7\n    return d\n? f(1)\n? f(2)\n? f(0)\n",
+        // The automatic memory: the `return` in the then arm, in the else arm.
+        "fn f(n) -> int:\n    if n == 1:\n        return 5\n    else:\n        let d = 6\n    return d\n? f(1)\n? f(0)\n",
+        "fn f(n) -> int:\n    if n == 1:\n        let d = 5\n    else:\n        return 6\n    return d\n? f(1)\n? f(0)\n",
+    ] {
+        // Every shape is judged: a refusal of one does not hide the others.
+        if let Err(error) = judged(source) {
+            refused.push(format!("{source:?}: {error}"));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "{} shape(s) refused:\n{}",
+        refused.len(),
+        refused.join("\n")
+    );
+}
+
+/// A merge nested in each arm of an `if` (AZ-0140; F4 of VERIFY-58): the
+/// replay of each arm starts with the names the `if` started with, so a merge
+/// nested in either arm declares its own local instead of writing into the
+/// one the other arm declared. Before the repair the else arm alone restored
+/// the names: the shape passed because the builder runs the then arm first,
+/// and failed with the two arms swapped.
+#[test]
+fn a_merge_nested_in_each_arm_of_an_if_declares_its_own_local() {
+    let mut refused = Vec::new();
+    for source in [
+        // A nested `if` in each arm, by assignment and by `let`.
+        "fn f(n) mem explicit -> int:\n    if n == 1:\n        if n == 2:\n            d = 6\n        else:\n            d = 7\n    else:\n        if n == 3:\n            d = 8\n        else:\n            d = 9\n    return d\n? f(1)\n? f(2)\n? f(3)\n? f(0)\n",
+        "fn f(n) mem explicit -> int:\n    if n == 1:\n        if n == 2:\n            let d = 6\n        else:\n            let d = 7\n    else:\n        if n == 3:\n            let d = 8\n        else:\n            let d = 9\n    return d\n? f(1)\n? f(2)\n? f(3)\n? f(0)\n",
+        // An `elif` chain nested in the then arm, a nested `if` in the else
+        // arm, two names.
+        "fn f(n) mem explicit -> int:\n    if n == 1:\n        if n == 2:\n            d = 6\n            e = 1\n        elif n == 3:\n            d = 7\n            e = 2\n        else:\n            d = 8\n            e = 3\n    else:\n        if n == 4:\n            d = 9\n            e = 4\n        else:\n            d = 10\n            e = 5\n    return d + e\n? f(1)\n? f(2)\n? f(3)\n? f(4)\n? f(0)\n",
+    ] {
+        // Every shape is judged: a refusal of one does not hide the others.
+        if let Err(error) = judged(source) {
+            refused.push(format!("{source:?}: {error}"));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "{} shape(s) refused:\n{}",
+        refused.len(),
+        refused.join("\n")
+    );
+}
+
+/// The translation of `source` and the verifier of the Typed IR, as one
+/// verdict.
+fn judged(source: &str) -> Result<(), String> {
+    let ast = azro_parser::parse(source).expect("the source parses");
+    azro_verify_pipeline::translate_module(&ast, "program", source)
+        .map_err(|diagnostics| format!("{diagnostics:?}"))
+        .and_then(|module| verify_module(&module).map_err(|error| error.to_string()))
 }
 
 /// The concatenation creates a managed object: refused by name inside a

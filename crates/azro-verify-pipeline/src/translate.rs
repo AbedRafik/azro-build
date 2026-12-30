@@ -3375,6 +3375,15 @@ impl<'a> Builder<'a> {
                 // drop flag read that slot; the local has no value of the IR
                 // after the join, so a use of it is refused where it is read.
                 (Some(_), None) | (None, Some(_)) if self.explicit && self.is_owner(&name) => {}
+                // An arm that returns is dead (AZ-0140; F1 of VERIFY-58): no
+                // edge of it reaches the merge, so the name the live arm
+                // defines alone merges as the live arm bound it.
+                (None, Some(else_value)) if then_dead => {
+                    merged.push((name.clone(), else_value.clone()))
+                }
+                (Some(then_value), None) if else_dead => {
+                    merged.push((name.clone(), then_value.clone()))
+                }
                 _ => {
                     return Err(Outside::new(
                         &format!("the local `{name}`, defined in one arm of an `if` only"),
@@ -3469,6 +3478,23 @@ impl<'a> Builder<'a> {
         // a `str` takes its static box where the lowering passes it (ABI
         // 3.3). The verifier decides whether every edge passes a string box.
         let string = self.is_string(&then_value) || self.is_string(&else_value);
+        let then_ty = self.type_of(&then_value);
+        let else_ty = self.type_of(&else_value);
+        // An owner or a reference of the explicit domain merges with a value
+        // of its own type only: it never becomes a box (V12), as the merge of
+        // an `if` does (AZ-0140; F2 of VERIFY-58).
+        if self.explicit && then_ty != else_ty && (then_ty.is_explicit() || else_ty.is_explicit()) {
+            return Err(Outside::new(
+                &format!(
+                    "a conditional expression whose arms have no common type: one arm is {} and \
+                     the other {}; a value of the explicit memory domain merges with a value of its \
+                     own type only and never becomes a box",
+                    describe_type(&then_ty),
+                    describe_type(&else_ty)
+                ),
+                span,
+            ));
+        }
         let ty = if same {
             self.type_of(&then_value)
         } else if string || unknown {
@@ -5007,11 +5033,16 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
                 // `elif`) otherwise found the local the then arm declared,
                 // wrote into it instead of declaring its own, and the move
                 // checker refused the program. The names the arms declare
-                // alone are declared again by the merge below.
+                // alone are declared again by the merge below. Each arm
+                // restores them (F4 of VERIFY-58): the replay no longer
+                // depends on the order the builder runs the two arms in.
                 builder.if_else(
                     condition,
                     *at,
-                    |builder| replay(builder, locals, then),
+                    |builder| {
+                        *locals.borrow_mut() = saved.clone();
+                        replay(builder, locals, then)
+                    },
                     |builder| {
                         *locals.borrow_mut() = saved.clone();
                         replay(builder, locals, otherwise)

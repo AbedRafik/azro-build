@@ -762,3 +762,70 @@ fn an_arm_of_another_kind_is_boxed_in_its_own_block_and_prints() {
     assert!(output.stderr.is_empty());
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
+
+/// A function that returns a conditional expression of a union (AZ-0140; F3
+/// of VERIFY-58): its result is a box, so the call brings a handle back, and
+/// the lowering creates the slot of that handle as it does for a `dynamic`
+/// result. Before the repair the slot was created for a `dynamic` result
+/// alone, and the lowering refused the program ("a list form has no handle
+/// slot: the plan and the lowering differ"). The result printed as it comes
+/// back, and assigned first, at the top level and inside a function.
+#[test]
+fn a_function_returning_a_conditional_expression_of_a_union_prints_each_arm() {
+    let _guard = lock();
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    for (tag, source, expected) in [
+        (
+            "union_call_printed",
+            "fn f(n):\n    return 1 if n else 1.5\n? f(1)\n? f(0)\n",
+            "1\n1.5\n",
+        ),
+        (
+            "union_call_assigned",
+            "fn f(n):\n    return 1 if n else 1.5\nd = f(1)\n? d\nd = f(0)\n? d\n\
+             fn g(n):\n    d = f(n)\n    ? d\n    return 1\n? g(1)\n? g(0)\n",
+            "1\n1.5\n1\n1.5\n",
+        ),
+    ] {
+        let options = source::options(tag);
+        let compiled = compile_source(source, tag, &options)
+            .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
+        let program = options.out_dir.join("program");
+        link_executable(&compiled.object_path, &runtime, &program)
+            .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
+        let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+        assert_eq!(
+            stdout_of(&output),
+            expected,
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let _ = std::fs::remove_dir_all(&options.out_dir);
+    }
+}
+
+/// The same call inside a `mem explicit` function is refused by the lowering
+/// (AZ-0145; the decision (226) of the Director: the call path of an
+/// explicit program does no work of the collector): a function published as
+/// `mem explicit` holds no managed instruction, and a call whose result is a
+/// box is one (`explicit_refuses_managed_instruction.rs`). The translation
+/// admits the program, since the callee holds a `box` alone, which is not a
+/// managed instruction; the refusal names the rule.
+#[test]
+fn a_call_returning_a_union_inside_a_mem_explicit_function_is_refused_by_the_lowering() {
+    let _guard = lock();
+    let source = "fn f(n):\n    return 1 if n else 1.5\nfn g(n) mem explicit -> int:\n    d = f(n)\n    \
+                  ? d\n    return 1\n? g(1)\n? g(0)\n";
+    let options = source::options("union_call_explicit");
+    let error = compile_source(source, "union_call_explicit", &options)
+        .expect_err("the lowering refuses the call");
+    assert!(
+        error
+            .to_string()
+            .contains("a managed instruction inside a function published as `mem explicit`"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
