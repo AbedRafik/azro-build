@@ -160,3 +160,113 @@ fn the_module_of_a_function_reading_a_binding_passes_the_verifier() {
     assert_eq!(slot_names(&module), ["$global.x", "$global.xs"]);
     azro_ir::verify::verify_module(&module).expect("the module verifies");
 }
+
+/// A `mem explicit` function reads no managed module-level binding (C-3 of
+/// the review VERIFY-70; the decision (226) of the Director): a list, a dict
+/// and a built string are refused by name at the read, with E-MEM-MANAGED,
+/// and no function is produced. A binding of type `str` is refused as well:
+/// the type alone does not tell a built string, which a call whose result is
+/// `str` may store, from a literal. A scalar binding stays admitted: its box
+/// is unboxed through R16, a service that does no work of the collector.
+#[test]
+fn an_explicit_function_reads_no_managed_module_level_binding() {
+    for (source, name, what) in [
+        (
+            "xs = [1, 2]\nfn f() mem explicit -> int\n    ? xs\n    return 0\n",
+            "xs",
+            "a boxed value",
+        ),
+        (
+            "d = {1: 2}\nfn f() mem explicit -> int\n    ? d\n    return 0\n",
+            "d",
+            "a boxed value",
+        ),
+        (
+            "s = \"a\" + \"b\"\nfn f() mem explicit -> int\n    ? s\n    return 0\n",
+            "s",
+            "a boxed value",
+        ),
+        (
+            "s = \"azro\"\nfn f() mem explicit -> int\n    ? s\n    return 0\n",
+            "s",
+            "a `str`",
+        ),
+    ] {
+        let parsed = azro_parser::parse(source).expect("the source parses");
+        let diagnostics = translate_module(&parsed, "m", source).expect_err("refused");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.function, "f", "{diagnostic:?}");
+        assert_eq!(
+            (diagnostic.line, diagnostic.column),
+            (3, 7),
+            "{diagnostic:?}"
+        );
+        let text = format!("{} {}", diagnostic.function, diagnostic.message);
+        for part in [
+            "a read of the module-level binding",
+            &format!("`{name}`"),
+            "inside a `mem explicit` function",
+            what,
+            "E-MEM-MANAGED",
+        ] {
+            assert!(
+                text.contains(part),
+                "the refusal does not name {part:?}: {text}"
+            );
+        }
+    }
+    let module = translated("x = 1\nfn f() mem explicit\n    ? x\nf()\n");
+    assert!(
+        lines(&module, "f")
+            .iter()
+            .any(|line| line.contains("load.global $global.x")),
+        "{:?}",
+        lines(&module, "f")
+    );
+}
+
+/// A module-level binding returned through a function value (C-1 of the
+/// review VERIFY-70): a function that returns the binding, called through
+/// the value bound to its name, and a lambda inside a function that returns
+/// it, called through its local, both translate and pass the verifier. The
+/// callee reads the binding through `load.global` and the caller calls
+/// through a `dyn.call` whose result is the box of the binding, global
+/// handle included; the lowering takes no handle over there
+/// (`source_to_native.rs` runs them).
+#[test]
+fn a_module_level_binding_returned_through_a_function_value_translates() {
+    for (source, reader, caller) in [
+        (
+            "xs = [1, 2]\nfn f()\n    return xs\ng = f\n? g()\n",
+            "f",
+            MODULE_BODY,
+        ),
+        (
+            "xs = [1, 2]\nfn h()\n    g = () => xs\n    ? g()\nh()\n",
+            "<lambda 3:9>",
+            "h",
+        ),
+    ] {
+        let module = translated(source);
+        let readers: Vec<&str> = module
+            .functions
+            .iter()
+            .filter(|function| {
+                lines(&module, function.name.as_str())
+                    .iter()
+                    .any(|line| line.contains("load.global $global.xs"))
+            })
+            .map(|function| function.name.as_str())
+            .collect();
+        assert_eq!(readers, [reader], "{source}");
+        assert!(
+            lines(&module, caller)
+                .iter()
+                .any(|line| line.contains("dyn.call")),
+            "{source}: {:?}",
+            lines(&module, caller)
+        );
+        azro_ir::verify::verify_module(&module).expect("the module verifies");
+    }
+}

@@ -556,6 +556,23 @@ fn managed_path_refusal(form: &str, what: &str) -> String {
     )
 }
 
+/// The message of the refusal of a read of the module-level binding `name`,
+/// whose value is of type `ty`, inside a `mem explicit` function (AZ-0149;
+/// C-3 of the review VERIFY-70): `load.global` is no managed instruction,
+/// but the value the function reads may be a managed object of the heap. A
+/// scalar binding is not refused: its box is unboxed through R16, which
+/// allocates nothing and never collects.
+fn managed_binding_refusal(name: &str, ty: &Type) -> String {
+    managed_path_refusal(
+        &format!("a read of the module-level binding `{name}`"),
+        &format!(
+            "{} may be a managed object on the managed heap (a list, a dict or a built string), \
+             which the call path would read",
+            describe_type(ty)
+        ),
+    )
+}
+
 /// Checks the signature of `def` and returns its parameters of the IR: every
 /// parameter is annotated `int`, `str`, `list` or `dict`, or has no
 /// annotation (decision D0025, extended to `list` by AZ-0099, slice 4c, to
@@ -3124,9 +3141,21 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 // A module-level binding read inside a function (AZ-0149): the
-                // box of its module-level slot, unboxed to a scalar kind.
+                // box of its module-level slot, unboxed to a scalar kind. A
+                // `mem explicit` function reads a scalar or the null value
+                // alone (C-3 of the review VERIFY-70; the decision (226) of
+                // the Director): a binding of any other type may hold a
+                // managed object, a list, a dict or a built string, whose box
+                // carries a global handle.
                 match self.module_binding(name) {
-                    Some(ty) => return Ok(self.module_load(name, ty, span)),
+                    Some(ty) => {
+                        if self.explicit
+                            && !matches!(ty, Type::Int | Type::Float | Type::Bool | Type::None)
+                        {
+                            return Err(Outside::new(&managed_binding_refusal(name, &ty), span));
+                        }
+                        return Ok(self.module_load(name, ty, span));
+                    }
                     None => return Err(Outside::new(&self.unbound(name), span)),
                 }
             }

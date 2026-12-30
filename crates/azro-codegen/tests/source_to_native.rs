@@ -822,3 +822,47 @@ fn a_function_reads_a_managed_module_level_binding_natively_under_the_hook() {
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }
 }
+
+/// AZ-0149 (C-1 of the review VERIFY-70): a call through a function value
+/// whose callee returns a module-level binding. The box the call returns
+/// carries the global handle of the binding: the slot of the call takes over
+/// nothing, so no exit of the caller releases that handle through R19.
+/// Before the mask, each program printed `[1, 2]` and ended with `internal
+/// error: the managed heap failed: the handle names a slot of a module-level
+/// binding, which a frame does not release`.
+#[test]
+fn a_call_through_a_value_that_returns_a_module_level_binding_releases_no_global_handle() {
+    for (source, tag) in [
+        (
+            "xs = [1, 2]\nfn f()\n    return xs\ng = f\n? g()\n",
+            "dyn_call_global_binding",
+        ),
+        (
+            "xs = [1, 2]\nfn h()\n    g = () => xs\n    ? g()\nh()\n",
+            "lambda_global_binding",
+        ),
+    ] {
+        let output = native_source(source, tag);
+        assert_eq!(stdout_of(&output), "[1, 2]\n", "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
+
+/// AZ-0149 (C-2 of the review VERIFY-70): a function reads a module-level
+/// binding before the module body stores it. The program ends with the line
+/// of the retired interpreter, which names the binding, and the status 1;
+/// before, it printed `internal error: unknown error code 10`, since R7
+/// composes no text for the code 10. A function called after the store
+/// reads the binding.
+#[test]
+fn a_read_of_a_module_level_binding_before_its_store_names_the_binding() {
+    let output = native_source("fn f()\n    ? x\nf()\nx = 1\n", "module_binding_undefined");
+    assert_eq!(stdout_of(&output), "", "{output:?}");
+    assert_eq!(stderr_of(&output), "error: name `x` is not defined\n");
+    assert_eq!(output.status.code(), Some(1));
+    let output = native_source("fn f()\n    ? x\nx = 1\nf()\n", "module_binding_defined");
+    assert_eq!(stdout_of(&output), "1\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}

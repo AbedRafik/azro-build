@@ -271,6 +271,11 @@ const MODULE_BODY: &str = "module";
 /// The registration of a value in the global root table (AZ-0149):
 /// `azro_status_t azro_rt_global_register(azro_thread_t* ctx, uint64_t handle, uint64_t* out)`.
 const GLOBAL_REGISTER: &str = "azro_rt_global_register";
+/// R41: `azro_status_t azro_err_undefined_name(azro_thread_t* ctx, const uint8_t* name, uint64_t name_len)`.
+const UNDEFINED_NAME: &str = "azro_err_undefined_name";
+/// The prefix of the private constant of the name of a module-level binding,
+/// the text R41 names (AZ-0149): `azro.name.<n>`, numbered from 1.
+const GLOBAL_NAME_PREFIX: &str = "azro.name.";
 
 /// Why a module-level slot is read or written outside the forms of AZ-0149.
 const MODULE_SLOT_OUTSIDE: &str = "a module-level slot is read by load.global or written by store.box outside the forms of AZ-0149: the module body alone stores into one, and a function reads one; a function that stores into a module-level binding is outside the slice";
@@ -416,6 +421,11 @@ struct Abi<'ctx> {
     /// uint64_t handle, uint64_t* out)`, declared for a module that has a
     /// module-level slot alone.
     global_register: Option<FunctionValue<'ctx>>,
+    /// R41: `azro_status_t azro_err_undefined_name(azro_thread_t* ctx, const
+    /// uint8_t* name, uint64_t name_len)`, declared for a module that has a
+    /// module-level slot alone: the read of a binding the module body has
+    /// not stored yet raises the error 10 with its name (AZ-0149).
+    undefined_name: Option<FunctionValue<'ctx>>,
     /// R16, the annotation check (AZ-0099, slice 4b).
     type_check: FunctionValue<'ctx>,
     /// R23 to R27, the services of the list (AZ-0099, slice 4b).
@@ -855,6 +865,7 @@ impl<'ctx> Abi<'ctx> {
             fn_desc,
             not_indexable,
             global_register: None,
+            undefined_name: None,
             list_has,
             is_same,
             value_eq,
@@ -1023,6 +1034,13 @@ fn string_literals(ir: &IrModule) -> Vec<&str> {
     distinct
 }
 
+/// The name of the binding a module-level slot holds the box of (AZ-0149):
+/// the slot `global.<name>`, which the printer writes `$global.<name>`,
+/// names the binding `<name>`. A slot outside that form names itself.
+fn binding_name(slot: &str) -> &str {
+    slot.strip_prefix("global.").unwrap_or(slot)
+}
+
 /// Lowers one verified Typed IR module to an LLVM module of `context`.
 ///
 /// The module holds no plan of releases: a function that holds a `mem.*`
@@ -1116,9 +1134,10 @@ pub fn lower_module_with_releases<'ctx>(
         global.set_linkage(Linkage::Private);
         globals.insert(slot.name.as_str(), global.as_pointer_value());
     }
-    // The registration in the global root table is declared for a module
-    // with module-level slots alone: the LLVM module of a program without
-    // them is unchanged.
+    // The registration in the global root table, and the service that names
+    // a binding read before its store, are declared for a module with
+    // module-level slots alone: the LLVM module of a program without them is
+    // unchanged.
     if !ir.slots.is_empty() {
         let ptr = BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default()));
         abi.global_register = Some(module.add_function(
@@ -1126,6 +1145,15 @@ pub fn lower_module_with_releases<'ctx>(
             Abi::fn_type(
                 &abi.void,
                 &[ptr, BasicTypeEnum::IntType(abi.i64), ptr],
+                Some(BasicTypeEnum::IntType(abi.i32)),
+            ),
+            None,
+        ));
+        abi.undefined_name = Some(module.add_function(
+            UNDEFINED_NAME,
+            Abi::fn_type(
+                &abi.void,
+                &[ptr, ptr, BasicTypeEnum::IntType(abi.i64)],
                 Some(BasicTypeEnum::IntType(abi.i32)),
             ),
             None,
@@ -1285,6 +1313,30 @@ pub fn lower_module_with_releases<'ctx>(
         global.set_constant(true);
         global.set_alignment(1);
         strings.insert(text, global.as_pointer_value());
+    }
+    // The bytes of the name of each module-level binding (AZ-0149): the text
+    // R41 names when a function reads the binding before the module body
+    // stored it. Read through the same map as the literals, under a prefix
+    // of their own, so the constants of the literals keep their names.
+    let mut names = 0;
+    for slot in &ir.slots {
+        let name = binding_name(slot.name.as_str());
+        if strings.contains_key(name) {
+            continue;
+        }
+        names += 1;
+        let ty = abi.i8.array_type(name.len() as u32);
+        let global = module.add_global(ty, None, &format!("{GLOBAL_NAME_PREFIX}{names}"));
+        if name.is_empty() {
+            // As for the empty literal: no byte is given to the constructor.
+            global.set_initializer(&ty.const_zero());
+        } else {
+            global.set_initializer(&context.const_string(name.as_bytes(), false));
+        }
+        global.set_linkage(Linkage::Private);
+        global.set_constant(true);
+        global.set_alignment(1);
+        strings.insert(name, global.as_pointer_value());
     }
     // The string analysis of the module (AZ-0140): the plan of each function
     // under what its callees return, computed once.
@@ -3941,10 +3993,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// parameter, and its release stays with its owner). Such a handle is a
     /// list the caller owns or received and got back, directly or through
     /// another callee. The comparison is emitted inline, once per slot of
-    /// the caller and once per parameter that may carry a handle.
+    /// the caller and once per parameter that may carry a handle. A `call`
+    /// and a `dyn.call` both take the handle over through this function
+    /// (C-1 of the review VERIFY-70): a `dyn.call` stored the handle without
+    /// the mask below, so a global handle reached the exit and R19 refused
+    /// it, and a handle of a slot of the caller was stored a second time.
     fn take_returned_handle(
         &mut self,
-        defined: &'f ValueId,
+        defined: Option<&'f ValueId>,
         boxed: StructValue<'ctx>,
         position: &str,
     ) -> Result<(), LoweringError> {
@@ -3971,7 +4027,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             )
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        let own = self.handle_slot(Some(defined), position)?;
+        let own = self.handle_slot(defined, position)?;
         let mut held: Vec<IntValue<'ctx>> = Vec::new();
         for slot in &self.handle_slots {
             if *slot == own {
@@ -4170,10 +4226,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
 
     /// A module-level binding read inside a function (AZ-0149): the box of
     /// the LLVM global of its slot. A slot nothing stored yet holds the box
-    /// `AZVK_INVALID`: the read raises the undefined-name error through R7
-    /// and returns the error, as TYPED_IR 4.3 says. A box that carries a
-    /// global handle gets no slot of the frame, so no exit of the function
-    /// releases it (R19 refuses a global handle): the binding owns the root.
+    /// `AZVK_INVALID`: the read raises the undefined-name error through R41,
+    /// with the name of the binding, and returns the error, as TYPED_IR 4.3
+    /// says. A box that carries a global handle gets no slot of the frame, so
+    /// no exit of the function releases it (R19 refuses a global handle): the
+    /// binding owns the root.
     fn load_module_binding(
         &mut self,
         slot: &str,
@@ -4214,12 +4271,22 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_conditional_branch(undefined, raise, read)
             .map_err(build)?;
         self.builder.position_at_end(raise);
-        let code = self.abi.i32.const_int(
-            abi::error_code(azro_ir::ErrorCode::UndefinedName) as u64,
-            true,
-        );
+        // R41 raises the error 10 with the name of the binding (C-2 of the
+        // review VERIFY-70): R7 takes a code alone and names no binding, and
+        // the program ended with `unknown error code 10` where the retired
+        // interpreter printed the name.
+        let service = self.abi.undefined_name.ok_or_else(|| {
+            self.internal(
+                position,
+                "a module-level slot without the service that names an unstored binding: the plan \
+                 and the lowering differ",
+            )
+        })?;
+        let Val::Str { data, len } = self.string_constant(binding_name(slot)) else {
+            unreachable!("the name of a module-level binding has its constant")
+        };
         self.builder
-            .build_call(self.abi.raise, &[self.ctx().into(), code.into()], "")
+            .build_call(service, &[self.ctx().into(), data.into(), len.into()], "")
             .map_err(build)?;
         self.return_error(position)?;
         self.builder.position_at_end(read);
@@ -4507,9 +4574,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
 
     /// `dyn.call`: the callee box and the argument boxes in slots of the
     /// entry block, then R13, whose status is tested before the result is
-    /// read; the handle the result box carries goes to the slot of the call,
-    /// which every exit releases through R19 (the rule of the handle), except
-    /// the exit that returns the box with its handle to the caller (D-C10).
+    /// read; the handle the result box carries goes to the slot of the call
+    /// through [`Self::take_returned_handle`], as after a `call` (C-1 of the
+    /// review VERIFY-70): a global handle leaves nothing to take over and a
+    /// handle a slot of the caller already holds is not stored twice. The
+    /// slot is released on every exit through R19 (the rule of the handle),
+    /// except the exit that returns the box with its handle to the caller
+    /// (D-C10).
     fn dyn_call(
         &mut self,
         defined: Option<&'f ValueId>,
@@ -4572,10 +4643,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_load(self.abi.value, out, name)
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
-        let handle = self.carried_handle(boxed, position)?;
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(|error| self.llvm(position, error))?;
+        self.take_returned_handle(defined, boxed, position)?;
         Ok(Val::Box(boxed))
     }
 
@@ -5689,7 +5757,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     && let Some(Val::Box(boxed)) = lowered
                 {
                     let defined = result.expect("a call writes its result; R1");
-                    self.take_returned_handle(defined, boxed, position)?;
+                    self.take_returned_handle(Some(defined), boxed, position)?;
                 }
                 if let Some(value) = lowered {
                     define(self, value);
