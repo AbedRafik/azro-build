@@ -4043,3 +4043,249 @@ fn heap_fails_closed_on_an_unsupported_target() {
         assert_eq!(ctx.text, "type error: expected int, got list");
     }
 }
+
+/// The services of a function value (AZ-0066, slice 1), from the entries of
+/// the ABI on a bound thread: the heap starts once per process.
+#[cfg(all(unix, feature = "managed-heap"))]
+mod function_values {
+
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use crate::heap;
+    use crate::{
+        AzroEntry, AzroFnDesc, AzroKwarg, AzroParam, AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH,
+        azro_dy_call, azro_list_get, azro_list_len, azro_list_map, azro_list_new, kind,
+    };
+
+    const HEAP_BYTES: usize = 8 * 1024 * 1024;
+
+    /// The heap starts once for the process (one heap per process).
+    fn heap_started() -> bool {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        *STARTED.get_or_init(|| heap::initialize(HEAP_BYTES).is_ok())
+    }
+
+    fn thread() -> Box<AzroThread> {
+        assert!(heap_started(), "the heap starts");
+        let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+        heap::bind(&mut ctx).expect("the thread binds");
+        ctx
+    }
+
+    fn int_box(value: i64) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::INT),
+            payload: value as u64,
+        }
+    }
+
+    /// A thread bound to the heap and the list `[1, 2, 3]` as a box.
+    fn setup() -> (Box<AzroThread>, AzroValue) {
+        let mut ctx = thread();
+        let elements = [int_box(1), int_box(2), int_box(3)];
+        let mut list = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned here; `elements` is live for the call.
+        let status = unsafe {
+            azro_list_new(
+                &mut *ctx,
+                elements.len() as u64,
+                elements.as_ptr(),
+                &mut list,
+            )
+        };
+        assert_eq!(status, 0);
+        (ctx, list)
+    }
+
+    /// The entry of a function of the test that doubles its argument.
+    unsafe extern "C" fn double(
+        _ctx: *mut AzroThread,
+        _argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        // SAFETY: R13 hands one positional argument to an entry of one parameter.
+        let argument = unsafe { *argv };
+        int_box(argument.payload as i64 * 2)
+    }
+
+    /// The arguments the entry `record` received, in order.
+    static RECEIVED: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record(
+        _ctx: *mut AzroThread,
+        _argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        // SAFETY: R13 hands one positional argument to an entry of one parameter.
+        let argument = unsafe { *argv };
+        RECEIVED
+            .lock()
+            .expect("the record is free")
+            .push(argument.payload as i64);
+        int_box(0)
+    }
+
+    /// The calls the entry `fail_second` received.
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "C" fn fail_second(
+        ctx: *mut AzroThread,
+        _argc: u64,
+        _argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        let calls = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+        if calls == 2 {
+            // SAFETY: `ctx` is a live thread state handed by R13.
+            unsafe { (*ctx).pending_error = 1 };
+        }
+        int_box(calls as i64)
+    }
+
+    /// The descriptor of `entry`, a function of one parameter `x`.
+    fn descriptor(entry: AzroEntry) -> &'static AzroFnDesc {
+        let param: &'static AzroParam = Box::leak(Box::new(AzroParam {
+            name: b"x".as_ptr(),
+            name_len: 1,
+            has_default: 0,
+            reserved: [0; 7],
+        }));
+        // A leaked descriptor: its address stays valid for the whole process.
+        Box::leak(Box::new(AzroFnDesc {
+            name: b"double".as_ptr(),
+            name_len: 6,
+            param_count: 1,
+            params: param as *const AzroParam,
+            entry: Some(entry),
+            env: std::ptr::null_mut::<c_void>(),
+        }))
+    }
+
+    fn function_box(descriptor: &AzroFnDesc) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::FUNCTION),
+            payload: descriptor as *const AzroFnDesc as u64,
+        }
+    }
+
+    fn map(
+        ctx: &mut AzroThread,
+        list: &AzroValue,
+        callback: &AzroValue,
+        filter: u8,
+    ) -> (i32, Option<AzroValue>) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the test; the boxes are live.
+        let status = unsafe { azro_list_map(ctx, list, callback, filter, &mut out) };
+        (status, (status == 0).then_some(out))
+    }
+
+    fn elements(ctx: &mut AzroThread, list: &AzroValue) -> Vec<i64> {
+        let mut len = 0;
+        // SAFETY: `ctx` is live and owned by the test; `list` is live.
+        assert_eq!(unsafe { azro_list_len(ctx, list, &mut len) }, 0);
+        (0..len)
+            .map(|index| {
+                let mut out = AzroValue {
+                    meta: 0,
+                    payload: 0,
+                };
+                // SAFETY: the index is below the length just read.
+                assert_eq!(
+                    unsafe { azro_list_get(ctx, list, index as i64, &mut out) },
+                    0
+                );
+                out.payload as i64
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_callback_runs_once_per_element_through_r13() {
+        let (mut ctx, list) = setup();
+        let callback = function_box(descriptor(double));
+        let (status, built) = map(&mut ctx, &list, &callback, 0);
+        assert_eq!(status, 0);
+        assert_eq!(elements(&mut ctx, &built.expect("a list")), vec![2, 4, 6]);
+        assert_eq!(ctx.pending_error, 0);
+        // The call depth is restored after every call.
+        assert_eq!(ctx.call_depth, 0);
+    }
+
+    /// The callback sees the elements from left to right; a filter keeps the
+    /// elements whose callback answers a truthy value.
+    #[test]
+    fn the_filter_keeps_the_truthy_answers_in_order() {
+        let (mut ctx, list) = setup();
+        let callback = function_box(descriptor(record));
+        let (status, built) = map(&mut ctx, &list, &callback, 1);
+        assert_eq!(status, 0);
+        // `record` answers 0, which is not truthy: nothing is kept, and the
+        // callback saw the elements from left to right.
+        assert!(elements(&mut ctx, &built.expect("a list")).is_empty());
+        assert_eq!(
+            RECEIVED.lock().expect("the record is free").as_slice(),
+            &[1, 2, 3]
+        );
+    }
+
+    /// A callback that is no function is the error 11 before any element is
+    /// read; a wrong number of arguments is the error 12; the depth is restored
+    /// after a failed call too.
+    #[test]
+    fn a_value_that_is_not_a_function_and_a_wrong_arity_are_refused() {
+        let (mut ctx, list) = setup();
+        let (status, built) = map(&mut ctx, &list, &int_box(5), 0);
+        assert_eq!(status, 11);
+        assert!(built.is_none());
+        assert_eq!(ctx.pending_error, 11);
+        // SAFETY: the descriptor is static; the call passes two arguments to an
+        // entry of one parameter.
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        let args = [int_box(1), int_box(2)];
+        let status = unsafe {
+            azro_dy_call(
+                &mut *ctx,
+                &function_box(descriptor(double)),
+                2,
+                args.as_ptr(),
+                0,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        assert_eq!(status, 12);
+        assert_eq!(ctx.pending_error, 12);
+        assert_eq!(out.meta, 7, "nothing is written to out on a failure");
+        assert_eq!(ctx.call_depth, 0);
+    }
+
+    /// An error of the callback ends the call with its code: the list is not
+    /// built and the calls that ran kept their effects.
+    #[test]
+    fn an_error_of_the_callback_ends_the_map() {
+        let (mut ctx, list) = setup();
+        let (status, built) = map(&mut ctx, &list, &function_box(descriptor(fail_second)), 0);
+        assert_eq!(status, 1);
+        assert!(built.is_none());
+        assert_eq!(ctx.pending_error, 1);
+        assert_eq!(ctx.call_depth, 0);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    }
+}

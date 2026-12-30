@@ -1221,8 +1221,7 @@ pub fn lower_module_with_releases<'ctx>(
     let mut descriptors: HashMap<&str, PointerValue<'ctx>> = HashMap::new();
     let mut described: Vec<(&str, FunctionValue<'ctx>, GlobalValue<'ctx>)> = Vec::new();
     for name in &referenced {
-        let function = ir
-            .functions
+        ir.functions
             .iter()
             .find(|function| function.name.as_str() == *name)
             .ok_or_else(|| {
@@ -3598,7 +3597,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         ty: &Type,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let llvm = |error: BuilderError| self.llvm(position, error);
         // `argv` is the third parameter of the entry, after `ctx` and `argc`.
         let argv = self
             .value
@@ -3619,11 +3617,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 "",
             )
         }
-        .map_err(llvm)?;
+        .map_err(|error| self.llvm(position, error))?;
         let boxed = self
             .builder
             .build_load(self.abi.value, slot, "")
-            .map_err(llvm)?
+            .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
         let kind = match ty {
             Type::Int => Some(Kind::Int),
@@ -3651,12 +3649,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 &[self.ctx().into(), slot.into(), kinds.into()],
                 "",
             )
-            .map_err(llvm)?;
+            .map_err(|error| self.llvm(position, error))?;
         let status = self.status(call, position)?;
         let failed = self
             .builder
             .build_int_compare(IntPredicate::NE, status, self.abi.i32.const_zero(), "")
-            .map_err(llvm)?;
+            .map_err(|error| self.llvm(position, error))?;
         let continuation = self
             .context
             .append_basic_block(self.value, &self.fresh_name("arg_ok"));
@@ -3664,7 +3662,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Some(err) => {
                 self.builder
                     .build_conditional_branch(failed, err, continuation)
-                    .map_err(llvm)?;
+                    .map_err(|error| self.llvm(position, error))?;
             }
             None => {
                 let fail = self
@@ -3672,7 +3670,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .append_basic_block(self.value, &self.fresh_name("arg_fail"));
                 self.builder
                     .build_conditional_branch(failed, fail, continuation)
-                    .map_err(llvm)?;
+                    .map_err(|error| self.llvm(position, error))?;
                 self.builder.position_at_end(fail);
                 self.return_error(position)?;
             }
@@ -3681,20 +3679,20 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let payload = self
             .builder
             .build_extract_value(boxed, 1, "")
-            .map_err(llvm)?
+            .map_err(|error| self.llvm(position, error))?
             .into_int_value();
         Ok(match kind {
             // The bit pattern of the double, as `box_value` wrote it.
             Kind::Float => Val::Float(
                 self.builder
                     .build_bit_cast(payload, self.abi.f64, "")
-                    .map_err(llvm)?
+                    .map_err(|error| self.llvm(position, error))?
                     .into_float_value(),
             ),
             Kind::Bool => Val::Bool(
                 self.builder
                     .build_int_truncate(payload, self.abi.i8, "")
-                    .map_err(llvm)?,
+                    .map_err(|error| self.llvm(position, error))?,
             ),
             _ => Val::Int(payload),
         })
