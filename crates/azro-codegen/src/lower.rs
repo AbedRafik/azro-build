@@ -218,7 +218,7 @@ pub mod block;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use azro_ir::{
-    BinaryOp, Block, ErrorCode, Function, Instruction, Kind, Label, Module as IrModule, Op,
+    BinaryOp, Block, ErrorCode, FnName, Function, Instruction, Kind, Label, Module as IrModule, Op,
     OperatorCode, Terminator, Type, UnaryOp, ValueId,
 };
 use azro_ownership::ReleaseMode as Mode;
@@ -226,13 +226,14 @@ use azro_verify_pipeline::{ExplicitFunction, IrPoint};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::{Builder, BuilderError};
 use inkwell::context::Context;
-use inkwell::module::{GlobalValue, Linkage, Module};
+use inkwell::module::{Linkage, Module};
 use inkwell::types::{
     BasicMetadataTypeEnum, BasicTypeEnum, FloatType, FunctionType, IntType, StructType, VoidType,
 };
 use inkwell::values::{
     AggregateValueEnum, ArrayValue, BasicValue, BasicValueEnum, CallSiteValue, FloatValue,
-    FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue, StructValue, ValueKind,
+    FunctionValue, GlobalValue, InstructionValue, IntValue, PhiValue, PointerValue, StructValue,
+    ValueKind,
 };
 use inkwell::{FloatPredicate, IntPredicate};
 
@@ -803,7 +804,6 @@ impl<'ctx> Abi<'ctx> {
             }
             Type::None => Ok(None),
             Type::Own { .. } | Type::Ref { .. } => Ok(Some(self.ptr.into())),
-            other => Err(type_reason(other).expect("a type outside the slice has a reason")),
         }
     }
 
@@ -1334,7 +1334,7 @@ pub fn lower_module_with_releases<'ctx>(
             .iter()
             .find(|function| function.name.as_str() == name)
             .expect("a referenced function of the module");
-        initialise_descriptor(context, module, &abi, function, entry, descriptor)?;
+        initialise_descriptor(context, &module, &abi, function, entry, descriptor)?;
     }
     Ok(module)
 }
@@ -1388,12 +1388,18 @@ fn initialise_descriptor<'ctx>(
                 abi.i8.array_type(7).const_zero().into(),
             ]));
         }
-        let table = module.add_global(abi.param.array_type(params.len() as u32), None, "");
-        table.set_initializer(
-            &abi.param
-                .array_type(params.len() as u32)
-                .const_array(&params),
-        );
+        // A struct of `n` fields `azro_param_t`: the layout of `[n x azro_param_t]`,
+        // which the runtime reads as the array of the parameters.
+        let fields: Vec<BasicTypeEnum<'ctx>> =
+            std::iter::repeat_n(abi.param.into(), params.len()).collect();
+        let table_ty = context.struct_type(&fields, false);
+        let table = module.add_global(table_ty, None, "");
+        let elements: Vec<BasicValueEnum<'ctx>> = params
+            .iter()
+            .copied()
+            .map(BasicValueEnum::StructValue)
+            .collect();
+        table.set_initializer(&context.const_struct(&elements, false));
         table.set_linkage(Linkage::Private);
         table.set_constant(true);
         table.as_pointer_value()
@@ -3592,16 +3598,18 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         ty: &Type,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let build = |error: BuilderError| self.llvm(position, error);
+        let llvm = |error: BuilderError| self.llvm(position, error);
         // `argv` is the third parameter of the entry, after `ctx` and `argc`.
         let argv = self
             .value
             .get_nth_param(2)
             .expect("the argv parameter of a dynamic entry")
             .into_pointer_value();
-        let slot = self
-            .builder
-            .build_gep(
+        // SAFETY: `argv` addresses `argc` boxes of a call through a value, and
+        // the verifier admitted the call with one argument per parameter; the
+        // index is below the count, so the element is within the array.
+        let slot = unsafe {
+            self.builder.build_gep(
                 self.abi.value,
                 argv,
                 &[
@@ -3610,11 +3618,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 ],
                 "",
             )
-            .map_err(build)?;
+        }
+        .map_err(llvm)?;
         let boxed = self
             .builder
             .build_load(self.abi.value, slot, "")
-            .map_err(build)?
+            .map_err(llvm)?
             .into_struct_value();
         let kind = match ty {
             Type::Int => Some(Kind::Int),
@@ -3642,12 +3651,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 &[self.ctx().into(), slot.into(), kinds.into()],
                 "",
             )
-            .map_err(build)?;
+            .map_err(llvm)?;
         let status = self.status(call, position)?;
         let failed = self
             .builder
             .build_int_compare(IntPredicate::NE, status, self.abi.i32.const_zero(), "")
-            .map_err(build)?;
+            .map_err(llvm)?;
         let continuation = self
             .context
             .append_basic_block(self.value, &self.fresh_name("arg_ok"));
@@ -3655,7 +3664,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Some(err) => {
                 self.builder
                     .build_conditional_branch(failed, err, continuation)
-                    .map_err(build)?;
+                    .map_err(llvm)?;
             }
             None => {
                 let fail = self
@@ -3663,7 +3672,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .append_basic_block(self.value, &self.fresh_name("arg_fail"));
                 self.builder
                     .build_conditional_branch(failed, fail, continuation)
-                    .map_err(build)?;
+                    .map_err(llvm)?;
                 self.builder.position_at_end(fail);
                 self.return_error(position)?;
             }
@@ -3672,20 +3681,20 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let payload = self
             .builder
             .build_extract_value(boxed, 1, "")
-            .map_err(build)?
+            .map_err(llvm)?
             .into_int_value();
         Ok(match kind {
             // The bit pattern of the double, as `box_value` wrote it.
             Kind::Float => Val::Float(
                 self.builder
                     .build_bit_cast(payload, self.abi.f64, "")
-                    .map_err(build)?
+                    .map_err(llvm)?
                     .into_float_value(),
             ),
             Kind::Bool => Val::Bool(
                 self.builder
                     .build_int_truncate(payload, self.abi.i8, "")
-                    .map_err(build)?,
+                    .map_err(llvm)?,
             ),
             _ => Val::Int(payload),
         })
