@@ -3048,6 +3048,7 @@ impl<'a> Builder<'a> {
                 script.read(target, at);
                 let rhs = self.expr(value, script)?;
                 let result = self.binary(*op, current, rhs, span)?;
+                self.division_edge(*op, at, script);
                 self.env.insert(target.clone(), result);
                 script.write(target, at);
                 Ok(())
@@ -3375,6 +3376,15 @@ impl<'a> Builder<'a> {
                 // drop flag read that slot; the local has no value of the IR
                 // after the join, so a use of it is refused where it is read.
                 (Some(_), None) | (None, Some(_)) if self.explicit && self.is_owner(&name) => {}
+                // An arm that returns is dead (AZ-0140; F1 of VERIFY-58): no
+                // edge of it reaches the merge, so the name the live arm
+                // defines alone merges as the live arm bound it.
+                (None, Some(else_value)) if then_dead => {
+                    merged.push((name.clone(), else_value.clone()))
+                }
+                (Some(then_value), None) if else_dead => {
+                    merged.push((name.clone(), then_value.clone()))
+                }
                 _ => {
                     return Err(Outside::new(
                         &format!("the local `{name}`, defined in one arm of an `if` only"),
@@ -3469,6 +3479,23 @@ impl<'a> Builder<'a> {
         // a `str` takes its static box where the lowering passes it (ABI
         // 3.3). The verifier decides whether every edge passes a string box.
         let string = self.is_string(&then_value) || self.is_string(&else_value);
+        let then_ty = self.type_of(&then_value);
+        let else_ty = self.type_of(&else_value);
+        // An owner or a reference of the explicit domain merges with a value
+        // of its own type only: it never becomes a box (V12), as the merge of
+        // an `if` does (AZ-0140; F2 of VERIFY-58).
+        if self.explicit && then_ty != else_ty && (then_ty.is_explicit() || else_ty.is_explicit()) {
+            return Err(Outside::new(
+                &format!(
+                    "a conditional expression whose arms have no common type: one arm is {} and \
+                     the other {}; a value of the explicit memory domain merges with a value of its \
+                     own type only and never becomes a box",
+                    describe_type(&then_ty),
+                    describe_type(&else_ty)
+                ),
+                span,
+            ));
+        }
         let ty = if same {
             self.type_of(&then_value)
         } else if string || unknown {
@@ -3646,6 +3673,21 @@ impl<'a> Builder<'a> {
                 ),
                 span,
             )),
+        }
+    }
+
+    /// Records the error edge of a division or a modulo inside a `mem
+    /// explicit` function (AZ-0145, section 3.6, rule 8; V2 of the review
+    /// VERIFY-57): `/`, `//` and `%` lower to a row that tests its divisor
+    /// and raises (`itrue_div`, `ifloor_div`, `imod`, `fdiv`, `ffloor_div`,
+    /// `fmod`), so the ownership body holds a statement that may fail there,
+    /// whose error edge carries the owners held across it to the ladder of
+    /// the block of error handling. The operands were read before it: the
+    /// statement reads nothing more. Only an explicit function is concerned:
+    /// an ordinary one holds no owner.
+    fn division_edge(&self, op: BinOp, at: Position, script: &mut Script) {
+        if self.explicit && matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod) {
+            script.divide(at);
         }
     }
 
@@ -4593,7 +4635,9 @@ impl<'a> Builder<'a> {
             ExprKind::BinOp { left, op, right } => {
                 let lhs = self.expr(left, script)?;
                 let rhs = self.expr(right, script)?;
-                self.binary(*op, lhs, rhs, span)
+                let value = self.binary(*op, lhs, rhs, span)?;
+                self.division_edge(*op, self.lines.position(span.start), script);
+                Ok(value)
             }
             ExprKind::Call { .. } => self.call(expr, script),
             // A list literal (AZ-0099, slice 4b): the boxes of its elements,
@@ -4755,6 +4799,17 @@ enum Event {
     Print {
         at: Position,
     },
+    /// A division or a modulo inside a `mem explicit` function, which may
+    /// fail on a divisor of zero: the integer true division, the integer floor
+    /// division and modulo (R5 and R6) and the float division, floor division
+    /// and modulo test their divisor and raise. Like a call that may fail, it
+    /// gives the analysis an error edge to the block of error handling and the
+    /// ladder that releases there every owner held across it (AZ-0145, rule
+    /// 8; V2 of the review VERIFY-57). The operands were read before, so the
+    /// service reads no local of the ownership body.
+    Division {
+        at: Position,
+    },
     /// `let r = &o` or `let s = r`: a reference local declared.
     RefLocal {
         name: String,
@@ -4855,6 +4910,10 @@ impl Script {
 
     fn print(&mut self, at: Position) {
         self.events.push(Event::Print { at });
+    }
+
+    fn divide(&mut self, at: Position) {
+        self.events.push(Event::Division { at });
     }
 
     fn ref_local(&mut self, name: &str, at: Position) {
@@ -4976,6 +5035,11 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
             Event::Print { at } => {
                 builder.call("print", Vec::new(), true, *at);
             }
+            // A division or a modulo may fail on a divisor of zero: the same
+            // error edge as a call that may fail, and no argument.
+            Event::Division { at } => {
+                builder.call("division", Vec::new(), true, *at);
+            }
             Event::RefLocal { name, at } => {
                 let id = builder.local(name, LocalKind::SharedRef, *at);
                 locals.borrow_mut().insert(name.clone(), id);
@@ -5007,11 +5071,16 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
                 // `elif`) otherwise found the local the then arm declared,
                 // wrote into it instead of declaring its own, and the move
                 // checker refused the program. The names the arms declare
-                // alone are declared again by the merge below.
+                // alone are declared again by the merge below. Each arm
+                // restores them (F4 of VERIFY-58): the replay no longer
+                // depends on the order the builder runs the two arms in.
                 builder.if_else(
                     condition,
                     *at,
-                    |builder| replay(builder, locals, then),
+                    |builder| {
+                        *locals.borrow_mut() = saved.clone();
+                        replay(builder, locals, then)
+                    },
                     |builder| {
                         *locals.borrow_mut() = saved.clone();
                         replay(builder, locals, otherwise)

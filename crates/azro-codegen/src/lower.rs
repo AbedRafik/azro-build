@@ -30,9 +30,9 @@
 //! | `dyn.binop Add` on two string boxes | R18; the status is tested, and the handle of the result goes to a slot every exit releases through R19 |
 //! | `call @f` | `call azro_fn_...`, then `load i32 pending_error` and `icmp ne 0` |
 //! | `print %v` | the box stored to an entry-block slot, then R3, the status tested |
-//! | `raise C` | R7, then the error return |
+//! | `raise C` | R7, then the error return: in the block of error handling of a `mem explicit` function, whose ladder ran; refused elsewhere in one |
 //! | `jump b(..)`, `br` | `br`, and one `phi` per block parameter of the target |
-//! | `ret`, `ret_err`, an implicit error edge | the exit of the bracket, `ret` of the value or of its zero |
+//! | `ret`, `ret_err`, an implicit error edge | the exit of the bracket, `ret` of the value or of its zero; an implicit error edge enters the `err` block first |
 //!
 //! A `str` constant (AZ-0065) is a static datum (ABI 3.2): its bytes in
 //! UTF-8, without a terminator, live in a private constant of the module and
@@ -59,9 +59,11 @@
 //!
 //! The true division (slice R1c): `itrue_div` on two `i64` tests the divisor
 //! (`icmp eq` with 0), and a zero divisor takes an edge of its own where the
-//! lowering raises `AZ_ERR_DIV_BY_ZERO` through R7 and makes the error
-//! return; otherwise both operands are converted with `sitofp` (the `as f64`
-//! of the interpreter) and divided with `fdiv`. `i2f` is that `sitofp`. `fdiv`
+//! lowering raises `AZ_ERR_DIV_BY_ZERO` through R7 and enters the block of
+//! error handling, whose ladder releases the owners held across the division
+//! and whose error return follows (AZ-0145, rule 8); otherwise both operands
+//! are converted with `sitofp` (the `as f64` of the interpreter) and divided
+//! with `fdiv`. `i2f` is that `sitofp`. `fdiv`
 //! on two doubles tests the divisor with `fcmp oeq` with zero (which a
 //! negative zero satisfies and a NaN does not, as `== 0.0` in the interpreter)
 //! and raises the same code. `fmod` raises `AZ_ERR_MOD_BY_ZERO` the same way,
@@ -165,7 +167,13 @@
 //! (AZ-0145), and on the edge of an allocation the ladder finds the drop
 //! flag of its owner clear, since the assignment released the old value
 //! before the service was called. The conditions the lowering tests itself
-//! still return without entering that block. A
+//! (a divisor of zero, `branch_on_condition`) enter that block too: the
+//! translation records their error edges (AZ-0145, section 3.6, rule 8), so
+//! the ladder releases there the owners held across the division. The
+//! terminators `ret_err` and `raise` make the error return in that block
+//! alone; elsewhere in a `mem explicit` function the lowering refuses them,
+//! since the tables hold no error edge for them (the translation emits
+//! neither). A
 //! function that holds a `mem.*` instruction with no
 //! plan is refused: the translation and the lowering never disagree
 //! silently. A function the tables publish as explicit and that holds a
@@ -1537,6 +1545,38 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         self.return_value(self.zero_result(), position, &BTreeSet::new())
     }
 
+    /// The error return of a terminator that raises (`ret_err`, `raise`) in
+    /// the block `label` of the IR it stands. In the block of error handling
+    /// the ladder has run already ([`Self::lower_plan_at`], AZ-0145, slice
+    /// 2), so the error return follows; in any other block of a `mem explicit`
+    /// function the lowering refuses the terminator by name: the analysis
+    /// builds the ladder from the error edges the translation records, and
+    /// the translation emits `ret_err` in the block of error handling alone
+    /// and `raise` nowhere (BACKEND-70, AZ-0145), so an emitter that produced
+    /// one elsewhere would reach the ladder with a state the tables never
+    /// considered: an owner released twice or never. An ordinary function
+    /// holds no owner of the domain and makes the error return as before.
+    /// The block is read from the IR, not from the builder: a ladder whose
+    /// rungs are under a flag leaves the builder in the continuation of its
+    /// last rung, a block appended after the block of error handling.
+    fn raising_terminator_return(
+        &self,
+        position: &str,
+        terminator: &str,
+        label: &str,
+    ) -> Result<(), LoweringError> {
+        if self.release_plan.is_some() && label != "err" {
+            return Err(unsupported(
+                position,
+                format!("{terminator} in a block other than the block of error handling"),
+                "a `mem explicit` function makes its error return in the block of error \
+                 handling alone, where the ladder releases the owners held: the translation \
+                 records no error edge for this terminator",
+            ));
+        }
+        self.return_error(position)
+    }
+
     /// The status of a service call, an `i32` (6.1).
     fn status(
         &self,
@@ -1575,8 +1615,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// The error edge of a condition the lowering tests itself: `br` to a
-    /// fresh block that raises `code` through R7 and makes the error return,
-    /// otherwise to a fresh continuation block where the builder continues.
+    /// fresh block that raises `code` through R7, otherwise to a fresh
+    /// continuation block where the builder continues. The block that raises
+    /// then enters the block of error handling when the function has one,
+    /// where the ladder releases the owners held across the instruction
+    /// (AZ-0145, section 3.6, rule 8; V2 of the review VERIFY-57) and the
+    /// error return follows, like every error edge of a service; a module
+    /// without an error block (one the verifier did not admit) gets the
+    /// error return there.
     fn branch_on_condition(
         &mut self,
         failed: IntValue<'ctx>,
@@ -1598,7 +1644,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         self.builder
             .build_call(self.abi.raise, &[ctx.into(), code_value.into()], "")
             .map_err(|error| self.llvm(position, error))?;
-        self.return_error(position)?;
+        if let Some(err) = self.err_block {
+            self.builder
+                .build_unconditional_branch(err)
+                .map_err(|error| self.llvm(position, error))?;
+        } else {
+            self.return_error(position)?;
+        }
         self.builder.position_at_end(continuation);
         Ok(())
     }
@@ -1744,7 +1796,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .iter()
             .flat_map(|block| block.instrs.iter())
             .filter(|instruction| {
-                matches!(instruction.op, Op::Call { .. }) && instruction.ty == Some(Type::Dynamic)
+                matches!(instruction.op, Op::Call { .. })
+                    && matches!(instruction.ty, Some(Type::Dynamic | Type::Union(_)))
             })
             .filter_map(|instruction| instruction.result.as_ref().map(ValueId::as_str))
             .collect();
@@ -2365,7 +2418,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             },
             true,
         )?;
-        self.lower_terminator(&block.term, &self.position(label, block.instrs.len()))
+        self.lower_terminator(
+            &block.term,
+            &self.position(label, block.instrs.len()),
+            label,
+        )
     }
 
     /// The boxed form of a scalar: the kind byte in `meta`, the payload in
@@ -4436,6 +4493,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         &mut self,
         terminator: &'f Terminator,
         position: &str,
+        label: &str,
     ) -> Result<(), LoweringError> {
         let predecessor = self
             .builder
@@ -4480,13 +4538,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Terminator::Ret { value: None, .. } => {
                 self.return_value(None, position, &BTreeSet::new())?
             }
-            Terminator::RetErr => self.return_error(position)?,
+            Terminator::RetErr => self.raising_terminator_return(position, "ret_err", label)?,
             Terminator::Raise { code, .. } => {
                 let code_value = self.abi.i32.const_int(abi::error_code(*code) as u64, true);
                 self.builder
                     .build_call(self.abi.raise, &[self.ctx().into(), code_value.into()], "")
                     .map_err(|error| self.llvm(position, error))?;
-                self.return_error(position)?;
+                self.raising_terminator_return(position, "raise", label)?
             }
             Terminator::RaiseType { .. } | Terminator::RaiseUndefined { .. } => {
                 return Err(unsupported(

@@ -570,6 +570,23 @@ fn a_branch_assigns_and_the_value_merges() {
         pipe_lines(&report)
     );
     assert!(!report.artifact_permitted);
+
+    // An arm that returns is dead (AZ-0140; F1 of VERIFY-58): the name the
+    // live arm defines alone merges, where the name an arm that falls through
+    // defines alone cannot be read after the `if`. Before the repair the two
+    // programs were refused like the one above.
+    for source in [
+        "@verify contracts\n\nfn pick(a: int, b: int) -> int:\n    if a > b:\n        return 1\n    else:\n        let d = 2\n    d\n",
+        "@verify contracts\n\nfn pick(a: int, b: int) -> int:\n    if a > b:\n        let d = 2\n    else:\n        return 1\n    d\n",
+    ] {
+        let report = pipe_report(source);
+        assert!(
+            report.diagnostics.is_empty(),
+            "{source}{}",
+            pipe_lines(&report)
+        );
+        assert!(report.artifact_permitted, "{source}{}", pipe_lines(&report));
+    }
 }
 
 #[test]
