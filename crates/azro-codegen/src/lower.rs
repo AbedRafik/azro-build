@@ -20,6 +20,7 @@
 //! | `iadd isub imul`, `band bor bxor` | `add sub mul`, `and or xor` on `i64`, no `nsw`, no `nuw` |
 //! | `ineg`, `bnot` | `sub i64 0, %a`, `xor i64 %a, -1` |
 //! | `fneg`, `fadd fsub fmul` | `fneg`, `fadd fsub fmul` on `double`, no fast-math flag |
+//! | `fsqrt` | the intrinsic `llvm.sqrt.f64` on a `double` (the `math.sqrt` of the language, AZ-0121) |
 //! | `fpow` | the intrinsic `llvm.pow.f64` on two `double`s |
 //! | `ipow -> int` | the wrapping power by squaring: a loop of `mul` and `select` on `i64` |
 //! | `ifloor_div`, `imod` | R5 and R6; the status is tested before the result is read |
@@ -76,6 +77,8 @@
 //! The floats of slice R1d: `fneg` is `fneg`; `fadd`, `fsub` and `fmul` are
 //! the `double` operations, no fast-math flag; `fpow` calls the intrinsic
 //! `llvm.pow.f64` (the `powf` of the interpreter, no service of the runtime);
+//! `fsqrt`, the `math.sqrt` of the language through an import (AZ-0121),
+//! calls the intrinsic `llvm.sqrt.f64` the same way;
 //! `ffloor_div` tests its divisor like `fdiv` (`b == 0.0` raises `division
 //! by zero`), divides and floors with `llvm.floor.f64`. The comparisons
 //! `feq fne flt fle fgt fge` are `fcmp oeq une olt ole ogt oge`: the ordered
@@ -431,6 +434,8 @@ struct Abi<'ctx> {
     floor: FunctionValue<'ctx>,
     /// The intrinsic `llvm.pow.f64`, for `fpow`.
     pow: FunctionValue<'ctx>,
+    /// The intrinsic `llvm.sqrt.f64`, for `fsqrt`.
+    sqrt: FunctionValue<'ctx>,
     /// The type of a pointer, for the slots of the owners and the addresses.
     ptr: inkwell::types::PointerType<'ctx>,
 }
@@ -441,6 +446,12 @@ struct Abi<'ctx> {
 /// The name is declared here until the ABI page of the codegen is opened to
 /// this slice; its row is in `RUNTIME_ABI.md`.
 const R37_NOT_INDEXABLE: &str = "azro_err_not_indexable";
+
+/// The LLVM intrinsic of the square root of a `double`, for `fsqrt`: the
+/// `math.sqrt` of the language (AZ-0121), IEEE 754, never a service of the
+/// runtime. The name is declared here until the ABI page of the codegen is
+/// opened to this slice, as R37 above is.
+const LLVM_SQRT_F64: &str = "llvm.sqrt.f64";
 
 impl<'ctx> Abi<'ctx> {
     /// A named struct of the ABI listings, with its body.
@@ -700,6 +711,11 @@ impl<'ctx> Abi<'ctx> {
             Self::fn_type(&void, &[f64.into(), f64.into()], Some(f64.into())),
             None,
         );
+        let sqrt = module.add_function(
+            LLVM_SQRT_F64,
+            Self::fn_type(&void, &[f64.into()], Some(f64.into())),
+            None,
+        );
         // R20: `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
         // int64_t size, int64_t align, int32_t allocator)` (AZ-0145).
         let mem_alloc = module.add_function(
@@ -759,6 +775,7 @@ impl<'ctx> Abi<'ctx> {
             mem_release,
             floor,
             pow,
+            sqrt,
             ptr,
         }
     }
@@ -3994,6 +4011,17 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                             .map_err(|error| self.llvm(position, error))?,
                     ),
                 ),
+                // The square root of the language, `math.sqrt(x)`
+                // (AZ-0121): the intrinsic `llvm.sqrt.f64`, IEEE 754, never
+                // a service of the runtime. The translation converted an
+                // `int` argument with `i2f` before.
+                (UnaryOp::FSqrt, Val::Float(float)) => {
+                    let call = self
+                        .builder
+                        .build_call(self.abi.sqrt, &[float.into()], &name)
+                        .map_err(|error| self.llvm(position, error))?;
+                    define(self, Val::Float(self.float_of_call(call, position)?))
+                }
                 (op, _) => {
                     return Err(unsupported(
                         position,
