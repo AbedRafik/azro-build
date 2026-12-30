@@ -738,6 +738,7 @@ pub struct Module {
     pub functions: Vec<Function>,
 }
 
+pub mod kinds;
 pub mod managed;
 pub mod printer;
 pub mod strings;
