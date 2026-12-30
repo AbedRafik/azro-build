@@ -117,6 +117,11 @@ pub struct LastUseRelease {
     pub point: crate::cfg::Point,
     /// The position of the statement after which the release runs.
     pub position: Position,
+    /// The position of the statement that may fail whose entry is the point
+    /// of the site (AZ-0145, A8): the owner is dead entering it, so the
+    /// release runs before that statement, before its error edge leaves, and
+    /// never after the operation that may fail. `None` at every other site.
+    pub before_raise: Option<Position>,
     pub mode: ReleaseMode,
 }
 
@@ -181,6 +186,9 @@ pub struct Site {
     pub point: Point,
     /// The position of the statement after which the release runs.
     pub position: Position,
+    /// The position of the statement that may fail at whose entry the site
+    /// lies ([`LastUseRelease::before_raise`]).
+    pub before_raise: Option<Position>,
     pub condition: ReleaseCondition,
 }
 
@@ -363,11 +371,26 @@ pub fn last_use_sites(
                 &uninit[index],
                 &maybe_init[index],
             ) {
+                // The first statement at or after the point of the site, in
+                // its block, that may fail: the owner is dead from the site to
+                // it, so its release runs before that statement, ahead of its
+                // error edge (A8; the leak of a last use before a division of
+                // the same statement, TYPES-20). A definition of the owner
+                // ends the search: it releases the old value itself.
+                let statements = &block.statements;
+                let before_raise = statements[point.index..]
+                    .iter()
+                    .take_while(|statement| {
+                        definition(&statement.kind).is_none_or(|target| target.base != local)
+                    })
+                    .find(|statement| statement.kind.can_fail())
+                    .map(|statement| statement.position);
                 sites.push(Site {
                     leaf,
                     local,
                     point,
                     position: position_at(body, previous),
+                    before_raise,
                     condition,
                 });
             }
@@ -540,6 +563,7 @@ pub fn analyze_cleanup(
             place: place_name(body, &paths.paths[site.leaf.0].place),
             point: site.point,
             position: site.position,
+            before_raise: site.before_raise,
             mode,
         });
     }
