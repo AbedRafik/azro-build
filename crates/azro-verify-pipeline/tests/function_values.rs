@@ -187,23 +187,77 @@ fn map_and_filter_with_a_named_function_or_a_lambda_are_the_two_forms() {
     assert_eq!(text.matches(" = list.map ").count(), 2, "{text}");
 }
 
+/// A lambda that captures a parameter or a local of its enclosing function
+/// (AZ-0066, slice 2): the lambda lifts into a function whose first
+/// parameter is its environment, the captured names read the environment at
+/// the entry, and the value of the lambda is `fn.closure` of the captured
+/// values, read where the arrow stands.
 #[test]
-fn a_lambda_that_captures_is_refused_by_name() {
-    let diagnostic = refused("fn make_adder(n)\n    return x => x + n\nlet add3 = make_adder(3)\n");
+fn a_lambda_that_captures_lifts_with_its_environment() {
+    let text =
+        text("fn make_adder(n)\n    return x => x + n\nlet add3 = make_adder(3)\n? add3(4)\n");
+    assert!(
+        text.contains("fn @<lambda 2:12>(%<lambda 2:12>.env: function, %x.p: int)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(" = closure.get %<lambda 2:12>.env, 0 -> dynamic"),
+        "{text}"
+    );
+    assert!(text.contains(" = fn.closure @<lambda 2:12>, ["), "{text}");
+    assert!(!text.contains("fn.ref @<lambda"), "{text}");
+}
+
+/// Two names are captured in the order of their names, each as a box; a
+/// `function` value is captured as the box it is.
+#[test]
+fn two_names_are_captured_in_the_order_of_their_names() {
+    let text = text(
+        "fn pair(a, b)\n    let c = a + b\n    return x => x + a + c\nlet f = pair(1, 2)\n? f(3)\n",
+    );
+    let creation = text
+        .lines()
+        .find(|line| line.contains(" = fn.closure "))
+        .expect("the creation");
+    // `a` is a scalar boxed for the environment; `c` too: two boxes.
+    assert!(creation.contains(", [%t2, %t3] -> function"), "{creation}");
+    assert!(
+        text.contains(" = closure.get %<lambda 3:12>.env, 0 -> dynamic @3:12"),
+        "{text}"
+    );
+    assert!(
+        text.contains(" = closure.get %<lambda 3:12>.env, 1 -> dynamic @3:12"),
+        "{text}"
+    );
+    // Each captured scalar comes back through an `unbox` typed as it was.
+    assert_eq!(text.matches(" = unbox ").count(), 2, "{text}");
+}
+
+/// The corpus case `syntax_closure`: a lambda capturing a parameter,
+/// returned by its function, bound at the top level and called after the
+/// frame that created it ended.
+#[test]
+fn the_closure_case_translates() {
+    let text = text(
+        "fn make_adder(n)\n    return x => x + n\nlet add3 = make_adder(3)\nlet add10 = make_adder(10)\n? add3(4)\n? add10(4)\n",
+    );
+    assert_eq!(text.matches(" = fn.closure ").count(), 1, "{text}");
+    assert_eq!(text.matches(" = dyn.call ").count(), 2, "{text}");
+}
+
+/// A lambda at the top level captures a module-level binding: refused by
+/// name, since the module-level bindings wait for a later slice.
+#[test]
+fn a_lambda_that_captures_a_module_level_binding_is_refused_by_name() {
+    let diagnostic = refused("n = 3\nlet f = x => x + n\n");
     assert!(
         diagnostic.message.contains(
-            "a lambda that captures `n`, a parameter or a local of its enclosing function: a \
-             capturing lambda is outside this slice (the capture is the next slice)"
+            "a lambda that captures `n`, a module-level binding: a lambda may capture a parameter or a \
+             local of its enclosing function alone"
         ),
         "{diagnostic:?}"
     );
-    assert_eq!((diagnostic.line, diagnostic.column), (2, 12));
-    // A local of the module body is captured too.
-    let diagnostic = refused("n = 3\nlet f = x => x + n\n");
-    assert!(
-        diagnostic.message.contains("a lambda that captures `n`"),
-        "{diagnostic:?}"
-    );
+    assert_eq!((diagnostic.line, diagnostic.column), (2, 9));
 }
 
 #[test]
@@ -304,4 +358,22 @@ fn a_function_value_is_printed_and_put_in_a_list_as_a_box() {
     let text = print_module(&module);
     assert!(text.contains("list.new [%f1]"), "{text}");
     assert!(!text.contains("box %f1"), "{text}");
+}
+
+/// The programs of the native closure tests of `azro-codegen`
+/// (`source_to_native.rs`, AZ-0066 slice 2) translate and pass the verifier
+/// of the Typed IR: a lowered program is admitted only once its Typed IR is
+/// verified, and a call through a value is written on a name in each.
+#[test]
+fn the_programs_of_the_native_closure_tests_translate_and_verify() {
+    for source in [
+        "fn local()\n    let k = 10\n    return x => x + k\nlet f = local()\n? f(5)\n",
+        "fn param(n)\n    return x => x * n\nlet f = param(3)\n? f(4)\n",
+        "fn two(a, b)\n    let c = a * b\n    return x => x + a + c\nlet f = two(2, 5)\n? f(1)\n",
+        "fn make()\n    let n = 1\n    let f = x => x + n\n    n = 100\n    return f\nlet g = make()\n? g(5)\n",
+        "fn make(n)\n    return x => x + n\nlet total = 0\nlet i = 0\nwhile i < 3\n    let f = make(i)\n    let r = f(10)\n    total = total + r\n    i = i + 1\n? total\n",
+        "fn make_adder(n)\n    return x => x + n\nlet add3 = make_adder(3)\nlet add10 = make_adder(10)\n? add3(4)\n? add10(4)\n",
+    ] {
+        translated(source);
+    }
 }

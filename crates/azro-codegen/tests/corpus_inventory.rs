@@ -86,6 +86,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0066, slice 1): a function as a value, a lambda without captures and a call through a value, through `fn.ref`, the dynamic entries and R13; the driver waits for its hand-built fixture",
     ),
     (
+        "syntax_closure",
+        "accepted from source by the native entry (AZ-0066, slice 2): a lambda that captures a parameter of its enclosing function lifts with an environment on the managed heap, is returned and is called after its frame ended, through `fn.closure`, R39, R40 and R13; the driver waits for its hand-built fixture",
+    ),
+    (
         "mem_explicit_probe",
         "accepted from source by the native entry (AZ-0145, slice 1b): a `mem explicit` function is translated with its ownership analysis and its releases follow the plan of the analysis through R20 and R21; the driver waits for a hand-built fixture",
     ),
@@ -391,10 +395,6 @@ pub const CLASS: Reason = Reason::translated(
     "a class definition, its constructor, its instances and its methods: the translation has no rule for them; no slice lifts it",
     "a class definition",
 );
-pub const CAPTURING_LAMBDA: Reason = Reason::translated(
-    "a lambda that captures a parameter or a local of its enclosing function: refused by name; the capture is the next slice of AZ-0066 (a lambda without captures and a function as a value are admitted since its first slice)",
-    "a lambda that captures",
-);
 pub const DEFAULT_ARGUMENT: Reason = Reason::translated(
     "a parameter with a default value, of a function or of a lambda, and a call that names its arguments: the translation has no rule for them; no slice lifts it",
     "has a default value",
@@ -506,7 +506,6 @@ const REFUSED_L0: &[Refused] = &[
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
     refused("syntax_class", &CLASS, 2, 1),
-    refused("syntax_closure", &CAPTURING_LAMBDA, 3, 12),
     refused(
         "syntax_fn_default_and_named_arguments",
         &DEFAULT_ARGUMENT,
@@ -911,7 +910,6 @@ reason! {
     an_async_function_is_refused => ASYNC_AWAIT, "async_await", ["async fn answer()\n    return 42\n", 1, 1];
     the_repetition_of_a_string_is_refused => STRING_REPETITION, "string_repetition", ["? \"ab\" * 3\n", 1, 3, "s = \"ab\"\n? s * 2\n", 2, 3];
     a_class_definition_is_refused => CLASS, "class", ["class Point\n    fn sum(self)\n        return 1\n", 1, 1];
-    a_capturing_lambda_is_refused => CAPTURING_LAMBDA, "capturing_lambda", ["fn make(n)\n    return x => x + n\n", 2, 12];
     a_parameter_with_a_default_value_is_refused => DEFAULT_ARGUMENT, "default_argument", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n", 1, 1];
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];

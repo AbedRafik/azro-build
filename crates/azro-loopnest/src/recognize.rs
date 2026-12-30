@@ -728,6 +728,8 @@ impl<'a> Recognizer<'a> {
             // that holds a form the loop nest does not model is.
             | Op::ListMap { .. }
             | Op::ListFilter { .. }
+            | Op::FnClosure { .. }
+            | Op::ClosureGet { .. }
             | Op::FnRef { .. } => Err(at!(Unsupported)),
         }
     }

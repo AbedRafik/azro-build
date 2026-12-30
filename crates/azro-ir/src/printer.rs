@@ -184,6 +184,10 @@ fn op_text(op: &Op) -> String {
         Op::FnRef { callee } => format!("fn.ref {callee}"),
         Op::ListMap { list, callback } => format!("list.map {list}, {callback}"),
         Op::ListFilter { list, callback } => format!("list.filter {list}, {callback}"),
+        Op::FnClosure { callee, captured } => {
+            format!("fn.closure {callee}, [{}]", values(captured))
+        }
+        Op::ClosureGet { env, index } => format!("closure.get {env}, {index}"),
     }
 }
 

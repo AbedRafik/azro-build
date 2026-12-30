@@ -49,7 +49,7 @@ use super::object::{self, DICT_SLOT_OFFSET, HEADER_BYTES, LIST_SLOT_OFFSET};
 use super::state;
 use super::{
     COLLECTION_LIMIT, Element, FIRST_LIST_CAPACITY, MAX_COMPARISON_DEPTH, MAX_DICT_CAPACITY,
-    ManagedDict, ManagedList, ManagedString, NO_HANDLE, STRING_CHAR_LIMIT,
+    ManagedDict, ManagedEnvironment, ManagedList, ManagedString, NO_HANDLE, STRING_CHAR_LIMIT,
 };
 use crate::explicit::rooted::{ManagedRef, RootHandle, Rooted};
 use crate::explicit::status::Status;
@@ -351,7 +351,7 @@ fn handle_carrying_reference(ctx: &AzroThread, handle: u64) -> Result<ManagedRef
     let address = address_of(reference)?;
     if !matches!(
         object::header_kind(header_at(address)),
-        kind::STR | kind::LIST | kind::DICT
+        kind::STR | kind::LIST | kind::DICT | kind::ENVIRONMENT
     ) {
         return Err(HeapError::Runtime(
             "a value of a kind that carries no handle was given to the global root table"
@@ -869,9 +869,10 @@ pub fn list_map(
             continue;
         };
         // A kept element is the element itself: the root released after the
-        // store is its own. A result of the callback carries its own handle.
+        // store is its own. A result of the callback carries its own handle,
+        // as a closure carries the handle of its environment (AZ-0066, slice 2).
         let kept = stored.meta == element_box.meta && stored.payload == element_box.payload;
-        let carries_handle = !kept && matches!(stored.kind(), kind::STR | kind::LIST | kind::DICT);
+        let carries_handle = !kept && carries_handle(&stored);
         let appended =
             element_of_box(ctx, &stored).and_then(|element| list_append(ctx, &built, element));
         if rooted {
@@ -915,6 +916,14 @@ pub fn element_of_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Element
     element_of_box_unrecorded(ctx, value).map_err(|error| fail(ctx, error))
 }
 
+/// Whether the box `value` carries a handle in its payload: a managed
+/// string, a list, a dict, or a function box flagged as a closure, whose
+/// handle names the environment (AZ-0066, slice 2).
+fn carries_handle(value: &AzroValue) -> bool {
+    matches!(value.kind(), kind::STR | kind::LIST | kind::DICT)
+        || (value.kind() == kind::FUNCTION && value.meta & kind::FUNCTION_CLOSURE != 0)
+}
+
 /// The element of `value` (see [`element_of_box`]); its refusals carry their
 /// error without recording it in the thread state. The handle of a box may
 /// name a slot of the table of the global roots (AZ-0149): a value read from
@@ -926,18 +935,35 @@ fn element_of_box_unrecorded(ctx: &AzroThread, value: &AzroValue) -> Result<Elem
         | kind::BOOL
         | kind::NONE
         | kind::STR_STATIC
-        | kind::FUNCTION
         | kind::NATIVE_FUNCTION => Ok(Element::immediate(value.meta, value.payload)),
-        kind::STR | kind::LIST | kind::DICT => {
+        // A function box that is a closure carries the handle of its
+        // environment (AZ-0066, slice 2); a function box without the flag
+        // names a static descriptor.
+        kind::FUNCTION if value.meta & kind::FUNCTION_CLOSURE == 0 => {
+            Ok(Element::immediate(value.meta, value.payload))
+        }
+        kind::STR | kind::LIST | kind::DICT | kind::FUNCTION => {
             let reference = reference_of_handle(ctx, value.payload)?;
             let address = address_of(reference)?;
-            if object::header_kind(header_at(address)) != value.kind() {
+            let expected = if value.kind() == kind::FUNCTION {
+                kind::ENVIRONMENT
+            } else {
+                value.kind()
+            };
+            if object::header_kind(header_at(address)) != expected {
                 return Err(HeapError::Runtime(format!(
                     "a handle to a box of kind {} names an object of another kind",
                     value.kind()
                 )));
             }
-            Ok(Element::referenced(value.kind(), reference))
+            // The flag of a closure stays in `meta`, so the box rebuilt from
+            // the element is a closure again.
+            let meta = u64::from(value.kind()) | (value.meta & kind::FUNCTION_CLOSURE);
+            Ok(Element {
+                meta,
+                payload: 0,
+                reference,
+            })
         }
         other => Err(HeapError::Runtime(format!(
             "a box of kind {other} is not an element of a collection"
@@ -977,7 +1003,7 @@ pub fn box_of_element(ctx: &mut AzroThread, element: Element) -> Result<AzroValu
         };
         u64::from(kind) | (length << 8)
     } else {
-        u64::from(kind)
+        element.meta
     };
     Ok(AzroValue {
         meta,
@@ -2122,9 +2148,36 @@ fn store_element_words(
     payload: u64,
     reference: u64,
 ) -> Result<(), HeapError> {
-    let reference_word = object::list_reference_offset(capacity, index);
-    // SAFETY: the entry `index` is within a live list storage of `capacity`
-    // elements; its reference word is loaded atomically, as its stores are.
+    let [meta_word, payload_word, reference_word] = [
+        object::list_meta_offset(capacity, index),
+        object::list_payload_offset(capacity, index),
+        object::list_reference_offset(capacity, index),
+    ];
+    store_words_at(
+        ctx,
+        address,
+        [meta_word, payload_word, reference_word],
+        meta,
+        payload,
+        reference,
+    )
+}
+
+/// Stores the three words of one element at `words` (the offsets of `meta`,
+/// `payload` and the reference word) into the object at `address`: the two
+/// words as plain words, and the reference word through the barrier of LXR
+/// before its atomic store ([`store_element_words`] gives the rule).
+fn store_words_at(
+    ctx: &mut AzroThread,
+    address: Address,
+    words: [usize; 3],
+    meta: u64,
+    payload: u64,
+    reference: u64,
+) -> Result<(), HeapError> {
+    let [meta_word, payload_word, reference_word] = words;
+    // SAFETY: the entry is within a live object; its reference word is
+    // loaded atomically, as its stores are.
     let old = unsafe { atomic_word(address + reference_word).load(Ordering::Relaxed) };
     if old != 0 || reference != 0 {
         let mutator = bound_mutator(ctx)?;
@@ -2144,11 +2197,133 @@ fn store_element_words(
     // SAFETY: the three words of the entry are within the object; the
     // reference word is stored atomically, after the barrier.
     unsafe {
-        (address + object::list_meta_offset(capacity, index)).store(meta);
-        (address + object::list_payload_offset(capacity, index)).store(payload);
+        (address + meta_word).store(meta);
+        (address + payload_word).store(payload);
         atomic_word(address + reference_word).store(reference, Ordering::Relaxed);
     }
     Ok(())
+}
+
+/// Creates the environment of a closure (AZ-0066, slice 2) holding the
+/// `values` the lambda captured, in order, and roots it in a new handle slot
+/// of `ctx`. `descriptor` is the address of the static descriptor of the
+/// lifted function, which R13 reads for the name and the parameters of the
+/// closure. The object is rooted before any captured reference is stored
+/// into it, since the allocation may run a pause (the birth rule), and each
+/// reference word goes through the barrier of LXR. An exhausted heap is
+/// [`HeapError::OutOfMemory`]; a count over [`COLLECTION_LIMIT`] is the
+/// error 13, tested before anything is allocated.
+pub fn new_environment(
+    ctx: &mut AzroThread,
+    descriptor: u64,
+    values: &[Element],
+) -> Result<Rooted<ManagedEnvironment>, HeapError> {
+    let count = values.len();
+    if count > COLLECTION_LIMIT {
+        return Err(fail(
+            ctx,
+            HeapError::SizeLimit {
+                limit: COLLECTION_LIMIT,
+            },
+        ));
+    }
+    let address = alloc_object(
+        ctx,
+        kind::ENVIRONMENT,
+        count as u64,
+        object::environment_bytes(count),
+        |address| {
+            // SAFETY: the allocation covers the header word, the descriptor
+            // word and the three arrays, which are zeroed over their extent.
+            unsafe {
+                (address + object::ENVIRONMENT_DESCRIPTOR_OFFSET).store(descriptor);
+                let first = address + HEADER_BYTES + object::OBJECT_ALIGN;
+                std::ptr::write_bytes(
+                    first.to_mut_ptr::<u64>(),
+                    0,
+                    object::LIST_ENTRY_WORDS * count,
+                );
+            }
+        },
+    )?;
+    let rooted = root_new_object::<ManagedEnvironment>(ctx, address);
+    for (index, element) in values.iter().enumerate() {
+        store_words_at(
+            ctx,
+            address,
+            object::environment_offsets(count, index),
+            element.meta,
+            element.payload,
+            element.reference.bits(),
+        )?;
+    }
+    Ok(rooted)
+}
+
+/// The environment the handle `handle` names (the payload of a function box
+/// flagged as a closure), checked to name a live object of the kind.
+pub fn environment_of_handle(
+    ctx: &mut AzroThread,
+    handle: u64,
+) -> Result<Rooted<ManagedEnvironment>, HeapError> {
+    let environment = Rooted::<ManagedEnvironment>::from_handle(RootHandle::from_bits(handle));
+    environment_address(ctx, &environment).map_err(|error| fail(ctx, error))?;
+    Ok(environment)
+}
+
+/// The address of the static descriptor of the lifted function whose
+/// environment `handle` names, read through the handle. Allocates nothing,
+/// never collects (M3).
+pub fn environment_descriptor(ctx: &mut AzroThread, handle: u64) -> Result<u64, HeapError> {
+    let environment = Rooted::<ManagedEnvironment>::from_handle(RootHandle::from_bits(handle));
+    let address = environment_address(ctx, &environment).map_err(|error| fail(ctx, error))?;
+    // SAFETY: the object is a live environment; its second word names the
+    // static descriptor.
+    Ok(unsafe { (address + object::ENVIRONMENT_DESCRIPTOR_OFFSET).load::<u64>() })
+}
+
+/// The captured value at `index` of the environment `environment`: its two
+/// words and the reference of its object, as [`list_get`] reads an element.
+/// An index out of range is an internal error of the runtime. Allocates
+/// nothing on the managed heap and never collects (M3).
+pub fn environment_get(
+    ctx: &mut AzroThread,
+    environment: &Rooted<ManagedEnvironment>,
+    index: usize,
+) -> Result<Element, HeapError> {
+    let address = environment_address(ctx, environment).map_err(|error| fail(ctx, error))?;
+    let count = object::header_data(header_at(address)) as usize;
+    if index >= count {
+        return Err(fail(ctx, out_of_range(index, count)));
+    }
+    let [meta, payload, reference] = object::environment_offsets(count, index);
+    // SAFETY: the index is below the count, so the three words are within the
+    // object; the reference word is loaded atomically, as its stores are.
+    Ok(unsafe {
+        Element {
+            meta: (address + meta).load::<u64>(),
+            payload: (address + payload).load::<u64>(),
+            reference: ManagedRef::from_bits(
+                atomic_word(address + reference).load(Ordering::Relaxed),
+            ),
+        }
+    })
+}
+
+/// The address of the environment `environment` names through its handle,
+/// which must name a live object of the kind.
+fn environment_address(
+    ctx: &mut AzroThread,
+    environment: &Rooted<ManagedEnvironment>,
+) -> Result<Address, HeapError> {
+    let reference = environment.load(ctx).map_err(unknown_handle)?;
+    let address = address_of(reference)?;
+    if object::header_kind(header_at(address)) != kind::ENVIRONMENT {
+        return Err(HeapError::Runtime(
+            "a handle to the environment of a closure names an object of another kind".to_owned(),
+        ));
+    }
+    Ok(address)
 }
 
 /// Copies the `capacity` elements of the list storage `from` into the list

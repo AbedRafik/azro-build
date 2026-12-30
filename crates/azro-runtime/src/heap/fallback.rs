@@ -6,7 +6,8 @@
 //! the handle that names no slot: there is nothing to release, on any target.
 
 use super::{
-    Element, HeapError, ManagedDict, ManagedList, ManagedString, NO_HANDLE, StringOperand,
+    Element, HeapError, ManagedDict, ManagedEnvironment, ManagedList, ManagedString, NO_HANDLE,
+    StringOperand,
 };
 use crate::AzroThread;
 use crate::AzroValue;
@@ -147,6 +148,38 @@ pub fn list_append(
 
 /// Refuses: there is no collector on this target, so no element is read and
 /// the callback of R38 is never called.
+/// The environment of a closure is not created on a target without a
+/// managed heap (AZ-0066, slice 2).
+pub fn new_environment(
+    ctx: &mut AzroThread,
+    _descriptor: u64,
+    _values: &[Element],
+) -> Result<Rooted<ManagedEnvironment>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No environment exists on this target (AZ-0066, slice 2).
+pub fn environment_of_handle(
+    ctx: &mut AzroThread,
+    _handle: u64,
+) -> Result<Rooted<ManagedEnvironment>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No environment exists on this target (AZ-0066, slice 2).
+pub fn environment_descriptor(ctx: &mut AzroThread, _handle: u64) -> Result<u64, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No environment exists on this target (AZ-0066, slice 2).
+pub fn environment_get(
+    ctx: &mut AzroThread,
+    _environment: &Rooted<ManagedEnvironment>,
+    _index: usize,
+) -> Result<Element, HeapError> {
+    Err(fail(ctx))
+}
+
 pub fn list_map(
     ctx: &mut AzroThread,
     _list: &Rooted<ManagedList>,

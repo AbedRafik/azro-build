@@ -148,6 +148,7 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         // the list forms are; `fn.ref` names a function of the module, a value no transformation
         // decides about, so it stays under the same opaque family.
         Op::ListMap { .. } | Op::ListFilter { .. } | Op::FnRef { .. } => "dynamic-operations",
+        Op::FnClosure { .. } | Op::ClosureGet { .. } => "dynamic-operations",
     }
 }
 

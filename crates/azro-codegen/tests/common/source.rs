@@ -46,6 +46,7 @@ pub const ACCEPTED: &[&str] = &[
     "syntax_augmented_assignment",
     "syntax_membership_and_identity",
     "syntax_first_class_functions",
+    "syntax_closure",
     "syntax_repeat",
     "syntax_unless",
     "syntax_until",

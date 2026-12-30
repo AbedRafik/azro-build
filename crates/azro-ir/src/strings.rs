@@ -321,14 +321,20 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                         }
                         // Rule 5: a new list and a read element may carry a
                         // handle, as a new dict and a read value (slice 4d),
-                        // and the new list of `list.map` and `list.filter`
-                        // (AZ-0066).
+                        // the new list of `list.map` and `list.filter`
+                        // (AZ-0066), and the environment of a closure and a
+                        // captured value read from it (AZ-0066, slice 2): the
+                        // handle of the environment is released by the frame
+                        // that created the lambda, unless the function value
+                        // leaves with a returned box.
                         Op::ListNew { .. }
                         | Op::ListGet { .. }
                         | Op::ListMap { .. }
                         | Op::ListFilter { .. }
                         | Op::DictNew { .. }
-                        | Op::DictGet { .. } => {
+                        | Op::DictGet { .. }
+                        | Op::FnClosure { .. }
+                        | Op::ClosureGet { .. } => {
                             changed |= plan.managed.insert(id);
                         }
                         _ => {}

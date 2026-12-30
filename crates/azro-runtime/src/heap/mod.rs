@@ -82,10 +82,11 @@ pub use error::HeapError;
 #[cfg(not(all(unix, feature = "managed-heap")))]
 pub use fallback::{
     bind, box_of_element, collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle,
-    dict_reference, dict_set, element_of_box, global_live_slots, global_load, global_register,
-    global_release, global_store, hash_of_key, initialize, is_live, key_text, list_append,
-    list_get, list_has, list_len, list_map, list_of_handle, list_reference, list_set, load_slot,
-    new_dict, new_list, new_string, release, same_object, shutdown, unbind, values_equal,
+    dict_reference, dict_set, element_of_box, environment_descriptor, environment_get,
+    environment_of_handle, global_live_slots, global_load, global_register, global_release,
+    global_store, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_has,
+    list_len, list_map, list_of_handle, list_reference, list_set, load_slot, new_dict,
+    new_environment, new_list, new_string, release, same_object, shutdown, unbind, values_equal,
     with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
     with_string_reference, with_two_string_handles,
 };
@@ -94,10 +95,11 @@ pub use globals::GlobalHandle;
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use imp::{
     bind, box_of_element, collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle,
-    dict_reference, dict_set, element_of_box, global_live_slots, global_load, global_register,
-    global_release, global_store, hash_of_key, initialize, is_live, key_text, list_append,
-    list_get, list_has, list_len, list_map, list_of_handle, list_reference, list_set, load_slot,
-    new_dict, new_list, new_string, release, same_object, shutdown, unbind, values_equal,
+    dict_reference, dict_set, element_of_box, environment_descriptor, environment_get,
+    environment_of_handle, global_live_slots, global_load, global_register, global_release,
+    global_store, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_has,
+    list_len, list_map, list_of_handle, list_reference, list_set, load_slot, new_dict,
+    new_environment, new_list, new_string, release, same_object, shutdown, unbind, values_equal,
     with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
     with_string_reference, with_two_string_handles,
 };
@@ -285,6 +287,14 @@ pub struct ManagedList;
 /// `Rooted<ManagedDict>` carries the handle; the type itself has no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedDict;
+
+/// The type a handle to the environment of a closure names
+/// ([`crate::kind::ENVIRONMENT`], 26): the captured values of a lambda, read
+/// by value where the lambda was written (AZ-0066, slice 2). A
+/// `Rooted<ManagedEnvironment>` carries the handle; the type itself has no
+/// value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedEnvironment;
 
 /// The reference of a managed object as the collector sees it: the address of
 /// its header word, or zero for no object. It rides in the slot of a handle.
