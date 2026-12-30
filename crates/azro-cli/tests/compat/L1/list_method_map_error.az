@@ -1,0 +1,6 @@
+# Freezes that an error of the callback of `map` ends the call: the output of the
+# calls that ran is kept and no list is printed.
+fn broken(x)
+    ? x
+    x // 0
+? [1, 2].map(broken)

@@ -389,7 +389,6 @@ refused!(
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
 refused!(a_class_is_refused, "syntax_class", "a class");
 refused!(an_import_is_refused, "syntax_import", "an import");
-refused!(a_lambda_is_refused, "syntax_lambda", "");
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 refused!(
     a_nested_function_is_refused,

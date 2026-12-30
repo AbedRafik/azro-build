@@ -226,7 +226,7 @@ use azro_verify_pipeline::{ExplicitFunction, IrPoint};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::{Builder, BuilderError};
 use inkwell::context::Context;
-use inkwell::module::{Linkage, Module};
+use inkwell::module::{GlobalValue, Linkage, Module};
 use inkwell::types::{
     BasicMetadataTypeEnum, BasicTypeEnum, FloatType, FunctionType, IntType, StructType, VoidType,
 };
@@ -264,11 +264,13 @@ fn type_reason(ty: &Type) -> Option<&'static str> {
         | Type::Str
         | Type::Dynamic
         | Type::Union(_)
+        // A function value is a box (AZ-0066, slice 1): `fn.ref` builds it
+        // and it crosses a boundary as a box does.
+        | Type::Function
         // The explicit domain (AZ-0145): an owner or a reference lives
         // inside its function, never at a boundary ([`Abi::boundary`]).
         | Type::Own { .. }
         | Type::Ref { .. } => None,
-        Type::Function => Some("function values are outside the slice"),
     }
 }
 
@@ -296,6 +298,16 @@ const SHIFT_COUNT: &str = "a shift whose count is not a constant in 0..=63: its 
 /// performs without a service (ABI 3.4). LLVM knows the function: it infers
 /// what it reads, expands a constant length inline and folds two constants.
 const MEMCMP: &str = "memcmp";
+/// The name of R13, the dynamic call (RUNTIME_ABI 6.2; AZ-0066, slice 1).
+const R13_DY_CALL: &str = "azro_dy_call";
+/// The name of R38, the callback per element of a list (AZ-0066, slice 1).
+const R38_LIST_MAP: &str = "azro_list_map";
+/// The prefix of the dynamic entry of a function of the module (4.1):
+/// `azro_dy_<mangled module and function>`.
+const DYNAMIC_ENTRY_PREFIX: &str = "azro_dy_";
+/// The prefix of the private constant of the descriptor of a function of
+/// the module (4.4).
+const DESCRIPTOR_PREFIX: &str = "azro.fn_desc.";
 
 /// The one-line textual form of an instruction, without its location, for
 /// diagnostics.
@@ -410,6 +422,14 @@ struct Abi<'ctx> {
     dict_get: FunctionValue<'ctx>,
     dict_set: FunctionValue<'ctx>,
     dict_has: FunctionValue<'ctx>,
+    /// R13, the dynamic call of a function value (AZ-0066, slice 1).
+    dy_call: FunctionValue<'ctx>,
+    /// R38, the callback per element of a list: `map` and `filter` (AZ-0066).
+    list_map: FunctionValue<'ctx>,
+    /// The `azro_param_t` of 4.4: a declared parameter of a descriptor.
+    param: StructType<'ctx>,
+    /// The `azro_fn_desc_t` of 4.4: a static function descriptor.
+    fn_desc: StructType<'ctx>,
     /// R20, the allocation of an explicit block: the address goes to a
     /// caller's slot on `AZ_OK`.
     mem_alloc: FunctionValue<'ctx>,
@@ -472,6 +492,26 @@ impl<'ctx> Abi<'ctx> {
             context,
             "azro.thread",
             &[i32.into(), i32.into(), i64.into(), i64.into()],
+        );
+        // The descriptor of a function value and its parameters (4.4): the
+        // layout the runtime reads (`AzroFnDesc`, `AzroParam`).
+        let reserved = i8.array_type(7);
+        let param = Self::struct_type(
+            context,
+            "azro.param",
+            &[ptr.into(), i64.into(), i8.into(), reserved.into()],
+        );
+        let fn_desc = Self::struct_type(
+            context,
+            "azro.fn_desc",
+            &[
+                ptr.into(),
+                i64.into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
         );
         let print_value = module.add_function(
             abi::R3_PRINT_VALUE,
@@ -650,6 +690,34 @@ impl<'ctx> Abi<'ctx> {
             ),
             None,
         );
+        // R13: `azro_status_t azro_dy_call(azro_thread_t* ctx, const azro_value_t* callee, uint64_t argc, const azro_value_t* argv, uint64_t kwargc, const azro_kwarg_t* kwargv, azro_value_t* out)` (AZ-0066).
+        let dy_call = module.add_function(
+            R13_DY_CALL,
+            Self::fn_type(
+                &void,
+                &[
+                    ptr.into(),
+                    ptr.into(),
+                    i64.into(),
+                    ptr.into(),
+                    i64.into(),
+                    ptr.into(),
+                    ptr.into(),
+                ],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R38: `azro_status_t azro_list_map(azro_thread_t* ctx, const azro_value_t* list, const azro_value_t* callback, uint8_t filter, azro_value_t* out)` (AZ-0066).
+        let list_map = module.add_function(
+            R38_LIST_MAP,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), i8.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
         let floor = module.add_function(
             abi::LLVM_FLOOR_F64,
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),
@@ -710,6 +778,10 @@ impl<'ctx> Abi<'ctx> {
             dict_get,
             dict_set,
             dict_has,
+            dy_call,
+            list_map,
+            param,
+            fn_desc,
             mem_alloc,
             mem_release,
             floor,
@@ -726,7 +798,9 @@ impl<'ctx> Abi<'ctx> {
             Type::Int => Ok(Some(self.i64.into())),
             Type::Bool => Ok(Some(self.i1.into())),
             Type::Float => Ok(Some(self.f64.into())),
-            Type::Dynamic | Type::Union(_) | Type::Str => Ok(Some(self.value.into())),
+            Type::Dynamic | Type::Union(_) | Type::Str | Type::Function => {
+                Ok(Some(self.value.into()))
+            }
             Type::None => Ok(None),
             Type::Own { .. } | Type::Ref { .. } => Ok(Some(self.ptr.into())),
             other => Err(type_reason(other).expect("a type outside the slice has a reason")),
@@ -784,6 +858,9 @@ fn raises(op: &Op) -> bool {
             | Op::DictGet { .. }
             | Op::DictSet { .. }
             | Op::DictHas { .. }
+            // R38 returns a status (AZ-0066): the error edge on a failure.
+            | Op::ListMap { .. }
+            | Op::ListFilter { .. }
     )
 }
 
@@ -1113,6 +1190,57 @@ pub fn lower_module_with_releases<'ctx>(
     // The string analysis of the module (AZ-0140): the plan of each function
     // under what its callees return, computed once.
     let string_plans = azro_ir::strings::ModuleStrings::new(ir);
+    // The functions a `fn.ref` names (AZ-0066, slice 1): each gets a dynamic
+    // entry (4.1), declared here and lowered after the static forms, and the
+    // private constant of its descriptor (4.4), declared here so that every
+    // `fn.ref` of the module takes its address, and initialised last, once
+    // the entry exists.
+    let ptr = context.ptr_type(inkwell::AddressSpace::default());
+    let entry_type = Abi::fn_type(
+        &abi.void,
+        &[
+            ptr.into(),
+            abi.i64.into(),
+            ptr.into(),
+            abi.i64.into(),
+            ptr.into(),
+        ],
+        Some(abi.value.into()),
+    );
+    let mut referenced: BTreeSet<&str> = BTreeSet::new();
+    for instruction in ir
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter())
+        .flat_map(|block| block.instrs.iter())
+    {
+        if let Op::FnRef { callee } = &instruction.op {
+            referenced.insert(callee.as_str());
+        }
+    }
+    let mut descriptors: HashMap<&str, PointerValue<'ctx>> = HashMap::new();
+    let mut described: Vec<(&str, FunctionValue<'ctx>, GlobalValue<'ctx>)> = Vec::new();
+    for name in &referenced {
+        let function = ir
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == *name)
+            .ok_or_else(|| {
+                LoweringError::TypedIr(format!(
+                    "fn.ref names @{name}, which is not a function of the module"
+                ))
+            })?;
+        let escaped = abi::escape_name(name);
+        let entry = module.add_function(
+            &dynamic_entry_name(&ir.name, name),
+            entry_type,
+            Some(Linkage::Internal),
+        );
+        let descriptor =
+            module.add_global(abi.fn_desc, None, &format!("{DESCRIPTOR_PREFIX}{escaped}"));
+        descriptors.insert(name, descriptor.as_pointer_value());
+        described.push((name, entry, descriptor));
+    }
     for function in &ir.functions {
         FunctionLowerer {
             context,
@@ -1141,10 +1269,162 @@ pub fn lower_module_with_releases<'ctx>(
             owner_of_value: HashMap::new(),
             flag_slots: Vec::new(),
             flag_of_id: HashMap::new(),
+            shape: Shape::Static,
+            descriptors: &descriptors,
         }
         .lower()?;
     }
+    // The dynamic entries (4.1): the body of each referenced function a
+    // second time, without the bracket, binding its parameters from the
+    // argument array and returning its result as a box. R13 runs the bracket.
+    for (name, entry, _) in &described {
+        let function = ir
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == *name)
+            .expect("a referenced function of the module");
+        let position = format!("@{}", function.name.as_str());
+        FunctionLowerer {
+            context,
+            builder: &builder,
+            abi: &abi,
+            functions: &functions,
+            strings: &strings,
+            module: ir,
+            ir: function,
+            value: *entry,
+            prologue: None,
+            values: HashMap::new(),
+            types: HashMap::new(),
+            blocks: HashMap::new(),
+            phis: HashMap::new(),
+            reachable: reachable_blocks(function),
+            err_block: None,
+            old_depth: None,
+            entry_term: None,
+            fresh: 0,
+            plan: string_plans.plan(function).clone(),
+            handle_slots: Vec::new(),
+            handle_of: HashMap::new(),
+            release_plan: None,
+            owner_slots: HashMap::new(),
+            owner_of_value: HashMap::new(),
+            flag_slots: Vec::new(),
+            flag_of_id: HashMap::new(),
+            shape: Shape::Dynamic,
+            descriptors: &descriptors,
+        }
+        .lower()
+        .map_err(|error| match error {
+            LoweringError::Unsupported { .. } => LoweringError::Unsupported {
+                position: position.clone(),
+                instruction: format!("the dynamic entry of {}", function.name.as_str()),
+                reason: "a function a `fn.ref` names holds a form its dynamic entry cannot lower: the \
+                         translation admits a function value of a function without a parameter of the \
+                         explicit memory domain or a `mem explicit` modifier",
+            },
+            other => other,
+        })?;
+    }
+    // The descriptors (4.4): the name of the function, its parameters and
+    // the dynamic entry, with no environment.
+    for (name, entry, descriptor) in described {
+        let function = ir
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == name)
+            .expect("a referenced function of the module");
+        initialise_descriptor(context, module, &abi, function, entry, descriptor)?;
+    }
     Ok(module)
+}
+
+/// `azro_dy_<mangled function>`: the name of the dynamic entry of a function
+/// of the module (4.1), distinct from every static form `azro_fn_...`.
+fn dynamic_entry_name(module: &str, function: &str) -> String {
+    let module = abi::escape_name(module);
+    let function = abi::escape_name(function);
+    format!(
+        "{DYNAMIC_ENTRY_PREFIX}{}_{}_{}_{}",
+        module.len(),
+        module,
+        function.len(),
+        function
+    )
+}
+
+/// The initialiser of the descriptor `descriptor` of `function` (4.4): the
+/// name of the function in a private constant, one `azro_param_t` per
+/// parameter in source order (no parameter has a default in this slice),
+/// the dynamic entry `entry`, and no environment.
+fn initialise_descriptor<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+    abi: &Abi<'ctx>,
+    function: &Function,
+    entry: FunctionValue<'ctx>,
+    descriptor: GlobalValue<'ctx>,
+) -> Result<(), LoweringError> {
+    let name = function.name.as_str();
+    let bytes = name.as_bytes();
+    let name_global = module.add_global(abi.i8.array_type(bytes.len() as u32), None, "");
+    name_global.set_initializer(&context.const_string(bytes, false));
+    name_global.set_linkage(Linkage::Private);
+    name_global.set_constant(true);
+    let params = if function.params.is_empty() {
+        abi.ptr.const_null()
+    } else {
+        let mut params: Vec<StructValue<'ctx>> = Vec::with_capacity(function.params.len());
+        for param in &function.params {
+            let bytes = param.name.as_str().as_bytes();
+            let param_name = module.add_global(abi.i8.array_type(bytes.len() as u32), None, "");
+            param_name.set_initializer(&context.const_string(bytes, false));
+            param_name.set_linkage(Linkage::Private);
+            param_name.set_constant(true);
+            params.push(abi.param.const_named_struct(&[
+                param_name.as_pointer_value().into(),
+                abi.i64.const_int(bytes.len() as u64, false).into(),
+                abi.i8.const_zero().into(),
+                abi.i8.array_type(7).const_zero().into(),
+            ]));
+        }
+        let table = module.add_global(abi.param.array_type(params.len() as u32), None, "");
+        table.set_initializer(
+            &abi.param
+                .array_type(params.len() as u32)
+                .const_array(&params),
+        );
+        table.set_linkage(Linkage::Private);
+        table.set_constant(true);
+        table.as_pointer_value()
+    };
+    descriptor.set_initializer(
+        &abi.fn_desc.const_named_struct(&[
+            name_global.as_pointer_value().into(),
+            abi.i64.const_int(bytes.len() as u64, false).into(),
+            abi.i64
+                .const_int(function.params.len() as u64, false)
+                .into(),
+            params.into(),
+            entry.as_global_value().as_pointer_value().into(),
+            abi.ptr.const_null().into(),
+        ]),
+    );
+    descriptor.set_linkage(Linkage::Private);
+    descriptor.set_constant(true);
+    Ok(())
+}
+
+/// The LLVM form a function of the module lowers to (ABI 4.1): the static
+/// form `azro_fn_<name>`, with the call-depth bracket of 5.2, which a direct
+/// `call` reaches; or the dynamic entry `azro_dy_<name>` of a function a
+/// `fn.ref` names (AZ-0066, slice 1), without a bracket (R13 runs it), which
+/// binds each parameter from the argument array of a call through a value,
+/// checks a scalar parameter through R16 and returns the result as a box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Static,
+    Dynamic,
 }
 
 struct FunctionLowerer<'f, 'ctx> {
@@ -1206,6 +1486,12 @@ struct FunctionLowerer<'f, 'ctx> {
     /// number, not an index, and only the plan says which slot holds the
     /// flag. Built once, where the slots are created.
     flag_of_id: HashMap<usize, usize>,
+    /// The form lowered: the static function or its dynamic entry.
+    shape: Shape,
+    /// The private constant of the descriptor of every function a `fn.ref`
+    /// names (4.4; AZ-0066), by the name of the function: the payload of a
+    /// function value is its address.
+    descriptors: &'f HashMap<&'f str, PointerValue<'ctx>>,
 }
 
 impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
@@ -1312,6 +1598,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
 
     /// The zero value of the result type (4.1): never `undef` or `poison`.
     fn zero_result(&self) -> Option<BasicValueEnum<'ctx>> {
+        if self.shape == Shape::Dynamic {
+            // The error return of a dynamic entry gives the all-zero box.
+            return Some(BasicValueEnum::StructValue(self.abi.value.const_zero()));
+        }
         match self.ir.result {
             Type::None => None,
             Type::Int => Some(BasicValueEnum::IntValue(self.abi.i64.const_zero())),
@@ -1714,8 +2004,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .flat_map(|block| block.instrs.iter())
             .filter_map(|instruction| {
                 let id = instruction.result.as_ref()?;
-                matches!(instruction.op, Op::ListNew { .. } | Op::ListGet { .. })
-                    .then(|| id.as_str())
+                matches!(
+                    instruction.op,
+                    Op::ListNew { .. }
+                        | Op::ListGet { .. }
+                        | Op::ListMap { .. }
+                        | Op::ListFilter { .. }
+                )
+                .then(|| id.as_str())
             })
             .collect();
         for id in lists {
@@ -1761,6 +2057,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 match (&instruction.op, &instruction.ty) {
                     (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_))) => true,
                     (Op::Call { .. }, Some(Type::Str)) => self.plan.built.contains(result.as_str()),
+                    // The box a call through a value returns may carry a
+                    // handle (AZ-0066).
+                    (Op::DynCall { .. }, _) => true,
                     _ => false,
                 }
             })
@@ -2097,7 +2396,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         self.builder
             .position_at_end(self.prologue.expect("the prologue exists"));
         let body = self.blocks["entry"];
-        if is_module_body {
+        // The module body has no bracket (6.5), nor has a dynamic entry: R13
+        // runs the bracket of a call through a value before it calls the
+        // entry (4.1).
+        if is_module_body || self.shape == Shape::Dynamic {
             self.entry_term = Some(
                 self.builder
                     .build_unconditional_branch(body)
@@ -2249,6 +2551,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     fn lower_parameters(&mut self) -> Result<(), LoweringError> {
         self.builder.position_at_end(self.blocks["entry"]);
         for (index, param) in self.ir.params.iter().enumerate() {
+            if self.shape == Shape::Dynamic {
+                let position = format!("@{}", self.ir.name.as_str());
+                let lowered = self.dynamic_parameter(index, &param.ty, &position)?;
+                self.define(&param.name, param.ty.clone(), lowered);
+                continue;
+            }
             let value = self
                 .value
                 .get_nth_param(index as u32 + 1)
@@ -2262,7 +2570,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
                 (Type::Float, BasicValueEnum::FloatValue(float)) => Val::Float(float),
                 (
-                    Type::Dynamic | Type::Union(_) | Type::Str,
+                    Type::Dynamic | Type::Union(_) | Type::Str | Type::Function,
                     BasicValueEnum::StructValue(struct_),
                 ) => Val::Box(struct_),
                 // An owner parameter (AZ-0147): the caller passed the address
@@ -2350,7 +2658,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 (Type::Int, BasicValueEnum::IntValue(int)) => Val::Int(int),
                 (Type::Float, BasicValueEnum::FloatValue(float)) => Val::Float(float),
                 (
-                    Type::Dynamic | Type::Union(_) | Type::Str,
+                    Type::Dynamic | Type::Union(_) | Type::Str | Type::Function,
                     BasicValueEnum::StructValue(struct_),
                 ) => Val::Box(struct_),
                 // The explicit domain (AZ-0145, A2): the parameter of a block
@@ -3270,6 +3578,309 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         self.branch_on_error(status, position)
     }
 
+    /// The parameter `index` of the dynamic entry, bound from the argument
+    /// array `argv` of the call (4.1): a scalar parameter is checked through
+    /// R16 with its kind, which records the type error of an argument of
+    /// another kind (the `expected int, got float` of the corpus), then read
+    /// from the payload of its box; a box parameter (`str`, `dynamic`, a
+    /// union or a `function` value) is the argument box as it is. A failed
+    /// check enters the `err` block of the function when it has one, and
+    /// otherwise makes the error return of the entry there.
+    fn dynamic_parameter(
+        &mut self,
+        index: usize,
+        ty: &Type,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let build = |error: BuilderError| self.llvm(position, error);
+        // `argv` is the third parameter of the entry, after `ctx` and `argc`.
+        let argv = self
+            .value
+            .get_nth_param(2)
+            .expect("the argv parameter of a dynamic entry")
+            .into_pointer_value();
+        let slot = self
+            .builder
+            .build_gep(
+                self.abi.value,
+                argv,
+                &[
+                    self.abi.i64.const_zero(),
+                    self.abi.i64.const_int(index as u64, false),
+                ],
+                "",
+            )
+            .map_err(build)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, slot, "")
+            .map_err(build)?
+            .into_struct_value();
+        let kind = match ty {
+            Type::Int => Some(Kind::Int),
+            Type::Float => Some(Kind::Float),
+            Type::Bool => Some(Kind::Bool),
+            Type::Dynamic | Type::Union(_) | Type::Str | Type::Function => {
+                return Ok(Val::Box(boxed));
+            }
+            other => {
+                return Err(unsupported(
+                    position,
+                    format!("a parameter of type {other} of a dynamic entry"),
+                    "a parameter of `none` or of the explicit memory domain has no form in a dynamic entry: \
+                     the translation refuses it first",
+                ));
+            }
+        };
+        let kind = kind.expect("a scalar parameter has a kind");
+        let slot = self.box_slot(boxed, "arg.", position)?;
+        let kinds = self.abi.i32.const_int(1 << abi::kind_code(kind), false);
+        let call = self
+            .builder
+            .build_call(
+                self.abi.type_check,
+                &[self.ctx().into(), slot.into(), kinds.into()],
+                "",
+            )
+            .map_err(build)?;
+        let status = self.status(call, position)?;
+        let failed = self
+            .builder
+            .build_int_compare(IntPredicate::NE, status, self.abi.i32.const_zero(), "")
+            .map_err(build)?;
+        let continuation = self
+            .context
+            .append_basic_block(self.value, &self.fresh_name("arg_ok"));
+        match self.err_block {
+            Some(err) => {
+                self.builder
+                    .build_conditional_branch(failed, err, continuation)
+                    .map_err(build)?;
+            }
+            None => {
+                let fail = self
+                    .context
+                    .append_basic_block(self.value, &self.fresh_name("arg_fail"));
+                self.builder
+                    .build_conditional_branch(failed, fail, continuation)
+                    .map_err(build)?;
+                self.builder.position_at_end(fail);
+                self.return_error(position)?;
+            }
+        }
+        self.builder.position_at_end(continuation);
+        let payload = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(build)?
+            .into_int_value();
+        Ok(match kind {
+            // The bit pattern of the double, as `box_value` wrote it.
+            Kind::Float => Val::Float(
+                self.builder
+                    .build_bit_cast(payload, self.abi.f64, "")
+                    .map_err(build)?
+                    .into_float_value(),
+            ),
+            Kind::Bool => Val::Bool(
+                self.builder
+                    .build_int_truncate(payload, self.abi.i8, "")
+                    .map_err(build)?,
+            ),
+            _ => Val::Int(payload),
+        })
+    }
+
+    /// The result of the dynamic entry (4.1): a box, whatever the result of
+    /// the function is; a function that returns nothing gives the null box
+    /// at its `ret`.
+    fn dynamic_result(
+        &mut self,
+        value: Val<'ctx>,
+        position: &str,
+    ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
+        match value {
+            Val::Box(boxed) => Ok(BasicValueEnum::StructValue(boxed)),
+            other => Ok(BasicValueEnum::StructValue(
+                self.box_value(other, position)?,
+            )),
+        }
+    }
+
+    /// `fn.ref @g`: the box `AZVK_FUNCTION` whose payload is the address of
+    /// the descriptor of `@g` (4.4), a constant of the module.
+    fn fn_ref(&mut self, callee: &FnName, position: &str) -> Result<Val<'ctx>, LoweringError> {
+        let descriptor = self
+            .descriptors
+            .get(callee.as_str())
+            .copied()
+            .ok_or_else(|| {
+                self.internal(
+                    position,
+                    format!(
+                        "fn.ref names {callee}, which has no descriptor: the verifier admitted a \
+                     function the lowering did not describe"
+                    ),
+                )
+            })?;
+        let build = |error: BuilderError| self.llvm(position, error);
+        let address = self
+            .builder
+            .build_ptr_to_int(descriptor, self.abi.i64, "")
+            .map_err(build)?;
+        let zero = self.abi.value.const_zero();
+        let with_kind = self
+            .builder
+            .build_insert_value(
+                zero,
+                self.abi
+                    .i64
+                    .const_int(abi::kind_code(Kind::Function), false),
+                0,
+                "",
+            )
+            .map_err(build)?;
+        let boxed = self
+            .builder
+            .build_insert_value(with_kind, address, 1, "")
+            .map_err(build)?;
+        Ok(Val::Box(match boxed {
+            AggregateValueEnum::StructValue(struct_) => struct_,
+            _ => unreachable!("an insertvalue on a struct gives a struct"),
+        }))
+    }
+
+    /// `list.map` and `list.filter`: R38 with the list box and the callback
+    /// box in slots and the flag of a filter; the status is tested before
+    /// the result is read; the handle of the new list goes to the slot of the
+    /// frame that every exit releases through R19 (the rule of the handle).
+    fn list_transform(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        list: &ValueId,
+        callback: &ValueId,
+        filter: bool,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let list = self.box_slot(self.boxed_operand(list, position)?, "list.a.", position)?;
+        let callback = self.box_slot(
+            self.boxed_operand(callback, position)?,
+            "list.callback.",
+            position,
+        )?;
+        let out = self.entry_alloca(self.abi.value, "list.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.list_map,
+                &[
+                    self.ctx().into(),
+                    list.into(),
+                    callback.into(),
+                    self.abi.i8.const_int(u64::from(filter), false).into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R38 returns the error 11 for a callback that is not callable, the
+        // error 8 for a box that is no list, the code of an error of a call
+        // of the callback, the error 13 over the limit of the language, the
+        // error 15 on an exhausted heap and the error 14 on a target without
+        // a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// `dyn.call`: the callee box and the argument boxes in slots of the
+    /// entry block, then R13, whose status is tested before the result is
+    /// read; the handle the result box carries goes to the slot of the call,
+    /// which every exit releases through R19 (the rule of the handle), except
+    /// the exit that returns the box with its handle to the caller (D-C10).
+    fn dyn_call(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        callee: &ValueId,
+        args: &[ValueId],
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let callee = self.box_slot(
+            self.boxed_operand(callee, position)?,
+            "call.callee.",
+            position,
+        )?;
+        let args_ty = self.abi.value.array_type(args.len() as u32);
+        let mut array = args_ty.const_zero();
+        for (index, arg) in args.iter().enumerate() {
+            let boxed = self.boxed_operand(arg, position)?;
+            array = match self
+                .builder
+                .build_insert_value(array, boxed, index as u32, "")
+                .map_err(|error| self.llvm(position, error))?
+            {
+                AggregateValueEnum::ArrayValue(array) => array,
+                _ => unreachable!("an insertvalue on an array gives an array"),
+            };
+        }
+        let argv = if args.is_empty() {
+            self.abi.ptr.const_null()
+        } else {
+            let argv = self.entry_alloca(args_ty, "call.args.")?;
+            self.builder
+                .build_store(argv, array)
+                .map_err(|error| self.llvm(position, error))?;
+            argv
+        };
+        let out = self.entry_alloca(self.abi.value, "call.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.dy_call,
+                &[
+                    self.ctx().into(),
+                    callee.into(),
+                    self.abi.i64.const_int(args.len() as u64, false).into(),
+                    argv.into(),
+                    self.abi.i64.const_zero().into(),
+                    self.abi.ptr.const_null().into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R13 returns the error 11 for a callee that is not callable, the
+        // error 12 for a wrong number of arguments, the error 5 over the
+        // depth limit, and the code of an error the callee raised.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self.carried_handle(boxed, position)?;
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
     fn lower_instruction(
         &mut self,
         instruction: &'f Instruction,
@@ -3334,6 +3945,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 define(self, value);
             }
             // The list forms (AZ-0099, slice 4b): the calls of R23 to R27.
+            // A function value (AZ-0066): the constant box of the descriptor.
+            Op::FnRef { callee } => {
+                let value = self.fn_ref(callee, position)?;
+                define(self, value);
+            }
+            Op::ListMap { list, callback } => {
+                let value = self.list_transform(result, list, callback, false, &name, position)?;
+                define(self, value);
+            }
+            Op::ListFilter { list, callback } => {
+                let value = self.list_transform(result, list, callback, true, &name, position)?;
+                define(self, value);
+            }
             Op::ListNew { elements } => {
                 let value = self.list_new(result, elements, &name, position)?;
                 define(self, value);
@@ -3395,7 +4019,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             | Op::LoadGlobal { .. }
             | Op::LoadLocal { .. }
             | Op::DynTruthy { .. }
-            | Op::DynCall { .. }
             | Op::DynBinop { .. }
             | Op::DynUnop { .. } => {
                 return Err(unsupported(
@@ -3403,6 +4026,23 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     instruction_text(instruction),
                     "slots, dynamic operations and box tests are outside the slice",
                 ));
+            }
+            // A call through a function value (AZ-0066, slice 1): R13.
+            Op::DynCall {
+                callee,
+                args,
+                kwargs,
+            } => {
+                if !kwargs.is_empty() {
+                    return Err(unsupported(
+                        position,
+                        instruction_text(instruction),
+                        "a call through a value with keyword arguments is outside the slice: the \
+                         translation refuses it first",
+                    ));
+                }
+                let value = self.dyn_call(result, callee, args, &name, position)?;
+                define(self, value);
             }
             // `unbox` of an element read from a list to an `int`, a `float`
             // or a `bool` (AZ-0099, slice 4c).
@@ -3839,7 +4479,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     }
                     // A `str` result arrives as its box (ABI 3.3).
                     (
-                        Type::Dynamic | Type::Union(_) | Type::Str,
+                        Type::Dynamic | Type::Union(_) | Type::Str | Type::Function,
                         ValueKind::Basic(BasicValueEnum::StructValue(struct_)),
                     ) => Some(Val::Box(struct_)),
                     _ => unreachable!("a call returns the type of its declaration"),
@@ -4551,7 +5191,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 value: Some(value), ..
             } => {
                 self.crosses_no_boundary(value, position)?;
-                let returned = self.result_value(self.value(value)?, position)?;
+                let lowered = self.value(value)?;
+                // The dynamic entry returns the result as a box (4.1).
+                let returned = if self.shape == Shape::Dynamic {
+                    self.dynamic_result(lowered, position)?
+                } else {
+                    self.result_value(lowered, position)?
+                };
                 // D-C10 (AZ-0099, slice 4c): the box that leaves takes the
                 // release of the handle it carries over to the caller, so the
                 // slots its value may hold stay in place at this exit alone.
@@ -4560,7 +5206,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 self.return_value(Some(returned), position, &transferred)?;
             }
             Terminator::Ret { value: None, .. } => {
-                self.return_value(None, position, &BTreeSet::new())?
+                if self.shape == Shape::Dynamic {
+                    // RET-2: the end of a body without a value gives `null`.
+                    let null = BasicValueEnum::StructValue(self.none_box());
+                    self.return_value(Some(null), position, &BTreeSet::new())?
+                } else {
+                    self.return_value(None, position, &BTreeSet::new())?
+                }
             }
             Terminator::RetErr => self.raising_terminator_return(position, "ret_err", label)?,
             Terminator::Raise { code, .. } => {

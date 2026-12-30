@@ -82,6 +82,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "accepted from source by the native entry (slice 3): `+=` on a str builds the string on the managed heap through R18, prints it through R3 and releases its handle on the exit; the driver waits for a hand-built fixture",
     ),
     (
+        "syntax_first_class_functions",
+        "accepted from source by the native entry (AZ-0066, slice 1): a function as a value, a lambda without captures and a call through a value, through `fn.ref`, the dynamic entries and R13; the driver waits for its hand-built fixture",
+    ),
+    (
         "mem_explicit_probe",
         "accepted from source by the native entry (AZ-0145, slice 1b): a `mem explicit` function is translated with its ownership analysis and its releases follow the plan of the analysis through R20 and R21; the driver waits for a hand-built fixture",
     ),
@@ -227,6 +231,18 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "dict_return_owned",
         "accepted from source by the native entry (AZ-0099, slice 4d): a dict the caller owns and gets back keeps the release of the caller; the driver waits for a hand-built fixture",
     ),
+    (
+        "list_method_map",
+        "accepted from source by the native entry (AZ-0066, slice 1): `xs.map(f)` calls the callback once per element through R38, with a named function or a lambda; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_method_filter",
+        "accepted from source by the native entry (AZ-0066, slice 1): `xs.filter(f)` keeps the elements whose callback answers a truthy value, through R38; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_method_map_error",
+        "accepted from source by the native entry (AZ-0066, slice 1): an error of the callback of `xs.map(f)` ends the call and keeps the output of the calls that ran; the driver waits for a hand-built fixture",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -351,17 +367,13 @@ pub const CLASS: Reason = Reason::translated(
     "a class definition, its constructor, its instances and its methods: the translation has no rule for them; no slice lifts it",
     "a class definition",
 );
-pub const LAMBDA: Reason = Reason::translated(
-    "a lambda, a function as a value: it waits for the dynamic call and the function-local slots; no slice lifts it",
-    "a lambda",
-);
-pub const CALL_OF_A_LOCAL: Reason = Reason::translated(
-    "a call of a local of the function (a function bound to a name): the dynamic call; no slice lifts it",
-    "which is a local of the function",
+pub const CAPTURING_LAMBDA: Reason = Reason::translated(
+    "a lambda that captures a parameter or a local of its enclosing function: refused by name; the capture is the next slice of AZ-0066 (a lambda without captures and a function as a value are admitted since its first slice)",
+    "a lambda that captures",
 );
 pub const DEFAULT_ARGUMENT: Reason = Reason::translated(
-    "a parameter with a default value, and a call that names its arguments: the translation has no rule for them; no slice lifts it",
-    "which has a default value",
+    "a parameter with a default value, of a function or of a lambda, and a call that names its arguments: the translation has no rule for them; no slice lifts it",
+    "has a default value",
 );
 pub const IMPORT: Reason = Reason::translated(
     "an import or an export: the translation admits one file and no module; it waits for the import of a module; no slice lifts it",
@@ -478,8 +490,7 @@ const REFUSED_L0: &[Refused] = &[
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
     refused("syntax_class", &CLASS, 2, 1),
-    refused("syntax_closure", &LAMBDA, 3, 12),
-    refused("syntax_first_class_functions", &CALL_OF_A_LOCAL, 5, 12),
+    refused("syntax_closure", &CAPTURING_LAMBDA, 3, 12),
     refused(
         "syntax_fn_default_and_named_arguments",
         &DEFAULT_ARGUMENT,
@@ -488,7 +499,7 @@ const REFUSED_L0: &[Refused] = &[
     ),
     refused("syntax_import", &IMPORT, 2, 1),
     refused("syntax_inheritance", &CLASS, 2, 1),
-    refused("syntax_lambda", &LAMBDA, 2, 10),
+    refused("syntax_lambda", &DEFAULT_ARGUMENT, 5, 5),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
     refused("syntax_membership_and_identity", &MEMBERSHIP, 2, 3),
@@ -887,8 +898,7 @@ reason! {
     an_async_function_is_refused => ASYNC_AWAIT, "async_await", ["async fn answer()\n    return 42\n", 1, 1];
     the_repetition_of_a_string_is_refused => STRING_REPETITION, "string_repetition", ["? \"ab\" * 3\n", 1, 3, "s = \"ab\"\n? s * 2\n", 2, 3];
     a_class_definition_is_refused => CLASS, "class", ["class Point\n    fn sum(self)\n        return 1\n", 1, 1];
-    a_lambda_is_refused => LAMBDA, "lambda", ["double = x => x * 2\n", 1, 10];
-    a_call_of_a_local_is_refused => CALL_OF_A_LOCAL, "call_of_a_local", ["fn apply(f, x)\n    return f(x)\n", 2, 12];
+    a_capturing_lambda_is_refused => CAPTURING_LAMBDA, "capturing_lambda", ["fn make(n)\n    return x => x + n\n", 2, 12];
     a_parameter_with_a_default_value_is_refused => DEFAULT_ARGUMENT, "default_argument", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n", 1, 1];
     an_import_is_refused => IMPORT, "import", ["import math\n", 1, 1, "from math import sqrt\n", 1, 1];
     the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];

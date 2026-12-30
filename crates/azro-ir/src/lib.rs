@@ -464,6 +464,27 @@ pub enum Op {
     /// key equals the key box `%k`, through R32: the `in` of the language on
     /// a dict, which raises nothing for an absent key. Raises.
     DictHas { dict: ValueId, key: ValueId },
+    /// `fn.ref @g -> function`: the value of the function `@g` of the module
+    /// (AZ-0066, slice 1): a box `AZVK_FUNCTION` whose payload is the address
+    /// of the static descriptor of `@g` (RUNTIME_ABI 4.4), with no
+    /// environment: a function of the module or a lambda without captures,
+    /// lifted into a function of the module by the translation. The callee
+    /// is not evaluated and nothing runs. Raises nothing.
+    FnRef { callee: FnName },
+    /// `list.map %l, %f -> dynamic`: the list of the results of the callback
+    /// `%f` called once per element of the list `%l`, from left to right,
+    /// through R38: a new list on the managed heap, whose handle the function
+    /// releases on every exit, as `list.new` does. The callback is a
+    /// `function` value or a box; a value that is not callable raises the
+    /// error 11 before any element is read, and an error of a call ends the
+    /// instruction with the error edge, the calls that ran keeping their
+    /// effects. Raises.
+    ListMap { list: ValueId, callback: ValueId },
+    /// `list.filter %l, %f -> dynamic`: the list of the elements of `%l`,
+    /// from left to right, whose callback `%f` answers a truthy value,
+    /// through R38 with the flag of a filter: a new list on the managed heap,
+    /// released as `list.map` is. Raises.
+    ListFilter { list: ValueId, callback: ValueId },
 }
 
 /// The opcodes with one operand.

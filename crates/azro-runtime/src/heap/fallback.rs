@@ -145,6 +145,17 @@ pub fn list_append(
     Err(fail(ctx))
 }
 
+/// Refuses: there is no collector on this target, so no element is read and
+/// the callback of R38 is never called.
+pub fn list_map(
+    ctx: &mut AzroThread,
+    _list: &Rooted<ManagedList>,
+    _filter: bool,
+    _call: impl FnMut(&mut AzroThread, &AzroValue, &mut AzroValue) -> Result<(), i32>,
+) -> Result<Rooted<ManagedList>, i32> {
+    Err(fail(ctx).code())
+}
+
 /// Refuses: there is no collector on this target.
 pub fn list_of_handle(
     ctx: &mut AzroThread,

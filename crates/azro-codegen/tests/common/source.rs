@@ -43,6 +43,7 @@ pub const ACCEPTED: &[&str] = &[
     "syntax_conditional_expression",
     "syntax_power",
     "syntax_augmented_assignment",
+    "syntax_first_class_functions",
     "syntax_repeat",
     "syntax_unless",
     "syntax_until",
@@ -87,6 +88,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     "dict_return_owned",
     "dict_unhashable_key",
     "dict_key_type_error",
+    "list_method_map",
+    "list_method_filter",
+    "list_method_map_error",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -102,7 +106,7 @@ pub const REFUSED: &[(&str, &str)] = &[
     ("syntax_async_await", "`async`"),
     ("syntax_class", "a class"),
     ("syntax_import", "an import"),
-    ("syntax_lambda", ""),
+    ("syntax_lambda", "has a default value"),
     ("syntax_match_literal", "`match`"),
     ("syntax_nested_functions", "a nested function definition"),
     (

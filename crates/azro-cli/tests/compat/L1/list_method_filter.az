@@ -1,0 +1,6 @@
+# Freezes the filter of a list through the native entry (AZ-0066): an element is
+# kept when its callback answers a truthy value, in source order, as a new list.
+nums = [1, 2, 3, 4, 6]
+? nums.filter(x => x % 2 == 0)
+? nums.filter(x => x > 5)
+? [].filter(x => x == 1)

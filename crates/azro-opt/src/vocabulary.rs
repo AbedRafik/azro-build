@@ -142,6 +142,11 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         | Op::DictGet { .. }
         | Op::DictSet { .. }
         | Op::DictHas { .. } => "dynamic-operations",
+        // The forms of a function value (AZ-0066): `list.map` and `list.filter` are operations on
+        // dynamic boxes that a service of the runtime answers, opaque to every transformation, as
+        // the list forms are; `fn.ref` names a function of the module, a value no transformation
+        // decides about, so it stays under the same opaque family.
+        Op::ListMap { .. } | Op::ListFilter { .. } | Op::FnRef { .. } => "dynamic-operations",
     }
 }
 
