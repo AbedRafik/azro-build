@@ -2902,7 +2902,7 @@ fn dy_call(
     let mut spilled: Vec<AzroValue> = Vec::new();
     let (effective_argc, effective_argv) = if closure {
         let count = argc as usize;
-        if count + 1 <= inline.len() {
+        if count < inline.len() {
             // SAFETY: `argv` points to `argc` boxes borrowed for the call.
             unsafe { std::ptr::copy_nonoverlapping(argv, inline.as_mut_ptr().add(1), count) };
             (argc + 1, inline.as_ptr())

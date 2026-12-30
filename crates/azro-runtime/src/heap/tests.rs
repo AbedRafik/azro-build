@@ -4207,6 +4207,20 @@ mod scenarios {
             }
         )*};
     }
+    /// The environment of a closure (AZ-0066, slice 2), under the hook.
+    fn closure_environment() {
+        super::closures::environment_scenario();
+    }
+
+    /// The references a closure captured (AZ-0066, slice 2), under the hook.
+    fn closure_references() {
+        super::closures::references_scenario();
+    }
+
+    without_the_hook! {
+        closure_references => the_references_of_a_closure_survive_a_collection,
+    }
+
     under_the_hook! {
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_under_the_hook,
         an_overwritten_global_slot_reclaims_its_old_value => an_overwritten_global_slot_reclaims_its_old_value_under_the_hook,
@@ -4222,6 +4236,8 @@ mod scenarios {
         an_overwritten_reference_element_is_reclaimed => an_overwritten_reference_is_reclaimed_under_the_hook,
         a_list_of_capacity_zero_grows_from_zero_to_one => a_list_of_capacity_zero_grows_under_the_hook,
         the_list_services_build_read_and_release => the_list_services_build_read_and_release_under_the_hook,
+        closure_environment => the_environment_of_a_closure_survives_the_hook,
+        closure_references => the_references_of_a_closure_survive_the_hook,
         the_list_service_refuses_before_it_allocates => the_list_service_refuses_before_it_allocates_under_the_hook,
         the_list_service_reads_and_raises_the_error_17 => the_list_service_reads_and_raises_17_under_the_hook,
         the_list_service_writes_and_raises_its_errors => the_list_service_writes_and_raises_its_errors_under_the_hook,
@@ -4726,4 +4742,261 @@ mod function_values {
         assert_eq!(ctx.call_depth, 0);
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     }
+}
+
+/// The environment of a closure (AZ-0066, slice 2): R39 creates it and roots
+/// it, R40 reads a captured value, R13 hands it to the entry of the lifted
+/// function as the first argument, a captured reference survives a
+/// collection through the environment, and a closure stored in a list keeps
+/// its environment after the handle of the creating frame is released.
+#[cfg(all(unix, feature = "managed-heap"))]
+mod closures {
+
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    use crate::err;
+    use crate::heap;
+    use crate::{
+        AzroEntry, AzroFnDesc, AzroKwarg, AzroParam, AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH,
+        azro_closure_get, azro_closure_new, azro_dy_call, azro_list_get, azro_list_len,
+        azro_list_new, azro_rt_release_handle, kind,
+    };
+
+    const HEAP_BYTES: usize = 8 * 1024 * 1024;
+
+    fn heap_started() -> bool {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        *STARTED.get_or_init(|| heap::initialize(HEAP_BYTES).is_ok())
+    }
+
+    fn thread() -> Box<AzroThread> {
+        assert!(heap_started(), "the heap starts");
+        let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+        heap::bind(&mut ctx).expect("the thread binds");
+        ctx
+    }
+
+    fn int_box(value: i64) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::INT),
+            payload: value as u64,
+        }
+    }
+
+    /// The entry of the lifted lambda `x => x + n`: its first argument is
+    /// the environment, read through R40; its second is `x`.
+    unsafe extern "C" fn add_captured(
+        ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(argc, 2, "R13 prefixes the environment to the arguments");
+        // SAFETY: R13 hands two positional arguments to an entry of one
+        // parameter beyond its environment.
+        let (environment, argument) = unsafe { (*argv, *argv.add(1)) };
+        assert_ne!(
+            environment.meta & kind::FUNCTION_CLOSURE,
+            0,
+            "the environment is the closure box"
+        );
+        let mut captured = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is a live thread state handed by R13.
+        assert_eq!(
+            unsafe { azro_closure_get(ctx, &environment, 0, &mut captured) },
+            0
+        );
+        // The reading frame releases the handle of a value that carries one
+        // (the rule of the handle): a list, a dict or a managed string.
+        if matches!(captured.kind(), kind::LIST | kind::DICT | kind::STR) {
+            // SAFETY: `ctx` is a live thread state handed by R13.
+            unsafe { azro_rt_release_handle(ctx, captured.payload) };
+        }
+        int_box(captured.payload as i64 + argument.payload as i64)
+    }
+
+    /// The descriptor of the lambda: one parameter `x`, as R13 checks the
+    /// arity against the parameters of the lambda alone.
+    fn descriptor(entry: AzroEntry) -> &'static AzroFnDesc {
+        let param: &'static AzroParam = Box::leak(Box::new(AzroParam {
+            name: b"x".as_ptr(),
+            name_len: 1,
+            has_default: 0,
+            reserved: [0; 7],
+        }));
+        Box::leak(Box::new(AzroFnDesc {
+            name: b"<lambda 2:12>".as_ptr(),
+            name_len: 12,
+            param_count: 1,
+            params: param as *const AzroParam,
+            entry: Some(entry),
+            env: std::ptr::null_mut::<c_void>(),
+        }))
+    }
+
+    fn closure(ctx: &mut AzroThread, values: &[AzroValue]) -> AzroValue {
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the test; `values` is live for
+        // the call.
+        let status = unsafe {
+            azro_closure_new(
+                ctx,
+                descriptor(add_captured),
+                values.len() as u64,
+                values.as_ptr(),
+                &mut out,
+            )
+        };
+        assert_eq!(status, 0, "{}", ctx.text);
+        out
+    }
+
+    fn call(ctx: &mut AzroThread, callee: &AzroValue, args: &[AzroValue]) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the test; the boxes are live.
+        let status = unsafe {
+            azro_dy_call(
+                ctx,
+                callee,
+                args.len() as u64,
+                args.as_ptr(),
+                0,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+
+    fn captured(ctx: &mut AzroThread, closure: &AzroValue, index: u64) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the test; the box is live.
+        let status = unsafe { azro_closure_get(ctx, closure, index, &mut out) };
+        (status, out)
+    }
+
+    fn list(ctx: &mut AzroThread, values: &[AzroValue]) -> AzroValue {
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the test; `values` is live.
+        let status = unsafe { azro_list_new(ctx, values.len() as u64, values.as_ptr(), &mut out) };
+        assert_eq!(status, 0);
+        out
+    }
+
+    /// The environment holds the captured values in order; R13 hands it to
+    /// the entry; a read beyond the count is the error 7; the handle of the
+    /// creating frame is released once and roots nothing more.
+    pub(super) fn environment_scenario() {
+        let mut ctx = thread();
+        let values = [int_box(7), int_box(5)];
+        let closure = closure(&mut ctx, &values);
+        assert_eq!(closure.kind(), kind::FUNCTION);
+        assert_ne!(closure.meta & kind::FUNCTION_CLOSURE, 0);
+        let (status, result) = call(&mut ctx, &closure, &[int_box(4)]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(result.payload, 11);
+        assert_eq!(ctx.call_depth, 0);
+        let (status, first) = captured(&mut ctx, &closure, 0);
+        assert_eq!(status, 0);
+        assert_eq!(first.payload, 7);
+        let (status, second) = captured(&mut ctx, &closure, 1);
+        assert_eq!(status, 0);
+        assert_eq!(second.payload, 5);
+        let (status, _) = captured(&mut ctx, &closure, 2);
+        assert_eq!(status, err::INTERNAL);
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        // The arity counts the parameters of the lambda alone.
+        let (status, _) = call(&mut ctx, &closure, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::WRONG_ARG_COUNT);
+        // SAFETY: `ctx` is live and owned by the test; the handle is the one
+        // R39 registered.
+        assert_eq!(
+            unsafe { azro_rt_release_handle(&mut *ctx, closure.payload) },
+            0
+        );
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// A captured list is kept by the environment after the handle of the
+    /// frame that built it is released and a collection ran: the read gives
+    /// it back with a new handle. A closure stored in a list keeps its
+    /// environment the same way.
+    pub(super) fn references_scenario() {
+        let mut ctx = thread();
+        let captured_list = list(&mut ctx, &[int_box(1), int_box(2)]);
+        let closure = closure(&mut ctx, &[captured_list]);
+        // The frame lets its own handles go: the environment and the list
+        // keep the objects by their references.
+        // SAFETY: `ctx` is live and owned by the test.
+        unsafe {
+            azro_rt_release_handle(&mut *ctx, captured_list.payload);
+        }
+        let holder = list(&mut ctx, &[closure]);
+        // SAFETY: `ctx` is live and owned by the test.
+        unsafe {
+            azro_rt_release_handle(&mut *ctx, closure.payload);
+        }
+        heap::collect(&mut ctx).expect("the collection runs");
+        let mut stored = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: the index is below the length of the list.
+        unsafe {
+            assert_eq!(
+                azro_list_get(&mut *ctx, &holder, 0, &mut stored),
+                0,
+                "{}",
+                ctx.text
+            );
+        }
+        assert_ne!(stored.meta & kind::FUNCTION_CLOSURE, 0);
+        assert_ne!(stored.payload, closure.payload, "a new handle for the read");
+        let (status, read) = captured(&mut ctx, &stored, 0);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(read.kind(), kind::LIST);
+        let mut len = 0;
+        // SAFETY: `ctx` is live and owned by the test.
+        unsafe {
+            assert_eq!(azro_list_len(&mut *ctx, &read, &mut len), 0);
+        }
+        assert_eq!(len, 2);
+        let (status, _) = call(&mut ctx, &stored, &[int_box(1)]);
+        // The captured value is a list, not an int: the entry adds its
+        // payload (a handle) to the argument, which is not an error of R13.
+        assert_eq!(status, 0, "{}", ctx.text);
+        for handle in [holder.payload, stored.payload, read.payload] {
+            // SAFETY: `ctx` is live and owned by the test.
+            unsafe {
+                assert_eq!(azro_rt_release_handle(&mut *ctx, handle), 0);
+            }
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    #[test]
+    fn the_environment_holds_the_captures_and_r13_hands_it_to_the_entry() {
+        environment_scenario();
+    }
+
+    // The scenario forces a collection, which needs every mutator of the
+    // process parked: it runs in a child process of its own, through the
+    // `scenarios` module, with and without the hook of the heap.
 }

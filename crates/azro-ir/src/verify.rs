@@ -2603,7 +2603,7 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
                     // A function a `fn.closure` names is reached through its
                     // environment alone.
                     Op::FnRef { callee } | Op::Call { callee, .. }
-                        if counts.get(callee.as_str()).is_some() =>
+                        if counts.contains_key(callee.as_str()) =>
                     {
                         return Err(failure(
                             V15,

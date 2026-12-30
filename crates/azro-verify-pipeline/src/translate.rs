@@ -892,7 +892,6 @@ fn translate_in(
     // first parameter of the lifted function, and every captured name is
     // bound at the entry to the value the environment holds, before the
     // body reads it.
-    let environment = environment;
     let mut builder = Builder::new(
         lines,
         def,

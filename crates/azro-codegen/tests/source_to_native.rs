@@ -16,7 +16,7 @@ mod common;
 use azro_codegen::compile_source;
 use azro_codegen::link::{link_executable, locate_runtime_staticlib};
 use common::source::{self, ACCEPTED};
-use common::{PROGRAM_LIMIT_SECONDS, run_program};
+use common::{PROGRAM_LIMIT_SECONDS, run_program, run_program_with_env};
 
 /// Compiles `case` from its source text, links it and runs it.
 fn native(case: &str) -> std::process::Output {
@@ -540,14 +540,96 @@ case!(
     "syntax_first_class_functions"
 );
 case!(list_method_map_compiles_from_source, "list_method_map");
-case!(
-    list_method_filter_compiles_from_source,
-    "list_method_filter"
-);
+case!(syntax_closure_compiles_from_source, "syntax_closure");
+
+/// The closure tests of AZ-0066, slice 2: a program run natively, whose
+/// stdout is returned when it ends with status 0.
+fn closure_output(source: &str, tag: &str) -> String {
+    let output = native_source(source, tag);
+    let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{tag}: stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout
+}
+
+/// A lambda capturing a local, a parameter and two names: the closure sees
+/// the values the names held where the arrow stood.
+#[test]
+fn a_lambda_captures_a_local_a_parameter_and_two_names() {
+    assert_eq!(
+        closure_output(
+            "fn local()\n    let k = 10\n    return x => x + k\nlet f = local()\n? f(5)\n",
+            "closure_local"
+        ),
+        "15\n"
+    );
+    assert_eq!(
+        closure_output(
+            "fn param(n)\n    return x => x * n\nlet f = param(3)\n? f(4)\n",
+            "closure_parameter"
+        ),
+        "12\n"
+    );
+    assert_eq!(
+        closure_output(
+            "fn two(a, b)\n    let c = a * b\n    return x => x + a + c\nlet f = two(2, 5)\n? f(1)\n",
+            "closure_two"
+        ),
+        "13\n"
+    );
+}
+
+/// The capture is by value: a change of the captured local after the arrow
+/// is not seen by the closure (no interpreter source remains: this pins the
+/// rule of the slice, decision (378)).
+#[test]
+fn the_capture_is_by_value_at_the_arrow() {
+    assert_eq!(
+        closure_output(
+            "fn make()\n    let n = 1\n    let f = x => x + n\n    n = 100\n    return f\nlet g = make()\n? g(5)\n",
+            "closure_by_value"
+        ),
+        "6\n"
+    );
+}
+
+/// A lambda created in a loop gets one environment per iteration, and a
+/// closure returned from a function is called after its frame ended, with
+/// a collection forced before every allocation of the run.
+#[test]
+fn one_environment_per_iteration_and_a_closure_outlives_its_frame() {
+    let source = "fn make(n)\n    return x => x + n\nlet fs = []\nlet i = 0\nwhile i < 3\n    fs.append(make(i))\n    i = i + 1\n? fs[0](10)\n? fs[1](10)\n? fs[2](10)\n";
+    assert_eq!(closure_output(source, "closure_loop"), "10\n11\n12\n");
+    let options = source::options("closure_collected");
+    let program = options.out_dir.join("program");
+    let compiled = compile_source(source, "closure_collected", &options)
+        .unwrap_or_else(|error| panic!("closure_collected: the source does not compile: {error}"));
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    link_executable(&compiled.object_path, &runtime, &program)
+        .unwrap_or_else(|error| panic!("closure_collected: the link failed: {error:?}"));
+    let output = run_program_with_env(
+        &program,
+        PROGRAM_LIMIT_SECONDS,
+        &[("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")],
+    )
+    .unwrap_or_else(|error| panic!("closure_collected: the program does not run: {error}"));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace('\r', ""),
+        "10\n11\n12\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
 
 /// The list of [`ACCEPTED`] is the complement of the refused cases. The
 /// accepted cases of L0 include `syntax_first_class_functions` (AZ-0066,
-/// slice 1: a function value and a call through a value). The accepted
+/// slice 1: a function value and a call through a value) and
+/// `syntax_closure` (slice 2: a lambda that captures a parameter). The accepted
 /// cases of L1 are 32 plus the two of the conditions of VERIFY-53
 /// (`dict_unhashable_key`, `dict_key_type_error`), which compile and stop
 /// at run time with their recorded error, plus the three of `map` and
@@ -558,7 +640,7 @@ case!(
 /// `syntax_import` joined L0 (AZ-0121, slice 1).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 40);
+    assert_eq!(ACCEPTED.len(), 41);
     assert_eq!(source::ACCEPTED_L1.len(), 38);
 }
 

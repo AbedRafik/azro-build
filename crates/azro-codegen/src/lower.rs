@@ -288,6 +288,13 @@ const MEMCMP: &str = "memcmp";
 const R13_DY_CALL: &str = "azro_dy_call";
 /// The name of R38, the callback per element of a list (AZ-0066, slice 1).
 const R38_LIST_MAP: &str = "azro_list_map";
+/// R39 (AZ-0066, slice 2): `azro_closure_new`.
+const R39_CLOSURE_NEW: &str = "azro_closure_new";
+/// R40 (AZ-0066, slice 2): `azro_closure_get`.
+const R40_CLOSURE_GET: &str = "azro_closure_get";
+/// Bit 8 of `meta` of a function box that is a closure (ABI 3.3, AZ-0066
+/// slice 2): the payload is then a rooted handle to the environment.
+const FUNCTION_CLOSURE_FLAG: u64 = 1 << 8;
 /// The prefix of the dynamic entry of a function of the module (4.1):
 /// `azro_dy_<mangled module and function>`.
 const DYNAMIC_ENTRY_PREFIX: &str = "azro_dy_";
@@ -412,6 +419,9 @@ struct Abi<'ctx> {
     dy_call: FunctionValue<'ctx>,
     /// R38, the callback per element of a list: `map` and `filter` (AZ-0066).
     list_map: FunctionValue<'ctx>,
+    /// R39 `azro_closure_new` and R40 `azro_closure_get` (AZ-0066, slice 2).
+    closure_new: FunctionValue<'ctx>,
+    closure_get: FunctionValue<'ctx>,
     /// The `azro_param_t` of 4.4: a declared parameter of a descriptor.
     param: StructType<'ctx>,
     /// The `azro_fn_desc_t` of 4.4: a static function descriptor.
@@ -716,6 +726,26 @@ impl<'ctx> Abi<'ctx> {
             ),
             None,
         );
+        // R39: `azro_status_t azro_closure_new(azro_thread_t* ctx, const azro_fn_desc_t* descriptor, uint64_t count, const azro_value_t* values, azro_value_t* out)` and
+        // R40: `azro_status_t azro_closure_get(azro_thread_t* ctx, const azro_value_t* closure, uint64_t index, azro_value_t* out)` (AZ-0066, slice 2).
+        let closure_new = module.add_function(
+            R39_CLOSURE_NEW,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let closure_get = module.add_function(
+            R40_CLOSURE_GET,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
         let not_indexable = module.add_function(
             abi::R37_NOT_INDEXABLE,
             Self::fn_type(
@@ -804,6 +834,8 @@ impl<'ctx> Abi<'ctx> {
             dict_has,
             dy_call,
             list_map,
+            closure_new,
+            closure_get,
             param,
             fn_desc,
             not_indexable,
@@ -890,6 +922,9 @@ fn raises(op: &Op) -> bool {
             // R38 returns a status (AZ-0066): the error edge on a failure.
             | Op::ListMap { .. }
             | Op::ListFilter { .. }
+            // R39 and R40 return a status (AZ-0066, slice 2).
+            | Op::FnClosure { .. }
+            | Op::ClosureGet { .. }
     )
 }
 
@@ -1243,10 +1278,25 @@ pub fn lower_module_with_releases<'ctx>(
         .flat_map(|function| function.blocks.iter())
         .flat_map(|block| block.instrs.iter())
     {
-        if let Op::FnRef { callee } = &instruction.op {
+        // A function a `fn.ref` names and a lifted lambda a `fn.closure`
+        // names (AZ-0066, slice 2) both take a descriptor.
+        if let Some(callee) = instruction.op.referenced_function() {
             referenced.insert(callee.as_str());
         }
     }
+    // The lifted functions reached through a closure alone: their descriptor
+    // lists the parameters of the lambda, since R13 hands the environment to
+    // the entry as a first argument the arity check does not count.
+    let closures: BTreeSet<&str> = ir
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter())
+        .flat_map(|block| block.instrs.iter())
+        .filter_map(|instruction| match &instruction.op {
+            Op::FnClosure { callee, .. } => Some(callee.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut descriptors: HashMap<&str, PointerValue<'ctx>> = HashMap::new();
     let mut described: Vec<(&str, FunctionValue<'ctx>, GlobalValue<'ctx>)> = Vec::new();
     for name in &referenced {
@@ -1362,7 +1412,8 @@ pub fn lower_module_with_releases<'ctx>(
             .iter()
             .find(|function| function.name.as_str() == name)
             .expect("a referenced function of the module");
-        initialise_descriptor(context, &module, &abi, function, entry, descriptor)?;
+        let closure = closures.contains(name);
+        initialise_descriptor(context, &module, &abi, function, entry, descriptor, closure)?;
     }
     Ok(module)
 }
@@ -1392,18 +1443,27 @@ fn initialise_descriptor<'ctx>(
     function: &Function,
     entry: FunctionValue<'ctx>,
     descriptor: GlobalValue<'ctx>,
+    closure: bool,
 ) -> Result<(), LoweringError> {
     let name = function.name.as_str();
+    // The descriptor of a lifted lambda that captures lists the parameters
+    // of the lambda alone (AZ-0066, slice 2): its environment, the first
+    // parameter of the function, is not an argument of a call.
+    let params_of: &[azro_ir::Param] = if closure {
+        &function.params[1..]
+    } else {
+        &function.params
+    };
     let bytes = name.as_bytes();
     let name_global = module.add_global(abi.i8.array_type(bytes.len() as u32), None, "");
     name_global.set_initializer(&context.const_string(bytes, false));
     name_global.set_linkage(Linkage::Private);
     name_global.set_constant(true);
-    let params = if function.params.is_empty() {
+    let params = if params_of.is_empty() {
         abi.ptr.const_null()
     } else {
-        let mut params: Vec<StructValue<'ctx>> = Vec::with_capacity(function.params.len());
-        for param in &function.params {
+        let mut params: Vec<StructValue<'ctx>> = Vec::with_capacity(params_of.len());
+        for param in params_of {
             let bytes = param.name.as_str().as_bytes();
             let param_name = module.add_global(abi.i8.array_type(bytes.len() as u32), None, "");
             param_name.set_initializer(&context.const_string(bytes, false));
@@ -1432,18 +1492,14 @@ fn initialise_descriptor<'ctx>(
         table.set_constant(true);
         table.as_pointer_value()
     };
-    descriptor.set_initializer(
-        &abi.fn_desc.const_named_struct(&[
-            name_global.as_pointer_value().into(),
-            abi.i64.const_int(bytes.len() as u64, false).into(),
-            abi.i64
-                .const_int(function.params.len() as u64, false)
-                .into(),
-            params.into(),
-            entry.as_global_value().as_pointer_value().into(),
-            abi.ptr.const_null().into(),
-        ]),
-    );
+    descriptor.set_initializer(&abi.fn_desc.const_named_struct(&[
+        name_global.as_pointer_value().into(),
+        abi.i64.const_int(bytes.len() as u64, false).into(),
+        abi.i64.const_int(params_of.len() as u64, false).into(),
+        params.into(),
+        entry.as_global_value().as_pointer_value().into(),
+        abi.ptr.const_null().into(),
+    ]));
     descriptor.set_linkage(Linkage::Private);
     descriptor.set_constant(true);
     Ok(())
@@ -1874,8 +1930,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     fn called_arguments(op: &Op) -> Option<Vec<&ValueId>> {
         match op {
             Op::Call { args, .. } => Some(args.iter().collect()),
-            Op::DynCall { args, kwargs, .. } => Some(
-                args.iter()
+            // The callee box of a call through a value is handed to the
+            // callee as well (AZ-0066, slice 2): a closure may be returned
+            // by the function it names, with the handle of its environment.
+            Op::DynCall {
+                callee,
+                args,
+                kwargs,
+            } => Some(
+                std::iter::once(callee)
+                    .chain(args.iter())
                     .chain(kwargs.iter().map(|kwarg| &kwarg.value))
                     .collect(),
             ),
@@ -1886,9 +1950,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// Whether `id` is a box that may carry a handle: `dynamic`, a union or a
     /// `str` that may be a built string.
     fn is_box(&self, id: &ValueId) -> bool {
+        // A `function` value is a box too (AZ-0066): a closure carries the
+        // handle of its environment.
         matches!(
             self.types.get(id.as_str()),
-            Some(Type::Dynamic | Type::Union(_) | Type::Str)
+            Some(Type::Dynamic | Type::Union(_) | Type::Str | Type::Function)
         )
     }
 
@@ -2210,6 +2276,33 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .collect();
         for id in dicts {
             let slot = self.entry_handle_slot("dict.handle.")?;
+            self.handle_slots.push(slot);
+            self.handle_of.insert(id, slot);
+        }
+        // The slot of the handle of the environment of every `fn.closure`
+        // (R39 roots it) and of every `closure.get` whose value may carry a
+        // reference (AZ-0066, slice 2): on the rule of the handle, one slot
+        // per value, released by every exit through R19, unless the function
+        // value leaves with a returned box.
+        for instruction in self
+            .ir
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .filter(|instruction| {
+                matches!(instruction.op, Op::FnClosure { .. } | Op::ClosureGet { .. })
+            })
+        {
+            let id = instruction
+                .result
+                .as_ref()
+                .map(ValueId::as_str)
+                .expect("both closure forms define a value");
+            let prefix = match instruction.op {
+                Op::FnClosure { .. } => "closure.handle.",
+                _ => "closure.read.",
+            };
+            let slot = self.entry_handle_slot(prefix)?;
             self.handle_slots.push(slot);
             self.handle_of.insert(id, slot);
         }
@@ -3758,6 +3851,25 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .builder
             .build_or(carries, is(Kind::Str)?, "")
             .map_err(build)?;
+        // A function box flagged as a closure carries the handle of its
+        // environment (AZ-0066, slice 2): bit 8 of `meta`.
+        let flagged = self
+            .builder
+            .build_and(
+                meta,
+                self.abi.i64.const_int(FUNCTION_CLOSURE_FLAG, false),
+                "",
+            )
+            .map_err(build)?;
+        let flagged = self
+            .builder
+            .build_int_compare(IntPredicate::NE, flagged, self.abi.i64.const_zero(), "")
+            .map_err(build)?;
+        let closure = self
+            .builder
+            .build_and(is(Kind::Function)?, flagged, "")
+            .map_err(build)?;
+        let carries = self.builder.build_or(carries, closure, "").map_err(build)?;
         let payload = self
             .builder
             .build_extract_value(boxed, 1, "")
@@ -3811,7 +3923,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .ir
             .params
             .iter()
-            .filter(|param| matches!(param.ty, Type::Dynamic | Type::Union(_) | Type::Str))
+            .filter(|param| {
+                matches!(
+                    param.ty,
+                    Type::Dynamic | Type::Union(_) | Type::Str | Type::Function
+                )
+            })
             .filter_map(|param| match self.values.get(param.name.as_str()) {
                 Some(Val::Box(value)) => Some(*value),
                 _ => None,
@@ -4179,6 +4296,142 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         // R13 returns the error 11 for a callee that is not callable, the
         // error 12 for a wrong number of arguments, the error 5 over the
         // depth limit, and the code of an error the callee raised.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self.carried_handle(boxed, position)?;
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// `fn.closure @f, [%a, ...]`: the captured boxes in an array of the
+    /// entry block, then R39 with the address of the descriptor of `@f`, the
+    /// count and the address of the array; the status is tested before the
+    /// result is read; the handle of the environment goes to the slot of the
+    /// frame that every exit releases through R19 (the rule of the handle),
+    /// except the exit that returns the function value with its handle to
+    /// the caller (D-C10).
+    fn fn_closure(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        callee: &FnName,
+        captured: &[ValueId],
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let descriptor = self
+            .descriptors
+            .get(callee.as_str())
+            .copied()
+            .ok_or_else(|| {
+                self.internal(
+                    position,
+                    format!(
+                        "fn.closure names {callee}, which has no descriptor: the verifier admitted a \
+                         function the lowering did not describe"
+                    ),
+                )
+            })?;
+        let build = |error: BuilderError| self.llvm(position, error);
+        let address = self
+            .builder
+            .build_ptr_to_int(descriptor, self.abi.i64, "")
+            .map_err(build)?;
+        let values_ty = self.abi.value.array_type(captured.len() as u32);
+        let mut array = values_ty.const_zero();
+        for (index, value) in captured.iter().enumerate() {
+            let boxed = self.boxed_operand(value, position)?;
+            array = match self
+                .builder
+                .build_insert_value(array, boxed, index as u32, "")
+                .map_err(|error| self.llvm(position, error))?
+            {
+                AggregateValueEnum::ArrayValue(array) => array,
+                _ => unreachable!("an insertvalue on an array gives an array"),
+            };
+        }
+        let values = if captured.is_empty() {
+            self.abi.ptr.const_null()
+        } else {
+            let values = self.entry_alloca(values_ty, "closure.values.")?;
+            self.builder
+                .build_store(values, array)
+                .map_err(|error| self.llvm(position, error))?;
+            values
+        };
+        let out = self.entry_alloca(self.abi.value, "closure.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.closure_new,
+                &[
+                    self.ctx().into(),
+                    address.into(),
+                    self.abi.i64.const_int(captured.len() as u64, false).into(),
+                    values.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R39 returns the error 7 for a box that is no element, the error 13
+        // over the limit of the heap, the error 15 on an exhausted heap and
+        // the error 14 on a target without a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// `closure.get %c, i`: the closure box in a slot of the entry block,
+    /// then R40 with the index; the status is tested before the result is
+    /// read; the handle a value that carries a reference brings back goes to
+    /// the slot of the read, which every exit releases through R19 (the rule
+    /// of the handle).
+    fn closure_get(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        env: &ValueId,
+        index: u32,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let closure =
+            self.box_slot(self.boxed_operand(env, position)?, "closure.env.", position)?;
+        let out = self.entry_alloca(self.abi.value, "closure.read.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.closure_get,
+                &[
+                    self.ctx().into(),
+                    closure.into(),
+                    self.abi.i64.const_int(u64::from(index), false).into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R40 returns the error 7 for a box that is no closure or an index
+        // out of range, and the error 14 on a target without a managed heap.
         let status = self.status(call, position)?;
         self.branch_on_error(status, position)?;
         let boxed = self
@@ -4586,6 +4839,15 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             Op::ListFilter { list, callback } => {
                 let value = self.list_transform(result, list, callback, true, &name, position)?;
+                define(self, value);
+            }
+            // The closure forms (AZ-0066, slice 2): R39 and R40.
+            Op::FnClosure { callee, captured } => {
+                let value = self.fn_closure(result, callee, captured, &name, position)?;
+                define(self, value);
+            }
+            Op::ClosureGet { env, index } => {
+                let value = self.closure_get(result, env, *index, &name, position)?;
                 define(self, value);
             }
             Op::ListNew { elements } => {
