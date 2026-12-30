@@ -1846,26 +1846,6 @@ fn a_last_use_inside_the_statement_that_allocates_into_its_owner_is_released_bef
 /// release placed before the allocation would free the block that read needs.
 #[test]
 fn a_former_value_read_after_the_allocation_of_its_owner_is_refused_by_name() {
-    let read = |result: &str, pointer: &str, line: u32, column: u32| azro_ir::Instruction {
-        result: Some(ValueId::from(result)),
-        ty: Some(azro_ir::Type::Int),
-        op: azro_ir::Op::MemBlockRead {
-            pointer: ValueId::from(pointer),
-        },
-        loc: azro_ir::SourceLoc::new(line, column),
-    };
-    let alloc = |result: &str, value: &str, line: u32, column: u32| azro_ir::Instruction {
-        result: Some(ValueId::from(result)),
-        ty: Some(azro_ir::Type::Own {
-            element: Box::new(azro_ir::Type::Int),
-            align: 8,
-        }),
-        op: azro_ir::Op::MemBlockAlloc {
-            value: ValueId::from(value),
-            align: 8,
-        },
-        loc: azro_ir::SourceLoc::new(line, column),
-    };
     let mut owner = owner("a");
     owner.values = vec![ValueId::from("a.1"), ValueId::from("a.2")];
     // One site of `a` at `2:10`, inside the statement of the allocation.
@@ -1918,9 +1898,9 @@ fn a_former_value_read_after_the_allocation_of_its_owner_is_refused_by_name() {
     // The read of the old block, the allocation of the new one, then a read
     // of the old one: refused.
     let instrs = vec![
-        read("t", "a.1", 2, 12),
-        alloc("a.2", "t", 2, 5),
-        read("u", "a.1", 2, 20),
+        mem_read("t", "a.1", 2, 12),
+        mem_alloc("a.2", "t", 2, 5),
+        mem_read("u", "a.1", 2, 20),
     ];
     let analysis = site();
     let error = release_plan::plan(&function(instrs), &publication(3, analysis))
@@ -1940,9 +1920,514 @@ fn a_former_value_read_after_the_allocation_of_its_owner_is_refused_by_name() {
         "{error}"
     );
     // Without that read the site moves before the allocation.
-    let instrs = vec![read("t", "a.1", 2, 12), alloc("a.2", "t", 2, 5)];
+    let instrs = vec![mem_read("t", "a.1", 2, 12), mem_alloc("a.2", "t", 2, 5)];
     let plan = release_plan::plan(&function(instrs), &publication(2, site()))
         .expect("the site precedes the allocation");
     assert_eq!(plan.sites.len(), 1);
     assert_eq!(plan.sites[0].point, point("entry", 1));
+}
+
+/// A `mem.block.read` of `pointer` into `result`, at `line:column`, for the
+/// functions built by hand.
+fn mem_read(result: &str, pointer: &str, line: u32, column: u32) -> azro_ir::Instruction {
+    azro_ir::Instruction {
+        result: Some(ValueId::from(result)),
+        ty: Some(azro_ir::Type::Int),
+        op: azro_ir::Op::MemBlockRead {
+            pointer: ValueId::from(pointer),
+        },
+        loc: azro_ir::SourceLoc::new(line, column),
+    }
+}
+
+/// A `mem.block.alloc` of `value` into `result`, a block of `int`, at
+/// `line:column`, for the functions built by hand.
+fn mem_alloc(result: &str, value: &str, line: u32, column: u32) -> azro_ir::Instruction {
+    azro_ir::Instruction {
+        result: Some(ValueId::from(result)),
+        ty: Some(azro_ir::Type::Own {
+            element: Box::new(azro_ir::Type::Int),
+            align: 8,
+        }),
+        op: azro_ir::Op::MemBlockAlloc {
+            value: ValueId::from(value),
+            align: 8,
+        },
+        loc: azro_ir::SourceLoc::new(line, column),
+    }
+}
+
+/// The bodies of `hold` where the shapes of F1 of the review VERIFY-71 begin
+/// (AZ-0145, BACKEND-76): `boom`, then one owner or two.
+const F1_ONE_OWNER: &str = "fn boom(x: int) -> int:\n    return x\n\nfn hold(c: int) mem explicit -> int:\n    \
+                           own a = alloc int(1)\n    ";
+const F1_TWO_OWNERS: &str = "fn boom(x: int) -> int:\n    return x\n\nfn hold(c: int) mem explicit -> int:\n    \
+                            own a = alloc int(1)\n    own b = alloc int(2)\n    ";
+
+/// An entry of the shapes: the owner, released unconditionally, clearing the
+/// flags listed.
+fn always(owner: &str, clears: &[usize]) -> release_plan::ReleaseEntry {
+    release_plan::ReleaseEntry {
+        clears: clears.to_vec(),
+        ..entry(owner, ReleaseMode::Always)
+    }
+}
+
+/// The ladder of the shapes with two owners: `a` under its drop flag 0, the
+/// owner held when the allocation of `b` may fail.
+fn ladder_of_a() -> Option<release_plan::ReleasesAt> {
+    Some(release_plan::ReleasesAt {
+        point: point("err", 0),
+        entries: vec![release_plan::ReleaseEntry {
+            owner: "a".to_owned(),
+            element: azro_ir::Type::Int,
+            align: 8,
+            mode: ReleaseMode::IfFlag(0),
+            clears: Vec::new(),
+        }],
+    })
+}
+
+/// Whether the plan of `function`, whose ordinary block is `entry`, releases
+/// each block of `owner` exactly once (AZ-0145, BACKEND-76): its ordinary path
+/// holds as many releases of the owner as the Typed IR holds allocations of its
+/// values, and, in the order of the blocks, the release of each runs after the
+/// instruction that allocates it, before the one that allocates the next, and
+/// after every read of it.
+fn each_block_released_once(
+    function: &azro_ir::Function,
+    plan: &release_plan::ReleasePlan,
+    owner: &str,
+) {
+    let values = &plan
+        .owners
+        .iter()
+        .find(|candidate| candidate.name == owner)
+        .expect("an owner of the plan")
+        .values;
+    let block = &function.blocks[0];
+    assert_eq!(block.label.as_str(), "entry", "{plan:?}");
+    assert!(
+        function.blocks[1..]
+            .iter()
+            .all(|block| block.label.as_str() == "err"),
+        "one ordinary block: {:?}",
+        function.blocks
+    );
+    let allocates = |instruction: &azro_ir::Instruction, value: &ValueId| {
+        matches!(instruction.op, azro_ir::Op::MemBlockAlloc { .. })
+            && instruction.result.as_ref() == Some(value)
+    };
+    let reads = |instruction: &azro_ir::Instruction, value: &ValueId| matches!(&instruction.op, azro_ir::Op::MemBlockRead { pointer } if pointer == value);
+    let allocation_of = |value: &ValueId| {
+        block
+            .instrs
+            .iter()
+            .position(|instruction| allocates(instruction, value))
+            .expect("the block is allocated in the function")
+    };
+    let mut releases: Vec<usize> = plan
+        .sites
+        .iter()
+        .chain(&plan.assignments)
+        .chain(&plan.exits)
+        .filter(|at| at.point.block == "entry")
+        .filter(|at| at.entries.iter().any(|entry| entry.owner == owner))
+        .map(|at| at.point.index)
+        .collect();
+    releases.sort_unstable();
+    assert_eq!(
+        releases.len(),
+        values.len(),
+        "each block of `{owner}` is released once on the ordinary path: {plan:?}"
+    );
+    for (k, value) in values.iter().enumerate() {
+        let allocated = allocation_of(value);
+        let release = releases[k];
+        let replaced = values.get(k + 1).map_or(block.instrs.len(), allocation_of);
+        assert!(
+            allocated < release && release <= replaced,
+            "`{owner}`, block {k}: allocated at {allocated}, released at {release}, \
+             replaced at {replaced}: {plan:?}"
+        );
+        assert!(
+            block.instrs[release..]
+                .iter()
+                .all(|instruction| !reads(instruction, value)),
+            "`{owner}`, block {k} is read after its release at {release}: {plan:?}"
+        );
+    }
+}
+
+/// A shape of F1 of the review VERIFY-71 (AZ-0145, BACKEND-76): `tail` completes
+/// the body of `hold` that `head` begins. The plan is built without a refusal
+/// and its sites are `expected`, in order: the index of the point in `entry`
+/// and the entries of its release. Every owner releases each of its blocks
+/// once ([`each_block_released_once`]); the plan publishes no assignment
+/// release and no exit. The plan comes back for what the shape adds.
+fn f1_shape(
+    tag: &str,
+    head: &str,
+    tail: &str,
+    expected: &[(usize, Vec<release_plan::ReleaseEntry>)],
+) -> release_plan::ReleasePlan {
+    let source = format!("{head}{tail}? hold(2)\n");
+    let plan = plan_of(&source, tag, "hold");
+    let expected: Vec<release_plan::ReleasesAt> = expected
+        .iter()
+        .map(|(index, entries)| release_plan::ReleasesAt {
+            point: point("entry", *index),
+            entries: entries.clone(),
+        })
+        .collect();
+    assert_eq!(plan.sites, expected, "{tag}");
+    assert!(plan.assignments.is_empty(), "{tag}: {plan:?}");
+    assert!(plan.exits.is_empty(), "{tag}: {plan:?}");
+    let function = translated(&source, tag)
+        .module
+        .functions
+        .into_iter()
+        .find(|f| f.name.as_str() == "hold")
+        .expect("`hold`");
+    for owner in &plan.owners {
+        each_block_released_once(&function, &plan, &owner.name);
+    }
+    plan
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): a plain reassignment of
+/// an owner, `a = alloc int(c)`. The first block is never read: its site is the
+/// statement that defines it, and the plan releases it after that statement,
+/// before the reassignment. The site carries the position of the allocation
+/// that defines the block, so it does not move before that allocation, and the
+/// read of the second block after the reassignment is not a read of a former
+/// block. Before the repair the program was refused by a false
+/// `ReadAfterAllocation`.
+#[test]
+fn a_plain_reassignment_releases_the_first_block_after_its_definition() {
+    let plan = f1_shape(
+        "f1_plain_c",
+        F1_ONE_OWNER,
+        "a = alloc int(c)\n    return *a\n\n",
+        &[(2, vec![always("a", &[])]), (4, vec![always("a", &[])])],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.is_some(), plan.release_count),
+        (0, false, 2),
+        "{plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): the plain reassignment of
+/// a constant, `a = alloc int(2)`: the first block after its definition, the
+/// second after its read.
+#[test]
+fn a_plain_reassignment_of_a_constant_releases_the_first_block_after_its_definition() {
+    let plan = f1_shape(
+        "f1_plain_constant",
+        F1_ONE_OWNER,
+        "a = alloc int(2)\n    return *a\n\n",
+        &[(2, vec![always("a", &[])]), (5, vec![always("a", &[])])],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.is_some(), plan.release_count),
+        (0, false, 2),
+        "{plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): a reassignment from a read
+/// of the owner, then a plain one. The read releases the first block before the
+/// allocation of the second; the second is never read and is released after its
+/// definition, before the third allocation; the third is released after its
+/// read. The read of the third block after the second allocation is not a read
+/// of a former block.
+#[test]
+fn a_reassignment_from_a_read_then_a_plain_one_releases_each_block_once() {
+    let plan = f1_shape(
+        "f1_read_then_plain",
+        F1_ONE_OWNER,
+        "a = alloc int(*a)\n    a = alloc int(c)\n    return *a\n\n",
+        &[
+            (3, vec![always("a", &[])]),
+            (4, vec![always("a", &[])]),
+            (6, vec![always("a", &[])]),
+        ],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.is_some(), plan.release_count),
+        (0, false, 3),
+        "{plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): the reverse, a plain
+/// reassignment then one from a read of the owner: the first block after its
+/// definition, the second before the allocation that follows its read.
+#[test]
+fn a_plain_reassignment_then_one_from_a_read_releases_each_block_once() {
+    let plan = f1_shape(
+        "f1_plain_then_read",
+        F1_ONE_OWNER,
+        "a = alloc int(c)\n    a = alloc int(*a)\n    return *a\n\n",
+        &[
+            (2, vec![always("a", &[])]),
+            (4, vec![always("a", &[])]),
+            (6, vec![always("a", &[])]),
+        ],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.is_some(), plan.release_count),
+        (0, false, 3),
+        "{plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): two reassignments from a
+/// read of the owner. Each site lies after the read of its block and before the
+/// allocation of the next; the read of that next block after the allocation
+/// refused the plan before the repair.
+#[test]
+fn two_reassignments_from_a_read_of_the_owner_release_each_block_once() {
+    let plan = f1_shape(
+        "f1_read_twice",
+        F1_ONE_OWNER,
+        "a = alloc int(*a)\n    a = alloc int(*a)\n    return *a\n\n",
+        &[
+            (3, vec![always("a", &[])]),
+            (5, vec![always("a", &[])]),
+            (7, vec![always("a", &[])]),
+        ],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.is_some(), plan.release_count),
+        (0, false, 3),
+        "{plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): `b` reassigned while `a`
+/// is held. The first block of `b` is released after its definition, before the
+/// reassignment; both owners are released after their last read; the ladder
+/// releases `a` under its drop flag on the error edge of the reassignment.
+#[test]
+fn a_reassignment_of_one_owner_while_another_is_held_releases_each_block_once() {
+    let tag = "f1_two_owners_b";
+    let plan = f1_shape(
+        tag,
+        F1_TWO_OWNERS,
+        "b = alloc int(c)\n    return *a + *b\n\n",
+        &[
+            (4, vec![always("b", &[])]),
+            (8, vec![always("a", &[0]), always("b", &[])]),
+        ],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.clone(), plan.release_count),
+        (1, ladder_of_a(), 4),
+        "{tag}: {plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): `a = alloc int(*b)`, then
+/// `b = alloc int(*a)`. The first block of `a` is released before the
+/// allocation of the statement that reads `b`, which may fail (A8); the first
+/// block of `b` after its read, before the allocation of `a`; both second
+/// blocks after their last read.
+#[test]
+fn two_owners_each_reassigned_from_a_read_of_the_other_release_each_block_once() {
+    let tag = "f1_swap";
+    let plan = f1_shape(
+        tag,
+        F1_TWO_OWNERS,
+        "a = alloc int(*b)\n    b = alloc int(*a)\n    return *a + *b\n\n",
+        &[
+            (3, vec![always("a", &[0])]),
+            (5, vec![always("b", &[])]),
+            (11, vec![always("a", &[0]), always("b", &[])]),
+        ],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.clone(), plan.release_count),
+        (1, ladder_of_a(), 5),
+        "{tag}: {plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): `a = alloc int(*a)`, then
+/// `b = alloc int(*a)`. At one point, before the allocation of the statement
+/// that reads `a`, the first block of `a` is released after its read and the
+/// first block of `b`, never read, after its definition.
+#[test]
+fn an_owner_reassigned_from_a_read_of_itself_then_another_from_a_read_of_it_releases_each_block_once()
+ {
+    let tag = "f1_read_into_b";
+    let plan = f1_shape(
+        tag,
+        F1_TWO_OWNERS,
+        "a = alloc int(*a)\n    b = alloc int(*a)\n    return *a + *b\n\n",
+        &[
+            (5, vec![always("b", &[]), always("a", &[0])]),
+            (11, vec![always("a", &[0]), always("b", &[])]),
+        ],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.clone(), plan.release_count),
+        (1, ladder_of_a(), 5),
+        "{tag}: {plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): a reassignment from a read
+/// of the owner, a call that may fail, then a reassignment from the result. The
+/// first block is released before the second allocation; the second, never
+/// read, before the call, which the ladder then finds nothing held across; the
+/// third after its read.
+#[test]
+fn a_reassignment_from_a_read_then_a_call_then_a_reassignment_releases_each_block_once() {
+    let tag = "f1_call_between";
+    let plan = f1_shape(
+        tag,
+        F1_ONE_OWNER,
+        "a = alloc int(*a)\n    x = boom(c)\n    a = alloc int(x)\n    return *a\n\n",
+        &[
+            (3, vec![always("a", &[])]),
+            (4, vec![always("a", &[])]),
+            (7, vec![always("a", &[])]),
+        ],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.is_some(), plan.release_count),
+        (0, false, 3),
+        "{tag}: {plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): a plain reassignment, then
+/// `return boom(*a)`. The first block is released after its definition; the
+/// second after its read and before the call, which may fail (A8).
+#[test]
+fn a_plain_reassignment_then_a_return_that_calls_releases_each_block_once() {
+    let plan = f1_shape(
+        "f1_return_boom",
+        F1_ONE_OWNER,
+        "a = alloc int(c)\n    return boom(*a)\n\n",
+        &[(2, vec![always("a", &[])]), (4, vec![always("a", &[])])],
+    );
+    assert_eq!(
+        (plan.flags.len(), plan.ladder.is_some(), plan.release_count),
+        (0, false, 2),
+        "{plan:?}"
+    );
+}
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): the refusal of a site whose
+/// last use is a read inside the statement that allocates into its owner stands
+/// for a real read of a former block after that allocation. A former block is
+/// one allocated before the allocation instruction: the value a later
+/// allocation of the block defines is read after it as the new block, and the
+/// site moves. A site at the position of the allocation is the release of the
+/// block that allocation defines: it does not move, whatever follows.
+#[test]
+fn a_former_block_read_after_the_allocation_stays_refused_while_a_new_block_does_not() {
+    let mut owner = owner("a");
+    owner.values = vec![
+        ValueId::from("a.1"),
+        ValueId::from("a.2"),
+        ValueId::from("a.3"),
+    ];
+    // One site of `a` at `position`, inside the statement of the allocation.
+    let site = |position: Position| {
+        let mut analysis = Analysis::default();
+        analysis
+            .last_use_releases
+            .push(azro_ownership::LastUseRelease {
+                local: azro_ownership::LocalId(0),
+                place: "a".to_owned(),
+                point: azro_ownership::Point::new(azro_ownership::BlockId(0), 1),
+                position,
+                mode: ReleaseMode::Always,
+                before_raise: None,
+                at_terminator: false,
+            });
+        analysis
+    };
+    // The statement spans line 2 and ends after the instructions of the block.
+    let publication = |after: usize, analysis: Analysis| {
+        publication(
+            "f",
+            analysis,
+            vec![StatementPoint {
+                start: Position::new(2, 5),
+                end: Position::new(2, 40),
+                at: point("entry", 1),
+                after: point("entry", after),
+            }],
+            vec![owner.clone()],
+        )
+    };
+    let function = |instrs: Vec<azro_ir::Instruction>| azro_ir::Function {
+        name: azro_ir::FnName::from("f"),
+        params: Vec::new(),
+        result: azro_ir::Type::None,
+        loc: None,
+        slots: Vec::new(),
+        blocks: vec![azro_ir::Block {
+            label: Label::from("entry"),
+            params: Vec::new(),
+            instrs,
+            term: azro_ir::Terminator::Ret {
+                value: None,
+                loc: azro_ir::SourceLoc::new(3, 1),
+            },
+        }],
+    };
+    let released = |index: usize| release_plan::ReleasesAt {
+        point: point("entry", index),
+        entries: vec![always("a", &[])],
+    };
+    let read_site = Position::new(2, 10);
+    // The read of the first block, the allocation of the second, then a read
+    // of the first: refused, as before.
+    let instrs = vec![
+        mem_alloc("a.1", "k", 1, 9),
+        mem_read("t", "a.1", 2, 12),
+        mem_alloc("a.2", "t", 2, 5),
+        mem_read("u", "a.1", 2, 20),
+    ];
+    let error = release_plan::plan(&function(instrs), &publication(4, site(read_site)))
+        .expect_err("a read of the former block after its release");
+    assert_eq!(
+        error,
+        release_plan::PlanError::ReadAfterAllocation {
+            function: "f".to_owned(),
+            position: "2:10".to_owned(),
+            owner: "a".to_owned(),
+        }
+    );
+    // The read after the allocation reads the block a later allocation
+    // defines: not a former block, and the site moves before the allocation.
+    let instrs = vec![
+        mem_alloc("a.1", "k", 1, 9),
+        mem_read("t", "a.1", 2, 12),
+        mem_alloc("a.2", "t", 2, 5),
+        mem_alloc("a.3", "u", 2, 25),
+        mem_read("w", "a.3", 2, 33),
+    ];
+    let plan = release_plan::plan(&function(instrs), &publication(5, site(read_site)))
+        .expect("the new block is not a former one");
+    assert_eq!(plan.sites, vec![released(2)], "{plan:?}");
+    // The site sits at the position of the allocation: the release of the
+    // block it defines, after its statement, even though a read follows.
+    let instrs = vec![
+        mem_alloc("a.1", "k", 1, 9),
+        mem_alloc("a.2", "u", 2, 5),
+        mem_read("w", "a.2", 2, 20),
+    ];
+    let plan = release_plan::plan(
+        &function(instrs),
+        &publication(3, site(Position::new(2, 5))),
+    )
+    .expect("the site of the definition stands");
+    assert_eq!(plan.sites, vec![released(3)], "{plan:?}");
 }
