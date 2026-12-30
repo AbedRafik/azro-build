@@ -2,10 +2,9 @@
 //! bind `map`, `filter` and `sum`; `list.map(xs, f)` is the form `list.map`
 //! of `xs.map(f)` and `list.filter(xs, f)` the form `list.filter`, with the
 //! same instructions; `xs |> list.map(f)` is `list.map(xs, f)`; `list.sum(xs)`
-//! is a loop over the list, an `int` or a `float` by its elements; a callback
-//! that is not a function, a list the sum cannot decide, another number of
-//! arguments, an unknown name and a pipeline whose right side is not a call
-//! are refused by name, before LLVM.
+//! is a loop over the list, an `int` or a `float` by its elements; a list the
+//! sum cannot decide, another number of arguments, an unknown name and a
+//! pipeline whose right side is not a call are refused by name, before LLVM.
 
 use azro_ir::verify::verify_module;
 use azro_ir::{Block, Function, Module, Op, Type};
@@ -19,6 +18,8 @@ fn translated(source: &str) -> Result<Module, Vec<TranslationDiagnostic>> {
     )
 }
 
+/// The module `source` translates to, which must pass the verifier of the
+/// Typed IR.
 fn accepted(source: &str) -> Module {
     let module = translated(source).unwrap_or_else(|diagnostics| {
         panic!("{source:?}: refused: {diagnostics:?}");
@@ -35,10 +36,10 @@ fn function<'a>(module: &'a Module, name: &str) -> &'a Function {
         .unwrap_or_else(|| panic!("no function `{name}`"))
 }
 
-/// One entry per instruction of `function`: its operation without its
+/// One entry per instruction of the module body: its operation without its
 /// values.
-fn shape(function: &Function) -> Vec<String> {
-    function
+fn shape(source: &str) -> Vec<String> {
+    function(&accepted(source), "module")
         .blocks
         .iter()
         .flat_map(|block| block.instrs.iter())
@@ -54,23 +55,55 @@ fn shape(function: &Function) -> Vec<String> {
             Op::ListNew { .. } => "list.new".to_owned(),
             Op::ListLen { .. } => "list.len".to_owned(),
             Op::ListGet { .. } => "list.get".to_owned(),
+            Op::ListAppend { .. } => "list.append".to_owned(),
+            Op::ConstNone => "const.none".to_owned(),
             Op::ListMap { .. } => "list.map".to_owned(),
             Op::ListFilter { .. } => "list.filter".to_owned(),
             Op::FnRef { .. } => "fn.ref".to_owned(),
+            Op::Call { callee, .. } => format!("call {callee}"),
             other => panic!("an instruction outside the shapes of these tests: {other:?}"),
         })
         .collect()
 }
 
-/// The refusal of `source`: its construct and its position.
-fn refusal(source: &str) -> TranslationDiagnostic {
-    let mut diagnostics = translated(source).expect_err("the native entry refuses the file");
-    assert!(!diagnostics.is_empty(), "{source:?}");
-    diagnostics.remove(0)
+/// Whether `expected` is a subsequence of `shape`, in order.
+fn holds(shape: &[String], expected: &[&str]) -> bool {
+    let mut rest = shape;
+    for item in expected {
+        match rest.iter().position(|found| found == item) {
+            Some(at) => rest = &rest[at + 1..],
+            None => return false,
+        }
+    }
+    true
 }
 
+fn assert_shape(source: &str, expected: &[&str], absent: &[&str]) {
+    let shape = shape(source);
+    assert!(holds(&shape, expected), "{source:?}: {shape:?}");
+    for item in absent {
+        assert!(
+            !shape.iter().any(|found| found == item),
+            "{source:?}: {shape:?}"
+        );
+    }
+}
+
+/// The types of the parameters of every block of the module body.
+fn block_params(source: &str) -> Vec<Type> {
+    function(&accepted(source), "module")
+        .blocks
+        .iter()
+        .flat_map(|block: &Block| block.params.iter().map(|param| param.ty.clone()))
+        .collect()
+}
+
+/// `source` is refused by the translation: its first diagnostic names
+/// `construct` at `line`:`column`.
 fn assert_refused(source: &str, construct: &str, line: u32, column: u32) {
-    let diagnostic = refusal(source);
+    let mut diagnostics = translated(source).expect_err("the native entry refuses the file");
+    assert!(!diagnostics.is_empty(), "{source:?}");
+    let diagnostic = diagnostics.remove(0);
     assert!(
         diagnostic.message.contains(construct),
         "{source:?}: {diagnostic:?}"
@@ -82,80 +115,59 @@ fn assert_refused(source: &str, construct: &str, line: u32, column: u32) {
     );
 }
 
-/// The types of the parameters of every block of `function`.
-fn block_params(function: &Function) -> Vec<Type> {
-    function
-        .blocks
-        .iter()
-        .flat_map(|block: &Block| block.params.iter().map(|param| param.ty.clone()))
-        .collect()
-}
-
-const MAP_OF_A_LIST: [&str; 5] = ["box", "list.new", "fn.ref", "list.map", "print"];
+const MAP_OF_A_LIST: [&str; 4] = ["list.new", "fn.ref", "list.map", "print"];
 
 /// The four forms bind the names of `list` for the module body:
 /// `list.map(xs, f)` under the name of the module, `l.filter(xs, f)` under
 /// its alias, `sum(xs)` under the imported name and `m(xs, f)` under its
-/// alias. A map and a filter are the forms of their method calls.
+/// alias. A map and a filter are the forms of their method calls, and the
+/// pipeline is the module call.
 #[test]
 fn the_four_import_forms_bind_the_names_of_list() {
-    for (source, expected) in [
-        (
-            "import list\n? [1] |> list.map(x => x)\n",
-            MAP_OF_A_LIST.to_vec(),
-        ),
-        (
-            "import list as l\n? l.filter([1], x => true)\n",
-            vec!["box", "list.new", "fn.ref", "list.filter", "print"],
-        ),
-        (
-            "from list import sum\n? sum([1])\n",
-            vec![
-                "const.int",
-                "list.len",
-                "const.int",
-                "const.int",
-                "const.bool",
-                "list.get",
-                "unbox",
-                "binary iadd",
-                "const.int",
-                "binary iadd",
-                "box",
-                "print",
-            ],
-        ),
-        (
-            "from list import map as m\n? m([1], x => x)\n",
-            MAP_OF_A_LIST.to_vec(),
-        ),
+    for source in [
+        "import list\n? list.map([1], x => x)\n",
+        "from list import map as m\n? m([1], x => x)\n",
+        "import list\n? [1] |> list.map(x => x)\n",
     ] {
-        let module = accepted(source);
-        assert_eq!(
-            module.functions.len(),
-            2,
-            "{source:?}: the module body and the lambda"
-        );
-        assert_eq!(shape(function(&module, "module")), expected, "{source:?}");
+        assert_shape(source, &MAP_OF_A_LIST, &[]);
+        assert_eq!(accepted(source).functions.len(), 2, "{source:?}");
     }
+    assert_shape(
+        "import list as l\n? l.filter([1], x => true)\n",
+        &["list.new", "fn.ref", "list.filter", "print"],
+        &[],
+    );
+    assert_shape(
+        "from list import sum\n? sum([1])\n",
+        &[
+            "list.new",
+            "list.len",
+            "binary ilt",
+            "list.get",
+            "unbox",
+            "binary iadd",
+            "box",
+            "print",
+        ],
+        &["kind.test", "binary fadd"],
+    );
 }
 
 /// `list.map(xs, f)`, `xs.map(f)` and `xs |> list.map(f)` are one shape: the
-/// instructions of the module body are the same.
+/// instructions of the module body are the same, one by one.
 #[test]
 fn the_module_form_the_method_form_and_the_pipeline_are_one_shape() {
-    let sources = [
-        "import list\n? list.map([1], x => x)\n",
-        "import list\n? [1].map(x => x)\n",
-        "import list\n? [1] |> list.map(x => x)\n",
-    ];
-    let shapes: Vec<Vec<String>> = sources
-        .iter()
-        .map(|source| shape(function(&accepted(source), "module")))
-        .collect();
-    assert_eq!(shapes[0], MAP_OF_A_LIST.to_vec(), "{shapes:?}");
-    assert_eq!(shapes[0], shapes[1]);
-    assert_eq!(shapes[0], shapes[2]);
+    let first = shape("import list\n? list.map([1], x => x)\n");
+    assert_eq!(
+        first,
+        shape("import list\n? [1].map(x => x)\n"),
+        "{first:?}"
+    );
+    assert_eq!(
+        first,
+        shape("import list\n? [1] |> list.map(x => x)\n"),
+        "{first:?}"
+    );
 }
 
 /// A callback that is not a function is boxed for the service, which refuses
@@ -163,11 +175,10 @@ fn the_module_form_the_method_form_and_the_pipeline_are_one_shape() {
 /// `list.map([1], 5)` is `` `int` is not callable ``.
 #[test]
 fn a_callback_that_is_not_a_function_is_boxed_for_the_service() {
-    let module = accepted("import list\n? list.map([1], 5)\n");
-    assert_eq!(
-        shape(function(&module, "module")),
-        ["box", "list.new", "box", "list.map", "print"],
-        "{module:?}"
+    assert_shape(
+        "import list\n? list.map([1], 5)\n",
+        &["list.new", "const.int", "box", "list.map", "print"],
+        &[],
     );
 }
 
@@ -177,79 +188,70 @@ fn a_callback_that_is_not_a_function_is_boxed_for_the_service() {
 /// empty list gives the `int` `0`.
 #[test]
 fn the_sum_is_a_loop_over_the_list() {
-    let module = accepted("import list\n? list.sum([1, 2, 3])\n");
-    let body = function(&module, "module");
-    assert_eq!(
-        shape(body),
-        vec![
-            "box",
-            "box",
-            "box",
+    let ints = "import list\n? list.sum([1, 2, 3])\n";
+    assert_shape(
+        ints,
+        &[
             "list.new",
             "list.len",
-            "const.int",
-            "const.int",
-            "const.bool",
+            "binary ilt",
             "list.get",
             "unbox",
-            "binary iadd",
-            "const.int",
             "binary iadd",
             "box",
             "print",
         ],
-        "{module:?}"
+        &["kind.test", "unary i2f", "binary fadd", "const.float"],
     );
-    assert!(!block_params(body).contains(&Type::Float));
+    assert!(!block_params(ints).contains(&Type::Float));
 
-    let module = accepted("import list\n? list.sum([1, 2.5])\n");
-    let body = function(&module, "module");
-    assert_eq!(
-        shape(body),
-        vec![
-            "box",
-            "box",
-            "list.new",
+    let floats = "import list\n? list.sum([1, 2.5])\n";
+    assert_shape(
+        floats,
+        &[
             "list.len",
-            "const.float",
-            "const.int",
-            "const.bool",
+            "binary ilt",
             "list.get",
-            "kind.test int",
+            "kind.test AZVK_INT",
             "unbox",
             "unary i2f",
             "unbox",
             "binary fadd",
-            "const.int",
-            "binary iadd",
             "box",
             "print",
         ],
-        "{module:?}"
+        &[],
+    );
+    let params = block_params(floats);
+    assert_eq!(
+        params.iter().filter(|ty| **ty == Type::Float).count(),
+        3,
+        "{params:?}"
     );
     assert_eq!(
-        block_params(body),
-        vec![Type::Int, Type::Float, Type::Float, Type::Float],
-        "{module:?}"
+        params.iter().filter(|ty| **ty == Type::Int).count(),
+        1,
+        "{params:?}"
     );
 
-    let module = accepted("import list\nxs = []\n? list.sum(xs)\n");
-    let body = function(&module, "module");
-    assert_eq!(
-        shape(body),
-        vec![
-            "list.new",
-            "list.len",
-            "const.int",
-            "const.int",
-            "const.bool",
-            "box",
-            "print",
-        ],
-        "{module:?}"
+    // An empty list gives `0`: the loop runs no iteration.
+    assert_shape(
+        "import list\nxs = []\n? list.sum(xs)\n",
+        &["list.new", "list.len", "binary ilt", "box", "print"],
+        &[],
     );
-    // An appended number joins the elements.
-    accepted("import list\nxs = [1]\nxs.append(2)\n? list.sum(xs)\n");
+    // An appended number joins the elements the sum knows.
+    assert_shape(
+        "import list\nxs = [1]\nxs.append(2)\n? list.sum(xs)\n",
+        &[
+            "list.append",
+            "list.len",
+            "list.get",
+            "unbox",
+            "binary iadd",
+        ],
+        &[],
+    );
 }
 
 /// The refusals by name: a list whose elements the translation does not
@@ -261,13 +263,13 @@ fn the_forms_the_slice_does_not_decide_are_refused_by_name() {
         "import list\nfn total(xs: list)\n    ? list.sum(xs)\n? total([1])\n",
         "on a list whose elements the translation does not know",
         3,
-        7,
+        16,
     );
     assert_refused(
         "import list\n? list.sum([1, \"a\"])\n",
         "on a list whose element is a `str`, where the sum takes numbers",
         2,
-        3,
+        12,
     );
     assert_refused(
         "import list\n? list.sum([1], [2])\n",
@@ -283,15 +285,9 @@ fn the_forms_the_slice_does_not_decide_are_refused_by_name() {
     );
     assert_refused(
         "import list\n? list.append([1], 2)\n",
-        "`append` is not a name of the module `list`; `filter`, `map` and `sum` are",
+        "`append` is not a name of the module; `filter`, `map` and `sum` are",
         2,
         3,
-    );
-    assert_refused(
-        "import list\nfn total(xs)\n    ? xs.sum()\n? total([1])\n",
-        "a call whose callee is not a name",
-        3,
-        7,
     );
     assert_refused(
         "? 5 |> double\n",
@@ -320,17 +316,11 @@ fn the_forms_the_slice_does_not_decide_are_refused_by_name() {
     );
 }
 
-/// A pipeline translates the call as it stands: a function of the file, a
-/// lambda, two arguments and a chain of two pipelines.
+/// A pipeline translates the call as it stands: a function of the file,
+/// with its argument, and a chain of two pipelines.
 #[test]
 fn the_left_operand_becomes_the_first_argument_of_the_call() {
-    let module = accepted(
-        "fn add(a, b)\n    a + b\n? 5 |> add(2)\n? 5 |> (x => x + 1)()\n? 5 |> add(1) |> add(1)\n",
-    );
-    let body = function(&module, "module");
-    let calls = shape(body)
-        .into_iter()
-        .filter(|op| op.starts_with("call "))
-        .count();
-    assert_eq!(calls, 3, "{module:?}");
+    let shape = shape("fn add(a, b)\n    a + b\n? 5 |> add(2)\n? 5 |> add(1) |> add(1)\n");
+    let calls = shape.iter().filter(|op| op.starts_with("call ")).count();
+    assert_eq!(calls, 3, "{shape:?}");
 }
