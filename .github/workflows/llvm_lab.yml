@@ -51,11 +51,12 @@ jobs:
     steps:
       - name: Check out the ref
         # The clone is anonymous over HTTPS, like the one of the `build` workflow: no
-        # credential reaches the checkout, whatever the command reads.
+        # credential reaches the checkout, whatever the command reads. A clone takes the
+        # object format of the server, and this repository is SHA-256: a repository
+        # made by `git init` is SHA-1 and its fetch fails (run 52706145276).
         shell: bash
         run: |
-          git init -q
-          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git clone -q --no-tags --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_WORKSPACE"
           if ! git fetch -q --depth 1 --no-tags origin "$LAB_REF"; then
             # A commit the server does not serve by its SHA alone: take the branches with their history.
             git fetch -q --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
