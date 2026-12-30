@@ -4675,7 +4675,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     ),
                 )
             })?;
-        let build = |error: BuilderError| self.llvm(position, error);
         // R39 takes the address of the descriptor as a pointer, as the
         // runtime reads it (`const azro_fn_desc_t*`).
         let values_ty = self.abi.value.array_type(captured.len() as u32);
