@@ -171,32 +171,54 @@ fn the_plan_of_m1_is_two_sites_at_one_point_under_one_flag() {
     );
     // A2: the owner `o` has the one value of its allocation in the arm.
     assert_eq!(plan.owners[1].values, vec![ValueId::from("o8")]);
-    assert_eq!(plan.flags.len(), 1);
+    assert_eq!(plan.flags.len(), 2);
     assert_eq!(plan.flags[0].id, 0);
     assert_eq!(plan.flags[0].owner, "o");
+    // The flag of `a` is the one of the ladder: the allocations may fail
+    // (AZ-0145), and on the error edge of the allocation of `o` the ladder
+    // releases `a` under its flag, clear on the error edge of the allocation
+    // of `a` itself, where it holds no block.
+    assert_eq!(plan.flags[1].id, 1);
+    assert_eq!(plan.flags[1].owner, "a");
+    assert_eq!(
+        ladder_of(&plan),
+        Some((
+            point("err", 0),
+            vec![release_plan::ReleaseEntry {
+                clears: Vec::new(),
+                ..entry("a", ReleaseMode::IfFlag(1))
+            }],
+        ))
+    );
     // Both sites lie before the terminator of the merge block: `a` always,
-    // `o` under flag 0.
+    // `o` under flag 0; each clears its flag.
     let sites = at(&plan.sites, &point("b3", 1));
     assert_eq!(
         sites,
         vec![
-            entry("a", ReleaseMode::Always),
-            entry("o", ReleaseMode::IfFlag(0)),
+            release_plan::ReleaseEntry {
+                clears: vec![1],
+                ..entry("a", ReleaseMode::Always)
+            },
+            release_plan::ReleaseEntry {
+                clears: vec![0],
+                ..entry("o", ReleaseMode::IfFlag(0))
+            },
         ]
     );
     assert_eq!(plan.sites.len(), 1);
-    // The flag is set after the allocation in the arm; the clear of the
-    // site is the clear of its release and is not repeated.
+    // The flag of `o` is set after the allocation in the arm, the one of
+    // `a` after its allocation; the clear of the site is the clear of its
+    // release and is not repeated.
     assert_eq!(plan.sets_at(&point("b1", 2)), &[0]);
-    assert_eq!(plan.sets.len(), 1);
+    assert_eq!(plan.sets_at(&point("entry", 2)), &[1]);
+    assert_eq!(plan.sets.len(), 2);
     assert!(plan.clears.is_empty(), "{:?}", plan.clears);
     // TYPES-12, F6: the tables list the clear of the flag at the site; the
     // entry of the release carries it, the flag stores do not repeat it.
-    assert_eq!(plan.sites[0].entries[1].clears, vec![0]);
-    assert_eq!(plan.sites[0].entries[0].clears, Vec::<usize>::new());
     assert!(plan.assignments.is_empty());
     assert!(plan.exits.is_empty());
-    assert_eq!(plan.release_count, 2);
+    assert_eq!(plan.release_count, 3);
 }
 
 #[test]
@@ -811,20 +833,49 @@ fn ladder_of(
 /// at its last use, so the plan holds sites and no exit.
 #[test]
 fn the_ladder_of_the_sources_is_built_from_the_translation() {
-    // Two owners held across the call: the ladder releases both, and so do
-    // the sites of their last uses in the `return`.
+    // Two owners held across the call: the ladder releases both under their
+    // flags, since each holds nothing on the error edge of its own
+    // allocation (AZ-0145, the error edges of an allocation), and the sites
+    // of their last uses in the `return` release them unconditionally.
     let plan = plan_of(TWO_OWNERS, "two_owners_source", "hold");
-    let both = || {
+    // An action of the ladder clears no flag: the function returns the
+    // error right after it.
+    let flagged = |b: usize| {
         by_owner(vec![
-            entry("a", ReleaseMode::Always),
-            entry("b", ReleaseMode::Always),
+            release_plan::ReleaseEntry {
+                clears: Vec::new(),
+                ..entry("a", ReleaseMode::IfFlag(0))
+            },
+            release_plan::ReleaseEntry {
+                clears: Vec::new(),
+                ..entry("b", ReleaseMode::IfFlag(b))
+            },
         ])
     };
-    assert_eq!(ladder_of(&plan), Some((point("err", 0), both())));
+    assert_eq!(ladder_of(&plan), Some((point("err", 0), flagged(1))));
+    assert_eq!(plan.flags.len(), 2, "{plan:?}");
+    assert_eq!(plan.flags[0].owner, "a");
+    assert_eq!(plan.flags[1].owner, "b");
     assert_eq!(plan.sites.len(), 1, "{plan:?}");
-    assert_eq!(by_owner(plan.sites[0].entries.clone()), both());
-    assert!(plan.exits.is_empty() && plan.flags.is_empty(), "{plan:?}");
-    assert!(plan.sets.is_empty() && plan.clears.is_empty(), "{plan:?}");
+    assert_eq!(
+        by_owner(plan.sites[0].entries.clone()),
+        by_owner(vec![
+            release_plan::ReleaseEntry {
+                clears: vec![0],
+                ..entry("a", ReleaseMode::Always)
+            },
+            release_plan::ReleaseEntry {
+                clears: vec![1],
+                ..entry("b", ReleaseMode::Always)
+            },
+        ])
+    );
+    assert!(plan.exits.is_empty(), "{plan:?}");
+    // Each flag is set after the allocation of its owner.
+    assert_eq!(plan.sets_at(&point("entry", 2)), &[0]);
+    assert_eq!(plan.sets_at(&point("entry", 4)), &[1]);
+    assert_eq!(plan.sets.len(), 2, "{plan:?}");
+    assert!(plan.clears.is_empty(), "{plan:?}");
     assert_eq!(plan.release_count, 4, "{plan:?}");
 
     // A path acquired after the first call: released by the ladder under its
@@ -832,46 +883,54 @@ fn the_ladder_of_the_sources_is_built_from_the_translation() {
     let plan = plan_of(LATE_PATH, "late_path_source", "hold");
     assert_eq!(
         ladder_of(&plan),
-        Some((
-            point("err", 0),
-            by_owner(vec![
-                entry("a", ReleaseMode::Always),
-                // An action of the ladder clears no flag: the function
-                // returns the error right after it.
-                release_plan::ReleaseEntry {
-                    clears: Vec::new(),
-                    ..entry("b", ReleaseMode::IfFlag(0))
-                },
-            ]),
-        ))
+        Some((point("err", 0), flagged(1))),
+        "{plan:?}"
     );
-    assert_eq!(plan.flags.len(), 1, "{plan:?}");
-    assert_eq!(plan.flags[0].owner, "b");
+    assert_eq!(plan.flags.len(), 2, "{plan:?}");
+    assert_eq!(plan.flags[0].owner, "a");
+    assert_eq!(plan.flags[1].owner, "b");
     assert_eq!(plan.sites.len(), 1, "{plan:?}");
-    // The site of `b` clears its flag: the ladder may read it no more.
+    // The site of each owner clears its flag: the ladder may read it no
+    // more.
     assert_eq!(
         by_owner(plan.sites[0].entries.clone()),
         by_owner(vec![
-            entry("a", ReleaseMode::Always),
             release_plan::ReleaseEntry {
                 clears: vec![0],
+                ..entry("a", ReleaseMode::Always)
+            },
+            release_plan::ReleaseEntry {
+                clears: vec![1],
                 ..entry("b", ReleaseMode::Always)
             },
         ])
     );
-    assert_eq!(plan.sets.len(), 1, "{plan:?}");
-    assert_eq!(plan.sets.values().flatten().collect::<Vec<_>>(), vec![&0]);
+    assert_eq!(plan.sets_at(&point("entry", 2)), &[0]);
+    assert_eq!(plan.sets_at(&point("entry", 5)), &[1]);
+    assert_eq!(plan.sets.len(), 2, "{plan:?}");
     assert!(plan.clears.is_empty(), "{plan:?}");
     assert_eq!(plan.release_count, 4, "{plan:?}");
 
-    // An owner released before the call: absent from the ladder.
+    // An owner released before the call: absent from the ladder. The other
+    // holds nothing on the error edge of its own allocation: under its flag.
     let plan = plan_of(EARLY_LAST_USE, "early_last_use_source", "hold");
     assert_eq!(
         ladder_of(&plan),
-        Some((point("err", 0), vec![entry("b", ReleaseMode::Always)]))
+        Some((
+            point("err", 0),
+            vec![release_plan::ReleaseEntry {
+                clears: Vec::new(),
+                ..entry("b", ReleaseMode::IfFlag(0))
+            }],
+        ))
     );
     assert_eq!(plan.sites.len(), 2, "{plan:?}");
-    assert!(plan.flags.is_empty() && plan.exits.is_empty(), "{plan:?}");
+    assert_eq!(plan.flags.len(), 1, "{plan:?}");
+    assert_eq!(plan.flags[0].owner, "b");
+    assert!(plan.exits.is_empty(), "{plan:?}");
+    assert_eq!(plan.sets_at(&point("entry", 5)), &[0]);
+    assert_eq!(plan.sets.len(), 1, "{plan:?}");
+    assert!(plan.clears.is_empty(), "{plan:?}");
     assert_eq!(plan.release_count, 3, "{plan:?}");
 }
 

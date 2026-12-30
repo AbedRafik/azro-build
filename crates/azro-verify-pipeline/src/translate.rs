@@ -4422,6 +4422,11 @@ impl<'a> Builder<'a> {
             self.boxed(&value, arg.span)
         };
         self.emit(None, None, Op::Print { operand: boxed }, expr.span);
+        // Inside `mem explicit`, the print is a statement that may fail of
+        // the ownership body: the analysis builds its error edge.
+        if self.explicit {
+            script.print(self.lines.position(expr.span.start));
+        }
         Ok(())
     }
 
@@ -4671,9 +4676,22 @@ enum Event {
         name: String,
         at: Position,
     },
-    /// `own o = alloc T(v)` or `o = alloc T(v)`: the owner receives a block.
+    /// `own o = alloc T(v)` or `o = alloc T(v)`: the owner receives a block
+    /// through R20, which may fail: the analysis derives from the statement
+    /// an error edge to the block of error handling, where the ladder
+    /// releases every owner held across the allocation (AZ-0145, the error
+    /// edges of an allocation). On that edge the owner itself holds no
+    /// value: its old one is released before the service is called.
     Init {
         name: String,
+        at: Position,
+    },
+    /// A call of the print service (R3) inside a `mem explicit` function,
+    /// which may fail: like a call that may fail, it gives the analysis an
+    /// error edge to the block of error handling and the ladder that
+    /// releases there every owner held across the print (AZ-0145, the error
+    /// edges of a print). The service reads no local of the ownership body.
+    Print {
         at: Position,
     },
     /// `let r = &o` or `let s = r`: a reference local declared.
@@ -4772,6 +4790,10 @@ impl Script {
             name: name.to_owned(),
             at,
         });
+    }
+
+    fn print(&mut self, at: Position) {
+        self.events.push(Event::Print { at });
     }
 
     fn ref_local(&mut self, name: &str, at: Position) {
@@ -4882,9 +4904,16 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
                 let id = builder.local(name, LocalKind::Owner, *at);
                 locals.borrow_mut().insert(name.clone(), id);
             }
+            // The allocation through R20 may fail: its statement carries
+            // the error edge of the CFG to the block of error handling.
             Event::Init { name, at } => {
                 let id = local_id(locals, name);
-                builder.init(place(id), *at);
+                builder.raising_init(place(id), *at);
+            }
+            // The print service may fail (R3): the same error edge as a call
+            // that may fail, and no argument.
+            Event::Print { at } => {
+                builder.call("print", Vec::new(), true, *at);
             }
             Event::RefLocal { name, at } => {
                 let id = builder.local(name, LocalKind::SharedRef, *at);

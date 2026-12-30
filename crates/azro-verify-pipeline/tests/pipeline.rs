@@ -1082,14 +1082,36 @@ fn m1_translates_with_two_sites_at_one_point_and_one_drop_flag() {
             ("o".to_owned(), "8:14".to_owned(), ReleaseMode::IfFlag(0)),
         ]
     );
-    assert_eq!(exits(explicit), Vec::new());
+    // The allocations may fail (R20): each has its error edge into the block
+    // of error handling. On the edge of the allocation of `o` (6:9) the
+    // owner `a` holds its block and the ladder releases it under its own
+    // flag: the edge of the allocation of `a` (2:14) names nothing, since
+    // `a` holds no block there (AZ-0145, the error edges of an allocation).
+    assert_eq!(
+        exits(explicit),
+        vec![(
+            ExitKind::ErrorBlock,
+            "6:9".to_owned(),
+            vec![("a".to_owned(), ReleaseMode::IfFlag(1))]
+        )]
+    );
     let flags = &explicit.analysis.drop_flags;
-    assert_eq!(flags.len(), 1);
+    assert_eq!(flags.len(), 2);
     assert_eq!(flags[0].id, 0);
     assert_eq!(flags[0].place, "o");
     assert_eq!(flags[0].set_at, vec![azro_ownership::Position::new(6, 9)]);
     assert_eq!(
         flags[0].clear_at,
+        vec![azro_ownership::Position::new(8, 14)]
+    );
+    // The flag of `a` is set after its allocation (2:14) and cleared by the
+    // site that releases it (8:14): clear on the error edge of 2:14, set on
+    // the one of 6:9.
+    assert_eq!(flags[1].id, 1);
+    assert_eq!(flags[1].place, "a");
+    assert_eq!(flags[1].set_at, vec![azro_ownership::Position::new(2, 5)]);
+    assert_eq!(
+        flags[1].clear_at,
         vec![azro_ownership::Position::new(8, 14)]
     );
     // The flag is set after the allocation of `o` in the arm (`b1`, before

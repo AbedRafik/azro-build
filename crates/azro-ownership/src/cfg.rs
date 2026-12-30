@@ -6,7 +6,7 @@
 //! blocks reachable from the entry are kept: the code that follows a return
 //! or a `fail` stays in the body but is never analysed.
 
-use crate::facts::{BlockId, Body, ScopeId, StatementKind, TerminatorKind};
+use crate::facts::{BlockId, Body, ScopeId, TerminatorKind};
 use std::fmt;
 
 /// A point of the control flow.
@@ -37,8 +37,8 @@ pub enum ExitKind {
     Return,
     /// `ret_err` in an ordinary block: the return of an error, as `fail(...)`.
     ReturnError,
-    /// The implicit error edge of a call that may fail, which reaches the
-    /// block of error handling.
+    /// The implicit error edge of a statement that may fail (a call, an
+    /// allocation), which reaches the block of error handling.
     ErrorBlock,
     /// A jump whose target lies outside the scope of its source.
     ScopeExit,
@@ -70,7 +70,7 @@ impl fmt::Display for ExitKind {
 }
 
 /// The kind of an edge: after the statement of its source, or before it for
-/// the implicit error edge of a call that may fail.
+/// the implicit error edge of a statement that may fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeKind {
     After,
@@ -88,7 +88,7 @@ pub struct Edge {
     /// The scopes the edge leaves, from the innermost to the outermost.
     pub left_scopes: Vec<ScopeId>,
     /// The position of the source construct that the edge leaves (the return,
-    /// the `fail`, the closing brace or the call that may fail).
+    /// the `fail`, the closing brace or the statement that may fail).
     pub position: crate::facts::Position,
 }
 
@@ -174,8 +174,11 @@ impl Cfg {
                     left_scopes: Vec::new(),
                     position: block.statements[statement].position,
                 });
-                if let StatementKind::Call { can_fail: true, .. } = block.statements[statement].kind
-                {
+                // The implicit error edge of a statement that may fail: a
+                // call, or an allocation whose service may fail. It leaves
+                // the point of the statement, with the state the owners have
+                // entering it (AZ-0145, the error edges of an allocation).
+                if block.statements[statement].kind.can_fail() {
                     if let Some(error) = body.error_block {
                         cfg.add_edge(Edge {
                             from,

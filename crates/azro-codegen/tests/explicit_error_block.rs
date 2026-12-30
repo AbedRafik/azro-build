@@ -1,40 +1,60 @@
 //! The ladder of the block of error handling, built from the source, lowered
-//! and run natively (AZ-0145, slices 2 and 3; `llvm23-1`): an explicit
-//! function that holds owners across a call that may fail releases each of
-//! them exactly once on the failure of the call, by the ladder the ownership
-//! analysis builds for the block of error handling, and exactly once on its
-//! return.
+//! and run natively (AZ-0145, slices 2, 3 and 4; `llvm23-1`): an explicit
+//! function that holds owners across a statement that may fail releases each
+//! of them exactly once on the failure of that statement, by the ladder the
+//! ownership analysis builds for the block of error handling, and exactly
+//! once on its return. The statements that may fail are the call of LANG-19
+//! and, since the error edges of an allocation and of a print are modelled,
+//! the allocation through R20 and the print service R3.
 //!
-//! The translation records the call in the ownership body (`Event::Call` of
-//! `translate.rs`, replayed through `BodyBuilder::call`), so the analysis
-//! publishes the error edge of the call and the ladder from the source text
-//! alone: the programs go through the native entry ([`compile_source`]), the
-//! real translation, the real analysis, the real lowering and the real
-//! runtime. No table is written by hand (F1 and F2 of the findings of
-//! BACKEND-66: before the event, the analysis published no cleanup and the
-//! plan no ladder for these three sources).
+//! The translation records the call, the allocation and the print in the
+//! ownership body (`Event::Call`, `Event::Init` and `Event::Print` of
+//! `translate.rs`, replayed through `BodyBuilder::call` and
+//! `BodyBuilder::raising_init`), so the analysis publishes their error edges
+//! and the ladder from the source text alone: the programs go through the
+//! native entry ([`compile_source`]), the real translation, the real
+//! analysis, the real lowering and the real runtime. No table is written by
+//! hand (F1, F2 and F3 of the findings of BACKEND-66: before the events, the
+//! analysis published no cleanup and the plan no ladder for these sources;
+//! before the error edges of R20 and R3, their failure returned without
+//! entering the block of error handling and the owners held were leaked).
 //!
-//! The lowered text binds the lowering: the `err` block names each release
-//! of the ladder once, an action under the drop flag of its path behind the
-//! test of that flag, and as many calls of R21 as the plan has entries. The
-//! run binds the count: a block released twice would abort the process, and
-//! the error of the call is reported with the text of the interpreter.
+//! Two consequences of the error edges of the allocations bind the text: a
+//! rung is under a drop flag when the owner holds nothing on another error
+//! edge (its own allocation, where it holds no block yet), and the flag of
+//! an owner is set after each of its allocations and cleared by each of its
+//! releases, so the ladder finds it clear where the owner holds nothing. The
+//! lowered text binds the lowering: the failure of each statement that may
+//! fail branches to the `err` block, which names each release of the ladder
+//! once, behind the test of the drop flag of its owner, and the function
+//! holds as many calls of R21 as the plan has entries. The run binds the
+//! count: a block released twice would abort the process, the error is
+//! reported with the text of the interpreter, and a hook on R21 counts the
+//! releases of the generated code.
+//!
+//! The failure of an allocation cannot come from the source, which allocates
+//! one element of 8 bytes: a hook between the generated code and R20 hands
+//! the real service a size it refuses with the error 13, so the real service
+//! records the error as it would on an exhausted size. The failure of a
+//! print comes from the standard output of the program, set on `/dev/full`.
 
 #![cfg(feature = "llvm23-1")]
 
 mod common;
 
 use azro_codegen::abi::mangle_function;
-use azro_codegen::link::{link_executable, locate_runtime_staticlib};
+use azro_codegen::link::{c_compiler, link_executable, locate_runtime_staticlib};
 use azro_codegen::{CompileOptions, CompiledSlice, compile_source, release_plan};
 use common::source;
 use common::{PROGRAM_LIMIT_SECONDS, run_program};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 /// The function that may fail: `1 // 0` raises on the path `x` is 0.
 const BOOM: &str = "fn boom(x: int) -> int:\n    return 1 // x\n\n";
 
 /// Two owners held across a call that may fail: the ladder releases both,
-/// unconditionally, and so does the ordinary path.
+/// under their flags, and so does the ordinary path.
 const TWO_OWNERS: &str = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
                           own b = alloc int(2)\n    let t = boom(c)\n    \
                           return *a + *b + t\n\n";
@@ -50,10 +70,56 @@ const LATE_PATH: &str = "fn hold(c: int) mem explicit -> int:\n    own a = alloc
 const EARLY_LAST_USE: &str = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
                               let t = *a\n    own b = alloc int(2)\n    let v = boom(c)\n    \
                               return t + *b + v\n\n";
+/// An owner held across a print (R3), which fails when the standard output
+/// cannot be written.
+const ACROSS_A_PRINT: &str = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+                              print(c)\n    return *a\n\n";
+/// An owner held across the allocation of another owner (R20).
+const ACROSS_AN_ALLOCATION: &str = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+                                    own b = alloc int(2)\n    return *a + *b\n\n";
 
 const R21_CALL: &str = "call void @azro_mem_block_release";
+const R20_CALL: &str = "call i32 @azro_mem_block_alloc";
+const R3_CALL: &str = "@azro_io_print_value";
 /// The error of `boom(0)`, as the retired interpreter reports it.
 const DIVISION_BY_ZERO: &str = "error: arithmetic error: division by zero\n";
+/// The line the hook prints on stderr for each release of the generated code.
+const RELEASED: &str = "release\n";
+
+/// The hook of the native runs, linked between the generated code and the
+/// runtime through `--wrap`: the calls of the generated code reach the hook
+/// and the calls of the hook reach the real services. The allocation number
+/// `@FAIL_AT` (from 1; 0 fails none) is handed to R20 with a size it refuses
+/// with the error 13, so the real service records the error; every call of
+/// R21 is announced on stderr.
+const HOOK: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+
+int __real_azro_mem_block_alloc(void *ctx, void **out, int64_t size, int64_t align,
+                                int32_t allocator);
+void __real_azro_mem_block_release(void *ctx, void *address, int64_t size, int64_t align,
+                                   int32_t allocator);
+
+static int allocations = 0;
+
+int __wrap_azro_mem_block_alloc(void *ctx, void **out, int64_t size, int64_t align,
+                                int32_t allocator)
+{
+    allocations += 1;
+    if (allocations == @FAIL_AT@) {
+        return __real_azro_mem_block_alloc(ctx, out, INT64_MAX, align, allocator);
+    }
+    return __real_azro_mem_block_alloc(ctx, out, size, align, allocator);
+}
+
+void __wrap_azro_mem_block_release(void *ctx, void *address, int64_t size, int64_t align,
+                                   int32_t allocator)
+{
+    fputs("release\n", stderr);
+    __real_azro_mem_block_release(ctx, address, size, align, allocator);
+}
+"#;
 
 /// The options of a compilation named `tag`. The output directory is named
 /// after the tag and after the test that compiles: the tests of this file run
@@ -83,8 +149,18 @@ fn plan_of(program: &str, tag: &str) -> release_plan::ReleasePlan {
         .unwrap_or_else(|error| panic!("{tag}: the plan is not built: {error}"))
 }
 
-/// Compiles `program` (named `tag`) through the native entry, links it with
-/// the runtime, runs it, and comes with the plan the lowering followed.
+/// Compiles `program` (named `tag`) through the native entry and comes with
+/// the plan the lowering followed and the options of the compilation.
+fn compile(program: &str, tag: &str) -> (release_plan::ReleasePlan, CompiledSlice, CompileOptions) {
+    let plan = plan_of(program, tag);
+    let options = options(tag);
+    let compiled = compile_source(program, tag, &options)
+        .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
+    (plan, compiled, options)
+}
+
+/// Compiles `program` (named `tag`), links it with the runtime, runs it, and
+/// comes with the plan the lowering followed.
 fn native(
     program: &str,
     tag: &str,
@@ -93,17 +169,85 @@ fn native(
     CompiledSlice,
     std::process::Output,
 ) {
-    let plan = plan_of(program, tag);
-    let options = options(tag);
+    let (plan, compiled, options) = compile(program, tag);
     let program_path = options.out_dir.join("program");
-    let compiled = compile_source(program, tag, &options)
-        .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
     link_executable(&compiled.object_path, &runtime, &program_path)
         .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
     let output = run_program(&program_path, PROGRAM_LIMIT_SECONDS)
         .unwrap_or_else(|error| panic!("{tag}: the program does not run: {error}"));
     (plan, compiled, output)
+}
+
+/// Links `compiled` with the runtime and the hook ([`HOOK`]): the allocation
+/// number `fail_at` fails (0: none) and every release is announced. The link
+/// is the one of [`link_executable`] with the object of the hook and the two
+/// `--wrap` options; the path of the program comes back.
+fn link_hooked(compiled: &CompiledSlice, options: &CompileOptions, fail_at: u32) -> PathBuf {
+    let dir = &options.out_dir;
+    let shim = dir.join("hook.c");
+    let shim_object = dir.join(format!("hook.{fail_at}.o"));
+    std::fs::write(&shim, HOOK.replace("@FAIL_AT@", &fail_at.to_string()))
+        .expect("the hook is written");
+    let compiler = c_compiler();
+    let compiled_shim = Command::new(&compiler)
+        .arg("-c")
+        .arg(&shim)
+        .arg("-o")
+        .arg(&shim_object)
+        .output()
+        .expect("the C compiler runs");
+    assert!(
+        compiled_shim.status.success(),
+        "the hook does not compile: {}",
+        String::from_utf8_lossy(&compiled_shim.stderr)
+    );
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let program = dir.join(format!("program.hooked.{fail_at}"));
+    let linked = Command::new(&compiler)
+        .arg(&compiled.object_path)
+        .arg(&shim_object)
+        .arg("-Wl,--wrap=azro_mem_block_alloc")
+        .arg("-Wl,--wrap=azro_mem_block_release")
+        .arg(&runtime)
+        .arg("-o")
+        .arg(&program)
+        .arg("-lpthread")
+        .arg("-ldl")
+        .arg("-lm")
+        .arg(format!(
+            "-Wl,--undefined={}",
+            azro_codegen::abi::ABI_VERSION_SYMBOL
+        ))
+        .output()
+        .expect("the C compiler runs");
+    assert!(
+        linked.status.success(),
+        "the link with the hook failed: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    program
+}
+
+/// Runs the hooked `program` and comes with its output.
+fn run_hooked(program: &Path) -> Output {
+    run_program(program, PROGRAM_LIMIT_SECONDS).expect("the program runs")
+}
+
+/// Runs the hooked `program` with its standard output on `/dev/full`: every
+/// write fails with a full device.
+fn run_output_failing(program: &Path) -> Output {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("`/dev/full` exists on the host of the tests");
+    Command::new(program)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("the program runs")
 }
 
 /// The stdout and the stderr of a program, without their carriage returns.
@@ -154,6 +298,64 @@ fn block<'a>(text: &'a str, label: &str) -> &'a str {
     &rest[..end]
 }
 
+/// The labels of the blocks of the ladder of `text` that end with `suffix`
+/// (`release`, `after`), in the order of their group.
+fn ladder_labels<'a>(text: &'a str, suffix: &str) -> Vec<&'a str> {
+    text.lines()
+        .filter(|line| !line.starts_with(' '))
+        .filter_map(|line| line.split(':').next())
+        .filter(|label| label.starts_with("ladder.") && label.ends_with(suffix))
+        .collect()
+}
+
+/// The label of the block of the ladder of `text` that releases `owner`.
+fn rung_label(text: &str, owner: &str) -> String {
+    let named = format!("ptr %owner.{owner}.");
+    ladder_labels(text, ".release")
+        .into_iter()
+        .find(|label| block(text, label).contains(&named))
+        .unwrap_or_else(|| panic!("no rung of the ladder releases `{owner}`:\n{text}"))
+        .to_owned()
+}
+
+/// The label of the block that follows the rungs of the group of `rung`
+/// (`ladder.<n>.after` for `ladder.<n>.release`).
+fn after_of(rung: &str) -> String {
+    rung.replace(".release", ".after")
+}
+
+/// The first conditional branch of `text` after `at`: the error edge of the
+/// instruction at `at`.
+fn branch_after<'a>(text: &'a str, at: usize) -> &'a str {
+    text[at..]
+        .lines()
+        .find(|line| line.trim_start().starts_with("br i1"))
+        .unwrap_or_else(|| panic!("no conditional branch after {at}:\n{text}"))
+}
+
+/// Whether a rung of the ladder releases `owner` under its drop flag: the
+/// block `entry` tests the flag and branches to the release, which releases
+/// the owner once and clears the flag. The entry of the first owner is the
+/// block of error handling; the one of the next owner is the continuation of
+/// the group before it.
+fn under_a_flag(hold: &str, entry: &str, owner: &str) {
+    let rung = rung_label(hold, owner);
+    assert!(
+        entry.contains("icmp ne i8") && entry.contains(&format!("label %{rung}")),
+        "the entry of the ladder tests the flag of `{owner}`:\n{entry}"
+    );
+    let release = block(hold, &rung);
+    assert_eq!(release.matches(R21_CALL).count(), 1, "{release}");
+    assert!(
+        release.contains(&format!("ptr %owner.{owner}.")),
+        "{release}"
+    );
+    assert!(
+        release.contains("store i8 0"),
+        "the release clears the flag:\n{release}"
+    );
+}
+
 /// The program `? hold(<argument>)` after `hold` and `boom`.
 fn program(hold: &str, argument: &str) -> String {
     format!("{BOOM}{hold}? hold({argument})\n")
@@ -173,15 +375,25 @@ fn two_owners_across_a_call_are_released_once_on_the_failure_and_once_on_the_ret
     // `return`) and two in the ladder: one per owner on each path.
     assert_eq!(plan.release_count, 4, "{plan:?}");
     assert_eq!(hold.matches(R21_CALL).count(), 4, "{hold}");
+    // Two drop flags: both rungs are under a flag, since each owner holds
+    // nothing on the error edge of its own allocation (AZ-0145, the error
+    // edges of an allocation). Each flag is set after an allocation.
+    assert_eq!(hold.matches("alloca i8").count(), 2, "{hold}");
+    assert_eq!(hold.matches("store i8 1").count(), 2, "{hold}");
     let err = block(hold, "b_err");
-    // The ladder: two releases, one per owner, in the block of error
-    // handling, before its return.
-    assert_eq!(err.matches(R21_CALL).count(), 2, "{err}");
-    assert_eq!(err.matches("ptr %owner.a.").count(), 1, "{err}");
-    assert_eq!(err.matches("ptr %owner.b.").count(), 1, "{err}");
-    assert!(err.contains("ret i64"), "{err}");
-    // No drop flag: both actions are unconditional.
-    assert!(!hold.contains("alloca i8"), "{hold}");
+    // The ladder: no release in the entry of the block of error handling,
+    // which tests the flag of its first owner; the release of each owner
+    // lies behind the test of its flag, and the continuation of the first
+    // owner tests the flag of the second.
+    assert_eq!(err.matches(R21_CALL).count(), 0, "{err}");
+    under_a_flag(hold, err, "a");
+    let after = block(hold, &after_of(&rung_label(hold, "a")));
+    under_a_flag(hold, after, "b");
+    // The return of the error follows the ladder.
+    assert!(
+        block(hold, &after_of(&rung_label(hold, "b"))).contains("ret i64"),
+        "{hold}"
+    );
 
     let (_, compiled, output) = native(&program(TWO_OWNERS, "0"), "two_owners_fail");
     let (stdout, stderr) = lines(&output);
@@ -196,6 +408,21 @@ fn two_owners_across_a_call_are_released_once_on_the_failure_and_once_on_the_ret
     let failed = function_text(&compiled.ir_before, "two_owners_fail", "hold");
     assert_eq!(block(failed, "b_err"), block(hold, "b_err"), "{failed}");
     assert_eq!(failed.matches(R21_CALL).count(), 4, "{failed}");
+    // Through the hook: the failure of the call releases each owner once,
+    // and the ordinary path each owner once too.
+    let (_, compiled, options) = compile(&program(TWO_OWNERS, "0"), "two_owners_hook");
+    let output = run_hooked(&link_hooked(&compiled, &options, 0));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (
+            output.status.code(),
+            stdout.as_str(),
+            stderr.matches(RELEASED).count(),
+            stderr.replace(RELEASED, "")
+        ),
+        (Some(1), "", 2, DIVISION_BY_ZERO),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -211,27 +438,21 @@ fn a_path_acquired_after_a_call_is_released_under_its_flag_when_a_later_call_fai
     let hold = function_text(&compiled.ir_before, "late_path_ok", "hold");
     assert_eq!(plan.release_count, 4, "{plan:?}");
     assert_eq!(hold.matches(R21_CALL).count(), 4, "{hold}");
-    // One drop flag: set after the allocation of `b`.
-    assert_eq!(hold.matches("alloca i8").count(), 1, "{hold}");
-    assert_eq!(hold.matches("store i8 1").count(), 1, "{hold}");
-    let allocated = hold
-        .find("call i32 @azro_mem_block_alloc")
-        .expect("the allocation of `b`");
-    let set = hold.find("store i8 1").expect("the flag is set");
+    // Two drop flags: `a` holds nothing on the error edge of its allocation
+    // and `b` holds a value at the second call alone.
+    assert_eq!(hold.matches("alloca i8").count(), 2, "{hold}");
+    assert_eq!(hold.matches("store i8 1").count(), 2, "{hold}");
+    let allocated = hold.rfind(R20_CALL).expect("the allocation of `b`");
+    let set = hold.rfind("store i8 1").expect("the flag of `b` is set");
     assert!(allocated < set, "{hold}");
-    // The entry of the block of error handling tests the flag of `b` and
-    // branches around its release; `a` is released there unconditionally.
+    // The entry of the block of error handling tests the flag of the first
+    // owner and branches around its release; the continuation tests the one
+    // of the second owner the same way.
     let err = block(hold, "b_err");
-    assert_eq!(err.matches(R21_CALL).count(), 1, "{err}");
-    assert!(err.contains("ptr %owner.a."), "{err}");
-    assert!(
-        err.contains("icmp ne i8") && err.contains("label %ladder.1.release"),
-        "{err}"
-    );
-    let release = block(hold, "ladder.1.release");
-    assert_eq!(release.matches(R21_CALL).count(), 1, "{release}");
-    assert!(release.contains("ptr %owner.b."), "{release}");
-    assert!(release.contains("store i8 0"), "{release}");
+    assert_eq!(err.matches(R21_CALL).count(), 0, "{err}");
+    under_a_flag(hold, err, "a");
+    let after = block(hold, &after_of(&rung_label(hold, "a")));
+    under_a_flag(hold, after, "b");
 
     // The first call fails: `b` was never allocated, its flag is clear, and
     // the ladder releases `a` alone.
@@ -241,6 +462,19 @@ fn a_path_acquired_after_a_call_is_released_under_its_flag_when_a_later_call_fai
         (output.status.code(), stdout.as_str(), stderr.as_str()),
         (Some(1), "", DIVISION_BY_ZERO)
     );
+    // Through the hook: one release, the one of `a`.
+    let (_, compiled, options) = compile(&program(LATE_PATH, "0"), "late_path_early_hook");
+    let output = run_hooked(&link_hooked(&compiled, &options, 0));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (
+            output.status.code(),
+            stdout.as_str(),
+            stderr.matches(RELEASED).count()
+        ),
+        (Some(1), "", 1),
+        "{stderr}"
+    );
     // The second call fails: `b` holds its block, its flag is set, and the
     // ladder releases it once under the flag.
     let (_, _, output) = native(&program(LATE_PATH, "1"), "late_path_late");
@@ -248,6 +482,19 @@ fn a_path_acquired_after_a_call_is_released_under_its_flag_when_a_later_call_fai
     assert_eq!(
         (output.status.code(), stdout.as_str(), stderr.as_str()),
         (Some(1), "", DIVISION_BY_ZERO)
+    );
+    // Through the hook: two releases, one per owner.
+    let (_, compiled, options) = compile(&program(LATE_PATH, "1"), "late_path_late_hook");
+    let output = run_hooked(&link_hooked(&compiled, &options, 0));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (
+            output.status.code(),
+            stdout.as_str(),
+            stderr.matches(RELEASED).count()
+        ),
+        (Some(1), "", 2),
+        "{stderr}"
     );
 }
 
@@ -262,10 +509,18 @@ fn an_owner_released_before_the_call_is_not_released_again_by_the_ladder() {
     let hold = function_text(&compiled.ir_before, "early_use_fail", "hold");
     assert_eq!(plan.release_count, 3, "{plan:?}");
     assert_eq!(hold.matches(R21_CALL).count(), 3, "{hold}");
+    // `b` holds nothing on the error edge of its own allocation: under its
+    // flag, the one flag of the function; `a` is released at its last use
+    // before and no rung names it.
+    assert_eq!(hold.matches("alloca i8").count(), 1, "{hold}");
     let err = block(hold, "b_err");
-    assert_eq!(err.matches(R21_CALL).count(), 1, "{err}");
-    assert!(err.contains("ptr %owner.b."), "{err}");
+    assert_eq!(err.matches(R21_CALL).count(), 0, "{err}");
+    under_a_flag(hold, err, "b");
     assert!(!err.contains("ptr %owner.a."), "{err}");
+    assert!(
+        ladder_labels(hold, ".release").len() == 1,
+        "one rung in the ladder:\n{hold}"
+    );
 
     let (_, compiled, output) = native(&program(EARLY_LAST_USE, "1"), "early_use_ok");
     let (stdout, stderr) = lines(&output);
@@ -287,4 +542,121 @@ fn an_owner_released_before_the_call_is_not_released_again_by_the_ladder() {
         .map(|(at, _)| at)
         .expect("the site of `a` releases it");
     assert!(site < call, "{hold}");
+}
+
+#[test]
+fn an_owner_held_across_a_failing_print_is_released_once() {
+    // The lowered text: the print of line 6 branches to the block of error
+    // handling on its failure, where the ladder releases `a` under its flag
+    // (it holds nothing on the error edge of its own allocation).
+    let (plan, compiled, options) = compile(&program(ACROSS_A_PRINT, "7"), "failing_print");
+    let hold = function_text(&compiled.ir_before, "failing_print", "hold");
+    // One release on the ordinary path (the last use of `a` in the `return`)
+    // and one in the ladder.
+    assert_eq!(plan.release_count, 2, "{plan:?}");
+    assert_eq!(hold.matches(R21_CALL).count(), 2, "{hold}");
+    assert_eq!(hold.matches("alloca i8").count(), 1, "{hold}");
+    let print = hold.find(R3_CALL).expect("the print");
+    assert!(
+        branch_after(hold, print).contains("label %b_err"),
+        "the failure of the print enters the block of error handling:\n{hold}"
+    );
+    let err = block(hold, "b_err");
+    assert_eq!(err.matches(R21_CALL).count(), 0, "{err}");
+    under_a_flag(hold, err, "a");
+    assert!(
+        block(hold, &after_of(&rung_label(hold, "a"))).contains("ret i64"),
+        "{hold}"
+    );
+
+    // The native run: the standard output cannot be written, R3 fails and
+    // the owner held across the print is released exactly once.
+    let output = run_output_failing(&link_hooked(&compiled, &options, 0));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("failed writing to stdout"),
+        "the error of the print is reported: {stderr}"
+    );
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr.matches(RELEASED).count(),
+        1,
+        "`a` is released once, by the ladder: {stderr}"
+    );
+    // The control: the print succeeds and the ordinary path releases the
+    // owner once, at its last use.
+    let output = run_hooked(&link_hooked(&compiled, &options, 0));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (
+            output.status.code(),
+            stdout.as_str(),
+            stderr.matches(RELEASED).count()
+        ),
+        (Some(0), "7\n", 1),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_owner_held_across_a_failing_allocation_is_released_once() {
+    // The lowered text: each allocation branches to the block of error
+    // handling on its failure. The ladder releases `a` under its flag: it
+    // holds its block on the error edge of the allocation of `b` and nothing
+    // on the one of its own allocation, where the flag is clear.
+    let (plan, compiled, options) = compile(&program(ACROSS_AN_ALLOCATION, "1"), "failing_alloc");
+    let hold = function_text(&compiled.ir_before, "failing_alloc", "hold");
+    // Two releases on the ordinary path (the last uses of `a` and `b` in the
+    // `return`) and one in the ladder.
+    assert_eq!(plan.release_count, 3, "{plan:?}");
+    assert_eq!(hold.matches(R21_CALL).count(), 3, "{hold}");
+    assert_eq!(hold.matches(R20_CALL).count(), 2, "{hold}");
+    assert_eq!(hold.matches("alloca i8").count(), 1, "{hold}");
+    for allocation in hold.match_indices(R20_CALL) {
+        assert!(
+            branch_after(hold, allocation.0).contains("label %b_err"),
+            "the failure of the allocation enters the block of error handling:\n{hold}"
+        );
+    }
+    let err = block(hold, "b_err");
+    assert_eq!(err.matches(R21_CALL).count(), 0, "{err}");
+    under_a_flag(hold, err, "a");
+    assert!(ladder_labels(hold, ".release").len() == 1, "{hold}");
+    assert!(
+        block(hold, &after_of(&rung_label(hold, "a"))).contains("ret i64"),
+        "{hold}"
+    );
+
+    // The native run: the second allocation, the one of `b`, fails with the
+    // error 13 and the owner held across it is released exactly once.
+    let output = run_hooked(&link_hooked(&compiled, &options, 2));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (output.status.code(), stdout.as_str()),
+        (Some(1), ""),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("error: size limit exceeded: "),
+        "the error of the allocation is reported: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches(RELEASED).count(),
+        1,
+        "`a` is released once, by the ladder: {stderr}"
+    );
+    // The control: no failure, and the ordinary path releases each owner
+    // once, at its last use.
+    let output = run_hooked(&link_hooked(&compiled, &options, 0));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (
+            output.status.code(),
+            stdout.as_str(),
+            stderr.matches(RELEASED).count()
+        ),
+        (Some(0), "3\n", 2),
+        "{stderr}"
+    );
 }
