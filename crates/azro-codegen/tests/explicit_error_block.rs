@@ -584,8 +584,9 @@ fn an_owner_held_across_a_failing_print_is_released_once() {
         1,
         "`a` is released once, by the ladder: {stderr}"
     );
-    // The control: the print succeeds and the ordinary path releases the
-    // owner once, at its last use.
+    // The control: the print succeeds (`7`), the module body prints the
+    // result of `hold` (`1`), and the ordinary path releases the owner once,
+    // at its last use.
     let output = run_hooked(&link_hooked(&compiled, &options, 0));
     let (stdout, stderr) = lines(&output);
     assert_eq!(
@@ -594,7 +595,7 @@ fn an_owner_held_across_a_failing_print_is_released_once() {
             stdout.as_str(),
             stderr.matches(RELEASED).count()
         ),
-        (Some(0), "7\n", 1),
+        (Some(0), "7\n1\n", 1),
         "{stderr}"
     );
 }

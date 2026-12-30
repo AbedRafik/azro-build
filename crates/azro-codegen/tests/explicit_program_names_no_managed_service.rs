@@ -307,7 +307,7 @@ fn defined_names(text: &str) -> Vec<&str> {
 #[test]
 fn an_explicit_program_names_no_service_of_the_managed_heap() {
     let _guard = lock();
-    for (tag, source, allocations, releases) in [("probe", PROBE, 1usize, 1usize), ("m1", M1, 2, 2)]
+    for (tag, source, allocations, releases) in [("probe", PROBE, 1usize, 1usize), ("m1", M1, 2, 3)]
     {
         let compiled = compile(tag, source);
         for (stage, text) in [

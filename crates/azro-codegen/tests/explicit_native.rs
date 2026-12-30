@@ -178,14 +178,18 @@ fn m1_runs_natively_on_both_inputs() {
     let (compiled, output) = native(M1, "m1");
     assert_eq!(stdout(&output, "m1"), "1\n7\n");
     let m1 = function_text(&compiled.ir_before, "m1", "m1");
-    // Two owner locals, one drop flag (the second allocation of `o`).
+    // Two owner locals, two drop flags: the one of the site of `o` (the
+    // second allocation of `o`) and the one of the ladder, which releases
+    // `a` on the failure of the allocation of `o` (AZ-0145, the error edges
+    // of an allocation).
     assert_eq!(m1.matches("alloca ptr").count(), 2, "{m1}");
-    assert_eq!(m1.matches("alloca i8").count(), 1, "{m1}");
+    assert_eq!(m1.matches("alloca i8").count(), 2, "{m1}");
     assert_eq!(m1.matches(R20_CALL).count(), 2, "{m1}");
-    // The site releases `a` always and `o` under its flag: two calls of R21,
-    // the second behind the test of the flag.
-    assert_eq!(m1.matches(R21_CALL).count(), 2, "{m1}");
-    assert_eq!(m1.matches("icmp ne i8").count(), 1, "{m1}");
+    // The site releases `a` always and `o` under its flag, and the ladder
+    // releases `a` under its flag: three calls of R21, two behind the test
+    // of a flag.
+    assert_eq!(m1.matches(R21_CALL).count(), 3, "{m1}");
+    assert_eq!(m1.matches("icmp ne i8").count(), 2, "{m1}");
     let release = m1
         .find("site.1.release:")
         .expect("the block of the release under the flag");
