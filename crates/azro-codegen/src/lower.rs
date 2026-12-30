@@ -157,7 +157,13 @@
 //! releases before the first instruction of theirs, and the cleanup of a
 //! return before it. A function that holds a `mem.*` instruction with no
 //! plan is refused: the translation and the lowering never disagree
-//! silently. A `ref<T>` block parameter is a `phi` of `ptr`. The drop flags
+//! silently. A function the tables publish as explicit and that holds a
+//! managed instruction (a concatenation, `dyn.binop`, or one of the five
+//! list forms) is refused before its plan, at the point of the instruction
+//! (the guard `managed_instruction`): the translation refuses each by name
+//! (E-MEM-MANAGED) and the lowering refuses it too, so that an emitter
+//! admitted without that check cannot open the path silently.
+//! A `ref<T>` block parameter is a `phi` of `ptr`. The drop flags
 //! of the owner parameters are set to `1` in the prologue, after the zero
 //! store of every flag and before its terminator, and the block a caller
 //! passes to an owner parameter is stored into the slot of its owner local

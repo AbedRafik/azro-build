@@ -14,7 +14,9 @@
 //! passes the verifier of the Typed IR and its publication builds a plan;
 //! with the `llvm23-1` feature, the lowering refuses it, naming the
 //! instruction and its point, and admits the same instruction in an
-//! ordinary function beside the explicit one.
+//! ordinary function beside the explicit one. The test of the refusal
+//! checks every form and collects its failures: a red reports each form
+//! the lowering admits or refuses otherwise than expected.
 
 use azro_codegen::release_plan;
 use azro_ir::verify::verify_module;
@@ -327,57 +329,81 @@ mod under_llvm {
         tables
     }
 
+    /// The refusal of the one managed instruction of `form` inside the
+    /// function the tables publish as explicit: `Ok` when the lowering
+    /// refuses it as expected, `Err` with the reason it does not, so that
+    /// every form is checked before the verdict of the test.
+    fn checked_refusal(form: Form) -> Result<(), String> {
+        let function = holding("f", form);
+        let (index, _) = managed_instruction(&function, form);
+        let context = Context::create();
+        let error = match lower_module_with_releases(
+            &context,
+            &module(vec![function.clone()]),
+            &tables(&function),
+        ) {
+            Err(error) => error,
+            Ok(module) => {
+                // The services of the managed heap the lowering put on the
+                // call path of the explicit function.
+                let text = module.print_to_string();
+                let text = text.to_string_lossy();
+                let services: Vec<&str> = text
+                    .lines()
+                    .filter(|line| line.contains("call ") && line.contains("@azro_"))
+                    .collect();
+                return Err(format!(
+                    "the lowering admits a managed instruction inside a function published as \
+                     `mem explicit`: {services:?}"
+                ));
+            }
+        };
+        let LoweringError::Unsupported {
+            position,
+            instruction,
+            reason,
+        } = &error
+        else {
+            return Err(format!("not an unsupported instruction: {error:?}"));
+        };
+        let expected = format!("@f/entry/{index}");
+        if position != &expected {
+            return Err(format!("the position is {position:?}, not {expected:?}"));
+        }
+        if !(instruction.contains(form.name()) && instruction.contains('f')) {
+            return Err(format!(
+                "the instruction {instruction:?} names neither {:?} nor the function",
+                form.name()
+            ));
+        }
+        if !reason.contains("published as `mem explicit`") {
+            return Err(format!("the reason {reason:?} does not name the rule"));
+        }
+        Ok(())
+    }
+
     /// A managed instruction inside a function the tables publish as
     /// explicit is refused: an unsupported instruction at its point, whose
     /// text names the instruction and the function and whose reason names
-    /// the rule.
+    /// the rule. Every form is checked and the failures are collected: the
+    /// red of one form does not hide the verdict on the others.
     #[test]
     fn a_managed_instruction_inside_a_published_explicit_function_is_refused() {
-        for form in FORMS {
-            let function = holding("f", form);
-            let (index, _) = managed_instruction(&function, form);
-            let context = Context::create();
-            let error = match lower_module_with_releases(
-                &context,
-                &module(vec![function.clone()]),
-                &tables(&function),
-            ) {
-                Err(error) => error,
-                Ok(module) => {
-                    // The services of the managed heap the lowering put on
-                    // the call path of the explicit function.
-                    let text = module.print_to_string();
-                    let text = text.to_string_lossy();
-                    let services: Vec<&str> = text
-                        .lines()
-                        .filter(|line| line.contains("call ") && line.contains("@azro_"))
-                        .collect();
-                    panic!(
-                        "{form:?}: the lowering admits a managed instruction inside a function \
-                         published as `mem explicit`: {services:?}"
-                    )
-                }
-            };
-            let LoweringError::Unsupported {
-                position,
-                instruction,
-                reason,
-            } = &error
-            else {
-                panic!("{form:?}: an unsupported instruction, got {error:?}")
-            };
-            let expected = format!("@f/entry/{index}");
-            assert_eq!(position, expected.as_str(), "{form:?}: {error}");
-            assert!(
-                instruction.contains(form.name()) && instruction.contains('f'),
-                "{form:?}: {instruction:?} names neither {:?} nor the function",
-                form.name()
-            );
-            assert!(
-                reason.contains("published as `mem explicit`"),
-                "{form:?}: {reason:?} does not name the rule"
-            );
-        }
+        let failures: Vec<String> = FORMS
+            .into_iter()
+            .filter_map(|form| {
+                checked_refusal(form)
+                    .err()
+                    .map(|why| format!("{form:?}: {why}"))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} forms are not refused as expected:\n{}",
+            failures.len(),
+            FORMS.len(),
+            failures.join("\n")
+        );
     }
 
     /// The refusal is that of the explicit domain alone: the same functions
