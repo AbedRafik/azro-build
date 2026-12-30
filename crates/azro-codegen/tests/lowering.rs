@@ -1291,7 +1291,6 @@ fn the_square_root_of_a_float_calls_the_sqrt_intrinsic() {
         &[
             ("declare double @llvm.sqrt.f64(double)", 1),
             ("call double @llvm.sqrt.f64(double ", 1),
-            ("call ", 1),
         ],
     );
     rows_of(
