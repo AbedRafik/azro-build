@@ -378,6 +378,7 @@ fn a_returned_list_transfers_its_release_to_the_caller() {
         line!(),
     );
     let mut seen = [false; 3];
+    let mut everything = false;
     for (releases, exit) in exits(&text) {
         let at = match exit {
             Exit::Value => {
@@ -388,7 +389,14 @@ fn a_returned_list_transfers_its_release_to_the_caller() {
                 0
             }
             Exit::Error => {
-                assert_eq!(releases, 2, "an error return releases everything");
+                // The error edge releases everything (A10); the exit the
+                // call-depth bracket takes at the entry releases nothing, since
+                // no handle is registered yet.
+                assert!(
+                    releases == 0 || releases == 2,
+                    "an error return releases everything or, at the entry, nothing: {releases}"
+                );
+                everything |= releases == 2;
                 1
             }
             Exit::Nothing => {
@@ -399,8 +407,8 @@ fn a_returned_list_transfers_its_release_to_the_caller() {
         seen[at] = true;
     }
     assert!(
-        seen.iter().all(|seen| *seen),
-        "a value return, an error return and a return of the caller:\n{text}"
+        seen.iter().all(|seen| *seen) && everything,
+        "a value return, an error return that releases everything and a return of the caller:\n{text}"
     );
 }
 
@@ -460,7 +468,11 @@ fn a_list_built_by_a_callee_is_used_after_the_return() {
                 releases <= 1,
                 "the callee releases at most its own list:\n{text}"
             ),
-            Exit::Error => assert_eq!(releases, 1, "the callee:\n{text}"),
+            Exit::Error => assert!(
+                releases <= 1,
+                "the callee releases at most its own list (nothing at the exit the call-depth \
+                 bracket takes at the entry):\n{text}"
+            ),
         }
     }
 }

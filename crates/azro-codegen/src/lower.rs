@@ -1192,14 +1192,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// R19 is not branched on: the service fails only for a handle that names
     /// no live slot, a fault of the lowering, and then records code 7, which
     /// the caller or the end of the program reports (6.5); branching to `err`
-    /// from the error return itself would not end.
-    fn release_handles(&self, position: &str) -> Result<(), LoweringError> {
-        self.release_handles_except(&BTreeSet::new(), position)
-    }
-
-    /// Rule M5 with the slots of the values in `kept` left in place: the
-    /// handles a `ret` transfers to the caller with the box it returns
-    /// (D-C10, AZ-0099 slice 4c).
+    /// from the error return itself would not end. Rule M5 with the slots of
+    /// the values in `kept` left in place: the handles a `ret` transfers to
+    /// the caller with the box it returns (D-C10, AZ-0099 slice 4c).
     fn release_handles_except(
         &self,
         kept: &BTreeSet<&str>,
