@@ -24,7 +24,9 @@
 //!   those: for a container its one slot, for a storage object every `ref`
 //!   word up to its capacity and nothing else (`meta`, `pay`, `hash` and
 //!   `used` are never slots). The roots of a thread are the live slots of its
-//!   root structure, which the collector rewrites in place (rule M1).
+//!   root structure, which the collector rewrites in place (rule M1); the
+//!   global slots of the module-level bindings are roots too, scanned once
+//!   per pause ([`super::globals`]).
 //! - **Threads.** A mutator parks in `block_for_gc` until `resume_mutators`;
 //!   the GC worker threads are joined at shutdown by [`super::state`]. A panic
 //!   in a GC worker would leave every mutator parked for ever, so the worker
@@ -48,7 +50,7 @@ use mmtk::vm::{
     VMLocalMarkBitSpec,
 };
 
-use super::{object, state};
+use super::{globals, object, state};
 use crate::kind;
 
 /// The VM binding of Azro: a type with no state, as the traits of MMTk are
@@ -360,9 +362,18 @@ impl Scanning<AzroVM> for AzroVM {
         }
     }
 
-    /// The runtime keeps no global reference to a managed object in this
-    /// slice, so there is no other root to scan.
-    fn scan_vm_specific_roots(_tls: VMWorkerThread, _factory: impl RootsWorkFactory<AzroSlot>) {}
+    /// The other roots of the runtime are the global slots the module-level
+    /// bindings name (AZ-0149, [`super::globals`]): the same slot work, once
+    /// per pause. The collector calls this method once per pause, where it
+    /// calls the one above once per thread; under LXR a slot counted twice
+    /// would never be reclaimed, so the global slots are handed here and to
+    /// no thread.
+    fn scan_vm_specific_roots(_tls: VMWorkerThread, mut factory: impl RootsWorkFactory<AzroSlot>) {
+        let slots = globals::root_slots();
+        if !slots.is_empty() {
+            factory.create_process_roots_work(slots);
+        }
+    }
 
     fn notify_initial_thread_scan_complete(_partial_scan: bool, _tls: VMWorkerThread) {}
 
