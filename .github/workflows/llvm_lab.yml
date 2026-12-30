@@ -41,7 +41,7 @@ jobs:
   lab:
     name: LLVM 23.1 lab
     # The apt suite below is the one for Ubuntu 24.04 (noble), so the image is pinned.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
       # llvm-sys 231 looks for llvm-config only in <prefix>/bin when this is set.
