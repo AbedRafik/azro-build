@@ -154,8 +154,17 @@
 //! [`release_plan::plan`] resolves their positions to points of the IR, and
 //! the lowering emits them through [`block::lower_releases`]: the sites and
 //! the flag stores before the instruction of their point, the assignment
-//! releases before the first instruction of theirs, and the cleanup of a
-//! return before it. A function that holds a `mem.*` instruction with no
+//! releases before the first instruction of theirs, the cleanup of a return
+//! before it, and the ladder of the block of error handling (AZ-0145, slice
+//! 2; F6 of the findings of TYPES-14) first in the `err` block: the cleanup
+//! of the exit `ErrorBlock`, one table for every call that may fail, where
+//! every error edge of a call arrives with the state entering the call, an
+//! action under the drop flag of its path unless every edge releases it
+//! unconditionally. The error edges the ownership analysis does not model —
+//! the failure of an allocation (R20) and of the print service (R3) — make
+//! the error return without entering that block in a function that holds a
+//! ladder, so the ladder runs on the error edges of the calls alone. A
+//! function that holds a `mem.*` instruction with no
 //! plan is refused: the translation and the lowering never disagree
 //! silently. A function the tables publish as explicit and that holds a
 //! managed instruction (a concatenation, `dyn.binop`, or one of the five
@@ -902,14 +911,22 @@ pub fn lower_module_with_releases<'ctx>(
             });
         match (explicit.get(function.name.as_str()), holds) {
             (Some(published), _) => {
+                // The exits the plan lowers (AZ-0145): the exits by `return`
+                // and the ladder of the block of error handling, first in
+                // the `err` block. The other two are refused by name: a jump
+                // that leaves the scope of its source, and the return of an
+                // error in an ordinary block. Each would lower as the exit
+                // by `return` does, before the terminator of its block, once
+                // the forms that produce one are admitted in the domain (a
+                // `break` or a `continue` out of a scope; a `fail`).
                 let plan =
                     release_plan::plan(function, published).map_err(|error| match error {
                         PlanError::ExitNotLowered { .. } => unsupported(
                             position,
                             format!("the ownership analysis of {}", function.name.as_str()),
-                            "the analysis places a release on an exit this slice does not lower: \
-                         an owner still held where the scope it is declared in ends, or on the \
-                         edge of a call that may fail",
+                            "the analysis places a release on an exit the lowering does not lower: \
+                             an owner still held where the scope it is declared in ends, or the \
+                             return of an error in an ordinary block",
                         ),
                         // The other failures of the plan are errors of the compiler:
                         // the translation and the analysis disagree.
@@ -1393,6 +1410,64 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(())
     }
 
+    /// The error edge after a service whose failure the ownership analysis
+    /// does not model (AZ-0145, slice 2): [`Self::branch_on_error`] in a
+    /// function without a ladder, as before. In a function whose plan holds
+    /// the ladder of the block of error handling, the edge makes the error
+    /// return without entering that block ([`Self::return_on_error`]): the
+    /// ladder was built for the state entering a call, and the analysis
+    /// publishes no cleanup for this edge.
+    fn service_error_edge(
+        &mut self,
+        status: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        if self
+            .release_plan
+            .as_ref()
+            .is_some_and(|plan| plan.ladder.is_some())
+        {
+            self.return_on_error(status, position)
+        } else {
+            self.branch_on_error(status, position)
+        }
+    }
+
+    /// The error edge that enters no block of error handling: `br` to a
+    /// fresh block that makes the error return, otherwise to a fresh
+    /// continuation block where the builder continues. For the failure of an
+    /// allocation (R20) and of the print service (R3) in a function that
+    /// holds a ladder (AZ-0145, slice 2): at the failure of an allocation
+    /// the slot of its owner still names the block that the assignment
+    /// released before it, or no block, so the ladder there would release
+    /// that block twice, or release no block and record an internal error.
+    /// The owners that hold a value on this edge are not released, as in a
+    /// function without a ladder: the analysis models the error edge of a
+    /// call alone.
+    fn return_on_error(
+        &mut self,
+        status: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let failed = self
+            .builder
+            .build_int_compare(IntPredicate::NE, status, self.abi.i32.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        let failure = self
+            .context
+            .append_basic_block(self.value, &self.fresh_name("fail"));
+        let continuation = self
+            .context
+            .append_basic_block(self.value, &self.fresh_name("ok"));
+        self.builder
+            .build_conditional_branch(failed, failure, continuation)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(failure);
+        self.return_error(position)?;
+        self.builder.position_at_end(continuation);
+        Ok(())
+    }
+
     /// The error edge of a condition the lowering tests itself: `br` to a
     /// fresh block that raises `code` through R7 and makes the error return,
     /// otherwise to a fresh continuation block where the builder continues.
@@ -1834,9 +1909,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// of its path; the releases of the last-use sites; the flags cleared
     /// there; then, before an instruction, the assignment releases of the
     /// statement that begins there, and, before a `ret`, the cleanup of the
-    /// exit of that block. The releases may end the current block with a
-    /// branch around a release under a flag: the builder then continues in
-    /// the block that follows.
+    /// exit of that block and the ladder of the block of error handling when
+    /// `point` is the entry of that block (AZ-0145, slice 2). The releases
+    /// may end the current block with a branch around a release under a
+    /// flag: the builder then continues in the block that follows.
     fn lower_plan_at(&mut self, point: &IrPoint, terminator: bool) -> Result<(), LoweringError> {
         let Some(plan) = &self.release_plan else {
             return Ok(());
@@ -1855,6 +1931,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         } else {
             Vec::new()
         };
+        // The ladder of the block of error handling (AZ-0145, slice 2) lies
+        // at the entry of that block, which a bare block lowers here once,
+        // before its `ret_err`.
+        let ladder: Vec<ReleaseEntry> = plan.ladder_at(point).to_vec();
         for flag in sets {
             self.store_flag(flag, true, &position)?;
         }
@@ -1863,7 +1943,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             self.store_flag(flag, false, &position)?;
         }
         self.lower_release_entries(&assignments, "assign.", &position)?;
-        self.lower_release_entries(&exits, "exit.", &position)
+        self.lower_release_entries(&exits, "exit.", &position)?;
+        self.lower_release_entries(&ladder, "ladder.", &position)
     }
 
     /// The prologue `entry`: for a function the call-depth bracket of 5.2,
@@ -3355,9 +3436,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .builder
                     .build_call(self.abi.print_value, &[self.ctx().into(), slot.into()], "")
                     .map_err(|error| self.llvm(position, error))?;
-                // R3 returns AZ_ERR_OUTPUT on a failing standard output.
+                // R3 returns AZ_ERR_OUTPUT on a failing standard output. In a
+                // function that holds a ladder, the edge enters no ladder.
                 let status = self.status(call, position)?;
-                self.branch_on_error(status, position)?;
+                self.service_error_edge(status, position)?;
             }
             // The explicit memory domain (AZ-0145, section 2.3). R20
             // allocates the block and writes its address into the slot of the
@@ -3419,8 +3501,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .map_err(|error| self.llvm(position, error))?;
                 // R20 returns its status: the error 13, the error 15 on an
                 // exhausted host memory, the error 14; the error edge follows.
+                // In a function that holds a ladder, that edge enters no
+                // ladder: the analysis models the error edge of a call alone.
                 let status = self.status(call, position)?;
-                self.branch_on_error(status, position)?;
+                self.service_error_edge(status, position)?;
                 let address = self
                     .builder
                     .build_load(self.abi.ptr, slot, "mem.block")
@@ -4205,5 +4289,81 @@ mod owner_parameter_tests {
         for id in [0, 3] {
             lowered_with_flag(id);
         }
+    }
+}
+
+/// The plan and the lowering agree on the blocks that lower (AZ-0145,
+/// slice 2): the ladder of a function lies in its `err` block, which the
+/// lowering creates when a reachable block raises and the plan admits when
+/// the same predicate says so.
+#[cfg(all(test, feature = "llvm23-1"))]
+mod reachable_tests {
+    use super::*;
+
+    /// `fn f()` whose `entry` block holds `ops`, with an `err` block.
+    fn function(ops: Vec<Op>) -> Function {
+        Function {
+            name: azro_ir::FnName::from("f"),
+            params: Vec::new(),
+            result: Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks: vec![
+                Block {
+                    label: Label::from("entry"),
+                    params: Vec::new(),
+                    instrs: ops
+                        .into_iter()
+                        .map(|op| Instruction {
+                            result: None,
+                            ty: None,
+                            op,
+                            loc: azro_ir::SourceLoc::new(1, 1),
+                        })
+                        .collect(),
+                    term: Terminator::Ret {
+                        value: None,
+                        loc: azro_ir::SourceLoc::new(2, 1),
+                    },
+                },
+                Block {
+                    label: Label::from("err"),
+                    params: Vec::new(),
+                    instrs: Vec::new(),
+                    term: Terminator::RetErr,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn the_plan_and_the_lowering_lower_the_same_error_block() {
+        let value = ValueId::from("v");
+        let raising = [
+            function(vec![Op::Call {
+                callee: azro_ir::FnName::from("g"),
+                args: Vec::new(),
+            }]),
+            function(vec![Op::MemBlockAlloc {
+                value: value.clone(),
+                align: 8,
+            }]),
+            function(vec![Op::Print {
+                operand: value.clone(),
+            }]),
+            function(vec![Op::Binary {
+                op: BinaryOp::IShl,
+                lhs: value.clone(),
+                rhs: value.clone(),
+            }]),
+        ];
+        for function in &raising {
+            let op = &function.blocks[0].instrs[0].op;
+            assert!(reachable_blocks(function).contains("err"), "{op:?}");
+            assert!(release_plan::reachable(function).contains("err"), "{op:?}");
+        }
+        let plain = function(vec![Op::ConstInt(1)]);
+        assert!(!reachable_blocks(&plain).contains("err"));
+        assert!(!release_plan::reachable(&plain).contains("err"));
     }
 }
