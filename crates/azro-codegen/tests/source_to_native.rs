@@ -362,11 +362,12 @@ case!(
 /// The list of [`ACCEPTED`] is the complement of the refused cases. The
 /// accepted cases of L1 are 32 plus the two of the conditions of VERIFY-53
 /// (`dict_unhashable_key`, `dict_key_type_error`), which compile and stop
-/// at run time with their recorded error.
+/// at run time with their recorded error, plus `lists_equality` (AZ-0099,
+/// slice 4e); `syntax_membership_and_identity` joined L0 (slice 4e).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 37);
-    assert_eq!(source::ACCEPTED_L1.len(), 34);
+    assert_eq!(ACCEPTED.len(), 38);
+    assert_eq!(source::ACCEPTED_L1.len(), 35);
 }
 
 macro_rules! refused {

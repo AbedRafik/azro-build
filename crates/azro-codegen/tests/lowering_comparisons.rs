@@ -58,14 +58,13 @@ fn count_text(text: &str, needle: &str) -> usize {
 fn releases_per_exit(text: &str) -> Vec<usize> {
     let mut releases = Vec::new();
     let mut current = 0;
-    for line in text.lines() {
+    for line in text.lines().filter(|line| !line.starts_with(';')) {
         if line.starts_with("define ") {
             current = 0;
         } else if line.contains(&format!("call i32 @{}", abi::R19_RELEASE_HANDLE)) {
             current += 1;
-        } else if line.starts_with("ret") {
+        } else if line.trim_start().starts_with("ret ") || line.trim_start() == "ret void" {
             releases.push(current);
-            current = 0;
         }
     }
     releases
