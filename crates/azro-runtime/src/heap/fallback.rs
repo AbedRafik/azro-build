@@ -232,6 +232,28 @@ pub fn dict_has(
     Err(fail(ctx))
 }
 
+/// Refuses: a list exists on the managed heap alone.
+pub fn list_has(
+    ctx: &mut AzroThread,
+    _list: &Rooted<ManagedList>,
+    _element: Element,
+) -> Result<bool, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: the boxes of the heap resolve through the slots of a thread
+/// bound to a collector, which this target has none of. The service records
+/// the code of the error.
+pub fn same_object(_a: &Element, _b: &Element) -> Result<bool, HeapError> {
+    Err(HeapError::UnsupportedTarget)
+}
+
+/// Refuses: a value of the heap is read through its reference, which this
+/// target has none of. The service records the code of the error.
+pub fn values_equal(_ctx: &AzroThread, _a: &Element, _b: &Element) -> Result<bool, HeapError> {
+    Err(HeapError::UnsupportedTarget)
+}
+
 /// Refuses: there is no collector on this target.
 pub fn dict_set(
     ctx: &mut AzroThread,

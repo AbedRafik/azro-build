@@ -83,10 +83,10 @@ pub use error::HeapError;
 pub use fallback::{
     bind, box_of_element, collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle,
     dict_set, element_of_box, global_live_slots, global_load, global_register, global_release,
-    global_store, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_len,
-    list_of_handle, list_set, load_slot, new_dict, new_list, new_string, release, shutdown, unbind,
-    with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
-    with_string_reference, with_two_string_handles,
+    global_store, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_has,
+    list_len, list_of_handle, list_set, load_slot, new_dict, new_list, new_string, release,
+    same_object, shutdown, unbind, values_equal, with_dict_reference, with_list_reference,
+    with_string_bytes, with_string_handle, with_string_reference, with_two_string_handles,
 };
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use globals::GlobalHandle;
@@ -94,10 +94,10 @@ pub use globals::GlobalHandle;
 pub use imp::{
     bind, box_of_element, collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle,
     dict_set, element_of_box, global_live_slots, global_load, global_register, global_release,
-    global_store, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_len,
-    list_of_handle, list_set, load_slot, new_dict, new_list, new_string, release, shutdown, unbind,
-    with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
-    with_string_reference, with_two_string_handles,
+    global_store, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_has,
+    list_len, list_of_handle, list_set, load_slot, new_dict, new_list, new_string, release,
+    same_object, shutdown, unbind, values_equal, with_dict_reference, with_list_reference,
+    with_string_bytes, with_string_handle, with_string_reference, with_two_string_handles,
 };
 pub use size::{HEAP_BYTES_ENV, HeapSizeError, parse_heap_bytes};
 
@@ -189,6 +189,14 @@ pub const FIRST_DICT_CAPACITY: usize = 8;
 /// limit of the count leaves more than 48,000 slots free at that capacity,
 /// so a probe always meets a free slot.
 pub const MAX_DICT_CAPACITY: usize = COLLECTION_LIMIT.next_power_of_two();
+
+/// The deepest nesting of containers the comparison of two values walks
+/// (R35, AZ-0099 slice 4e): a path of nested lists and dicts that meets no
+/// pair of references to one object is refused with the error 9 at this
+/// depth, where the walk would not end on two distinct containers that each
+/// contain the other. A value nested less deeply compares as the language
+/// says; the identity of two references ends a path first.
+pub const MAX_COMPARISON_DEPTH: usize = 512;
 
 /// The bits of a handle that name no slot: the payload of an absent box of
 /// kind `AZVK_STR`. The release of this handle does nothing.
