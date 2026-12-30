@@ -198,3 +198,24 @@ fn a_concatenation_stays_refused_by_name_in_an_explicit_function() {
         );
     }
 }
+
+/// A reference the live arm of an `if` defines alone, the other arm
+/// returning, is refused by name: a local of the explicit domain never
+/// merges, and the replay would declare it in that arm alone (a read after
+/// the `if` panicked the translation before this refusal).
+#[test]
+fn a_reference_the_live_arm_of_an_if_defines_alone_is_refused_by_name_when_the_other_returns() {
+    for source in [
+        "fn f(n) mem explicit -> int:\n    own o = alloc int(n)\n    if n == 1:\n        return 5\n    else:\n        let r = &o\n    return *r\n? f(1)\n? f(0)\n",
+        "fn f(n) mem explicit -> int:\n    own o = alloc int(n)\n    if n == 1:\n        return 5\n    else:\n        let r = &o\n    let e = *r\n    return e\n? f(1)\n? f(0)\n",
+    ] {
+        let ast = azro_parser::parse(source).expect("the source parses");
+        let diagnostics =
+            azro_verify_pipeline::translate_module(&ast, "program", source).expect_err("refused");
+        assert!(
+            diagnostics[0].message.contains("defined in one arm of an `if` only"),
+            "{source:?}: {:?}",
+            diagnostics[0].message
+        );
+    }
+}
