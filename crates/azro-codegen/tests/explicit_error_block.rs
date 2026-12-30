@@ -262,7 +262,7 @@ fn function_text<'a>(text: &'a str, tag: &str, function: &str) -> &'a str {
 /// The lines of the LLVM block labelled `label` of `text`: from the line
 /// after its label to the next label, or the end of the function. An
 /// instruction is indented; a label is not.
-fn block(text: &str, label: &str) -> &str {
+fn block<'a>(text: &'a str, label: &str) -> &'a str {
     let header = format!("\n{label}:\n");
     let start = text
         .find(&header)
