@@ -507,8 +507,26 @@ pub fn list_append(
         // The allocation may have run a pause that moved the container and
         // the old storage: both are read again, through the handle and the
         // slot (M1, M2). No pause can fall from here to the release below.
-        container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
-        let (old, old_capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
+        // The two re-reads are defensive: nothing between the first read and
+        // here can release the handle of `list` or empty the slot of its
+        // container. Should one fail, the root of the element's reference
+        // and the root of the new storage end before the return (C4 of the
+        // review VERIFY-32; the twin of F4 of VERIFY-53: before, both stayed
+        // registered on this path).
+        let reread = list_container(ctx, list).and_then(|container| {
+            storage_of(container).map(|(old, old_capacity)| (container, old, old_capacity))
+        });
+        let (reread, old, old_capacity) = match reread {
+            Ok(reread) => reread,
+            Err(error) => {
+                if let Some(kept) = kept {
+                    let _ = kept.remove(ctx);
+                }
+                let _ = rooted.remove(ctx);
+                return Err(fail(ctx, error));
+            }
+        };
+        container = reread;
         let copied = copy_elements(ctx, old, old_capacity, address, grown).and_then(|()| {
             store_storage(
                 ctx,

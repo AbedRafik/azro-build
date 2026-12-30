@@ -2812,6 +2812,62 @@ mod scenarios {
             err::INTERNAL
         );
         assert_eq!(dict_len(&mut ctx, &dict_box(8)), (err::INTERNAL, 5));
+        // R30 and R31 on a box of a kind the retired interpreter indexes with
+        // an int (a list, a tuple, a string), reached with a key the
+        // interpreter refuses as an index: its text, which names the key
+        // (`do_index` calls `as_int`; the condition 1 of VERIFY-56, the
+        // decision (312)). Before, `expected dict, got list`.
+        let int_key = int_box(3);
+        for indexed in [
+            list,
+            crate::AzroValue {
+                meta: 8,
+                payload: 0,
+            },
+            static_box_of(b"ab"),
+        ] {
+            let named = crate::kind_name(indexed.kind());
+            let before = ctx.roots().live_slots();
+            assert_eq!(
+                dict_get(&mut ctx, &indexed, &key),
+                (err::TYPE, out),
+                "the box of kind {named}"
+            );
+            assert_eq!(ctx.pending_error, err::TYPE);
+            assert_eq!(ctx.text, "type error: expected int, got str");
+            assert_eq!(dict_set(&mut ctx, &indexed, &key, &int_box(1)), err::TYPE);
+            assert_eq!(ctx.text, "type error: expected int, got str");
+            // A key the interpreter reads an element with: the divergence
+            // recorded in the plan (6.4) stays a refusal by the kind of the
+            // box, as for every other wrong-kind box.
+            assert_eq!(dict_get(&mut ctx, &indexed, &int_key), (err::TYPE, out));
+            assert_eq!(ctx.text, format!("type error: expected dict, got {named}"));
+            // R29 and R32 are reached without a key: the kind of the box.
+            assert_eq!(dict_len(&mut ctx, &indexed), (err::TYPE, 5));
+            assert_eq!(ctx.text, format!("type error: expected dict, got {named}"));
+            assert_eq!(dict_has(&mut ctx, &indexed, &key), (err::TYPE, 5));
+            assert_eq!(ctx.text, format!("type error: expected dict, got {named}"));
+            assert_eq!(ctx.roots().live_slots(), before, "nothing stays rooted");
+        }
+        // The list services on a box of another kind of a value: the type
+        // error by name (the mirror of the condition F2 of VERIFY-53; before,
+        // the error 7).
+        for (other, ty) in [
+            (dict, "dict"),
+            (static_box_of(b"ab"), "str"),
+            (int_box(1), "int"),
+        ] {
+            let before = ctx.roots().live_slots();
+            let text = format!("type error: expected list, got {ty}");
+            assert_eq!(list_len(&mut ctx, &other), (err::TYPE, 5), "{text}");
+            assert_eq!(ctx.text, text);
+            assert_eq!(list_get(&mut ctx, &other, 0), (err::TYPE, out));
+            assert_eq!(list_set(&mut ctx, &other, 0, &int_box(1)), err::TYPE);
+            assert_eq!(list_append(&mut ctx, &other, &int_box(1)), err::TYPE);
+            assert_eq!(ctx.pending_error, err::TYPE);
+            assert_eq!(ctx.text, text);
+            assert_eq!(ctx.roots().live_slots(), before, "nothing stays rooted");
+        }
         // A null out pointer is an internal error of the caller.
         // SAFETY: `ctx` is live and owned by the scenario; the box is live.
         assert_eq!(

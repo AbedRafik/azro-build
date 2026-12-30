@@ -279,7 +279,7 @@ fn mem_exit(construct: &str, span: Span) -> Outside {
 /// object inside a `mem explicit` function (AZ-0145, the decision (226) of
 /// the Director, on the mandate of the owner: the call path of an explicit
 /// program does no work of the collector).
-const MEM_MANAGED: &str = "E-MEM-MANAGED";
+pub(crate) const MEM_MANAGED: &str = "E-MEM-MANAGED";
 
 /// The refusal of a construct that creates a managed object inside a
 /// `mem explicit` function: the message names the construct and the rule.
