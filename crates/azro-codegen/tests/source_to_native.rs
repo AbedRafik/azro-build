@@ -129,6 +129,67 @@ fn a_returned_str_compares_natively() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).replace('\r', "")
+}
+
+fn stdout_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).replace('\r', "")
+}
+
+/// AZ-0099, TYPES-19: the two texts of R37, those of the retired interpreter
+/// for a subscript on a value of a kind the language does not index
+/// (`do_index`, `interp:2955`; the store, `interp:1604`, at `41a2eb2`).
+#[test]
+fn a_subscript_on_a_scalar_value_of_a_dict_stops_with_the_interpreter_texts() {
+    let read = native_source("d = {\"a\": 1}\n? d[\"a\"][0]\n", "not_indexable_read");
+    assert_eq!(stdout_of(&read), "", "{read:?}");
+    assert_eq!(
+        stderr_of(&read),
+        "error: type error: int does not support indexing\n"
+    );
+    assert_eq!(read.status.code(), Some(1));
+    let store = native_source("d = {\"a\": 1}\nd[\"a\"][0] = 2\n", "not_indexable_store");
+    assert_eq!(stdout_of(&store), "", "{store:?}");
+    assert_eq!(
+        stderr_of(&store),
+        "error: type error: int does not support item assignment\n"
+    );
+    assert_eq!(store.status.code(), Some(1));
+}
+
+/// AZ-0099, TYPES-19: a value of a dict is indexed and stored as a dict (a
+/// store through it is R31, a missing key the error 18 of R30), and a list
+/// that reaches a `dict` parameter unseen is read as the interpreter reads it.
+#[test]
+fn a_dict_value_and_a_list_for_a_dict_parameter_follow_the_interpreter() {
+    let stored = native_source(
+        "d = {\"a\": {\"b\": 1}}\nd[\"a\"][\"c\"] = 2\n? d[\"a\"][\"c\"]\n",
+        "dict_value_store",
+    );
+    assert_eq!(stdout_of(&stored), "2\n", "{stored:?}");
+    assert_eq!(stored.status.code(), Some(0));
+    assert_eq!(stderr_of(&stored), "");
+    let missing = native_source("d = {\"a\": {\"b\": 1}}\n? d[\"a\"][0]\n", "dict_value_key");
+    assert_eq!(stderr_of(&missing), "error: key not found: `0`\n");
+    assert_eq!(missing.status.code(), Some(1));
+    let list = native_source(
+        "fn pick(d: dict)\n    ? d[0]\n\nxs = {\"a\": [7, 8]}\npick(xs[\"a\"])\n",
+        "list_for_dict_parameter",
+    );
+    assert_eq!(stdout_of(&list), "7\n", "{list:?}");
+    assert_eq!(list.status.code(), Some(0));
+}
+
+/// AZ-0099, TYPES-19: a `bool` index of a list is read as 0 or 1, as the
+/// `as_int` of the retired interpreter reads it (`interp:754-762`).
+#[test]
+fn a_bool_index_of_a_list_reads_0_or_1() {
+    let output = native_source("xs = [5, 6]\n? xs[true]\n? xs[false]\n", "bool_index");
+    assert_eq!(stdout_of(&output), "6\n5\n", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
 /// Compiles and runs `case`, then compares with its recording: every line
 /// of the golden status, the exact stdout and the whole of stderr. A program
 /// that ends has `ok` alone in the status, status 0 and an empty stderr. A

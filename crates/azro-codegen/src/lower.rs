@@ -442,6 +442,9 @@ struct Abi<'ctx> {
     dict_get: FunctionValue<'ctx>,
     dict_set: FunctionValue<'ctx>,
     dict_has: FunctionValue<'ctx>,
+    /// R37, the refusal of a subscript on a value of a kind the language
+    /// does not index (AZ-0099, TYPES-19).
+    not_indexable: FunctionValue<'ctx>,
     /// R33 to R36, the comparison of two boxes (AZ-0099, slice 4e): the
     /// membership in a list, the identity, the equality and the membership
     /// in a string.
@@ -461,6 +464,13 @@ struct Abi<'ctx> {
     /// The type of a pointer, for the slots of the owners and the addresses.
     ptr: inkwell::types::PointerType<'ctx>,
 }
+
+/// R37, the refusal of a subscript on a value of a kind the language does
+/// not index (AZ-0099, TYPES-19): `azro_status_t
+/// azro_err_not_indexable(azro_thread_t* ctx, const azro_value_t* v, uint8_t store)`.
+/// The name is declared here until the ABI page of the codegen is opened to
+/// this slice; its row is in `RUNTIME_ABI.md`.
+const R37_NOT_INDEXABLE: &str = "azro_err_not_indexable";
 
 impl<'ctx> Abi<'ctx> {
     /// A named struct of the ABI listings, with its body.
@@ -689,6 +699,15 @@ impl<'ctx> Abi<'ctx> {
             ),
             None,
         );
+        let not_indexable = module.add_function(
+            R37_NOT_INDEXABLE,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i8.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
         // R33 to R36: each takes the thread, two boxes and a byte to write.
         let compared = || {
             Self::fn_type(
@@ -761,6 +780,7 @@ impl<'ctx> Abi<'ctx> {
             dict_get,
             dict_set,
             dict_has,
+            not_indexable,
             list_has,
             is_same,
             value_eq,
@@ -2688,7 +2708,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// The index of a read or a store of a list, as an `i64`: an `int` as it
-    /// is; a box is checked through R16 first, which accepts `AZVK_INT`
+    /// is; a box branches on its kind byte: a `bool` is read as 0 or 1, any
+    /// other kind is checked through R16 first, which accepts `AZVK_INT`
     /// alone and records the code 8 with its text otherwise (the recorded
     /// `expected int, got float` of the corpus), then its payload is read as
     /// the index (3.3).
@@ -2708,6 +2729,41 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
         let boxed = self.boxed_operand(index, position)?;
         let slot = self.box_slot(boxed, "list.index.", position)?;
+        // An `int` is an index; a `bool` is one too, read as 1 or 0 as
+        // `as_int` of the retired interpreter reads it (AZ-0099, TYPES-19).
+        // The `bool` skips R16, which names the kinds it accepts: with
+        // `AZVK_INT` alone the refusal keeps the recorded text
+        // `expected int, got float`.
+        let out = self.entry_alloca(self.abi.i64, "list.index.")?;
+        let bool_block = self.block("list.index.bool");
+        let int_block = self.block("list.index.int");
+        let join = self.block("list.index.join");
+        self.builder
+            .build_conditional_branch(
+                self.kind_is(boxed, Kind::Bool, position)?,
+                bool_block,
+                int_block,
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(bool_block);
+        let payload = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let truth = self
+            .builder
+            .build_int_compare(IntPredicate::NE, payload, self.abi.i64.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        let one_or_zero = self
+            .builder
+            .build_int_z_extend(truth, self.abi.i64, "")
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder
+            .build_store(out, one_or_zero)
+            .map_err(|error| self.llvm(position, error))?;
+        self.jump(join, position)?;
+        self.builder.position_at_end(int_block);
         let kinds = self.abi.i32.const_int(u64::from(abi::KINDS_INT), false);
         let call = self
             .builder
@@ -2719,9 +2775,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?;
         let status = self.status(call, position)?;
         self.branch_on_error(status, position)?;
-        Ok(self
+        let payload = self
             .builder
             .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        self.builder
+            .build_store(out, payload)
+            .map_err(|error| self.llvm(position, error))?;
+        self.jump(join, position)?;
+        self.builder.position_at_end(join);
+        Ok(self
+            .builder
+            .build_load(self.abi.i64, out, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value())
     }
@@ -3401,6 +3467,324 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         self.branch_on_error(status, position)
     }
 
+    /// Whether the kind byte of `boxed` is `expected` (3.3).
+    fn kind_is(
+        &self,
+        boxed: StructValue<'ctx>,
+        expected: Kind,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        let build = |error: BuilderError| self.llvm(position, error);
+        let meta = self
+            .builder
+            .build_extract_value(boxed, 0, "")
+            .map_err(build)?
+            .into_int_value();
+        let kind = self
+            .builder
+            .build_and(meta, self.abi.i64.const_int(0xff, false), "")
+            .map_err(build)?;
+        self.builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                kind,
+                self.abi.i64.const_int(abi::kind_code(expected), false),
+                "",
+            )
+            .map_err(build)
+    }
+
+    /// The managed kind the IR states for the box `operand` (AZ-0099,
+    /// TYPES-19; `azro_ir::kinds::produced_kind`): `Some` when the
+    /// instruction that defines it in this function is `list.new` or
+    /// `dict.new`, `None` for every other box. Only the stated kind skips
+    /// the dispatch: an annotation of the source is no fact of the IR.
+    fn stated_kind(&self, operand: &ValueId) -> Option<Kind> {
+        self.ir
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .find(|instruction| instruction.result.as_ref() == Some(operand))
+            .and_then(|instruction| azro_ir::kinds::produced_kind(&instruction.op))
+    }
+
+    /// The key of a dict service as a box: a box as it is; an `int` the
+    /// lowering knows is boxed as `AZVK_INT` for the dict branch of a
+    /// dispatch on a `list.get` or a `list.set` whose object is a dict.
+    fn key_box(
+        &mut self,
+        key: &ValueId,
+        position: &str,
+    ) -> Result<StructValue<'ctx>, LoweringError> {
+        if self.ty(key)? != Type::Int {
+            return self.boxed_operand(key, position);
+        }
+        match self.value(key)? {
+            Val::Int(int) => self.box_value(Val::Int(int), position),
+            _ => Err(self.internal(
+                position,
+                format!("operand {key} is not an int where the verifier typed it int"),
+            )),
+        }
+    }
+
+    /// A fresh block of the function.
+    fn block(&mut self, prefix: &str) -> BasicBlock<'ctx> {
+        self.context
+            .append_basic_block(self.value, &self.fresh_name(prefix))
+    }
+
+    /// Whether the box is of a kind the interpreter indexes with an `int`:
+    /// a list, or a string in either of its boxes (`AZVK_STR_STATIC`, a
+    /// literal that crossed a boundary; `AZVK_STR`, a concatenation). The
+    /// list service then reads the index: it refuses a key of another kind
+    /// by name, as the interpreter's `as_int` does.
+    fn int_indexed(
+        &self,
+        boxed: StructValue<'ctx>,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        let build = |error: BuilderError| self.llvm(position, error);
+        let list_or_static = self
+            .builder
+            .build_or(
+                self.kind_is(boxed, Kind::List, position)?,
+                self.kind_is(boxed, Kind::StrStatic, position)?,
+                "",
+            )
+            .map_err(build)?;
+        self.builder
+            .build_or(
+                list_or_static,
+                self.kind_is(boxed, Kind::Str, position)?,
+                "",
+            )
+            .map_err(build)
+    }
+
+    /// The branch of a dispatch that refuses the subscript: R37 on the box
+    /// in a slot, `store` naming the text; the error edge follows.
+    fn refuse_subscript(
+        &mut self,
+        boxed: StructValue<'ctx>,
+        store: bool,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let slot = self.box_slot(boxed, "sub.a.", position)?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.not_indexable,
+                &[
+                    self.ctx().into(),
+                    slot.into(),
+                    self.abi.i8.const_int(u64::from(store), false).into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)
+    }
+
+    /// A read by a subscript whose object is a box of a kind the IR does not
+    /// state (AZ-0099, TYPES-19; the decision (333)): a dispatch on the kind
+    /// byte of the box, as `do_index` of the retired interpreter reads the
+    /// object. `AZVK_DICT` takes the dict service with the key as a box;
+    /// a list or a string takes the list service with the index read as an
+    /// `int` (R16 refuses another kind of key by name); a character of a
+    /// string is outside the subset, so the list service refuses the string
+    /// box by name; every other kind raises `<type> does not support
+    /// indexing` through R37. The result of each branch goes to one slot of
+    /// the entry block, read at the join; the handle of the result goes to
+    /// the slot of the instruction in the branch that defines it.
+    fn subscript_read(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        object: &ValueId,
+        key: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        match self.stated_kind(object) {
+            Some(Kind::Dict) => return self.dict_get(defined, object, key, name, position),
+            Some(Kind::List) => return self.list_get(defined, object, key, name, position),
+            Some(_) | None => {}
+        }
+        let boxed = self.boxed_operand(object, position)?;
+        let merge = self.entry_alloca(self.abi.value, "sub.out.")?;
+        let dict_block = self.block("sub.dict");
+        let other_block = self.block("sub.other");
+        let list_block = self.block("sub.list");
+        let none_block = self.block("sub.none");
+        let join = self.block("sub.join");
+        self.builder
+            .build_conditional_branch(
+                self.kind_is(boxed, Kind::Dict, position)?,
+                dict_block,
+                other_block,
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // The dict branch.
+        self.builder.position_at_end(dict_block);
+        let dict_key = self.key_box(key, position)?;
+        let read = self.dict_read(defined, boxed, dict_key, name, position)?;
+        self.store_box(merge, read, position)?;
+        self.jump(join, position)?;
+        // The other kinds: a list or a string takes the index as an `int`.
+        self.builder.position_at_end(other_block);
+        self.builder
+            .build_conditional_branch(self.int_indexed(boxed, position)?, list_block, none_block)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(list_block);
+        let read = self.list_get(defined, object, key, name, position)?;
+        self.store_box(merge, read, position)?;
+        self.jump(join, position)?;
+        // The kinds the language does not index.
+        self.builder.position_at_end(none_block);
+        self.builder
+            .build_store(merge, self.none_box())
+            .map_err(|error| self.llvm(position, error))?;
+        self.refuse_subscript(boxed, false, position)?;
+        self.jump(join, position)?;
+        self.builder.position_at_end(join);
+        Ok(Val::Box(
+            self.builder
+                .build_load(self.abi.value, merge, name)
+                .map_err(|error| self.llvm(position, error))?
+                .into_struct_value(),
+        ))
+    }
+
+    /// A store by a subscript whose object is a box of a kind the IR does not
+    /// state: the dispatch of [`Self::subscript_read`] on R31, R26 and R37,
+    /// with the text of the item assignment.
+    fn subscript_write(
+        &mut self,
+        object: &ValueId,
+        key: &ValueId,
+        value: &ValueId,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        match self.stated_kind(object) {
+            Some(Kind::Dict) => return self.dict_set(object, key, value, position),
+            Some(Kind::List) => return self.list_set(object, key, value, position),
+            Some(_) | None => {}
+        }
+        let boxed = self.boxed_operand(object, position)?;
+        let dict_block = self.block("sub.dict");
+        let other_block = self.block("sub.other");
+        let list_block = self.block("sub.list");
+        let none_block = self.block("sub.none");
+        let join = self.block("sub.join");
+        self.builder
+            .build_conditional_branch(
+                self.kind_is(boxed, Kind::Dict, position)?,
+                dict_block,
+                other_block,
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(dict_block);
+        let dict_key = self.key_box(key, position)?;
+        self.dict_write(boxed, dict_key, value, position)?;
+        self.jump(join, position)?;
+        self.builder.position_at_end(other_block);
+        self.builder
+            .build_conditional_branch(self.int_indexed(boxed, position)?, list_block, none_block)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(list_block);
+        self.list_set(object, key, value, position)?;
+        self.jump(join, position)?;
+        self.builder.position_at_end(none_block);
+        self.refuse_subscript(boxed, true, position)?;
+        self.jump(join, position)?;
+        self.builder.position_at_end(join);
+        Ok(())
+    }
+
+    fn jump(&mut self, to: BasicBlock<'ctx>, position: &str) -> Result<(), LoweringError> {
+        self.builder
+            .build_unconditional_branch(to)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
+    }
+
+    /// A box read by a branch of a dispatch, stored to the slot the join
+    /// reads.
+    fn store_box(
+        &mut self,
+        slot: PointerValue<'ctx>,
+        value: Val<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let Val::Box(boxed) = value else {
+            return Err(self.internal(position, "a subscript read did not give a box"));
+        };
+        self.builder
+            .build_store(slot, boxed)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
+    }
+
+    /// R30 on a dict box and a key box given as values, with the handle of
+    /// the result stored: the dict branch of a dispatch.
+    fn dict_read(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        dict: StructValue<'ctx>,
+        key: StructValue<'ctx>,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let slot = self.box_slot(dict, "dict.a.", position)?;
+        let key = self.box_slot(key, "dict.k.", position)?;
+        let out = self.entry_alloca(self.abi.value, "dict.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.dict_get,
+                &[self.ctx().into(), slot.into(), key.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self.carried_handle(boxed, position)?;
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// R31 on a dict box and a key box given as values: the dict branch of
+    /// a dispatch on a store.
+    fn dict_write(
+        &mut self,
+        dict: StructValue<'ctx>,
+        key: StructValue<'ctx>,
+        value: &ValueId,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let slot = self.box_slot(dict, "dict.a.", position)?;
+        let key = self.box_slot(key, "dict.k.", position)?;
+        let value = self.box_slot(self.boxed_operand(value, position)?, "dict.v.", position)?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.dict_set,
+                &[self.ctx().into(), slot.into(), key.into(), value.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)
+    }
+
     fn lower_instruction(
         &mut self,
         instruction: &'f Instruction,
@@ -3473,11 +3857,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let value = self.list_len(list, &name, position)?;
                 define(self, value);
             }
+            // The list and the dict forms: a stated kind takes its service
+            // alone; a box of a kind the IR does not state is dispatched on
+            // its kind byte (AZ-0099, TYPES-19).
             Op::ListGet { list, index } => {
-                let value = self.list_get(result, list, index, &name, position)?;
+                let value = self.subscript_read(result, list, index, &name, position)?;
                 define(self, value);
             }
-            Op::ListSet { list, index, value } => self.list_set(list, index, value, position)?,
+            Op::ListSet { list, index, value } => {
+                self.subscript_write(list, index, value, position)?;
+            }
             Op::ListAppend { list, value } => self.list_append(list, value, position)?,
             // The dict forms (AZ-0099, slice 4d): the calls of R28 to R32.
             Op::DictNew { keys, values } => {
@@ -3489,10 +3878,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 define(self, value);
             }
             Op::DictGet { dict, key } => {
-                let value = self.dict_get(result, dict, key, &name, position)?;
+                let value = self.subscript_read(result, dict, key, &name, position)?;
                 define(self, value);
             }
-            Op::DictSet { dict, key, value } => self.dict_set(dict, key, value, position)?,
+            Op::DictSet { dict, key, value } => {
+                self.subscript_write(dict, key, value, position)?;
+            }
             Op::DictHas { dict, key } => {
                 let value = self.dict_has(dict, key, &name, position)?;
                 define(self, value);
