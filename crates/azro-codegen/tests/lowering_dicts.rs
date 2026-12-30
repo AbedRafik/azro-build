@@ -221,6 +221,112 @@ fn the_lowered_text_of_the_boundary_cases_creates_no_list_and_dispatches_on_a_pa
     );
 }
 
+/// The lowered text of the three cases of a boundary of function: no list
+/// service and the dict services alone.
+#[test]
+fn the_lowered_text_of_the_boundary_cases_names_no_list_service() {
+    let _guard = lock();
+    for case in ["dict_argument", "dict_return", "dict_return_owned"] {
+        let text = lowered(case, case, line!());
+        for service in [
+            abi::R23_LIST_NEW,
+            abi::R25_LIST_GET,
+            abi::R26_LIST_SET,
+            abi::R27_LIST_APPEND,
+        ] {
+            assert_eq!(
+                count_text(&text, &format!("call i32 @{service}")),
+                0,
+                "{service} in {case}:\n{text}"
+            );
+        }
+        assert!(
+            count_text(&text, &format!("call i32 @{}", abi::R28_DICT_NEW)) >= 1,
+            "{case}:\n{text}"
+        );
+    }
+}
+
+fn native_source(case: &str, tag: &str, env: &[(&str, &str)]) -> std::process::Output {
+    let options = CompileOptions {
+        optimization: Optimization::Default,
+        out_dir: std::env::temp_dir().join(format!("azro-dicts-{tag}-{}", std::process::id())),
+        stem: tag.to_owned(),
+        target_triple: None,
+    };
+    let compiled = compile_source(&source::source_of(case), case, &options)
+        .unwrap_or_else(|error| panic!("{case}: does not compile: {error} ({error:?})"));
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let program = options.out_dir.join("program");
+    link_executable(&compiled.object_path, &runtime, &program)
+        .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
+    let output = run_program_with_env(&program, PROGRAM_LIMIT_SECONDS, env)
+        .unwrap_or_else(|error| panic!("{tag}: the program does not run: {error:?}"));
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    output
+}
+
+fn stdout_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).replace('\r', "")
+}
+
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).replace('\r', "")
+}
+
+/// The environments a program runs in: alone, and under the test hook of
+/// the heap, which collects before every allocation.
+const RUNS: [&[(&str, &str)]; 2] = [&[], &[("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]];
+
+/// The output the corpus records for each case that prints (`dicts.az`
+/// prints single-key dicts alone: the order of several keys is not compared).
+const RECORDED: [(&str, &str); 6] = [
+    (
+        "dicts",
+        "{'name': 'Ada'}\nAda\n1\nBob\n2\n36\ntrue\nfalse\n{}\n{1: 'one'}\none\n7\n",
+    ),
+    (
+        "dict_multi_key_lookups",
+        "3\n1\n2\n3\ntrue\nfalse\n6\n20\n3\n",
+    ),
+    ("syntax_dict_attribute_access", "3\n"),
+    ("dict_argument", "3\n3\n"),
+    ("dict_return", "2\n5\n6\n"),
+    ("dict_return_owned", "1\n9\n1\n"),
+];
+
+/// Every corpus case of the dict runs natively against its recording, alone
+/// and under the hook of the collector, which moves the dict and the values
+/// its entries name before every allocation; the absent key stops the
+/// program with the recorded error.
+#[test]
+fn the_dict_cases_run_natively_under_the_hook() {
+    let _guard = lock();
+    for case in CASES {
+        for env in RUNS {
+            let output = native_source(case, case, env);
+            let stderr = stderr_of(&output);
+            if case == "dict_missing_key" {
+                assert_eq!(stdout_of(&output), "", "{case}: {stderr}");
+                assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
+                assert_eq!(stderr, "error: key not found: `z`\n", "{case}");
+            } else {
+                assert_eq!(
+                    stdout_of(&output),
+                    RECORDED
+                        .iter()
+                        .find(|(name, _)| *name == case)
+                        .expect("recorded")
+                        .1,
+                    "{case}: {stderr}"
+                );
+                assert_eq!(output.status.code(), Some(0), "{case}: {stderr}");
+                assert!(stderr.is_empty(), "{case}: {stderr}");
+            }
+        }
+    }
+}
+
 /// What a block that returns does: `Value` returns a box the function
 /// computed, `Error` the all-zero box of an error return (4.1), `Nothing`
 /// no value at all.
