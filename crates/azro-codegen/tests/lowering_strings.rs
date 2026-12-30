@@ -1,7 +1,9 @@
 //! The lowering of the concatenation of two strings with LLVM 23.1
 //! (`llvm23-1`; AZ-0099, slice 3): the IR names R18 `azro_str_concat` and
 //! R19 `azro_rt_release_handle`, every exit of a function releases the handles
-//! it registered, a managed string does not cross a function boundary, any
+//! it registered, a built string crosses a function boundary as the rule of
+//! the handle says (AZ-0140: the callee releases nothing for an argument, a
+//! returned box takes the release of its handle over to the caller), any
 //! other `dyn.binop` stays refused, and the compiled programs run against the
 //! runtime static library: the result prints, concatenates again, survives
 //! the collections the test hook of the heap forces, and is released on the
@@ -258,50 +260,269 @@ fn an_early_return_and_the_error_edge_release_the_handle() {
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
-/// A managed string is released on the exit of its function, so it cannot be
-/// an argument or a returned value: refused, with the rule that refuses it.
-#[test]
-fn a_managed_string_does_not_cross_a_function_boundary() {
-    let _guard = lock();
-    let options = options("concat_boundary", Optimization::None);
+/// What a block that returns does: `Value` returns a box the function
+/// computed, `Error` the all-zero box of an error return (4.1), `Nothing`
+/// no value at all.
+#[derive(Debug, PartialEq)]
+enum Exit {
+    Value,
+    Error,
+    Nothing,
+}
 
+/// Every block of `text` that returns, with the number of handles it
+/// releases before it, what it returns and its label.
+fn exits_of(text: &str) -> Vec<(usize, Exit, String)> {
+    blocks(text)
+        .into_iter()
+        .filter_map(|(label, lines)| {
+            let ret = lines.iter().find(|line| line.starts_with("ret"))?;
+            let exit = if ret.contains("zeroinitializer") {
+                Exit::Error
+            } else if ret.trim() == "ret void" {
+                Exit::Nothing
+            } else {
+                Exit::Value
+            };
+            Some((
+                count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
+                exit,
+                label,
+            ))
+        })
+        .collect()
+}
+
+/// A hand-built module compiled to its text before the pipeline.
+fn lowered_ir(ir: &Module, tag: &str) -> String {
+    let options = options(tag, Optimization::None);
+    let compiled = compile_slice(ir, &options)
+        .unwrap_or_else(|error| panic!("{tag}: does not lower: {error} ({error:?})"));
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    compiled.ir_before
+}
+
+/// A built string crosses a function boundary as the rule of the handle says
+/// (AZ-0140, the contract): an argument keeps the handle of its caller, which
+/// releases it on each of its exits, and the callee releases nothing for it;
+/// a returned box takes the release of its handle over to the caller: the
+/// callee does not release, at the `ret` that returns it, the handle of the
+/// box it returns and releases the others, its error returns release
+/// everything (A10), and the caller holds one slot for the call and releases
+/// it on its exit. Before the slice the lowering refused both.
+#[test]
+fn a_built_string_crosses_a_function_boundary_as_the_rule_of_the_handle_says() {
+    let _guard = lock();
+    // The argument: the callee holds no slot and releases nothing; the
+    // caller releases its own handle on its exit.
     let mut g = FnBuilder::new("g", &[("x", Type::Dynamic)], Type::None);
     g.ret(None);
     let mut f = FnBuilder::new("module", &[], Type::None);
     let a = f.cstr("a");
     let s = f.str_concat(&a, &a);
+    f.print(&s);
     f.call("g", &[&s], Type::None);
     f.ret(None);
-    let CodegenError::Lowering(LoweringError::Unsupported { reason, .. }) = compile_slice(
+    let text = lowered_ir(
         &module("concat_argument", vec![f.finish(), g.finish()]),
-        &options,
-    )
-    .expect_err("a managed string is not an argument") else {
-        panic!("the lowering must refuse a managed string as an argument");
-    };
+        "concat_argument",
+    );
+    let callee = function_text(&text, "g");
     assert!(
-        reason.contains("does not cross a function boundary"),
-        "{reason}"
+        !callee.contains("alloca i64, ptr %concat.handle."),
+        "the callee opens no slot for its argument:\n{callee}"
+    );
+    for (releases, _, label) in exits_of(callee) {
+        assert_eq!(
+            releases, 0,
+            "{label}: the callee releases nothing:\n{callee}"
+        );
+    }
+    let caller = function_text(&text, "main");
+    let exits = exits_of(caller);
+    assert!(
+        !exits.is_empty() && exits.iter().all(|(releases, _, _)| *releases == 1),
+        "every exit of the caller releases the handle it owns once:\n{caller}"
     );
 
+    // The returned value: the callee keeps the handle of the returned box
+    // and releases the other; the caller holds one slot for the call.
     let mut g = FnBuilder::new("g", &[], Type::Dynamic);
     let a = g.cstr("a");
-    let s = g.str_concat(&a, &a);
-    g.ret(Some(&s));
+    let returned = g.str_concat(&a, &a);
+    let other = g.str_concat(&a, &a);
+    g.print(&other);
+    g.ret(Some(&returned));
     let mut f = FnBuilder::new("module", &[], Type::None);
+    let back = f.call("g", &[], Type::Dynamic);
+    f.print(&back);
     f.ret(None);
-    let error = compile_slice(
+    let text = lowered_ir(
         &module("concat_returned", vec![f.finish(), g.finish()]),
+        "concat_returned",
+    );
+    let callee = function_text(&text, "g");
+    assert_eq!(
+        count_text(callee, &format!("call i32 @{}", abi::R18_STR_CONCAT)),
+        2,
+        "two concatenations in the callee:\n{callee}"
+    );
+    let mut everything = false;
+    let mut kept = false;
+    for (releases, exit, label) in exits_of(callee) {
+        match exit {
+            Exit::Value => {
+                assert_eq!(
+                    releases, 1,
+                    "the returned handle stays, the other is released:\n{callee}"
+                );
+                kept = true;
+            }
+            Exit::Error => {
+                // The error edge releases everything (A10); the exit of the
+                // call-depth bracket at the entry releases nothing.
+                assert!(
+                    releases == 0 || releases == 2,
+                    "{label}: {releases}\n{callee}"
+                );
+                everything |= releases == 2;
+            }
+            Exit::Nothing => panic!("the callee returns a box:\n{callee}"),
+        }
+    }
+    assert!(
+        kept && everything,
+        "a value exit and an error exit:\n{callee}"
+    );
+    let caller = function_text(&text, "main");
+    // The builder may give the name of the slot a suffix.
+    let call_slots = caller
+        .lines()
+        .filter(|line| line.contains("= alloca i64") && line.contains("%call.handle."))
+        .count();
+    assert_eq!(
+        call_slots, 1,
+        "one slot for the handle the call brings back:\n{caller}"
+    );
+    // The module body holds no call bracket: its exits are its `ret` and
+    // the error edge of the call and of the print, each releasing the slot.
+    let exits = exits_of(caller);
+    assert!(
+        !exits.is_empty()
+            && exits
+                .iter()
+                .all(|(releases, exit, _)| *releases == 1 && *exit == Exit::Nothing),
+        "every exit of the caller releases the handle of the returned box once:\n{caller}"
+    );
+}
+
+/// The environments a program runs in: alone, and under the test hook of
+/// the heap, which collects before every allocation: a handle released too
+/// early loses its object there, and a handle released twice is the error 7
+/// of R19 on the error stream.
+const RUNS: [&[(&str, &str)]; 2] = [&[], &[("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]];
+
+/// The programs of the contract, from source (AZ-0140): a built string
+/// passed to a callee that concatenates its `str` parameter; a built string
+/// a callee returns, printed, concatenated again, compared and bound by its
+/// caller; both, through a function that receives one, passes it on and
+/// returns it. A `str` parameter compares through R22, since its box may be
+/// a built string, where the result of a function that returns a literal
+/// still compares inline (3.4).
+#[test]
+fn a_built_string_crosses_a_function_boundary_and_runs_natively() {
+    let _guard = lock();
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    for (tag, source, expected) in [
+        (
+            "concat_passed",
+            "fn f(x: str):\n    ? x + \"!\"\nfn h():\n    s = \"a\" + \"b\"\n    f(s)\n    ? s\n    return 1\n? h()\n",
+            "ab!\nab\n1\n",
+        ),
+        (
+            "concat_returned",
+            "fn g():\n    return \"a\" + \"b\"\n? g()\n? g() + \"!\"\n? g() == \"ab\"\nt = g()\n? t\n",
+            "ab\nab!\ntrue\nab\n",
+        ),
+        (
+            "concat_both",
+            "fn g():\n    return \"a\" + \"b\"\nfn f(x: str):\n    ? x + \"!\"\n    return 0\n\
+             fn k():\n    t = g()\n    f(t)\n    ? t\n    return t\n? k()\n? k() == \"ab\"\n",
+            "ab!\nab\nab\nab!\nab\ntrue\n",
+        ),
+        (
+            "concat_str_parameter_compares",
+            "fn f(x: str):\n    return x == \"ab\"\n? f(\"a\" + \"b\")\n? f(\"x\")\n",
+            "true\nfalse\n",
+        ),
+    ] {
+        for env in RUNS {
+            let options = source::options(tag);
+            let compiled = compile_source(source, tag, &options)
+                .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
+            let program = options.out_dir.join("program");
+            link_executable(&compiled.object_path, &runtime, &program)
+                .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
+            let output = run_program_with_env(&program, PROGRAM_LIMIT_SECONDS, env)
+                .unwrap_or_else(|error| panic!("{tag}: the program does not run: {error}"));
+            assert_eq!(
+                stdout_of(&output),
+                expected,
+                "{tag} under {env:?}, stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{tag} under {env:?}: a handle released twice is the error 7 of R19: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.stderr.is_empty(),
+                "{tag} under {env:?}: the error stream of a program that ends"
+            );
+            let _ = std::fs::remove_dir_all(&options.out_dir);
+        }
+    }
+
+    // A `str` parameter may be a built string: its comparison goes through
+    // R22 and reads no byte inline; a `str` a function returns from a
+    // literal is static and compares inline, with `memcmp` and no service.
+    let options = source::options("concat_str_parameter_text");
+    let compiled = compile_source(
+        "fn f(x: str):\n    return x == \"ab\"\n? f(\"x\")\n",
+        "concat_str_parameter_text",
         &options,
     )
-    .expect_err("a managed string is not returned");
-    let CodegenError::Lowering(LoweringError::Unsupported { reason, .. }) = error else {
-        panic!("the lowering must refuse a managed string as a returned value: {error:?}");
-    };
-    assert!(
-        reason.contains("does not cross a function boundary"),
-        "{reason}"
+    .expect("the source compiles");
+    let callee = function_text(&compiled.ir_before, "f");
+    assert_eq!(
+        count_text(callee, &format!("call i64 @{}", abi::R22_STR_CMP)),
+        1,
+        "the parameter compares through R22:\n{callee}"
     );
+    assert!(
+        !callee.contains("@memcmp"),
+        "no byte is read inline:\n{callee}"
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    let options = source::options("concat_static_result_text");
+    let compiled = compile_source(
+        "fn pick(n):\n    if n:\n        return \"zed\"\n    return \"abc\"\n? pick(0) == \"abc\"\n",
+        "concat_static_result_text",
+        &options,
+    )
+    .expect("the source compiles");
+    let text = &compiled.ir_before;
+    assert!(
+        text.contains("call i32 @memcmp"),
+        "two static strings compare inline:\n{text}"
+    );
+    assert!(
+        !text.contains(&format!("call i64 @{}", abi::R22_STR_CMP)),
+        "no service for two static strings:\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
 /// A `dyn.binop Add` on an operand that is not a string box is the dynamic
@@ -324,6 +545,38 @@ fn a_dynamic_addition_that_is_not_a_concatenation_stays_refused() {
         panic!("the lowering must refuse the dynamic addition: {error:?}");
     };
     assert!(reason.contains("dynamic operations"), "{reason}");
+    // The addition of the result of a call that returns no string box on
+    // every edge and a literal (AZ-0140): refused by the rule of the strings,
+    // naming the operand the analysis does not prove.
+    let mut g = FnBuilder::new("g", &[], Type::Dynamic);
+    let one = g.cint(1);
+    let boxed_one = g.boxed(&one, Type::Dynamic);
+    g.ret(Some(&boxed_one));
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let a = f.cstr("a");
+    let boxed_a = f.boxed(&a, Type::Dynamic);
+    let back = f.call("g", &[], Type::Dynamic);
+    let c = f.str_add(&back, &boxed_a);
+    f.print(&c);
+    f.ret(None);
+    let error = compile_slice(
+        &module("concat_call_result", vec![f.finish(), g.finish()]),
+        &options,
+    )
+    .expect_err("the addition of a box of an integer is refused");
+    let CodegenError::Lowering(LoweringError::Unsupported {
+        reason,
+        instruction,
+        position: _,
+    }) = error
+    else {
+        panic!("the lowering must refuse the addition: {error:?}");
+    };
+    assert!(
+        reason.contains("string boxes on every edge")
+            && instruction.contains(&format!("{back} is not proved")),
+        "{instruction}: {reason}"
+    );
 
     // Any other operator on two string boxes is refused the same way.
     let mut f = FnBuilder::new("module", &[], Type::None);
