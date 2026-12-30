@@ -3806,8 +3806,11 @@ impl<'a> Builder<'a> {
             let list = self.expr(&args[0], script)?;
             // A list the translation knows, or a box of another kind than a
             // string (a list a callee returned): R24 refuses it at run time
-            // if it is no list (AZ-0099, slice 4c).
+            // if it is no list (AZ-0099, slice 4c). Inside a `mem explicit`
+            // function the service stays out of the call path: refused by
+            // name like the other list forms (AZ-0099, VERIFY-48 C4).
             if self.lists.contains(&list) || (self.is_box(&list) && !self.is_string(&list)) {
+                self.list_domain("`len` of a list", expr.span)?;
                 return Ok(self.compute_typed("t", Op::ListLen { list }, Type::Int, expr.span));
             }
         }

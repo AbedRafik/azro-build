@@ -69,10 +69,14 @@ pub const ACCEPTED_L1: &[&str] = &[
     "list_return",
     "list_return_chain",
     "list_return_owned",
+    "list_return_received",
+    "list_return_branch",
+    "list_return_element",
     "list_return_loop",
     "list_return_error",
     "list_index_out_of_range",
     "list_index_type_error",
+    "list_element_type_error",
     "syntax_multiline_brackets",
 ];
 

@@ -1,0 +1,13 @@
+# Freezes a list a function received and got back from a callee without keeping it: the function does not own the list, so it releases no handle, and its owner reads the list after the return.
+fn echo(xs: list) -> list
+    return xs
+
+fn sink(xs: list) -> int
+    echo(xs)
+    return 0
+
+xs = [1, 2]
+sink(xs)
+ys = [3]
+? xs
+? ys
