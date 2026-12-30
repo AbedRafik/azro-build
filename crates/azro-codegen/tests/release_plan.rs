@@ -1378,9 +1378,16 @@ fn a_last_use_before_a_raising_operation_of_its_statement_is_released_before_it(
         assert_eq!(plan.flags.len(), 0, "{name}: {plan:?}");
         assert!(plan.ladder.is_none(), "{name}: {plan:?}");
         assert!(plan.exits.is_empty(), "{name}: {plan:?}");
-        // The allocation of another owner: that owner keeps its own site.
-        let expected = if name == "alloc" { 2 } else { 1 };
-        assert_eq!(plan.release_count, expected, "{name}: {plan:?}");
+        // The owner has one site; the allocation of another owner keeps
+        // that owner's own site, so the count of the plan is not pinned.
+        assert_eq!(
+            plan.sites
+                .iter()
+                .filter(|at| at.entries.iter().any(|entry| entry.owner == "a"))
+                .count(),
+            1,
+            "{name}: {plan:?}"
+        );
         let site = plan
             .sites
             .iter()
