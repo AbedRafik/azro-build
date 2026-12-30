@@ -5373,7 +5373,7 @@ impl<'a> Builder<'a> {
             // A lifted lambda declares no parameter of a dict domain and
             // reads the imports of its file (AZ-0121).
             &HashMap::new(),
-            &self.imports,
+            self.imports,
         )
         .map_err(|refusal| match refusal {
             Refusal::Outside(outside) => outside,
