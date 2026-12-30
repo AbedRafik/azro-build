@@ -1,0 +1,16 @@
+# Freezes a list returned on one exit and replaced on another: a function that received a list returns it under a flag, and on the other path discards the list its callee returned and returns one it built; the owner reads its list after both calls.
+fn echo(xs: list) -> list
+    return xs
+
+fn either(xs: list, flag: int) -> list
+    if flag
+        return echo(xs)
+    echo(xs)
+    return [7]
+
+xs = [1, 2]
+a = either(xs, 1)
+b = either(xs, 0)
+? a
+? b
+? xs

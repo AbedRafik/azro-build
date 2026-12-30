@@ -2662,10 +2662,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// D-C10: the caller stores the handle the returned box carries in the
-    /// slot of the call, unless a slot of the caller already holds it: such a
-    /// handle is a list the caller owns, one it passed and got back, directly
-    /// or through another callee, and its release stays the caller's. The
-    /// comparison is emitted inline, once per slot of the caller.
+    /// slot of the call, unless the caller already holds that handle: in a
+    /// slot of its frame, or in a parameter of type `dynamic` it received
+    /// (a parameter annotated `list` is in no slot: its box is bound as a
+    /// parameter, and its release stays with its owner). Such a handle is a
+    /// list the caller owns or received and got back, directly or through
+    /// another callee. The comparison is emitted inline, once per slot of
+    /// the caller and once per parameter that may carry a handle.
     fn take_returned_handle(
         &mut self,
         defined: &'f ValueId,
@@ -2675,15 +2678,34 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let build = |error: BuilderError| self.llvm(position, error);
         let mut handle = self.carried_handle(boxed, position)?;
         let own = self.handle_slot(Some(defined), position)?;
+        let mut held: Vec<IntValue<'ctx>> = Vec::new();
         for slot in &self.handle_slots {
             if *slot == own {
                 continue;
             }
-            let held = self
-                .builder
-                .build_load(self.abi.i64, *slot, "")
-                .map_err(build)?
-                .into_int_value();
+            held.push(
+                self.builder
+                    .build_load(self.abi.i64, *slot, "")
+                    .map_err(build)?
+                    .into_int_value(),
+            );
+        }
+        // The lists the function received (AZ-0099): the handle each box
+        // parameter carries, `NO_HANDLE` for a box of another kind.
+        let received: Vec<StructValue<'ctx>> = self
+            .ir
+            .params
+            .iter()
+            .filter(|param| matches!(param.ty, Type::Dynamic | Type::Union(_)))
+            .filter_map(|param| match self.values.get(param.name.as_str()) {
+                Some(Val::Box(value)) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        for value in received {
+            held.push(self.carried_handle(value, position)?);
+        }
+        for held in held {
             let same = self
                 .builder
                 .build_int_compare(IntPredicate::EQ, handle, held, "")

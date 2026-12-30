@@ -631,6 +631,8 @@ fn the_cases_of_the_loop_over_a_list_and_of_the_boundary_translate_and_verify() 
         "list_return",
         "list_return_chain",
         "list_return_owned",
+        "list_return_received",
+        "list_return_branch",
         "list_return_loop",
         "list_return_error",
     ] {

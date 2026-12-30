@@ -315,7 +315,7 @@ case!(
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 37);
-    assert_eq!(source::ACCEPTED_L1.len(), 21);
+    assert_eq!(source::ACCEPTED_L1.len(), 23);
 }
 
 macro_rules! refused {
