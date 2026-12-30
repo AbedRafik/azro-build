@@ -928,12 +928,12 @@ fn a_last_use_before_a_raising_operation_of_another_block_is_released_before_the
     // the comparison of the header and right before the branch of the
     // conditional expression that leads to the division. LLVM prints the
     // blocks in the order it created them, so the text is read per block.
-    let lines: Vec<&str> = text.lines().collect();
-    let release = lines
+    let text_lines: Vec<&str> = text.lines().collect();
+    let release = text_lines
         .iter()
         .position(|line| line.contains(R21_CALL))
         .expect("the release");
-    let header = lines
+    let header = text_lines
         .iter()
         .position(|line| line.contains("icmp sgt i64"))
         .expect("the comparison of the header");
@@ -942,7 +942,7 @@ fn a_last_use_before_a_raising_operation_of_another_block_is_released_before_the
         "the release follows the read and the header:\n{text}"
     );
     assert!(
-        lines[release + 1].trim_start().starts_with("br i1"),
+        text_lines[release + 1].trim_start().starts_with("br i1"),
         "the release precedes the branch of the conditional expression:\n{text}"
     );
     assert!(
