@@ -63,6 +63,23 @@ fn a_call_returning_a_list_inside_a_mem_explicit_function_is_refused_with_e_mem_
     );
 }
 
+/// The wording of the refusal of F3 for a `-> dict` callee (AZ-0099, slice
+/// 4d; the condition 2 of the review VERIFY-56): the call is named as
+/// returning a dict and the rule names a dict as the managed object.
+#[test]
+fn the_refusal_of_a_call_returning_a_dict_names_a_dict_as_the_managed_object() {
+    refused(
+        "fn build() -> dict:\n    return {\"a\": 1}\n\nfn f() mem explicit -> int:\n    \
+         let d = build()\n    return 0\n",
+        "f",
+        &[
+            MEM_MANAGED,
+            "a call of `build` returning a dict",
+            "a dict is a managed object",
+        ],
+    );
+}
+
 /// The refusal is that of the explicit domain alone.
 #[test]
 fn the_same_call_inside_an_ordinary_function_translates() {

@@ -1,1 +1,1 @@
-error type error: expected dict, got list
+error type error: expected int, got str
