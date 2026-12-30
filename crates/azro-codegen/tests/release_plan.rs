@@ -397,6 +397,7 @@ fn site_analysis(mode: ReleaseMode) -> Analysis {
             position: Position::new(2, 10),
             mode,
             before_raise: None,
+            at_terminator: false,
         });
     analysis
 }
@@ -442,6 +443,114 @@ fn a_site_whose_point_the_ir_does_not_hold_is_an_error_of_the_compiler() {
     let plan = release_plan::plan(&function, &terminator).expect("the terminator entry");
     assert_eq!(plan.sites.len(), 1);
     assert_eq!(plan.sites[0].point, point("entry", 0));
+}
+
+/// A8 (C1 of the review VERIFY-64): a site the analysis places at the end of
+/// the block of its last use is refused by name when the Typed IR does not
+/// confirm that block: no instruction reads or allocates a value of the owner
+/// at or before the position, a later instruction of the block uses one, or
+/// the block ends the function. Nothing is lowered from a disagreement.
+#[test]
+fn a_site_at_the_end_of_its_block_that_the_ir_does_not_confirm_is_refused_by_name() {
+    let at_terminator = |position: Position| {
+        let mut analysis = site_analysis(ReleaseMode::Always);
+        analysis.last_use_releases[0].position = position;
+        analysis.last_use_releases[0].at_terminator = true;
+        analysis
+    };
+    let read = |pointer: &str, line: u32, column: u32| azro_ir::Instruction {
+        result: Some(ValueId::from("t")),
+        ty: Some(azro_ir::Type::Int),
+        op: azro_ir::Op::MemBlockRead {
+            pointer: ValueId::from(pointer),
+        },
+        loc: azro_ir::SourceLoc::new(line, column),
+    };
+    let value = "o.1";
+    let mut owner = owner("o");
+    owner.values = vec![ValueId::from(value)];
+    let function =
+        |instrs: Vec<azro_ir::Instruction>, term: azro_ir::Terminator| azro_ir::Function {
+            name: azro_ir::FnName::from("f"),
+            params: Vec::new(),
+            result: azro_ir::Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks: vec![azro_ir::Block {
+                label: Label::from("entry"),
+                params: Vec::new(),
+                instrs,
+                term,
+            }],
+        };
+    let ret = azro_ir::Terminator::Ret {
+        value: None,
+        loc: azro_ir::SourceLoc::new(3, 1),
+    };
+    let refuses = |function: &azro_ir::Function, cause: &'static str, what: &str| {
+        let explicit = publication(
+            "f",
+            at_terminator(Position::new(2, 20)),
+            vec![statement(point("entry", 0))],
+            vec![owner.clone()],
+        );
+        let error = release_plan::plan(function, &explicit).expect_err(what);
+        assert!(
+            matches!(
+                &error,
+                release_plan::PlanError::NoBlockEnd {
+                    cause: found,
+                    owner,
+                    position,
+                    ..
+                } if *found == cause && owner == "o" && position == "2:20"
+            ),
+            "{what}: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("released at the end of the block of its last use"),
+            "{error}"
+        );
+    };
+    // No instruction reads or allocates a value of the owner at or before
+    // the position: the read lies after it.
+    refuses(
+        &function(vec![read(value, 2, 25)], ret.clone()),
+        "the Typed IR holds no read, borrow or allocation of the owner there",
+        "a read after the site",
+    );
+    // A later instruction of the block reads the owner: it is not dead.
+    refuses(
+        &function(vec![read(value, 2, 12), read(value, 2, 25)], ret.clone()),
+        "a later instruction of that block reads or defines a value of the owner",
+        "a second read",
+    );
+    // The block ends the function: no statement that may fail follows it.
+    refuses(
+        &function(vec![read(value, 2, 12)], ret),
+        "that block ends the function instead of reaching the statement that may fail",
+        "a block that returns",
+    );
+    // The block continues after one read: the site is the entry of its
+    // terminator.
+    let continued = function(
+        vec![read(value, 2, 12)],
+        azro_ir::Terminator::Jump {
+            target: Label::from("next"),
+            args: Vec::new(),
+            loc: azro_ir::SourceLoc::new(2, 30),
+        },
+    );
+    let explicit = publication(
+        "f",
+        at_terminator(Position::new(2, 20)),
+        vec![statement(point("entry", 0))],
+        vec![owner],
+    );
+    let plan = release_plan::plan(&continued, &explicit).expect("the site is confirmed");
+    assert_eq!(plan.sites[0].point, point("entry", 1));
 }
 
 /// An analysis with one cleanup of the owner `p` on a `Return` exit.
@@ -792,6 +901,7 @@ fn an_owner_released_before_the_call_is_not_in_the_ladder() {
                 point: azro_ownership::Point::new(azro_ownership::BlockId(0), 5),
                 position: statement_at(explicit, 6),
                 before_raise: None,
+                at_terminator: false,
                 mode: ReleaseMode::Always,
             }],
         )
@@ -1442,4 +1552,397 @@ fn a_last_use_before_a_raising_operation_of_its_statement_is_released_before_it(
             "{name}: the release does not follow the read of the owner"
         );
     }
+}
+
+/// A8 (AZ-0145; C1 of the review VERIFY-64): a last use of the owner that
+/// precedes, in another block of the ownership body, an operation that may
+/// fail: a conditional expression or a short-circuit operand of the statement
+/// of the last use, with a division in an arm. The site is the entry of the
+/// terminator of the IR block of the last read, before its `br`. Before, the
+/// site of the whole statement stood after the join, and the error edge of
+/// the division leaked the block (`? hold(1)`: one allocation, no release).
+#[test]
+fn a_last_use_before_a_raising_operation_of_another_block_is_released_before_the_branch() {
+    let head = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    ";
+    for (name, lines, block, instructions) in [
+        (
+            "conditional",
+            "return *a + (4 // (c - 1) if c > 0 else 1)\n\n",
+            "entry",
+            5,
+        ),
+        (
+            "short_circuit",
+            "return *a + (1 if (c == 0 and 4 // c > 1) else 0)\n\n",
+            "entry",
+            5,
+        ),
+        (
+            "parenthesised",
+            "return *(a) + (4 // (c - 1) if c > 0 else 1)\n\n",
+            "entry",
+            5,
+        ),
+        (
+            "through_a_reference",
+            "let r = &a\n    return *r + (4 // (c - 1) if c > 0 else 1)\n\n",
+            "entry",
+            6,
+        ),
+        (
+            "borrow_alone",
+            "let r = &a\n    return 1 + (4 // c if c > 0 else 1)\n\n",
+            "entry",
+            6,
+        ),
+    ] {
+        let source = format!("{head}{lines}? hold(1)\n");
+        let plan = plan_of(&source, name, "hold");
+        assert_eq!(plan.sites.len(), 1, "{name}: {plan:?}");
+        assert_eq!(
+            at(&plan.sites, &point(block, instructions)),
+            vec![entry("a", ReleaseMode::Always)],
+            "{name}"
+        );
+        assert!(plan.flags.is_empty(), "{name}: {plan:?}");
+        assert!(plan.ladder.is_none(), "{name}: {plan:?}");
+        assert!(plan.exits.is_empty(), "{name}: {plan:?}");
+        assert_eq!(plan.release_count, 1, "{name}: {plan:?}");
+        // The site is the entry of the terminator of the block of the last
+        // read, and that terminator is the branch of the conditional.
+        let function = translated(&source, name)
+            .module
+            .functions
+            .into_iter()
+            .find(|f| f.name.as_str() == "hold")
+            .expect("`hold`");
+        let ir_block = function
+            .blocks
+            .iter()
+            .find(|candidate| candidate.label.as_str() == block)
+            .expect("the block of the site");
+        assert_eq!(instructions, ir_block.instrs.len(), "{name}");
+        assert!(
+            matches!(ir_block.term, azro_ir::Terminator::Br { .. }),
+            "{name}: {:?}",
+            ir_block.term
+        );
+        assert!(
+            ir_block.instrs.iter().any(|instruction| {
+                matches!(
+                    instruction.op,
+                    azro_ir::Op::MemBlockRead { .. } | azro_ir::Op::MemBlockBorrow { .. }
+                )
+            }),
+            "{name}: the block holds the last use of the owner"
+        );
+    }
+    // Both arms read the owner and the join divides: one site at the end of
+    // each arm, before its jump; before, the two resolved to one release
+    // after the division.
+    let plan = plan_of(
+        "fn hold(c: int, d: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+         return (*a if c else *a) + 4 // d\n\n? hold(1, 1)\n",
+        "two_arms",
+        "hold",
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b1", 1)),
+        vec![entry("a", ReleaseMode::Always)]
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b2", 1)),
+        vec![entry("a", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.sites.len(), 2);
+    assert!(plan.flags.is_empty() && plan.ladder.is_none(), "{plan:?}");
+    assert_eq!(plan.release_count, 2);
+    // The twin without an operation that may fail keeps its site after the
+    // join, before the `ret`.
+    let plan = plan_of(
+        "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+         return *a + (1 if c > 0 else 2)\n\n? hold(1)\n",
+        "no_raise",
+        "hold",
+    );
+    assert_eq!(
+        at(&plan.sites, &point("b3", 1)),
+        vec![entry("a", ReleaseMode::Always)]
+    );
+    assert_eq!(plan.sites.len(), 1);
+    assert_eq!(plan.release_count, 1);
+}
+
+/// AZ-0145 (BACKEND-75; F1 of the findings of BACKEND-73): a last use of an
+/// owner inside the statement that allocates a new value of it,
+/// `a = alloc int(*a)`. The site of the old block is released before the
+/// instruction of that allocation and after the read of the old block; the
+/// new block keeps its own site after its last read. Before, the site of the
+/// old block stood at the `after` of the statement, after the allocation: the
+/// new block was released before its read and released twice, and the first
+/// block was never released. A call that precedes the read keeps the old
+/// block until it returns: the ladder releases it under the drop flag the
+/// release of the site then clears.
+#[test]
+fn a_last_use_inside_the_statement_that_allocates_into_its_owner_is_released_before_the_allocation()
+{
+    let head = "fn boom(x: int) -> int:\n    return x\n\nfn hold(c: int) mem explicit -> int:\n    \
+                own a = alloc int(1)\n    ";
+    // The reassignment of `a`, and whether its statement reads `a` after a
+    // call that may fail (`boom(*a)` reads `a` before its call).
+    for (name, tail, after_a_call) in [
+        ("read", "a = alloc int(*a)\n    return *a\n\n", false),
+        ("sum", "a = alloc int(*a + 1)\n    return *a\n\n", false),
+        (
+            "read_then_other",
+            "a = alloc int(*a + c)\n    return *a\n\n",
+            false,
+        ),
+        (
+            "other_then_read",
+            "a = alloc int(c + *a)\n    return *a\n\n",
+            false,
+        ),
+        ("call", "a = alloc int(boom(*a))\n    return *a\n\n", false),
+        (
+            "call_then_read",
+            "a = alloc int(boom(1) + *a)\n    return *a\n\n",
+            true,
+        ),
+    ] {
+        let source = format!("{head}{tail}? hold(2)\n");
+        let tag = format!("inside_definition_{name}");
+        let plan = plan_of(&source, &tag, "hold");
+        let sites_of_a: Vec<&release_plan::ReleasesAt> = plan
+            .sites
+            .iter()
+            .filter(|at| at.entries.iter().any(|entry| entry.owner == "a"))
+            .collect();
+        assert_eq!(sites_of_a.len(), 2, "{name}: {plan:?}");
+        let (old, new) = (sites_of_a[0], sites_of_a[1]);
+        let expected = |clears: Vec<usize>| release_plan::ReleaseEntry {
+            clears,
+            ..entry("a", ReleaseMode::Always)
+        };
+        let clears = if after_a_call { vec![0] } else { Vec::new() };
+        assert_eq!(old.entries, vec![expected(clears.clone())], "{name}");
+        assert_eq!(new.entries, vec![expected(clears)], "{name}");
+        assert_eq!(
+            plan.flags.len(),
+            usize::from(after_a_call),
+            "{name}: {plan:?}"
+        );
+        assert_eq!(plan.ladder.is_some(), after_a_call, "{name}: {plan:?}");
+        assert!(
+            plan.assignments.is_empty(),
+            "{name}: the statement publishes no second release: {plan:?}"
+        );
+        assert!(plan.exits.is_empty(), "{name}: {plan:?}");
+        assert_eq!(
+            plan.release_count,
+            2 + usize::from(after_a_call),
+            "{name}: {plan:?}"
+        );
+        let function = translated(&source, &tag)
+            .module
+            .functions
+            .into_iter()
+            .find(|f| f.name.as_str() == "hold")
+            .expect("`hold`");
+        let [first, last] = [
+            &plan.owners[0].values[0],
+            plan.owners[0].values.last().expect("two values of `a`"),
+        ];
+        let block = function
+            .blocks
+            .iter()
+            .find(|block| block.label.as_str() == old.point.block)
+            .expect("the block of the site of the old block");
+        let is_alloc_of = |instruction: &azro_ir::Instruction, value: &ValueId| {
+            matches!(instruction.op, azro_ir::Op::MemBlockAlloc { .. })
+                && instruction.result.as_ref() == Some(value)
+        };
+        let reads = |instruction: &azro_ir::Instruction, value: &ValueId| matches!(&instruction.op, azro_ir::Op::MemBlockRead { pointer } if pointer == value);
+        let at = &block.instrs[old.point.index];
+        if name == "call" {
+            // A8: the release precedes the call that follows the read.
+            assert!(matches!(at.op, azro_ir::Op::Call { .. }), "{name}: {at:?}");
+        } else {
+            // The release precedes the instruction of the allocation of the
+            // new block.
+            assert!(
+                is_alloc_of(at, last),
+                "{name}: {:?} at {:?}",
+                at.op,
+                old.point
+            );
+        }
+        // The read of the old block precedes the release.
+        assert!(
+            block.instrs[..old.point.index]
+                .iter()
+                .any(|i| reads(i, first)),
+            "{name}: the release does not follow the read of the old block"
+        );
+        // The allocation of the new block comes after the release of the old
+        // one, and the second site follows the read of the new block.
+        let allocation = block
+            .instrs
+            .iter()
+            .position(|i| is_alloc_of(i, last))
+            .expect("the allocation of the new block");
+        assert!(old.point.index <= allocation, "{name}: {}", old.point.index);
+        let new_block = function
+            .blocks
+            .iter()
+            .find(|block| block.label.as_str() == new.point.block)
+            .expect("the block of the site of the new block");
+        assert!(
+            new_block.instrs[allocation..new.point.index]
+                .iter()
+                .any(|i| reads(i, last)),
+            "{name}: the second site does not follow the read of the new block"
+        );
+    }
+
+    // A last use in an earlier statement keeps the `after` of that
+    // statement: the reassignment of the next statement releases nothing
+    // more.
+    let source =
+        format!("{head}let t = *a\n    a = alloc int(5)\n    return t + *a\n\n? hold(2)\n");
+    let plan = plan_of(&source, "inside_definition_earlier", "hold");
+    assert_eq!(plan.sites.len(), 2, "{plan:?}");
+    let old = &plan.sites[0];
+    assert_eq!(old.entries, vec![entry("a", ReleaseMode::Always)]);
+    let function = translated(&source, "inside_definition_earlier")
+        .module
+        .functions
+        .into_iter()
+        .find(|f| f.name.as_str() == "hold")
+        .expect("`hold`");
+    let block = &function.blocks[0];
+    assert!(
+        !matches!(
+            block.instrs[old.point.index].op,
+            azro_ir::Op::MemBlockAlloc { .. }
+        ),
+        "the release of the old block follows the `let`, before the next statement: {:?}",
+        old.point
+    );
+    let last = plan.owners[0].values.last().expect("two values of `a`");
+    let allocation = block
+        .instrs
+        .iter()
+        .position(|i| {
+            matches!(i.op, azro_ir::Op::MemBlockAlloc { .. }) && i.result.as_ref() == Some(last)
+        })
+        .expect("the second allocation");
+    assert!(old.point.index < allocation, "{:?} {allocation}", old.point);
+}
+
+/// AZ-0145 (BACKEND-75): a site whose last use lies inside the statement
+/// that allocates a new value of its owner is refused by name when the rest
+/// of the block reads a former value of the owner after that allocation: the
+/// release placed before the allocation would free the block that read needs.
+#[test]
+fn a_former_value_read_after_the_allocation_of_its_owner_is_refused_by_name() {
+    let read = |result: &str, pointer: &str, line: u32, column: u32| azro_ir::Instruction {
+        result: Some(ValueId::from(result)),
+        ty: Some(azro_ir::Type::Int),
+        op: azro_ir::Op::MemBlockRead {
+            pointer: ValueId::from(pointer),
+        },
+        loc: azro_ir::SourceLoc::new(line, column),
+    };
+    let alloc = |result: &str, value: &str, line: u32, column: u32| azro_ir::Instruction {
+        result: Some(ValueId::from(result)),
+        ty: Some(azro_ir::Type::Own {
+            element: Box::new(azro_ir::Type::Int),
+            align: 8,
+        }),
+        op: azro_ir::Op::MemBlockAlloc {
+            value: ValueId::from(value),
+            align: 8,
+        },
+        loc: azro_ir::SourceLoc::new(line, column),
+    };
+    let mut owner = owner("a");
+    owner.values = vec![ValueId::from("a.1"), ValueId::from("a.2")];
+    // One site of `a` at `2:10`, inside the statement of the allocation.
+    let site = || {
+        let mut analysis = Analysis::default();
+        analysis
+            .last_use_releases
+            .push(azro_ownership::LastUseRelease {
+                local: azro_ownership::LocalId(0),
+                place: "a".to_owned(),
+                point: azro_ownership::Point::new(azro_ownership::BlockId(0), 1),
+                position: Position::new(2, 10),
+                mode: ReleaseMode::Always,
+                before_raise: None,
+                at_terminator: false,
+            });
+        analysis
+    };
+    let publication = |analysis: Analysis| {
+        publication(
+            "f",
+            analysis,
+            // The statement spans the whole line 2 and ends after its two
+            // or three instructions.
+            vec![StatementPoint {
+                start: Position::new(2, 5),
+                end: Position::new(2, 30),
+                at: point("entry", 0),
+                after: point("entry", 3),
+            }],
+            vec![owner.clone()],
+        )
+    };
+    let function = |instrs: Vec<azro_ir::Instruction>| azro_ir::Function {
+        name: azro_ir::FnName::from("f"),
+        params: Vec::new(),
+        result: azro_ir::Type::None,
+        loc: None,
+        slots: Vec::new(),
+        blocks: vec![azro_ir::Block {
+            label: Label::from("entry"),
+            params: Vec::new(),
+            instrs,
+            term: azro_ir::Terminator::Ret {
+                value: None,
+                loc: azro_ir::SourceLoc::new(3, 1),
+            },
+        }],
+    };
+    // The read of the old block, the allocation of the new one, then a read
+    // of the old one: refused.
+    let instrs = vec![
+        read("t", "a.1", 2, 12),
+        alloc("a.2", "t", 2, 5),
+        read("u", "a.1", 2, 20),
+    ];
+    let analysis = site();
+    let error = release_plan::plan(&function(instrs), &publication(analysis))
+        .expect_err("a read of the former block after its release");
+    assert_eq!(
+        error,
+        release_plan::PlanError::ReadAfterAllocation {
+            function: "f".to_owned(),
+            position: "2:10".to_owned(),
+            owner: "a".to_owned(),
+        }
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("reads its former block after that allocation"),
+        "{error}"
+    );
+    // Without that read the site moves before the allocation.
+    let instrs = vec![read("t", "a.1", 2, 12), alloc("a.2", "t", 2, 5)];
+    let plan = release_plan::plan(&function(instrs), &publication(site()))
+        .expect("the site precedes the allocation");
+    assert_eq!(plan.sites.len(), 1);
+    assert_eq!(plan.sites[0].point, point("entry", 1));
 }

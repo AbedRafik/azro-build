@@ -1406,9 +1406,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// from the error return itself would not end. Rule M5 with the slots of
     /// the values in `kept` left in place: the handles a `ret` transfers to
     /// the caller with the box it returns (D-C10, AZ-0099 slice 4c).
+    ///
+    /// With `carried`, the handle the returned box carries, a kept slot stays
+    /// in place when it holds that handle and is released otherwise
+    /// ([`Self::release_unless_carried`]): the caller takes the release of
+    /// the carried handle alone over, so at a `ret` whose box may carry the
+    /// handle of one of several slots the other handles are released here
+    /// (AZ-0140; C1 of the review VERIFY-64). Without it, every kept slot
+    /// stays in place: a box whose slot holds its handle by construction, or
+    /// no box at all.
     fn release_handles_except(
-        &self,
+        &mut self,
         kept: &BTreeSet<&str>,
+        carried: Option<IntValue<'ctx>>,
         position: &str,
     ) -> Result<(), LoweringError> {
         let transferred: Vec<PointerValue<'ctx>> = self
@@ -1417,19 +1427,74 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .filter(|(id, _)| kept.contains(*id))
             .map(|(_, slot)| *slot)
             .collect();
-        for slot in &self.handle_slots {
+        let slots: Vec<PointerValue<'ctx>> = self.handle_slots.clone();
+        for slot in &slots {
             if transferred.contains(slot) {
+                if let Some(carried) = carried {
+                    self.release_unless_carried(*slot, carried, position)?;
+                }
                 continue;
             }
-            let handle = self
-                .builder
-                .build_load(self.abi.i64, *slot, "")
-                .map_err(|error| self.llvm(position, error))?
-                .into_int_value();
-            self.builder
-                .build_call(self.abi.release, &[self.ctx().into(), handle.into()], "")
-                .map_err(|error| self.llvm(position, error))?;
+            self.release_handle(*slot, position)?;
         }
+        Ok(())
+    }
+
+    /// The handle of `slot` released through R19, whatever it names: a slot
+    /// that holds no handle names none, which R19 accepts.
+    fn release_handle(
+        &self,
+        slot: PointerValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let handle = self
+            .builder
+            .build_load(self.abi.i64, slot, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        self.builder
+            .build_call(self.abi.release, &[self.ctx().into(), handle.into()], "")
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
+    }
+
+    /// The handle of `slot` released unless it is `carried`, the handle the
+    /// returned box carries: the comparison [`Self::take_returned_handle`]
+    /// emits, around a branch, so that the slot that leaves with the box
+    /// makes no call of R19 and the caller takes its release over. The
+    /// builder continues after the two blocks.
+    fn release_unless_carried(
+        &mut self,
+        slot: PointerValue<'ctx>,
+        carried: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let handle = self
+            .builder
+            .build_load(self.abi.i64, slot, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let same = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, handle, carried, "")
+            .map_err(|error| self.llvm(position, error))?;
+        let release = self
+            .context
+            .append_basic_block(self.value, &self.fresh_name("ret.release."));
+        let kept = self
+            .context
+            .append_basic_block(self.value, &self.fresh_name("ret.kept."));
+        self.builder
+            .build_conditional_branch(same, kept, release)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(release);
+        self.builder
+            .build_call(self.abi.release, &[self.ctx().into(), handle.into()], "")
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder
+            .build_unconditional_branch(kept)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(kept);
         Ok(())
     }
 
@@ -1455,8 +1520,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// `list.new`, a `list.get` or a call whose result is a box); for a block
     /// parameter, the sources of the value each edge into its block passes at
     /// its position, to a fixpoint since a loop header receives its own
-    /// parameter back. Empty for a value that carries no handle of this
-    /// function.
+    /// parameter back; for a call, the boxes it received as arguments too,
+    /// since the callee may return one of them with its handle (AZ-0140; C1
+    /// of the review VERIFY-64). Empty for a value that carries no handle of
+    /// this function.
     fn sources(&self, id: &ValueId) -> BTreeSet<&'f str> {
         let mut sources = BTreeSet::new();
         let mut seen = BTreeSet::new();
@@ -1469,7 +1536,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
         }
         if let Some((key, _)) = self.handle_of.get_key_value(id.as_str()) {
-            sources.insert(*key);
+            queue.push(*key);
         }
         while let Some(current) = queue.pop() {
             if !seen.insert(current) {
@@ -1477,6 +1544,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             if let Some((key, _)) = self.handle_of.get_key_value(current) {
                 sources.insert(*key);
+                // The boxes a call hands to its callee: the callee may
+                // return one of them, and the caller then holds its handle
+                // in the slot of that argument and none in the slot of the
+                // call ([`Self::take_returned_handle`]).
+                if let Some(instruction) = self.definition(current)
+                    && let Some(arguments) = Self::called_arguments(&instruction.op)
+                {
+                    for argument in arguments {
+                        if self.is_box(argument) {
+                            queue.push(argument.as_str());
+                        }
+                    }
+                }
                 continue;
             }
             for block in &self.ir.blocks {
@@ -1497,6 +1577,57 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
         }
         sources
+    }
+
+    /// The instruction that defines `id`, when one does.
+    fn definition(&self, id: &str) -> Option<&'f Instruction> {
+        self.ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .find(|instruction| {
+                instruction
+                    .result
+                    .as_ref()
+                    .is_some_and(|value| value.as_str() == id)
+            })
+    }
+
+    /// The values a call hands to its callee: its arguments, and the values
+    /// of its keyword arguments for a `dyn.call`. `None` for an operation
+    /// that is no call.
+    fn called_arguments(op: &Op) -> Option<Vec<&ValueId>> {
+        match op {
+            Op::Call { args, .. } => Some(args.iter().collect()),
+            Op::DynCall { args, kwargs, .. } => Some(
+                args.iter()
+                    .chain(kwargs.iter().map(|kwarg| &kwarg.value))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Whether `id` is a box that may carry a handle: `dynamic`, a union or a
+    /// `str` that may be a built string.
+    fn is_box(&self, id: &ValueId) -> bool {
+        matches!(
+            self.types.get(id.as_str()),
+            Some(Type::Dynamic | Type::Union(_) | Type::Str)
+        )
+    }
+
+    /// Whether the box of `id` carries the handle of its own slot by
+    /// construction: a concatenation, a `list.new`, a `list.get`, a
+    /// `dict.new` or a `dict.get`, whose lowering stores the handle of its
+    /// box into the slot. Not a call: its slot holds the handle the returned
+    /// box carries only when no other slot of the function holds that handle
+    /// ([`Self::take_returned_handle`]).
+    fn carries_own_handle(&self, id: &ValueId) -> bool {
+        self.handle_of.contains_key(id.as_str())
+            && self
+                .definition(id.as_str())
+                .is_some_and(|instruction| Self::called_arguments(&instruction.op).is_none())
     }
 
     /// A value of the managed heap leaves its function as the rule of the
@@ -1523,14 +1654,24 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
 
     /// The exit half of the bracket, then `ret`: on both returns. Every
     /// handle of the function is released first (rule M5), except the ones
-    /// in `kept`, which leave with the returned box (D-C10).
+    /// in `kept`, which leave with the returned box (D-C10). A kept slot is
+    /// released when it does not hold the handle the box carries, unless
+    /// `certain` says the box carries the handle of its own slot by
+    /// construction ([`Self::carries_own_handle`]).
     fn return_value(
-        &self,
+        &mut self,
         value: Option<BasicValueEnum<'ctx>>,
         position: &str,
         kept: &BTreeSet<&'f str>,
+        certain: bool,
     ) -> Result<(), LoweringError> {
-        self.release_handles_except(kept, position)?;
+        let carried = match value.as_ref() {
+            Some(BasicValueEnum::StructValue(boxed)) if !kept.is_empty() && !certain => {
+                Some(self.carried_handle(*boxed, position)?)
+            }
+            _ => None,
+        };
+        self.release_handles_except(kept, carried, position)?;
         if let Some(old_depth) = self.old_depth {
             let depth = self.thread_field(abi::THREAD_CALL_DEPTH, position)?;
             self.builder
@@ -1547,8 +1688,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
 
     /// The error return: the exit half of the bracket, then `ret` of the zero
     /// value of the result type.
-    fn return_error(&self, position: &str) -> Result<(), LoweringError> {
-        self.return_value(self.zero_result(), position, &BTreeSet::new())
+    fn return_error(&mut self, position: &str) -> Result<(), LoweringError> {
+        self.return_value(self.zero_result(), position, &BTreeSet::new(), true)
     }
 
     /// The error return of a terminator that raises (`ret_err`, `raise`) in
@@ -1566,7 +1707,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// rungs are under a flag leaves the builder in the continuation of its
     /// last rung, a block appended after the block of error handling.
     fn raising_terminator_return(
-        &self,
+        &mut self,
         position: &str,
         terminator: &str,
         label: &str,
@@ -5078,13 +5219,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let returned = self.result_value(self.value(value)?, position)?;
                 // D-C10 (AZ-0099, slice 4c): the box that leaves takes the
                 // release of the handle it carries over to the caller, so the
-                // slots its value may hold stay in place at this exit alone.
-                // The error return releases everything (A10).
+                // slots its value may hold stay in place at this exit alone
+                // when they hold that handle; the other ones are released
+                // (AZ-0140, C1 of the review VERIFY-64). The error return
+                // releases everything (A10).
                 let transferred = self.sources(value);
-                self.return_value(Some(returned), position, &transferred)?;
+                let certain = transferred.len() == 1 && self.carries_own_handle(value);
+                self.return_value(Some(returned), position, &transferred, certain)?;
             }
             Terminator::Ret { value: None, .. } => {
-                self.return_value(None, position, &BTreeSet::new())?
+                self.return_value(None, position, &BTreeSet::new(), true)?
             }
             Terminator::RetErr => self.raising_terminator_return(position, "ret_err", label)?,
             Terminator::Raise { code, .. } => {

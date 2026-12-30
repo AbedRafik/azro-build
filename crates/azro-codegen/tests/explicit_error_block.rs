@@ -934,6 +934,157 @@ fn a_last_use_before_a_division_of_its_statement_is_released_before_it() {
     }
 }
 
+/// C1 of the review VERIFY-64 (AZ-0145, TYPES-20): a last use of the owner
+/// that precedes, in another block of the ownership body, a division that
+/// may fail: a conditional expression or a short-circuit operand of the
+/// statement of the last use. Before, the site of the whole `return` stood
+/// after the join: `? hold(1)` ended with status 1 and 0 releases. The
+/// release now runs at the entry of the terminator of the block of the last
+/// read, before its branch, so each error edge finds the block released.
+const LAST_USE_BEFORE_A_RAISING_OPERATION_OF_ANOTHER_BLOCK: &str = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+     return *a + (4 // (c - 1) if c > 0 else 1)\n\n";
+
+#[test]
+fn a_last_use_before_a_raising_operation_of_another_block_is_released_before_the_branch() {
+    let hold = LAST_USE_BEFORE_A_RAISING_OPERATION_OF_ANOTHER_BLOCK;
+    let (plan, compiled, options) = compile(&program(hold, "1"), "last_use_before_other_block");
+    let text = function_text(&compiled.ir_before, "last_use_before_other_block", "hold");
+    // One site: the entry of the terminator of the entry block, the block of
+    // the read, before the branch of the conditional expression. No flag and
+    // no ladder: the owner holds nothing on the error edge of its allocation
+    // and is released before the error edge of the division.
+    assert_eq!(plan.flags.len(), 0, "{plan:?}");
+    assert!(plan.ladder.is_none(), "{plan:?}");
+    assert_eq!(plan.sites.len(), 1, "{plan:?}");
+    assert_eq!(plan.release_count, 1, "{plan:?}");
+    assert_eq!(plan.sites[0].point.block, "entry", "{plan:?}");
+    assert_eq!(plan.sites[0].point.index, 5, "{plan:?}");
+    assert_eq!(text.matches(R21_CALL).count(), 1, "{text}");
+    assert_eq!(text.matches("alloca i8").count(), 0, "{text}");
+    // The release is the last instruction of the block of the read, after
+    // the comparison of the header and right before the branch of the
+    // conditional expression that leads to the division. LLVM prints the
+    // blocks in the order it created them, so the text is read per block.
+    let text_lines: Vec<&str> = text.lines().collect();
+    let release = text_lines
+        .iter()
+        .position(|line| line.contains(R21_CALL))
+        .expect("the release");
+    let header = text_lines
+        .iter()
+        .position(|line| line.contains("icmp sgt i64"))
+        .expect("the comparison of the header");
+    assert!(
+        header < release,
+        "the release follows the read and the header:\n{text}"
+    );
+    assert!(
+        text_lines[release + 1].trim_start().starts_with("br i1"),
+        "the release precedes the branch of the conditional expression:\n{text}"
+    );
+    assert!(
+        text.contains("@azro_num_floor_div_i64("),
+        "the division raises through R5:\n{text}"
+    );
+    // The failure: the divisor is zero, the division fails, and the owner is
+    // released exactly once, before the error edge.
+    let output = run_hooked(&link_hooked(&compiled, &options, 0));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (
+            output.status.code(),
+            stdout.as_str(),
+            stderr.matches(RELEASED).count(),
+            stderr.replace(RELEASED, "").as_str()
+        ),
+        (Some(1), "", 1, DIVISION_BY_ZERO),
+        "{stderr}"
+    );
+    // The controls: each arm of the conditional expression releases the
+    // owner once on the ordinary path.
+    for (argument, expected) in [("2", "5\n"), ("0", "2\n")] {
+        let tag = format!("last_use_before_other_block_{argument}");
+        let (plan, compiled, options) = compile(&program(hold, argument), &tag);
+        assert_eq!(plan.sites[0].point.index, 5, "{plan:?}");
+        let output = run_hooked(&link_hooked(&compiled, &options, 0));
+        let (stdout, stderr) = lines(&output);
+        assert_eq!(
+            (
+                output.status.code(),
+                stdout.as_str(),
+                stderr.matches(RELEASED).count()
+            ),
+            (Some(0), expected, 1),
+            "{stderr}"
+        );
+    }
+    // A short-circuit operand: the division lies in the block the `and`
+    // reaches when its left operand holds.
+    let hold = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+                return *a + (1 if (c == 0 and 4 // c > 1) else 0)\n\n";
+    for (argument, code, expected) in [("0", 1, ""), ("1", 0, "1\n")] {
+        let tag = format!("last_use_before_short_circuit_{argument}");
+        let (plan, compiled, options) = compile(&program(hold, argument), &tag);
+        assert_eq!(plan.sites.len(), 1, "{plan:?}");
+        assert_eq!(plan.sites[0].point.block, "entry", "{plan:?}");
+        assert_eq!(plan.sites[0].point.index, 5, "{plan:?}");
+        let output = run_hooked(&link_hooked(&compiled, &options, 0));
+        let (stdout, stderr) = lines(&output);
+        assert_eq!(
+            (
+                output.status.code(),
+                stdout.as_str(),
+                stderr.matches(RELEASED).count(),
+                stderr.replace(RELEASED, "").as_str()
+            ),
+            (
+                Some(code),
+                expected,
+                1,
+                if code == 1 { DIVISION_BY_ZERO } else { "" }
+            ),
+            "{stderr}"
+        );
+    }
+    // Both arms read the owner and the join divides: one site at the end of
+    // each arm, and the owner is released once on each path.
+    let hold = "fn hold(c: int, d: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+                return (*a if c else *a) + 4 // d\n\n";
+    for (arguments, code, expected) in [
+        ("1, 0", 1, ""),
+        ("0, 0", 1, ""),
+        ("1, 2", 0, "3\n"),
+        ("0, 2", 0, "3\n"),
+    ] {
+        let tag = format!(
+            "last_use_before_other_block_arms_{}",
+            arguments.replace(", ", "_")
+        );
+        let source = format!("{hold}? hold({arguments})\n");
+        let (plan, compiled, options) = compile(&source, &tag);
+        assert_eq!(plan.sites.len(), 2, "{plan:?}");
+        assert_eq!(plan.sites[0].point.block, "b1", "{plan:?}");
+        assert_eq!(plan.sites[1].point.block, "b2", "{plan:?}");
+        let output = run_hooked(&link_hooked(&compiled, &options, 0));
+        let (stdout, stderr) = lines(&output);
+        assert_eq!(
+            (
+                output.status.code(),
+                stdout.as_str(),
+                stderr.matches(RELEASED).count(),
+                stderr.replace(RELEASED, "").as_str()
+            ),
+            (
+                Some(code),
+                expected,
+                1,
+                if code == 1 { DIVISION_BY_ZERO } else { "" }
+            ),
+            "{arguments}: {stderr}"
+        );
+    }
+}
+
 /// Whether the instruction of `text` at `at` stands in a block of the ladder
 /// of the block of error handling (a label `ladder.`).
 fn in_the_ladder(text: &str, at: usize) -> bool {
@@ -1062,11 +1213,7 @@ fn an_owner_reassigned_from_a_read_of_itself_releases_each_block_once() {
         ));
         let (stdout, stderr) = lines(&output);
         assert_eq!(
-            (
-                output.status.code(),
-                stdout.as_str(),
-                counts(&stderr)
-            ),
+            (output.status.code(), stdout.as_str(), counts(&stderr)),
             (Some(1), "", (2, 1)),
             "{name}: {stderr}"
         );
@@ -1096,48 +1243,6 @@ fn an_owner_reassigned_from_a_read_of_itself_releases_each_block_once() {
                 ),
                 (Some(1), "", (1, 1), DIVISION_BY_ZERO),
                 "{name}: {stderr}"
-            );
-        }
-    }
-}
-
-/// The probe of BACKEND-75: what the reassignment shapes do today, printed.
-#[test]
-fn zz_probe_reassignment() {
-    let boom = "fn boom(x: int) -> int:\n    return 1 // x\n\n";
-    for (name, reassignment, argument) in [
-        ("read", "a = alloc int(*a)", 2),
-        ("sum", "a = alloc int(*a + 1)", 2),
-        ("call", "a = alloc int(boom(*a))", 2),
-        ("call_then_read", "a = alloc int(boom(c - 1) + *a)", 2),
-        ("call_then_read_fails", "a = alloc int(boom(c - 1) + *a)", 1),
-    ] {
-        let source = format!(
-            "{boom}fn hold(c: int) mem explicit -> int:\n    own a = alloc int(c)\n    \
-             {reassignment}\n    return *a\n\n? hold({argument})\n"
-        );
-        let tag = format!("probe_{name}");
-        let (plan, compiled, options) = compile(&source, &tag);
-        let hold = function_text(&compiled.ir_before, &tag, "hold");
-        eprintln!(
-            "PROBE {name}: sites {:?} assignments {:?} ladder {:?} sets {:?} clears {:?}",
-            plan.sites, plan.assignments, plan.ladder, plan.sets, plan.clears
-        );
-        eprintln!("PROBE {name}: text\n{hold}");
-        for (run, fail_at) in [("ok", 0), ("alloc_fails", 2)] {
-            let output = run_hooked(&link_with_hook(
-                &compiled,
-                &options,
-                &format!("probe.{run}"),
-                &counting_hook(fail_at),
-            ));
-            let (stdout, stderr) = lines(&output);
-            eprintln!(
-                "PROBE {name} {run}: status {:?} stdout {:?} counts {:?} stderr {:?}",
-                output.status,
-                stdout,
-                counts(&stderr),
-                stderr
             );
         }
     }

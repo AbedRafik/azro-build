@@ -3416,3 +3416,176 @@ fn a_last_use_before_a_statement_that_may_fail_is_released_before_it() {
     assert_eq!(analysis.last_use_releases.len(), 1);
     assert_eq!(analysis.last_use_releases[0].before_raise, None);
 }
+
+/// A8 (AZ-0145; C1 of the review VERIFY-64): the last use of an owner lies
+/// in one block of the body and a statement that may fail in a block its
+/// terminator reaches (a conditional expression or a short-circuit operand of
+/// the statement of the last use). The site lies at the entry of the
+/// terminator of the block of the last use: the owner is dead on every path
+/// that terminator leads to, and the release precedes the error edge of the
+/// statement. Without the statement that may fail the site stays right after
+/// the last use, and a path that defines the owner ends the search there.
+#[test]
+fn a_last_use_before_a_statement_that_may_fail_of_another_block_is_released_at_the_end_of_its_block()
+ {
+    use azro_ownership::{BodyBuilder, LocalKind, Operand, Position, analyze};
+    let at = Position::new(2, 5);
+    let read = Position::new(3, 13);
+    let header = Position::new(3, 20);
+    let branch = Position::new(3, 18);
+    let division = Position::new(3, 24);
+    let body = |then: &dyn Fn(&mut BodyBuilder), otherwise: &dyn Fn(&mut BodyBuilder)| {
+        let mut builder = BodyBuilder::new("hold", "probe.azro");
+        let a = builder.local("a", LocalKind::Owner, at);
+        let c = builder.parameter("c", LocalKind::Copy, at);
+        builder.raising_init(BodyBuilder::place(a), at);
+        builder.read(BodyBuilder::place(a), read);
+        builder.read(BodyBuilder::place(c), header);
+        builder.if_else(c, branch, then, otherwise);
+        builder.return_(Operand::None, Position::new(3, 5));
+        builder.finish(Position::new(4, 1))
+    };
+    let divide = |builder: &mut BodyBuilder| {
+        builder.call("division", Vec::new(), true, division);
+    };
+    let rebind = |builder: &mut BodyBuilder| {
+        let a = LocalId(0);
+        builder.raising_init(BodyBuilder::place(a), division);
+    };
+    let nothing = |_builder: &mut BodyBuilder| {};
+    // `own a = alloc; let t = *a; return t + (4 // c if c else 1)`: the
+    // division lies in a block the branch of the block of the last use
+    // reaches; the release moves to the entry of that branch.
+    let analysis = analyze(&body(&divide, &nothing));
+    assert!(analysis.is_accepted(), "{}", analysis.render("probe.azro"));
+    assert_eq!(analysis.last_use_releases.len(), 1);
+    let site = &analysis.last_use_releases[0];
+    assert!(site.at_terminator, "{site:?}");
+    assert_eq!(site.before_raise, None);
+    assert_eq!(site.point, pt(0, 3), "{site:?}");
+    assert_eq!(site.position, read);
+    assert_eq!(site.mode, ReleaseMode::Always);
+    // The owner is released before the error edge of the division and holds
+    // nothing on the error edge of its own allocation: no rung, no flag.
+    assert!(analysis.cleanup_of(ExitKind::ErrorBlock).is_empty());
+    assert!(analysis.drop_flags.is_empty());
+    // The twin without the statement that may fail: the site follows the
+    // last use.
+    let analysis = analyze(&body(&nothing, &nothing));
+    let analysis_sites = sites(&analysis);
+    assert_eq!(
+        analysis_sites,
+        vec![("a".to_string(), pt(0, 2), 3, ReleaseMode::Always)]
+    );
+    assert!(!analysis.last_use_releases[0].at_terminator);
+    // A path that defines the owner ends the search: with the rebind alone
+    // the first block stays released after its last use (the second is
+    // released after the rebind, which no statement reads); the division on
+    // the other path moves the first site to the branch again.
+    let analysis = analyze(&body(&rebind, &nothing));
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(0, 2), 3, ReleaseMode::Always),
+            ("a".to_string(), pt(1, 1), 3, ReleaseMode::Always),
+        ]
+    );
+    assert!(!analysis.last_use_releases[0].at_terminator);
+    let analysis = analyze(&body(&rebind, &divide));
+    assert_eq!(
+        sites(&analysis),
+        vec![
+            ("a".to_string(), pt(0, 3), 3, ReleaseMode::Always),
+            ("a".to_string(), pt(1, 1), 3, ReleaseMode::Always),
+        ]
+    );
+    assert!(analysis.last_use_releases[0].at_terminator);
+    assert!(!analysis.last_use_releases[1].at_terminator);
+}
+
+/// AZ-0145 (BACKEND-75; F1 of the findings of BACKEND-73): the last use of
+/// an owner lies inside the statement that defines it again, `a = alloc
+/// int(*a)`. In the body the read of the old block precedes the `Init` of
+/// the new one, and the site of the old block stands at the entry of that
+/// `Init`: the `at` point of the defining statement, with the position of
+/// the read. The `Init` defines the owner, so the site names no operation
+/// that may fail (`before_raise` is `None`); the second pass treats the site
+/// as a move out, so the `Init` publishes no assignment release and the
+/// ladder of the error edge of the allocation names nothing: the old block
+/// is released before the service R20 is called. The plan of the lowering
+/// places that release before the instruction of the allocation, after the
+/// read (`crates/azro-codegen/tests/release_plan.rs`).
+#[test]
+fn a_last_use_inside_the_statement_that_defines_the_owner_stands_at_its_entry() {
+    use azro_ownership::{BodyBuilder, LocalKind, Operand, Point, Position, analyze};
+    let at = Position::new(2, 5);
+    let statement = Position::new(3, 5);
+    let read = Position::new(3, 19);
+    let mut builder = BodyBuilder::new("hold", "probe.azro");
+    let a = builder.local("a", LocalKind::Owner, at);
+    builder.raising_init(BodyBuilder::place(a), at);
+    builder.read(BodyBuilder::place(a), read);
+    builder.raising_init(BodyBuilder::place(a), statement);
+    builder.read(BodyBuilder::place(a), Position::new(4, 13));
+    builder.return_(Operand::None, Position::new(4, 5));
+    let body = builder.finish(Position::new(5, 1));
+    assert_eq!(
+        body.blocks[0].statements[2].kind,
+        StatementKind::Init {
+            target: BodyBuilder::place(a),
+            can_fail: true
+        }
+    );
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("probe.azro"));
+    // The body: `Init` (0), `Read` (1), `Init` (2), `Read` (3), the
+    // terminator (4). Two sites: the old block at the entry of the `Init`
+    // that replaces it, the new one at the entry of the terminator, after
+    // the read of `return`.
+    assert_eq!(analysis.last_use_releases.len(), 2, "{analysis:?}");
+    let site = &analysis.last_use_releases[0];
+    assert_eq!((site.local, site.place.as_str()), (a, "a"), "{site:?}");
+    assert_eq!(site.point, Point::new(BlockId(0), 2), "{site:?}");
+    assert_eq!(site.position, read, "{site:?}");
+    assert_eq!(site.before_raise, None, "{site:?}");
+    assert_eq!(site.mode, ReleaseMode::Always, "{site:?}");
+    assert_eq!(
+        analysis.last_use_releases[1].point,
+        Point::new(BlockId(0), 4),
+        "{:?}",
+        analysis.last_use_releases[1]
+    );
+    // One release of the old block: no assignment release for the `Init`
+    // and no rung of the ladder for the error edge of its allocation.
+    assert!(analysis.implicit_releases.is_empty(), "{analysis:?}");
+    assert!(
+        analysis
+            .cleanup_of(azro_ownership::ExitKind::ErrorBlock)
+            .is_empty()
+    );
+    assert!(analysis.drop_flags.is_empty(), "{analysis:?}");
+
+    // The shape whose statement reads another local after the owner: the
+    // site follows the read of the owner alone, at the entry of the next
+    // statement of the body, inside the same source statement.
+    let mut builder = BodyBuilder::new("hold", "probe.azro");
+    let c = builder.parameter("c", LocalKind::Copy, Position::new(1, 9));
+    let a = builder.local("a", LocalKind::Owner, at);
+    builder.raising_init(BodyBuilder::place(a), at);
+    builder.read(BodyBuilder::place(a), read);
+    builder.read(BodyBuilder::place(c), Position::new(3, 24));
+    builder.raising_init(BodyBuilder::place(a), statement);
+    builder.read(BodyBuilder::place(a), Position::new(4, 13));
+    builder.return_(Operand::None, Position::new(4, 5));
+    let analysis = analyze(&builder.finish(Position::new(5, 1)));
+    assert!(analysis.is_accepted(), "{}", analysis.render("probe.azro"));
+    assert_eq!(analysis.last_use_releases.len(), 2, "{analysis:?}");
+    assert_eq!(
+        analysis.last_use_releases[0].point,
+        Point::new(BlockId(0), 2),
+        "{:?}",
+        analysis.last_use_releases[0]
+    );
+    assert_eq!(analysis.last_use_releases[0].position, read);
+    assert!(analysis.implicit_releases.is_empty(), "{analysis:?}");
+}
