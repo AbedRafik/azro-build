@@ -403,7 +403,6 @@ struct Abi<'ctx> {
 /// The name is declared here until the ABI page of the codegen is opened to
 /// this slice; its row is in `RUNTIME_ABI.md`.
 const R37_NOT_INDEXABLE: &str = "azro_err_not_indexable";
-const R37_DECLARE: &str = "declare i32 @azro_err_not_indexable(ptr, ptr, i8)";
 
 impl<'ctx> Abi<'ctx> {
     /// A named struct of the ABI listings, with its body.
