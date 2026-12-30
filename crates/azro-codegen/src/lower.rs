@@ -1744,7 +1744,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .iter()
             .flat_map(|block| block.instrs.iter())
             .filter(|instruction| {
-                matches!(instruction.op, Op::Call { .. }) && instruction.ty == Some(Type::Dynamic)
+                matches!(instruction.op, Op::Call { .. })
+                    && matches!(instruction.ty, Some(Type::Dynamic | Type::Union(_)))
             })
             .filter_map(|instruction| instruction.result.as_ref().map(ValueId::as_str))
             .collect();

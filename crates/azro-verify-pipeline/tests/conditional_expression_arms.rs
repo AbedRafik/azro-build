@@ -276,6 +276,59 @@ fn a_box_beside_a_scalar_stays_refused_by_name() {
     }
 }
 
+/// A value of the explicit domain as an arm of a conditional expression
+/// (AZ-0140; F2 of VERIFY-58): an owner or a reference merges with a value
+/// of its own type only and never becomes a box, as the merge of an `if`
+/// does, so the expression is refused by name whatever the other arm is: a
+/// scalar, a string, an owner of another type, in either arm. Before the
+/// repair an owner beside a scalar was refused with a text that named a
+/// boxed value for both arms, and an owner beside a string was admitted by
+/// the translation, then refused by the verifier with an internal error.
+#[test]
+fn an_owner_or_a_reference_as_an_arm_is_refused_by_name() {
+    const RULE: &str = "; a value of the explicit memory domain merges with a value of its own type only and never becomes a box";
+    const OWNER: &str = "an owner `own<int, 8>` of the explicit memory domain, which holds a `int`";
+    const OWNER_OF_FLOAT: &str =
+        "an owner `own<float, 8>` of the explicit memory domain, which holds a `float`";
+    const REFERENCE: &str =
+        "a reference `ref<int>` into an owner of the explicit memory domain, which holds a `int`";
+    let mut failures = Vec::new();
+    for (assignment, then, other) in [
+        ("let d = o if 1 else 5\n", OWNER, "an `int`"),
+        ("let d = r if 1 else 5\n", REFERENCE, "an `int`"),
+        ("let d = o if 1 else p\n", OWNER, OWNER_OF_FLOAT),
+        ("let d = o if 1 else \"a\"\n", OWNER, "a `str`"),
+        ("let d = 5 if 1 else o\n", "an `int`", OWNER),
+    ] {
+        let source = format!(
+            "fn f(n) mem explicit -> int:\n    own o = alloc int(n)\n    let r = &o\n    own p = alloc float(1.5)\n    {assignment}    return 1\n? f(1)\n"
+        );
+        let expected = format!(
+            "a conditional expression whose arms have no common type: one arm is {then} and \
+             the other {other}{RULE}"
+        );
+        // Every shape is judged: a failure of one does not hide the others.
+        let ast = azro_parser::parse(&source).expect("the source parses");
+        match azro_verify_pipeline::translate_module(&ast, "program", &source) {
+            Err(diagnostics) if diagnostics[0].message == expected => {}
+            Err(diagnostics) => failures.push(format!(
+                "{source:?}: refused as {:?}, expected {expected:?}",
+                diagnostics[0].message
+            )),
+            Ok(module) => failures.push(format!(
+                "{source:?}: admitted by the translation, the verifier says {:?}",
+                verify_module(&module).err().map(|error| error.to_string())
+            )),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} shape(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// The box instruction of `block` whose result is `name`.
 fn box_of<'a>(block: &'a Block, name: &str) -> &'a azro_ir::Instruction {
     block
