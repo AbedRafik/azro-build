@@ -3,7 +3,9 @@
 //! instruction of the Typed IR; a call of a bound name is `fsqrt` on the
 //! `float` of its argument, or the constant of `pi`; an unknown module, an
 //! unknown name, a bound name as a value, a local that hides the import and
-//! an import inside a function are refused by name, before LLVM.
+//! an import inside a function are refused by name, before LLVM. An import
+//! never re-binds the name of a built-in, and an import inside a block of the
+//! top level is refused with the text of the gate.
 
 use azro_ir::verify::verify_module;
 use azro_ir::{Function, Module, Op};
@@ -246,18 +248,84 @@ fn an_import_inside_a_function_is_still_refused_by_name() {
     );
 }
 
-/// An import inside a block of the top level is refused: an import binds at
-/// the top level of the file alone.
+/// An import inside a block of the top level is refused by the native entry
+/// with the text of the gate (AZ-0121; V-3 of VERIFY-68): an import binds at
+/// the top level of the file alone. An import the native path refuses keeps
+/// the refusal of the import itself, in a block as at the top level.
 #[test]
 fn an_import_inside_a_block_of_the_top_level_is_refused_by_name() {
-    let diagnostic = refusal_alone("let c = 1\nif c != 0\n    import math\n");
-    assert_eq!(diagnostic.function, "module");
-    assert_eq!((diagnostic.line, diagnostic.column), (3, 5));
-    assert!(
-        diagnostic.message.contains("import"),
-        "{}",
-        diagnostic.message
-    );
+    const IN_A_BLOCK: &str = "an import inside a block of the top level: an import binds at the top \
+                              level of the file alone";
+    const UNKNOWN: &str = "an import: the module `json` is not known to the native path; `math` is";
+    for (source, message, position) in [
+        (
+            "let c = 1\nif c != 0\n    import math\n",
+            IN_A_BLOCK,
+            (3, 5),
+        ),
+        ("let c = 1\nif c != 0\n    import json\n", UNKNOWN, (3, 5)),
+        (
+            "let c = 1\nif c != 0\n    from math import sqrt\n",
+            IN_A_BLOCK,
+            (3, 5),
+        ),
+        (
+            "let c = 1\nif c != 0\n    from json import sqrt\n",
+            UNKNOWN,
+            (3, 5),
+        ),
+        (
+            "let c = 1\nwhile c != 0\n    import math\n",
+            IN_A_BLOCK,
+            (3, 5),
+        ),
+        (
+            "let c = 1\nwhile c != 0\n    import json\n",
+            UNKNOWN,
+            (3, 5),
+        ),
+        (
+            "let c = 1\nwhile c != 0\n    from math import sqrt\n",
+            IN_A_BLOCK,
+            (3, 5),
+        ),
+        (
+            "let c = 1\nunless c != 0\n    import math\n",
+            IN_A_BLOCK,
+            (3, 5),
+        ),
+        (
+            "let c = 1\nunless c != 0\n    import json\n",
+            UNKNOWN,
+            (3, 5),
+        ),
+        (
+            "let c = 1\nunless c != 0\n    from math import sqrt\n",
+            IN_A_BLOCK,
+            (3, 5),
+        ),
+        // The other branch of each conditional, and a block inside a block.
+        (
+            "let c = 1\nif c != 0\n    pass\nelif c == 2\n    import math\n",
+            IN_A_BLOCK,
+            (5, 5),
+        ),
+        (
+            "let c = 1\nunless c == 0\n    pass\nelse\n    import math\n",
+            IN_A_BLOCK,
+            (5, 5),
+        ),
+        (
+            "let c = 1\nif c != 0\n    if c != 0\n        import math\n",
+            IN_A_BLOCK,
+            (4, 9),
+        ),
+    ] {
+        let diagnostic = refusal_alone(source);
+        assert_eq!(diagnostic.function, "module", "{source:?}");
+        assert_eq!((diagnostic.line, diagnostic.column), position, "{source:?}");
+        assert_eq!(diagnostic.message, message, "{source:?}");
+    }
 }
 
 /// A name of the module outside `sqrt` and `pi` is refused by name, never
@@ -361,4 +429,96 @@ fn a_local_that_carries_a_bound_name_hides_the_import() {
         assert_eq!(diagnostic.function, function_name, "{source:?}");
         assert_eq!(diagnostic.message, message, "{source:?}");
     }
+}
+
+/// An import never re-binds the name of a built-in (AZ-0121; V-2 of
+/// VERIFY-68): one name has one binding, so an import that binds `print`,
+/// `len`, `float` or `release` is refused at the import, by name, before
+/// anything translates. The statement `print(1)` and the expression
+/// `print(1)` no longer resolve two ways: the built-in keeps its name.
+#[test]
+fn an_import_that_binds_the_name_of_a_built_in_is_refused_at_the_import() {
+    for (source, name) in [
+        ("from math import sqrt as print\nprint(1)\n", "print"),
+        ("import math as print\nprint(1)\n", "print"),
+        ("from math import pi as len\n? len([1])\n", "len"),
+        ("import math as len\n", "len"),
+        ("from math import pi as float\n? float(1)\n", "float"),
+        ("import math as float\n", "float"),
+        ("from math import sqrt as release\n", "release"),
+        ("import math as release\n", "release"),
+    ] {
+        // The file is refused on the import alone: the name stays that of
+        // the built-in for the rest of the file.
+        let diagnostic = refusal_alone(source);
+        assert_eq!(diagnostic.function, "module", "{source:?}");
+        assert_eq!((diagnostic.line, diagnostic.column), (1, 1), "{source:?}");
+        assert_eq!(
+            diagnostic.message,
+            format!(
+                "an import: `{name}` is a name of the built-ins; the native path does not re-bind it"
+            ),
+            "{source:?}"
+        );
+    }
+    // The module and the name come first: the statement is refused for what
+    // is wrong with it, in the order it is written.
+    for (source, message) in [
+        (
+            "import json as print\n",
+            "an import: the module `json` is not known to the native path; `math` is",
+        ),
+        (
+            "from math import floor as print\n",
+            "an import: `floor` is not a name of the module `math`; `pi` and `sqrt` are",
+        ),
+    ] {
+        assert_eq!(refusal_alone(source).message, message, "{source:?}");
+    }
+    // In a block of the top level, the import keeps its own refusal.
+    let diagnostic = refusal_alone("let c = 1\nif c != 0\n    import math as print\n");
+    assert_eq!(diagnostic.function, "module");
+    assert_eq!((diagnostic.line, diagnostic.column), (3, 5));
+    assert_eq!(
+        diagnostic.message,
+        "an import: `print` is a name of the built-ins; the native path does not re-bind it"
+    );
+}
+
+/// The hiding of an import is positional (AZ-0121): a local hides the import
+/// from its assignment on, so a use before the assignment is the import, and
+/// an import never re-binds a local. An attribute call through an alias goes
+/// to the module even if a function of the file carries the alias, and a
+/// function of the file that carries an imported name is the callee of a
+/// call by that name, whatever the order of the import and of the function.
+#[test]
+fn a_local_hides_the_import_from_its_assignment_on_and_an_alias_goes_to_the_module() {
+    let module = translated("from math import sqrt\n? sqrt(4)\nsqrt = 5\n").expect("admitted");
+    assert_eq!(
+        shape(function(&module, "module")),
+        vec![
+            "const.int 4",
+            "unary i2f",
+            "unary fsqrt",
+            "box",
+            "print",
+            "const.int 5"
+        ]
+    );
+    let diagnostic = refusal_alone("sqrt = 5\nfrom math import sqrt\n? sqrt(4)\n");
+    assert_eq!(
+        diagnostic.message,
+        "a call of `sqrt`, which is a local of the function"
+    );
+    let module = translated("import math as m\nfn m()\n    1\n? m.sqrt(4)\n").expect("admitted");
+    assert_eq!(
+        shape(function(&module, "module")),
+        vec!["const.int 4", "unary i2f", "unary fsqrt", "box", "print"]
+    );
+    let module =
+        translated("fn sqrt(x)\n    x * 2\nfrom math import sqrt\n? sqrt(4)\n").expect("admitted");
+    assert_eq!(
+        shape(function(&module, "module")),
+        vec!["const.int 4", "call @sqrt", "box", "print"]
+    );
 }

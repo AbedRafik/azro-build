@@ -228,6 +228,54 @@ fn the_import_of_a_module_compiles_from_source_and_runs_natively() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+/// AZ-0121 (the decision (370); V-1 of VERIFY-68): the native path keeps
+/// IEEE for `math.sqrt` of a negative argument. `fsqrt` is the intrinsic
+/// `llvm.sqrt.f64`: `math.sqrt(-1)` prints `nan` and `math.sqrt(-0.0)`
+/// prints `-0.0`, the status is 0 and no error is raised; the retired
+/// interpreter raised an arithmetic error for it (a deduction from its
+/// removed source). `math.pi()` prints the constant.
+#[test]
+fn the_square_root_of_a_negative_argument_keeps_ieee_and_raises_nothing() {
+    let output = native_source(
+        "import math\n? math.sqrt(-1)\n? math.sqrt(-0.0)\n? math.pi()\n",
+        "import_sqrt_negative",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "nan\n-0.0\n3.141592653589793\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0121 (the decision (371); V-2 of VERIFY-68): an import never re-binds
+/// the name of a built-in. Refused at the import, by name.
+#[test]
+fn an_import_that_binds_the_name_of_a_built_in_is_refused_at_the_import() {
+    source::refused_by_the_translation(
+        "import math as print\nprint(1)\n",
+        "import_builtin_name",
+        "an import: `print` is a name of the built-ins; the native path does not re-bind it",
+        1,
+        1,
+    );
+}
+
+/// AZ-0121 (V-3 of VERIFY-68): an import inside a block of the top level is
+/// refused with the text of the gate.
+#[test]
+fn an_import_inside_a_block_of_the_top_level_is_refused_by_name() {
+    source::refused_by_the_translation(
+        "let c = 1\nif c != 0\n    import math\n",
+        "import_in_a_block",
+        "an import inside a block of the top level: an import binds at the top level of the file \
+         alone",
+        3,
+        5,
+    );
+}
+
 /// AZ-0121, slice 1: `import math as m` binds the alias to the module.
 /// `m.pi()` is the constant and `m.sqrt(x)` the square root.
 #[test]
