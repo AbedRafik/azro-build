@@ -1211,10 +1211,11 @@ fn a_ret_of_a_merge_of_two_built_strings_releases_the_handle_the_box_does_not_ca
         "the error return releases everything:\n{g}"
     );
     // Two comparisons of a slot with the carried handle, one per kept slot,
-    // and the release of each in a block of its own.
+    // each branching to a block that releases and a block that keeps, and
+    // the release of each in a block of its own.
     assert_eq!(
         g.lines()
-            .filter(|line| line.trim_start().starts_with("icmp eq i64"))
+            .filter(|line| line.contains(", label %ret.kept."))
             .count(),
         2,
         "{g}"

@@ -924,11 +924,30 @@ fn a_last_use_before_a_raising_operation_of_another_block_is_released_before_the
     assert_eq!(plan.sites[0].point.index, 5, "{plan:?}");
     assert_eq!(text.matches(R21_CALL).count(), 1, "{text}");
     assert_eq!(text.matches("alloca i8").count(), 0, "{text}");
-    let release = text.find(R21_CALL).expect("the release");
-    let division = text.find("@azro_num_floor_div_i64(").expect("the division");
+    // The release is the last instruction of the block of the read, after
+    // the comparison of the header and right before the branch of the
+    // conditional expression that leads to the division. LLVM prints the
+    // blocks in the order it created them, so the text is read per block.
+    let lines: Vec<&str> = text.lines().collect();
+    let release = lines
+        .iter()
+        .position(|line| line.contains(R21_CALL))
+        .expect("the release");
+    let header = lines
+        .iter()
+        .position(|line| line.contains("icmp sgt i64"))
+        .expect("the comparison of the header");
     assert!(
-        release < division,
-        "the release precedes the division:\n{text}"
+        header < release,
+        "the release follows the read and the header:\n{text}"
+    );
+    assert!(
+        lines[release + 1].trim_start().starts_with("br i1"),
+        "the release precedes the branch of the conditional expression:\n{text}"
+    );
+    assert!(
+        text.contains("@azro_num_floor_div_i64("),
+        "the division raises through R5:\n{text}"
     );
     // The failure: the divisor is zero, the division fails, and the owner is
     // released exactly once, before the error edge.
