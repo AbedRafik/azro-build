@@ -1,5 +1,5 @@
 # Freezes lists: the literal, indexing from the start and the end, the length,
-# assignment to an index, mixed elements, nesting and element-wise equality.
+# assignment to an index, mixed elements and nesting.
 nums = [1, 2, 3]
 ? nums
 ? nums[0]

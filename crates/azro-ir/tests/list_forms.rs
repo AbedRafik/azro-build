@@ -2,8 +2,9 @@
 //! managed collections, section 4): `list.new`, `list.len`, `list.get`,
 //! `list.set` and `list.append` print as written, verify in a function with
 //! its `err` block, and are refused by V13 when the list, an element or the
-//! stored value is not a box, or when the index is neither an `int`, a `bool`
-//! nor a box.
+//! stored value is not a box, or when the index is neither an `int` nor a
+//! box (a `bool` index included: the lowering checks a box through R16 and
+//! takes an `int` as it is, nothing else).
 
 use azro_ir::printer::print_instruction;
 use azro_ir::verify::{VerifierError, verify_module};
@@ -307,7 +308,7 @@ fn an_element_or_a_value_that_is_not_a_box_is_refused_by_v13() {
 }
 
 #[test]
-fn an_index_that_is_neither_int_bool_nor_a_box_is_refused_by_v13() {
+fn an_index_that_is_neither_int_nor_a_box_is_refused_by_v13() {
     let text = ins(Some("s"), Some(Type::Str), Op::ConstStr("index".to_owned()));
     for op in [
         Op::ListGet {
@@ -335,6 +336,72 @@ fn an_index_that_is_neither_int_bool_nor_a_box_is_refused_by_v13() {
         assert_eq!(error.id, "V13", "{error}");
         assert!(error.message.contains("operand 1"), "{error}");
     }
+}
+
+/// The index of a read or of a store is an `int` or a box (C2 of VERIFY-41):
+/// a `bool` is refused by V13, since the lowering takes an `int` as it is
+/// and checks anything else as a box through R16, and a `bool` is no box.
+/// The translation boxes a `bool` index itself, so the module comes from a
+/// hand-built function.
+#[test]
+fn a_bool_index_is_refused_by_v13() {
+    let boolean = ins(Some("flag"), None, Op::ConstBool(true));
+    for op in [
+        Op::ListGet {
+            list: v("a"),
+            index: v("flag"),
+        },
+        Op::ListSet {
+            list: v("a"),
+            index: v("flag"),
+            value: v("a"),
+        },
+    ] {
+        let result = if matches!(op, Op::ListSet { .. } | Op::ListAppend { .. }) {
+            None
+        } else {
+            Some("x")
+        };
+        let error = refused(vec![
+            int("k"),
+            boxed("a", "k"),
+            boolean.clone(),
+            ins(result, None, op),
+        ]);
+        assert_eq!(error.id, "V13", "{error}");
+        assert!(error.message.contains("operand 1"), "{error}");
+        assert!(error.message.contains("bool"), "{error}");
+    }
+    // An `int` and a box are the two admitted indexes.
+    let instrs = vec![
+        int("k"),
+        boxed("a", "k"),
+        ins(
+            Some("l"),
+            Some(Type::Dynamic),
+            Op::ListNew {
+                elements: vec![v("a")],
+            },
+        ),
+        ins(Some("n"), Some(Type::Int), Op::ConstInt(0)),
+        ins(
+            Some("e"),
+            Some(Type::Dynamic),
+            Op::ListGet {
+                list: v("l"),
+                index: v("n"),
+            },
+        ),
+        ins(
+            Some("f"),
+            Some(Type::Dynamic),
+            Op::ListGet {
+                list: v("l"),
+                index: v("a"),
+            },
+        ),
+    ];
+    verify_module(&module_of(instrs, true)).unwrap_or_else(|report| panic!("{report}"));
 }
 
 #[test]

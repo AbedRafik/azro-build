@@ -37,8 +37,8 @@ const R5: (&str, &str) = ("R5", "operand kinds");
 const R6: (&str, &str) = ("R6", "block structure");
 /// V13 (AZ-0099, slice 4b; the plan of the collections, section 4): the five
 /// list forms take a box for the list, for every element and for the stored
-/// value, and an index that is an `int`, a `bool` or a box; the lowering
-/// checks an index that is not an `int` through R16 before the service.
+/// value, and an index that is an `int` or a box; the lowering checks an
+/// index that is not an `int` through R16 before the service.
 const V13: (&str, &str) = ("V13", "list forms");
 
 /// A failure of the verifier.
@@ -2155,10 +2155,10 @@ fn explicit_values(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierErr
 
 /// V13 (AZ-0099, slice 4b): the five list forms take a box for the list,
 /// for every element of a `list.new` and for the value of a `list.set` or a
-/// `list.append`; the index of a `list.get` or a `list.set` is an `int`, a
-/// `bool` or a box, which the lowering checks through R16 unless it is an
-/// `int`. An owner or a reference of the explicit domain never reaches them
-/// (V12 covers that through the uses).
+/// `list.append`; the index of a `list.get` or a `list.set` is an `int` or a
+/// box, which the lowering checks through R16 unless it is an `int`. An
+/// owner or a reference of the explicit domain never reaches them (V12
+/// covers that through the uses).
 fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
     let takes_box =
         |facts: &FnFacts, u: Use<'_>, name: &str, position: &str| -> Result<(), VerifierError> {
@@ -2209,8 +2209,11 @@ fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
     Ok(())
 }
 
-/// V13 for the index of a `list.get` or a `list.set`: an `int`, a `bool` or
-/// a box (the lowering checks the last two through R16 before the service).
+/// V13 for the index of a `list.get` or a `list.set`: an `int`, which the
+/// lowering takes as it is, or a box, which the lowering checks through R16
+/// before the service. A `bool` is neither: the lowering would refuse it as
+/// an internal error, so the verifier refuses it here (C2 of VERIFY-41); the
+/// translation boxes any index that is not an `int` or a box.
 fn takes_index(
     facts: &FnFacts,
     index: &ValueId,
@@ -2218,12 +2221,12 @@ fn takes_index(
     position: &str,
 ) -> Result<(), VerifierError> {
     match facts.type_of(index) {
-        Some(Type::Int | Type::Bool) => Ok(()),
+        Some(Type::Int) => Ok(()),
         Some(actual) if is_box(actual) => Ok(()),
         Some(actual) => Err(failure(
             V13,
             position.to_owned(),
-            format!("{name} takes int, bool or a box for operand 1 and got {actual}"),
+            format!("{name} takes int or a box for operand 1 and got {actual}"),
         )),
         None => Ok(()),
     }
