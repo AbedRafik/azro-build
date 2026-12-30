@@ -596,6 +596,7 @@ pub fn translate_function(
         lines,
         false,
         &HashSet::new(),
+        &HashMap::new(),
     )
     .map_err(|refusal| match refusal {
         Refusal::Outside(outside) => outside,
