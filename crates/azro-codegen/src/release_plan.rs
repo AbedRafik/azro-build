@@ -578,13 +578,28 @@ fn before_raise_of(
             }
             // The rest of the block: a new value of the owner ends the
             // current one; a read of one of its values refuses the candidate.
-            let sound = block.instrs[index..].iter().all(|later| match &later.op {
-                azro_ir::Op::MemBlockRead { pointer } => !uses_owner(pointer),
-                azro_ir::Op::MemBlockBorrow { owner: value }
-                | azro_ir::Op::MemBlockRelease { owner: value } => !uses_owner(value),
-                azro_ir::Op::MemBlockAlloc { .. } => later.result.as_ref().is_none_or(uses_owner),
-                _ => true,
-            });
+            let mut sound = true;
+            for later in &block.instrs[index..] {
+                match &later.op {
+                    // A new value of the owner ends the current one.
+                    azro_ir::Op::MemBlockAlloc { .. }
+                        if later.result.as_ref().is_some_and(uses_owner) =>
+                    {
+                        break;
+                    }
+                    azro_ir::Op::MemBlockRead { pointer } if uses_owner(pointer) => sound = false,
+                    azro_ir::Op::MemBlockBorrow { owner: value }
+                    | azro_ir::Op::MemBlockRelease { owner: value }
+                        if uses_owner(value) =>
+                    {
+                        sound = false;
+                    }
+                    _ => {}
+                }
+                if !sound {
+                    break;
+                }
+            }
             if sound {
                 let point = IrPoint {
                     block: block.label.to_string(),
