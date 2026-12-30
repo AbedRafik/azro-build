@@ -3610,14 +3610,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let Some(global) = self.globals.get(slot).copied() else {
             return Err(unsupported(
                 position,
-                format!("store.box {slot}"),
+                format!("store.box ${slot}"),
                 MODULE_SLOT_OUTSIDE,
             ));
         };
         if self.ir.name.as_str() != MODULE_BODY {
             return Err(unsupported(
                 position,
-                format!("store.box {slot}"),
+                format!("store.box ${slot}"),
                 MODULE_SLOT_OUTSIDE,
             ));
         }
@@ -3749,7 +3749,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let Some(global) = self.globals.get(slot).copied() else {
             return Err(unsupported(
                 position,
-                format!("load.global {slot}"),
+                format!("load.global ${slot}"),
                 MODULE_SLOT_OUTSIDE,
             ));
         };
