@@ -2703,6 +2703,19 @@ fn dy_call(
     let name = unsafe { descriptor_name(descriptor) }
         .map(|name| String::from_utf8_lossy(name).into_owned())
         .unwrap_or_default();
+    // Step 1, for a function of the program: the limit of the call-depth
+    // bracket comes before the argument checks (ABI 6.3). A call at the limit
+    // fails with the code 5 whatever its arguments; `call_depth` is unchanged.
+    let function = callee.kind() == kind::FUNCTION;
+    if function {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        let new_depth = thread.call_depth.saturating_add(1);
+        if new_depth > thread.max_call_depth {
+            let code = unsafe { azro_err_raise(ctx, err::STACK_OVERFLOW) };
+            return code;
+        }
+    }
     // Step 2: the argument checks, in the order of the interpreter. The
     // compiler of this slice writes no default on a parameter.
     let param_count = descriptor.param_count;
@@ -2789,20 +2802,13 @@ fn dy_call(
             Some(_) => {}
         }
     }
-    // Step 1, for a function of the program: the call-depth bracket. The
-    // failed call does not count: `call_depth` is unchanged, R7 stores the
-    // code 5 and the service returns it.
-    let function = callee.kind() == kind::FUNCTION;
+    // The depth is entered for the call itself, once the arguments are
+    // admitted: a refused call does not count and leaves `call_depth` as it
+    // was (ABI 6.3).
     if function {
         // SAFETY: `ctx` is a live thread state of this runtime.
         let thread = unsafe { &mut *ctx };
-        let new_depth = thread.call_depth.saturating_add(1);
-        if new_depth > thread.max_call_depth {
-            let code = unsafe { azro_err_raise(ctx, err::STACK_OVERFLOW) };
-            return code;
-        }
-        // SAFETY: `ctx` is a live thread state of this runtime.
-        unsafe { (*ctx).call_depth = new_depth };
+        unsafe { (*ctx).call_depth = thread.call_depth.saturating_add(1) };
     }
     // Step 3: the entry binds the arguments and runs the body.
     // SAFETY: the arguments are borrowed for the call, as the entry expects.

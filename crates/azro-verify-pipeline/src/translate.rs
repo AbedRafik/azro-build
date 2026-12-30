@@ -2275,7 +2275,12 @@ impl<'a> Builder<'a> {
 
     /// Whether `value` is a box already.
     fn is_box(&self, value: &ValueId) -> bool {
-        matches!(self.type_of(value), Type::Dynamic | Type::Union(_))
+        // A function value is a box too (AZ-0066): the print and the list
+        // literal take it as one.
+        matches!(
+            self.type_of(value),
+            Type::Dynamic | Type::Union(_) | Type::Function
+        )
     }
 
     /// The condition of a control-flow construct of the native entry: a
@@ -3020,6 +3025,9 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
+                // The name is read here: a reference above the definition of
+                // the function is a read before a definition, as a call is.
+                script.read(name, self.lines.position(span.start));
                 return Ok(self.compute_typed(
                     "f",
                     Op::FnRef {

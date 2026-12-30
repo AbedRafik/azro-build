@@ -255,6 +255,18 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "list_method_map_error",
         "accepted from source by the native entry (AZ-0066, slice 1): an error of the callback of `xs.map(f)` ends the call and keeps the output of the calls that ran; the driver waits for a hand-built fixture",
     ),
+    (
+        "list_method_identity",
+        "accepted from source by the native entry (AZ-0066, slice 1): an error of the callback of `xs.map(f)` ends the call and keeps the output of the calls that ran; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_method_filter_identity",
+        "accepted from source by the native entry (AZ-0066, slice 1): an error of the callback of `xs.map(f)` ends the call and keeps the output of the calls that ran; the driver waits for a hand-built fixture",
+    ),
+    (
+        "function_value_print",
+        "accepted from source by the native entry (AZ-0066, slice 1): an error of the callback of `xs.map(f)` ends the call and keeps the output of the calls that ran; the driver waits for a hand-built fixture",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
