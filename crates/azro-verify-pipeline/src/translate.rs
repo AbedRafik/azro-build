@@ -230,7 +230,7 @@ use azro_ir::{
     BLOCK_ALIGN, BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, OperatorCode,
     Param, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
 };
-use azro_ownership::{Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Position};
+use azro_ownership::{Argument, Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Position};
 
 use crate::Outside;
 use crate::lines::Lines;
@@ -3860,6 +3860,17 @@ impl<'a> Builder<'a> {
             }
             values.push(value);
         }
+        // The ownership fact of the call (AZ-0145): recorded after the reads
+        // of its arguments, as the instruction follows their evaluation. The
+        // arguments it names are the locals a call reads by their name alone.
+        let arguments = args
+            .iter()
+            .filter_map(|arg| match &arg.node {
+                ExprKind::Name(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        script.call(name, arguments, self.lines.position(expr.span.start));
         let call = Op::Call {
             callee: FnName::new(name.clone()),
             args: values,
@@ -4162,6 +4173,16 @@ enum Event {
         value: Option<String>,
         at: Position,
     },
+    /// A call of a function of the file, which may fail: the analysis
+    /// derives from it the edge of the error block and the ladder that
+    /// releases there every owner held across the call (AZ-0145). The
+    /// arguments are the names of the locals the call reads; an argument
+    /// of another form has its reads recorded before the call.
+    Call {
+        callee: String,
+        arguments: Vec<String>,
+        at: Position,
+    },
     // The forms of the explicit domain (AZ-0145, section 1.4, item 3),
     // replayed through the builder of `azro-ownership`.
     /// `own o`: an owner declared, not initialized.
@@ -4246,6 +4267,14 @@ impl Script {
     fn return_(&mut self, value: Option<&str>, at: Position) {
         self.events.push(Event::Return {
             value: value.map(str::to_owned),
+            at,
+        });
+    }
+
+    fn call(&mut self, callee: &str, arguments: Vec<String>, at: Position) {
+        self.events.push(Event::Call {
+            callee: callee.to_owned(),
+            arguments,
             at,
         });
     }
@@ -4347,6 +4376,22 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
                     Operand::Place(place(local_id(locals, name)))
                 });
                 builder.return_(operand, *at);
+            }
+            // A call of a function of the file may fail: its statement
+            // carries the error edge of the CFG to the block of error
+            // handling, where the ladder releases the owners held across
+            // it. Each argument named is read by the call (`Argument::Read`:
+            // an owner or a reference is no argument, rule 4).
+            Event::Call {
+                callee,
+                arguments,
+                at,
+            } => {
+                let arguments = arguments
+                    .iter()
+                    .map(|name| Argument::Read(place(local_id(locals, name))))
+                    .collect();
+                builder.call(callee, arguments, true, *at);
             }
             // The explicit domain: an owner is a local of pure memory, its
             // initialization an `Init`, a reference a shared reference local.

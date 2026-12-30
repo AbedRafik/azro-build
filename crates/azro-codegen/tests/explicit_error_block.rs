@@ -1,18 +1,18 @@
-//! The ladder of the block of error handling, lowered and run natively
-//! (AZ-0145, slice 2; `llvm23-1`): an explicit function that holds owners
-//! across a call that may fail releases each of them exactly once on the
-//! failure of the call, by the ladder the ownership analysis builds for the
-//! block of error handling, and exactly once on its return.
+//! The ladder of the block of error handling, built from the source, lowered
+//! and run natively (AZ-0145, slices 2 and 3; `llvm23-1`): an explicit
+//! function that holds owners across a call that may fail releases each of
+//! them exactly once on the failure of the call, by the ladder the ownership
+//! analysis builds for the block of error handling, and exactly once on its
+//! return.
 //!
-//! The translation records no call in the ownership body today (F1 of the
-//! findings of BACKEND-66): the analysis of a translated program publishes
-//! no error edge and no ladder. So the programs are translated from their
-//! source text, and the publication of the explicit function receives the
-//! tables the analysis publishes for a call that may fail, as the fixtures
-//! of TYPES-14 pin them (F1 and F2): the real Typed IR, the real lowering
-//! through [`compile_slice_with_releases`], the real runtime. The day the
-//! translation records the calls, `compile_source` publishes the tables
-//! itself and these programs become native tests of the translation.
+//! The translation records the call in the ownership body (`Event::Call` of
+//! `translate.rs`, replayed through `BodyBuilder::call`), so the analysis
+//! publishes the error edge of the call and the ladder from the source text
+//! alone: the programs go through the native entry ([`compile_source`]), the
+//! real translation, the real analysis, the real lowering and the real
+//! runtime. No table is written by hand (F1 and F2 of the findings of
+//! BACKEND-66: before the event, the analysis published no cleanup and the
+//! plan no ladder for these three sources).
 //!
 //! The lowered text binds the lowering: the `err` block names each release
 //! of the ladder once, an action under the drop flag of its path behind the
@@ -24,16 +24,9 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-
 use azro_codegen::abi::mangle_function;
 use azro_codegen::link::{link_executable, locate_runtime_staticlib};
-use azro_codegen::{CompileOptions, CompiledSlice, compile_slice_with_releases, release_plan};
-use azro_ownership::{
-    Analysis, BlockId, Cleanup, CleanupAction, DropFlag, ExitKind, LastUseRelease, LocalId, Point,
-    Position, ReleaseMode,
-};
-use azro_verify_pipeline::{ExplicitFunction, translate_module_with_ownership};
+use azro_codegen::{CompileOptions, CompiledSlice, compile_source, release_plan};
 use common::source;
 use common::{PROGRAM_LIMIT_SECONDS, run_program};
 
@@ -41,13 +34,14 @@ use common::{PROGRAM_LIMIT_SECONDS, run_program};
 const BOOM: &str = "fn boom(x: int) -> int:\n    return 1 // x\n\n";
 
 /// Two owners held across a call that may fail: the ladder releases both,
-/// unconditionally, and so does the return.
+/// unconditionally, and so does the ordinary path.
 const TWO_OWNERS: &str = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
                           own b = alloc int(2)\n    let t = boom(c)\n    \
                           return *a + *b + t\n\n";
 /// A path acquired after the first call that may fail (F2, shape (i), of the
 /// findings of TYPES-14): `b` holds a value at the second call alone, so the
-/// ladder releases it under its drop flag, which the return does not read.
+/// ladder releases it under its drop flag, which the ordinary path does not
+/// read.
 const LATE_PATH: &str = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
                          let u = boom(c)\n    own b = alloc int(2)\n    let v = boom(1 - c)\n    \
                          return *a + *b + u + v\n\n";
@@ -61,167 +55,49 @@ const R21_CALL: &str = "call void @azro_mem_block_release";
 /// The error of `boom(0)`, as the retired interpreter reports it.
 const DIVISION_BY_ZERO: &str = "error: arithmetic error: division by zero\n";
 
-/// The position of the statement of line `line` of the published function
-/// (`BOOM` holds two lines and a blank one, so `hold` starts at line 4).
-fn statement_at(explicit: &ExplicitFunction, line: usize) -> Position {
-    explicit
-        .statements
-        .iter()
-        .find(|statement| statement.start.line == line)
-        .map(|statement| statement.start)
-        .unwrap_or_else(|| panic!("no statement begins at line {line}"))
+/// The options of a compilation named `tag`. The output directory is named
+/// after the tag and after the test that compiles: the tests of this file run
+/// in parallel threads and two of them compile the same program under the
+/// same tag.
+fn options(tag: &str) -> CompileOptions {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("test")
+        .replace('/', "_");
+    source::options(&format!("{tag}.{test}"))
 }
 
-fn action(place: &str, local: usize, mode: ReleaseMode) -> CleanupAction {
-    CleanupAction {
-        local: LocalId(local),
-        place: place.to_owned(),
-        mode,
-    }
-}
-
-fn cleanup(exit: ExitKind, position: Position, actions: Vec<CleanupAction>) -> Cleanup {
-    Cleanup {
-        exit,
-        point: Point::new(BlockId(0), 0),
-        position,
-        actions,
-    }
-}
-
-/// An analysis with these tables and nothing else.
-fn tables(
-    cleanup: Vec<Cleanup>,
-    drop_flags: Vec<DropFlag>,
-    sites: Vec<LastUseRelease>,
-) -> Analysis {
-    Analysis {
-        cleanup,
-        drop_flags,
-        last_use_releases: sites,
-        ..Analysis::default()
-    }
-}
-
-/// The tables the analysis publishes for TWO_OWNERS: the ladder at the
-/// position of the call, and the cleanup of the return; no drop flag.
-fn two_owners(explicit: &ExplicitFunction) -> Analysis {
-    let both = || {
-        vec![
-            action("a", 1, ReleaseMode::Always),
-            action("b", 2, ReleaseMode::Always),
-        ]
-    };
-    tables(
-        vec![
-            cleanup(ExitKind::ErrorBlock, statement_at(explicit, 7), both()),
-            cleanup(ExitKind::Return, statement_at(explicit, 8), both()),
-        ],
-        Vec::new(),
-        Vec::new(),
-    )
-}
-
-/// The tables of LATE_PATH: the ladder releases `a` unconditionally and `b`
-/// under its drop flag, set by the allocation of `b` and cleared by the
-/// release of the return, which names `b` unconditionally.
-fn late_path(explicit: &ExplicitFunction) -> Analysis {
-    let allocated = statement_at(explicit, 7);
-    let returned = statement_at(explicit, 9);
-    tables(
-        vec![
-            cleanup(
-                ExitKind::ErrorBlock,
-                statement_at(explicit, 8),
-                vec![
-                    action("a", 1, ReleaseMode::Always),
-                    action("b", 2, ReleaseMode::IfFlag(0)),
-                ],
-            ),
-            cleanup(
-                ExitKind::Return,
-                returned,
-                vec![
-                    action("a", 1, ReleaseMode::Always),
-                    action("b", 2, ReleaseMode::Always),
-                ],
-            ),
-        ],
-        vec![DropFlag {
-            id: 0,
-            local: LocalId(2),
-            place: "b".to_owned(),
-            set_at: vec![allocated],
-            clear_at: vec![returned],
-        }],
-        Vec::new(),
-    )
-}
-
-/// The tables of EARLY_LAST_USE: `a` is released at its last use, before the
-/// call; the ladder and the return name `b` alone.
-fn early_last_use(explicit: &ExplicitFunction) -> Analysis {
-    tables(
-        vec![
-            cleanup(
-                ExitKind::ErrorBlock,
-                statement_at(explicit, 8),
-                vec![action("b", 2, ReleaseMode::Always)],
-            ),
-            cleanup(
-                ExitKind::Return,
-                statement_at(explicit, 9),
-                vec![action("b", 2, ReleaseMode::Always)],
-            ),
-        ],
-        Vec::new(),
-        vec![LastUseRelease {
-            local: LocalId(1),
-            place: "a".to_owned(),
-            point: Point::new(BlockId(0), 5),
-            position: statement_at(explicit, 6),
-            mode: ReleaseMode::Always,
-        }],
-    )
-}
-
-/// Compiles `program` (named `tag`), the publication of `hold` carrying the
-/// tables `analysis_of` in place of those of its analysis, links it with the
-/// runtime and runs it. The plan the lowering followed comes with it.
-fn native(
-    program: &str,
-    tag: &str,
-    analysis_of: fn(&ExplicitFunction) -> Analysis,
-) -> (
-    release_plan::ReleasePlan,
-    CompiledSlice,
-    std::process::Output,
-) {
-    let parsed = azro_parser::parse(program).unwrap_or_else(|error| panic!("{tag}: {error}"));
-    let mut translated = translate_module_with_ownership(&parsed, tag, program)
+/// The plan of the releases of `hold` of `program`: what the analysis
+/// publishes for the source and the lowering follows.
+fn plan_of(program: &str, tag: &str) -> release_plan::ReleasePlan {
+    let module = azro_parser::parse(program).unwrap_or_else(|error| panic!("{tag}: {error}"));
+    let translated = azro_verify_pipeline::translate_module_with_ownership(&module, tag, program)
         .unwrap_or_else(|error| panic!("{tag} does not translate: {error:?}"));
-    let mut publication = translated
-        .explicit
-        .remove("hold")
-        .expect("`hold` is published");
     let function = translated
         .module
         .functions
         .iter()
         .find(|f| f.name.as_str() == "hold")
         .expect("`hold` is in the module");
-    publication.analysis = analysis_of(&publication);
-    let plan = release_plan::plan(function, &publication)
-        .unwrap_or_else(|error| panic!("{tag}: the plan is not built: {error}"));
-    let explicit: BTreeMap<String, ExplicitFunction> =
-        BTreeMap::from([("hold".to_owned(), publication)]);
-    let options: CompileOptions = source::options(&format!(
-        "{tag}.{}",
-        std::thread::current().name().unwrap_or("test")
-    ));
+    release_plan::plan(function, &translated.explicit["hold"])
+        .unwrap_or_else(|error| panic!("{tag}: the plan is not built: {error}"))
+}
+
+/// Compiles `program` (named `tag`) through the native entry, links it with
+/// the runtime, runs it, and comes with the plan the lowering followed.
+fn native(
+    program: &str,
+    tag: &str,
+) -> (
+    release_plan::ReleasePlan,
+    CompiledSlice,
+    std::process::Output,
+) {
+    let plan = plan_of(program, tag);
+    let options = options(tag);
     let program_path = options.out_dir.join("program");
-    let compiled = compile_slice_with_releases(&translated.module, &explicit, &options)
-        .unwrap_or_else(|error| panic!("{tag}: the module does not compile: {error}"));
+    let compiled = compile_source(program, tag, &options)
+        .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
     link_executable(&compiled.object_path, &runtime, &program_path)
         .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
@@ -285,7 +161,7 @@ fn program(hold: &str, argument: &str) -> String {
 
 #[test]
 fn two_owners_across_a_call_are_released_once_on_the_failure_and_once_on_the_return() {
-    let (plan, compiled, output) = native(&program(TWO_OWNERS, "1"), "two_owners_ok", two_owners);
+    let (plan, compiled, output) = native(&program(TWO_OWNERS, "1"), "two_owners_ok");
     let (stdout, stderr) = lines(&output);
     assert_eq!(
         (output.status.code(), stdout.as_str(), stderr.as_str()),
@@ -293,6 +169,8 @@ fn two_owners_across_a_call_are_released_once_on_the_failure_and_once_on_the_ret
         "1 + 2 + boom(1) = 4"
     );
     let hold = function_text(&compiled.ir_before, "two_owners_ok", "hold");
+    // Two releases on the ordinary path (the last uses of `a` and `b` in the
+    // `return`) and two in the ladder: one per owner on each path.
     assert_eq!(plan.release_count, 4, "{plan:?}");
     assert_eq!(hold.matches(R21_CALL).count(), 4, "{hold}");
     let err = block(hold, "b_err");
@@ -305,7 +183,7 @@ fn two_owners_across_a_call_are_released_once_on_the_failure_and_once_on_the_ret
     // No drop flag: both actions are unconditional.
     assert!(!hold.contains("alloca i8"), "{hold}");
 
-    let (_, compiled, output) = native(&program(TWO_OWNERS, "0"), "two_owners_fail", two_owners);
+    let (_, compiled, output) = native(&program(TWO_OWNERS, "0"), "two_owners_fail");
     let (stdout, stderr) = lines(&output);
     assert_eq!(
         (output.status.code(), stdout.as_str(), stderr.as_str()),
@@ -323,7 +201,7 @@ fn two_owners_across_a_call_are_released_once_on_the_failure_and_once_on_the_ret
 #[test]
 fn a_path_acquired_after_a_call_is_released_under_its_flag_when_a_later_call_fails() {
     // `boom(2)` is 0 and `boom(-1)` is -1: both calls return.
-    let (plan, compiled, output) = native(&program(LATE_PATH, "2"), "late_path_ok", late_path);
+    let (plan, compiled, output) = native(&program(LATE_PATH, "2"), "late_path_ok");
     let (stdout, stderr) = lines(&output);
     assert_eq!(
         (output.status.code(), stdout.as_str(), stderr.as_str()),
@@ -357,7 +235,7 @@ fn a_path_acquired_after_a_call_is_released_under_its_flag_when_a_later_call_fai
 
     // The first call fails: `b` was never allocated, its flag is clear, and
     // the ladder releases `a` alone.
-    let (_, _, output) = native(&program(LATE_PATH, "0"), "late_path_early", late_path);
+    let (_, _, output) = native(&program(LATE_PATH, "0"), "late_path_early");
     let (stdout, stderr) = lines(&output);
     assert_eq!(
         (output.status.code(), stdout.as_str(), stderr.as_str()),
@@ -365,7 +243,7 @@ fn a_path_acquired_after_a_call_is_released_under_its_flag_when_a_later_call_fai
     );
     // The second call fails: `b` holds its block, its flag is set, and the
     // ladder releases it once under the flag.
-    let (_, _, output) = native(&program(LATE_PATH, "1"), "late_path_late", late_path);
+    let (_, _, output) = native(&program(LATE_PATH, "1"), "late_path_late");
     let (stdout, stderr) = lines(&output);
     assert_eq!(
         (output.status.code(), stdout.as_str(), stderr.as_str()),
@@ -375,11 +253,7 @@ fn a_path_acquired_after_a_call_is_released_under_its_flag_when_a_later_call_fai
 
 #[test]
 fn an_owner_released_before_the_call_is_not_released_again_by_the_ladder() {
-    let (plan, compiled, output) = native(
-        &program(EARLY_LAST_USE, "0"),
-        "early_use_fail",
-        early_last_use,
-    );
+    let (plan, compiled, output) = native(&program(EARLY_LAST_USE, "0"), "early_use_fail");
     let (stdout, stderr) = lines(&output);
     assert_eq!(
         (output.status.code(), stdout.as_str(), stderr.as_str()),
@@ -393,11 +267,7 @@ fn an_owner_released_before_the_call_is_not_released_again_by_the_ladder() {
     assert!(err.contains("ptr %owner.b."), "{err}");
     assert!(!err.contains("ptr %owner.a."), "{err}");
 
-    let (_, compiled, output) = native(
-        &program(EARLY_LAST_USE, "1"),
-        "early_use_ok",
-        early_last_use,
-    );
+    let (_, compiled, output) = native(&program(EARLY_LAST_USE, "1"), "early_use_ok");
     let (stdout, stderr) = lines(&output);
     assert_eq!(
         (output.status.code(), stdout.as_str(), stderr.as_str()),

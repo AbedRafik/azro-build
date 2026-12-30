@@ -787,6 +787,94 @@ fn an_owner_released_before_the_call_is_not_in_the_ladder() {
     assert_eq!(plan.release_count, 3, "the site, the ladder, the return");
 }
 
+/// The entries sorted by owner: the analysis lists a ladder in the order of
+/// its paths, which the lowering does not depend on.
+fn by_owner(mut entries: Vec<release_plan::ReleaseEntry>) -> Vec<release_plan::ReleaseEntry> {
+    entries.sort_by(|a, b| a.owner.cmp(&b.owner));
+    entries
+}
+
+/// The ladder of `plan`: its point and its entries sorted by owner.
+fn ladder_of(
+    plan: &release_plan::ReleasePlan,
+) -> Option<(IrPoint, Vec<release_plan::ReleaseEntry>)> {
+    plan.ladder
+        .as_ref()
+        .map(|ladder| (ladder.point.clone(), by_owner(ladder.entries.clone())))
+}
+
+/// The ladder of the three sources, built by the analysis from the source
+/// text alone (AZ-0145, slice 3; F2 of the findings of BACKEND-66): the
+/// translation records the call in the ownership body, the analysis
+/// publishes the error edge and the ladder, and the plan places the ladder at
+/// the entry of the `err` block. On the ordinary path every owner is released
+/// at its last use, so the plan holds sites and no exit.
+#[test]
+fn the_ladder_of_the_sources_is_built_from_the_translation() {
+    // Two owners held across the call: the ladder releases both, and so do
+    // the sites of their last uses in the `return`.
+    let plan = plan_of(TWO_OWNERS, "two_owners_source", "hold");
+    let both = || {
+        by_owner(vec![
+            entry("a", ReleaseMode::Always),
+            entry("b", ReleaseMode::Always),
+        ])
+    };
+    assert_eq!(ladder_of(&plan), Some((point("err", 0), both())));
+    assert_eq!(plan.sites.len(), 1, "{plan:?}");
+    assert_eq!(by_owner(plan.sites[0].entries.clone()), both());
+    assert!(plan.exits.is_empty() && plan.flags.is_empty(), "{plan:?}");
+    assert!(plan.sets.is_empty() && plan.clears.is_empty(), "{plan:?}");
+    assert_eq!(plan.release_count, 4, "{plan:?}");
+
+    // A path acquired after the first call: released by the ladder under its
+    // flag, which the site of its last use clears.
+    let plan = plan_of(LATE_PATH, "late_path_source", "hold");
+    assert_eq!(
+        ladder_of(&plan),
+        Some((
+            point("err", 0),
+            by_owner(vec![
+                entry("a", ReleaseMode::Always),
+                // An action of the ladder clears no flag: the function
+                // returns the error right after it.
+                release_plan::ReleaseEntry {
+                    clears: Vec::new(),
+                    ..entry("b", ReleaseMode::IfFlag(0))
+                },
+            ]),
+        ))
+    );
+    assert_eq!(plan.flags.len(), 1, "{plan:?}");
+    assert_eq!(plan.flags[0].owner, "b");
+    assert_eq!(plan.sites.len(), 1, "{plan:?}");
+    // The site of `b` clears its flag: the ladder may read it no more.
+    assert_eq!(
+        by_owner(plan.sites[0].entries.clone()),
+        by_owner(vec![
+            entry("a", ReleaseMode::Always),
+            release_plan::ReleaseEntry {
+                clears: vec![0],
+                ..entry("b", ReleaseMode::Always)
+            },
+        ])
+    );
+    assert_eq!(plan.sets.len(), 1, "{plan:?}");
+    assert_eq!(plan.sets.values().flatten().collect::<Vec<_>>(), vec![&0]);
+    assert!(plan.clears.is_empty(), "{plan:?}");
+    assert_eq!(plan.release_count, 4, "{plan:?}");
+
+    // An owner released before the call: absent from the ladder.
+    let plan = plan_of(EARLY_LAST_USE, "early_last_use_source", "hold");
+    assert_eq!(
+        ladder_of(&plan),
+        Some((point("err", 0), vec![entry("b", ReleaseMode::Always)]))
+    );
+    assert_eq!(plan.sites.len(), 2, "{plan:?}");
+    assert!(plan.flags.is_empty() && plan.exits.is_empty(), "{plan:?}");
+    assert_eq!(plan.release_count, 3, "{plan:?}");
+}
+
 /// A ladder whose `err` block the IR does not hold is refused: the release
 /// would never be emitted.
 #[test]
