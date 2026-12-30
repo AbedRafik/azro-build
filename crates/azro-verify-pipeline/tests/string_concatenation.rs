@@ -399,24 +399,104 @@ fn a_loop_that_carries_a_value_of_another_kind_is_refused_by_the_verifier() {
     );
 }
 
-/// A parameter annotated `str` stays refused, in a concatenation and in a
-/// comparison (the decision (173) of the Director): nothing in the function
-/// proves what a caller passes, until a built string crosses a function
-/// boundary.
+/// A parameter annotated `str` is admitted by the native entry (AZ-0140, the
+/// contract of a built string across a function boundary, which closes the
+/// decision (173) of the Director): the parameter is of type `str`, the
+/// callee concatenates it, compares it, prints it, passes it on and returns
+/// it, and the caller passes it a concatenation, a literal, the result of a
+/// call that returns a string box on every exit, or its own `str` parameter.
+/// Every program passes the verifier of the Typed IR.
 #[test]
-fn a_parameter_annotated_str_stays_refused() {
+fn a_parameter_annotated_str_is_admitted_with_a_string_box_on_every_edge() {
     for source in [
-        "fn f(x: str):\n    return x + \"b\"\n? f(\"a\")\n",
-        "fn f(x: str):\n    return x == \"a\"\n? f(\"a\")\n",
+        "fn f(x: str):\n    ? x + \"!\"\n? f(\"a\" + \"b\")\n",
+        "fn f(x: str):\n    ? x == \"ab\"\n? f(\"a\" + \"b\")\n? f(\"x\")\n",
+        "fn f(x: str):\n    ? x\n? f(\"a\" + \"b\")\n",
+        "fn f(x: str):\n    return x\n? f(\"a\" + \"b\")\n? f(\"a\" + \"b\") == \"ab\"\n",
+        "fn g():\n    return \"a\" + \"b\"\nfn f(x: str):\n    ? x\nfn k():\n    f(g())\n    return 1\n? k()\n",
+        "fn f(x: str):\n    ? x\nfn m(x: str):\n    f(x)\n? m(\"a\" + \"b\")\n",
+        "fn f(x: str):\n    if 1:\n        t = x\n    else:\n        t = \"y\"\n    ? t == \"a\"\n? f(\"a\" + \"b\")\n",
+    ] {
+        let module = translated(source);
+        let callee = module
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == "f")
+            .expect("the callee");
+        assert_eq!(callee.params[0].ty, Type::Str, "{source:?}");
+    }
+}
+
+/// The same parameter receives a `dynamic` argument the string analysis of
+/// the caller does not prove a string box on every edge: the verifier
+/// refuses the call, naming the rule and the definition of the value (a new
+/// list; the result of a call that returns no string box on one exit).
+#[test]
+fn a_dynamic_argument_a_str_parameter_is_not_proved_is_refused_by_the_verifier() {
+    for (source, defined_by) in [
+        (
+            "fn f(x: str):\n    return 0\n? f([1])\n",
+            "defined by `list.new`",
+        ),
+        (
+            "fn g(n):\n    if n:\n        return \"a\" + \"b\"\n    return [1]\n\
+             fn f(x: str):\n    return 0\n? f(g(1))\n",
+            "defined by `call`",
+        ),
     ] {
         let ast = azro_parser::parse(source).expect("the source parses");
-        let diagnostics = translate_module(&ast, "program", source).expect_err("refused");
+        let module = translate_module(&ast, "program", source).expect("the source translates");
+        let report = verify_module(&module).expect_err("the verifier refuses the call");
+        let text = report.to_string();
         assert!(
-            diagnostics[0]
-                .message
-                .contains("the parameter `x`, which is annotated with a type other than `int`"),
-            "{source:?}: {:?}",
-            diagnostics[0].message
+            text.contains("call needs str for argument 1 and got dynamic")
+                && text.contains(defined_by)
+                && text.contains(
+                    "a dynamic argument of a parameter annotated `str` must be a string box on every edge"
+                ),
+            "{source:?}: {text}"
         );
     }
+}
+
+/// A parameter annotated `str` stays outside two fragments: a `mem
+/// explicit` function, where the translation refuses it by name (its
+/// argument may be a built string, a managed object), and the verification,
+/// where the function is refused with the annotation other than `int`.
+#[test]
+fn a_parameter_annotated_str_stays_refused_in_mem_explicit_and_in_the_verification() {
+    let source = "fn f(x: str) mem explicit -> int:\n    return 1\n? f(\"a\")\n";
+    let ast = azro_parser::parse(source).expect("the source parses");
+    let diagnostics = translate_module(&ast, "program", source).expect_err("refused");
+    assert!(
+        diagnostics.iter().any(|diagnostic| diagnostic
+            .message
+            .contains("a parameter annotated `str` inside a `mem explicit` function")
+            && diagnostic.message.contains("E-MEM-MANAGED")),
+        "{diagnostics:?}"
+    );
+
+    let lines = azro_verify_pipeline::lines::Lines::new(source);
+    let defs = ast.functions();
+    let callees: Vec<(String, usize)> = defs
+        .iter()
+        .map(|function| (function.def.name.clone(), function.def.params.len()))
+        .collect();
+    let source = "fn f(x: str):\n    return 1\n";
+    let ast = azro_parser::parse(source).expect("the source parses");
+    let def = &ast.functions()[0];
+    let params = azro_verify_pipeline::translate::check_signature(def.def, def.span)
+        .expect("the signature check admits `str`");
+    let Some(refusal) = azro_verify_pipeline::translate::translate_function(
+        def.def, def.span, params, &callees, &lines,
+    )
+    .err() else {
+        panic!("the verification refuses the parameter");
+    };
+    assert!(
+        refusal.construct.contains("a parameter annotated `str`")
+            && refusal.construct.contains("other than `int`"),
+        "{}",
+        refusal.construct
+    );
 }

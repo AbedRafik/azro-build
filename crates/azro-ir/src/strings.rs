@@ -1,6 +1,7 @@
 //! The string analysis of a function of the Typed IR: which of its values
-//! are string boxes, which may carry a handle, and which of its blocks exit
-//! the function.
+//! are string boxes, which may carry a handle, which of its blocks exit
+//! the function, and which of its values of type `str` may be a built
+//! string.
 //!
 //! A *string box* is a `dynamic` value whose box is `AZVK_STR_STATIC` or
 //! `AZVK_STR` (`docs/architecture/RUNTIME_ABI.md`, 3.3): the box of a `str`
@@ -9,14 +10,14 @@
 //! 4.11), which the lowering builds as the concatenation R18 when this
 //! analysis knows both operands to be string boxes.
 //!
-//! The analysis reads the function alone and needs nothing else: no LLVM and
-//! no side table of the translation. Two callers share it. The verifier, whose
-//! row of the six comparisons of strings `seq` to `sge` admits a `dynamic`
-//! operand only when the analysis proves it a string box
-//! (`verify::operand_types`): the one exception of the type model to a typed
-//! operation that consumes a `dynamic` value is a proved fact of the function,
-//! not an assertion of the producer. And the lowering
-//! (`azro_codegen::abi::string_plan`), which follows the same plan.
+//! The analysis reads the function alone for the rules 1 to 5 and 7, and
+//! needs nothing else: no LLVM and no side table of the translation. Two
+//! callers share it. The verifier, whose row of the six comparisons of
+//! strings `seq` to `sge` admits a `dynamic` operand only when the analysis
+//! proves it a string box (`verify::operand_types`): the one exception of
+//! the type model to a typed operation that consumes a `dynamic` value is a
+//! proved fact of the function, not an assertion of the producer. And the
+//! lowering (`azro_codegen::abi::string_plan`), which follows the same plan.
 //!
 //! # The rules
 //!
@@ -52,12 +53,45 @@
 //! parameter of a block no edge reaches is never assumed: no edge contradicts
 //! it, and nothing proves it either.
 //!
-//! Nothing else is a string box, and nothing else may carry a handle. A
-//! parameter of the function is one never: nothing in the function proves
-//! what a caller passes. The result of a call, an `unbox`, the read of a slot
-//! or the box of a value of another type is one neither. The verifier refuses
-//! such a value as a `dynamic` operand of the six comparisons, and the
-//! lowering builds no concatenation on it.
+//! # The contract of a built string across a function boundary (AZ-0140)
+//!
+//! A built string crosses a function boundary as the rule of the handle says:
+//! the callee releases nothing for an argument it receives, the caller owns
+//! the handle and releases it on each of its exits; a returned box takes the
+//! release of its handle over to the caller. Two rules read what crosses:
+//!
+//! 6. The result of a call of a function whose result is a string box on
+//!    every exit that returns one ([`StringPlan::result_is_string`]) is a
+//!    string box that may carry a handle. The fact is about the callee, so
+//!    the rule needs the module: [`ModuleStrings`] computes it for every
+//!    function at once, from the greatest fixpoint (a function is assumed to
+//!    return a string box on every exit until one of its exits is proven to
+//!    return another value, which a recursive callee needs). The analysis of
+//!    a function alone ([`string_plan`]) knows no callee and proves no call
+//!    result.
+//! 7. A value of type `str` is a static string box (`AZVK_STR_STATIC`) unless
+//!    it may be a built string ([`StringPlan::built`]): a parameter of the
+//!    function of type `str`, whose caller may pass a built string to; a
+//!    block parameter of type `str` an edge passes one of those; the result
+//!    of a call of a function whose result of type `str` may be a built
+//!    string ([`StringPlan::result_may_be_built`], also a fact of the
+//!    module); the result of an `unbox` to `str`. The lowering reads the
+//!    bytes of a static string itself and never those of a built one (M7): a
+//!    comparison with an operand that may be built goes through R22.
+//!
+//! A `dynamic` argument passed to a parameter of type `str` is admitted by
+//! the verifier and by the lowering only when the plan of the caller proves
+//! it a string box on every edge (rules 1 to 3 and 6), since the callee reads
+//! the parameter as a string box: the concatenation of the callee hands it
+//! to R18 and its comparison to R22, which refuse a box of another kind.
+//!
+//! Nothing else is a string box. A parameter of the function of type
+//! `dynamic` is one never: nothing in the function proves what a caller
+//! passes. The result of a call of a function outside rule 6, an `unbox`, the
+//! read of a slot or the box of a value of another type is one neither. The
+//! verifier refuses such a value as a `dynamic` operand of the six
+//! comparisons, the lowering builds no concatenation on it, and both refuse
+//! it as a `dynamic` argument of a parameter of type `str`.
 //!
 //! A block parameter that receives a concatenation result, a new list or a
 //! read element on one edge *may* carry a handle on that edge:
@@ -68,25 +102,27 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::{Function, Instruction, Label, Op, OperatorCode, Terminator, Type, ValueId};
+use crate::{Function, Instruction, Label, Module, Op, OperatorCode, Terminator, Type, ValueId};
 
 /// What a function does with strings of the managed heap, as the verifier
 /// and the lowering read it from the Typed IR alone.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StringPlan<'a> {
     /// The values a concatenation defines: each registers a handle, and the
-    /// function releases every one of them on each of its exits.
+    /// function releases every one of them on each of its exits, except the
+    /// one a `ret` returns with its box (the transfer to the caller).
     pub concatenations: BTreeSet<&'a str>,
     /// The values that may carry a handle: a concatenation result, a new list
-    /// or a read element (`list.new`, `list.get`), or a block parameter one
-    /// of them reaches through an edge. Such a value stays in its function:
-    /// the lowering refuses it as an argument or a returned value, since the
-    /// function releases the handle on its exit.
+    /// or a read element (`list.new`, `list.get`), the result of a call whose
+    /// callee returns a string box (rule 6), or a block parameter one of them
+    /// reaches through an edge. Such a value is registered in a slot of its
+    /// function, which releases the handle on each of its exits.
     pub managed: BTreeSet<&'a str>,
     /// The values that are string boxes on every path, static
     /// (`AZVK_STR_STATIC`, the `box` of a `str`) or managed (`AZVK_STR`): the
-    /// box of a `str`, the result of a concatenation, and a parameter of a
-    /// block at least one edge enters where every edge into its block passes
+    /// box of a `str`, the result of a concatenation, the result of a call of
+    /// a function that returns a string box on every exit, and a parameter of
+    /// a block at least one edge enters where every edge into its block passes
     /// it a string box or a `str` value (which the lowering boxes on that
     /// edge, rule 3). A block no edge reaches proves nothing about its
     /// parameters.
@@ -94,15 +130,56 @@ pub struct StringPlan<'a> {
     /// The blocks whose terminator exits the function (`ret`, `ret_err` or
     /// `raise`): each releases every handle the function registered.
     pub exits: BTreeSet<&'a str>,
+    /// The values of type `str` that may be a built string, a managed box
+    /// `AZVK_STR` (rule 7), where a static string box would otherwise be
+    /// assumed: a parameter of the function of type `str`, a block parameter
+    /// of type `str` an edge passes one to, the result of a call whose callee
+    /// may return one, the result of an `unbox` to `str`. The lowering
+    /// compares such an operand through R22 and never reads its box inline.
+    pub built: BTreeSet<&'a str>,
+    /// Whether the result of the function is a box and every exit that
+    /// returns a value returns a string box (rule 6): the result of a call of
+    /// the function is then a string box, for its callers. False for a
+    /// function that returns nothing, a scalar, or another value on some
+    /// exit.
+    pub result_is_string: bool,
+    /// Whether the result of the function is `str` and an exit returns a
+    /// value that may be a built string (rule 7): the result of a call of the
+    /// function may then be a managed box, for its callers.
+    pub result_may_be_built: bool,
 }
 
 impl StringPlan<'_> {
     /// Whether the analysis proves `value` a string box on every path: the
     /// fact the verifier asks of a `dynamic` operand of the six comparisons of
-    /// strings.
+    /// strings and of a `dynamic` argument of a parameter of type `str`.
     #[must_use]
     pub fn is_string_box(&self, value: &ValueId) -> bool {
         self.strings.contains(value.as_str())
+    }
+}
+
+/// What the callees of a function are known to return, which the analysis of
+/// the function alone cannot know: the two facts of the module (rules 6 and 7).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Callees<'m> {
+    /// The functions whose result is a string box on every exit that returns
+    /// one.
+    string_results: BTreeSet<&'m str>,
+    /// The functions whose result of type `str` may be a built string; `None`
+    /// when the callees are unknown, and the result of type `str` of any call
+    /// may then be one.
+    built_results: Option<BTreeSet<&'m str>>,
+}
+
+impl Callees<'_> {
+    /// Whether a call of `callee` may return a built string where the result
+    /// is of type `str`.
+    fn returns_built(&self, callee: &str) -> bool {
+        match &self.built_results {
+            Some(functions) => functions.contains(callee),
+            None => true,
+        }
     }
 }
 
@@ -146,10 +223,18 @@ fn edges(term: &Terminator) -> Vec<(&Label, &[ValueId])> {
     }
 }
 
-/// The string plan of `function`: the greatest fixpoint of the five rules
-/// over the blocks of the function.
+/// The string plan of `function`: the greatest fixpoint of the rules over the
+/// blocks of the function, knowing no callee (rule 6 proves no call result,
+/// and rule 7 takes the result of type `str` of any call for a possible
+/// built string). [`ModuleStrings`] gives the plan under the facts of the
+/// module.
 #[must_use]
 pub fn string_plan(function: &Function) -> StringPlan<'_> {
+    string_plan_of(function, &Callees::default())
+}
+
+/// The string plan of `function` under what is known of its callees.
+fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPlan<'a> {
     // The type of every value: a parameter of the function, a parameter of a
     // block, or the result of an instruction.
     let types: HashMap<&str, Type> = function
@@ -170,6 +255,7 @@ pub fn string_plan(function: &Function) -> StringPlan<'_> {
                 }))
         }))
         .collect();
+    let is_str = |value: &ValueId| types.get(value.as_str()) == Some(&Type::Str);
     // The index of each block by its label: the first of a duplicated label,
     // which V4 reports after the rules that read the types.
     let mut index: HashMap<&str, usize> = HashMap::new();
@@ -196,7 +282,7 @@ pub fn string_plan(function: &Function) -> StringPlan<'_> {
         .flat_map(|(_, block)| block.params.iter().map(|param| param.name.as_str()))
         .collect();
     loop {
-        // Rules 1, 2, 4 and 5 under the assumption, to their fixpoint.
+        // Rules 1, 2, 4, 5 and 6 under the assumption, to their fixpoint.
         let mut plan = StringPlan {
             strings: assumed.clone(),
             ..StringPlan::default()
@@ -223,6 +309,15 @@ pub fn string_plan(function: &Function) -> StringPlan<'_> {
                             changed |= plan.strings.insert(id);
                             changed |= plan.managed.insert(id);
                             changed |= plan.concatenations.insert(id);
+                        }
+                        // Rule 6: the callee returns a string box on every
+                        // exit that returns one, and the result is a box.
+                        Op::Call { callee, .. }
+                            if matches!(instruction.ty, Some(Type::Dynamic | Type::Union(_)))
+                                && callees.string_results.contains(callee.as_str()) =>
+                        {
+                            changed |= plan.strings.insert(id);
+                            changed |= plan.managed.insert(id);
                         }
                         // Rule 5: a new list and a read element may carry a
                         // handle, as a new dict and a read value (slice 4d).
@@ -278,11 +373,155 @@ pub fn string_plan(function: &Function) -> StringPlan<'_> {
                     }
                 }
             }
+            // Rule 7: the values of type `str` that may be a built string,
+            // from the parameters of the function and the results of the
+            // calls, through the block parameters an edge passes them to.
+            for param in &function.params {
+                if param.ty == Type::Str {
+                    plan.built.insert(param.name.as_str());
+                }
+            }
+            for instruction in function.blocks.iter().flat_map(|block| &block.instrs) {
+                let Some(id) = instruction.result.as_ref().map(ValueId::as_str) else {
+                    continue;
+                };
+                let may_be_built = match &instruction.op {
+                    Op::Call { callee, .. } => {
+                        instruction.ty == Some(Type::Str) && callees.returns_built(callee.as_str())
+                    }
+                    Op::Unbox { .. } => instruction.ty == Some(Type::Str),
+                    _ => false,
+                };
+                if may_be_built {
+                    plan.built.insert(id);
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (t, block) in function.blocks.iter().enumerate() {
+                    for (position, param) in block.params.iter().enumerate() {
+                        if param.ty == Type::Str
+                            && incoming[t].iter().any(|args| {
+                                args.get(position)
+                                    .is_some_and(|arg| plan.built.contains(arg.as_str()))
+                            })
+                        {
+                            changed |= plan.built.insert(param.name.as_str());
+                        }
+                    }
+                }
+            }
+            // What the exits return (rules 6 and 7), for the callers.
+            let returned: Vec<&ValueId> = function
+                .blocks
+                .iter()
+                .filter_map(|block| match &block.term {
+                    Terminator::Ret {
+                        value: Some(value), ..
+                    } => Some(value),
+                    _ => None,
+                })
+                .collect();
+            let box_result = matches!(function.result, Type::Dynamic | Type::Union(_));
+            plan.result_is_string = box_result
+                && returned
+                    .iter()
+                    .all(|value| plan.is_string_box(value) || is_str(value));
+            plan.result_may_be_built = function.result == Type::Str
+                && returned
+                    .iter()
+                    .any(|value| plan.built.contains(value.as_str()));
             return plan;
         }
         for param in contradicted {
             assumed.remove(param);
         }
+    }
+}
+
+/// The string plans of every function of a module, under what its callees
+/// return (rules 6 and 7): the analysis the verifier and the lowering run
+/// once per module.
+///
+/// The two facts about the results are computed from their greatest
+/// fixpoint: every function whose result is a box is assumed to return a
+/// string box on every exit, and every function whose result is `str` to be
+/// able to return a built string; a function whose exits contradict the
+/// assumption under the plans of the round leaves the set, and the plans are
+/// computed again until both sets are stable. The assumption is what a
+/// callee that returns the result of a recursive call needs, and the stable
+/// sets are consistent: each function left returns what the others are
+/// assumed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleStrings<'m> {
+    /// The plan of each function, in the order of `Module::functions`.
+    plans: Vec<StringPlan<'m>>,
+    /// The index of the plan of each function, by its name.
+    index: HashMap<&'m str, usize>,
+}
+
+impl<'m> ModuleStrings<'m> {
+    /// The plans of the functions of `module`.
+    #[must_use]
+    pub fn new(module: &'m Module) -> Self {
+        let string_result = |function: &Function| {
+            matches!(function.result, Type::Dynamic | Type::Union(_) | Type::Str)
+        };
+        let mut string_results: BTreeSet<&'m str> = module
+            .functions
+            .iter()
+            .filter(|function| string_result(function))
+            .map(|function| function.name.as_str())
+            .collect();
+        let mut built_results: BTreeSet<&'m str> = module
+            .functions
+            .iter()
+            .filter(|function| function.result == Type::Str)
+            .map(|function| function.name.as_str())
+            .collect();
+        loop {
+            let callees = Callees {
+                string_results: string_results.clone(),
+                built_results: Some(built_results.clone()),
+            };
+            let plans: Vec<StringPlan<'m>> = module
+                .functions
+                .iter()
+                .map(|function| string_plan_of(function, &callees))
+                .collect();
+            let next_string_results: BTreeSet<&'m str> = module
+                .functions
+                .iter()
+                .zip(&plans)
+                .filter(|(function, plan)| string_result(function) && plan.result_is_string)
+                .map(|(function, _)| function.name.as_str())
+                .collect();
+            let next_built_results: BTreeSet<&'m str> = module
+                .functions
+                .iter()
+                .zip(&plans)
+                .filter(|(function, plan)| function.result == Type::Str && plan.result_may_be_built)
+                .map(|(function, _)| function.name.as_str())
+                .collect();
+            if next_string_results == string_results && next_built_results == built_results {
+                let index = module
+                    .functions
+                    .iter()
+                    .enumerate()
+                    .map(|(position, function)| (function.name.as_str(), position))
+                    .collect();
+                return Self { plans, index };
+            }
+            string_results = next_string_results;
+            built_results = next_built_results;
+        }
+    }
+
+    /// The plan of `function`, a function of the module the analysis ran on.
+    #[must_use]
+    pub fn plan(&self, function: &Function) -> &StringPlan<'m> {
+        &self.plans[self.index[function.name.as_str()]]
     }
 }
 
@@ -768,5 +1007,196 @@ mod tests {
         assert!(plan.concatenations.is_empty());
         assert!(plan.strings.is_empty());
         assert_eq!(plan.exits, BTreeSet::from(["merge"]));
+    }
+
+    /// `ret %<value>`.
+    fn ret_value(name: &str) -> Terminator {
+        Terminator::Ret {
+            value: Some(value(name)),
+            loc: SourceLoc::new(1, 1),
+        }
+    }
+
+    /// A function of the module tests: `named` gives its name and its result.
+    fn named(mut function: Function, name: &str, result: Type) -> Function {
+        function.name = crate::FnName::new(name.to_owned());
+        function.result = result;
+        function
+    }
+
+    /// A module of its functions, in order.
+    fn module_of(functions: Vec<Function>) -> Module {
+        Module {
+            name: "m".to_owned(),
+            slots: Vec::new(),
+            functions,
+        }
+    }
+
+    /// `%r = call @<callee>(<args>) -> <ty>`.
+    fn call(result: &str, callee: &str, args: &[&str], ty: Type) -> Instruction {
+        Instruction {
+            result: Some(value(result)),
+            ty: Some(ty),
+            op: Op::Call {
+                callee: crate::FnName::new(callee.to_owned()),
+                args: args.iter().map(|arg| value(arg)).collect(),
+            },
+            loc: SourceLoc::new(1, 1),
+        }
+    }
+
+    /// Rule 6 (AZ-0140, the contract of a built string across a function
+    /// boundary): the result of a call of a function that returns a string
+    /// box on every exit is a string box that may carry a handle, in the
+    /// analysis of the module alone. A function that returns another value on
+    /// one exit is no such callee; a callee that returns the result of its own
+    /// recursive call on one exit and a concatenation on the other keeps the
+    /// fact, which the greatest fixpoint gives.
+    #[test]
+    fn the_result_of_a_call_of_a_function_returning_a_string_box_is_one() {
+        let mut entry = boxed_a();
+        entry.push(add("c", "ba", "ba"));
+        let builder = named(
+            plan_function(vec![("entry", entry, ret_value("c"))]),
+            "build",
+            Type::Dynamic,
+        );
+        let other = named(
+            plan_function(vec![("entry", boxed_int(), ret_value("bone"))]),
+            "number",
+            Type::Union(vec![Type::Int, Type::Str]),
+        );
+        let recursive = {
+            let mut entry = boxed_a();
+            entry.push(int("one", 1));
+            let mut function = plan_function(vec![
+                ("entry", entry, branch("then", "", "else", "")),
+                ("then", vec![add("c", "ba", "ba")], ret_value("c")),
+                ("else", vec![], jump("done", "")),
+                ("done", vec![], ret()),
+            ]);
+            function.blocks[2]
+                .instrs
+                .push(call("again", "recurse", &[], Type::Dynamic));
+            function.blocks[2].term = Terminator::Ret {
+                value: Some(value("again")),
+                loc: SourceLoc::new(1, 1),
+            };
+            named(function, "recurse", Type::Dynamic)
+        };
+        let caller = named(
+            plan_function(vec![(
+                "entry",
+                vec![
+                    str("t", "t"),
+                    boxed("b", "t"),
+                    call("s", "build", &[], Type::Dynamic),
+                    call("n", "number", &[], Type::Union(vec![Type::Int, Type::Str])),
+                    call("r", "recurse", &[], Type::Dynamic),
+                ],
+                Terminator::RetErr,
+            )]),
+            "module",
+            Type::None,
+        );
+        let module = module_of(vec![builder, other, recursive, caller]);
+        let plans = ModuleStrings::new(&module);
+        for name in ["build", "recurse"] {
+            assert!(
+                plans
+                    .plan(&module.functions[iter_index(&module, name)])
+                    .result_is_string,
+                "{name}"
+            );
+        }
+        let plan = plans.plan(&module.functions[3]);
+        assert_eq!(plan.strings, BTreeSet::from(["b", "s", "r"]), "{plan:?}");
+        assert!(plan.managed.contains("s") && plan.managed.contains("r"));
+        // The union of a number and a string is not returned as a string box
+        // on every exit: its result is no string box.
+        assert!(!plan.is_string_box(&value("n")));
+        assert!(!plans.plan(&module.functions[1]).result_is_string);
+        // The analysis of the caller alone knows no callee.
+        let alone = string_plan(&module.functions[3]);
+        assert_eq!(alone.strings, BTreeSet::from(["b"]));
+        assert!(!alone.result_is_string);
+    }
+
+    fn iter_index(module: &Module, name: &str) -> usize {
+        module
+            .functions
+            .iter()
+            .position(|f| f.name.as_str() == name)
+            .unwrap()
+    }
+
+    /// Rule 7: a value of type `str` may be a built string when it is a
+    /// parameter of the function, the result of a call of a function that
+    /// returns such a parameter, or a block parameter an edge passes one of
+    /// those to. A literal, and the result of a call of a function that
+    /// returns a literal, are static. The analysis of a function alone knows
+    /// no callee and takes the result of type `str` of any call for a
+    /// possible built string.
+    #[test]
+    fn a_str_value_may_be_a_built_string_across_a_boundary() {
+        let str_param = |name: &str| Param {
+            name: value(name),
+            ty: Type::Str,
+        };
+        let returns_param = {
+            let mut function = plan_function(vec![("entry", vec![], ret())]);
+            function.params = vec![str_param("s.p")];
+            function.blocks[0].term = Terminator::Ret {
+                value: Some(value("s.p")),
+                loc: SourceLoc::new(1, 1),
+            };
+            named(function, "echo", Type::Str)
+        };
+        let returns_literal = named(
+            plan_function(vec![("entry", vec![str("x", "x")], ret())]),
+            "literal",
+            Type::Str,
+        );
+        let caller = {
+            let mut entry = vec![
+                str("t", "t"),
+                call("e", "echo", &[], Type::Str),
+                call("l", "literal", &[], Type::Str),
+                boxed("be", "e"),
+                add("c", "be", "be"),
+            ];
+            entry.push(str("u", "u"));
+            let mut function =
+                plan_function(vec![("entry", entry, branch("merge", "e", "merge", "t"))]);
+            function.params = vec![str_param("s.p")];
+            function.blocks.push(Block {
+                label: Label::new("merge".to_owned()),
+                params: vec![str_param("merge.s")],
+                instrs: Vec::new(),
+                term: ret(),
+            });
+            named(function, "module", Type::None)
+        };
+        let module = module_of(vec![returns_param, returns_literal, caller]);
+        let plans = ModuleStrings::new(&module);
+        assert!(plans.plan(&module.functions[0]).result_may_be_built);
+        assert!(!plans.plan(&module.functions[1]).result_may_be_built);
+        let plan = plans.plan(&module.functions[2]);
+        assert_eq!(
+            plan.built,
+            BTreeSet::from(["s.p", "e", "merge.s"]),
+            "{plan:?}"
+        );
+        // The literal `t`, the static result `l` and the box of `e` are not
+        // of type `str` or are static; the concatenation of `e` is a string
+        // box of the function, as before.
+        assert!(plan.is_string_box(&value("c")));
+        assert_eq!(plan.concatenations, BTreeSet::from(["c"]));
+        // Alone: no callee is known, so the result of type `str` of a call
+        // may be a built string, and no call result is a string box.
+        let alone = string_plan(&module.functions[2]);
+        assert_eq!(alone.built, BTreeSet::from(["s.p", "e", "l", "merge.s"]));
+        assert!(!alone.result_is_string && !alone.result_may_be_built);
     }
 }
