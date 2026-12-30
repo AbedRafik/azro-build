@@ -1974,6 +1974,50 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
     }
 
+    /// The value of an argument at a call (ABI 4.1): a [`Self::boundary_value`],
+    /// boxed when the parameter of the callee is a box and the value is a
+    /// scalar. A scalar passed to a parameter annotated `list` (p4 of the
+    /// review of AZ-0099) then crosses as a box of its kind, which the list
+    /// service of the callee refuses at run time, instead of failing the
+    /// verifier of LLVM; the type of the parameter is read from the callee.
+    fn argument_value(
+        &mut self,
+        value: Val<'ctx>,
+        parameter: Option<&BasicMetadataTypeEnum<'ctx>>,
+        position: &str,
+    ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
+        match (parameter, value) {
+            (
+                Some(BasicMetadataTypeEnum::StructType(_)),
+                Val::Int(_) | Val::Float(_) | Val::Bool(_),
+            ) => Ok(BasicValueEnum::StructValue(
+                self.box_value(value, position)?,
+            )),
+            (_, other) => self.boundary_value(other, position),
+        }
+    }
+
+    /// The value a `ret` returns (ABI 4.1): a [`Self::boundary_value`], or
+    /// the box of a scalar when the result of the function is a box. A
+    /// function whose result is `dynamic` returns a list on one path and a
+    /// scalar on another (an element or `0`, p6 of the review of AZ-0099);
+    /// the verifier of LLVM refuses a scalar returned where the function
+    /// declares a box. The box of a scalar carries no handle, so the
+    /// transfer of D-C10 gives the caller nothing to release for it.
+    fn result_value(
+        &mut self,
+        value: Val<'ctx>,
+        position: &str,
+    ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
+        let boxed_result = matches!(self.ir.result, Type::Dynamic | Type::Union(_));
+        match (boxed_result, value) {
+            (true, Val::Int(_) | Val::Float(_) | Val::Bool(_)) => Ok(BasicValueEnum::StructValue(
+                self.box_value(value, position)?,
+            )),
+            (_, other) => self.boundary_value(other, position),
+        }
+    }
+
     /// The parameters of the function, bound in `body` before the first IR
     /// instruction; a `bool` parameter arrives as one byte (4.1); an owner
     /// parameter stores the block the caller passed into the slot of its
@@ -3234,9 +3278,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 })?;
                 let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
                     vec![self.ctx().into()];
-                for arg in args {
+                let parameters = callee_value.get_type().get_param_types();
+                for (index, arg) in args.iter().enumerate() {
                     self.crosses_no_boundary(arg, position)?;
-                    let value = self.boundary_value(self.value(arg)?, position)?;
+                    let value =
+                        self.argument_value(self.value(arg)?, parameters.get(index + 1), position)?;
                     arguments.push(value.into());
                 }
                 let call = self
@@ -3970,7 +4016,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 value: Some(value), ..
             } => {
                 self.crosses_no_boundary(value, position)?;
-                let returned = self.boundary_value(self.value(value)?, position)?;
+                let returned = self.result_value(self.value(value)?, position)?;
                 // D-C10 (AZ-0099, slice 4c): the box that leaves takes the
                 // release of the handle it carries over to the caller, so the
                 // slots its value may hold stay in place at this exit alone.

@@ -277,3 +277,23 @@ fn an_append_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
     );
     translated("xs = [1]\nxs.append(2)\n? xs\n");
 }
+
+/// A list a callee returned into a `mem explicit` function (AZ-0099,
+/// VERIFY-48 C4): its `len` would put the service R24 on the call path of
+/// the function. The translation refuses it by name with E-MEM-MANAGED, at
+/// the call of `len`, where the lowering refused it before with its own
+/// text; the same statements in an ordinary function translate.
+#[test]
+fn the_len_of_a_list_a_callee_returned_into_a_mem_explicit_function_is_refused_with_e_mem_managed()
+{
+    refused_managed(
+        "fn build() -> list:\n    return [1]\n\nfn f() mem explicit -> int:\n    xs = build()\n    \
+         return len(xs)\n",
+        "`len` of a list",
+        6,
+        12,
+    );
+    translated(
+        "fn build() -> list:\n    return [1]\n\nfn h() -> int:\n    xs = build()\n    return len(xs)\n",
+    );
+}
