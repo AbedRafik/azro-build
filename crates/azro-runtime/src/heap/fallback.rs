@@ -167,6 +167,14 @@ pub fn environment_of_handle(
 }
 
 /// No environment exists on this target (AZ-0066, slice 2).
+pub fn environment_descriptor_of(
+    ctx: &mut AzroThread,
+    _reference: ManagedRef,
+) -> Result<u64, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No environment exists on this target (AZ-0066, slice 2).
 pub fn environment_descriptor(ctx: &mut AzroThread, _handle: u64) -> Result<u64, HeapError> {
     Err(fail(ctx))
 }

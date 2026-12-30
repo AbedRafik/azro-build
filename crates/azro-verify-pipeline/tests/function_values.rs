@@ -377,3 +377,60 @@ fn the_programs_of_the_native_closure_tests_translate_and_verify() {
         translated(source);
     }
 }
+
+// VERIFY-72 probes (scratch only): the Typed IR of programs that move a
+// closure across a function boundary, a list and a module-level binding.
+#[test]
+fn probe_print_ir() {
+    let programs: &[(&str, &str)] = &[
+        (
+            "Q1 annotated list param captured and returned",
+            "fn make(xs: list)\n    return x => xs\nlet ys = [1, 2]\nlet f = make(ys)\n? f(0)\n",
+        ),
+        (
+            "Q2 annotated list param captured, mutated after the arrow",
+            "fn make(xs: list)\n    return x => xs\nlet ys = [1, 2]\nlet f = make(ys)\nys.append(3)\n? f(0)\n",
+        ),
+        (
+            "Q3 two closures compared",
+            "fn make(n)\n    return x => x + n\nlet f = make(1)\nlet g = make(2)\n? f == g\n? f == f\n",
+        ),
+        (
+            "Q4 closure in a list membership",
+            "fn make(n)\n    return x => x + n\nlet f = make(1)\nlet g = make(2)\nlet fs = [g]\n? f in fs\n? g in fs\n",
+        ),
+        (
+            "Q5 print a list of closures",
+            "fn make(n)\n    return x => x + n\nlet f = make(1)\nlet fs = [f]\n? fs\n",
+        ),
+        (
+            "Q6 capture an annotated dict param",
+            "fn make(d: dict)\n    return x => d\nlet d = {1: 2}\nlet f = make(d)\n? f(0)\n",
+        ),
+        (
+            "Q7 lambda inside a mem explicit function",
+            "fn make() mem explicit\n    return x => x + 1\nlet f = make()\n? f(1)\n",
+        ),
+        (
+            "Q8 capture an owner",
+            "fn make() mem explicit\n    let p = alloc[int](3)\n    let q = x => x + p.read()\n    return 1\n? make()\n",
+        ),
+        (
+            "Q9 loop of closures by a direct call in a function",
+            "fn make(n)\n    return x => x + n\nfn run(k)\n    let t = 0\n    let i = 0\n    while i < k\n        let f = make(i)\n        t = t + f(1)\n        i = i + 1\n    return t\n? run(3)\n",
+        ),
+    ];
+    for (name, source) in programs {
+        println!("===== {name} =====");
+        match translate_module(
+            &azro_parser::parse(source).expect("parses"),
+            "program",
+            source,
+        ) {
+            Ok(module) => {
+                println!("{}", print_module(&module));
+            }
+            Err(diagnostics) => println!("REFUSED: {diagnostics:?}"),
+        }
+    }
+}

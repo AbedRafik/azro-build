@@ -866,3 +866,32 @@ fn a_read_of_a_module_level_binding_before_its_store_names_the_binding() {
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0));
 }
+
+#[test]
+fn a_captured_list_is_read_after_the_allocation_of_its_environment_under_the_hook() {
+    // AZ-0066 slice 2, repair (V72-1): R39 resolves each captured box again
+    // right before its store, since the allocation of the environment may run
+    // a pause that moves the captured list.
+    let source = "fn make(xs: list)\n    return x => xs\nlet ys = [1, 2]\nlet f = make(ys)\nlet r = f(0)\n? r\n";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let output = native_source_with_env(source, "closure_captured_list", &env);
+        assert_eq!(stdout_of(&output), "[1, 2]\n", "{}", stderr_of(&output));
+    }
+}
+
+#[test]
+fn a_list_holding_a_closure_prints_and_two_closures_compare_not_equal() {
+    // AZ-0066 slice 2, repair (V72-3, V72-4): the print of a list holding a
+    // closure reads the descriptor of its environment; two closures of two
+    // environments are not equal and a closure equals itself.
+    let source = "fn make(n)\n    return x => x + n\nlet f = make(1)\nlet g = make(2)\nlet fs = [f]\n? fs\n? f == g\n? f == f\n? f in [g]\n";
+    let output = closure_output(source, "closure_print_and_equality");
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 4, "{output}");
+    assert!(
+        lines[0].starts_with("[<function") && lines[0].ends_with(">>]"),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(&lines[1..], &["false", "true", "false"]);
+}
