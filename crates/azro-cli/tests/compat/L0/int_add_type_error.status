@@ -1,1 +1,1 @@
-error unsupported operator on int and str: Add
+error type error: unsupported operator on int and str: Add
