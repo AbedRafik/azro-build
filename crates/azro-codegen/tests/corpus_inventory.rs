@@ -221,7 +221,7 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
     ),
     (
         "dict_key_type_error",
-        "accepted from source by the native entry (AZ-0099, the conditions of VERIFY-53): a `str` key on a box that is no dict raises the type error of R30 by name; the driver waits for a hand-built fixture",
+        "accepted from source by the native entry (AZ-0099, the conditions of VERIFY-53): a `str` key on a value that is no dict stops the program with the type error `expected int, got str` (the dispatch on the kind byte of the box sends a list value to the index read as an int; a value of a kind the language does not index gives `<kind> does not support indexing` through R37, AZ-0099, TYPES-19); the driver waits for a hand-built fixture",
     ),
     (
         "dict_return_owned",

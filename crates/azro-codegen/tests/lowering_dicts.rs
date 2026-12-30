@@ -154,7 +154,6 @@ fn the_lowered_text_of_dicts_names_the_dict_services_as_counted() {
         (abi::R32_DICT_HAS, 2),
         (abi::R18_STR_CONCAT, 0),
         (abi::R23_LIST_NEW, 0),
-        (abi::R25_LIST_GET, 0),
     ] {
         assert_eq!(
             count_text(&text, &format!("call i32 @{service}")),
@@ -350,6 +349,41 @@ fn function_text(text: &str, module: &str, function: &str) -> String {
         .take(end - at)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A subscript on a box whose kind the IR does not state is a dispatch on
+/// the kind byte (AZ-0099, TYPES-19; the decision (333)): the corpus case
+/// `dict_key_type_error` reads `d["a"]["b"]` on a value of a dict, so its
+/// lowered text compares the kind byte with `AZVK_DICT` and `AZVK_LIST`,
+/// declares R37 and calls it on the branch of the kinds the language does
+/// not index, and reads the index as an `int` (R16) on the branch of a list.
+#[test]
+fn a_subscript_on_a_box_of_an_unstated_kind_dispatches_on_its_kind_byte() {
+    let _guard = lock();
+    let text = lowered("dict_key_type_error", "kind-dispatch", line!());
+    assert!(
+        text.contains("declare i32 @azro_err_not_indexable(ptr, ptr, i8)"),
+        "{text}"
+    );
+    assert_eq!(
+        count_text(&text, "call i32 @azro_err_not_indexable"),
+        1,
+        "{text}"
+    );
+    assert_eq!(count_text(&text, "call i32 @azro_dict_get"), 1, "{text}");
+    assert_eq!(count_text(&text, "call i32 @azro_list_get"), 1, "{text}");
+    assert_eq!(
+        count_text(&text, "call i32 @azro_err_type_check"),
+        1,
+        "{text}"
+    );
+    // The kind byte against 7 (`AZVK_DICT`) and 6 (`AZVK_LIST`).
+    assert!(text.contains("and i64 %"), "{text}");
+    let comparisons = text
+        .lines()
+        .filter(|line| line.starts_with("  %") && line.contains("icmp eq i64"))
+        .count();
+    assert_eq!(comparisons, 3, "{text}");
 }
 
 /// A dict passed as an argument keeps the handle of its caller (D-C10,
