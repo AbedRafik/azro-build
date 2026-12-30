@@ -147,8 +147,6 @@ fn the_lowered_text_of_the_membership_case_names_the_services_as_counted() {
             .unwrap_or_else(|| panic!("{name} is not declared in:\n{text}"));
         assert!(declared.starts_with(declaration), "{declared}");
     }
-    // Four lists and one dict built by the module: five handles, released
-    // by the normal return and by the error return before their `ret`.
     // Five handles, one per value of the case that carries one: the four
     // list literals (`[1, 2]` of the line 2, `[1]` of the lines 5 and 6 and
     // `[1]` of the line 9) and the dict literal of the line 4. The alias

@@ -27,7 +27,7 @@
 //! | `feq fne flt fle fgt fge` | `fcmp oeq une olt ole ogt oge` on `double` |
 //! | `seq sne slt sle sgt sge` | two static strings inline (3.4): the byte lengths, `memcmp` on the shorter length, then `icmp` with 0 on the order |
 //! | `seq sne slt sle sgt sge`, a built operand | R22 on the addresses of the two boxes, stored in frame slots (AZ-0140), then `icmp` with 0 |
-//! | `dyn.binop Add` on two string boxes | R18; the status is tested, and the handle of the result goes to a slot every exit releases through R19 |
+//! | `dyn.binop Add` on two string boxes | R18; the status is tested, and the handle of the result goes to a slot every exit releases through R19, except the exit that returns the box with its handle to the caller |
 //! | `dyn.binop In`, `NotIn` on two boxes | R33 when the second is a list box and R36 when it is a string box (AZ-0099, slice 4e); the status is tested, the byte read as a `bool`, a `not in` negated by `xor` |
 //! | `dyn.binop Is`, `IsNot`, `Eq`, `Ne` on two boxes | R34 and R35; the status is tested, the byte read as a `bool`, `IsNot` and `Ne` negated by `xor` |
 //! | `call @f` | `call azro_fn_...`, then `load i32 pending_error` and `icmp ne 0` |
@@ -111,8 +111,10 @@
 //! like any other before the pipeline, which keeps the lowering one to one.
 //! R17 remains the reference semantics of the order and the service of an
 //! operand the lowering cannot prove static; the lowering of this slice
-//! meets none, a `str` operand being always one of the two static forms, so
-//! it no longer calls R17.
+//! meets none, a `str` operand being one of the two static forms unless it
+//! may be a built string (a parameter annotated `str` and what derives from
+//! it, AZ-0140), which compares through R22 as a built string does; so the
+//! lowering no longer calls R17.
 //!
 //! A comparison where one operand is a built string (AZ-0140) takes the
 //! other path: generated code compares no byte and no length of a managed
@@ -123,8 +125,9 @@
 //! call and answers with the order of R17, which one `icmp` compares with 0.
 //! No pre-check precedes the call (decision (143)). The service follows the
 //! type of each operand, which the verifier of the Typed IR admits as `str`
-//! or `dynamic` (AZ-0140): a `str` value is a static string, a `dynamic` a
-//! box the producer asserts to be a string box.
+//! or `dynamic` (AZ-0140): a `dynamic` operand is a box the string analysis
+//! proves a string box on every edge, and a `str` operand is a static string
+//! or, when it may be a built string, the box the caller passed.
 //!
 //! The concatenation of two strings (AZ-0099, slice 3): the Typed IR has no
 //! row of its own, so `+` on two strings is `dyn.binop Add` on two boxes
@@ -138,10 +141,28 @@
 //! through R19, `azro_rt_release_handle` (rule M5: the normal return, an
 //! early `return` and the error edge release the same handles). The result
 //! prints through R3, which reads a box `AZVK_STR` through its handle (M7),
-//! and concatenates again. It does not cross a function boundary: the
-//! lowering refuses it as an argument or a returned value, because the
-//! function releases its handle on its exit. Every other `dyn.binop` stays
-//! refused, as before.
+//! and concatenates again. Every other `dyn.binop` stays refused, as before.
+//!
+//! A built string crosses a function boundary as the rule of the handle says
+//! (AZ-0140, the contract of a built string across a function boundary): an
+//! argument keeps the handle of its caller, which releases it on each of its
+//! exits, and the callee releases nothing for it (the parameter is in no slot
+//! of its frame); a returned box takes the release of its handle over to the
+//! caller, which stores it in the slot of the call unless a slot of its frame
+//! or a box it received already holds that handle, as a returned list does
+//! (D-C10). The error exits of the callee release everything (A10). The
+//! string analysis of the module ([`azro_ir::strings::ModuleStrings`]) tells
+//! the result of which calls is a string box (rule 6): a call of a function
+//! that returns one on every exit gives a string box the caller concatenates
+//! and compares, and a call of a function whose result of type `str` may be
+//! a built string gives a box the caller takes the handle of (rule 7). A
+//! parameter annotated `str` receives a `dynamic` argument only when the plan
+//! of the caller proves it a string box on every edge; the verifier refuses
+//! it first with the reason, and the lowering refuses it again should it
+//! reach it. The box of such a parameter may be managed: generated code
+//! compares it through R22 and never reads its bytes inline (M7), where a
+//! `str` the plan does not mark as possibly built is a static string box and
+//! compares inline (3.4).
 //!
 //! The explicit memory domain (AZ-0145, slice 1): inside a `mem explicit`
 //! function, `mem.block.alloc` calls R20, `azro_mem_block_alloc`, with the
@@ -185,7 +206,8 @@
 //! (E-MEM-MANAGED) and the lowering refuses it too, so that an emitter
 //! admitted without that check cannot open the path silently. The same
 //! guard refuses a call of a function that touches a managed object through
-//! its own callees (`managed_functions`): the callee may return a scalar
+//! its own callees (`azro_ir::managed::managed_functions`, which the
+//! translation shares): the callee may return a scalar
 //! and still create the object on the call path of its caller.
 //! A `ref<T>` block parameter is a `phi` of `ptr`. The drop flags
 //! of the owner parameters are set to `1` in the prologue, after the zero
@@ -286,9 +308,17 @@ fn type_reason(ty: &Type) -> Option<&'static str> {
 /// (AZ-0145, section 3.6, rule 3).
 const EXPLICIT_BOUNDARY: &str = "an owner or a reference of the explicit memory domain does not cross a function boundary: it is released by its function, and no form passes it";
 
-/// Why a managed string does not cross a function boundary: its function
-/// releases its handle on every exit (rule M5).
-const MANAGED_STRING_BOUNDARY: &str = "a managed string does not cross a function boundary in this slice: the function releases its handle on every exit (rule M5), so an argument or a returned value would carry a released handle";
+/// Why a `dynamic` argument is refused where a parameter is annotated `str`
+/// (AZ-0140): the callee reads the parameter as a string box.
+const UNPROVED_STRING_ARGUMENT: &str = "a dynamic argument of a parameter annotated `str` must be a string box on \
+                                        every edge of the caller: the callee reads the parameter as a string box \
+                                        (the concatenation R18 and the comparison R22 refuse a box of another \
+                                        kind), and the string analysis of the caller does not prove this one";
+
+/// Why a `dyn.binop Add` on two boxes is not built as the concatenation.
+const NOT_A_CONCATENATION: &str = "dynamic operations on boxes are outside the slice, and the addition of two \
+                                   boxes is the concatenation R18 only when the string analysis proves both \
+                                   operands string boxes on every edge (the rule of the strings)";
 
 /// Why a shift of another count than a constant in `0..=63` is refused.
 const SHIFT_COUNT: &str = "a shift whose count is not a constant in 0..=63: its error edge goes through R12, which the runtime does not implement";
@@ -918,76 +948,10 @@ const MANAGED_CALLEE_IN_EXPLICIT: &str = "a call of a function that creates or r
                                           object on the call path of its caller, and the call path \
                                           of an explicit function does no work of the collector";
 
-/// Whether `instruction` is a managed instruction: `dyn.binop` (the
-/// concatenation R18), the list forms (R23 to R27) and the dict forms (R28
-/// to R32), whose lowering puts a service of the managed heap on the call
-/// path, and a `call` whose result is a box (AZ-0145; VERIFY-49, F3): the
-/// callee creates the managed object on the call path of its caller.
-fn is_managed_instruction(instruction: &Instruction) -> bool {
-    matches!(
-        instruction.op,
-        Op::DynBinop { .. }
-            | Op::ListNew { .. }
-            | Op::ListLen { .. }
-            | Op::ListGet { .. }
-            | Op::ListSet { .. }
-            | Op::ListAppend { .. }
-            | Op::DictNew { .. }
-            | Op::DictLen { .. }
-            | Op::DictGet { .. }
-            | Op::DictSet { .. }
-            | Op::DictHas { .. }
-    ) || matches!(
-        (&instruction.op, instruction.ty.as_ref()),
-        (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_)))
-    )
-}
-
-/// The functions of `ir` that put a managed object on the call path of their
-/// caller: a function that holds a managed instruction, and a function that
-/// calls one of them, through as many calls as it takes (AZ-0145; VERIFY-52,
-/// condition 1). The set grows from the functions that hold one to their
-/// callers, each added once: a cycle of calls (a function that calls itself,
-/// two that call each other) terminates, and joins the set only when one of
-/// its functions holds a managed instruction.
-fn managed_functions(ir: &IrModule) -> BTreeSet<&str> {
-    let mut managed: BTreeSet<&str> = ir
-        .functions
-        .iter()
-        .filter(|function| {
-            function
-                .blocks
-                .iter()
-                .flat_map(|block| block.instrs.iter())
-                .any(is_managed_instruction)
-        })
-        .map(|function| function.name.as_str())
-        .collect();
-    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
-    for function in &ir.functions {
-        for instruction in function.blocks.iter().flat_map(|block| block.instrs.iter()) {
-            if let Op::Call { callee, .. } = &instruction.op {
-                callers
-                    .entry(callee.as_str())
-                    .or_default()
-                    .push(function.name.as_str());
-            }
-        }
-    }
-    let mut pending: Vec<&str> = managed.iter().copied().collect();
-    while let Some(callee) = pending.pop() {
-        for caller in callers.get(callee).into_iter().flatten() {
-            if managed.insert(caller) {
-                pending.push(caller);
-            }
-        }
-    }
-    managed
-}
-
 /// The first instruction of `function` that puts a managed object on its call
 /// path, if any: a managed instruction, or a `call` of a function of
-/// `managed` ([`managed_functions`]) whose result is a scalar: the callee
+/// `managed` ([`azro_ir::managed::managed_functions`]) whose result is a
+/// scalar: the callee
 /// creates or reads the managed object on the call path of `function`
 /// (VERIFY-52, condition 1). The label of its block, its index in the block,
 /// its text and the reason of its refusal.
@@ -1001,11 +965,8 @@ fn managed_instruction<'a>(
             .iter()
             .enumerate()
             .find_map(|(index, instruction)| {
-                let direct = is_managed_instruction(instruction);
-                let callee = matches!(
-                    &instruction.op,
-                    Op::Call { callee, .. } if managed.contains(callee.as_str())
-                );
+                let direct = azro_ir::managed::is_managed_instruction(instruction);
+                let callee = azro_ir::managed::calls_managed_function(instruction, managed);
                 (direct || callee).then(|| {
                     (
                         block.label.as_str(),
@@ -1100,7 +1061,7 @@ pub fn lower_module_with_releases<'ctx>(
     // The plan of the releases of each explicit function, built before any
     // function lowers: a function that holds a form of the domain without a
     // publication is refused here (AZ-0145, section 3.6, rule 11).
-    let managed = managed_functions(ir);
+    let managed = azro_ir::managed::managed_functions(&ir.functions);
     let mut plans: BTreeMap<&str, ReleasePlan> = BTreeMap::new();
     for function in &ir.functions {
         let position = format!("@{}", function.name.as_str());
@@ -1204,6 +1165,9 @@ pub fn lower_module_with_releases<'ctx>(
         global.set_alignment(1);
         strings.insert(text, global.as_pointer_value());
     }
+    // The string analysis of the module (AZ-0140): the plan of each function
+    // under what its callees return, computed once.
+    let string_plans = azro_ir::strings::ModuleStrings::new(ir);
     for function in &ir.functions {
         FunctionLowerer {
             context,
@@ -1211,6 +1175,7 @@ pub fn lower_module_with_releases<'ctx>(
             abi: &abi,
             functions: &functions,
             strings: &strings,
+            module: ir,
             ir: function,
             value: functions[function.name.as_str()],
             prologue: None,
@@ -1223,7 +1188,7 @@ pub fn lower_module_with_releases<'ctx>(
             old_depth: None,
             entry_term: None,
             fresh: 0,
-            plan: abi::string_plan(function),
+            plan: string_plans.plan(function).clone(),
             handle_slots: Vec::new(),
             handle_of: HashMap::new(),
             release_plan: plans.remove(function.name.as_str()),
@@ -1245,6 +1210,8 @@ struct FunctionLowerer<'f, 'ctx> {
     /// The address of the bytes of the constant of every string literal of
     /// the module, by its text; [`lower_module`] creates them first.
     strings: &'f HashMap<&'f str, PointerValue<'ctx>>,
+    /// The module lowered, for the signatures of the callees.
+    module: &'f IrModule,
     ir: &'f Function,
     value: FunctionValue<'ctx>,
     /// The prologue block, the first of the function.
@@ -1538,25 +1505,15 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         sources
     }
 
-    /// A managed string does not leave its function: the function releases
-    /// its handle on every exit, so an argument or a returned value would hand
-    /// out a released handle (rule M5). A list does (D-C10, AZ-0099 slice 4c):
-    /// an argument keeps the handle of its caller, and a returned box takes
-    /// the release of its handle over to the receiver.
+    /// A value of the managed heap leaves its function as the rule of the
+    /// handle says (AZ-0140 for a built string, D-C10 for a list, AZ-0099
+    /// slice 4c): an argument keeps the handle of its caller, which releases
+    /// it on each of its exits, and a returned box takes the release of its
+    /// handle over to the receiver ([`Self::return_value`] keeps the slots of
+    /// its sources in place, [`Self::take_returned_handle`] fills the slot of
+    /// the call). AZ-0145, section 3.6, rule 3: an owner or a reference of
+    /// the explicit domain does not cross a function boundary (V12).
     fn crosses_no_boundary(&self, id: &ValueId, position: &str) -> Result<(), LoweringError> {
-        if self
-            .sources(id)
-            .iter()
-            .any(|source| self.plan.concatenations.contains(*source))
-        {
-            return Err(unsupported(
-                position,
-                format!("the managed string {id}"),
-                MANAGED_STRING_BOUNDARY,
-            ));
-        }
-        // AZ-0145, section 3.6, rule 3: an owner or a reference of the explicit
-        // domain does not cross a function boundary either (V12).
         if matches!(
             self.types.get(id.as_str()),
             Some(Type::Own { .. } | Type::Ref { .. })
@@ -1841,18 +1798,26 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             self.handle_of.insert(id, slot);
         }
         // The slot of the handle a call brings back (AZ-0099, slice 4c,
-        // D-C10): one per call whose result is a box, filled after the call
-        // with the handle the returned box carries when it carries one and no
-        // slot of this function already holds it. Created before any block
-        // lowers, like the others, so every exit releases it.
+        // D-C10): one per call whose result is a box, or of type `str` that
+        // may be a built string (AZ-0140, rule 7 of the string analysis),
+        // filled after the call with the handle the returned box carries
+        // when it carries one and no slot of this function already holds it.
+        // Created before any block lowers, like the others, so every exit
+        // releases it.
         let calls: Vec<&'f str> = self
             .ir
             .blocks
             .iter()
             .flat_map(|block| block.instrs.iter())
             .filter(|instruction| {
-                matches!(instruction.op, Op::Call { .. })
-                    && matches!(instruction.ty, Some(Type::Dynamic | Type::Union(_)))
+                let Some(result) = &instruction.result else {
+                    return false;
+                };
+                match (&instruction.op, &instruction.ty) {
+                    (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_))) => true,
+                    (Op::Call { .. }, Some(Type::Str)) => self.plan.built.contains(result.as_str()),
+                    _ => false,
+                }
             })
             .filter_map(|instruction| instruction.result.as_ref().map(ValueId::as_str))
             .collect();
@@ -3349,13 +3314,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .into_int_value(),
             );
         }
-        // The lists the function received (AZ-0099): the handle each box
-        // parameter carries, `NO_HANDLE` for a box of another kind.
+        // The boxes the function received (AZ-0099 for a list, AZ-0140 for a
+        // built string): the handle each box parameter carries, `NO_HANDLE`
+        // for a box of another kind or a static string.
         let received: Vec<StructValue<'ctx>> = self
             .ir
             .params
             .iter()
-            .filter(|param| matches!(param.ty, Type::Dynamic | Type::Union(_)))
+            .filter(|param| matches!(param.ty, Type::Dynamic | Type::Union(_) | Type::Str))
             .filter_map(|param| match self.values.get(param.name.as_str()) {
                 Some(Val::Box(value)) => Some(*value),
                 _ => None,
@@ -3547,6 +3513,30 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 }
                 let value = self.box_comparison(*op, lhs, rhs, &name, position)?;
                 define(self, value);
+            }
+            // The addition of two boxes the analysis does not prove string
+            // boxes on every edge is not the concatenation (AZ-0140): refused
+            // by the rule of the strings, naming the operand not proved.
+            Op::DynBinop {
+                op: OperatorCode::Add,
+                lhs,
+                rhs,
+            } => {
+                let unproved = [lhs, rhs]
+                    .into_iter()
+                    .find(|operand| !self.plan.is_string_box(operand));
+                return Err(unsupported(
+                    position,
+                    match unproved {
+                        Some(operand) => {
+                            format!(
+                                "dyn.binop AZOP_ADD on {lhs} and {rhs}: {operand} is not proved a string box on every edge"
+                            )
+                        }
+                        None => instruction_text(instruction),
+                    },
+                    NOT_A_CONCATENATION,
+                ));
             }
             Op::KindTest { .. }
             | Op::StoreBox { .. }
@@ -3929,8 +3919,29 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
                     vec![self.ctx().into()];
                 let parameters = callee_value.get_type().get_param_types();
+                let callee_ir = self
+                    .module
+                    .functions
+                    .iter()
+                    .find(|function| function.name == *callee);
                 for (index, arg) in args.iter().enumerate() {
                     self.crosses_no_boundary(arg, position)?;
+                    // The contract of a `str` parameter (AZ-0140): a `dynamic`
+                    // argument is admitted only when the plan of this function
+                    // proves it a string box on every edge. The verifier refuses
+                    // it first with the reason of the analysis; this is the
+                    // second guard, should the row reach the lowering.
+                    if let Some(param) = callee_ir.and_then(|function| function.params.get(index))
+                        && param.ty == Type::Str
+                        && self.ty(arg)? == Type::Dynamic
+                        && !self.plan.is_string_box(arg)
+                    {
+                        return Err(unsupported(
+                            position,
+                            format!("argument {arg} of the call of @{callee}"),
+                            UNPROVED_STRING_ARGUMENT,
+                        ));
+                    }
                     let value =
                         self.argument_value(self.value(arg)?, parameters.get(index + 1), position)?;
                     arguments.push(value.into());
@@ -3949,6 +3960,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 // of the handle it carries over to this function. A result of
                 // several possible types arrives as a box too (VERIFY-49, F4).
                 let is_box = matches!(callee_result, Type::Dynamic | Type::Union(_));
+                // A result of type `str` that may be a built string (AZ-0140,
+                // rule 7) brings a handle back as a box does.
+                let built_str = callee_result == Type::Str
+                    && result.is_some_and(|defined| self.plan.built.contains(defined.as_str()));
                 let lowered = match (callee_result, call.try_as_basic_value()) {
                     // A function that returns nothing gives the null value.
                     (Type::None, ValueKind::Instruction(_)) => Some(Val::Box(self.none_box())),
@@ -3977,7 +3992,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     ) => Some(Val::Box(struct_)),
                     _ => unreachable!("a call returns the type of its declaration"),
                 };
-                if is_box && let Some(Val::Box(boxed)) = lowered {
+                if (is_box || built_str)
+                    && let Some(Val::Box(boxed)) = lowered
+                {
                     let defined = result.expect("a call writes its result; R1");
                     self.take_returned_handle(defined, boxed, position)?;
                 }
@@ -4363,8 +4380,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let both_str = self.ty(lhs)? == Type::Str && self.ty(rhs)? == Type::Str;
-        if !both_str {
+        // Two `str` operands compare inline when both are static: a `str`
+        // that may be a built string (AZ-0140, rule 7) is the box its caller
+        // passed, whose payload is a handle and not an address (M7).
+        let both_static = self.ty(lhs)? == Type::Str
+            && self.ty(rhs)? == Type::Str
+            && !self.plan.built.contains(lhs.as_str())
+            && !self.plan.built.contains(rhs.as_str());
+        if !both_static {
             let order = self.boxes_order(lhs, rhs, position)?;
             return self.compare(predicate, order, self.abi.i64.const_zero(), name, position);
         }
@@ -4589,9 +4612,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// first byte and its byte length. A literal holds them; a `str` that
     /// crossed a block edge or a function boundary is the box
     /// `AZVK_STR_STATIC` (ABI 3.3), read here without a kind test: the
-    /// verifier gave the operand the type `str`, and only that box carries
-    /// it. The length is above the kind byte in `meta`, the address in
-    /// `payload`.
+    /// verifier gave the operand the type `str`, and [`Self::string_compare`]
+    /// admits this path for an operand the plan does not mark as possibly
+    /// built, so only a static box carries it here (AZ-0140). The length is
+    /// above the kind byte in `meta`, the address in `payload`.
     fn str_parts(
         &self,
         operand: Val<'ctx>,
@@ -4806,12 +4830,20 @@ mod owner_parameter_tests {
             }],
             ..ReleasePlan::default()
         };
+        // The module lowered holds the function alone; it lowers no call, so
+        // the signatures of the module are never read.
+        let ir_module = IrModule {
+            name: "owner_parameter".to_owned(),
+            slots: Vec::new(),
+            functions: vec![ir.clone()],
+        };
         FunctionLowerer {
             context: &context,
             builder: &builder,
             abi: &abi,
             functions: &functions,
             strings: &strings,
+            module: &ir_module,
             ir: &ir,
             value,
             prologue: None,

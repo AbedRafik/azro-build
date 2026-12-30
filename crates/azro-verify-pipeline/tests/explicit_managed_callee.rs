@@ -4,8 +4,8 @@
 //! line and the column of the call (AZ-0145; VERIFY-54, answer 5; the
 //! decision (308) of the Director). Before, the translation admitted the call
 //! and the lowering refused it as an unsupported instruction at an IR
-//! position with no source line. The closure is the one the lowering
-//! computes (`managed_functions` of `azro-codegen`): the functions that hold
+//! position with no source line. The closure is the one the lowering uses
+//! (`azro_ir::managed::managed_functions`): the functions that hold
 //! a creating or service form of the managed heap and their callers, through
 //! as many calls as it takes; a clean function a holder calls stays out of
 //! it.
@@ -28,16 +28,21 @@ fn translated(source: &str) -> Module {
     translate_module(&parsed(source), "program", source).expect("the file translates")
 }
 
-/// The line and the column of the call of `callee` on the last line of
-/// `source`, the body of `h`: read from the text, not from the IR.
+/// The line and the column of the call of `callee` in the body of `h`: the
+/// first line after the header of `h` that holds `callee(`, read from the
+/// text, not from the IR. The call stands in the entry block or in a block
+/// of a branch of `h` (VERIFY-59, condition 1).
 fn call_position(source: &str, callee: &str) -> (u32, u32) {
-    let last = source.lines().next_back().expect("a last line");
-    let column = last
-        .find(&format!("return {callee}("))
-        .expect("the call follows `return`")
-        + "return ".len()
-        + 1;
-    (source.lines().count() as u32, column as u32)
+    let mut lines = source.lines().enumerate();
+    lines
+        .by_ref()
+        .find(|(_, line)| line.starts_with("fn h("))
+        .expect("the header of `h`");
+    let (index, line) = lines
+        .find(|(_, line)| line.contains(&format!("{callee}(")))
+        .expect("the call of the callee in the body of `h`");
+    let column = line.find(&format!("{callee}(")).expect("the callee") + 1;
+    (index as u32 + 1, column as u32)
 }
 
 /// The callee creates a list and returns a scalar.
@@ -76,6 +81,15 @@ const STRING_BUILDING: &str = concat!(
     "fn h() mem explicit -> int:\n    return build(3)\n",
 );
 
+/// The call stands in a block other than the entry: the then arm of an `if`
+/// (VERIFY-59, condition 1). The translation refuses at 7:16, the lowering
+/// at `@h/b1/0`.
+const OUTSIDE_THE_ENTRY: &str = concat!(
+    "fn alloc(n: int) -> int:\n    let xs = [n]\n    return len(xs)\n\n",
+    "fn h(n: int) mem explicit -> int:\n    if n > 0:\n        return alloc(n)\n",
+    "    return 0\n",
+);
+
 /// A callee of scalars alone.
 const SCALARS: &str = concat!(
     "fn scalars(n: int) -> int:\n    return n + 1\n\n",
@@ -109,12 +123,13 @@ const HOLDER_CALLS_SUM: &str = concat!(
 );
 
 /// The refused programs, with the callee of `h` each one names.
-const REFUSED: [(&str, &str, &str); 5] = [
+const REFUSED: [(&str, &str, &str); 6] = [
     ("direct", DIRECT, "alloc"),
     ("two levels", TWO_LEVELS, "mid"),
     ("recursive", RECURSIVE, "down"),
     ("mutual", MUTUAL, "even"),
     ("string building", STRING_BUILDING, "build"),
+    ("outside the entry block", OUTSIDE_THE_ENTRY, "alloc"),
 ];
 
 /// The admitted programs.
@@ -181,6 +196,10 @@ fn a_call_of_a_callee_that_touches_a_managed_object_is_refused_at_the_call() {
     }
     let direct = refused(DIRECT, "h", &[MEM_MANAGED]);
     assert_eq!((direct.line, direct.column), (6, 12), "{direct:?}");
+    // The call of the then arm of an `if` stands outside the entry block of
+    // `h` (VERIFY-59, condition 1): the closure reads every block.
+    let outside = refused(OUTSIDE_THE_ENTRY, "h", &[MEM_MANAGED]);
+    assert_eq!((outside.line, outside.column), (7, 16), "{outside:?}");
 }
 
 /// The refusal is that of the callees in the closure alone: a callee of
@@ -219,8 +238,46 @@ fn a_clean_callee_called_by_a_holder_stays_out_of_the_closure() {
 #[test]
 fn the_same_calls_inside_an_ordinary_function_translate() {
     for (name, source, _) in REFUSED {
-        let automatic = source.replacen("fn h() mem explicit -> int:", "fn h() -> int:", 1);
-        assert_ne!(automatic, source, "{name}");
-        translated(&automatic);
+        let automatic = source.replacen(" mem explicit -> int:", " -> int:", 1);
+        assert_ne!(
+            automatic, source,
+            "{name}: the header of `h` carries the modifier"
+        );
+        let module = translated(&automatic);
+        if name == "outside the entry block" {
+            // The premise of the shape: the call of `h` stands in a block
+            // other than its entry block.
+            let h = module
+                .functions
+                .iter()
+                .find(|function| function.name.as_str() == "h")
+                .expect("`h`");
+            assert_eq!(
+                calls_of(h),
+                [("b1", 0, "alloc")],
+                "{name}: the position of the call in `h`"
+            );
+        }
     }
+}
+
+/// The calls of `function`: the label of the block of each `call`, its index
+/// in that block and the name of its callee.
+fn calls_of(function: &azro_ir::Function) -> Vec<(&str, usize, &str)> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instrs
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, instruction)| match &instruction.op {
+                    azro_ir::Op::Call { callee, .. } => {
+                        Some((block.label.as_str(), index, callee.as_str()))
+                    }
+                    _ => None,
+                })
+        })
+        .collect()
 }

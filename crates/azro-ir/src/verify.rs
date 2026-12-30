@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::{
-    BLOCK_ALIGN, BinaryOp, Block, FnName, Function, Instruction, Label, Module, Op, Param, SlotId,
-    SourceLoc, Terminator, Type, UnaryOp, ValueId,
+    BLOCK_ALIGN, BinaryOp, Block, FnName, Function, Instruction, Kind, Label, Module, Op, Param,
+    SlotId, SourceLoc, Terminator, Type, UnaryOp, ValueId,
 };
 
 const V1: (&str, &str) = ("V1", "definition before use");
@@ -42,6 +42,13 @@ const R6: (&str, &str) = ("R6", "block structure");
 /// (slice 4d) take a box for the dict, for every key and for every value,
 /// and a `dict.new` takes as many values as keys.
 const V13: (&str, &str) = ("V13", "list forms");
+/// V14 (AZ-0099, TYPES-19): the managed kind of a box. A collection form
+/// refuses an object that is a box of the other managed kind, as the
+/// instruction producing it states it: the list forms take no `dict.new`
+/// result and the dict forms take no `list.new` result. A box whose kind the
+/// IR does not state (a parameter, a call result, a read) is admitted by every
+/// form: its kind is read at run time.
+const V14: (&str, &str) = ("V14", "managed kind of a box");
 
 /// A failure of the verifier.
 ///
@@ -82,8 +89,11 @@ pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
     for facts in &facts {
         definition_before_use(facts)?;
     }
+    // The string analysis of the module (AZ-0140): the plan of each function
+    // under what its callees return, computed once for V2.
+    let strings = crate::strings::ModuleStrings::new(module);
     for facts in &facts {
-        operand_types(module, facts)?;
+        operand_types(module, facts, &strings)?;
     }
     for function in &module.functions {
         for block in &function.blocks {
@@ -123,6 +133,11 @@ pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
     // operands consistently.
     for facts in &facts {
         list_forms(facts)?;
+    }
+    // The managed kind of a box (AZ-0099, TYPES-19), after V13 typed the
+    // operands of the forms as boxes.
+    for facts in &facts {
+        managed_kinds(facts)?;
     }
     Ok(())
 }
@@ -756,15 +771,20 @@ impl FnFacts<'_> {
 }
 
 /// V2: every operand has the type its row declares, under the compatibility
-/// of T3; a typed operation never consumes a `dynamic` value, with one
-/// exception: an operand of the six comparisons of strings `seq` to `sge`
-/// may be `dynamic` when the string analysis of the function proves that
-/// value a string box on every edge (`strings::string_plan`), and is refused
+/// of T3; a typed operation never consumes a `dynamic` value, with two
+/// exceptions, each a proved fact of the module: an operand of the six
+/// comparisons of strings `seq` to `sge` may be `dynamic` when the string
+/// analysis proves that value a string box on every edge
+/// (`strings::ModuleStrings`), and an argument of a parameter of type `str`
+/// may be `dynamic` under the same proof (AZ-0140); both are refused
 /// otherwise; a slot receives a box.
-fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> {
-    // The string analysis of the function, computed when a comparison of
-    // strings reads a `dynamic` operand.
-    let mut strings: Option<crate::strings::StringPlan<'_>> = None;
+fn operand_types(
+    module: &Module,
+    facts: &FnFacts,
+    strings: &crate::strings::ModuleStrings<'_>,
+) -> Result<(), VerifierError> {
+    // The string analysis of the function, under what its callees return.
+    let plan = strings.plan(facts.function);
     for block in facts.function.blocks.iter() {
         for (index, instr) in block.instrs.iter().enumerate() {
             let position = at(&facts.function.name, block.label.as_str(), index);
@@ -845,8 +865,6 @@ fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> 
                             return Err(failure(V2, position.clone(), message));
                         }
                         if matches!(actual, Type::Dynamic) {
-                            let plan = strings
-                                .get_or_insert_with(|| crate::strings::string_plan(facts.function));
                             if plan.is_string_box(u.value) {
                                 continue;
                             }
@@ -869,7 +887,7 @@ fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> 
                     }
                 }
                 Op::Call { callee, args } => {
-                    let message = call_types(module, facts, callee, args, &instr.ty);
+                    let message = call_types(module, facts, callee, args, &instr.ty, plan);
                     if let Err(message) = message {
                         return Err(failure(V2, position, message));
                     }
@@ -895,14 +913,19 @@ fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> 
 /// match its parameters in number and in type, and the written result type
 /// is its result type. A parameter of type `dynamic` receives a box: a bare
 /// scalar is refused by name as a type error (VERIFY-49, F2) instead of
-/// being boxed on the way to a service that refuses it at run time. `Err`
-/// carries the message.
+/// being boxed on the way to a service that refuses it at run time. A
+/// parameter of type `str` receives a `dynamic` argument only when the
+/// string analysis of the caller proves that value a string box on every
+/// edge (AZ-0140): the callee reads the parameter as a string box, and a box
+/// of another kind would reach R18 or R22 through a row the verifier
+/// admitted. `Err` carries the message.
 fn call_types(
     module: &Module,
     facts: &FnFacts,
     callee: &FnName,
     args: &[ValueId],
     written: &Option<Type>,
+    plan: &crate::strings::StringPlan<'_>,
 ) -> Result<(), String> {
     let Some(target) = module.functions.iter().find(|f| f.name == *callee) else {
         return Err(format!(
@@ -919,7 +942,21 @@ fn call_types(
     }
     for (n, (arg, param)) in args.iter().zip(&target.params).enumerate() {
         if let Some(actual) = facts.type_of(arg) {
-            if !compatible(actual, &param.ty) {
+            // The one exception for a parameter of type `str`: a `dynamic`
+            // argument proved a string box on every edge of this function.
+            let built_string =
+                *actual == Type::Dynamic && param.ty == Type::Str && plan.is_string_box(arg);
+            if !compatible(actual, &param.ty) && !built_string {
+                if *actual == Type::Dynamic && param.ty == Type::Str {
+                    return Err(format!(
+                        "call needs str for argument {} and got dynamic: {} is dynamic, {}; a \
+                         dynamic argument of a parameter annotated `str` must be a string box on \
+                         every edge",
+                        n + 1,
+                        arg.as_str(),
+                        unproven_string(facts, plan, arg)
+                    ));
+                }
                 return Err(format!(
                     "call needs {} for argument {} and got {actual}",
                     param.ty,
@@ -2341,4 +2378,60 @@ fn takes_index(
         )),
         None => Ok(()),
     }
+}
+
+/// V14: the object of a collection form is a box whose kind the instruction
+/// that defines it may state (`kinds::produced_kind`). A list form refuses a
+/// `dict.new` result and a dict form refuses a `list.new` result; a value
+/// defined by any other instruction, or a parameter, states no kind and is
+/// admitted.
+fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
+    for block in &facts.function.blocks {
+        for (index, instr) in block.instrs.iter().enumerate() {
+            let position = at(&facts.function.name, block.label.as_str(), index);
+            let name = op_name(&instr.op);
+            let (object, wants) = match &instr.op {
+                Op::ListNew { .. } | Op::DictNew { .. } => continue,
+                Op::ListLen { list } | Op::ListGet { list, .. } | Op::ListAppend { list, .. } => {
+                    (list, Kind::List)
+                }
+                Op::ListSet { list, .. } => (list, Kind::List),
+                Op::DictLen { dict } | Op::DictGet { dict, .. } | Op::DictHas { dict, .. } => {
+                    (dict, Kind::Dict)
+                }
+                Op::DictSet { dict, .. } => (dict, Kind::Dict),
+                _ => continue,
+            };
+            let Some(definition) = facts.defs.get(object.as_str()) else {
+                continue;
+            };
+            let Site::Instr(b, i) = definition.site else {
+                continue;
+            };
+            let Some(produced) = facts.function.blocks[b].instrs.get(i) else {
+                continue;
+            };
+            let Some(kind) = crate::kinds::produced_kind(&produced.op) else {
+                continue;
+            };
+            if kind != wants {
+                return Err(failure(
+                    V14,
+                    position,
+                    format!(
+                        "{name} takes a {} for {} and got a {} box: {object} is defined by {}",
+                        crate::kinds::kind_name(wants),
+                        if wants == Kind::List {
+                            "the list"
+                        } else {
+                            "the dict"
+                        },
+                        crate::kinds::kind_name(kind),
+                        op_name(&produced.op)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
