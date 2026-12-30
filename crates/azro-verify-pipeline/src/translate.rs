@@ -3378,11 +3378,15 @@ impl<'a> Builder<'a> {
                 (Some(_), None) | (None, Some(_)) if self.explicit && self.is_owner(&name) => {}
                 // An arm that returns is dead (AZ-0140; F1 of VERIFY-58): no
                 // edge of it reaches the merge, so the name the live arm
-                // defines alone merges as the live arm bound it.
-                (None, Some(else_value)) if then_dead => {
+                // defines alone merges as the live arm bound it — unless it is
+                // a local of the explicit domain (an owner or a reference):
+                // that local is never merged (the arm above), and a reference
+                // defined by the live arm alone is refused like any local of
+                // one arm, since the replay declares it in that arm only.
+                (None, Some(else_value)) if then_dead && !self.is_explicit_local(&name) => {
                     merged.push((name.clone(), else_value.clone()))
                 }
-                (Some(then_value), None) if else_dead => {
+                (Some(then_value), None) if else_dead && !self.is_explicit_local(&name) => {
                     merged.push((name.clone(), then_value.clone()))
                 }
                 _ => {
