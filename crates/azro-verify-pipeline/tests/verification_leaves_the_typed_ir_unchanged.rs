@@ -15,7 +15,10 @@
 //! twins: the file without the lines of its proof evidence, whose locations
 //! are those of its own lines, compared without the locations; and the file
 //! whose lines of evidence were kept empty, where every other line keeps its
-//! number and its columns, compared as it is printed.
+//! number and its columns, compared as it is printed and, the two
+//! [`azro_ir::Module`] compared as values, in full: the printer does not read
+//! the parameters of the entry block, so the printed text alone would not
+//! show a difference there.
 
 use azro_analysis::{Edition, FileVerdict, Outcome, Profile, Property};
 use azro_ast::Module;
@@ -55,11 +58,16 @@ fn parse(source: &str) -> Module {
 
 /// The Typed IR of `source`, as the native entry translates it: a verified
 /// file goes through the gate and is erased of its evidence before the
-/// translation. Printed as [`print_module`] writes it.
+/// translation.
+fn translated(source: &str) -> azro_ir::Module {
+    translate_module_with_ownership(&parse(source), "program", source)
+        .unwrap_or_else(|error| panic!("the file does not translate: {error:?}"))
+        .module
+}
+
+/// The Typed IR of `source`, printed as [`print_module`] writes it.
 fn printed(source: &str) -> String {
-    let translated = translate_module_with_ownership(&parse(source), "program", source)
-        .unwrap_or_else(|error| panic!("the file does not translate: {error:?}"));
-    print_module(&translated.module)
+    print_module(&translated(source))
 }
 
 /// The report of the gate on `source`, which is a verified file.
@@ -156,8 +164,11 @@ fn a_file_with_clauses_prints_the_typed_ir_of_the_file_without_them() {
     assert_ne!(verified, plain, "the locations are those of each file");
     assert_eq!(without_locations(&verified), without_locations(&plain));
     // The lines of the clauses kept empty: the two texts are identical, the
-    // locations included.
-    assert_eq!(verified, printed(&evidence_kept_empty(&source)));
+    // locations included, and the two modules are one, compared as values:
+    // the printed text does not carry everything a module holds.
+    let kept_empty = evidence_kept_empty(&source);
+    assert_eq!(verified, printed(&kept_empty));
+    assert_eq!(translated(&source), translated(&kept_empty), "the modules");
 }
 
 #[test]
@@ -170,12 +181,15 @@ fn a_file_with_the_directive_alone_prints_the_typed_ir_of_the_file_without_it() 
 
     let verified = printed(&source);
     assert!(verified.contains("fn @add("), "{verified}");
-    // Without the directive line, then with the line kept empty.
+    // Without the directive line, then with the line kept empty: as printed,
+    // and the two modules compared as values.
+    let kept_empty = evidence_kept_empty(&source);
     assert_eq!(
         without_locations(&verified),
         without_locations(&printed(NO_CLAUSE))
     );
-    assert_eq!(verified, printed(&evidence_kept_empty(&source)));
+    assert_eq!(verified, printed(&kept_empty));
+    assert_eq!(translated(&source), translated(&kept_empty), "the modules");
 }
 
 #[test]

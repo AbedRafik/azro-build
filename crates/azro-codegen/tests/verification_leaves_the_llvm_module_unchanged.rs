@@ -1,6 +1,8 @@
 //! The property V of the card AZ-0152 on the LLVM module (`llvm23-1`): the
 //! module LLVM prints is the same for a verified file and for its ordinary
-//! twin, before the default pipeline and after it. The pairs are those of
+//! twin, before the default pipeline and after it, and so is the object
+//! emitted from it: the two objects are compared byte for byte, read before
+//! the output directories are removed. The pairs are those of
 //! `crates/azro-verify-pipeline/tests/verification_leaves_the_typed_ir_unchanged.rs`:
 //! a file with contract clauses under the directive `@verify contracts`
 //! against the same file without its clauses, and a file that carries the
@@ -59,13 +61,27 @@ fn options(tag: &str) -> CompileOptions {
     }
 }
 
-/// `source` through the native entry, named `program`.
-fn compile(tag: &str, source: &str) -> CompiledSlice {
+/// A compilation, with the bytes of its object.
+struct Compiled {
+    slice: CompiledSlice,
+    object: Vec<u8>,
+}
+
+/// `source` through the native entry, named `program`. The object is read
+/// before its directory is removed: nothing of the compilation stays behind.
+fn compile(tag: &str, source: &str) -> Compiled {
     let options = options(tag);
-    let compiled = compile_source(source, "program", &options)
+    let slice = compile_source(source, "program", &options)
         .unwrap_or_else(|error| panic!("{tag}: the file does not compile: {error}"));
+    let object_path = &slice.object_path;
+    let object = std::fs::read(object_path).unwrap_or_else(|error| {
+        panic!(
+            "{tag}: the object {} is not read: {error}",
+            object_path.display()
+        )
+    });
     let _ = std::fs::remove_dir_all(&options.out_dir);
-    compiled
+    Compiled { slice, object }
 }
 
 /// The twin of `source` without the lines of its proof evidence: the
@@ -83,22 +99,51 @@ fn without_evidence(source: &str) -> String {
         .collect()
 }
 
-/// The two compilations give the same LLVM module, before and after the
-/// pipeline.
-fn assert_same_module(verified: &CompiledSlice, plain: &CompiledSlice) {
+/// The difference of two objects that are not the same file: their sizes,
+/// and the bytes around the first that differs.
+fn describe_difference(verified: &[u8], plain: &[u8], first: Option<usize>) -> String {
+    let mut text = format!("{} and {} bytes", verified.len(), plain.len());
+    if let Some(at) = first {
+        text.push_str(&format!(", the first difference at byte {at}:"));
+        for (name, object) in [("verified", verified), ("plain", plain)] {
+            let from = at.saturating_sub(8);
+            let to = (at + 9).min(object.len());
+            text.push_str(&format!("\n{name}: {:02x?}", &object[from..to]));
+        }
+    }
+    text
+}
+
+/// The two objects are the same file, byte for byte.
+fn assert_same_object(verified: &[u8], plain: &[u8]) {
+    let first = verified
+        .iter()
+        .zip(plain)
+        .position(|(byte, other)| byte != other);
     assert!(
-        verified.ir_before.contains("@azro_program_main("),
+        first.is_none() && verified.len() == plain.len(),
+        "the object: {}",
+        describe_difference(verified, plain, first)
+    );
+}
+
+/// The two compilations give the same LLVM module, before and after the
+/// pipeline, and the same object.
+fn assert_same_module(verified: &Compiled, plain: &Compiled) {
+    assert!(
+        verified.slice.ir_before.contains("@azro_program_main("),
         "the text is the module of the program:\n{}",
-        verified.ir_before
+        verified.slice.ir_before
     );
     assert_eq!(
-        verified.ir_before, plain.ir_before,
+        verified.slice.ir_before, plain.slice.ir_before,
         "the module before the pipeline"
     );
     assert_eq!(
-        verified.ir_after, plain.ir_after,
+        verified.slice.ir_after, plain.slice.ir_after,
         "the module after the pipeline"
     );
+    assert_same_object(&verified.object, &plain.object);
 }
 
 #[test]
