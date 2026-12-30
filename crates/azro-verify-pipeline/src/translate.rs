@@ -1930,7 +1930,7 @@ impl<'a> Builder<'a> {
         if !known {
             return Ok(None);
         }
-        self.list_domain(iter.span)?;
+        self.list_domain("a `for` loop over a list", iter.span)?;
         Ok(Some(self.list_operand(iter, script)?))
     }
 
