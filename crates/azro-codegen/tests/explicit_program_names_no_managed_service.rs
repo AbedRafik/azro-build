@@ -5,6 +5,11 @@
 //! default pipeline: the text before the pipeline is the lowering itself,
 //! and the text after it is what the object is emitted from.
 //!
+//! The property is bound for the two programs compiled here, `probe` and
+//! `m1`, and for them alone: a program of the domain is any `mem explicit`
+//! function, and one that holds a construct neither of the two holds is
+//! outside what this test states.
+//!
 //! The services are the declarations of `abi.rs`. The lowering declares
 //! every service in every module (`Abi::declare` in `lower.rs`), so the text
 //! before the pipeline names the managed services in declarations that no
@@ -15,6 +20,13 @@
 //! service used by an explicit program fails the test until it is classified
 //! here. The lowering reads no source position, so no name depends on the
 //! lines of the file.
+//!
+//! The names of the runtime all carry `azro`, and a callee without it would
+//! escape that reading: so every callee of a `call` is read, before and after
+//! the pipeline, and must be a function the module defines or a service of
+//! the closed list [`EXPLICIT`], [`ORDINARY`], [`LIBRARY`] and [`PIPELINE`].
+//! A callee that is none of them fails the test, and a `call` whose callee
+//! is not read fails it too.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -79,6 +91,34 @@ const ORDINARY: &[(&str, &str)] = &[
     // The floor and the power of two doubles: intrinsics, no runtime service.
     (abi::LLVM_FLOOR_F64, "floor"),
     (abi::LLVM_POW_F64, "power"),
+];
+
+/// The callees of the C library that the lowering may give a program: they
+/// carry no name of the runtime, so the reading of the names with `azro`
+/// does not see them. `memcmp` compares the bytes of two static strings
+/// (ABI 3.4); the pipeline renames it `bcmp` when only the equality of the
+/// bytes is read (`lowering_comparison.rs`).
+const LIBRARY: &[(&str, &str)] = &[
+    ("memcmp", "the bytes of two static strings"),
+    (
+        "bcmp",
+        "`memcmp` when only the equality of the bytes is read",
+    ),
+];
+
+/// The intrinsics the default pipeline adds around a frame slot of a
+/// function it inlines: the marks of the lifetime of the slot. They are
+/// marks for the compiler, which lowers them to no instruction, and no
+/// service of the runtime is called.
+const PIPELINE: &[(&str, &str)] = &[
+    (
+        "llvm.lifetime.start.p0",
+        "opens the lifetime of a frame slot",
+    ),
+    (
+        "llvm.lifetime.end.p0",
+        "closes the lifetime of a frame slot",
+    ),
 ];
 
 /// The first program of the plan of AZ-0145 (its section 4.1): an owner
@@ -148,6 +188,69 @@ fn classified(name: &str) -> bool {
         || ORDINARY.iter().any(|(service, _)| *service == name)
 }
 
+/// Whether `callee` is a service of the closed list: one the lowering or the
+/// pipeline may call from an explicit program, with or without `azro` in its
+/// name.
+fn classified_callee(callee: &str) -> bool {
+    [EXPLICIT, ORDINARY, LIBRARY, PIPELINE]
+        .iter()
+        .any(|services| services.iter().any(|(service, _)| *service == callee))
+}
+
+/// Whether the line is a `call` instruction: `call` is its opcode, once the
+/// value it defines and the marker `tail`, `musttail` or `notail` are taken
+/// off.
+fn is_call(line: &str) -> bool {
+    let mut rest = line.trim_start();
+    if rest.starts_with('%') {
+        let Some((_, after)) = rest.split_once('=') else {
+            return false;
+        };
+        rest = after.trim_start();
+    }
+    rest = rest
+        .strip_prefix("tail ")
+        .or_else(|| rest.strip_prefix("musttail "))
+        .or_else(|| rest.strip_prefix("notail "))
+        .unwrap_or(rest);
+    rest.starts_with("call ")
+}
+
+/// The name, without its `@`, that precedes a group of parentheses at the
+/// top level of `line`, if a name does: the function of a `define`, the
+/// callee of a `call`. A group preceded by anything else is a type written
+/// in full (`i32 (ptr, i64)`) or an attribute (`memory(read)`); the groups
+/// inside a group are those of its arguments.
+fn name_before_group(line: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    for (at, byte) in line.bytes().enumerate() {
+        match byte {
+            b'(' => {
+                if depth == 0 {
+                    let before = line[..at].trim_end();
+                    let start = before.rfind(char::is_whitespace).map_or(0, |at| at + 1);
+                    if before[start..].starts_with('@') {
+                        return Some(&before[start + 1..]);
+                    }
+                }
+                depth += 1;
+            }
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The names of the functions `text` defines: the name of every line that
+/// opens a definition.
+fn defined_names(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.starts_with("define "))
+        .filter_map(name_before_group)
+        .collect()
+}
+
 #[test]
 fn an_explicit_program_names_no_service_of_the_managed_heap() {
     let _guard = lock();
@@ -182,6 +285,33 @@ fn an_explicit_program_names_no_service_of_the_managed_heap() {
                 assert!(
                     classified(&name),
                     "{tag}, {stage}: `{name}` is a service of the runtime no test classified:\n{text}"
+                );
+            }
+            // Every callee of a `call` is read, and is a function the module
+            // defines or a service of the closed list: a callee without
+            // `azro` in its name is seen here, where the names with `azro`
+            // do not reach.
+            let defined = defined_names(text);
+            let calls: Vec<(&str, Option<&str>)> = text
+                .lines()
+                .filter(|line| is_call(line))
+                .map(|line| (line, name_before_group(line)))
+                .collect();
+            for (line, callee) in &calls {
+                assert!(
+                    callee.is_some_and(|callee| {
+                        defined.contains(&callee) || classified_callee(callee)
+                    }),
+                    "{tag}, {stage}: a `call` whose callee is not read, or is neither a function \
+                     of the module nor a service classified here:\n{line}\n{text}"
+                );
+            }
+            // The reading of the callees sees the calls the text holds: those
+            // of the allocation and of the release.
+            for (service, _) in EXPLICIT {
+                assert!(
+                    calls.iter().any(|(_, callee)| *callee == Some(*service)),
+                    "{tag}, {stage}: `{service}` is called and its call was not read:\n{text}"
                 );
             }
         }
