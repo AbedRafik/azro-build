@@ -723,10 +723,15 @@ fn a_scalar_returned_where_the_function_declares_a_box_is_boxed_at_the_ret() {
         line!(),
     );
     let f = function_text(&text, "scalar_returned", "f");
-    let returns: Vec<&str> = f.lines().filter(|line| line.starts_with("ret ")).collect();
-    assert!(
-        returns.len() >= 3,
-        "an exit per path and the error exit:\n{f}"
+    let returns: Vec<&str> = f
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("ret "))
+        .collect();
+    assert_eq!(
+        returns.len(),
+        4,
+        "an exit per path, the error exit and the exit of the depth bracket:\n{f}"
     );
     for ret in &returns {
         assert!(
