@@ -31,7 +31,7 @@ use azro_analysis::{
     verify_file,
 };
 use azro_ast::{BinOp, FnDef, Module, Span, Stmt, StmtKind, VerifyProfile};
-use azro_ir::{Function, Type, ValueId};
+use azro_ir::{Function, Op, SlotDecl, Type, ValueId};
 use azro_ownership::Analysis;
 
 use lines::Lines;
@@ -847,6 +847,14 @@ fn translate_plain(
     let mut results: HashMap<String, Type> = HashMap::new();
     let mut functions: Vec<Function> = Vec::new();
     let mut explicit: BTreeMap<String, ExplicitFunction> = BTreeMap::new();
+    // The module-level bindings a function may read (AZ-0149), with the type
+    // of their value: those of the module body, translated once here before
+    // the functions, open results allowed. The names the functions load are
+    // kept, each declared as a module-level slot; the module body stores
+    // them, and a function reads them through `load.global`.
+    let bindings = module_binding_types(module, source, lines);
+    let mut slots: Vec<SlotDecl> = Vec::new();
+    let mut read: HashMap<String, Type>;
     for pass in 0..=defs.len() + 1 {
         let settled = pass == defs.len() + 1;
         let mut next = HashMap::new();
@@ -873,6 +881,7 @@ fn translate_plain(
                         def.mem_explicit.is_some(),
                         &dict_callees,
                         &dict_params,
+                        &bindings,
                     )
                 });
             match translated {
@@ -906,6 +915,23 @@ fn translate_plain(
         .iter()
         .map(|def| (def.name.clone(), def.params.len()))
         .collect();
+    // The module-level slots the functions read (AZ-0149), declared once
+    // each; the module body stores these alone.
+    let mut declared: BTreeSet<String> = BTreeSet::new();
+    for function in &functions {
+        for instruction in function.blocks.iter().flat_map(|block| block.instrs.iter()) {
+            if let Op::LoadGlobal { slot } = &instruction.op
+                && declared.insert(slot.as_str().to_owned())
+            {
+                slots.push(SlotDecl {
+                    name: slot.clone(),
+                    comment: None,
+                });
+            }
+        }
+    }
+    read = bindings.clone();
+    read.retain(|name, _| declared.contains(&format!("global.{name}")));
     let (module_def, module_span) = module_body(module, source);
     match translate::translate_entry_annotated(
         &module_def,
@@ -918,6 +944,7 @@ fn translate_plain(
         false,
         &dict_callees,
         &dict_params,
+        &read,
     ) {
         Ok(translated) if translated.function.result == Type::None => {
             functions.push(translated.function);
@@ -960,11 +987,59 @@ fn translate_plain(
     Ok(TranslatedModule {
         module: azro_ir::Module {
             name: name.to_owned(),
-            slots: Vec::new(),
+            slots,
             functions,
         },
         explicit,
     })
+}
+
+/// The module-level bindings a function may read (AZ-0149), with the type of
+/// their value: the locals of the module body, which every top-level
+/// assignment binds. The body is translated once before the functions, with
+/// the results of the callees open; a body the translation refuses gives no
+/// binding, and a function that reads one of its names is refused as before.
+/// A value of the explicit domain or a function names no binding a function
+/// reads.
+fn module_binding_types(module: &Module, source: &str, lines: &Lines) -> HashMap<String, Type> {
+    let (module_def, module_span) = module_body(module, source);
+    let callees: Vec<(String, usize)> = module
+        .functions()
+        .iter()
+        .map(|function| (function.def.name.clone(), function.def.params.len()))
+        .collect();
+    let empty = HashMap::new();
+    let Ok(translated) = translate::translate_entry_annotated(
+        &module_def,
+        module_span,
+        Vec::new(),
+        &callees,
+        &empty,
+        true,
+        lines,
+        false,
+        &std::collections::HashSet::new(),
+        &HashMap::new(),
+        &empty,
+    ) else {
+        return HashMap::new();
+    };
+    translated
+        .locals
+        .into_iter()
+        .filter(|(_, ty)| {
+            matches!(
+                ty,
+                Type::Int
+                    | Type::Float
+                    | Type::Bool
+                    | Type::Str
+                    | Type::None
+                    | Type::Dynamic
+                    | Type::Union(_)
+            )
+        })
+        .collect()
 }
 
 /// For each function of `functions` that `explicit` publishes, the first

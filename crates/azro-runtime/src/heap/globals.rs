@@ -108,6 +108,9 @@ struct Slot {
 struct Table {
     slots: Vec<Slot>,
     free: Vec<u32>,
+    /// The number of live slots, kept as a counter instead of a walk of the
+    /// table (V-4 of the review VERIFY-66).
+    live: usize,
 }
 
 impl Table {
@@ -135,6 +138,7 @@ impl Table {
                 (self.slots.len() - 1) as u32
             }
         };
+        self.live += 1;
         Ok(GlobalHandle::new(
             index,
             self.slots[index as usize].generation,
@@ -154,6 +158,7 @@ impl Table {
             return Status::UnknownHandle;
         }
         slot.live = false;
+        self.live -= 1;
         slot.reference = ManagedRef::from_bits(0);
         slot.generation = slot.generation % GENERATIONS + 1;
         self.free.push(handle.index() as u32);
@@ -183,9 +188,9 @@ impl Table {
             .map(|slot| std::ptr::from_ref(&slot.reference).cast_mut())
     }
 
-    /// The number of live slots.
+    /// The number of live slots: O(1), whatever the size of the table.
     fn live_slots(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.live).count()
+        self.live
     }
 
     /// The live slot `handle` names, or [`Status::UnknownHandle`].
@@ -203,6 +208,7 @@ impl Table {
 static GLOBALS: Mutex<Table> = Mutex::new(Table {
     slots: Vec::new(),
     free: Vec::new(),
+    live: 0,
 });
 
 fn lock() -> MutexGuard<'static, Table> {
@@ -389,6 +395,7 @@ mod tests {
         let mut table = Table {
             slots: Vec::new(),
             free: Vec::new(),
+            live: 0,
         };
         for index in 0..MAX_SLOTS {
             let handle = table.register(reference(index as u64)).expect("the slot");

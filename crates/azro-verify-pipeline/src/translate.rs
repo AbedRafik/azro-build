@@ -228,7 +228,7 @@ use azro_ast::{
 };
 use azro_ir::{
     BLOCK_ALIGN, BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, OperatorCode,
-    Param, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
+    Param, SlotId, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
 };
 use azro_ownership::{Argument, Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Position};
 
@@ -306,6 +306,9 @@ fn raises(op: &Op) -> bool {
         Op::Call { .. } | Op::Print { .. } => true,
         // R20 returns a status: a failed allocation takes the error edge.
         Op::MemBlockAlloc { .. } => true,
+        // A module-level binding read inside a function (AZ-0149): R14 on a
+        // slot nothing stored yet, and R16 for the unbox of its box.
+        Op::LoadGlobal { .. } | Op::Unbox { .. } => true,
         // The concatenation (AZ-0140, slice (c)): R18 returns a status, its
         // lowering takes the error edge, and the verifier counts `dyn.binop`
         // as raising (V6); a function that holds one has its `err` block.
@@ -648,6 +651,7 @@ pub fn translate_function(
         false,
         &HashSet::new(),
         &HashMap::new(),
+        None,
     )
     .map_err(|refusal| match refusal {
         Refusal::Outside(outside) => outside,
@@ -713,6 +717,7 @@ pub fn translate_entry_with(
         explicit,
         &HashSet::new(),
         &HashMap::new(),
+        None,
     )
 }
 
@@ -733,6 +738,7 @@ pub fn translate_entry_annotated(
     explicit: bool,
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
+    module_bindings: &HashMap<String, Type>,
 ) -> Result<Translated, Refusal> {
     translate_in(
         def,
@@ -745,6 +751,7 @@ pub fn translate_entry_annotated(
         explicit,
         dict_callees,
         dict_params,
+        Some(module_bindings),
     )
 }
 
@@ -760,6 +767,7 @@ fn translate_in(
     explicit: bool,
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
+    module_bindings: Option<&HashMap<String, Type>>,
 ) -> Result<Translated, Refusal> {
     if explicit && results.is_none() {
         return Err(Refusal::Outside(Outside::new(
@@ -790,6 +798,7 @@ fn translate_in(
         explicit,
         dict_callees,
         dict_params,
+        module_bindings,
     );
     builder
         .stmts(&def.body, &mut script)
@@ -1533,6 +1542,12 @@ fn check_type(ty: &Option<TypeExpr>, span: Span) -> Result<(), Outside> {
     }
 }
 
+/// The module-level slot of the binding `name` (AZ-0149): the slot the module
+/// body stores and a function loads.
+pub fn module_slot(name: &str) -> SlotId {
+    SlotId::new(format!("global.{name}"))
+}
+
 struct Pending {
     label: Label,
     params: Vec<Param>,
@@ -1631,6 +1646,13 @@ struct Builder<'a> {
     scalar_return: Option<(Span, Type)>,
     /// Whether a `return` of a function whose result is `list` gave a list.
     list_returned: bool,
+    /// The module-level bindings a function may read, with the type of their
+    /// value (AZ-0149); `None` for the verification, where nothing is read.
+    module_bindings: Option<&'a HashMap<String, Type>>,
+    /// Whether the function is the module body, which stores the bindings.
+    module_body: bool,
+    /// The module-level slots this function reads or writes.
+    module_slots: BTreeSet<String>,
 }
 
 impl<'a> Builder<'a> {
@@ -1647,6 +1669,7 @@ impl<'a> Builder<'a> {
         explicit: bool,
         dict_callees: &HashSet<String>,
         dict_params: &HashMap<String, Vec<bool>>,
+        module_bindings: Option<&'a HashMap<String, Type>>,
     ) -> Self {
         let mut env = HashMap::new();
         let mut types = HashMap::new();
@@ -1713,6 +1736,9 @@ impl<'a> Builder<'a> {
             },
             scalar_return: None,
             list_returned: false,
+            module_bindings,
+            module_body: def.name == crate::MODULE_BODY,
+            module_slots: BTreeSet::new(),
         }
     }
 
@@ -2538,14 +2564,78 @@ impl<'a> Builder<'a> {
     }
 
     fn name(&mut self, name: &str, span: Span, script: &mut Script) -> Result<ValueId, Outside> {
-        let value = self.env.get(name).cloned().ok_or_else(|| {
-            Outside::new(
-                &format!("`{name}`, which is neither a parameter nor a local of the function"),
-                span,
-            )
-        })?;
+        let value = match self.env.get(name).cloned() {
+            Some(value) => value,
+            // A module-level binding read inside a function (AZ-0149): the
+            // box of its module-level slot, unboxed to a scalar kind.
+            None => match self.module_binding(name) {
+                Some(ty) => return Ok(self.module_load(name, ty, span)),
+                None => {
+                    return Err(Outside::new(
+                        &format!(
+                            "`{name}`, which is neither a parameter nor a local of the function"
+                        ),
+                        span,
+                    ));
+                }
+            },
+        };
         script.read(name, self.lines.position(span.start));
         Ok(value)
+    }
+
+    /// The type of the value of the module-level binding `name`, when a
+    /// function may read it.
+    fn module_binding(&self, name: &str) -> Option<Type> {
+        self.module_bindings.as_ref()?.get(name).cloned()
+    }
+
+    /// A read of the module-level binding `name` inside a function (AZ-0149):
+    /// `load.global` of its slot gives a box; a scalar binding is unboxed to
+    /// its kind through R16, and a static string or a managed value stays the
+    /// box, which carries a global handle when the value is managed.
+    fn module_load(&mut self, name: &str, ty: Type, span: Span) -> ValueId {
+        let slot = module_slot(name);
+        self.module_slots.insert(slot.as_str().to_owned());
+        let loaded = self.compute_typed("global.", Op::LoadGlobal { slot }, Type::Dynamic, span);
+        match ty {
+            Type::Int | Type::Float | Type::Bool => {
+                self.compute_typed("unbox.", Op::Unbox { operand: loaded }, ty, span)
+            }
+            _ => loaded,
+        }
+    }
+
+    /// A write of the module-level binding `name` by the module body
+    /// (AZ-0149): beside the local the body keeps reading, the box of the
+    /// value goes to the module-level slot through `store.box`, so a function
+    /// called later reads it. A managed value makes the body raising: its
+    /// lowering registers the value in the global root table, a call whose
+    /// status takes the error edge.
+    fn store_module_binding(&mut self, name: &str, value: &ValueId, span: Span) {
+        if !self.module_body || self.module_binding(name).is_none() {
+            return;
+        }
+        let managed = self.lists.contains(value)
+            || self.dicts.contains(value)
+            || self.built_strings.contains(value);
+        let boxed = if self.is_box(value) {
+            value.clone()
+        } else {
+            self.boxed(value, span)
+        };
+        let slot = module_slot(name);
+        self.module_slots.insert(slot.as_str().to_owned());
+        self.emit(
+            None,
+            None,
+            Op::StoreBox {
+                slot,
+                operand: boxed,
+            },
+            span,
+        );
+        self.raising |= managed;
     }
 
     fn stmts(&mut self, list: &[Stmt], script: &mut Script) -> Result<(), Outside> {
@@ -2944,6 +3034,7 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
+        self.store_module_binding(name, &bound, span);
         self.env.insert(name.to_owned(), bound);
         script.local(name, at);
         Ok(())
@@ -3083,6 +3174,7 @@ impl<'a> Builder<'a> {
                                 span,
                             ));
                         }
+                        self.store_module_binding(name, &source_value, span);
                         self.env.insert(name.clone(), source_value);
                         if defined {
                             script.copy(name, source, at);
@@ -3101,6 +3193,7 @@ impl<'a> Builder<'a> {
                                 span,
                             ));
                         }
+                        self.store_module_binding(name, &value, span);
                         self.env.insert(name.clone(), value);
                         self.assigned(name, defined, script, at);
                     }
@@ -3120,6 +3213,7 @@ impl<'a> Builder<'a> {
                 let rhs = self.expr(value, script)?;
                 let result = self.binary(*op, current, rhs, span)?;
                 self.division_edge(*op, at, script);
+                self.store_module_binding(target, &result, span);
                 self.env.insert(target.clone(), result);
                 script.write(target, at);
                 Ok(())

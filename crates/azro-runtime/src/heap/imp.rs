@@ -215,29 +215,15 @@ pub fn release(ctx: &mut AzroThread, handle: u64) -> Result<(), HeapError> {
 /// be of a kind that carries a handle. The value is rooted before the call
 /// and after it, and nothing between can pause, since the entry allocates
 /// nothing (the birth rule). The handle `handle` stays: its owner releases
-/// it as before. An exhausted table is an internal error.
+/// it as before. An exhausted table is an internal error. The caller is a
+/// thread bound as a mutator (V-6 of the review VERIFY-66): the table grows or
+/// frees a slot only from a mutator, which parks at a pause while the
+/// collector holds the addresses of the live slots; a thread state that is
+/// not bound is refused and registers nothing.
 pub fn global_register(ctx: &mut AzroThread, handle: u64) -> Result<u64, HeapError> {
     state::mmtk().map_err(|error| fail(ctx, error))?;
-    let reference = match reference_of_handle(ctx, handle) {
-        Ok(reference) => reference,
-        Err(error) => return Err(fail(ctx, error)),
-    };
-    let address = match address_of(reference) {
-        Ok(address) => address,
-        Err(error) => return Err(fail(ctx, error)),
-    };
-    if !matches!(
-        object::header_kind(header_at(address)),
-        kind::STR | kind::LIST | kind::DICT
-    ) {
-        return Err(fail(
-            ctx,
-            HeapError::Runtime(
-                "a value of a kind that carries no handle was given to the global root table"
-                    .to_owned(),
-            ),
-        ));
-    }
+    bound_mutator(ctx)?;
+    let reference = handle_carrying_reference(ctx, handle).map_err(|error| fail(ctx, error))?;
     globals::register(reference)
         .map(|handle| handle.bits())
         .map_err(|error| fail(ctx, error))
@@ -252,17 +238,18 @@ pub fn global_register(ctx: &mut AzroThread, handle: u64) -> Result<u64, HeapErr
 /// empties the slot, the way a binding takes a value of a kind that carries
 /// no handle. The value the slot held is rooted by it no longer: a later
 /// pause reclaims it, unless another slot names it. A handle that is not a
-/// global handle, or that names no live slot, is an internal error.
+/// global handle, or that names no live slot, is an internal error. The kind
+/// of the source is checked as [`global_register`] checks it (V-2 of the
+/// review VERIFY-66): a value of a kind that carries no handle is refused and
+/// the slot keeps its value. The caller is a bound mutator (V-6).
 pub fn global_store(ctx: &mut AzroThread, handle: u64, source: u64) -> Result<(), HeapError> {
     state::mmtk().map_err(|error| fail(ctx, error))?;
+    bound_mutator(ctx)?;
     let handle = global_handle(ctx, handle)?;
     let value = if source == NO_HANDLE {
         ManagedRef::from_bits(0)
     } else {
-        match reference_of_handle(ctx, source) {
-            Ok(reference) => reference,
-            Err(error) => return Err(fail(ctx, error)),
-        }
+        handle_carrying_reference(ctx, source).map_err(|error| fail(ctx, error))?
     };
     globals::store(handle, value)
         .map(|_| ())
@@ -272,9 +259,11 @@ pub fn global_store(ctx: &mut AzroThread, handle: u64, source: u64) -> Result<()
 /// The reference the global handle `handle` names, through its slot (M1);
 /// the reference is valid until the next collection-capable call (M2). A
 /// handle that is not a global handle, or that names no live slot, is an
-/// internal error. Allocates nothing, never collects (M3).
+/// internal error. Allocates nothing, never collects (M3). The caller is a
+/// bound mutator (V-6 of the review VERIFY-66).
 pub fn global_load(ctx: &mut AzroThread, handle: u64) -> Result<ManagedRef, HeapError> {
     state::mmtk().map_err(|error| fail(ctx, error))?;
+    bound_mutator(ctx)?;
     let handle = global_handle(ctx, handle)?;
     globals::load(handle).map_err(|status| fail(ctx, unknown_handle(status)))
 }
@@ -283,9 +272,11 @@ pub fn global_load(ctx: &mut AzroThread, handle: u64) -> Result<ManagedRef, Heap
 /// the call, so the value it held is reclaimed by a later pause, unless
 /// another slot names it. A handle that is not a global handle, or that names
 /// no live slot, is refused: a root is removed exactly once. Allocates
-/// nothing, never collects (M3).
+/// nothing, never collects (M3). The caller is a bound mutator (V-6 of the
+/// review VERIFY-66).
 pub fn global_release(ctx: &mut AzroThread, handle: u64) -> Result<(), HeapError> {
     state::mmtk().map_err(|error| fail(ctx, error))?;
+    bound_mutator(ctx)?;
     let handle = global_handle(ctx, handle)?;
     match globals::remove(handle) {
         Status::Ok => Ok(()),
@@ -326,6 +317,48 @@ fn reference_of_handle(ctx: &AzroThread, handle: u64) -> Result<ManagedRef, Heap
             .load(RootHandle::from_bits(handle))
             .map_err(unknown_handle)
     }
+}
+
+/// The reference of the list container the handle of `list` names, through
+/// its slot (M1): a slot of the root structure of the calling thread or a
+/// slot of the global root table (AZ-0149). The identity of a list for a
+/// caller that tracks the containers it is formatting. The kind is read from
+/// the object, not from the wrapper. Allocates nothing, never collects (M3).
+pub fn list_reference(
+    ctx: &mut AzroThread,
+    list: &Rooted<ManagedList>,
+) -> Result<ManagedRef, HeapError> {
+    list_container(ctx, list)
+}
+
+/// The reference of the dict container the handle of `dict` names, through
+/// its slot (M1), as [`list_reference`] reads a list. Allocates nothing,
+/// never collects (M3).
+pub fn dict_reference(
+    ctx: &mut AzroThread,
+    dict: &Rooted<ManagedDict>,
+) -> Result<ManagedRef, HeapError> {
+    dict_container(ctx, dict)
+}
+
+/// The reference the handle `handle` names when its object is of a kind that
+/// carries a handle (`AZVK_STR`, `AZVK_LIST`, `AZVK_DICT`): what the global
+/// root table accepts ([`global_register`] and [`global_store`], which check
+/// the kind of their source alike; V-2 of the review VERIFY-66). A value of
+/// another kind is refused and nothing is written.
+fn handle_carrying_reference(ctx: &AzroThread, handle: u64) -> Result<ManagedRef, HeapError> {
+    let reference = reference_of_handle(ctx, handle)?;
+    let address = address_of(reference)?;
+    if !matches!(
+        object::header_kind(header_at(address)),
+        kind::STR | kind::LIST | kind::DICT
+    ) {
+        return Err(HeapError::Runtime(
+            "a value of a kind that carries no handle was given to the global root table"
+                .to_owned(),
+        ));
+    }
+    Ok(reference)
 }
 
 /// Builds the string `a` followed by `b` on the managed heap and roots it in

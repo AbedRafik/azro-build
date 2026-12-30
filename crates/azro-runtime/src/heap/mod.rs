@@ -82,22 +82,24 @@ pub use error::HeapError;
 #[cfg(not(all(unix, feature = "managed-heap")))]
 pub use fallback::{
     bind, box_of_element, collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle,
-    dict_set, element_of_box, global_live_slots, global_load, global_register, global_release,
-    global_store, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_has,
-    list_len, list_of_handle, list_set, load_slot, new_dict, new_list, new_string, release,
-    same_object, shutdown, unbind, values_equal, with_dict_reference, with_list_reference,
-    with_string_bytes, with_string_handle, with_string_reference, with_two_string_handles,
+    dict_reference, dict_set, element_of_box, global_live_slots, global_load, global_register,
+    global_release, global_store, hash_of_key, initialize, is_live, key_text, list_append,
+    list_get, list_has, list_len, list_of_handle, list_reference, list_set, load_slot, new_dict,
+    new_list, new_string, release, same_object, shutdown, unbind, values_equal,
+    with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
+    with_string_reference, with_two_string_handles,
 };
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use globals::GlobalHandle;
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use imp::{
     bind, box_of_element, collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle,
-    dict_set, element_of_box, global_live_slots, global_load, global_register, global_release,
-    global_store, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_has,
-    list_len, list_of_handle, list_set, load_slot, new_dict, new_list, new_string, release,
-    same_object, shutdown, unbind, values_equal, with_dict_reference, with_list_reference,
-    with_string_bytes, with_string_handle, with_string_reference, with_two_string_handles,
+    dict_reference, dict_set, element_of_box, global_live_slots, global_load, global_register,
+    global_release, global_store, hash_of_key, initialize, is_live, key_text, list_append,
+    list_get, list_has, list_len, list_of_handle, list_reference, list_set, load_slot, new_dict,
+    new_list, new_string, release, same_object, shutdown, unbind, values_equal,
+    with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
+    with_string_reference, with_two_string_handles,
 };
 pub use size::{HEAP_BYTES_ENV, HeapSizeError, parse_heap_bytes};
 
