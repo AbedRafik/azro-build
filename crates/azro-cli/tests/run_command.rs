@@ -108,11 +108,11 @@ mod with_llvm {
             assert!(output.stdout.is_empty(), "{output:?}");
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             // The program's line on stderr, forwarded as it is and exactly:
-            // the line of status of the corpus (the decision (255) of the
+            // the line of the retired interpreter (the decision (266) of the
             // Director).
             assert_eq!(
                 text(&output.stderr),
-                "error arithmetic error: division by zero\n",
+                "error: arithmetic error: division by zero\n",
                 "{output:?}"
             );
         }

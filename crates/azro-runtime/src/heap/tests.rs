@@ -2768,6 +2768,6 @@ fn heap_fails_closed_on_an_unsupported_target() {
             crate::azro_err_type_check(&mut ctx, &list, 1 << crate::kind::INT),
             err::TYPE
         );
-        assert_eq!(ctx.text, "expected int, got list");
+        assert_eq!(ctx.text, "type error: expected int, got list");
     }
 }

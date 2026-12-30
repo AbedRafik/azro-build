@@ -4,9 +4,10 @@
 //! library and run, under the limit every native program has; its stdout,
 //! its exit status and the whole of its stderr are compared with the `.out`
 //! and the `.status` the corpus records, exactly: a failing program prints
-//! the golden line of its error and nothing else (the decision (255) of the
-//! Director). A refused case is refused by the translation, with the
-//! construct and its position, and nothing is compiled.
+//! `error: ` and the text of the golden line of its error, and nothing else
+//! (the line of the retired interpreter; the decision (266) of the Director).
+//! A refused case is refused by the translation, with the construct and its
+//! position, and nothing is compiled.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -132,9 +133,9 @@ fn a_returned_str_compares_natively() {
 /// of the golden status, the exact stdout and the whole of stderr. A program
 /// that ends has `ok` alone in the status, status 0 and an empty stderr. A
 /// program that fails has one golden line `error <text>`, and its stderr is
-/// exactly that line with its newline: status 1 and no stdout. The errors of
-/// run time follow the retired interpreter (the decision (255) of the
-/// Director), so nothing is compared by inclusion.
+/// exactly `error: <text>` with its newline: status 1 and no stdout. The
+/// errors of run time follow the retired interpreter (the decision (266) of
+/// the Director), so nothing is compared by inclusion.
 fn check(case: &str) {
     let dir = source::dir_of(case);
     let expected = std::fs::read_to_string(dir.join(format!("{case}.out")))
@@ -159,8 +160,15 @@ fn check(case: &str) {
                 stdout
             );
         }
-        Some(error) if alone && error.starts_with("error ") => {
-            let line = format!("{error}\n");
+        Some(error) if alone => {
+            let Some(text) = error.strip_prefix("error ").filter(|text| !text.is_empty()) else {
+                panic!(
+                    "{case}: the golden status is one line, `ok` or `error <text>`, got {status:?}"
+                )
+            };
+            // The line of the retired interpreter: `error: ` and the text of
+            // the golden line, which carries the kind of the error.
+            let line = format!("error: {text}\n");
             assert!(
                 stdout.is_empty() && code == Some(1) && stderr == line,
                 "{case}: expected stderr {line:?} with status 1 and no stdout, got status {code:?}, stdout {stdout:?}, stderr {stderr:?}"
