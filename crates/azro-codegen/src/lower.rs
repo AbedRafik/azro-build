@@ -28,6 +28,8 @@
 //! | `seq sne slt sle sgt sge` | two static strings inline (3.4): the byte lengths, `memcmp` on the shorter length, then `icmp` with 0 on the order |
 //! | `seq sne slt sle sgt sge`, a built operand | R22 on the addresses of the two boxes, stored in frame slots (AZ-0140), then `icmp` with 0 |
 //! | `dyn.binop Add` on two string boxes | R18; the status is tested, and the handle of the result goes to a slot every exit releases through R19, except the exit that returns the box with its handle to the caller |
+//! | `dyn.binop In`, `NotIn` on two boxes | R33 when the second is a list box and R36 when it is a string box (AZ-0099, slice 4e); the status is tested, the byte read as a `bool`, a `not in` negated by `xor` |
+//! | `dyn.binop Is`, `IsNot`, `Eq`, `Ne` on two boxes | R34 and R35; the status is tested, the byte read as a `bool`, `IsNot` and `Ne` negated by `xor` |
 //! | `call @f` | `call azro_fn_...`, then `load i32 pending_error` and `icmp ne 0` |
 //! | `print %v` | the box stored to an entry-block slot, then R3, the status tested |
 //! | `raise C` | R7, then the error return: in the block of error handling of a `mem explicit` function, whose ladder ran; refused elsewhere in one |
@@ -242,6 +244,36 @@ use crate::release_plan::{self, PlanError, ReleaseEntry, ReleasePlan};
 
 use block::{Leaf, ReleaseContext, lower_releases};
 
+/// The services of the comparison of two boxes (AZ-0099, slice 4e), numbered
+/// after R32: their names and the declarations the lowering emits, as
+/// [`abi`] holds those of R23 to R32. They are defined here because that
+/// module is outside the paths of the slice; they join it at integration.
+///
+/// R33, the membership of an element in a list:
+/// `azro_status_t azro_list_has(azro_thread_t* ctx, const azro_value_t* list,
+/// const azro_value_t* element, uint8_t* out)`.
+pub const R33_LIST_HAS: &str = "azro_list_has";
+/// The LLVM declaration of R33, as the lowering emits it (6.2).
+pub const R33_DECLARE: &str = "declare i32 @azro_list_has(ptr, ptr, ptr, ptr)";
+/// R34, the identity of two boxes:
+/// `azro_status_t azro_is_same(azro_thread_t* ctx, const azro_value_t* a,
+/// const azro_value_t* b, uint8_t* out)`.
+pub const R34_IS_SAME: &str = "azro_is_same";
+/// The LLVM declaration of R34, as the lowering emits it (6.2).
+pub const R34_DECLARE: &str = "declare i32 @azro_is_same(ptr, ptr, ptr, ptr)";
+/// R35, the equality of two values:
+/// `azro_status_t azro_value_eq(azro_thread_t* ctx, const azro_value_t* a,
+/// const azro_value_t* b, uint8_t* out)`.
+pub const R35_VALUE_EQ: &str = "azro_value_eq";
+/// The LLVM declaration of R35, as the lowering emits it (6.2).
+pub const R35_DECLARE: &str = "declare i32 @azro_value_eq(ptr, ptr, ptr, ptr)";
+/// R36, the membership of a part in a string:
+/// `azro_status_t azro_str_contains(azro_thread_t* ctx, const azro_value_t*
+/// text, const azro_value_t* part, uint8_t* out)`.
+pub const R36_STR_CONTAINS: &str = "azro_str_contains";
+/// The LLVM declaration of R36, as the lowering emits it (6.2).
+pub const R36_DECLARE: &str = "declare i32 @azro_str_contains(ptr, ptr, ptr, ptr)";
+
 fn unsupported(
     position: impl Into<String>,
     instruction: impl Into<String>,
@@ -413,6 +445,13 @@ struct Abi<'ctx> {
     /// R37, the refusal of a subscript on a value of a kind the language
     /// does not index (AZ-0099, TYPES-19).
     not_indexable: FunctionValue<'ctx>,
+    /// R33 to R36, the comparison of two boxes (AZ-0099, slice 4e): the
+    /// membership in a list, the identity, the equality and the membership
+    /// in a string.
+    list_has: FunctionValue<'ctx>,
+    is_same: FunctionValue<'ctx>,
+    value_eq: FunctionValue<'ctx>,
+    str_contains: FunctionValue<'ctx>,
     /// R20, the allocation of an explicit block: the address goes to a
     /// caller's slot on `AZ_OK`.
     mem_alloc: FunctionValue<'ctx>,
@@ -669,6 +708,18 @@ impl<'ctx> Abi<'ctx> {
             ),
             None,
         );
+        // R33 to R36: each takes the thread, two boxes and a byte to write.
+        let compared = || {
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            )
+        };
+        let list_has = module.add_function(R33_LIST_HAS, compared(), None);
+        let is_same = module.add_function(R34_IS_SAME, compared(), None);
+        let value_eq = module.add_function(R35_VALUE_EQ, compared(), None);
+        let str_contains = module.add_function(R36_STR_CONTAINS, compared(), None);
         let floor = module.add_function(
             abi::LLVM_FLOOR_F64,
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),
@@ -730,6 +781,10 @@ impl<'ctx> Abi<'ctx> {
             dict_set,
             dict_has,
             not_indexable,
+            list_has,
+            is_same,
+            value_eq,
+            str_contains,
             mem_alloc,
             mem_release,
             floor,
@@ -3167,6 +3222,82 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(Val::Bool(has))
     }
 
+    /// A comparison of two boxes, `dyn.binop` with a comparison code
+    /// (AZ-0099, slice 4e): the two boxes in slots, one call of the service
+    /// the code names, the status tested, the byte read as a `bool`. `In`
+    /// and `NotIn` call R36 when the plan proves the second operand a string
+    /// box and R33 otherwise, with the collection first and the element
+    /// second, as the services take them; `Is` and `IsNot` call R34, `Eq`
+    /// and `Ne` R35. A `not in`, an `is not` and a `!=` are the negation of
+    /// the byte, by one `xor`: the services answer the positive form alone.
+    fn box_comparison(
+        &mut self,
+        op: OperatorCode,
+        lhs: &ValueId,
+        rhs: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let (service, negated, (first, second)) = match op {
+            OperatorCode::In | OperatorCode::NotIn => {
+                let service = if self.plan.strings.contains(rhs.as_str()) {
+                    self.abi.str_contains
+                } else {
+                    self.abi.list_has
+                };
+                (service, op == OperatorCode::NotIn, (rhs, lhs))
+            }
+            OperatorCode::Is | OperatorCode::IsNot => {
+                (self.abi.is_same, op == OperatorCode::IsNot, (lhs, rhs))
+            }
+            // The verifier's row gives these codes the result `bool`, and
+            // the four orders were refused by the caller.
+            OperatorCode::Eq | OperatorCode::Ne => {
+                (self.abi.value_eq, op == OperatorCode::Ne, (lhs, rhs))
+            }
+            _ => {
+                return Err(self.internal(
+                    position,
+                    format!("`dyn.binop {op}` reaches the comparison of two boxes"),
+                ));
+            }
+        };
+        let first = self.box_slot(self.boxed_operand(first, position)?, "cmp.a.", position)?;
+        let second = self.box_slot(self.boxed_operand(second, position)?, "cmp.b.", position)?;
+        let out = self.entry_alloca(self.abi.i8, "cmp.")?;
+        let call = self
+            .builder
+            .build_call(
+                service,
+                &[self.ctx().into(), first.into(), second.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // The services return the error 8 for a box of another kind than
+        // the one they read (a string for R36, a list for R33), the error 7
+        // for an invalid box and, for R35, the error 9 when a comparison is
+        // nested deeper than the limit of the heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let byte = self
+            .builder
+            .build_load(self.abi.i8, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let answer = self
+            .builder
+            .build_int_compare(IntPredicate::NE, byte, self.abi.i8.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        if !negated {
+            return Ok(Val::Bool(answer));
+        }
+        let negated = self
+            .builder
+            .build_xor(answer, self.abi.i1.const_int(1, false), name)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Bool(negated))
+    }
+
     /// The handle a box carries, or the handle that names no slot: the
     /// payload of a box of kind `AZVK_LIST`, `AZVK_DICT` or `AZVK_STR` (3.3).
     /// A box of another kind carries none.
@@ -3755,6 +3886,23 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             Op::DictHas { dict, key } => {
                 let value = self.dict_has(dict, key, &name, position)?;
+                define(self, value);
+            }
+            // The comparison codes of `dyn.binop` on two boxes (AZ-0099,
+            // slice 4e): R33 to R36, by the code and by what the plan knows
+            // of the second operand.
+            Op::DynBinop { op, lhs, rhs } if op.is_comparison() => {
+                if matches!(
+                    op,
+                    OperatorCode::Lt | OperatorCode::Le | OperatorCode::Gt | OperatorCode::Ge
+                ) {
+                    return Err(unsupported(
+                        position,
+                        instruction_text(instruction),
+                        "an order of two boxes (`<`, `<=`, `>` or `>=`) is outside the slice",
+                    ));
+                }
+                let value = self.box_comparison(*op, lhs, rhs, &name, position)?;
                 define(self, value);
             }
             // The addition of two boxes the analysis does not prove string

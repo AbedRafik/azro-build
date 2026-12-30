@@ -48,8 +48,8 @@ use super::globals::{self, GlobalHandle};
 use super::object::{self, DICT_SLOT_OFFSET, HEADER_BYTES, LIST_SLOT_OFFSET};
 use super::state;
 use super::{
-    COLLECTION_LIMIT, Element, MAX_DICT_CAPACITY, ManagedDict, ManagedList, ManagedString,
-    NO_HANDLE, STRING_CHAR_LIMIT,
+    COLLECTION_LIMIT, Element, MAX_COMPARISON_DEPTH, MAX_DICT_CAPACITY, ManagedDict, ManagedList,
+    ManagedString, NO_HANDLE, STRING_CHAR_LIMIT,
 };
 use crate::explicit::rooted::{ManagedRef, RootHandle, Rooted};
 use crate::explicit::status::Status;
@@ -540,10 +540,16 @@ pub fn list_get(
         return Err(fail(ctx, out_of_range(index, count)));
     }
     let address = address_of(storage).map_err(|error| fail(ctx, error))?;
-    // SAFETY: `storage` names a live list storage of `capacity` elements and
-    // `index` is below the count, hence below the capacity: the three words
-    // are within the object. The reference word is loaded atomically, as its
-    // stores are.
+    element_at(address, capacity, index).map_err(|error| fail(ctx, error))
+}
+
+/// The element at `index` of the list storage at `address`, of `capacity`
+/// elements: its three words, the reference word loaded atomically as its
+/// stores are. The caller holds `index` below the count of the list.
+fn element_at(address: Address, capacity: usize, index: usize) -> Result<Element, HeapError> {
+    // SAFETY: the storage names a live list storage of `capacity` elements
+    // and `index` is below the count, hence below the capacity: the three
+    // words are within the object.
     Ok(unsafe {
         Element {
             meta: (address + object::list_meta_offset(capacity, index)).load::<u64>(),
@@ -991,6 +997,205 @@ pub fn dict_has(
     key: Element,
 ) -> Result<bool, HeapError> {
     lookup(ctx, dict, &key).map(|found| found.is_some())
+}
+
+/// Whether an element of the list `list` equals `element` (R33, the `in` of
+/// the language on a list): the first element [`values_equal`] says equal
+/// ends the walk, in the order of the slots. Allocates nothing, never
+/// collects (M3); no store, no barrier.
+pub fn list_has(
+    ctx: &mut AzroThread,
+    list: &Rooted<ManagedList>,
+    element: Element,
+) -> Result<bool, HeapError> {
+    let container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    let (storage, capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
+    let count = count_of(container).map_err(|error| fail(ctx, error))?;
+    let address = address_of(storage).map_err(|error| fail(ctx, error))?;
+    for index in 0..count {
+        let candidate = element_at(address, capacity, index).map_err(|error| fail(ctx, error))?;
+        let equal = equal_within(ctx, &candidate, &element, MAX_COMPARISON_DEPTH)
+            .map_err(|error| fail(ctx, error))?;
+        if equal {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the boxes `a` and `b` name the same object (R34, the `is` of the
+/// language on two boxes; M4 of the ABI): two boxes that carry a handle name
+/// the same object when the references their slots hold at the call are
+/// equal and their kinds are; two boxes that carry no handle are the same
+/// value when their kinds and their words are equal (`null is null`); a box
+/// that carries a handle and a box that carries none are never the same. The
+/// elements are those [`element_of_box`] resolved, so an invalid box was
+/// refused before. The references are compared as the slots hold them at the
+/// call: a pause that moved an object before the call changed its slot,
+/// never its handle. Nothing is allocated and nothing is collected (M3).
+pub fn same_object(a: &Element, b: &Element) -> Result<bool, HeapError> {
+    Ok(match (a.reference.bits() != 0, b.reference.bits() != 0) {
+        (true, true) => a.meta == b.meta && a.reference == b.reference,
+        (false, false) => a.meta == b.meta && a.payload == b.payload,
+        _ => false,
+    })
+}
+
+/// Whether the values `a` and `b` are equal, the `==` of the language on two
+/// values (R35) and the equality of the elements of a list (R33): two
+/// numbers compare as `double`s, as the table of the keys of a dict does (A11,
+/// the decision (161)); two strings compare by their bytes, static or managed
+/// alike; two lists are equal when their elements are equal in order; two
+/// dicts when every key of one is a key of the other with an equal value; a
+/// function is equal to itself alone; values of different families are never
+/// equal. Two references to one object are equal without a walk, which ends
+/// the comparison of a container that contains itself; a path of distinct
+/// containers nested deeper than [`MAX_COMPARISON_DEPTH`] is
+/// [`HeapError::ComparisonTooDeep`]. Reads the heap through the references
+/// the elements carry, valid for the call (M2): allocates nothing, never
+/// collects (M3), no store, no barrier.
+pub fn values_equal(ctx: &AzroThread, a: &Element, b: &Element) -> Result<bool, HeapError> {
+    equal_within(ctx, a, b, MAX_COMPARISON_DEPTH)
+}
+
+/// [`values_equal`] at the depth `depth` left to walk.
+fn equal_within(
+    ctx: &AzroThread,
+    a: &Element,
+    b: &Element,
+    depth: usize,
+) -> Result<bool, HeapError> {
+    if depth == 0 {
+        return Err(HeapError::ComparisonTooDeep {
+            max: MAX_COMPARISON_DEPTH,
+        });
+    }
+    Ok(match (a.meta as u8, b.meta as u8) {
+        (kind::INT | kind::FLOAT, kind::INT | kind::FLOAT) => {
+            numeric_value(a.meta, a.payload) == numeric_value(b.meta, b.payload)
+        }
+        (kind::BOOL, kind::BOOL) => a.payload == b.payload,
+        (kind::NONE, kind::NONE) => true,
+        (kind::STR_STATIC | kind::STR, kind::STR_STATIC | kind::STR) => {
+            let a_bytes = key_bytes(ctx, a.meta, a.payload, a.reference)?;
+            let b_bytes = key_bytes(ctx, b.meta, b.payload, b.reference)?;
+            a_bytes == b_bytes
+        }
+        (kind::LIST, kind::LIST) => {
+            if a.reference == b.reference {
+                true
+            } else {
+                lists_equal(ctx, a.reference, b.reference, depth - 1)?
+            }
+        }
+        (kind::DICT, kind::DICT) => {
+            if a.reference == b.reference {
+                true
+            } else {
+                dicts_equal(ctx, a.reference, b.reference, depth - 1)?
+            }
+        }
+        (kind::FUNCTION, kind::FUNCTION) | (kind::NATIVE_FUNCTION, kind::NATIVE_FUNCTION) => {
+            a.meta == b.meta && a.payload == b.payload
+        }
+        _ => false,
+    })
+}
+
+/// Whether the lists whose containers are the references `a` and `b` hold
+/// equal elements in the same order: the counts first, then each pair
+/// through [`equal_within`].
+fn lists_equal(
+    ctx: &AzroThread,
+    a: ManagedRef,
+    b: ManagedRef,
+    depth: usize,
+) -> Result<bool, HeapError> {
+    let a = container_of_kind(a, kind::LIST, "an element of kind list")?;
+    let b = container_of_kind(b, kind::LIST, "an element of kind list")?;
+    let count = count_of(a)?;
+    if count != count_of(b)? {
+        return Ok(false);
+    }
+    let (a_storage, a_capacity) = storage_of(a)?;
+    let (b_storage, b_capacity) = storage_of(b)?;
+    let a_address = address_of(a_storage)?;
+    let b_address = address_of(b_storage)?;
+    for index in 0..count {
+        let x = element_at(a_address, a_capacity, index)?;
+        let y = element_at(b_address, b_capacity, index)?;
+        if !equal_within(ctx, &x, &y, depth)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the dicts whose containers are the references `a` and `b` hold
+/// the same entries: the counts first, then every entry of `a` is looked up
+/// in `b` by the hash and the equality of the keys of the dict services, and
+/// its value compared through [`equal_within`]. Equal counts and a found
+/// entry for every key of `a` make the two dicts equal.
+fn dicts_equal(
+    ctx: &AzroThread,
+    a: ManagedRef,
+    b: ManagedRef,
+    depth: usize,
+) -> Result<bool, HeapError> {
+    let a = container_of_kind(a, kind::DICT, "an element of kind dict")?;
+    let b = container_of_kind(b, kind::DICT, "an element of kind dict")?;
+    let count = count_of(a)?;
+    if count != count_of(b)? {
+        return Ok(false);
+    }
+    let (a_storage, a_capacity) = dict_storage_of(a)?;
+    let (b_storage, b_capacity) = dict_storage_of(b)?;
+    let a_address = address_of(a_storage)?;
+    let b_address = address_of(b_storage)?;
+    for index in 0..a_capacity {
+        if !used_at(a_address, a_capacity, index) {
+            continue;
+        }
+        let offsets = object::dict_entry_offsets(a_capacity, index);
+        // SAFETY: the entry `index` is within a live dict storage of
+        // `a_capacity` entries; its reference word is loaded atomically, as
+        // its stores are.
+        let key = unsafe {
+            Element {
+                meta: (a_address + offsets[0]).load::<u64>(),
+                payload: (a_address + offsets[1]).load::<u64>(),
+                reference: ManagedRef::from_bits(
+                    atomic_word(a_address + offsets[2]).load(Ordering::Relaxed),
+                ),
+            }
+        };
+        let value = value_at(a_address, a_capacity, index);
+        // A key of a dict is hashable: the stores refuse the others.
+        let hash = hash_of_key(ctx, &key)?;
+        let (slot, found) = probe(ctx, b_address, b_capacity, hash, Some(&key))?;
+        if !found {
+            return Ok(false);
+        }
+        let other = value_at(b_address, b_capacity, slot);
+        if !equal_within(ctx, &value, &other, depth)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The container `reference` names when its header carries the kind
+/// `expected`; otherwise an internal error of the runtime naming `what`.
+fn container_of_kind(
+    reference: ManagedRef,
+    expected: u8,
+    what: &str,
+) -> Result<ManagedRef, HeapError> {
+    let address = address_of(reference)?;
+    if object::header_kind(header_at(address)) != expected {
+        return Err(HeapError::Runtime(format!("{what} names another kind")));
+    }
+    Ok(reference)
 }
 
 /// Reads the value of the entry of the dict `dict` whose key equals `key`

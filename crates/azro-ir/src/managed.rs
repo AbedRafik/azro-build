@@ -393,4 +393,35 @@ mod tests {
         );
         assert!(managed_names(&[]).is_empty());
     }
+
+    /// A holder is read like any other function, block by block: a managed
+    /// instruction that stands outside the entry block of a function makes it
+    /// a holder, and its callers join the set through it (VERIFY-63, R2). A
+    /// function whose second block calls a function of scalars alone, or
+    /// holds a scalar alone, is clean wherever the call stands.
+    #[test]
+    fn a_managed_instruction_outside_the_entry_block_makes_its_function_a_holder() {
+        let list = || Op::ListNew {
+            elements: vec![v("a")],
+        };
+        let functions = [
+            // The `list.new` is the second instruction of the second block.
+            function_of_a_second_block(
+                "late",
+                vec![
+                    instruction(None, Op::ConstInt(1)),
+                    instruction(Some(Type::Dynamic), list()),
+                ],
+            ),
+            function("caller", vec![call("late", Type::Int)]),
+            function_of_a_second_block("chain", vec![call("caller", Type::Int)]),
+            function("scalars", vec![instruction(None, Op::ConstInt(1))]),
+            function_of_a_second_block("clean", vec![call("scalars", Type::Int)]),
+            function_of_a_second_block("bare", vec![instruction(None, Op::ConstInt(1))]),
+        ];
+        assert_eq!(
+            managed_names(&functions),
+            BTreeSet::from(["caller", "chain", "late"])
+        );
+    }
 }

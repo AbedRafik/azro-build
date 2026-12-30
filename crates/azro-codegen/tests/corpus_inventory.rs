@@ -85,6 +85,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "mem_explicit_probe",
         "accepted from source by the native entry (AZ-0145, slice 1b): a `mem explicit` function is translated with its ownership analysis and its releases follow the plan of the analysis through R20 and R21; the driver waits for a hand-built fixture",
     ),
+    (
+        "syntax_membership_and_identity",
+        "accepted from source by the native entry (AZ-0099, slice 4e): `in` on a list through R33, `in` on a string through R36, `in` on a dict through R32, `is` and `is not` through R34; the driver waits for a hand-built fixture",
+    ),
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the
@@ -206,6 +210,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
     (
         "syntax_dict_attribute_access",
         "accepted from source by the native entry (AZ-0099, slice 4d): the attribute of a dict is the read of its key; the driver waits for a hand-built fixture",
+    ),
+    (
+        "lists_equality",
+        "accepted from source by the native entry (AZ-0099, slice 4e): `==` on two lists is the equality element by element of R35; the driver waits for a hand-built fixture",
     ),
     (
         "dict_argument",
@@ -387,14 +395,6 @@ pub const LIST: Reason = Reason::translated(
     "a slice of a list (`xs[a:b]`): it builds a list at run time; the literal, the index, the assignment to an index, `append` and `len` are served since AZ-0099 (slice 4b), and the slice waits for a later slice of that card",
     "a slice",
 );
-pub const MEMBERSHIP: Reason = Reason::translated(
-    "the operator `in` on a list (`2 in [1, 2]`): membership waits for the slice 4e of AZ-0099",
-    "the operator `in`",
-);
-pub const LIST_EQUALITY: Reason = Reason::translated(
-    "the equality of two lists (`[1, 2] == [1, 2]`): it waits for the slice 4e of AZ-0099 (membership, identity and the element-wise equality)",
-    "the operator `==` on a boxed value",
-);
 pub const TUPLE: Reason = Reason::translated(
     "a tuple literal and the operations on tuples: they allocate at run time; they wait for the managed heap (AZ-0099)",
     "a tuple",
@@ -491,7 +491,6 @@ const REFUSED_L0: &[Refused] = &[
     refused("syntax_lambda", &LAMBDA, 2, 10),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
-    refused("syntax_membership_and_identity", &MEMBERSHIP, 2, 3),
     refused("syntax_nested_functions", &NESTED_FUNCTION, 4, 5),
     refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
     refused("syntax_pipeline", &IMPORT, 2, 1),
@@ -512,7 +511,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("list_map", &IMPORT, 4, 1),
     refused("list_map_callee_error", &IMPORT, 3, 1),
     refused("list_map_not_callable", &IMPORT, 3, 1),
-    refused("lists_equality", &LIST_EQUALITY, 2, 3),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
     refused("null_value", &NONE_VALUE, 3, 3),
     refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
@@ -896,8 +894,6 @@ reason! {
     a_nested_function_definition_is_refused => NESTED_FUNCTION, "nested_function", ["fn outer()\n    base = 10\n    fn inner()\n        return base\n    return inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
     a_slice_of_a_list_is_refused_with_its_construct_and_its_position => LIST, "list_slice", ["? [1, 2][0:1]\n", 1, 3];
-    membership_in_a_list_is_refused => MEMBERSHIP, "membership", ["? 2 in [1, 2]\n", 1, 3];
-    the_equality_of_two_lists_is_refused => LIST_EQUALITY, "list_equality", ["? [1, 2] == [1, 2]\n", 1, 3];
     a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [a, b] = [10, 20]\n", 1, 1, "let {name} = {\"name\": \"Ada\"}\n", 1, 1];
     a_for_loop_over_a_range_is_refused => FOR_RANGE, "for_over_range", ["for i in range(3)\n    ? i\n", 1, 1];
