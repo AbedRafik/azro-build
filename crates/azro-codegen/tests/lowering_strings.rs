@@ -523,6 +523,15 @@ fn function_text<'t>(text: &'t str, name: &str) -> &'t str {
 /// source and run natively against their output; the conditional expression
 /// merging a built string and a literal, and the loop building a string from
 /// a literal, were refused by the translation before the slice.
+///
+/// The conditional expression takes a condition that is not a constant, so
+/// that each of its arms runs (VERIFY-51, F7): the built string through one,
+/// the literal through the other.
+const CONDITIONAL: &str = "s = \"a\" + \"b\"\nn = 0\nd = s if n < 1 else \"x\"\ne = s if n > 1 else \"x\"\n\
+                           ? d == \"ab\"\n? e + \"!\"\n";
+const LOOP: &str =
+    "s = \"a\"\nn = 0\nwhile n < 2:\n    s = s + \"b\"\n    n = n + 1\n? s == \"abb\"\n? s\n";
+
 #[test]
 fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
     let _guard = lock();
@@ -531,16 +540,8 @@ fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
                     ? f(0)\n? f(1)\n";
     for (tag, source, expected) in [
         ("concat_in_function", function, "1\n2\n"),
-        (
-            "concat_conditional_literal",
-            "s = \"a\" + \"b\"\nd = s if 1 else \"x\"\n? d == \"ab\"\n? d + \"!\"\n",
-            "true\nab!\n",
-        ),
-        (
-            "concat_loop_literal",
-            "s = \"a\"\nn = 0\nwhile n < 2:\n    s = s + \"b\"\n    n = n + 1\n? s == \"abb\"\n? s\n",
-            "true\nabb\n",
-        ),
+        ("concat_conditional_literal", CONDITIONAL, "true\nx!\n"),
+        ("concat_loop_literal", LOOP, "true\nabb\n"),
     ] {
         let options = source::options(tag);
         let compiled = compile_source(source, tag, &options)
@@ -595,6 +596,60 @@ fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
     // of the function and the error edge of R18. The depth check of the
     // prologue exits before the slot is created and releases nothing; no
     // other block releases.
+    // The slot holds no handle before the concatenation runs (VERIFY-51, F7):
+    // the entry block stores 0 into it.
+    assert!(
+        text.contains(&format!("store i64 0, ptr %{}", handle_slots(text)[0])),
+        "the store of 0 into the slot: {text}"
+    );
+    assert_eq!(
+        releasing_exits(text, 1),
+        2,
+        "the ret and the error edge, each releasing once: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+
+    // The module body of the second and third programs (VERIFY-51, condition
+    // 3): one slot per concatenation, and every exit of the module body
+    // releases each of them once before it returns.
+    for (tag, source, slots) in [
+        ("concat_conditional_text", CONDITIONAL, 2),
+        ("concat_loop_text", LOOP, 1),
+    ] {
+        let options = source::options(tag);
+        let compiled = compile_source(source, tag, &options).expect("the source compiles");
+        let text = function_text(&compiled.ir_before, "main");
+        assert_eq!(
+            handle_slots(text).len(),
+            slots,
+            "{tag}: one slot per concatenation: {text}"
+        );
+        assert!(
+            releasing_exits(text, slots) >= 1,
+            "{tag}: the exit of the module body releases: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&options.out_dir);
+    }
+}
+
+/// The names of the handle slots of `text`: the `alloca i64` of the entry
+/// block named by the prefix of the concatenation.
+fn handle_slots(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.contains("alloca i64") && line.contains("%concat.handle."))
+        .filter_map(|line| {
+            line.split_whitespace()
+                .next()
+                .map(|first| first.trim_start_matches('%'))
+        })
+        .collect()
+}
+
+/// The exits of `text` that release: every block that returns releases
+/// exactly `handles` handles before its `ret`, except the exit of the depth
+/// check of the prologue, which precedes the slots and releases nothing; no
+/// other block releases. The count of the exits that release.
+fn releasing_exits(text: &str, handles: usize) -> usize {
     let mut releasing = 0;
     for (label, lines) in blocks(text) {
         let releases = count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE));
@@ -614,14 +669,92 @@ fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
             continue;
         }
         assert_eq!(
-            releases, 1,
-            "{label}: the exit releases the handle exactly once: {text}"
+            releases, handles,
+            "{label}: the exit releases each handle exactly once: {text}"
         );
         releasing += 1;
     }
+    releasing
+}
+
+/// An exit before the concatenation (VERIFY-51, condition 2): the function
+/// returns before its concatenation on one path. The slot is created in the
+/// entry block and holds 0 there; that exit releases the 0, which R19
+/// accepts, and the program ends without a fault. The one `ret` before the
+/// call of R18 is that exit; it releases once, as the exits after it do.
+#[test]
+fn an_exit_before_the_concatenation_releases_the_handle_the_slot_holds() {
+    let _guard = lock();
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let source = "fn f(n):\n    if n:\n        return 0\n    s = \"a\" + \"b\"\n    ? s\n    return 1\n\
+                  ? f(1)\n? f(0)\n";
+    let options = source::options("concat_exit_before");
+    let compiled =
+        compile_source(source, "concat_exit_before", &options).expect("the source compiles");
+    let text = function_text(&compiled.ir_before, "f");
+    let slots = handle_slots(text);
+    assert_eq!(slots.len(), 1, "one handle slot: {text}");
+    let stored_zero = text
+        .lines()
+        .position(|line| line.contains(&format!("store i64 0, ptr %{}", slots[0])))
+        .expect("the store of 0 into the slot");
+    let concat = text
+        .lines()
+        .position(|line| line.contains(&format!("call i32 @{}", abi::R18_STR_CONCAT)))
+        .expect("the call of R18");
+    assert!(stored_zero < concat, "the slot holds 0 before R18: {text}");
+    let before = text.lines().take(concat).collect::<Vec<_>>().join("\n");
     assert_eq!(
-        releasing, 2,
-        "the ret and the error edge, each releasing once: {text}"
+        before
+            .lines()
+            .filter(|line| line.trim_start().starts_with("ret "))
+            .count(),
+        1,
+        "one exit precedes the concatenation: {text}"
     );
+    assert_eq!(
+        releasing_exits(text, 1),
+        3,
+        "the exit before, the ret and the error edge, each releasing once: {text}"
+    );
+    let program = options.out_dir.join("program");
+    link_executable(&compiled.object_path, &runtime, &program).expect("the link");
+    let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+    assert_eq!(
+        stdout_of(&output),
+        "0\nab\n1\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// A built string beside a value of another kind in a conditional expression
+/// (AZ-0140; F3 of VERIFY-51): the arm of the other kind crosses its edge as
+/// the box its own block builds, and the print takes the merge as it is.
+/// Before the repair the translation lost that box and the verifier refused
+/// the program. The union of two scalars lowers the same way.
+#[test]
+fn an_arm_of_another_kind_is_boxed_in_its_own_block_and_prints() {
+    let _guard = lock();
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let source = "s = \"a\" + \"b\"\nn = 0\n? s if n else 5\n? 5 if n else s\n? s if 1 else 5\n\
+                  ? 1.5 if 1 else 5\n";
+    let options = source::options("concat_other_arm");
+    let compiled =
+        compile_source(source, "concat_other_arm", &options).expect("the source compiles");
+    let program = options.out_dir.join("program");
+    link_executable(&compiled.object_path, &runtime, &program).expect("the link");
+    let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+    assert_eq!(
+        stdout_of(&output),
+        "5\nab\nab\n1.5\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
