@@ -218,7 +218,7 @@ pub fn dict_set(
 }
 
 /// Refuses: there is no collector on this target.
-pub fn hash_of_key(ctx: &mut AzroThread, _key: &Element) -> Result<u64, HeapError> {
+pub fn hash_of_key(_ctx: &AzroThread, _key: &Element) -> Result<u64, HeapError> {
     Err(fail(ctx))
 }
 
@@ -233,6 +233,14 @@ pub fn with_dict_reference<R>(
     _reference: ManagedRef,
     _read: impl FnOnce(&mut AzroThread, &Rooted<ManagedDict>) -> R,
 ) -> Result<R, HeapError> {
+    Err(fail(ctx))
+}
+/// Refuses: there is no collector on this target.
+pub fn dict_at(
+    ctx: &mut AzroThread,
+    _dict: &Rooted<ManagedDict>,
+    _rank: usize,
+) -> Result<(Element, Element), HeapError> {
     Err(fail(ctx))
 }
 

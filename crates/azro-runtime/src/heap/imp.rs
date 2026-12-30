@@ -1207,12 +1207,12 @@ fn numeric_value(meta: u64, payload: u64) -> f64 {
 /// The bytes of a string key: those of a static string, from its borrowed
 /// pair (3.3), or those of the managed string its reference names, borrowed
 /// while `ctx` is shared (M2). Any other key is an internal error.
-fn key_bytes<'a>(
-    ctx: &'a AzroThread,
+fn key_bytes(
+    ctx: &AzroThread,
     meta: u64,
     payload: u64,
     reference: ManagedRef,
-) -> Result<&'a [u8], HeapError> {
+) -> Result<&[u8], HeapError> {
     if meta as u8 == kind::STR_STATIC {
         let len = (meta >> 8) as usize;
         // SAFETY: the bytes of a static string live in the executable's
