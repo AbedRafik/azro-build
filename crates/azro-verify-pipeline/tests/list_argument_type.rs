@@ -65,6 +65,26 @@ fn a_scalar_returned_by_a_function_whose_result_is_list_is_refused_by_the_transl
     );
 }
 
+/// The same refusal under `-> dict` (P3 of VERIFY-52): the rule on the
+/// scalar `ret` covers the two annotations of a collection.
+#[test]
+fn a_scalar_returned_by_a_function_whose_result_is_dict_is_refused_by_the_translation() {
+    let source = "fn f() -> dict:\n    return 0\n";
+    let diagnostics = translated(source).expect_err("the native entry refuses the file");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.function, "f", "{diagnostic:?}");
+    assert!(
+        diagnostic.message.contains("expected dict, got int"),
+        "{diagnostic:?}"
+    );
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (2, 12),
+        "{diagnostic:?}"
+    );
+}
+
 /// A scalar returned beside a list by a function whose result is annotated
 /// `list` is admitted: the case `list_return_element` of the corpus, where
 /// the scalar is boxed at its `ret` (RTMEM-29).

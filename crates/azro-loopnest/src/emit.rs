@@ -944,6 +944,11 @@ mod tests {
                 list: v("l"),
                 value: v("x"),
             },
+            Op::DictSet {
+                dict: v("d"),
+                key: v("k"),
+                value: v("x"),
+            },
         ] {
             assert!(!has_result(&op), "{op:?} defines no value");
         }
