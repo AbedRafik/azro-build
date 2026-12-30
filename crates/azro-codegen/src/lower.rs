@@ -1220,7 +1220,6 @@ pub fn lower_module_with_releases<'ctx>(
         descriptors.insert(name, descriptor.as_pointer_value());
         described.push((name, entry, descriptor));
     }
-    let descriptors = HashMap::new();
     for function in &ir.functions {
         FunctionLowerer {
             context,
@@ -1249,8 +1248,6 @@ pub fn lower_module_with_releases<'ctx>(
             owner_of_value: HashMap::new(),
             flag_slots: Vec::new(),
             flag_of_id: HashMap::new(),
-            shape: Shape::Static,
-            descriptors: &descriptors,
             shape: Shape::Static,
             descriptors: &descriptors,
         }
@@ -5331,6 +5328,7 @@ mod owner_parameter_tests {
             slots: Vec::new(),
             functions: vec![ir.clone()],
         };
+        let descriptors = HashMap::new();
         FunctionLowerer {
             context: &context,
             builder: &builder,
@@ -5358,6 +5356,8 @@ mod owner_parameter_tests {
             owner_of_value: HashMap::new(),
             flag_slots: Vec::new(),
             flag_of_id: HashMap::new(),
+            shape: Shape::Static,
+            descriptors: &descriptors,
         }
         .lower()
         .expect("the function lowers");
