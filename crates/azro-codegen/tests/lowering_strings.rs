@@ -769,7 +769,8 @@ fn an_arm_of_another_kind_is_boxed_in_its_own_block_and_prints() {
 /// result. Before the repair the slot was created for a `dynamic` result
 /// alone, and the lowering refused the program ("a list form has no handle
 /// slot: the plan and the lowering differ"). The result printed as it comes
-/// back, and assigned first, at the top level and inside a function.
+/// back, and assigned first, at the top level and inside a function that
+/// prints it and returns `1`.
 #[test]
 fn a_function_returning_a_conditional_expression_of_a_union_prints_each_arm() {
     let _guard = lock();
@@ -784,7 +785,7 @@ fn a_function_returning_a_conditional_expression_of_a_union_prints_each_arm() {
             "union_call_assigned",
             "fn f(n):\n    return 1 if n else 1.5\nd = f(1)\n? d\nd = f(0)\n? d\n\
              fn g(n):\n    d = f(n)\n    ? d\n    return 1\n? g(1)\n? g(0)\n",
-            "1\n1.5\n1\n1.5\n",
+            "1\n1.5\n1\n1\n1.5\n1\n",
         ),
     ] {
         let options = source::options(tag);
@@ -806,26 +807,24 @@ fn a_function_returning_a_conditional_expression_of_a_union_prints_each_arm() {
     }
 }
 
-/// The same call inside a `mem explicit` function is refused by the lowering
-/// (AZ-0145; the decision (226) of the Director: the call path of an
-/// explicit program does no work of the collector): a function published as
-/// `mem explicit` holds no managed instruction, and a call whose result is a
-/// box is one (`explicit_refuses_managed_instruction.rs`). The translation
-/// admits the program, since the callee holds a `box` alone, which is not a
-/// managed instruction; the refusal names the rule.
+/// The same call inside a `mem explicit` function is refused by name by the
+/// translation (AZ-0145; the decision (226) of the Director: the call path
+/// of an explicit program does no work of the collector): the result of `f`
+/// is a box, a managed object. The lowering refuses the instruction again
+/// should it ever reach it (`explicit_refuses_managed_instruction.rs`).
 #[test]
-fn a_call_returning_a_union_inside_a_mem_explicit_function_is_refused_by_the_lowering() {
+fn a_call_returning_a_union_inside_a_mem_explicit_function_is_refused_by_name() {
     let _guard = lock();
     let source = "fn f(n):\n    return 1 if n else 1.5\nfn g(n) mem explicit -> int:\n    d = f(n)\n    \
                   ? d\n    return 1\n? g(1)\n? g(0)\n";
     let options = source::options("union_call_explicit");
     let error = compile_source(source, "union_call_explicit", &options)
-        .expect_err("the lowering refuses the call");
+        .expect_err("the translation refuses the call");
+    let text = error.to_string();
     assert!(
-        error
-            .to_string()
-            .contains("a managed instruction inside a function published as `mem explicit`"),
-        "{error}"
+        text.contains("a call of `f` returning a value of several possible types inside a `mem explicit` function")
+            && text.contains("E-MEM-MANAGED"),
+        "{text}"
     );
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
