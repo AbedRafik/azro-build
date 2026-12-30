@@ -326,7 +326,7 @@ fn after_of(rung: &str) -> String {
 
 /// The first conditional branch of `text` after `at`: the error edge of the
 /// instruction at `at`.
-fn branch_after<'a>(text: &'a str, at: usize) -> &'a str {
+fn branch_after(text: &str, at: usize) -> &str {
     text[at..]
         .lines()
         .find(|line| line.trim_start().starts_with("br i1"))
