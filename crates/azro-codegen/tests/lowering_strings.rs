@@ -618,7 +618,7 @@ fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
     ] {
         let options = source::options(tag);
         let compiled = compile_source(source, tag, &options).expect("the source compiles");
-        let text = function_text(&compiled.ir_before, "module");
+        let text = function_text(&compiled.ir_before, "main");
         assert_eq!(
             handle_slots(text).len(),
             slots,
