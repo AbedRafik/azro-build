@@ -891,7 +891,7 @@ fn a_last_use_before_a_division_of_its_statement_is_released_before_it() {
                 stderr.matches(RELEASED).count(),
                 stderr.replace(RELEASED, "").as_str()
             ),
-            (Some(1), "", 1, *error),
+            (Some(1), "", 1, error),
             "{name}: {stderr}"
         );
     }
