@@ -44,8 +44,9 @@ fn a_list_passed_to_a_parameter_annotated_list_is_admitted() {
     verify_module(&module).unwrap_or_else(|report| panic!("a list is a list argument: {report}"));
 }
 
-/// A scalar returned by a function whose result is annotated `list` is
-/// refused by the translation, at the `return`, with the type error.
+/// A scalar returned by a function whose result is annotated `list`, where
+/// no path returns a list, is refused by the translation, at the `return`,
+/// with the type error.
 #[test]
 fn a_scalar_returned_by_a_function_whose_result_is_list_is_refused_by_the_translation() {
     let source = "fn f() -> list:\n    return 0\n";
@@ -62,6 +63,26 @@ fn a_scalar_returned_by_a_function_whose_result_is_list_is_refused_by_the_transl
         (2, 12),
         "{diagnostic:?}"
     );
+}
+
+/// A scalar returned beside a list by a function whose result is annotated
+/// `list` is admitted: the case `list_return_element` of the corpus, where
+/// the scalar is boxed at its `ret` (RTMEM-29).
+#[test]
+fn a_scalar_returned_beside_a_list_by_a_function_whose_result_is_list_is_admitted() {
+    let module = translated(
+        "fn pick(xs: list, i: int) -> list:\n    if i < len(xs):\n        return xs[i]\n    \
+         return 0\n\nxs = [5, 6]\nlet r = pick(xs, 5)\n",
+    )
+    .expect("the translation admits the program");
+    let pick = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "pick")
+        .expect("the function `pick`");
+    assert_eq!(pick.result, Type::Dynamic, "the result is a box");
+    verify_module(&module)
+        .unwrap_or_else(|report| panic!("the verifier admits the program: {report}"));
 }
 
 /// A function whose result is inferred keeps the boxing of RTMEM-29: the

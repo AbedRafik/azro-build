@@ -670,6 +670,22 @@ fn translate_in(
     builder
         .stmts(&def.body, &mut script)
         .map_err(Refusal::Outside)?;
+    // A function whose result is annotated `list` returns a list on some
+    // path (VERIFY-49, F2; the decision (293), L20-7): a scalar returned
+    // where no path returns a list is a type error by name. A scalar
+    // returned beside a list is boxed at its `ret` (RTMEM-29), as the case
+    // `list_return_element` of the corpus freezes it.
+    if let Some((span, ty)) = &builder.scalar_return
+        && !builder.list_returned
+    {
+        return Err(Refusal::Outside(Outside::new(
+            &format!(
+                "`return` of {ty} in a function whose result is `list`, which returns no list: \
+                 expected list, got {ty}"
+            ),
+            *span,
+        )));
+    }
     // Whether the body can end without a `return`.
     let falls_off = !builder.dead;
     let end = builder.point();
@@ -1457,9 +1473,14 @@ struct Builder<'a> {
     /// the `after` point of a statement that ends the flow.
     last_exit: Option<crate::IrPoint>,
     /// The result of the function is annotated `list` (VERIFY-49, F2): a
-    /// scalar returned is then a type error by name. A function whose result
-    /// is inferred keeps the boxing of a scalar at its `ret` (RTMEM-29).
+    /// scalar returned where no path returns a list is then a type error by
+    /// name. A scalar returned beside a list keeps the boxing of RTMEM-29.
     list_result: bool,
+    /// The first `return` of a scalar of a function whose result is `list`:
+    /// its span and the type returned.
+    scalar_return: Option<(Span, Type)>,
+    /// Whether a `return` of a function whose result is `list` gave a list.
+    list_returned: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -1526,6 +1547,8 @@ impl<'a> Builder<'a> {
             headers: Vec::new(),
             last_exit: None,
             list_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "list"),
+            scalar_return: None,
+            list_returned: false,
         }
     }
 
@@ -3014,17 +3037,14 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 // A function whose result is annotated `list` returns a list
-                // (VERIFY-49, F2): a scalar returned is a type error by name,
-                // not a value the lowering boxes on the way to a service
-                // that refuses it at run time.
+                // on some path (VERIFY-49, F2): a scalar returned where no
+                // path returns a list is a type error by name, decided at
+                // the end of the function (`translate_in`). A scalar returned
+                // beside a list is boxed at its `ret` (RTMEM-29).
                 if self.list_result && !self.is_box(&value) {
-                    return Err(Outside::new(
-                        &format!(
-                            "`return` of {ty} in a function whose result is `list`: expected list, got \
-                             {ty}"
-                        ),
-                        expr.span,
-                    ));
+                    self.scalar_return.get_or_insert((expr.span, ty.clone()));
+                } else if self.list_result {
+                    self.list_returned = true;
                 }
                 Some(value)
             }
