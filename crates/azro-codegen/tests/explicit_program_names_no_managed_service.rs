@@ -21,12 +21,35 @@
 //! here. The lowering reads no source position, so no name depends on the
 //! lines of the file.
 //!
+//! The services whose work is the managed heap, in the declarations of
+//! `abi.rs`, are the closed list [`MANAGED`], each with the reason it is
+//! one: the concatenation, the release of a handle and the comparison of two
+//! string boxes (R18, R19, R22), and the five services of the list (R23 to
+//! R27). A service that reaches the heap is one of them whether or not it
+//! allocates: the length of a list (R24) reads its container through the
+//! handle, and the write of an element (R26) stores behind the barrier of
+//! the collector. The print R3 and the annotation check R16 are in
+//! [`ORDINARY`]: the print reads a managed string only when it is given one,
+//! and the check reads the kind byte of a box alone and records the error 8.
+//! A managed service used by an explicit program fails the test with the
+//! reason of the service.
+//!
 //! The names of the runtime all carry `azro`, and a callee without it would
 //! escape that reading: so every callee of a `call` is read, before and after
 //! the pipeline, and must be a function the module defines or a service of
 //! the closed list [`EXPLICIT`], [`ORDINARY`], [`LIBRARY`] and [`PIPELINE`].
 //! A callee that is none of them fails the test, and a `call` whose callee
 //! is not read fails it too.
+//!
+//! The reading of the callees has two limits. It reads the `call` lines of
+//! the text alone: a function the text reaches in another way, taken as a
+//! pointer or by an `invoke`, is not read as a callee here (one with `azro`
+//! in its name is still met by the reading of the names; one without it is
+//! met by no reading). And it reads the text, not the object: the code
+//! emission may add below the text a call the text does not name (a libcall,
+//! for a copy of memory or an operation the target lacks), and the undefined
+//! symbols of the object are not read, so the test states nothing about
+//! them.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -45,8 +68,9 @@ fn lock() -> MutexGuard<'static, ()> {
 
 /// The services of the managed heap, from the declarations of `abi.rs`, each
 /// with why it is one: a service that allocates on the managed heap, may
-/// collect, registers or releases a root, or reads through a handle of the
-/// heap is work of the collector. None is on the path of an explicit program.
+/// collect, registers or releases a root, or reaches the heap through a
+/// handle (a read, or a store behind the barrier of the collector) is work
+/// of the collector. None is on the path of an explicit program.
 const MANAGED: &[(&str, &str)] = &[
     (
         abi::R18_STR_CONCAT,
@@ -61,6 +85,30 @@ const MANAGED: &[(&str, &str)] = &[
         abi::R22_STR_CMP,
         "reads a managed string through its handle: the root structure of the thread \
          is on the path",
+    ),
+    (
+        abi::R23_LIST_NEW,
+        "builds its list on the managed heap, roots its container in a new handle \
+         of the thread and may collect",
+    ),
+    (
+        abi::R24_LIST_LEN,
+        "reads the length of the list in the header of its container, through its handle",
+    ),
+    (
+        abi::R25_LIST_GET,
+        "reads the list through its handle, and an element that carries a handle comes \
+         back under a new root of the calling frame, released through R19",
+    ),
+    (
+        abi::R26_LIST_SET,
+        "reads the list through its handle and stores the element behind the barrier of \
+         the collector",
+    ),
+    (
+        abi::R27_LIST_APPEND,
+        "may allocate a new storage on the managed heap when the list grows, and may \
+         collect",
     ),
 ];
 
@@ -88,6 +136,11 @@ const ORDINARY: &[(&str, &str)] = &[
     // The comparison of two static strings by their borrowed pair: no
     // managed value. The lowering compares inline and calls it no more.
     (abi::R17_STR_CMP_STATIC, "static strings"),
+    // The annotation check, called before the read or the write of an
+    // element of a list whose index the lowering cannot prove an `int`: it
+    // reads the kind byte of a box and records the error 8, and reaches no
+    // handle and no object of the heap.
+    (abi::R16_ERR_TYPE_CHECK, "the annotation check"),
     // The floor and the power of two doubles: intrinsics, no runtime service.
     (abi::LLVM_FLOOR_F64, "floor"),
     (abi::LLVM_POW_F64, "power"),
