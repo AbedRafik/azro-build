@@ -1,1 +1,1 @@
-error invalid numeric literal `9223372036854775808`
+error lex error: 3:4: invalid numeric literal `9223372036854775808`

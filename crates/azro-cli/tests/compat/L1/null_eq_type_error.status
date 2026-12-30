@@ -1,1 +1,1 @@
-error unsupported operand types for Eq: NoneType and NoneType
+error type error: unsupported operand types for Eq: NoneType and NoneType

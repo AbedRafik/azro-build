@@ -132,10 +132,14 @@ fn a_returned_str_compares_natively() {
 /// Compiles and runs `case`, then compares with its recording: every line
 /// of the golden status, the exact stdout and the whole of stderr. A program
 /// that ends has `ok` alone in the status, status 0 and an empty stderr. A
-/// program that fails has one golden line `error <text>`, and its stderr is
-/// exactly `error: <text>` with its newline: status 1 and no stdout. The
-/// errors of run time follow the retired interpreter (the decision (266) of
-/// the Director), so nothing is compared by inclusion.
+/// program that fails has one golden line `error <text>` and an empty
+/// `.out`, and its stderr is exactly `error: <text>` with its newline: status
+/// 1 and no stdout. A failing case whose `.out` is not empty is refused
+/// before anything is compiled: this comparison requires an empty stdout and
+/// does not read `.out`, so the lines the retired interpreter printed before
+/// the error would not be compared. The errors of run time follow the retired
+/// interpreter (the decision (266) of the Director), so nothing is compared
+/// by inclusion.
 fn check(case: &str) {
     let dir = source::dir_of(case);
     let expected = std::fs::read_to_string(dir.join(format!("{case}.out")))
@@ -144,13 +148,23 @@ fn check(case: &str) {
     let status = std::fs::read_to_string(dir.join(format!("{case}.status")))
         .unwrap_or_else(|error| panic!("{case}: {error}"))
         .replace('\r', "");
+    let mut lines = status.lines();
+    let first = lines.next();
+    let alone = lines.next().is_none();
+    // The limitation of this comparison: a failing case is compared on an
+    // empty stdout alone, and its `.out` is not read. A case that prints
+    // before it fails is refused here, not admitted with its lines ignored.
+    if alone && first.is_some_and(|line| line.starts_with("error ")) {
+        assert!(
+            expected.is_empty(),
+            "{case}: a failing case whose `.out` is not empty is outside this comparison, which requires an empty stdout and does not read `.out`: the {} bytes recorded before the error would not be compared",
+            expected.len()
+        );
+    }
     let output = native(case);
     let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
     let stderr = String::from_utf8_lossy(&output.stderr).replace('\r', "");
     let code = output.status.code();
-    let mut lines = status.lines();
-    let first = lines.next();
-    let alone = lines.next().is_none();
     match first {
         Some("ok") if alone => {
             assert!(
