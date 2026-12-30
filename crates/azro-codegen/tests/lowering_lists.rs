@@ -384,9 +384,11 @@ fn a_received_list_a_callee_returns_is_not_taken_by_the_function_that_received_i
         4,
         "two kinds and two payloads:\n{sink}"
     );
+    // Nine since AZ-0066, slice 2: a function box flagged as a closure
+    // carries a handle too (two more kind tests).
     assert_eq!(
         count_text(&sink, "icmp eq i64"),
-        7,
+        9,
         "three kinds per box and the comparison of the two handles:\n{sink}"
     );
     // The fourth `select` masks a global handle (AZ-0149): a returned box

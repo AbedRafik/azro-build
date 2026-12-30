@@ -4608,10 +4608,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 )
             })?;
         let build = |error: BuilderError| self.llvm(position, error);
-        let address = self
-            .builder
-            .build_ptr_to_int(descriptor, self.abi.i64, "")
-            .map_err(build)?;
+        // R39 takes the address of the descriptor as a pointer, as the
+        // runtime reads it (`const azro_fn_desc_t*`).
         let values_ty = self.abi.value.array_type(captured.len() as u32);
         let mut array = values_ty.const_zero();
         for (index, value) in captured.iter().enumerate() {
@@ -4641,7 +4639,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 self.abi.closure_new,
                 &[
                     self.ctx().into(),
-                    address.into(),
+                    descriptor.into(),
                     self.abi.i64.const_int(captured.len() as u64, false).into(),
                     values.into(),
                     out.into(),
