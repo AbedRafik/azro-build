@@ -677,6 +677,8 @@ fn a_scalar_passed_to_a_box_parameter_is_boxed_at_the_call() {
     );
     // A box passed to the same parameter is taken as it is, and a scalar
     // passed to a scalar parameter stays bare.
+    let mut g = FnBuilder::new("g", &[("xs", Type::Dynamic)], Type::None);
+    g.ret(None);
     let mut h = FnBuilder::new("h", &[("n", Type::Int)], Type::None);
     h.ret(None);
     let mut body = FnBuilder::new("module", &[], Type::None);
