@@ -1,0 +1,123 @@
+# On-demand bench of LLVM 23 for the agents of the project: any shell command on
+# any branch or commit of this repository, under the pinned toolchain and LLVM 23.1
+# (Inkwell 0.11.0, llvm-sys 231), with its log and the files it produces returned
+# as one artifact, `llvm-lab-<run id>`.
+#
+# The command runs like the body of a step, with `set -e` and `set -o pipefail`: a
+# failing line stops it. Its output goes to `llvm-lab/log.txt`, its exit code to
+# `llvm-lab/exit-code.txt`; a non-zero code makes the run red, and the artifact is
+# uploaded anyway. The inputs of a run are public: nothing private in them.
+#
+# One example of `command`: build and run one test file under the feature, then
+# write a file into `llvm-lab/`. `artifacts` stays empty because `llvm-lab/**` is
+# always returned.
+#   cargo test -p azro-codegen --features llvm23-1 --locked --test lowering -- --nocapture
+#   cargo test -p azro-codegen --features llvm23-1 --locked -- --list > llvm-lab/tests.txt
+name: llvm-lab
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "The branch or the commit SHA to check out."
+        type: string
+        default: "main"
+      command:
+        description: "The shell text to run: one or more lines."
+        type: string
+        required: true
+      artifacts:
+        description: "Globs relative to the checkout, one per line, to return besides llvm-lab/."
+        type: string
+        default: ""
+      cache:
+        description: "Cache the target directory of the dependencies of the feature."
+        type: boolean
+        default: true
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+jobs:
+  lab:
+    name: LLVM 23.1 lab
+    # The apt suite below is the one for Ubuntu 24.04 (noble), so the image is pinned.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # llvm-sys 231 looks for llvm-config only in <prefix>/bin when this is set.
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+      LAB_REF: ${{ inputs.ref }}
+      LAB_COMMAND: ${{ inputs.command }}
+    steps:
+      - name: Check out the ref
+        # The clone is anonymous over HTTPS, like the one of the `build` workflow: no
+        # credential reaches the checkout, whatever the command reads.
+        shell: bash
+        run: |
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          if ! git fetch -q --depth 1 --no-tags origin "$LAB_REF"; then
+            # A commit the server does not serve by its SHA alone: take the branches with their history.
+            git fetch -q --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
+            git checkout -q --detach "$LAB_REF"
+          else
+            git checkout -q --detach FETCH_HEAD
+          fi
+          git log -1 --format='checked out %H %s'
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustc --version
+          cargo --version
+      - name: Cache the target directory of the dependencies
+        # The key holds the toolchain and a hash of the manifests and the lock; the
+        # artifacts of the crates of this repository are not cached, they change with
+        # every experiment. A failed command keeps what the dependencies built.
+        if: inputs.cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Install LLVM 23 from the LLVM apt repository
+        # Signed by the LLVM apt key (fingerprint 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421).
+        # llvm-23-dev brings libllvm23, libffi-dev, libncurses-dev, libxml2-dev and
+        # libz3-dev; libpolly-23-dev carries the static Polly archive that llvm-sys names
+        # (without it run 50525969481 failed); the rest serve static system libraries.
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          test "$(gpg --show-keys --with-colons /etc/apt/trusted.gpg.d/apt.llvm.org.asc | awk -F: '$1 == "fpr" { print $10; exit }')" = "6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev libedit-dev libcurl4-openssl-dev zlib1g-dev libzstd-dev
+          "$LLVM_SYS_231_PREFIX/bin/llvm-config" --version
+      - name: Build the slice runtime
+        # The tests under the feature link the runtime static library the code locates.
+        run: cargo build -p azro-runtime --locked
+      - name: Run the command
+        # The command runs in a child shell, which inherits no option of the step: the
+        # options of a bash step of this repository are given to it explicitly. `set +e`
+        # lets the exit code be written before the step reports it.
+        shell: bash
+        run: |
+          mkdir -p llvm-lab
+          set +e
+          bash -eo pipefail -c "$LAB_COMMAND" 2>&1 | tee llvm-lab/log.txt
+          code=${PIPESTATUS[0]}
+          echo "$code" > llvm-lab/exit-code.txt
+          {
+            echo "## LLVM lab"
+            echo
+            echo "- Commit: \`$(git rev-parse HEAD)\`"
+            echo "- Exit code of the command: $code"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+      - name: Upload the log and the files
+        # Always, a failed command included: the log and the exit code are the result.
+        # The globs of `artifacts` stand in the artifact with their path from the
+        # checkout, under the least common ancestor of the paths.
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: llvm-lab-${{ github.run_id }}
+          path: |
+            llvm-lab/**
+            ${{ inputs.artifacts }}
