@@ -1313,10 +1313,15 @@ pub unsafe extern "C" fn azro_err_type_check(
 }
 
 /// The list the box `list` names, for the services R24 to R27: a box of kind
-/// `AZVK_LIST` whose handle names a live list container. Any other box is an
-/// internal error (`service` names the caller in the detail); a handle that
-/// names no live slot, or the slot of an object of another kind, is refused
-/// by the heap with the error 7, or the error 14 on a target without a heap.
+/// `AZVK_LIST` whose handle names a live list container. A box of another
+/// kind of a value is refused with the type error `expected list, got
+/// <type>` (the mirror of the condition F2 of the review VERIFY-53): the
+/// lowering reads an element of a value whose kind the translation could not
+/// know, as a value read from a dict. The all-zero box, a box of an internal
+/// kind of the heap and a null pointer are an internal error (`service`
+/// names the caller in the detail); a handle that names no live slot, or the
+/// slot of an object of another kind, is refused by the heap with the error
+/// 7, or the error 14 on a target without a heap.
 ///
 /// # Safety
 ///
@@ -1335,14 +1340,24 @@ unsafe fn list_box(
             internal(format_args!("{service} received no list box")),
         ));
     };
-    if value.kind() != kind::LIST {
+    let kind = value.kind();
+    if kind != kind::LIST {
+        if kind == kind::INVALID || kind >= kind::LIST_STORAGE {
+            return Err(set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "{service} received an invalid box of kind {kind}"
+                )),
+            ));
+        }
         return Err(set_error(
             ctx,
-            err::INTERNAL,
-            internal(format_args!(
-                "{service} received an invalid box of kind {}",
-                value.kind()
-            )),
+            err::TYPE,
+            RuntimeError::TypeError {
+                msg: format!("expected list, got {}", kind_name(kind)),
+            }
+            .to_string(),
         ));
     }
     // SAFETY: `ctx` is a live thread state of this runtime.
@@ -1470,9 +1485,10 @@ pub unsafe extern "C" fn azro_list_new(
 ///
 /// Writes the number of elements of the list to `*out` on `AZ_OK`: the count
 /// in the header word of the container, read through its handle. The service
-/// allocates nothing and never collects (M3). A box of another kind, the
-/// all-zero box and a handle that names no live list are
-/// `AZ_ERR_INTERNAL`; on a target without a managed heap the service raises
+/// allocates nothing and never collects (M3). A box of another kind of a
+/// value is `AZ_ERR_TYPE` (8) with `expected list, got <type>`; the all-zero
+/// box and a handle that names no live list are `AZ_ERR_INTERNAL`; on a
+/// target without a managed heap the service raises
 /// the error 14.
 ///
 /// # Safety
@@ -1527,9 +1543,10 @@ pub unsafe extern "C" fn azro_list_len(
 /// from its object. An element of any other kind comes back as its two
 /// words, with no handle. The service allocates nothing on the managed heap
 /// and never collects (M3); a reference element takes a root slot, which is
-/// host memory. A box of another kind, the all-zero box and a handle that
-/// names no live list are `AZ_ERR_INTERNAL`; on a target without a managed
-/// heap the service raises the error 14. The handle a read creates belongs
+/// host memory. A box of another kind of a value is `AZ_ERR_TYPE` (8) with
+/// `expected list, got <type>`; the all-zero box and a handle that names no
+/// live list are `AZ_ERR_INTERNAL`; on a target without a managed heap the
+/// service raises the error 14. The handle a read creates belongs
 /// to the frame that called, which releases it through R19 on every exit
 /// (the rule of the handle).
 ///
@@ -1589,8 +1606,9 @@ pub unsafe extern "C" fn azro_list_get(
 /// the end; an index that names no element is `AZ_ERR_INDEX` (17) and
 /// changes nothing (an index is not a size: the list does not grow). The
 /// value is any box R23 admits as an element; another is `AZ_ERR_INTERNAL`,
-/// as are a box of another kind for the list, the all-zero box and a handle
-/// that names no live list. The service allocates nothing and never collects
+/// as are the all-zero box and a handle that names no live list; a box of
+/// another kind of a value for the list is `AZ_ERR_TYPE` (8) with `expected
+/// list, got <type>`. The service allocates nothing and never collects
 /// (M3). On a target without a managed heap the service raises the error 14.
 ///
 /// # Safety
@@ -1646,8 +1664,9 @@ pub unsafe extern "C" fn azro_list_set(
 /// tested before anything is allocated; a heap that cannot hold the growth
 /// is `AZ_ERR_OUT_OF_MEMORY` (15), after every collection MMTk could run,
 /// with the list unchanged. The value is any box R23 admits as an element;
-/// another is `AZ_ERR_INTERNAL`, as are a box of another kind for the list,
-/// the all-zero box and a handle that names no live list. The service may
+/// another is `AZ_ERR_INTERNAL`, as are the all-zero box and a handle that
+/// names no live list; a box of another kind of a value for the list is
+/// `AZ_ERR_TYPE` (8) with `expected list, got <type>`. The service may
 /// allocate and may collect (M3): the container is read again through its
 /// handle after the allocation (M2). On a target without a managed heap the
 /// service raises the error 14.
@@ -1687,12 +1706,32 @@ pub unsafe extern "C" fn azro_list_append(
     })
 }
 
+/// Whether the retired interpreter indexes a value of the kind `kind` with
+/// an int: `do_index` at `41a2eb2` reads a list, a tuple or a string through
+/// `as_int` of the index (`crates/azro-interpreter/src/lib.rs:2908-2941`).
+fn indexed_with_an_int(kind: u8) -> bool {
+    matches!(kind, kind::LIST | 8 | kind::STR_STATIC | kind::STR)
+}
+
+/// Whether the retired interpreter reads a value of the kind `kind` as an
+/// index: `as_int` (`crates/azro-interpreter/src/lib.rs:759-764`) accepts an
+/// `int` and a `bool`, and refuses any other kind with `expected int, got
+/// <type>`.
+fn reads_as_an_index(kind: u8) -> bool {
+    matches!(kind, kind::INT | kind::BOOL)
+}
+
 /// The dict the box `dict` names, for the services R29 to R32: a box of kind
 /// `AZVK_DICT` whose handle names a live dict container. A box of another
 /// kind of a value is refused with the type error `expected dict, got <type>`
 /// (the condition F2 of the review VERIFY-53): a `str` key indexes a dict
 /// alone in the language, and generated code reaches these services with a
 /// box of a kind the translation could not know, as a value read from a dict.
+/// `key_kind`, the kind of the key for the services reached with one (R30,
+/// R31), makes a box of a kind the retired interpreter indexes with an int
+/// refuse a key that is no index with `expected int, got <type of the key>`,
+/// the text of the interpreter (the decision (312) on the condition 1 of
+/// VERIFY-56).
 /// The all-zero box, a box of an internal kind of the heap and a null
 /// pointer are an internal error (`service` names the caller in the detail);
 /// a handle that names no live slot, or the slot of an object of another
@@ -1706,6 +1745,7 @@ pub unsafe extern "C" fn azro_list_append(
 unsafe fn dict_box(
     ctx: *mut AzroThread,
     dict: *const AzroValue,
+    key_kind: Option<u8>,
     service: &str,
 ) -> Result<Rooted<heap::ManagedDict>, i32> {
     // SAFETY: `dict` points to a box borrowed for the call.
@@ -1725,6 +1765,25 @@ unsafe fn dict_box(
                 internal(format_args!(
                     "{service} received an invalid box of kind {kind}"
                 )),
+            ));
+        }
+        // A box of a kind the retired interpreter indexes with an int,
+        // reached with a key that is no index: the interpreter refused the
+        // key by name (`do_index` calls `as_int`: `expected int, got
+        // <type>`), and so does the service (the decision (312) on the
+        // condition 1 of VERIFY-56). A key the interpreter reads an element
+        // with is refused by the kind of the box, as every other box is.
+        if let Some(key_kind) = key_kind
+            && indexed_with_an_int(kind)
+            && !reads_as_an_index(key_kind)
+        {
+            return Err(set_error(
+                ctx,
+                err::TYPE,
+                RuntimeError::TypeError {
+                    msg: format!("expected int, got {}", kind_name(key_kind)),
+                }
+                .to_string(),
             ));
         }
         return Err(set_error(
@@ -1897,7 +1956,7 @@ pub unsafe extern "C" fn azro_dict_len(
 ) -> i32 {
     guarded(ctx, "azro_dict_len", || {
         // SAFETY: `ctx` is live and `dict` points to a box, per the contract.
-        let dict = match unsafe { dict_box(ctx, dict, "azro_dict_len") } {
+        let dict = match unsafe { dict_box(ctx, dict, None, "azro_dict_len") } {
             Ok(dict) => dict,
             Err(code) => return code,
         };
@@ -1935,8 +1994,11 @@ pub unsafe extern "C" fn azro_dict_len(
 /// comes back as its two words. The service allocates nothing on the managed
 /// heap and never collects (M3); a reference value takes a root slot, which
 /// is host memory. A box of another kind of a value for the dict is
-/// `AZ_ERR_TYPE` (8) with `expected dict, got <type>`: the case
-/// `dict_key_type_error` of the corpus fails here; the all-zero box, a
+/// `AZ_ERR_TYPE` (8) with `expected dict, got <type>`, or with `expected
+/// int, got <type of the key>` for a box of a kind the retired interpreter
+/// indexes with an int reached with a key that is no index: the case
+/// `dict_key_type_error` of the corpus fails here with `expected int, got
+/// str`; the all-zero box, a
 /// value box the heap refuses and a handle that names no live dict are
 /// `AZ_ERR_INTERNAL`; on a target without a managed heap the service raises
 /// the error 14.
@@ -1955,7 +2017,10 @@ pub unsafe extern "C" fn azro_dict_get(
 ) -> i32 {
     guarded(ctx, "azro_dict_get", || {
         // SAFETY: `ctx` is live and `dict` points to a box, per the contract.
-        let dict = match unsafe { dict_box(ctx, dict, "azro_dict_get") } {
+        // The kind of the key decides the text of the refusal of a box of a
+        // kind the interpreter indexes with an int; a null key has none.
+        let key_kind = unsafe { key.as_ref() }.map(|key| key.kind());
+        let dict = match unsafe { dict_box(ctx, dict, key_kind, "azro_dict_get") } {
             Ok(dict) => dict,
             Err(code) => return code,
         };
@@ -2008,7 +2073,9 @@ pub unsafe extern "C" fn azro_dict_get(
 /// `unhashable type: <type>`. The key and the value are any boxes R28 admits;
 /// another is `AZ_ERR_INTERNAL`, as are the all-zero box and a handle that
 /// names no live dict; a box of another kind of a value for the dict is
-/// `AZ_ERR_TYPE` (8) with `expected dict, got <type>`. The service may
+/// `AZ_ERR_TYPE` (8) with `expected dict, got <type>`, or with `expected
+/// int, got <type of the key>` for a box of a kind the retired interpreter
+/// indexes with an int and a key that is no index (as R30). The service may
 /// allocate and may collect (M3): the container is read again through its
 /// handle after the allocation (M2). On a target without a managed heap the
 /// service raises the error 14.
@@ -2026,7 +2093,9 @@ pub unsafe extern "C" fn azro_dict_set(
 ) -> i32 {
     guarded(ctx, "azro_dict_set", || {
         // SAFETY: `ctx` is live and `dict` points to a box, per the contract.
-        let dict = match unsafe { dict_box(ctx, dict, "azro_dict_set") } {
+        // The kind of the key, as in R30.
+        let key_kind = unsafe { key.as_ref() }.map(|key| key.kind());
+        let dict = match unsafe { dict_box(ctx, dict, key_kind, "azro_dict_set") } {
             Ok(dict) => dict,
             Err(code) => return code,
         };
@@ -2076,7 +2145,7 @@ pub unsafe extern "C" fn azro_dict_has(
 ) -> i32 {
     guarded(ctx, "azro_dict_has", || {
         // SAFETY: `ctx` is live and `dict` points to a box, per the contract.
-        let dict = match unsafe { dict_box(ctx, dict, "azro_dict_has") } {
+        let dict = match unsafe { dict_box(ctx, dict, None, "azro_dict_has") } {
             Ok(dict) => dict,
             Err(code) => return code,
         };
@@ -3145,9 +3214,11 @@ mod tests {
         assert_eq!(stderr, "error: type error: expected int, got float\n");
     }
 
-    /// The list services refuse, with the code 7 and before any allocation,
-    /// a box of another kind, the all-zero box and a handle that names no
-    /// live slot; nothing is written to the slot of a result. The thread
+    /// The list services refuse, before any allocation, a box of another
+    /// kind of a value with the type error `expected list, got <type>` (the
+    /// mirror of the condition F2 of the review VERIFY-53; before, the code
+    /// 7), and the all-zero box and a handle that names no live slot with the
+    /// code 7; nothing is written to the slot of a result. The thread
     /// needs no heap for these refusals: the handle is read in the root
     /// structure alone. The index of an element follows the retired
     /// interpreter: a negative index counts from the end.
@@ -3173,9 +3244,9 @@ mod tests {
         unsafe {
             for (other, expected) in [
                 (boxed(kind::INVALID, 0, 0), err::INTERNAL),
-                (int, err::INTERNAL),
-                (boxed(kind::STR, 3, 8), err::INTERNAL),
-                (boxed(kind::DICT, 0, 8), err::INTERNAL),
+                (int, err::TYPE),
+                (boxed(kind::STR, 3, 8), err::TYPE),
+                (boxed(kind::DICT, 0, 8), err::TYPE),
                 (boxed(kind::LIST, 0, heap::NO_HANDLE), stale),
                 (boxed(kind::LIST, 0, 8), stale),
             ] {
@@ -3190,6 +3261,14 @@ mod tests {
                 assert_eq!(azro_list_set(ctx, &other, 0, &int), expected);
                 assert_eq!(azro_list_append(ctx, &other, &int), expected);
                 assert_eq!(ctx.pending_error, expected);
+                if expected == err::TYPE {
+                    assert_eq!(
+                        ctx.text,
+                        format!("type error: expected list, got {}", kind_name(other.kind())),
+                        "the box of kind {}",
+                        other.kind()
+                    );
+                }
             }
             assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
         }
