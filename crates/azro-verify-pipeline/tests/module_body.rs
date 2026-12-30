@@ -531,7 +531,7 @@ fn the_gate_names_a_construct_of_the_top_level_as_one_of_the_top_level() {
         (
             "an import",
             "import json\n",
-            "an import: the module `json` is not known to the native path; `math` is",
+            "an import: the module `json` is not known to the native path; `math` and `list` are",
             (3, 1),
         ),
         (
@@ -556,7 +556,7 @@ fn the_gate_names_a_construct_of_the_top_level_as_one_of_the_top_level() {
         (
             "an import the native path refuses, in a block of the top level",
             "let c = 1\nif c != 0:\n    import json\n",
-            "an import: the module `json` is not known to the native path; `math` is",
+            "an import: the module `json` is not known to the native path; `math` and `list` are",
             (5, 5),
         ),
         (

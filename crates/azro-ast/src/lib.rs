@@ -653,7 +653,10 @@ pub enum ExprKind {
     InterpStr(Vec<InterpPart>),
     /// Pipeline: `x |> f` desugars to `f(x)`. `x |> f(y)` desugars to `f(x, y)`.
     /// Stored as (input, callee, extra_args) — at eval time we prepend input
-    /// to extra_args and call callee.
+    /// to extra_args and call callee. The callee of a call keeps its own
+    /// span, which ends before its parentheses; a bare right side (`x |> f`)
+    /// is the callee with the span of the whole right side, which ends where
+    /// the pipeline ends: the two forms are told apart by that (AZ-0121, slice 2).
     Pipeline {
         input: Box<Expr>,
         callee: Box<Expr>,
@@ -852,6 +855,7 @@ fn expr_async(e: &Expr) -> bool {
             input,
             callee,
             extra_args,
+            ..
         } => expr_async(input) || expr_async(callee) || extra_args.iter().any(expr_async),
         ExprKind::NullCoalesce { left, right } => expr_async(left) || expr_async(right),
         ExprKind::Alloc { value, .. } => expr_async(value),

@@ -280,13 +280,11 @@ fn a_lambda_with_a_default_value_or_an_annotation_is_refused_by_name() {
 
 #[test]
 fn a_callback_that_is_not_a_function_is_refused_by_name() {
-    let diagnostic = refused("nums = [1]\n? nums.map(5)\n");
-    assert!(
-        diagnostic.message.contains(
-            "a call of `map` with a callback that is not a function: a value of type an `int`"
-        ),
-        "{diagnostic:?}"
-    );
+    // A callback that is not a function is boxed for R38, which refuses it
+    // at run time with the error 11 (AZ-0121, slice 2: the recording of
+    // `list.map([1], 5)`): the translation refuses nothing here.
+    let module = translated("nums = [1]\n? nums.map(5)\n");
+    assert!(print_module(&module).contains("list.map"), "{module:?}");
     let diagnostic = refused("n = 1\n? n.map(x => x)\n");
     assert!(
         diagnostic

@@ -98,6 +98,12 @@ pub const ACCEPTED_L1: &[&str] = &[
     "list_method_identity",
     "list_method_filter_identity",
     "function_value_print",
+    "list_map",
+    "list_filter",
+    "list_map_not_callable",
+    "list_map_callee_error",
+    "list_filter_predicate_error",
+    "syntax_list_append",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -112,7 +118,7 @@ pub const REFUSED: &[(&str, &str)] = &[
     ),
     ("syntax_async_await", "`async`"),
     ("syntax_class", "a class"),
-    ("syntax_pipeline", "is not known to the native path"),
+    ("syntax_pipeline", "whose right side is not a call"),
     ("syntax_lambda", "has a default value"),
     ("syntax_match_literal", "`match`"),
     ("syntax_nested_functions", "a nested function definition"),

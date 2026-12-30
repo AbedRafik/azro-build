@@ -215,7 +215,9 @@ fn an_import_of_a_module_the_native_path_does_not_know_is_refused_by_name() {
         assert_eq!((diagnostic.line, diagnostic.column), (1, 1), "{source:?}");
         assert_eq!(
             diagnostic.message,
-            format!("an import: the module `{module}` is not known to the native path; `math` is"),
+            format!(
+                "an import: the module `{module}` is not known to the native path; `math` and `list` are"
+            ),
             "{source:?}"
         );
     }
@@ -256,7 +258,8 @@ fn an_import_inside_a_function_is_still_refused_by_name() {
 fn an_import_inside_a_block_of_the_top_level_is_refused_by_name() {
     const IN_A_BLOCK: &str = "an import inside a block of the top level: an import binds at the top \
                               level of the file alone";
-    const UNKNOWN: &str = "an import: the module `json` is not known to the native path; `math` is";
+    const UNKNOWN: &str =
+        "an import: the module `json` is not known to the native path; `math` and `list` are";
     for (source, message, position) in [
         (
             "let c = 1\nif c != 0\n    import math\n",
@@ -466,7 +469,7 @@ fn an_import_that_binds_the_name_of_a_built_in_is_refused_at_the_import() {
     for (source, message) in [
         (
             "import json as print\n",
-            "an import: the module `json` is not known to the native path; `math` is",
+            "an import: the module `json` is not known to the native path; `math` and `list` are",
         ),
         (
             "from math import floor as print\n",
