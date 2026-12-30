@@ -521,7 +521,10 @@ fn verify_call_site(
     }
     for clause in &callee.contract.requires {
         let outcome = match contract::elaborate(&clause.expr, &Env::call_site(&types, &args)) {
-            Elaborated::Prop(goal) => match decide(&goal, &call.path, &types, prover) {
+            // The path is the caller's: the search of a witness assigns the
+            // parameters of the caller, so it receives their types; the types
+            // of the callee serve the elaboration of the clause alone.
+            Elaborated::Prop(goal) => match decide(&goal, &call.path, caller_types, prover) {
                 Decision::Proven(evidence) => Outcome::Proven { evidence },
                 Decision::Violation(proofs, witness) => violation(
                     "the requires clause of the callee does not hold at the call",
@@ -549,9 +552,11 @@ fn verify_call_site(
 /// The witness of a violation at a call site, as an assignment of the
 /// parameters of the caller alone: the path of a call is a path of the
 /// caller, and the parameters of the callee are no levels of it (the
-/// arguments take their place in the obligation). A caller without a
-/// parameter, as the module body of a file, has an empty witness, which
-/// names none (AZ-0152, V40-6).
+/// arguments take their place in the obligation). The search receives the
+/// types of the caller (`verify_call_site`), so the witness it finds has one
+/// value by parameter of the caller already; the truncation keeps the rule
+/// true whatever it returns. A caller without a parameter, as the module body
+/// of a file, has an empty witness, which names none (AZ-0152, V40-6).
 fn witness_of_caller(witness: &Witness, parameters: usize) -> Witness {
     Witness {
         values: witness.values.iter().take(parameters).copied().collect(),
