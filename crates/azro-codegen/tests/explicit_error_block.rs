@@ -260,18 +260,19 @@ fn function_text<'a>(text: &'a str, tag: &str, function: &str) -> &'a str {
 }
 
 /// The lines of the LLVM block labelled `label` of `text`: from the line
-/// after its label to the next label, or the end of the function. An
-/// instruction is indented; a label is not.
+/// after its label to the next label, or the end of the function. A label
+/// stands at the first column, with a comment of predecessors or without
+/// one; an instruction is indented.
 fn block<'a>(text: &'a str, label: &str) -> &'a str {
-    let header = format!("\n{label}:\n");
-    let start = text
+    let header = format!("\n{label}:");
+    let label_at = text
         .find(&header)
         .unwrap_or_else(|| panic!("no block {label}:\n{text}"))
         + header.len();
-    let rest = &text[start..];
+    let rest = &text[label_at + text[label_at..].find('\n').map_or(0, |at| at + 1)..];
     let end = rest
         .lines()
-        .take_while(|line| !(line.ends_with(':') && !line.starts_with(' ')))
+        .take_while(|line| line.starts_with(' ') || line.is_empty())
         .map(|line| line.len() + 1)
         .sum();
     &rest[..end]
@@ -399,8 +400,17 @@ fn an_owner_released_before_the_call_is_not_released_again_by_the_ladder() {
         (Some(0), "4\n", "")
     );
     let hold = function_text(&compiled.ir_before, "early_use_ok", "hold");
-    // The site of `a` precedes the call and lies on the ordinary path.
+    // The site of `a` is the release that loads the slot of `a`, in the
+    // block the allocation of `a` continues; it precedes the call, on the
+    // ordinary path.
     let call = hold.find("call i64 @").expect("the call");
-    let site = hold.find(R21_CALL).expect("the site of `a`");
+    let site = hold
+        .match_indices(R21_CALL)
+        .find(|(at, _)| {
+            let block_start = hold[..*at].rfind("\n\n").map_or(0, |start| start + 2);
+            hold[block_start..*at].contains("ptr %owner.a.")
+        })
+        .map(|(at, _)| at)
+        .expect("the site of `a` releases it");
     assert!(site < call, "{hold}");
 }
