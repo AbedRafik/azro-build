@@ -1427,6 +1427,7 @@ pub fn lower_module_with_releases<'ctx>(
             flag_of_id: HashMap::new(),
             shape: Shape::Dynamic,
             descriptors: &descriptors,
+            globals: &globals,
         }
         .lower()
         .map_err(|error| match error {
