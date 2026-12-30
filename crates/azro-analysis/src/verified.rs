@@ -342,7 +342,7 @@ fn verify_contracts(
         ));
     }
     for call in &summary.calls {
-        verify_call_site(call, &name, file, prover, findings);
+        verify_call_site(call, &name, &types, file, prover, findings);
     }
 }
 
@@ -443,9 +443,12 @@ fn verify_ensures(
 }
 
 /// Decides the `requires` clauses of the callee at a call site of the file.
+/// `caller_types` are the types of the parameters of the caller, whose path
+/// the call lies on.
 fn verify_call_site(
     call: &CallSite,
     caller: &str,
+    caller_types: &[IrType],
     file: &VerifiedFile<'_>,
     prover: &mut Prover,
     findings: &mut Vec<Finding>,
@@ -523,7 +526,7 @@ fn verify_call_site(
                 Decision::Violation(proofs, witness) => violation(
                     "the requires clause of the callee does not hold at the call",
                     &proofs,
-                    &witness,
+                    &witness_of_caller(&witness, caller_types.len()),
                 ),
                 Decision::Unknown(limit) => Outcome::Unknown { limit },
             },
@@ -540,6 +543,18 @@ fn verify_call_site(
             Some(call.position),
             outcome,
         ));
+    }
+}
+
+/// The witness of a violation at a call site, as an assignment of the
+/// parameters of the caller alone: the path of a call is a path of the
+/// caller, and the parameters of the callee are no levels of it (the
+/// arguments take their place in the obligation). A caller without a
+/// parameter, as the module body of a file, has an empty witness, which
+/// names none (AZ-0152, V40-6).
+fn witness_of_caller(witness: &Witness, parameters: usize) -> Witness {
+    Witness {
+        values: witness.values.iter().take(parameters).copied().collect(),
     }
 }
 
