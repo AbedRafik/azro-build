@@ -4,8 +4,8 @@
 //! line and the column of the call (AZ-0145; VERIFY-54, answer 5; the
 //! decision (308) of the Director). Before, the translation admitted the call
 //! and the lowering refused it as an unsupported instruction at an IR
-//! position with no source line. The closure is the one the lowering
-//! computes (`managed_functions` of `azro-codegen`): the functions that hold
+//! position with no source line. The closure is the one the lowering uses
+//! (`azro_ir::managed::managed_functions`): the functions that hold
 //! a creating or service form of the managed heap and their callers, through
 //! as many calls as it takes; a clean function a holder calls stays out of
 //! it.
@@ -196,6 +196,10 @@ fn a_call_of_a_callee_that_touches_a_managed_object_is_refused_at_the_call() {
     }
     let direct = refused(DIRECT, "h", &[MEM_MANAGED]);
     assert_eq!((direct.line, direct.column), (6, 12), "{direct:?}");
+    // The call of the then arm of an `if` stands outside the entry block of
+    // `h` (VERIFY-59, condition 1): the closure reads every block.
+    let outside = refused(OUTSIDE_THE_ENTRY, "h", &[MEM_MANAGED]);
+    assert_eq!((outside.line, outside.column), (7, 16), "{outside:?}");
 }
 
 /// The refusal is that of the callees in the closure alone: a callee of
@@ -239,6 +243,41 @@ fn the_same_calls_inside_an_ordinary_function_translate() {
             automatic, source,
             "{name}: the header of `h` carries the modifier"
         );
-        translated(&automatic);
+        let module = translated(&automatic);
+        if name == "outside the entry block" {
+            // The premise of the shape: the call of `h` stands in a block
+            // other than its entry block.
+            let h = module
+                .functions
+                .iter()
+                .find(|function| function.name.as_str() == "h")
+                .expect("`h`");
+            assert_eq!(
+                calls_of(h),
+                [("b1", 0, "alloc")],
+                "{name}: the position of the call in `h`"
+            );
+        }
     }
+}
+
+/// The calls of `function`: the label of the block of each `call`, its index
+/// in that block and the name of its callee.
+fn calls_of(function: &azro_ir::Function) -> Vec<(&str, usize, &str)> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instrs
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, instruction)| match &instruction.op {
+                    azro_ir::Op::Call { callee, .. } => {
+                        Some((block.label.as_str(), index, callee.as_str()))
+                    }
+                    _ => None,
+                })
+        })
+        .collect()
 }
