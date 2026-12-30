@@ -1603,6 +1603,31 @@ fn v2_a_dynamic_operand_of_a_comparison_of_strings_must_be_a_string_box_on_every
                     )
                 )
             ),
+            // The same box on the right (VERIFY-37, Q5: the refusal of a
+            // `dynamic` operand on the right was bound by no test): the gate
+            // reads operand 2 as it reads operand 1.
+            probe!(
+                format!("v2_{name}_refuses_a_box_of_an_integer_on_the_right"),
+                module_of(vec![simple(
+                    "f",
+                    Type::Bool,
+                    vec![
+                        ci("one", 1),
+                        boxed("i", "one", Type::Dynamic),
+                        cs("s", "a"),
+                        bin("r", op, "s", "i"),
+                    ],
+                    ret(Some("r"))
+                )]),
+                reject!(
+                    "V2",
+                    "operand types",
+                    "@f/entry/3",
+                    format!(
+                        "needs a string box for operand 2: i is dynamic, defined by `box` at @f/entry/1; {rule}"
+                    )
+                )
+            ),
             // A parameter of the function: nothing in the function proves
             // what a caller passes.
             probe!(
