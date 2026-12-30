@@ -255,26 +255,6 @@ fn unsupported(
     }
 }
 
-/// The reason a type is outside the slice.
-fn type_reason(ty: &Type) -> Option<&'static str> {
-    match ty {
-        Type::Int
-        | Type::Bool
-        | Type::None
-        | Type::Float
-        | Type::Str
-        | Type::Dynamic
-        | Type::Union(_)
-        // A function value is a box (AZ-0066, slice 1): `fn.ref` builds it
-        // and it crosses a boundary as a box does.
-        | Type::Function
-        // The explicit domain (AZ-0145): an owner or a reference lives
-        // inside its function, never at a boundary ([`Abi::boundary`]).
-        | Type::Own { .. }
-        | Type::Ref { .. } => None,
-    }
-}
-
 /// Why a value of the explicit domain does not cross a function boundary
 /// (AZ-0145, section 3.6, rule 3).
 const EXPLICIT_BOUNDARY: &str = "an owner or a reference of the explicit memory domain does not cross a function boundary: it is released by its function, and no form passes it";
@@ -1240,6 +1220,7 @@ pub fn lower_module_with_releases<'ctx>(
         descriptors.insert(name, descriptor.as_pointer_value());
         described.push((name, entry, descriptor));
     }
+    let descriptors = HashMap::new();
     for function in &ir.functions {
         FunctionLowerer {
             context,
@@ -1268,6 +1249,8 @@ pub fn lower_module_with_releases<'ctx>(
             owner_of_value: HashMap::new(),
             flag_slots: Vec::new(),
             flag_of_id: HashMap::new(),
+            shape: Shape::Static,
+            descriptors: &descriptors,
             shape: Shape::Static,
             descriptors: &descriptors,
         }
