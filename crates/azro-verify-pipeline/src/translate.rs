@@ -1675,6 +1675,26 @@ impl<'a> Builder<'a> {
         self.is_owner(name) || self.references.contains(name)
     }
 
+    /// Whether `name` is a local of the function before an assignment
+    /// defines it.
+    fn is_defined(&self, name: &str) -> bool {
+        self.env.contains_key(name)
+    }
+
+    /// The ownership event of an assignment that stores a computed value
+    /// into `name`: a write when `name` is a local already, and its
+    /// declaration otherwise. The native entry defines a name nothing
+    /// defined yet, as a `let` does, and the script of a `mem explicit`
+    /// function must hold that declaration before any write into it: the
+    /// replay looks the local up (AZ-0145; the panic F5 of VERIFY-51 names).
+    fn assigned(&self, name: &str, defined: bool, script: &mut Script, at: Position) {
+        if defined {
+            script.write(name, at);
+        } else {
+            script.local(name, at);
+        }
+    }
+
     /// The element type of an allocation `alloc T(v)`: `int` or `float`, the
     /// two element types of the first slice (V11). Anything else is refused
     /// by name, as is a written alignment, which waits for its slice.
@@ -2249,17 +2269,31 @@ impl<'a> Builder<'a> {
     }
 
     fn boxed_as(&mut self, value: &ValueId, ty: Type, span: Span) -> ValueId {
+        let (boxed, instruction) = self.box_of(value, ty, span);
+        self.current.instrs.push(instruction);
+        boxed
+    }
+
+    /// The box of `value` written with the type `ty`: its result and its
+    /// instruction, which the caller emits where it belongs. The open block
+    /// for `boxed_as`; the block of the arm itself for a conditional
+    /// expression, whose arms are both closed by the time their common type
+    /// is known (AZ-0140; F3 of VERIFY-51: a box emitted into the open block
+    /// there was lost, and the edge passed a value nothing defined).
+    fn box_of(&mut self, value: &ValueId, ty: Type, span: Span) -> (ValueId, Instruction) {
         let boxed = self.fresh_value("t");
         self.types.insert(boxed.clone(), ty.clone());
-        self.emit(
-            Some(boxed.clone()),
-            Some(ty),
-            Op::Box {
-                operand: value.clone(),
-            },
-            span,
-        );
-        boxed
+        let op = Op::Box {
+            operand: value.clone(),
+        };
+        self.raising |= raises(&op);
+        let instruction = Instruction {
+            result: Some(boxed.clone()),
+            ty: Some(ty),
+            op,
+            loc: self.lines.loc(span.start),
+        };
+        (boxed, instruction)
     }
 
     fn is_parameter(&self, name: &str) -> bool {
@@ -2950,6 +2984,7 @@ impl<'a> Builder<'a> {
                             let value = self.env[source].clone();
                             return self.copy_reference(name, source, value, span, script);
                         }
+                        let defined = self.is_defined(name);
                         let source_value = self.name(source, value.span, script)?;
                         if self.explicit && self.references.contains(name) {
                             return Err(Outside::new(
@@ -2960,9 +2995,14 @@ impl<'a> Builder<'a> {
                             ));
                         }
                         self.env.insert(name.clone(), source_value);
-                        script.copy(name, source, at);
+                        if defined {
+                            script.copy(name, source, at);
+                        } else {
+                            script.local(name, at);
+                        }
                     }
                     _ => {
+                        let defined = self.is_defined(name);
                         let value = self.expr(value, script)?;
                         if self.explicit && self.references.contains(name) {
                             return Err(Outside::new(
@@ -2973,7 +3013,7 @@ impl<'a> Builder<'a> {
                             ));
                         }
                         self.env.insert(name.clone(), value);
-                        script.write(name, at);
+                        self.assigned(name, defined, script, at);
                     }
                 }
                 Ok(())
@@ -3423,15 +3463,23 @@ impl<'a> Builder<'a> {
                 },
             )?
         };
-        let arm = |builder: &mut Self, value: &ValueId, at: Span| {
+        // A box is emitted into the block of its own arm, which is closed by
+        // now: the then arm was taken before the else arm fixed the common
+        // type. The open block is a pending one that `start(end)` drops
+        // (F3 of VERIFY-51).
+        let arm = |builder: &mut Self, block: &mut Pending, value: &ValueId, at: Span| {
             if same || builder.is_string(value) {
                 value.clone()
             } else {
-                builder.boxed_as(value, ty.clone(), at)
+                let (boxed, instruction) = builder.box_of(value, ty.clone(), at);
+                block.instrs.push(instruction);
+                boxed
             }
         };
-        let then_arg = arm(self, &then_value, then_expr.span);
-        let else_arg = arm(self, &else_value, else_expr.span);
+        let mut then_tail = then_tail;
+        let mut else_tail = else_tail;
+        let then_arg = arm(self, &mut then_tail, &then_value, then_expr.span);
+        let else_arg = arm(self, &mut else_tail, &else_value, else_expr.span);
         let value = self.fresh_value("v");
         self.types.insert(value.clone(), ty.clone());
         if unknown {
@@ -4949,7 +4997,11 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
                 );
                 *locals.borrow_mut() = saved;
                 for name in merged {
-                    match locals.borrow().get(name).copied() {
+                    // The lookup ends before the declaration of a name the
+                    // arms defined alone: a second borrow of the map under
+                    // the first one panics.
+                    let existing = locals.borrow().get(name).copied();
+                    match existing {
                         Some(id) => builder.write(place(id), *at),
                         None => {
                             let id = builder.local(name, LocalKind::Copy, *at);

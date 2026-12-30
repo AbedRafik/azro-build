@@ -173,7 +173,10 @@
 //! list forms) is refused before its plan, at the point of the instruction
 //! (the guard `managed_instruction`): the translation refuses each by name
 //! (E-MEM-MANAGED) and the lowering refuses it too, so that an emitter
-//! admitted without that check cannot open the path silently.
+//! admitted without that check cannot open the path silently. The same
+//! guard refuses a call of a function that touches a managed object through
+//! its own callees (`managed_functions`): the callee may return a scalar
+//! and still create the object on the call path of its caller.
 //! A `ref<T>` block parameter is a `phi` of `ptr`. The drop flags
 //! of the owner parameters are set to `1` in the prologue, after the zero
 //! store of every flag and before its terminator, and the block a caller
@@ -844,37 +847,114 @@ const MANAGED_IN_EXPLICIT: &str = "a managed instruction inside a function publi
                                    the function creates no managed object, and its call path does no \
                                    work of the collector";
 
-/// The first managed instruction of `function`, if any: `dyn.binop` (the
+/// The reason a call of a function that touches a managed object is refused
+/// inside a function published as `mem explicit` (VERIFY-52, condition 1).
+const MANAGED_CALLEE_IN_EXPLICIT: &str = "a call of a function that creates or reads a managed object, \
+                                          directly or through its own callees, inside a function \
+                                          published as `mem explicit`: the callee puts a managed \
+                                          object on the call path of its caller, and the call path \
+                                          of an explicit function does no work of the collector";
+
+/// Whether `instruction` is a managed instruction: `dyn.binop` (the
 /// concatenation R18), the list forms (R23 to R27) and the dict forms (R28
 /// to R32), whose lowering puts a service of the managed heap on the call
 /// path, and a `call` whose result is a box (AZ-0145; VERIFY-49, F3): the
-/// callee creates the managed object on the call path of its caller. The
-/// label of its block, its index in the block and its text.
-fn managed_instruction(function: &Function) -> Option<(&str, usize, String)> {
+/// callee creates the managed object on the call path of its caller.
+fn is_managed_instruction(instruction: &Instruction) -> bool {
+    matches!(
+        instruction.op,
+        Op::DynBinop { .. }
+            | Op::ListNew { .. }
+            | Op::ListLen { .. }
+            | Op::ListGet { .. }
+            | Op::ListSet { .. }
+            | Op::ListAppend { .. }
+            | Op::DictNew { .. }
+            | Op::DictLen { .. }
+            | Op::DictGet { .. }
+            | Op::DictSet { .. }
+            | Op::DictHas { .. }
+    ) || matches!(
+        (&instruction.op, instruction.ty.as_ref()),
+        (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_)))
+    )
+}
+
+/// The functions of `ir` that put a managed object on the call path of their
+/// caller: a function that holds a managed instruction, and a function that
+/// calls one of them, through as many calls as it takes (AZ-0145; VERIFY-52,
+/// condition 1). The set grows from the functions that hold one to their
+/// callers, each added once: a cycle of calls (a function that calls itself,
+/// two that call each other) terminates, and joins the set only when one of
+/// its functions holds a managed instruction.
+fn managed_functions(ir: &IrModule) -> BTreeSet<&str> {
+    let mut managed: BTreeSet<&str> = ir
+        .functions
+        .iter()
+        .filter(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instrs.iter())
+                .any(is_managed_instruction)
+        })
+        .map(|function| function.name.as_str())
+        .collect();
+    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for function in &ir.functions {
+        for instruction in function.blocks.iter().flat_map(|block| block.instrs.iter()) {
+            if let Op::Call { callee, .. } = &instruction.op {
+                callers
+                    .entry(callee.as_str())
+                    .or_default()
+                    .push(function.name.as_str());
+            }
+        }
+    }
+    let mut pending: Vec<&str> = managed.iter().copied().collect();
+    while let Some(callee) = pending.pop() {
+        for caller in callers.get(callee).into_iter().flatten() {
+            if managed.insert(caller) {
+                pending.push(caller);
+            }
+        }
+    }
+    managed
+}
+
+/// The first instruction of `function` that puts a managed object on its call
+/// path, if any: a managed instruction, or a `call` of a function of
+/// `managed` ([`managed_functions`]) whose result is a scalar: the callee
+/// creates or reads the managed object on the call path of `function`
+/// (VERIFY-52, condition 1). The label of its block, its index in the block,
+/// its text and the reason of its refusal.
+fn managed_instruction<'a>(
+    function: &'a Function,
+    managed: &BTreeSet<&str>,
+) -> Option<(&'a str, usize, String, &'static str)> {
     function.blocks.iter().find_map(|block| {
         block
             .instrs
             .iter()
             .enumerate()
             .find_map(|(index, instruction)| {
-                let managed = matches!(
-                    instruction.op,
-                    Op::DynBinop { .. }
-                        | Op::ListNew { .. }
-                        | Op::ListLen { .. }
-                        | Op::ListGet { .. }
-                        | Op::ListSet { .. }
-                        | Op::ListAppend { .. }
-                        | Op::DictNew { .. }
-                        | Op::DictLen { .. }
-                        | Op::DictGet { .. }
-                        | Op::DictSet { .. }
-                        | Op::DictHas { .. }
-                ) || matches!(
-                    (&instruction.op, instruction.ty.as_ref()),
-                    (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_)))
+                let direct = is_managed_instruction(instruction);
+                let callee = matches!(
+                    &instruction.op,
+                    Op::Call { callee, .. } if managed.contains(callee.as_str())
                 );
-                managed.then(|| (block.label.as_str(), index, instruction_text(instruction)))
+                (direct || callee).then(|| {
+                    (
+                        block.label.as_str(),
+                        index,
+                        instruction_text(instruction),
+                        if direct {
+                            MANAGED_IN_EXPLICIT
+                        } else {
+                            MANAGED_CALLEE_IN_EXPLICIT
+                        },
+                    )
+                })
             })
     })
 }
@@ -957,22 +1037,27 @@ pub fn lower_module_with_releases<'ctx>(
     // The plan of the releases of each explicit function, built before any
     // function lowers: a function that holds a form of the domain without a
     // publication is refused here (AZ-0145, section 3.6, rule 11).
+    let managed = managed_functions(ir);
     let mut plans: BTreeMap<&str, ReleasePlan> = BTreeMap::new();
     for function in &ir.functions {
         let position = format!("@{}", function.name.as_str());
         // A function the tables publish as `mem explicit` holds no managed
         // instruction (AZ-0145; the decision (226) of the Director: the call
-        // path of an explicit program does no work of the collector). The
-        // translation refuses each by name (E-MEM-MANAGED); the lowering
-        // refuses it too, whatever its plan, so that an emitter admitted
-        // without that check of the domain cannot open the path silently.
-        if let Some((block, index, text)) = managed_instruction(function)
+        // path of an explicit program does no work of the collector) and
+        // calls no function that touches a managed object, directly or
+        // through its own callees (VERIFY-52, condition 1): the callee would
+        // create or read it on the call path of the explicit function. The
+        // translation refuses each managed instruction by name
+        // (E-MEM-MANAGED); the lowering refuses it too, whatever its plan,
+        // so that an emitter admitted without that check of the domain
+        // cannot open the path silently.
+        if let Some((block, index, text, reason)) = managed_instruction(function, &managed)
             && explicit.contains_key(function.name.as_str())
         {
             return Err(unsupported(
                 format!("{position}/{block}/{index}"),
                 format!("{text} in {}", function.name.as_str()),
-                MANAGED_IN_EXPLICIT,
+                reason,
             ));
         }
         let holds = function
