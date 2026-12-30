@@ -18,11 +18,14 @@
 mod common;
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Mutex;
 
 use azro_codegen::abi;
+use azro_codegen::abi::R18_STR_CONCAT;
+use azro_codegen::abi::R19_RELEASE_HANDLE;
 use azro_codegen::compile_source;
-use azro_codegen::link::{link_executable, locate_runtime_staticlib};
+use azro_codegen::link::{c_compiler, link_executable, locate_runtime_staticlib};
 use azro_codegen::{CodegenError, CompileOptions, LoweringError, Optimization, compile_slice};
 use azro_ir::{Module, OperatorCode, Type, ValueId};
 use common::source;
@@ -146,6 +149,10 @@ fn native(ir: &Module, tag: &str, env: &[(&str, &str)]) -> std::process::Output 
 
 fn stdout_of(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stdout).replace('\r', "")
+}
+
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).replace('\r', "")
 }
 
 /// The declarations of 6.2, the call of R18, the print through R3, and the
@@ -1079,5 +1086,215 @@ fn a_call_returning_a_union_inside_a_mem_explicit_function_is_refused_by_name() 
             && text.contains("E-MEM-MANAGED"),
         "{text}"
     );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// The hook of the native runs of the rule of the handle, linked between the
+/// generated code and the runtime through `--wrap`: every concatenation and
+/// every call of R19 of the generated code is announced on stderr.
+const HANDLE_HOOK: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+
+int32_t __real_azro_str_concat(void *ctx, const void *a, const void *b, void *out);
+int32_t __real_azro_rt_release_handle(void *ctx, int64_t handle);
+
+int32_t __wrap_azro_str_concat(void *ctx, const void *a, const void *b, void *out)
+{
+    fputs("concat\n", stderr);
+    return __real_azro_str_concat(ctx, a, b, out);
+}
+
+int32_t __wrap_azro_rt_release_handle(void *ctx, int64_t handle)
+{
+    fputs("handle-release\n", stderr);
+    return __real_azro_rt_release_handle(ctx, handle);
+}
+"#;
+
+/// Links `compiled` with the runtime and [`HANDLE_HOOK`]: the link of
+/// [`link_executable`] with the object of the hook and its two `--wrap`
+/// options. The path of the program comes back.
+fn link_hooked(compiled: &azro_codegen::CompiledSlice, options: &CompileOptions) -> PathBuf {
+    let dir = &options.out_dir;
+    let shim = dir.join("handle_hook.c");
+    let shim_object = dir.join("handle_hook.o");
+    std::fs::write(&shim, HANDLE_HOOK).expect("the hook is written");
+    let compiler = c_compiler();
+    let compiled_shim = Command::new(&compiler)
+        .arg("-c")
+        .arg(&shim)
+        .arg("-o")
+        .arg(&shim_object)
+        .output()
+        .expect("the C compiler runs");
+    assert!(
+        compiled_shim.status.success(),
+        "the hook does not compile: {}",
+        String::from_utf8_lossy(&compiled_shim.stderr)
+    );
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let program = dir.join("program.hooked");
+    let linked = Command::new(&compiler)
+        .arg(&compiled.object_path)
+        .arg(&shim_object)
+        .arg("-Wl,--wrap=azro_str_concat")
+        .arg("-Wl,--wrap=azro_rt_release_handle")
+        .arg(&runtime)
+        .arg("-o")
+        .arg(&program)
+        .arg("-lpthread")
+        .arg("-ldl")
+        .arg("-lm")
+        .arg(format!(
+            "-Wl,--undefined={}",
+            azro_codegen::abi::ABI_VERSION_SYMBOL
+        ))
+        .output()
+        .expect("the C compiler runs");
+    assert!(
+        linked.status.success(),
+        "the link with the hook failed: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    program
+}
+
+/// C1 of the review VERIFY-64 (AZ-0140): a `ret` whose box may carry the
+/// handle of one of several slots. Before, every kept slot stayed in place
+/// and the caller took the release of the carried handle alone over: four
+/// concatenations and two releases of handles, the other string of each call
+/// never released. Each kept slot is now released unless it holds the handle
+/// the returned box carries, under the comparison of `take_returned_handle`:
+/// one release per concatenation, and both strings print. The twin: a box
+/// the caller owns, passed to a callee and returned by it; the slot of the
+/// argument holds the handle the returned box carries and stays in place.
+#[test]
+fn a_ret_of_a_merge_of_two_built_strings_releases_the_handle_the_box_does_not_carry() {
+    let _guard = lock();
+    let source = "fn g(n):\n    s = \"a\" + \"b\"\n    t = \"c\" + \"d\"\n    \
+                  return s if n else t\n? g(1)\n? g(0)\n";
+    let options = source::options("concat_merge_ret");
+    let compiled =
+        compile_source(source, "concat_merge_ret", &options).expect("the source compiles");
+    let g = function_text(&compiled.ir_before, "g");
+    let release = format!("call i32 @{}", R19_RELEASE_HANDLE);
+    assert_eq!(
+        count_text(g, &format!("call i32 @{}", R18_STR_CONCAT)),
+        2,
+        "{g}"
+    );
+    // The error return releases both slots; the `ret` of the merge releases
+    // each slot under a comparison with the handle the box carries, in a
+    // block of its own, and the block that returns releases nothing.
+    assert_eq!(count_text(g, &release), 4, "{g}");
+    let exits = exits_of(g);
+    assert!(
+        exits
+            .iter()
+            .filter(|(_, exit, _)| *exit == Exit::Value)
+            .all(|(releases, _, _)| *releases == 0),
+        "the block that returns the box releases nothing:\n{g}"
+    );
+    assert_eq!(
+        exits
+            .iter()
+            .filter(|(_, exit, _)| *exit == Exit::Value)
+            .count(),
+        1,
+        "one exit returns the box: {g}"
+    );
+    assert!(
+        exits
+            .iter()
+            .any(|(releases, exit, _)| *exit == Exit::Error && *releases == 2),
+        "the error return releases everything:\n{g}"
+    );
+    // Two comparisons of a slot with the carried handle, one per kept slot.
+    assert_eq!(
+        g.lines()
+            .filter(|line| line.trim_start().starts_with("icmp eq i64"))
+            .count(),
+        2,
+        "{g}"
+    );
+    for env in RUNS {
+        let output = run_program_with_env(
+            &link_hooked(&compiled, &options),
+            PROGRAM_LIMIT_SECONDS,
+            env,
+        )
+        .expect("the program runs");
+        assert_eq!(
+            stdout_of(&output),
+            "ab\ncd\n",
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        let stderr = stderr_of(&output);
+        assert_eq!(stderr.matches("concat\n").count(), 4, "{stderr}");
+        assert_eq!(
+            stderr.matches("handle-release\n").count(),
+            4,
+            "one release per concatenation: {stderr}"
+        );
+        assert_eq!(
+            stderr
+                .replace("concat\n", "")
+                .replace("handle-release\n", ""),
+            "",
+            "{stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+
+    // The twin: the caller owns the box and returns the box the callee gives
+    // back; the handle stays in the slot of the argument, which the `ret`
+    // keeps, and the caller's caller releases it once.
+    let source = "fn g(x: str):\n    return x\nfn k():\n    x = \"a\" + \"b\"\n    \
+                  s = g(x)\n    return s\n? k()\n? k() == \"ab\"\n";
+    let options = source::options("concat_returned_owned");
+    let compiled =
+        compile_source(source, "concat_returned_owned", &options).expect("the source compiles");
+    for env in RUNS {
+        let output = run_program_with_env(
+            &link_hooked(&compiled, &options),
+            PROGRAM_LIMIT_SECONDS,
+            env,
+        )
+        .expect("the program runs");
+        assert_eq!(
+            stdout_of(&output),
+            "ab\ntrue\n",
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        let stderr = stderr_of(&output);
+        assert_eq!(stderr.matches("concat\n").count(), 2, "{stderr}");
+        assert_eq!(
+            stderr.matches("handle-release\n").count(),
+            4,
+            "the empty slot of each call and the handle of each string, once: {stderr}"
+        );
+        assert_eq!(
+            stderr
+                .replace("concat\n", "")
+                .replace("handle-release\n", ""),
+            "",
+            "{stderr}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
