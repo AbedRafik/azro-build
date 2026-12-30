@@ -3478,6 +3478,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
         let boxed = self.boxed_operand(operand, position)?;
         let out = self.entry_alloca(self.abi.value, "global.out.")?;
+        let out_handle = self.entry_alloca(self.abi.i64, "global.handle.")?;
         let register = self
             .context
             .append_basic_block(self.value, "global.register");
@@ -3515,7 +3516,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 "a module-level slot without the registration service",
             )
         })?;
-        let out_handle = self.entry_alloca(self.abi.i64, "global.handle.")?;
         let call = self
             .builder
             .build_call(
@@ -3536,10 +3536,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_extract_value(boxed, 0, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
+        let zero = self.abi.value.const_zero();
+        // The box is built from two values of this block: a constant struct
+        // may not hold an instruction (the LLVM verifier refuses it).
         let registered = self
-            .abi
-            .value
-            .const_named_struct(&[meta.into(), handle.into()]);
+            .builder
+            .build_insert_value(zero, meta, 0, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let registered = self
+            .builder
+            .build_insert_value(registered, handle, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
         self.builder
             .build_store(out, registered)
             .map_err(|error| self.llvm(position, error))?;

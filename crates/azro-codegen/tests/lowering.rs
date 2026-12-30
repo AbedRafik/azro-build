@@ -887,16 +887,34 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
         "@f",
     );
 
-    // A module-level slot: the position is the slot.
+    // A module-level slot is lowered since AZ-0149, by the module body
+    // alone: the shape refused now is a `store.box` into one from another
+    // function. The position is the instruction.
+    let slot = azro_ir::SlotId::new("x".to_owned());
+    let body = FnBuilder::new("module", &[], Type::None).finish();
+    let mut f = FnBuilder::new("f", &[], Type::None);
+    let one = f.cint(1);
+    let boxed = f.boxed(&one, Type::Dynamic);
+    let mut function = f.finish();
+    function.blocks[0].instrs.push(azro_ir::Instruction {
+        result: None,
+        ty: None,
+        op: Op::StoreBox {
+            slot: slot.clone(),
+            operand: boxed,
+        },
+        loc: azro_ir::SourceLoc::new(1, 1),
+    });
     let slotted = azro_ir::Module {
         name: "m".to_owned(),
         slots: vec![SlotDecl {
-            name: azro_ir::SlotId::new("x".to_owned()),
+            name: slot,
             comment: None,
         }],
-        functions: Vec::new(),
+        functions: vec![body, function],
     };
-    assert_refused(refused(&slotted, &options), "module-level slot", "@$x");
+    assert_refused(refused(&slotted, &options), "store.box $x", "@f/entry/2");
+}
 }
 
 /// The truthiness of a `str` stays outside the slice (a `str` crosses a
