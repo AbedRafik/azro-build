@@ -792,14 +792,18 @@ fn truthy(ctx: &mut AzroThread, value: &AzroValue) -> Result<bool, HeapError> {
 /// ([`box_of_element`]): the call may run a collection. The root of the
 /// element ends after the call; the handle of a result that carries one is
 /// released once the new list stores the result, which the list then keeps
-/// alive by its reference. An error of a call ends the entry: the new list
-/// is uprooted (A4) and the code of the error is returned, the effects of
-/// the calls that ran being kept. A list that shrank under a call is visited
-/// up to its remaining elements. The new list is returned rooted: its handle
-/// belongs to the frame that called the service, which releases it through
-/// R19 on every exit (the rule of the handle). Allocates on the managed heap
-/// and may collect (M3): the creation of the new list and the growths of its
-/// storage.
+/// alive by its reference, or once a filter has read the truthiness of the
+/// result — unless the handle is global: a result that is a module-level
+/// binding carries the handle of its slot in the global root table
+/// (AZ-0149), which the binding owns and a frame releases never (R19 refuses
+/// it), so the handle stays as it is. An error of a call ends the entry: the
+/// new list is uprooted (A4) and the code of the error is returned, the
+/// effects of the calls that ran being kept. A list that shrank under a call
+/// is visited up to its remaining elements. The new list is returned rooted:
+/// its handle belongs to the frame that called the service, which releases it
+/// through R19 on every exit (the rule of the handle). Allocates on the
+/// managed heap and may collect (M3): the creation of the new list and the
+/// growths of its storage.
 pub fn list_map(
     ctx: &mut AzroThread,
     list: &Rooted<ManagedList>,
@@ -848,9 +852,8 @@ pub fn list_map(
         // or drops it (AZ-0066, F1 of VERIFY-69): its handle is read until
         // then and never after its release.
         let stored = if filter {
-            match truthy(ctx, &result) {
-                Ok(true) => Some(element_box),
-                Ok(false) => None,
+            let kept = match truthy(ctx, &result) {
+                Ok(kept) => kept,
                 Err(error) => {
                     if rooted {
                         let _ = release(ctx, element_box.payload);
@@ -858,7 +861,19 @@ pub fn list_map(
                     let _ = built.remove(ctx);
                     return Err(error.code());
                 }
+            };
+            // A filter reads its result and stores nothing of it: the handle
+            // the result carries ends with the test, as it ends with the
+            // store in a map, unless the result is the element box answered
+            // as it was (its root lives until the store or the drop below)
+            // or carries a global handle, which belongs to a module-level
+            // binding (AZ-0149). Before the release, a filter whose callback
+            // answered a managed value left one root slot per call.
+            let own = result.meta == element_box.meta && result.payload == element_box.payload;
+            if !own && carries_handle(&result) && !GlobalHandle::is_global(result.payload) {
+                let _ = release(ctx, result.payload);
             }
+            kept.then_some(element_box)
         } else {
             Some(result)
         };
@@ -878,9 +893,12 @@ pub fn list_map(
         if rooted {
             let _ = release(ctx, element_box.payload);
         }
-        if carries_handle {
-            // The new list holds the object by its reference from the store
-            // on: the handle of the box names a root nothing needs again.
+        // The handle of a module-level binding is global (AZ-0149, F-3 of the
+        // review of BACKEND-77): the binding owns that root and R19 refuses
+        // it, so a result that carries one is left to its binding. Any other
+        // handle of a result is a root nothing needs again from the store on:
+        // the new list holds the object by its reference.
+        if carries_handle && !GlobalHandle::is_global(stored.payload) {
             let _ = release(ctx, stored.payload);
         }
         if let Err(error) = appended {
