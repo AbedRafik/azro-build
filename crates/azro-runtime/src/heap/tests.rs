@@ -3467,6 +3467,304 @@ mod scenarios {
         assert_eq!(dict.remove(&mut ctx), Status::Ok);
     }
 
+    // The global roots (AZ-0149): the slots the module-level bindings name.
+
+    /// Roots the value of the box `value` in a slot of the global table, the
+    /// way a function stores a managed value into a module-level binding,
+    /// then releases the handle of the frame that built the value: the frame
+    /// has ended, and the global slot roots the value alone. Returns the
+    /// handle of the binding.
+    fn stored_into_a_binding(ctx: &mut AzroThread, value: &crate::AzroValue) -> u64 {
+        let handle = heap::global_register(ctx, value.payload).expect("the global slot");
+        assert!(heap::GlobalHandle::is_global(handle));
+        assert_eq!(release(ctx, value.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0, "no frame holds the value");
+        assert_eq!(heap::global_live_slots(), 1);
+        handle
+    }
+
+    /// The box of the module-level binding that holds `value`: the two words
+    /// of the box of the service, with the global handle in the payload.
+    fn binding_box(value: &crate::AzroValue, handle: u64) -> crate::AzroValue {
+        crate::AzroValue {
+            meta: value.meta,
+            payload: handle,
+        }
+    }
+
+    /// A list a function stored into a module-level binding, whose frame has
+    /// ended, is rooted by the global slot alone: a forced pause moves it,
+    /// the slot is rewritten, and the services of a list read it back intact
+    /// through the global handle, a growth included.
+    fn a_list_in_a_global_slot_survives_a_moving_collection() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let handle = stored_into_a_binding(&mut ctx, &list);
+        let binding = binding_box(&list, handle);
+        let before = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let after = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert_ne!(
+            before, after,
+            "the list rooted by a global slot alone is evacuated"
+        );
+        assert!(heap::is_live(after));
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 2));
+        assert_eq!(list_get(&mut ctx, &binding, 0).1.payload, 1);
+        assert_eq!(list_get(&mut ctx, &binding, 1).1.payload, 2);
+        // The writes go through the global handle, and the third append
+        // grows the list: an allocation, which may run a pause.
+        assert_eq!(list_set(&mut ctx, &binding, 1, &int_box(20)), err::OK);
+        assert_eq!(list_append(&mut ctx, &binding, &int_box(3)), err::OK);
+        assert_eq!(list_append(&mut ctx, &binding, &int_box(4)), err::OK);
+        assert_eq!(list_append(&mut ctx, &binding, &int_box(5)), err::OK);
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 5));
+        assert!(heap::collect(&mut ctx).expect("a second collection runs"));
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 5));
+        for (index, value) in [1, 20, 3, 4, 5].into_iter().enumerate() {
+            let (status, element) = list_get(&mut ctx, &binding, index as i64);
+            assert_eq!(status, err::OK);
+            assert_eq!(element.payload, value);
+        }
+        assert_eq!(ctx.pending_error, err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+    }
+
+    /// A module-level binding is assigned a new list: the old one is rooted
+    /// by the global slot no longer, and the pause that follows reclaims it.
+    /// The binding keeps its slot and reads the new value.
+    fn an_overwritten_global_slot_reclaims_its_old_value() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, old) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let handle = stored_into_a_binding(&mut ctx, &old);
+        // The first pause sees the old list rooted by the global slot and
+        // moves it to the address the next pause reclaims.
+        heap::collect(&mut ctx).expect("the pause");
+        assert!(heap::is_live(
+            heap::global_load(&mut ctx, handle).expect("the reference")
+        ));
+        let (status, new) = list_new(&mut ctx, &[int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK);
+        // The address is read after the last pause that can move the old
+        // list (under the hook, the one before the allocation above).
+        let old_address = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::is_live(old_address));
+        // The value is rooted by the handle of its frame before the store and
+        // by the global slot after it; the frame ends.
+        heap::global_store(&mut ctx, handle, new.payload).expect("the store");
+        assert_eq!(release(&mut ctx, new.payload), err::OK);
+        assert_eq!(heap::global_live_slots(), 1, "the binding keeps its slot");
+        heap::collect(&mut ctx).expect("the pause");
+        assert!(
+            !heap::is_live(old_address),
+            "the old value of the binding is reclaimed"
+        );
+        let binding = binding_box(&new, handle);
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 2));
+        assert_eq!(list_get(&mut ctx, &binding, 0).1.payload, 2);
+        assert_eq!(list_get(&mut ctx, &binding, 1).1.payload, 3);
+        assert_eq!(ctx.pending_error, err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+    }
+
+    /// The binding releases its slot: the pause that follows reclaims the
+    /// list. The handle of the released slot names no live slot, the entries
+    /// refuse it with the error 7, a second release is refused, and the index
+    /// of the slot serves the next binding under a new generation.
+    fn a_released_global_slot_reclaims_its_value() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let handle = stored_into_a_binding(&mut ctx, &list);
+        heap::collect(&mut ctx).expect("the pause");
+        let address = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::is_live(address));
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+        heap::collect(&mut ctx).expect("the pause");
+        assert!(
+            !heap::is_live(address),
+            "the value of the binding is reclaimed"
+        );
+
+        let binding = binding_box(&list, handle);
+        assert_eq!(
+            heap::global_load(&mut ctx, handle).unwrap_err().code(),
+            err::INTERNAL
+        );
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        ctx.pending_error = 0;
+        assert_eq!(list_len(&mut ctx, &binding), (err::INTERNAL, 5));
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        ctx.pending_error = 0;
+        assert_eq!(list_append(&mut ctx, &binding, &int_box(2)), err::INTERNAL);
+        ctx.pending_error = 0;
+        // A root is removed exactly once.
+        assert_eq!(
+            heap::global_release(&mut ctx, handle).unwrap_err().code(),
+            err::INTERNAL
+        );
+        ctx.pending_error = 0;
+
+        // The next binding takes the index under a new generation: the old
+        // handle stays refused.
+        let (status, next) = list_new(&mut ctx, &[int_box(7)]);
+        assert_eq!(status, err::OK);
+        let next_handle = stored_into_a_binding(&mut ctx, &next);
+        assert_ne!(next_handle, handle);
+        assert_eq!(heap::global_live_slots(), 1);
+        assert_eq!(
+            heap::global_load(&mut ctx, handle).unwrap_err().code(),
+            err::INTERNAL
+        );
+        ctx.pending_error = 0;
+        assert_eq!(
+            list_len(&mut ctx, &binding_box(&next, next_handle)),
+            (err::OK, 1)
+        );
+        heap::global_release(&mut ctx, next_handle).expect("the release");
+    }
+
+    /// A global handle and the handle of a thread never alias: the table
+    /// refuses the one of the thread, the root structure of the thread refuses
+    /// the global one, and R19 releases the handles of a frame alone. The
+    /// value was rooted twice; released by its frame, it stays rooted by the
+    /// binding.
+    fn a_global_handle_and_a_thread_handle_never_alias() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let thread_handle = list.payload;
+        assert!(
+            !heap::GlobalHandle::is_global(thread_handle),
+            "a handle of a thread carries its generation above its index"
+        );
+        let handle = heap::global_register(&mut ctx, thread_handle).expect("the global slot");
+        assert!(heap::GlobalHandle::is_global(handle));
+        assert_eq!(heap::global_live_slots(), 1);
+        assert_eq!(ctx.roots().live_slots(), 1, "the frame keeps its handle");
+        assert_eq!(
+            heap::global_load(&mut ctx, thread_handle)
+                .unwrap_err()
+                .code(),
+            err::INTERNAL
+        );
+        ctx.pending_error = 0;
+        assert_eq!(
+            ctx.roots().load(RootHandle::from_bits(handle)),
+            Err(Status::UnknownHandle)
+        );
+        assert_eq!(release(&mut ctx, handle), err::INTERNAL);
+        assert_eq!(
+            heap::global_live_slots(),
+            1,
+            "the slot of the binding stays"
+        );
+        ctx.pending_error = 0;
+        // A global handle that names no live slot is refused by the services.
+        let stale = list_box(heap::GlobalHandle::from_bits(5).bits());
+        assert_eq!(list_len(&mut ctx, &stale), (err::INTERNAL, 5));
+        ctx.pending_error = 0;
+        // The registration refuses the all-zero handle and a word that is no
+        // handle, and roots nothing.
+        assert_eq!(
+            heap::global_register(&mut ctx, 0).unwrap_err().code(),
+            err::INTERNAL
+        );
+        ctx.pending_error = 0;
+        assert_eq!(
+            heap::global_register(&mut ctx, u64::from(crate::kind::INT) | (2 << 8))
+                .unwrap_err()
+                .code(),
+            err::INTERNAL
+        );
+        ctx.pending_error = 0;
+        assert_eq!(heap::global_live_slots(), 1);
+        // The frame ends: the binding keeps the list alive across a pause.
+        assert_eq!(release(&mut ctx, thread_handle), err::OK);
+        heap::collect(&mut ctx).expect("the pause");
+        assert_eq!(list_len(&mut ctx, &list_box(handle)), (err::OK, 1));
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
+    /// A string a function stored into a module-level binding reads back
+    /// after a pause through the services of a string (R3, R22, R18), and a
+    /// list stores it by the reference its global handle names.
+    fn a_string_in_a_global_slot_reads_back_after_a_collection() {
+        let mut ctx = bound(HEAP_BYTES);
+        let string = built_string(&mut ctx, b"azro ", b"global");
+        let handle = stored_into_a_binding(&mut ctx, &string);
+        let binding = binding_box(&string, handle);
+        assert_eq!(string.kind(), crate::kind::STR);
+        let before = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let after = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert_ne!(before, after, "the string is evacuated");
+        assert_eq!(bytes_of_box(&mut ctx, &binding), b"azro global");
+        assert_eq!(
+            cmp_boxes(&mut ctx, &binding, &static_box(b"azro global")),
+            0
+        );
+        assert_eq!(
+            cmp_boxes(&mut ctx, &binding, &static_box(b"azro globbl")),
+            -1
+        );
+        let (status, longer) = concat_boxes(&mut ctx, &binding, &static_box(b" root"));
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(bytes_of_box(&mut ctx, &longer), b"azro global root");
+        assert_eq!(release(&mut ctx, longer.payload), err::OK);
+        let (status, list) = list_new(&mut ctx, &[binding]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert!(heap::collect(&mut ctx).expect("a second collection runs"));
+        let (status, element) = list_get(&mut ctx, &list, 0);
+        assert_eq!(status, err::OK);
+        assert_eq!(element.kind(), crate::kind::STR);
+        assert_eq!(bytes_of_box(&mut ctx, &element), b"azro global");
+        assert_eq!(release(&mut ctx, element.payload), err::OK);
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
+    /// A dict a function stored into a module-level binding reads back after
+    /// a pause through the services of a dict, a growth included.
+    fn a_dict_in_a_global_slot_reads_back_after_a_collection() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, dict) = dict_new(&mut ctx, &[int_box(1)], &[int_box(10)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let handle = stored_into_a_binding(&mut ctx, &dict);
+        let binding = binding_box(&dict, handle);
+        let before = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let after = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert_ne!(before, after, "the dict is evacuated: it stayed rooted");
+        assert!(heap::is_live(after));
+        assert_eq!(dict_len(&mut ctx, &binding), (err::OK, 1));
+        assert_eq!(dict_get(&mut ctx, &binding, &int_box(1)).1.payload, 10);
+        for value in 2..8u64 {
+            assert_eq!(
+                dict_set(
+                    &mut ctx,
+                    &binding,
+                    &int_box(value as i64),
+                    &int_box(value as i64 * 10)
+                ),
+                err::OK
+            );
+        }
+        assert!(heap::collect(&mut ctx).expect("a second collection runs"));
+        assert_eq!(dict_len(&mut ctx, &binding), (err::OK, 7));
+        assert_eq!(dict_has(&mut ctx, &binding, &int_box(6)), (err::OK, 1));
+        assert_eq!(dict_get(&mut ctx, &binding, &int_box(6)).1.payload, 60);
+        assert_eq!(ctx.pending_error, err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
+    }
+
     macro_rules! under_the_hook {
         ($($scenario:ident => $test:ident),* $(,)?) => {$(
             #[test]
@@ -3484,6 +3782,10 @@ mod scenarios {
         )*};
     }
     under_the_hook! {
+        a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_under_the_hook,
+        an_overwritten_global_slot_reclaims_its_old_value => an_overwritten_global_slot_reclaims_its_old_value_under_the_hook,
+        a_string_in_a_global_slot_reads_back_after_a_collection => a_string_in_a_global_slot_reads_back_under_the_hook,
+        a_dict_in_a_global_slot_reads_back_after_a_collection => a_dict_in_a_global_slot_reads_back_under_the_hook,
         element_kept_by_a_storage_survives => storage_keeps_its_element_under_the_hook,
         a_list_grows_four_times_and_reads_back => a_list_grows_under_the_hook,
         the_old_storage_of_a_growth_is_reclaimed => the_old_storage_is_reclaimed_under_the_hook,
@@ -3512,6 +3814,12 @@ mod scenarios {
         the_print_service_formats_a_dict_like_the_interpreter => the_print_service_formats_a_dict_under_the_hook,
     }
     without_the_hook! {
+        a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_without_the_hook,
+        an_overwritten_global_slot_reclaims_its_old_value => an_overwritten_global_slot_reclaims_its_old_value_without_the_hook,
+        a_released_global_slot_reclaims_its_value => a_released_global_slot_reclaims_its_value_without_the_hook,
+        a_global_handle_and_a_thread_handle_never_alias => a_global_handle_and_a_thread_handle_never_alias_without_the_hook,
+        a_string_in_a_global_slot_reads_back_after_a_collection => a_string_in_a_global_slot_reads_back_without_the_hook,
+        a_dict_in_a_global_slot_reads_back_after_a_collection => a_dict_in_a_global_slot_reads_back_without_the_hook,
         element_kept_by_a_storage_survives => storage_keeps_its_element,
         a_list_grows_four_times_and_reads_back => a_list_grows,
         the_old_storage_of_a_growth_is_reclaimed => the_old_storage_is_reclaimed,

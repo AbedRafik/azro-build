@@ -73,6 +73,31 @@ pub fn release(ctx: &mut AzroThread, handle: u64) -> Result<(), HeapError> {
     Err(fail(ctx))
 }
 
+/// Refuses: there is no collector on this target, hence no global root.
+pub fn global_register(ctx: &mut AzroThread, _handle: u64) -> Result<u64, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target, hence no global root.
+pub fn global_store(ctx: &mut AzroThread, _handle: u64, _source: u64) -> Result<(), HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target, hence no global root.
+pub fn global_load(ctx: &mut AzroThread, _handle: u64) -> Result<ManagedRef, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target, hence no global root.
+pub fn global_release(ctx: &mut AzroThread, _handle: u64) -> Result<(), HeapError> {
+    Err(fail(ctx))
+}
+
+/// No global root exists on this target.
+pub fn global_live_slots() -> usize {
+    0
+}
+
 /// Refuses: there is no collector on this target.
 pub fn concat(
     ctx: &mut AzroThread,

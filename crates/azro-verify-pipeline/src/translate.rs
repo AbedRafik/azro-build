@@ -442,17 +442,24 @@ fn managed_refusal(form: &str, kind: &str) -> String {
 }
 
 /// Checks the signature of `def` and returns its parameters of the IR: every
-/// parameter is annotated `int` or `list`, or has no annotation (decision
-/// D0025, extended to `list` by AZ-0099, slice 4c, and to `dict` by slice 4d),
-/// has no default value, and the return type is `int`, `list`, `dict` or
-/// absent. A parameter annotated `list` or `dict` is a box of `dynamic` type
-/// that the translation knows to be a list or a dict: the handle of the
-/// collection stays the caller's (D-C10). A parameter annotated with
-/// another type takes the function out of the fragment; an owner or a
-/// reference of the explicit domain never crosses a function boundary
-/// (AZ-0145, section 3.6, rule 3). A parameter annotated `list` or `dict`
-/// is refused in a `mem explicit` function: the function holds owners and
-/// references alone (AZ-0145; VERIFY-49, F3).
+/// parameter is annotated `int`, `str`, `list` or `dict`, or has no
+/// annotation (decision D0025, extended to `list` by AZ-0099, slice 4c, to
+/// `dict` by slice 4d and to `str` by AZ-0140), has no default value, and
+/// the return type is `int`, `list`, `dict` or absent. A parameter annotated
+/// `list` or `dict` is a box of `dynamic` type that the translation knows to
+/// be a list or a dict: the handle of the collection stays the caller's
+/// (D-C10). A parameter annotated `str` is of type `str`: its argument
+/// crosses as a box, a static string or a built string the caller owns (the
+/// contract of a built string across a function boundary), and the verifier
+/// and the lowering admit a `dynamic` argument there only when the string
+/// analysis of the caller proves it a string box on every edge; the
+/// verification refuses it in [`translate_in`], which keeps the parameters
+/// of its fragment. A parameter annotated with another type takes the
+/// function out of the fragment; an owner or a reference of the explicit
+/// domain never crosses a function boundary (AZ-0145, section 3.6, rule 3).
+/// A parameter annotated `str`, `list` or `dict` is refused in a `mem
+/// explicit` function: the function holds owners and references alone
+/// (AZ-0145; VERIFY-49, F3).
 pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
     let returns = match &def.return_ty {
         None => true,
@@ -477,7 +484,7 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
             let typed = match &param.ty {
                 None => true,
                 Some(TypeExpr::Name(name)) => {
-                    name == "int" || name == "list" || name == "dict"
+                    name == "int" || name == "list" || name == "dict" || name == "str"
                 }
                 Some(_) => false,
             };
@@ -491,7 +498,7 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                             param.name
                         ),
                         None => format!(
-                            "the parameter `{}`, which is annotated with a type other than `int`, `list` and `dict`",
+                            "the parameter `{}`, which is annotated with a type other than `int`, `str`, `list` and `dict`",
                             param.name
                         ),
                     },
@@ -511,9 +518,17 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                 _ => None,
             };
             let boxed = collection.is_some();
+            // A parameter annotated `str` (AZ-0140, the contract of a built
+            // string across a function boundary): a value of type `str` whose
+            // box may be a built string. The native entry admits it; the
+            // verification refuses it in `translate_in`, where its mode is
+            // known.
+            let string = matches!(&param.ty, Some(TypeExpr::Name(name)) if name == "str");
             // A `mem explicit` function holds owners and references alone:
             // its frame holds no handle of a managed object. A list and a dict
-            // are both managed objects (AZ-0145; VERIFY-49, F3).
+            // are both managed objects (AZ-0145; VERIFY-49, F3); the argument
+            // of a `str` parameter may be a built string, a managed object
+            // the function would then read.
             if let Some(name) = collection
                 && def.mem_explicit.is_some()
             {
@@ -522,9 +537,25 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                     span,
                 ));
             }
+            if string && def.mem_explicit.is_some() {
+                return Err(Outside::new(
+                    &format!(
+                        "a parameter annotated `str` inside a `mem explicit` function: its argument may be a \
+                         built string, a managed object on the managed heap, and a `mem explicit` function \
+                         holds owners and references of the explicit memory domain alone ({MEM_MANAGED})"
+                    ),
+                    span,
+                ));
+            }
             Ok(Param {
                 name: ValueId::new(format!("{}.p", param.name)),
-                ty: if boxed { Type::Dynamic } else { Type::Int },
+                ty: if boxed {
+                    Type::Dynamic
+                } else if string {
+                    Type::Str
+                } else {
+                    Type::Int
+                },
             })
         })
         .collect()
@@ -713,6 +744,15 @@ fn translate_in(
     if explicit && results.is_none() {
         return Err(Refusal::Outside(Outside::new(
             "a `mem explicit` function: the verification of a file that holds one waits for a later slice",
+            span,
+        )));
+    }
+    // A parameter annotated `str` is admitted by the native entry alone
+    // (AZ-0140): the verification keeps the parameters of its fragment.
+    if results.is_none() && params.iter().any(|param| param.ty == Type::Str) {
+        return Err(Refusal::Outside(Outside::new(
+            "a parameter annotated `str`: a parameter annotated with a type other than `int`, `list` \
+             and `dict` is outside the fragment of the verification; the native entry admits `str`",
             span,
         )));
     }
@@ -3765,6 +3805,61 @@ impl<'a> Builder<'a> {
                 };
                 return Ok(self.compute("t", Op::Binary { op: row, lhs, rhs }, span));
             }
+            // AZ-0140, the contract of a built string across a function
+            // boundary: a string the translation knows beside a `dynamic`
+            // box it does not (the result of a call, typically) takes the
+            // row on the two boxes, as two strings the translation knows do.
+            // The verifier admits the `dynamic` operand only when the string
+            // analysis of the module proves it a string box on every edge
+            // (the result of a call of a function that returns one on every
+            // exit) and refuses it otherwise by name; the lowering follows
+            // the same plan for the concatenation. A box the translation
+            // knows not to be a string is refused here, by its kind.
+            let beside =
+                |value: &ValueId, other: &ValueId| self.is_string(value) && self.is_box(other);
+            if (beside(&lhs, &rhs) || beside(&rhs, &lhs))
+                && (matches!(op, BinOp::Add) || string_comparison(op).is_some())
+            {
+                let other = if beside(&lhs, &rhs) { &rhs } else { &lhs };
+                let kind = if self.lists.contains(other) {
+                    Some("a list")
+                } else if self.dicts.contains(other) {
+                    Some("a dict")
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    return Err(Outside::new(
+                        &format!(
+                            "the operator `{}` on a string and {kind}",
+                            crate::op_name(op)
+                        ),
+                        span,
+                    ));
+                }
+                if matches!(op, BinOp::Add) {
+                    return self.string_concatenation(lhs, rhs, span);
+                }
+                let lhs = if self.type_of(&lhs) == Type::Str {
+                    self.boxed_as(&lhs, Type::Dynamic, span)
+                } else {
+                    lhs
+                };
+                let rhs = if self.type_of(&rhs) == Type::Str {
+                    self.boxed_as(&rhs, Type::Dynamic, span)
+                } else {
+                    rhs
+                };
+                return Ok(self.compute(
+                    "t",
+                    Op::Binary {
+                        op: string_comparison(op).expect("a comparison of strings"),
+                        lhs,
+                        rhs,
+                    },
+                    span,
+                ));
+            }
             // AZ-0099, slice 4c: an operand that is a box (an element read from
             // a list) beside a scalar operand is unboxed to the type of that
             // operand; the lowering checks its kind through R16 first, so an
@@ -4242,8 +4337,11 @@ impl<'a> Builder<'a> {
     /// `box -> dynamic` for a `str` value and the box of a `dynamic` one,
     /// then `dyn.binop AZOP_ADD` on the two boxes (4.11), which the backend
     /// lowers through R18. The result has the type `dynamic` and is recorded
-    /// as a string, so it prints as a box and concatenates again. It does
-    /// not cross a function boundary: the backend refuses that.
+    /// as a string, so it prints as a box and concatenates again. It crosses
+    /// a function boundary as the rule of the handle says (AZ-0140): the
+    /// callee releases nothing, the caller owns the handle; a parameter
+    /// annotated `str` receives it when the caller proves it a string box
+    /// on every edge.
     ///
     /// Inside a `mem explicit` function the concatenation is refused by name
     /// (AZ-0145, the decision (226) of the Director; V39-1 of VERIFY-39; the
