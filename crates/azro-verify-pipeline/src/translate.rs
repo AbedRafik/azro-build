@@ -251,7 +251,7 @@ use azro_ast::{
 };
 use azro_ir::{
     BLOCK_ALIGN, BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, OperatorCode,
-    Param, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
+    Param, SlotId, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
 };
 use azro_ownership::{Argument, Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Position};
 
@@ -329,6 +329,9 @@ fn raises(op: &Op) -> bool {
         Op::Call { .. } | Op::Print { .. } => true,
         // R20 returns a status: a failed allocation takes the error edge.
         Op::MemBlockAlloc { .. } => true,
+        // A module-level binding read inside a function (AZ-0149): R14 on a
+        // slot nothing stored yet, and R16 for the unbox of its box.
+        Op::LoadGlobal { .. } | Op::Unbox { .. } => true,
         // The concatenation (AZ-0140, slice (c)): R18 returns a status, its
         // lowering takes the error edge, and the verifier counts `dyn.binop`
         // as raising (V6); a function that holds one has its `err` block.
@@ -375,6 +378,12 @@ const FLOAT_CONVERSION: &str = "float";
 /// translation knows is the service R24; of any other value it stays a call
 /// of a built-in function, which no service answers.
 const LEN: &str = "len";
+
+/// The built-ins the translation recognises by the name of a call: an import
+/// never binds one of their names (AZ-0121; one name, one binding), since the
+/// statement `print(1)` and the expression `print(1)` would otherwise resolve
+/// two ways, the built-in and the import.
+const BUILTINS: &[&str] = &[PRINT, LEN, FLOAT_CONVERSION, RELEASE];
 
 /// The modules the native path knows and the names an import of them binds
 /// (AZ-0121, slice 1): `math` holds `pi` and `sqrt`. A module outside this
@@ -747,6 +756,7 @@ pub fn translate_function(
         &HashMap::new(),
         &Imports::new(),
         None,
+        None,
     )
     .map_err(|refusal| match refusal {
         Refusal::Outside(outside) => outside,
@@ -814,6 +824,7 @@ pub fn translate_entry_with(
         &HashMap::new(),
         &Imports::new(),
         None,
+        None,
     )
 }
 
@@ -838,6 +849,7 @@ pub fn translate_entry_annotated(
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
     imports: &Imports,
+    module_bindings: &HashMap<String, Type>,
 ) -> Result<Translated, Refusal> {
     translate_in(
         def,
@@ -851,6 +863,7 @@ pub fn translate_entry_annotated(
         dict_callees,
         dict_params,
         imports,
+        Some(module_bindings),
         None,
     )
 }
@@ -868,6 +881,7 @@ fn translate_in(
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
     imports: &Imports,
+    module_bindings: Option<&HashMap<String, Type>>,
     environment: Option<(Param, Vec<(String, Type)>)>,
 ) -> Result<Translated, Refusal> {
     if explicit && results.is_none() {
@@ -905,6 +919,7 @@ fn translate_in(
         dict_callees,
         dict_params,
         imports,
+        module_bindings,
     );
     if let Some((env, names)) = &environment {
         builder.bind_captures(env, names, span);
@@ -1103,7 +1118,9 @@ fn explicit_statement(stmt: &Stmt) -> &'static str {
 /// What the import statement `stmt` binds: the name and what it names. The
 /// path of the module is one name (`math`); a path of several names
 /// (`a.b`) is a module the native path does not know. `Err` is the construct
-/// of the refusal of the statement, with the list of what is known.
+/// of the refusal of the statement: the module, with the list of what is
+/// known; a name the module does not hold, with the names it holds; or the
+/// bound name, when a built-in carries it ([`BUILTINS`]).
 pub fn imported(stmt: &Stmt) -> Result<(String, Imported), String> {
     let (path, name, alias) = match &stmt.node {
         StmtKind::Import { path, alias } => (path, None, alias),
@@ -1125,7 +1142,7 @@ pub fn imported(stmt: &Stmt) -> Result<(String, Imported), String> {
         })?;
     let Some(name) = name else {
         let bound = alias.clone().unwrap_or_else(|| module.to_owned());
-        return Ok((bound, Imported::Module(module)));
+        return bound_import(bound, Imported::Module(module));
     };
     let function = names
         .iter()
@@ -1139,13 +1156,24 @@ pub fn imported(stmt: &Stmt) -> Result<(String, Imported), String> {
             )
         })?;
     let bound = alias.clone().unwrap_or_else(|| name.clone());
-    Ok((
+    bound_import(
         bound,
         Imported::Function {
             module,
             name: function,
         },
-    ))
+    )
+}
+
+/// The binding of an import under the name `bound`: refused when a built-in
+/// carries the name ([`BUILTINS`]), with `Err` the construct of the refusal.
+fn bound_import(bound: String, imported: Imported) -> Result<(String, Imported), String> {
+    if BUILTINS.contains(&bound.as_str()) {
+        return Err(format!(
+            "an import: `{bound}` is a name of the built-ins; the native path does not re-bind it"
+        ));
+    }
+    Ok((bound, imported))
 }
 
 /// Names the construct of a statement outside the fragment.
@@ -1247,6 +1275,22 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
 /// `while` loop).
 pub fn describe_top_level_at(body: &[Stmt], span: Span) -> Option<String> {
     statement_at(body, span).and_then(describe_top_level)
+}
+
+/// Names the import statement that the translation of the module body
+/// refused at `span`, as [`describe_top_level`] names it: an import inside a
+/// block of the top level, with the text of the gate, or the refusal of the
+/// import itself when the native path refuses it. `None` for any other
+/// statement: the name of the translation of a function body stands for it.
+pub fn describe_import_at(body: &[Stmt], span: Span) -> Option<String> {
+    statement_at(body, span)
+        .filter(|stmt| {
+            matches!(
+                stmt.node,
+                StmtKind::Import { .. } | StmtKind::FromImport { .. }
+            )
+        })
+        .and_then(describe_top_level)
 }
 
 /// The statement of `stmts` that spans `span`, or the one nested in a block
@@ -1956,6 +2000,12 @@ fn check_type(ty: &Option<TypeExpr>, span: Span) -> Result<(), Outside> {
     }
 }
 
+/// The module-level slot of the binding `name` (AZ-0149): the slot the module
+/// body stores and a function loads.
+pub fn module_slot(name: &str) -> SlotId {
+    SlotId::new(format!("global.{name}"))
+}
+
 struct Pending {
     label: Label,
     params: Vec<Param>,
@@ -2060,10 +2110,13 @@ struct Builder<'a> {
     list_returned: bool,
     /// The functions lifted from the lambdas of the body (AZ-0066, slice 1).
     lambdas: Vec<Function>,
-    /// Whether the function is the module body: a name it binds is a
-    /// module-level binding, which a lambda cannot capture yet (AZ-0066,
-    /// slice 2; the module-level bindings wait for BACKEND-74).
-    top_level: bool,
+    /// The module-level bindings a function may read, with the type of their
+    /// value (AZ-0149); `None` for the verification, where nothing is read.
+    module_bindings: Option<&'a HashMap<String, Type>>,
+    /// Whether the function is the module body, which stores the bindings.
+    module_body: bool,
+    /// The module-level slots this function reads or writes.
+    module_slots: BTreeSet<String>,
 }
 
 impl<'a> Builder<'a> {
@@ -2081,6 +2134,7 @@ impl<'a> Builder<'a> {
         dict_callees: &HashSet<String>,
         dict_params: &HashMap<String, Vec<bool>>,
         imports: &'a Imports,
+        module_bindings: Option<&'a HashMap<String, Type>>,
     ) -> Self {
         let mut env = HashMap::new();
         let mut types = HashMap::new();
@@ -2149,7 +2203,9 @@ impl<'a> Builder<'a> {
             scalar_return: None,
             list_returned: false,
             lambdas: Vec::new(),
-            top_level: def.name == crate::MODULE_BODY,
+            module_bindings,
+            module_body: def.name == crate::MODULE_BODY,
+            module_slots: BTreeSet::new(),
         }
     }
 
@@ -2303,7 +2359,12 @@ impl<'a> Builder<'a> {
 
     /// Whether `value` is a box already.
     fn is_box(&self, value: &ValueId) -> bool {
-        matches!(self.type_of(value), Type::Dynamic | Type::Union(_))
+        // A function value is a box too (AZ-0066): the print and the list
+        // literal take it as one.
+        matches!(
+            self.type_of(value),
+            Type::Dynamic | Type::Union(_) | Type::Function
+        )
     }
 
     /// The condition of a control-flow construct of the native entry: a
@@ -3033,34 +3094,99 @@ impl<'a> Builder<'a> {
     }
 
     fn name(&mut self, name: &str, span: Span, script: &mut Script) -> Result<ValueId, Outside> {
-        let Some(value) = self.env.get(name).cloned() else {
-            // A function of the file used as a value (AZ-0066, slice 1): the box
-            // of its descriptor, through `fn.ref`. The verification keeps to its
-            // fragment, and an explicit function holds no function value: a call
-            // of one may put a managed object on the call path.
-            if self.executable() && self.is_function_of_file(name) {
-                if self.explicit {
-                    return Err(Outside::new(
-                        &format!(
-                            "the function `{name}` as a value inside a `mem explicit` function: a call of \
+        let value = match self.env.get(name).cloned() {
+            Some(value) => value,
+            None => {
+                // A function of the file used as a value (AZ-0066, slice 1): the box
+                // of its descriptor, through `fn.ref`. The verification keeps to its
+                // fragment, and an explicit function holds no function value: a call
+                // of one may put a managed object on the call path.
+                if self.executable() && self.is_function_of_file(name) {
+                    if self.explicit {
+                        return Err(Outside::new(
+                            &format!(
+                                "the function `{name}` as a value inside a `mem explicit` function: a call of \
                              the value may put a managed object on the call path ({MEM_MANAGED})"
-                        ),
+                            ),
+                            span,
+                        ));
+                    }
+                    // The name is read here: a reference above the definition of
+                    // the function is a read before a definition, as a call is.
+                    script.read(name, self.lines.position(span.start));
+                    return Ok(self.compute_typed(
+                        "f",
+                        Op::FnRef {
+                            callee: FnName::new(name.to_owned()),
+                        },
+                        Type::Function,
                         span,
                     ));
                 }
-                return Ok(self.compute_typed(
-                    "f",
-                    Op::FnRef {
-                        callee: FnName::new(name.to_owned()),
-                    },
-                    Type::Function,
-                    span,
-                ));
+                // A module-level binding read inside a function (AZ-0149): the
+                // box of its module-level slot, unboxed to a scalar kind.
+                match self.module_binding(name) {
+                    Some(ty) => return Ok(self.module_load(name, ty, span)),
+                    None => return Err(Outside::new(&self.unbound(name), span)),
+                }
             }
-            return Err(Outside::new(&self.unbound(name), span));
         };
         script.read(name, self.lines.position(span.start));
         Ok(value)
+    }
+
+    /// The type of the value of the module-level binding `name`, when a
+    /// function may read it.
+    fn module_binding(&self, name: &str) -> Option<Type> {
+        self.module_bindings.as_ref()?.get(name).cloned()
+    }
+
+    /// A read of the module-level binding `name` inside a function (AZ-0149):
+    /// `load.global` of its slot gives a box; a scalar binding is unboxed to
+    /// its kind through R16, and a static string or a managed value stays the
+    /// box, which carries a global handle when the value is managed.
+    fn module_load(&mut self, name: &str, ty: Type, span: Span) -> ValueId {
+        let slot = module_slot(name);
+        self.module_slots.insert(slot.as_str().to_owned());
+        let loaded = self.compute_typed("global.", Op::LoadGlobal { slot }, Type::Dynamic, span);
+        match ty {
+            Type::Int | Type::Float | Type::Bool => {
+                self.compute_typed("unbox.", Op::Unbox { operand: loaded }, ty, span)
+            }
+            _ => loaded,
+        }
+    }
+
+    /// A write of the module-level binding `name` by the module body
+    /// (AZ-0149): beside the local the body keeps reading, the box of the
+    /// value goes to the module-level slot through `store.box`, so a function
+    /// called later reads it. A managed value makes the body raising: its
+    /// lowering registers the value in the global root table, a call whose
+    /// status takes the error edge.
+    fn store_module_binding(&mut self, name: &str, value: &ValueId, span: Span) {
+        if !self.module_body || self.module_binding(name).is_none() {
+            return;
+        }
+        let managed = self.lists.contains(value)
+            || self.dicts.contains(value)
+            || self.built_strings.contains(value);
+        let boxed = if self.is_box(value) {
+            value.clone()
+        } else {
+            self.boxed(value, span)
+        };
+        let slot = module_slot(name);
+        self.module_slots.insert(slot.as_str().to_owned());
+        self.emit(
+            None,
+            None,
+            Op::StoreBox {
+                slot,
+                operand: boxed,
+            },
+            span,
+        );
+        self.raising |= managed;
     }
 
     fn stmts(&mut self, list: &[Stmt], script: &mut Script) -> Result<(), Outside> {
@@ -3459,6 +3585,7 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
+        self.store_module_binding(name, &bound, span);
         self.env.insert(name.to_owned(), bound);
         script.local(name, at);
         Ok(())
@@ -3598,6 +3725,7 @@ impl<'a> Builder<'a> {
                                 span,
                             ));
                         }
+                        self.store_module_binding(name, &source_value, span);
                         self.env.insert(name.clone(), source_value);
                         if defined {
                             script.copy(name, source, at);
@@ -3616,6 +3744,7 @@ impl<'a> Builder<'a> {
                                 span,
                             ));
                         }
+                        self.store_module_binding(name, &value, span);
                         self.env.insert(name.clone(), value);
                         self.assigned(name, defined, script, at);
                     }
@@ -3635,6 +3764,7 @@ impl<'a> Builder<'a> {
                 let rhs = self.expr(value, script)?;
                 let result = self.binary(*op, current, rhs, span)?;
                 self.division_edge(*op, at, script);
+                self.store_module_binding(target, &result, span);
                 self.env.insert(target.clone(), result);
                 script.write(target, at);
                 Ok(())
@@ -5404,7 +5534,7 @@ impl<'a> Builder<'a> {
             let Some(value) = self.env.get(name) else {
                 continue;
             };
-            if self.top_level {
+            if self.module_body {
                 return Err(Outside::new(
                     &format!(
                         "a lambda that captures `{name}`, a module-level binding: a lambda may \
@@ -5489,6 +5619,9 @@ impl<'a> Builder<'a> {
             // reads the imports of its file (AZ-0121).
             &HashMap::new(),
             self.imports,
+            // A lifted lambda reads the module-level bindings its enclosing
+            // function reads (AZ-0149).
+            self.module_bindings,
             environment,
         )
         .map_err(|refusal| match refusal {

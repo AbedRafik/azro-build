@@ -515,10 +515,11 @@ fn a_non_empty_top_level_under_all_is_verified_like_a_function() {
 /// the top level alone, the name is the one the native entry gives the same
 /// construct (`translate::describe_top_level`); for a construct in a block of
 /// a statement of the top level, the native entry of an ordinary file still
-/// names it as inside a function. The gate gives its name in its diagnostic
-/// and in the finding of the stub of the module body. A construct whose name
-/// is the same at the top level keeps it, and a construct inside a function
-/// keeps the name of a function body.
+/// names it as inside a function, except an import (AZ-0121), which it names
+/// as the gate does. The gate gives its name in its diagnostic and in the
+/// finding of the stub of the module body. A construct whose name is the same
+/// at the top level keeps it, and a construct inside a function keeps the
+/// name of a function body.
 #[test]
 fn the_gate_names_a_construct_of_the_top_level_as_one_of_the_top_level() {
     // AZ-0121: the import of `math` binds a name and is a statement without
@@ -551,6 +552,18 @@ fn the_gate_names_a_construct_of_the_top_level_as_one_of_the_top_level() {
             "let c = 1\nif c != 0:\n    import math\n",
             IMPORT_IN_A_BLOCK,
             (5, 5),
+        ),
+        (
+            "an import the native path refuses, in a block of the top level",
+            "let c = 1\nif c != 0:\n    import json\n",
+            "an import: the module `json` is not known to the native path; `math` is",
+            (5, 5),
+        ),
+        (
+            "an import that binds the name of a built-in",
+            "import math as print\n",
+            "an import: `print` is a name of the built-ins; the native path does not re-bind it",
+            (3, 1),
         ),
         (
             "a class in a block of the top level",

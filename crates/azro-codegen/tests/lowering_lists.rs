@@ -387,9 +387,13 @@ fn a_received_list_a_callee_returns_is_not_taken_by_the_function_that_received_i
         7,
         "three kinds per box and the comparison of the two handles:\n{sink}"
     );
+    // The fourth `select` masks a global handle (AZ-0149): a returned box
+    // carries one when a module-level binding holds its value, and the
+    // caller takes no global handle over; the `icmp ne i64` beside it is
+    // not counted here.
     assert_eq!(
         count_text(&sink, "select i1"),
-        3,
+        4,
         "the handle of each box and the transfer of the one returned:\n{sink}"
     );
     // The callee `echo` transfers the handle of the list it returns: its

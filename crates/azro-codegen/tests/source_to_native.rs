@@ -228,6 +228,54 @@ fn the_import_of_a_module_compiles_from_source_and_runs_natively() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+/// AZ-0121 (the decision (370); V-1 of VERIFY-68): the native path keeps
+/// IEEE for `math.sqrt` of a negative argument. `fsqrt` is the intrinsic
+/// `llvm.sqrt.f64`: `math.sqrt(-1)` prints `nan` and `math.sqrt(-0.0)`
+/// prints `-0.0`, the status is 0 and no error is raised; the retired
+/// interpreter raised an arithmetic error for it (a deduction from its
+/// removed source). `math.pi()` prints the constant.
+#[test]
+fn the_square_root_of_a_negative_argument_keeps_ieee_and_raises_nothing() {
+    let output = native_source(
+        "import math\n? math.sqrt(-1)\n? math.sqrt(-0.0)\n? math.pi()\n",
+        "import_sqrt_negative",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "nan\n-0.0\n3.141592653589793\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0121 (the decision (371); V-2 of VERIFY-68): an import never re-binds
+/// the name of a built-in. Refused at the import, by name.
+#[test]
+fn an_import_that_binds_the_name_of_a_built_in_is_refused_at_the_import() {
+    source::refused_by_the_translation(
+        "import math as print\nprint(1)\n",
+        "import_builtin_name",
+        "an import: `print` is a name of the built-ins; the native path does not re-bind it",
+        1,
+        1,
+    );
+}
+
+/// AZ-0121 (V-3 of VERIFY-68): an import inside a block of the top level is
+/// refused with the text of the gate.
+#[test]
+fn an_import_inside_a_block_of_the_top_level_is_refused_by_name() {
+    source::refused_by_the_translation(
+        "let c = 1\nif c != 0\n    import math\n",
+        "import_in_a_block",
+        "an import inside a block of the top level: an import binds at the top level of the file \
+         alone",
+        3,
+        5,
+    );
+}
+
 /// AZ-0121, slice 1: `import math as m` binds the alias to the module.
 /// `m.pi()` is the constant and `m.sqrt(x)` the square root.
 #[test]
@@ -625,6 +673,22 @@ fn one_environment_per_iteration_and_a_closure_outlives_its_frame() {
     );
     assert_eq!(output.status.code(), Some(0));
 }
+case!(
+    list_method_identity_compiles_from_source,
+    "list_method_identity"
+);
+case!(
+    list_method_filter_identity_compiles_from_source,
+    "list_method_filter_identity"
+);
+case!(
+    function_value_print_compiles_from_source,
+    "function_value_print"
+);
+case!(
+    list_method_filter_compiles_from_source,
+    "list_method_filter"
+);
 
 /// The list of [`ACCEPTED`] is the complement of the refused cases. The
 /// accepted cases of L0 include `syntax_first_class_functions` (AZ-0066,
@@ -641,7 +705,7 @@ fn one_environment_per_iteration_and_a_closure_outlives_its_frame() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 41);
-    assert_eq!(source::ACCEPTED_L1.len(), 38);
+    assert_eq!(source::ACCEPTED_L1.len(), 41);
 }
 
 macro_rules! refused {
@@ -693,4 +757,68 @@ fn the_translated_while_cases_pass_the_verifier_of_the_typed_ir() {
 #[test]
 fn a_syntax_error_is_refused_by_the_parser_before_the_translation() {
     source::syntax_error_is_refused_by_the_parser();
+}
+
+/// Compiles `source` (named `tag`), links it and runs it with `env` added to
+/// its environment.
+fn native_source_with_env(source: &str, tag: &str, env: &[(&str, &str)]) -> std::process::Output {
+    let options = source::options(tag);
+    let program = options.out_dir.join("program");
+    let compiled = compile_source(source, tag, &options)
+        .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    link_executable(&compiled.object_path, &runtime, &program)
+        .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
+    common::run_program_with_env(&program, PROGRAM_LIMIT_SECONDS, env)
+        .unwrap_or_else(|error| panic!("{tag}: the program does not run: {error}"))
+}
+
+/// AZ-0149: a function reads a module-level binding of each scalar kind and
+/// a static string: the module body fills the LLVM global before its first
+/// call, the function reads the box and unboxes it to its kind, and the
+/// module body's own reading keeps its meaning.
+#[test]
+fn a_function_reads_a_scalar_or_a_static_string_module_level_binding_natively() {
+    let output = native_source(
+        "x = 1\ny = 2.5\nb = true\ns = \"azro\"\nfn f()\n    ? x\n    ? x + 10\n    ? y\n    ? y * 2.0\n    \
+         ? b\n    ? s\nf()\n? x\n",
+        "module_binding_scalars",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    assert_eq!(
+        stdout,
+        "1\n11\n2.5\n5.0\ntrue\nazro\n1\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0149: a function reads a module-level binding that holds a managed
+/// value, a list, a dict and a built string: the module body registers each
+/// in the global root table, the function reads the box with its global
+/// handle and never releases it. Under the hook of the collector a pause
+/// precedes every allocation, so the values move while the function holds
+/// them, between the two prints; the content stays exact.
+#[test]
+fn a_function_reads_a_managed_module_level_binding_natively_under_the_hook() {
+    let source = "xs = [1, 2]\nd = {1: 2}\ns = \"a\" + \"b\"\nfn f()\n    ? xs\n    ? d\n    ? s\n    \
+                  t = \"c\" + \"d\"\n    ? t\n    ? xs\n    ? d\n    ? s\nf()\n";
+    let expected = "[1, 2]\n{1: 2}\nab\ncd\n[1, 2]\n{1: 2}\nab\n";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let tag = if env.is_empty() {
+            "module_binding_managed"
+        } else {
+            "module_binding_managed_hook"
+        };
+        let output = native_source_with_env(source, tag, &env);
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        assert_eq!(
+            stdout,
+            expected,
+            "{tag}, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
 }

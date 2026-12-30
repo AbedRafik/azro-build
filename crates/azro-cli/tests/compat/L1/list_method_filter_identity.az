@@ -1,0 +1,4 @@
+fn keep(x: list)
+    return true
+xs = [[1], [2]]
+? xs.filter(keep)

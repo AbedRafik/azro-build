@@ -329,6 +329,22 @@ pub fn with_dict_reference<R>(
     Err(fail(ctx))
 }
 /// Refuses: there is no collector on this target.
+pub fn list_reference(
+    ctx: &mut AzroThread,
+    _list: &Rooted<ManagedList>,
+) -> Result<ManagedRef, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn dict_reference(
+    ctx: &mut AzroThread,
+    _dict: &Rooted<ManagedDict>,
+) -> Result<ManagedRef, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
 pub fn dict_at(
     ctx: &mut AzroThread,
     _dict: &Rooted<ManagedDict>,

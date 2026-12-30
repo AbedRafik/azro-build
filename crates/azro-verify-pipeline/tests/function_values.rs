@@ -345,3 +345,17 @@ fn a_lambda_may_call_a_function_of_the_file() {
             .any(|function| function.name.as_str() == "<lambda 3:14>")
     );
 }
+
+/// F4 of VERIFY-69: a function value is a box: the print and the list
+/// literal take it as one, and the module verifies.
+#[test]
+fn a_function_value_is_printed_and_put_in_a_list_as_a_box() {
+    let module = translated("fn f(x)\n    return x * 2\n? f\n");
+    let text = print_module(&module);
+    assert!(text.contains("print %f1"), "{text}");
+    assert!(!text.contains("box %f1"), "{text}");
+    let module = translated("fn double(x)\n    return x * 2\nxs = [double]\n");
+    let text = print_module(&module);
+    assert!(text.contains("list.new [%f1]"), "{text}");
+    assert!(!text.contains("box %f1"), "{text}");
+}

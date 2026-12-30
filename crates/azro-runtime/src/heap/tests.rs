@@ -3765,6 +3765,88 @@ mod scenarios {
         heap::global_release(&mut ctx, handle).expect("the release");
     }
 
+    /// The condition V-1 of the review VERIFY-66, closed: R3 on a list and a
+    /// dict held by a global handle prints them once the handles of the frame
+    /// are released and a pause has moved them. V-2: a store from a slot that
+    /// names a kind without a handle is refused and the slot keeps its value.
+    /// V-6: a thread state that is not bound is refused by the four entries.
+    fn the_print_service_prints_a_list_and_a_dict_held_by_a_global_handle() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let (status, dict) = dict_new(&mut ctx, &[int_box(1)], &[int_box(2)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let list_handle = heap::global_register(&mut ctx, list.payload).expect("the slot");
+        let dict_handle = heap::global_register(&mut ctx, dict.payload).expect("the slot");
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+        assert_eq!(release(&mut ctx, dict.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0, "no frame holds the values");
+        let list_binding = binding_box(&list, list_handle);
+        let dict_binding = binding_box(&dict, dict_handle);
+        assert!(heap::collect(&mut ctx).expect("the pause moves both objects"));
+        assert_eq!(
+            crate::format_list_box(&mut ctx, &list_binding).expect("the list formats"),
+            b"[1, 2]".to_vec()
+        );
+        assert_eq!(
+            crate::format_dict_box(&mut ctx, &dict_binding).expect("the dict formats"),
+            b"{1: 2}".to_vec()
+        );
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let (printed_list, printed_dict) = unsafe {
+            (
+                crate::azro_io_print_value(&mut *ctx, &list_binding),
+                crate::azro_io_print_value(&mut *ctx, &dict_binding),
+            )
+        };
+        assert_eq!(
+            (printed_list, printed_dict),
+            (err::OK, err::OK),
+            "{}",
+            ctx.text
+        );
+        assert_eq!(ctx.pending_error, err::OK);
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "a temporary root ends with the print"
+        );
+        // V-2: the source of a store is checked as a registration is.
+        let (status, other) = list_new(&mut ctx, &[int_box(3)]);
+        assert_eq!(status, err::OK);
+        let container = ctx
+            .roots()
+            .load(RootHandle::from_bits(other.payload))
+            .unwrap();
+        let storage = heap::load_slot(container).unwrap().unwrap();
+        let storage_root = crate::explicit::rooted::Rooted::<()>::register(&mut ctx, storage);
+        let held = heap::global_load(&mut ctx, list_handle).unwrap();
+        assert_eq!(
+            heap::global_store(&mut ctx, list_handle, storage_root.handle().bits())
+                .unwrap_err()
+                .code(),
+            err::INTERNAL
+        );
+        ctx.pending_error = 0;
+        assert_eq!(
+            heap::global_load(&mut ctx, list_handle).unwrap(),
+            held,
+            "the refused store changed nothing"
+        );
+        assert_eq!(storage_root.remove(&mut ctx), Status::Ok);
+        // V-6: a thread state that is not bound reaches none of the entries.
+        let mut unbound = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+        assert!(heap::global_register(&mut unbound, other.payload).is_err());
+        assert!(heap::global_store(&mut unbound, list_handle, other.payload).is_err());
+        assert!(heap::global_load(&mut unbound, list_handle).is_err());
+        assert!(heap::global_release(&mut unbound, list_handle).is_err());
+        assert_eq!(heap::global_live_slots(), 2, "nothing changed");
+        assert_eq!(release(&mut ctx, other.payload), err::OK);
+        heap::global_release(&mut ctx, list_handle).expect("the release");
+        heap::global_release(&mut ctx, dict_handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+    }
+
     /// R33 on the box `list` with the element box `element`: the status and
     /// the byte it wrote (a sentinel when it failed).
     fn list_has(
@@ -4226,6 +4308,7 @@ mod scenarios {
         an_overwritten_global_slot_reclaims_its_old_value => an_overwritten_global_slot_reclaims_its_old_value_under_the_hook,
         a_string_in_a_global_slot_reads_back_after_a_collection => a_string_in_a_global_slot_reads_back_under_the_hook,
         a_dict_in_a_global_slot_reads_back_after_a_collection => a_dict_in_a_global_slot_reads_back_under_the_hook,
+        the_print_service_prints_a_list_and_a_dict_held_by_a_global_handle => the_print_service_prints_a_global_list_and_dict_under_the_hook,
         element_kept_by_a_storage_survives => storage_keeps_its_element_under_the_hook,
         a_list_grows_four_times_and_reads_back => a_list_grows_under_the_hook,
         the_old_storage_of_a_growth_is_reclaimed => the_old_storage_is_reclaimed_under_the_hook,
@@ -4268,6 +4351,7 @@ mod scenarios {
         a_global_handle_and_a_thread_handle_never_alias => a_global_handle_and_a_thread_handle_never_alias_without_the_hook,
         a_string_in_a_global_slot_reads_back_after_a_collection => a_string_in_a_global_slot_reads_back_without_the_hook,
         a_dict_in_a_global_slot_reads_back_after_a_collection => a_dict_in_a_global_slot_reads_back_without_the_hook,
+        the_print_service_prints_a_list_and_a_dict_held_by_a_global_handle => the_print_service_prints_a_global_list_and_dict_without_the_hook,
         element_kept_by_a_storage_survives => storage_keeps_its_element,
         a_list_grows_four_times_and_reads_back => a_list_grows,
         the_old_storage_of_a_growth_is_reclaimed => the_old_storage_is_reclaimed,
@@ -4741,6 +4825,147 @@ mod function_values {
         assert_eq!(ctx.pending_error, 1);
         assert_eq!(ctx.call_depth, 0);
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    /// The entry of a function of the test that answers its argument.
+    unsafe extern "C" fn same(
+        _ctx: *mut AzroThread,
+        _argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        // SAFETY: R13 hands one positional argument to an entry of one parameter.
+        unsafe { *argv }
+    }
+
+    /// The entry of a function of the test that answers 1.
+    unsafe extern "C" fn one(
+        _ctx: *mut AzroThread,
+        _argc: u64,
+        _argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        int_box(1)
+    }
+
+    /// The list `[[1], [2], [3]]` built through R23.
+    fn nested(ctx: &mut AzroThread) -> AzroValue {
+        let mut elements = [AzroValue {
+            meta: 0,
+            payload: 0,
+        }; 3];
+        for (index, slot) in elements.iter_mut().enumerate() {
+            let inner = [int_box(1), int_box(2), int_box(3)][index];
+            // SAFETY: `ctx` is live and owned here; `inner` is live for the call.
+            let status = unsafe {
+                azro_list_new(
+                    &mut *ctx,
+                    1,
+                    &inner as *const AzroValue,
+                    slot as *mut AzroValue,
+                )
+            };
+            assert_eq!(status, 0);
+        }
+        let mut list = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned here; `elements` is live for the call.
+        let status = unsafe {
+            azro_list_new(
+                &mut *ctx,
+                elements.len() as u64,
+                elements.as_ptr(),
+                &mut list,
+            )
+        };
+        assert_eq!(status, 0);
+        list
+    }
+
+    /// The kinds of the elements of `list`.
+    fn kinds(ctx: &mut AzroThread, list: &AzroValue) -> Vec<u8> {
+        let mut len = 0u64;
+        assert_eq!(unsafe { azro_list_len(ctx, list, &mut len) }, 0);
+        (0..len)
+            .map(|index| {
+                let mut element = AzroValue {
+                    meta: 0,
+                    payload: 0,
+                };
+                assert_eq!(
+                    unsafe { azro_list_get(ctx, list, index as i64, &mut element) },
+                    0
+                );
+                element.meta as u8
+            })
+            .collect()
+    }
+
+    /// F1 of VERIFY-69: a filter that keeps a list element stores the element
+    /// itself, so its root lives until the new list holds it; the read that
+    /// failed with the error 7 succeeds now.
+    #[test]
+    fn a_filter_that_keeps_its_list_elements_stores_them() {
+        let mut ctx = thread();
+        let list = nested(&mut ctx);
+        let callback = function_box(descriptor(one));
+        let (status, built) = map(&mut ctx, &list, &callback, 1);
+        assert_eq!(status, 0, "the pending error is {}", ctx.pending_error);
+        let built = built.expect("a list is built");
+        assert_eq!(kinds(&mut ctx, &built), vec![kind::LIST; 3]);
+        assert_eq!(ctx.pending_error, 0);
+    }
+
+    /// F1 of VERIFY-69 through `map`: an entry that answers its argument
+    /// stores the element itself.
+    #[test]
+    fn a_map_whose_entry_answers_its_argument_stores_the_elements() {
+        let mut ctx = thread();
+        let list = nested(&mut ctx);
+        let callback = function_box(descriptor(same));
+        let (status, built) = map(&mut ctx, &list, &callback, 0);
+        assert_eq!(status, 0, "the pending error is {}", ctx.pending_error);
+        let built = built.expect("a list is built");
+        assert_eq!(kinds(&mut ctx, &built), vec![kind::LIST; 3]);
+        assert_eq!(ctx.pending_error, 0);
+    }
+
+    /// F2 of VERIFY-69: the limit of the call-depth bracket comes before the
+    /// argument checks (ABI 6.3): a call at the limit fails with the code 5
+    /// even when its arguments are wrong, and `call_depth` is unchanged.
+    #[test]
+    fn the_limit_of_the_depth_comes_before_the_argument_checks() {
+        let mut ctx = thread();
+        ctx.call_depth = ctx.max_call_depth;
+        let callback = function_box(descriptor(double));
+        let argument = int_box(3);
+        let out_of_place = int_box(4);
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned here; the arguments are live for the call.
+        let status = unsafe {
+            crate::azro_dy_call(
+                &mut *ctx,
+                &callback,
+                2,
+                [argument, out_of_place].as_ptr(),
+                0,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        assert_eq!(status, 5);
+        assert_eq!(ctx.pending_error, 5);
+        assert_eq!(
+            ctx.call_depth, ctx.max_call_depth,
+            "the refused call does not count"
+        );
     }
 }
 
