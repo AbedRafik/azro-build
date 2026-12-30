@@ -1316,6 +1316,58 @@ pub unsafe extern "C" fn azro_err_type_check(
     })
 }
 
+/// R37: `azro_status_t azro_err_not_indexable(azro_thread_t* ctx, const azro_value_t* v, uint8_t store)`.
+///
+/// The refusal of a subscript on a value of a kind the language does not
+/// index (AZ-0099, TYPES-19). The lowering calls it on the branch of its
+/// dispatch on the kind byte where the box is neither `AZVK_DICT`,
+/// `AZVK_LIST`, `AZVK_STR_STATIC` nor `AZVK_STR`. It stores the code 8 with the detail
+/// `<type> does not support indexing`, or `<type> does not support item
+/// assignment` when `store` is nonzero, where `<type>` names the kind of the
+/// box through [`kind_name`], and returns the code: the two texts of the
+/// subscript of the retired interpreter (`do_index` and the item
+/// assignment). The all-zero box `AZVK_INVALID` and a null pointer are
+/// `AZ_ERR_INTERNAL`, as for R16. The service allocates nothing and never
+/// collects (M3); `v` is borrowed for the call.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `v` points to a box
+/// borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_not_indexable(
+    ctx: *mut AzroThread,
+    v: *const AzroValue,
+    store: u8,
+) -> i32 {
+    guarded(ctx, "azro_err_not_indexable", || {
+        // SAFETY: `v` points to a box borrowed for the call.
+        let Some(value) = (unsafe { v.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_not_indexable received no box")),
+            );
+        };
+        let kind = value.kind();
+        if kind == kind::INVALID {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_err_not_indexable received an invalid box of kind 0"
+                )),
+            );
+        }
+        let msg = if store == 0 {
+            format!("{} does not support indexing", kind_name(kind))
+        } else {
+            format!("{} does not support item assignment", kind_name(kind))
+        };
+        set_error(ctx, err::TYPE, RuntimeError::TypeError { msg }.to_string())
+    })
+}
+
 /// The list the box `list` names, for the services R24 to R27: a box of kind
 /// `AZVK_LIST` whose handle names a live list container. A box of another
 /// kind of a value is refused with the type error `expected list, got
@@ -3369,6 +3421,33 @@ mod tests {
     /// alone; a box of another kind records the code 8 with the accepted
     /// kinds in ascending order joined by `or`, and the kind of the box; the
     /// text of the index of a list is that of the recorded case
+    /// R37 (AZ-0099, TYPES-19): the two texts of the retired interpreter on
+    /// a value of a kind it does not index, the kind named; the invalid box
+    /// and a null pointer are an internal error.
+    #[test]
+    fn not_indexable_names_the_kind_for_a_read_and_for_a_store() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let int = boxed(kind::INT, 0, 1);
+        let float = boxed(kind::FLOAT, 0, 1.0f64.to_bits());
+        let invalid = boxed(kind::INVALID, 0, 0);
+        // SAFETY: `ctx` is live and owned by this test; the boxes are local.
+        unsafe {
+            assert_eq!(azro_err_not_indexable(ctx, &int, 0), err::TYPE);
+            assert_eq!(ctx.pending_error, 8);
+            assert_eq!(ctx.text, "type error: int does not support indexing");
+            assert_eq!(azro_err_not_indexable(ctx, &int, 1), err::TYPE);
+            assert_eq!(ctx.text, "type error: int does not support item assignment");
+            assert_eq!(azro_err_not_indexable(ctx, &float, 0), err::TYPE);
+            assert_eq!(ctx.text, "type error: float does not support indexing");
+            assert_eq!(azro_err_not_indexable(ctx, &invalid, 0), err::INTERNAL);
+            assert_eq!(
+                azro_err_not_indexable(ctx, std::ptr::null(), 1),
+                err::INTERNAL
+            );
+        }
+    }
+
     /// `list_index_type_error` (decision (186) of the Director).
     #[test]
     fn annotation_check_accepts_its_kinds_and_names_the_others() {
