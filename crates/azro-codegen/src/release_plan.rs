@@ -27,7 +27,26 @@
 //! | a last-use site ([`LastUseRelease`]) | `after` of the statement after which the release runs | before the instruction of that index, or before the terminator |
 //! | an assignment release ([`ImplicitRelease`]) | `at` of the assignment | before its first instruction |
 //! | the cleanup of a `Return` exit ([`Cleanup`]) | `after` of the `return`, or the end of the function | before the return, at the terminator of that block |
+//! | the ladder, the cleanup of the exit `ErrorBlock` ([`Cleanup`]) | the entry of the `err` block, whatever the position of the table | first in that block, before its `ret_err` |
 //! | the sets and clears of a drop flag ([`DropFlag`]) | `after` of the statement that sets or clears it | a store of the flag |
+//!
+//! The ladder of the block of error handling (AZ-0145, slice 2; F6 of the
+//! findings of TYPES-14): the analysis builds one table for every call that
+//! may fail, executed on each error edge with the state the owners had
+//! entering the call. The table names the position of the last call that may
+//! fail, a point of the ordinary path where nothing is released, so the plan
+//! places its releases at the entry of the `err` block alone, where every
+//! error edge arrives; it resolves no position of the table. An action is
+//! [`ReleaseMode::Always`] when every error edge releases its path
+//! unconditionally, and [`ReleaseMode::IfFlag`] otherwise, under the one drop
+//! flag of its path: a flag the ladder alone may read, which the plan sets
+//! and clears like every other, since the path holds a value where its flag
+//! is set and never where it is clear. The block is bare (`TYPED_IR.md`,
+//! V6): its entry is the entry of its `ret_err`, and the function returns
+//! right after the ladder, so an unconditional action clears no flag. A
+//! function whose `err` block no raising instruction or terminator reaches
+//! publishes a ladder the lowering would never emit: refused like a point in
+//! a block no edge reaches.
 //!
 //! A release clears every drop flag of its owner that the tables list at its
 //! position ([`ReleaseEntry::clears`]; TYPES-12, F6), and a clear whose
@@ -46,13 +65,20 @@
 //! The refusals of the plan are errors of the compiler, never a silent
 //! omission: a position that resolves to a point the IR does not hold, a
 //! place of the tables that is not an owner local of the function or that
-//! projects into one, and a cleanup of an exit the slice does not lower.
+//! projects into one, and a cleanup of an exit the lowering does not lower:
+//! a jump that leaves the scope of its source (`ScopeExit`) and the return
+//! of an error in an ordinary block (`ReturnError`). The exits by `return`
+//! and the ladder of the block of error handling are lowered (AZ-0145).
 
 use std::collections::{BTreeMap, HashSet};
 
 use azro_ir::{Function, Type, ValueId};
 use azro_ownership::{ExitKind, Position, ReleaseMode};
 use azro_verify_pipeline::{ExplicitFunction, IrPoint, StatementPoint};
+
+/// The label of the block of error handling of the Typed IR: the one a
+/// raising instruction has an error edge to (`TYPED_IR.md`, section 5; V6).
+const ERROR_BLOCK: &str = "err";
 
 /// The size in bytes of one element of a block of the first slice: `int` and
 /// `float` are 8 bytes (ABI 3.1: an `int` is an `i64`, a `float` an `f64`).
@@ -126,6 +152,12 @@ pub struct ReleasePlan {
     /// The cleanup of each exit by `return`: the block whose terminator
     /// returns and the releases that precede it.
     pub exits: Vec<ReleasesAt>,
+    /// The ladder of the block of error handling (AZ-0145, slice 2): the
+    /// cleanup of the exit `ErrorBlock`, at the entry of the `err` block,
+    /// executed by every error edge of a call that may fail with the state
+    /// entering the call. `None` when the analysis publishes none: a function
+    /// without a call that may fail, or that holds no owner there.
+    pub ladder: Option<ReleasesAt>,
     /// The drop flags set on entry to the function (AZ-0147): those of the
     /// owner parameters, which hold their block from the entry and that no
     /// statement of the body initializes. Their `DropFlag::id`, as every flag
@@ -137,8 +169,9 @@ pub struct ReleasePlan {
     /// The flags cleared at a point, after the releases of that point.
     pub clears: BTreeMap<IrPoint, Vec<usize>>,
     /// The number of releases the lowering emits: one call of R21 per entry
-    /// of a site, an assignment or an exit. The comparison the card asks for
-    /// reads it: the calls of R21 in the lowered text are as many.
+    /// of a site, an assignment, an exit or the ladder. The comparison the
+    /// card asks for reads it: the calls of R21 in the lowered text are as
+    /// many.
     pub release_count: usize,
 }
 
@@ -169,6 +202,16 @@ impl ReleasePlan {
         self.exits
             .iter()
             .find(|at| &at.point == point)
+            .map_or(&[], |at| at.entries.as_slice())
+    }
+
+    /// The releases of the ladder of the block of error handling, when
+    /// `point` is the entry of that block (AZ-0145, slice 2): empty at every
+    /// other point, and everywhere when the function has no ladder.
+    pub fn ladder_at(&self, point: &IrPoint) -> &[ReleaseEntry] {
+        self.ladder
+            .as_ref()
+            .filter(|at| &at.point == point)
             .map_or(&[], |at| at.entries.as_slice())
     }
 
@@ -212,7 +255,10 @@ pub enum PlanError {
     /// The analysis names a place that is not an owner local of the function,
     /// or a part of one.
     NotAnOwner { function: String, place: String },
-    /// The cleanup of an exit the slice does not lower.
+    /// The cleanup of an exit the lowering does not lower: a jump that
+    /// leaves a scope, or the return of an error in an ordinary block. The
+    /// exits by `return` and the ladder of the block of error handling are
+    /// lowered.
     ExitNotLowered {
         function: String,
         exit: &'static str,
@@ -326,7 +372,7 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
                         .any(|action| owner_of_place(&action.place) == Some(owner))
             })
         };
-    let entry =
+    let entry_of =
         |place: &str, mode: ReleaseMode, position: &Position| -> Result<ReleaseEntry, PlanError> {
             let owner = owner_of_place(place)
                 .and_then(|owner| {
@@ -358,7 +404,7 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
     let mut sites: BTreeMap<IrPoint, Vec<ReleaseEntry>> = BTreeMap::new();
     for site in &explicit.analysis.last_use_releases {
         let point = after_of(function, explicit, &site.position)?;
-        let entry = entry(&site.place, site.mode, &site.position)?;
+        let entry = entry_of(&site.place, site.mode, &site.position)?;
         push_unique(&mut sites, point, entry);
     }
     result.sites = into_releases(sites);
@@ -366,15 +412,17 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
     let mut assignments: BTreeMap<IrPoint, Vec<ReleaseEntry>> = BTreeMap::new();
     for release in &explicit.analysis.implicit_releases {
         let point = at_of(function, explicit, &release.position)?;
-        let entry = entry(&release.place, release.mode, &release.position)?;
+        let entry = entry_of(&release.place, release.mode, &release.position)?;
         push_unique(&mut assignments, point, entry);
     }
     result.assignments = into_releases(assignments);
-    // The cleanup of the exits by `return`.
+    // The cleanup of the exits by `return`, and the ladder of the block of
+    // error handling at the entry of that block (AZ-0145, slice 2).
     let mut exits: BTreeMap<IrPoint, Vec<ReleaseEntry>> = BTreeMap::new();
+    let mut ladder: Vec<ReleaseEntry> = Vec::new();
     for cleanup in &explicit.analysis.cleanup {
-        match cleanup.exit {
-            ExitKind::Return => {}
+        let point = match cleanup.exit {
+            ExitKind::Return => after_of(function, explicit, &cleanup.position)?,
             ExitKind::ScopeExit => {
                 return Err(PlanError::ExitNotLowered {
                     function: name.clone(),
@@ -382,10 +430,25 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
                 });
             }
             ExitKind::ErrorBlock => {
-                return Err(PlanError::ExitNotLowered {
-                    function: name.clone(),
-                    exit: "ErrorBlock (a release on the edge of a call that may fail)",
-                });
+                // The ladder runs where every error edge of a call arrives,
+                // the entry of the `err` block, not where its position
+                // points: the position is the one of the last call that may
+                // fail, a point of the ordinary path where nothing is
+                // released. The block is bare (V6), so its entry is the entry
+                // of its `ret_err`, and the lowering emits the ladder once
+                // there, before the return of the error.
+                let entry = IrPoint {
+                    block: ERROR_BLOCK.to_owned(),
+                    index: 0,
+                };
+                check(function, explicit, &cleanup.position, entry.clone())?;
+                for action in &cleanup.actions {
+                    let release = entry_of(&action.place, action.mode, &cleanup.position)?;
+                    if !ladder.contains(&release) {
+                        ladder.push(release);
+                    }
+                }
+                continue;
             }
             ExitKind::ReturnError => {
                 return Err(PlanError::ExitNotLowered {
@@ -393,14 +456,20 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
                     exit: "ReturnError",
                 });
             }
-        }
-        let point = after_of(function, explicit, &cleanup.position)?;
+        };
         for action in &cleanup.actions {
-            let entry = entry(&action.place, action.mode, &cleanup.position)?;
-            push_unique(&mut exits, point.clone(), entry);
+            let release = entry_of(&action.place, action.mode, &cleanup.position)?;
+            push_unique(&mut exits, point.clone(), release);
         }
     }
     result.exits = into_releases(exits);
+    result.ladder = (!ladder.is_empty()).then(|| ReleasesAt {
+        point: IrPoint {
+            block: ERROR_BLOCK.to_owned(),
+            index: 0,
+        },
+        entries: ladder,
+    });
     // The sets and the clears of the flags. A clear at a position where a
     // release of the owner of the flag is placed is the clear of that
     // release (`ReleaseEntry::clears`), which the lowering emits once.
@@ -426,7 +495,12 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
         .chain(&result.assignments)
         .chain(&result.exits)
         .map(|at| at.entries.len())
-        .sum();
+        .sum::<usize>()
+        + result
+            .ladder
+            .iter()
+            .map(|at| at.entries.len())
+            .sum::<usize>();
     Ok(result)
 }
 
@@ -492,8 +566,9 @@ fn at_of(
 }
 
 /// The labels of the blocks an edge from `entry` reaches, and the `err`
-/// block when a reachable block raises: the blocks the lowering lowers.
-fn reachable(function: &Function) -> HashSet<&str> {
+/// block when a reachable block raises: the blocks the lowering lowers
+/// (`lower.rs`, `reachable_blocks`), decided here with the same predicate.
+pub(crate) fn reachable(function: &Function) -> HashSet<&str> {
     let by_label: BTreeMap<&str, &azro_ir::Block> = function
         .blocks
         .iter()
@@ -501,7 +576,7 @@ fn reachable(function: &Function) -> HashSet<&str> {
         .collect();
     let mut seen = HashSet::new();
     let mut pending = vec!["entry"];
-    let mut raises = false;
+    let mut raising = false;
     while let Some(label) = pending.pop() {
         let Some(block) = by_label.get(label) else {
             continue;
@@ -509,6 +584,10 @@ fn reachable(function: &Function) -> HashSet<&str> {
         if !seen.insert(label) {
             continue;
         }
+        raising |= block
+            .instrs
+            .iter()
+            .any(|instruction| raises(&instruction.op));
         match &block.term {
             azro_ir::Terminator::Jump { target, .. } => pending.push(target.as_str()),
             azro_ir::Terminator::Br {
@@ -522,13 +601,51 @@ fn reachable(function: &Function) -> HashSet<&str> {
             azro_ir::Terminator::Ret { .. } | azro_ir::Terminator::RetErr => {}
             azro_ir::Terminator::Raise { .. }
             | azro_ir::Terminator::RaiseType { .. }
-            | azro_ir::Terminator::RaiseUndefined { .. } => raises = true,
+            | azro_ir::Terminator::RaiseUndefined { .. } => raising = true,
         }
     }
-    if raises && by_label.contains_key("err") {
-        seen.insert("err");
+    if raising && by_label.contains_key(ERROR_BLOCK) {
+        seen.insert(ERROR_BLOCK);
     }
     seen
+}
+
+/// Whether an instruction has an error edge to the `err` block: the rows of
+/// `TYPED_IR.md` 4.1 to 4.12 whose Raises column is not "no", as the
+/// lowering counts them (`lower.rs`, `raises`) and the verifier's V6. The
+/// ladder of a function lies in that block, so the plan must agree with the
+/// lowering on where it is lowered.
+fn raises(op: &azro_ir::Op) -> bool {
+    use azro_ir::{BinaryOp, Op};
+    matches!(
+        op,
+        Op::Unbox { .. }
+            | Op::LoadGlobal { .. }
+            | Op::LoadLocal { .. }
+            | Op::DynTruthy { .. }
+            | Op::Binary {
+                op: BinaryOp::IShl
+                    | BinaryOp::IShr
+                    | BinaryOp::ITrueDiv
+                    | BinaryOp::IFloorDiv
+                    | BinaryOp::IMod
+                    | BinaryOp::FDiv
+                    | BinaryOp::FFloorDiv
+                    | BinaryOp::FMod,
+                ..
+            }
+            | Op::Call { .. }
+            | Op::DynCall { .. }
+            | Op::Print { .. }
+            | Op::DynBinop { .. }
+            | Op::DynUnop { .. }
+            | Op::MemBlockAlloc { .. }
+            | Op::ListNew { .. }
+            | Op::ListLen { .. }
+            | Op::ListGet { .. }
+            | Op::ListSet { .. }
+            | Op::ListAppend { .. }
+    )
 }
 
 /// Whether the IR of `function` holds `point`: its block exists, an edge
