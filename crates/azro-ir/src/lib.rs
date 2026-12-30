@@ -151,6 +151,29 @@ named_codes! {
     }
 }
 
+impl OperatorCode {
+    /// Whether the code compares its two operands: `AZOP_EQ` to `AZOP_GE`,
+    /// `AZOP_IN`, `AZOP_NOTIN`, `AZOP_IS` and `AZOP_ISNOT`. A `dyn.binop`
+    /// with one of these codes gives a `bool` (the row of 4.11 as the slice
+    /// 4e of AZ-0099 amends it), where a code of arithmetic gives a box.
+    #[must_use]
+    pub const fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq
+                | Self::Ne
+                | Self::Lt
+                | Self::Le
+                | Self::Gt
+                | Self::Ge
+                | Self::In
+                | Self::NotIn
+                | Self::Is
+                | Self::IsNot
+        )
+    }
+}
+
 named_codes! {
     /// An error code, the `AZ_ERR_*` names of `RUNTIME_ABI.md`: the code `C`
     /// of a `raise` terminator.

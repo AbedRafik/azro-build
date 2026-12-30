@@ -3467,6 +3467,432 @@ mod scenarios {
         assert_eq!(dict.remove(&mut ctx), Status::Ok);
     }
 
+    /// R33 on the box `list` with the element box `element`: the status and
+    /// the byte it wrote (a sentinel when it failed).
+    fn list_has(
+        ctx: &mut AzroThread,
+        list: &crate::AzroValue,
+        element: &crate::AzroValue,
+    ) -> (i32, u8) {
+        let mut has = 5;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { crate::azro_list_has(ctx, list, element, &mut has) };
+        (status, has)
+    }
+
+    /// R34 on the boxes `a` and `b`: the status and the byte it wrote.
+    fn is_same(ctx: &mut AzroThread, a: &crate::AzroValue, b: &crate::AzroValue) -> (i32, u8) {
+        let mut same = 5;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { crate::azro_is_same(ctx, a, b, &mut same) };
+        (status, same)
+    }
+
+    /// R35 on the boxes `a` and `b`: the status and the byte it wrote.
+    fn value_eq(ctx: &mut AzroThread, a: &crate::AzroValue, b: &crate::AzroValue) -> (i32, u8) {
+        let mut equal = 5;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { crate::azro_value_eq(ctx, a, b, &mut equal) };
+        (status, equal)
+    }
+
+    /// R36 on the boxes `text` and `part`: the status and the byte it wrote.
+    fn str_contains(
+        ctx: &mut AzroThread,
+        text: &crate::AzroValue,
+        part: &crate::AzroValue,
+    ) -> (i32, u8) {
+        let mut found = 5;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { crate::azro_str_contains(ctx, text, part, &mut found) };
+        (status, found)
+    }
+
+    /// R33 answers the membership of an element under the equality of R35
+    /// (`1` finds `1.0`, a static string finds a built one, the null value
+    /// finds itself), an absent element or an empty list answers 0, and the
+    /// service registers no slot.
+    fn the_membership_service_answers() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(
+            &mut ctx,
+            &[int_box(1), int_box(2), static_box_of(b"a"), none_box()],
+        );
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(
+            list_has(&mut ctx, &list, &int_box(2)),
+            (err::OK, 1),
+            "{}",
+            ctx.text
+        );
+        assert_eq!(list_has(&mut ctx, &list, &int_box(3)), (err::OK, 0));
+        // The decision (161): `1` and `1.0` are one value to `==`.
+        assert_eq!(list_has(&mut ctx, &list, &float_box(1.0)), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &list, &bool_box(true)), (err::OK, 0));
+        assert_eq!(list_has(&mut ctx, &list, &none_box()), (err::OK, 1));
+        // A built string with the bytes of a static element of the list.
+        let (status, built) = concat_boxes(&mut ctx, &static_box_of(b""), &static_box_of(b"a"));
+        assert_eq!(status, err::OK);
+        assert_eq!(list_has(&mut ctx, &list, &built), (err::OK, 1));
+        // A list that holds a list: the inner list is found through its
+        // handle and through a twin of equal content (the equality of R35).
+        let (status, inner) = list_new(&mut ctx, &[int_box(7)]);
+        assert_eq!(status, err::OK);
+        let (status, twin) = list_new(&mut ctx, &[int_box(7)]);
+        assert_eq!(status, err::OK);
+        let (status, outer) = list_new(&mut ctx, &[inner]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(list_has(&mut ctx, &outer, &inner), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &outer, &twin), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &list, &inner), (err::OK, 0));
+        let (status, empty) = list_new(&mut ctx, &[]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_has(&mut ctx, &empty, &none_box()), (err::OK, 0));
+        assert_eq!(ctx.roots().live_slots(), 6, "the five lists and the string");
+        assert_eq!(ctx.pending_error, err::OK);
+        for handle in [
+            list.payload,
+            built.payload,
+            inner.payload,
+            twin.payload,
+            outer.payload,
+            empty.payload,
+        ] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// R34 names the same object through two boxes that carry one handle,
+    /// refuses two lists of equal content, and reads an immediate as itself:
+    /// `null is null`, `1 is 1`, and never `1` is `1.0` (two kinds). A list
+    /// is never the same as a scalar. Two built strings of equal bytes are
+    /// two objects, a built string and a static one two values.
+    fn the_identity_service_answers() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, a) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let (status, b) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(is_same(&mut ctx, &a, &a), (err::OK, 1));
+        assert_eq!(is_same(&mut ctx, &a, &b), (err::OK, 0));
+        assert_eq!(is_same(&mut ctx, &b, &a), (err::OK, 0));
+        assert_eq!(is_same(&mut ctx, &none_box(), &none_box()), (err::OK, 1));
+        assert_eq!(is_same(&mut ctx, &int_box(1), &int_box(1)), (err::OK, 1));
+        assert_eq!(is_same(&mut ctx, &int_box(1), &int_box(2)), (err::OK, 0));
+        assert_eq!(
+            is_same(&mut ctx, &int_box(1), &float_box(1.0)),
+            (err::OK, 0)
+        );
+        assert_eq!(is_same(&mut ctx, &a, &int_box(1)), (err::OK, 0));
+        assert_eq!(is_same(&mut ctx, &int_box(1), &a), (err::OK, 0));
+        assert_eq!(
+            is_same(&mut ctx, &static_box_of(b"a"), &static_box_of(b"a")),
+            (err::OK, 1)
+        );
+        let (status, first) = concat_boxes(&mut ctx, &static_box_of(b"a"), &static_box_of(b""));
+        assert_eq!(status, err::OK);
+        let (status, second) = concat_boxes(&mut ctx, &static_box_of(b"a"), &static_box_of(b""));
+        assert_eq!(status, err::OK);
+        assert_eq!(is_same(&mut ctx, &first, &first), (err::OK, 1));
+        assert_eq!(is_same(&mut ctx, &first, &second), (err::OK, 0));
+        assert_eq!(
+            is_same(&mut ctx, &first, &static_box_of(b"a")),
+            (err::OK, 0)
+        );
+        assert_eq!(
+            ctx.roots().live_slots(),
+            4,
+            "nothing the service registered"
+        );
+        assert_eq!(ctx.pending_error, err::OK);
+        for handle in [a.payload, b.payload, first.payload, second.payload] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// R35 compares two lists element by element, two dicts entry by entry,
+    /// a static and a built string by their bytes, and two numbers as the
+    /// table of the keys does; a list of another length, a dict of another
+    /// key and values of two kinds are not equal. A container nested in a
+    /// list is compared as a container. Nothing is registered.
+    fn the_equality_service_answers() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, a) = list_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let (status, b) = list_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK);
+        let (status, other) = list_new(&mut ctx, &[int_box(1), int_box(3)]);
+        assert_eq!(status, err::OK);
+        let (status, longer) = list_new(&mut ctx, &[int_box(1), int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK);
+        let (status, empty) = list_new(&mut ctx, &[]);
+        assert_eq!(status, err::OK);
+        assert_eq!(value_eq(&mut ctx, &a, &b), (err::OK, 1), "{}", ctx.text);
+        assert_eq!(value_eq(&mut ctx, &a, &a), (err::OK, 1));
+        assert_eq!(value_eq(&mut ctx, &a, &other), (err::OK, 0));
+        assert_eq!(value_eq(&mut ctx, &a, &longer), (err::OK, 0));
+        assert_eq!(value_eq(&mut ctx, &empty, &empty), (err::OK, 1));
+        assert_eq!(value_eq(&mut ctx, &a, &empty), (err::OK, 0));
+        // `1` is `1.0` to `==`, and `true` is no `1`.
+        assert_eq!(
+            value_eq(&mut ctx, &int_box(1), &float_box(1.0)),
+            (err::OK, 1)
+        );
+        assert_eq!(
+            value_eq(&mut ctx, &int_box(1), &bool_box(true)),
+            (err::OK, 0)
+        );
+        assert_eq!(value_eq(&mut ctx, &none_box(), &none_box()), (err::OK, 1));
+        // A list that holds a list and a dict: compared as containers.
+        let (status, dict) = dict_new(&mut ctx, &[static_box_of(b"k")], &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let (status, twin) = dict_new(&mut ctx, &[static_box_of(b"k")], &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(value_eq(&mut ctx, &dict, &twin), (err::OK, 1));
+        let (_status, nested_a) = list_new(&mut ctx, &[a, dict]);
+        let (status, nested_b) = list_new(&mut ctx, &[b, twin]);
+        assert_eq!(status, err::OK);
+        assert_eq!(value_eq(&mut ctx, &nested_a, &nested_b), (err::OK, 1));
+        let (status, changed) = dict_new(&mut ctx, &[static_box_of(b"k")], &[int_box(2)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(value_eq(&mut ctx, &dict, &changed), (err::OK, 0));
+        let (status, other_key) = dict_new(&mut ctx, &[static_box_of(b"j")], &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(value_eq(&mut ctx, &dict, &other_key), (err::OK, 0));
+        // A static and a built string of equal bytes.
+        let (status, built) = concat_boxes(&mut ctx, &static_box_of(b"a"), &static_box_of(b""));
+        assert_eq!(status, err::OK);
+        assert_eq!(
+            value_eq(&mut ctx, &built, &static_box_of(b"a")),
+            (err::OK, 1)
+        );
+        assert_eq!(
+            value_eq(&mut ctx, &built, &static_box_of(b"b")),
+            (err::OK, 0)
+        );
+        assert_eq!(value_eq(&mut ctx, &dict, &a), (err::OK, 0));
+        assert_eq!(ctx.pending_error, err::OK);
+        let slots = ctx.roots().live_slots();
+        for handle in [
+            a.payload,
+            b.payload,
+            other.payload,
+            longer.payload,
+            empty.payload,
+            dict.payload,
+            twin.payload,
+            nested_a.payload,
+            nested_b.payload,
+            changed.payload,
+            other_key.payload,
+            built.payload,
+        ] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(slots, 12, "nothing the service registered");
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// The refusals of R33 to R36: a box of another kind is the error 8, the
+    /// all-zero box, a null pointer and a handle that names no live slot are
+    /// the error 7, and nothing is registered by a refusal.
+    fn the_comparison_services_refuse() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let slots = ctx.roots().live_slots();
+        let mut out: u8 = 0;
+        assert_eq!(list_has(&mut ctx, &int_box(1), &int_box(1)), (err::TYPE, 5));
+        assert_eq!(ctx.text, "type error: expected list, got int");
+        assert_eq!(
+            list_has(&mut ctx, &zero_box(), &int_box(1)),
+            (err::INTERNAL, 5)
+        );
+        assert_eq!(list_has(&mut ctx, &list, &zero_box()), (err::INTERNAL, 5));
+        assert_eq!(
+            // SAFETY: a null `out` is the refusal under test.
+            unsafe { crate::azro_list_has(&mut *ctx, &list, &int_box(1), std::ptr::null_mut()) },
+            err::INTERNAL
+        );
+        assert_eq!(
+            // SAFETY: a null element is the refusal under test; `out` is its own byte.
+            unsafe { crate::azro_list_has(&mut *ctx, &list, std::ptr::null(), &mut out) },
+            err::INTERNAL
+        );
+        assert_eq!(
+            is_same(&mut ctx, &zero_box(), &int_box(1)),
+            (err::INTERNAL, 5)
+        );
+        assert_eq!(
+            is_same(&mut ctx, &int_box(1), &zero_box()),
+            (err::INTERNAL, 5)
+        );
+        assert_eq!(
+            // SAFETY: a null `out` is the refusal under test.
+            unsafe {
+                crate::azro_is_same(&mut *ctx, &int_box(1), &int_box(1), std::ptr::null_mut())
+            },
+            err::INTERNAL
+        );
+        assert_eq!(
+            // SAFETY: a null box is the refusal under test; `out` is its own byte.
+            unsafe { crate::azro_is_same(&mut *ctx, std::ptr::null(), &int_box(1), &mut out) },
+            err::INTERNAL
+        );
+        assert_eq!(
+            value_eq(&mut ctx, &zero_box(), &int_box(1)),
+            (err::INTERNAL, 5)
+        );
+        assert_eq!(
+            value_eq(&mut ctx, &int_box(1), &zero_box()),
+            (err::INTERNAL, 5)
+        );
+        assert_eq!(
+            // SAFETY: a null `out` is the refusal under test.
+            unsafe {
+                crate::azro_value_eq(&mut *ctx, &int_box(1), &int_box(1), std::ptr::null_mut())
+            },
+            err::INTERNAL
+        );
+        assert_eq!(
+            str_contains(&mut ctx, &int_box(1), &static_box_of(b"a")),
+            (err::TYPE, 5)
+        );
+        assert_eq!(ctx.text, "type error: expected str, got int");
+        assert_eq!(
+            str_contains(&mut ctx, &static_box_of(b"a"), &int_box(1)),
+            (err::TYPE, 5)
+        );
+        assert_eq!(
+            str_contains(&mut ctx, &zero_box(), &static_box_of(b"a")),
+            (err::INTERNAL, 5)
+        );
+        assert_eq!(
+            // SAFETY: a null `out` is the refusal under test.
+            unsafe {
+                crate::azro_str_contains(
+                    &mut *ctx,
+                    &static_box_of(b"a"),
+                    &static_box_of(b"a"),
+                    std::ptr::null_mut(),
+                )
+            },
+            err::INTERNAL
+        );
+        // A box of a reserved kind: an internal error on every service.
+        let reserved = crate::AzroValue {
+            meta: 200,
+            payload: 0,
+        };
+        assert_eq!(
+            is_same(&mut ctx, &reserved, &int_box(1)),
+            (err::INTERNAL, 5)
+        );
+        assert_eq!(
+            value_eq(&mut ctx, &reserved, &int_box(1)),
+            (err::INTERNAL, 5)
+        );
+        // A handle released: the box names no live slot.
+        let released = list;
+        assert_eq!(release(&mut ctx, released.payload), err::OK);
+        assert_eq!(
+            list_has(&mut ctx, &released, &int_box(1)),
+            (err::INTERNAL, 5)
+        );
+        assert_eq!(is_same(&mut ctx, &released, &released), (err::INTERNAL, 5));
+        assert_eq!(
+            value_eq(&mut ctx, &released, &int_box(1)),
+            (err::INTERNAL, 5)
+        );
+        assert_eq!(ctx.roots().live_slots(), 0, "a refusal registers nothing");
+        let _ = slots;
+    }
+
+    /// R36 finds a part in a text, static or built, and an empty part in
+    /// every text; a text holds no part longer than itself. Two managed
+    /// operands are read through their two handles at once.
+    fn the_string_membership_service_answers() {
+        let mut ctx = bound(HEAP_BYTES);
+        let cat = static_box_of(b"cat");
+        assert_eq!(
+            str_contains(&mut ctx, &cat, &static_box_of(b"a")),
+            (err::OK, 1)
+        );
+        assert_eq!(
+            str_contains(&mut ctx, &cat, &static_box_of(b"cat")),
+            (err::OK, 1)
+        );
+        assert_eq!(
+            str_contains(&mut ctx, &cat, &static_box_of(b"t")),
+            (err::OK, 1)
+        );
+        assert_eq!(
+            str_contains(&mut ctx, &cat, &static_box_of(b"dog")),
+            (err::OK, 0)
+        );
+        assert_eq!(
+            str_contains(&mut ctx, &cat, &static_box_of(b"cats")),
+            (err::OK, 0)
+        );
+        assert_eq!(
+            str_contains(&mut ctx, &cat, &static_box_of(b"")),
+            (err::OK, 1)
+        );
+        assert_eq!(
+            str_contains(&mut ctx, &static_box_of(b""), &static_box_of(b"a")),
+            (err::OK, 0)
+        );
+        // A built text and a static part, a static text and a built part,
+        // then two built operands.
+        let (status, built) = concat_boxes(&mut ctx, &static_box_of(b"c"), &static_box_of(b"at"));
+        assert_eq!(status, err::OK);
+        assert_eq!(
+            str_contains(&mut ctx, &built, &static_box_of(b"at")),
+            (err::OK, 1)
+        );
+        assert_eq!(str_contains(&mut ctx, &cat, &built), (err::OK, 1));
+        assert_eq!(str_contains(&mut ctx, &built, &built), (err::OK, 1));
+        assert_eq!(ctx.roots().live_slots(), 1, "the built string alone");
+        assert_eq!(ctx.pending_error, err::OK);
+        assert_eq!(release(&mut ctx, built.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// A list that contains itself is equal to itself (the identity ends the
+    /// walk) and to no other list of equal content; two distinct lists that
+    /// each contain themselves are compared until the depth limit of the heap
+    /// ends the walk with the error 9 and its text.
+    fn a_self_containing_list_is_equal_to_itself_alone() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, xs) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(list_append(&mut ctx, &xs, &xs), err::OK);
+        let (status, plain) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let (status, ys) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_append(&mut ctx, &ys, &ys), err::OK);
+        assert_eq!(value_eq(&mut ctx, &xs, &xs), (err::OK, 1));
+        assert_eq!(is_same(&mut ctx, &xs, &xs), (err::OK, 1));
+        assert_eq!(value_eq(&mut ctx, &xs, &ys), (err::VALUE, 5));
+        assert_eq!(ctx.text, "value error: comparison nested deeper than 512");
+        assert_eq!(value_eq(&mut ctx, &ys, &xs), (err::VALUE, 5));
+        // The service still answers after its refusal.
+        assert_eq!(value_eq(&mut ctx, &xs, &plain), (err::OK, 0));
+        assert_eq!(is_same(&mut ctx, &xs, &ys), (err::OK, 0));
+        assert_eq!(
+            ctx.pending_error,
+            err::VALUE,
+            "the last refusal stays recorded"
+        );
+        for handle in [xs.payload, plain.payload, ys.payload] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
     macro_rules! under_the_hook {
         ($($scenario:ident => $test:ident),* $(,)?) => {$(
             #[test]
@@ -3510,6 +3936,12 @@ mod scenarios {
         the_keys_one_one_float_and_true_follow_the_decision_161 => the_keys_one_one_float_and_true_under_the_hook,
         the_dict_service_writes_and_raises_its_errors => the_dict_service_writes_and_raises_its_errors_under_the_hook,
         the_print_service_formats_a_dict_like_the_interpreter => the_print_service_formats_a_dict_under_the_hook,
+        the_membership_service_answers => the_membership_service_answers_the_equality_of_the_language_under_the_hook,
+        the_identity_service_answers => the_identity_service_names_one_object_through_two_handles_under_the_hook,
+        the_equality_service_answers => the_equality_service_compares_lists_dicts_strings_and_numbers_under_the_hook,
+        the_comparison_services_refuse => the_comparison_services_refuse_by_kind_and_for_a_dead_handle_under_the_hook,
+        the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_under_the_hook,
+        a_self_containing_list_is_equal_to_itself_alone => a_self_containing_list_is_equal_to_itself_alone_under_the_hook,
     }
     without_the_hook! {
         element_kept_by_a_storage_survives => storage_keeps_its_element,
@@ -3541,6 +3973,12 @@ mod scenarios {
         the_dict_service_writes_and_raises_its_errors => the_dict_service_writes_and_raises_its_errors_without_the_hook,
         the_dict_service_raises_the_error_13_at_the_limit => the_dict_service_raises_the_error_13_without_the_hook,
         the_print_service_formats_a_dict_like_the_interpreter => the_print_service_formats_a_dict_without_the_hook,
+        the_membership_service_answers => the_membership_service_answers_the_equality_of_the_language_without_the_hook,
+        the_identity_service_answers => the_identity_service_names_one_object_through_two_handles_without_the_hook,
+        the_equality_service_answers => the_equality_service_compares_lists_dicts_strings_and_numbers_without_the_hook,
+        the_comparison_services_refuse => the_comparison_services_refuse_by_kind_and_for_a_dead_handle_without_the_hook,
+        the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_without_the_hook,
+        a_self_containing_list_is_equal_to_itself_alone => a_self_containing_list_is_equal_to_itself_alone_without_the_hook,
     }
 }
 
