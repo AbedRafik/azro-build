@@ -37,9 +37,12 @@ use mmtk::{AllocationSemantics, Mutator, memory_manager};
 use super::HeapError;
 use super::StringOperand;
 use super::binding::{AzroSlot, AzroVM};
-use super::object::{self, HEADER_BYTES, LIST_SLOT_OFFSET};
+use super::object::{self, DICT_SLOT_OFFSET, HEADER_BYTES, LIST_SLOT_OFFSET};
 use super::state;
-use super::{COLLECTION_LIMIT, Element, ManagedList, ManagedString, NO_HANDLE, STRING_CHAR_LIMIT};
+use super::{
+    COLLECTION_LIMIT, Element, ManagedDict, ManagedList, ManagedString, NO_HANDLE,
+    STRING_CHAR_LIMIT,
+};
 use crate::explicit::rooted::{ManagedRef, RootHandle, RootStructure, Rooted};
 use crate::explicit::status::Status;
 use crate::{AzroThread, AzroValue, kind};
@@ -553,6 +556,7 @@ pub fn list_append(
     // the header word is not a slot.
     store_count(
         address_of(container).map_err(|error| fail(ctx, error))?,
+        kind::LIST,
         count + 1,
     );
     Ok(replaced)
@@ -677,6 +681,734 @@ pub fn with_string_reference<R>(
     read
 }
 
+/// Creates a dict holding no entry, with a storage object of `capacity`
+/// entries, and roots its container in a new handle slot of `ctx`: the dict
+/// is reachable from the call on. The container's count is zero and its slot
+/// names the storage; the storage is zero over its whole extent, so every
+/// reference word reads zero and every `used` byte reads empty until a store
+/// (A3 of the plan). The capacity is a power of two: the start of a probe is
+/// the low bits of the hash of a key (D-C4); another capacity is an internal
+/// error.
+///
+/// The birth rule is kept twice (D-C11), as for a list: the container is
+/// rooted before the storage is allocated, since that allocation may run a
+/// pause, and the storage is rooted in a temporary handle until the slot of
+/// the container names it through the barrier. A capacity over
+/// [`COLLECTION_LIMIT`] is the error 13, tested before anything is allocated.
+/// An exhausted heap is [`HeapError::OutOfMemory`]; when the storage cannot
+/// be allocated, the handle of the container is released first, so the
+/// creation roots nothing (A4).
+pub fn new_dict(ctx: &mut AzroThread, capacity: usize) -> Result<Rooted<ManagedDict>, HeapError> {
+    if capacity > COLLECTION_LIMIT {
+        return Err(fail(
+            ctx,
+            HeapError::SizeLimit {
+                limit: COLLECTION_LIMIT,
+            },
+        ));
+    }
+    if !capacity.is_power_of_two() {
+        return Err(fail(
+            ctx,
+            HeapError::Runtime("a dict storage needs a power of two entries".to_owned()),
+        ));
+    }
+    let container = alloc_object(ctx, kind::DICT, 0, object::DICT_BYTES, |address| {
+        // SAFETY: the allocation covers the header word and the slot.
+        unsafe { (address + DICT_SLOT_OFFSET).store(0u64) };
+    })?;
+    let container = root_new_object::<ManagedDict>(ctx, container);
+    let storage = match alloc_dict_storage(ctx, capacity) {
+        Ok(address) => address,
+        Err(error) => {
+            // A4: nothing stays rooted for a dict that was not created. The
+            // error of the allocation stays the error of the thread state.
+            let _ = container.remove(ctx);
+            return Err(fail(ctx, error));
+        }
+    };
+    let rooted_storage = root_new_object::<ManagedDict>(ctx, storage);
+    let storage = ManagedRef::from_bits(storage.as_usize() as u64);
+    let named = container
+        .load(ctx)
+        .map_err(unknown_handle)
+        .and_then(|container| store_storage(ctx, container, storage));
+    // The slot of the container names the storage from here on: the
+    // temporary handle ends, and no pause can have fallen in between.
+    let _ = rooted_storage.remove(ctx);
+    // C4 of the review VERIFY-32: on the path where the slot was not stored,
+    // the handle of the container ends before the error return, so a creation
+    // that fails roots nothing (A4), whatever the failure.
+    if let Err(error) = named {
+        let _ = container.remove(ctx);
+        return Err(fail(ctx, error));
+    }
+    Ok(container)
+}
+
+/// The dict the handle `handle` names, the `payload` of a box of kind
+/// `AZVK_DICT` (R29 to R32): a view on the slot of the caller, which keeps
+/// owning it. The handle must name a live slot holding a dict container; a
+/// handle that names no live slot, or the slot of an object of another kind,
+/// is an internal error of the runtime. Allocates nothing, never collects
+/// (M3).
+pub fn dict_of_handle(ctx: &mut AzroThread, handle: u64) -> Result<Rooted<ManagedDict>, HeapError> {
+    let dict = Rooted::<ManagedDict>::from_handle(RootHandle::from_bits(handle));
+    dict_container(ctx, &dict).map_err(|error| fail(ctx, error))?;
+    Ok(dict)
+}
+
+/// The number of entries of the dict `dict`: the count in the header word of
+/// its container, read through its handle. Allocates nothing, never collects
+/// (M3). A handle that names no live slot, or the slot of an object of
+/// another kind, is an internal error of the runtime.
+pub fn dict_len(ctx: &mut AzroThread, dict: &Rooted<ManagedDict>) -> Result<usize, HeapError> {
+    let container = dict_container(ctx, dict).map_err(|error| fail(ctx, error))?;
+    count_of(container).map_err(|error| fail(ctx, error))
+}
+
+/// The hash of the key `key` (A11 of the plan, the decision (161)): one table
+/// serves the hash and the equality of keys, so two keys `==` holds equal in
+/// the language get the same hash. An `int` and a `float` compare as the
+/// compiled `==` compares them, both converted to a `double` (`1` and `1.0`
+/// are one key); a `bool` and the null value are their own keys (`true == 1`
+/// is a type error, so `true` is no `1`); a string hashes over its bytes,
+/// static or managed alike. The hash is avalanched so that the low bits,
+/// which index a storage of a power of two entries, are spread. A key of any
+/// other kind is [`HeapError::Unhashable`] (D-C8). Allocates nothing, never
+/// collects (M3).
+pub fn hash_of_key(ctx: &AzroThread, key: &Element) -> Result<u64, HeapError> {
+    match key.meta as u8 {
+        kind::INT => Ok(mix64((key.payload as i64 as f64).to_bits())),
+        kind::FLOAT => Ok(mix64(
+            canonical_float(f64::from_bits(key.payload)).to_bits(),
+        )),
+        kind::BOOL => Ok(mix64(HASH_OF_BOOL ^ key.payload)),
+        kind::NONE => Ok(mix64(HASH_OF_NONE)),
+        kind::STR_STATIC | kind::STR => Ok(mix64(fnv1a(key_bytes(
+            ctx,
+            key.meta,
+            key.payload,
+            key.reference,
+        )?))),
+        other => Err(HeapError::Unhashable {
+            ty: crate::kind_name(other).to_owned(),
+        }),
+    }
+}
+
+/// The text of the key `key` as the language prints it: the bytes of a
+/// string, the print form of any other key. The error 18 carries it.
+pub fn key_text(ctx: &AzroThread, key: &Element) -> String {
+    match key.meta as u8 {
+        kind::STR_STATIC | kind::STR => {
+            match key_bytes(ctx, key.meta, key.payload, key.reference) {
+                Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                Err(error) => error.text(),
+            }
+        }
+        _ => {
+            let box_ = crate::AzroValue {
+                meta: key.meta,
+                payload: key.payload,
+            };
+            crate::format_box(&box_).map_or_else(
+                |detail| detail,
+                |text| String::from_utf8_lossy(&text).into_owned(),
+            )
+        }
+    }
+}
+
+/// Whether an entry of the dict `dict` has the key `key` (R32, the `in` of
+/// the language on a dict): the probe of [`dict_get`] without its error. A
+/// key of an unhashable kind is [`HeapError::Unhashable`]. Allocates nothing,
+/// never collects (M3).
+pub fn dict_has(
+    ctx: &mut AzroThread,
+    dict: &Rooted<ManagedDict>,
+    key: Element,
+) -> Result<bool, HeapError> {
+    lookup(ctx, dict, &key).map(|found| found.is_some())
+}
+
+/// Reads the value of the entry of the dict `dict` whose key equals `key`
+/// (R30): its two words, and the reference of its object when its kind
+/// carries a handle. The key is hashed by [`hash_of_key`] and compared by the
+/// same table; an absent key is [`HeapError::Key`] (the error 18), with the
+/// key as the language prints it. Allocates nothing on the managed heap and
+/// never collects (M3): a reference the value carries is valid until the
+/// next collection-capable call.
+pub fn dict_get(
+    ctx: &mut AzroThread,
+    dict: &Rooted<ManagedDict>,
+    key: Element,
+) -> Result<Element, HeapError> {
+    let Some(slot) = lookup(ctx, dict, &key)? else {
+        return Err(HeapError::Key {
+            key: key_text(ctx, &key),
+        });
+    };
+    let container = dict_container(ctx, dict)?;
+    let (storage, capacity) = dict_storage_of(container)?;
+    let address = address_of(storage)?;
+    let value = value_at(address, capacity, slot);
+    Ok(value)
+}
+
+/// The entry of rank `rank` of the dict `dict`, in the order of the slots of
+/// its storage: its key and its value. The ranks run from zero to the count
+/// minus one; they identify the same entries for as long as the dict takes no
+/// key, since a growth rehashes the entries into other slots (what the print
+/// of R3 needs: it collects nothing, M3). Any other rank is an internal
+/// error of the runtime.
+pub fn dict_at(
+    ctx: &mut AzroThread,
+    dict: &Rooted<ManagedDict>,
+    rank: usize,
+) -> Result<(Element, Element), HeapError> {
+    let container = dict_container(ctx, dict)?;
+    let (storage, capacity) = dict_storage_of(container)?;
+    let address = address_of(storage)?;
+    let mut seen = 0;
+    for index in 0..capacity {
+        if !used_at(address, capacity, index) {
+            continue;
+        }
+        if seen == rank {
+            let offsets = object::dict_entry_offsets(capacity, index);
+            // SAFETY: the entry `index` is within a live dict storage of
+            // `capacity` entries; its reference words are loaded atomically,
+            // as their stores are.
+            let (key, value) = unsafe {
+                (
+                    Element {
+                        meta: (address + offsets[0]).load::<u64>(),
+                        payload: (address + offsets[1]).load::<u64>(),
+                        reference: ManagedRef::from_bits(
+                            atomic_word(address + offsets[2]).load(Ordering::Relaxed),
+                        ),
+                    },
+                    value_at(address, capacity, index),
+                )
+            };
+            return Ok((key, value));
+        }
+        seen += 1;
+    }
+    Err(HeapError::Runtime(format!(
+        "the rank {rank} names no entry of the dict"
+    )))
+}
+
+/// Stores `value` in the dict `dict` under the key `key` (R31): the value of
+/// an equal key present is replaced in its slot; otherwise the pair is
+/// inserted at the first free slot of the probe sequence of its hash, and the
+/// count of the container grows by one. Before an insertion, when the live
+/// entries reach seven eighths of the capacity, the dict grows: a storage of
+/// twice the capacity (a power of two) is allocated, which is the only
+/// collection-capable call of the growth; every pair is hashed again from its
+/// cached hash into the new storage, each reference word through the barrier
+/// before its store (D-C7); the new storage is stored into the slot of the
+/// container through the barrier; the old storage is then named by nothing,
+/// and a later pause reclaims it. The container, the old storage and the
+/// references the new pair carries are read again after the allocation, since
+/// the pause it may run moves any of them (M2): the pair's references are
+/// rooted across that pause. The key is hashed by [`hash_of_key`]; a key of
+/// an unhashable kind is [`HeapError::Unhashable`], tested before anything is
+/// allocated.
+///
+/// The result is the storage object a growth replaced, `None` when the dict
+/// did not grow (A6 reads it before the next collection-capable call, M2). A
+/// count that would pass [`COLLECTION_LIMIT`] is the error 13, tested before
+/// anything is allocated. An exhausted heap is [`HeapError::OutOfMemory`],
+/// with the dict unchanged: its old storage still named by the container.
+pub fn dict_set(
+    ctx: &mut AzroThread,
+    dict: &Rooted<ManagedDict>,
+    mut key: Element,
+    mut value: Element,
+) -> Result<Option<ManagedRef>, HeapError> {
+    let hash = hash_of_key(ctx, &key)?;
+    let mut container = dict_container(ctx, dict)?;
+    let (mut storage, mut capacity) = dict_storage_of(container)?;
+    let count = count_of(container)?;
+    let address = address_of(storage)?;
+    let (slot, found) = probe(ctx, address, capacity, hash, Some(&key))?;
+    if found {
+        return store_value(ctx, address, capacity, slot, &value).map(|()| None);
+    }
+    // A new key. The limit of the language, before anything is allocated.
+    if count == COLLECTION_LIMIT {
+        return Err(HeapError::SizeLimit {
+            limit: COLLECTION_LIMIT,
+        });
+    }
+    let mut replaced = None;
+    // The growth comes first when the live entries reach seven eighths of the
+    // capacity, so a probe always meets a free slot.
+    if count >= full_at(capacity) {
+        let grown = capacity
+            .saturating_mul(2)
+            .max(count + 1)
+            .next_power_of_two();
+        // A reference the pair carries does not survive the pause the
+        // allocation may run (M2): each is rooted for the growth and read
+        // again through its slot afterwards.
+        let kept_key = root_reference(ctx, &key);
+        let kept_value = root_reference(ctx, &value);
+        let new_address = match alloc_dict_storage(ctx, grown) {
+            Ok(address) => address,
+            Err(error) => {
+                unroot(ctx, kept_key);
+                unroot(ctx, kept_value);
+                return Err(error);
+            }
+        };
+        let rooted = root_new_object::<ManagedDict>(ctx, new_address);
+        // The allocation may have run a pause that moved the container and
+        // the old storage: both are read again, through the handle and the
+        // slot (M1, M2). No pause can fall from here to the releases below.
+        container = dict_container(ctx, dict)?;
+        let (old, old_capacity) = dict_storage_of(container)?;
+        let rehashed = rehash(ctx, old, old_capacity, new_address, grown).and_then(|()| {
+            store_storage(
+                ctx,
+                container,
+                ManagedRef::from_bits(new_address.as_usize() as u64),
+            )
+        });
+        // C4 of the review VERIFY-32: every temporary root ends before the
+        // error return below. The references of the pair are read again
+        // through their roots: no pause can fall between the rooting of the
+        // new storage and the end of the growth (M2), so they are the ones
+        // the pause left in the slots.
+        let key_reference = reread(ctx, kept_key.as_ref(), key.reference);
+        let value_reference = reread(ctx, kept_value.as_ref(), value.reference);
+        unroot(ctx, kept_key);
+        unroot(ctx, kept_value);
+        let _ = rooted.remove(ctx);
+        rehashed?;
+        key.reference = key_reference?;
+        value.reference = value_reference?;
+        replaced = Some(old);
+        storage = ManagedRef::from_bits(new_address.as_usize() as u64);
+        capacity = grown;
+    }
+    // The key is absent: the probe ends at the first free slot of its
+    // sequence, where the pair goes.
+    let address = address_of(storage)?;
+    let (slot, _) = probe(ctx, address, capacity, hash, Some(&key))?;
+    store_pair(ctx, address, capacity, slot, &key, &value, hash)?;
+    // The pair is in place; the count follows it, as a plain word store: the
+    // header word is not a slot.
+    store_count(address_of(container)?, kind::DICT, count + 1);
+    Ok(replaced)
+}
+
+/// Reads the dict container `reference` names, for the print of a dict (R3):
+/// `read` runs with a view on a temporary root of the container, which ends
+/// before the return. R3 collects nothing, so the reference stays valid for
+/// the call (M2).
+pub fn with_dict_reference<R>(
+    ctx: &mut AzroThread,
+    reference: ManagedRef,
+    read: impl FnOnce(&mut AzroThread, &Rooted<ManagedDict>) -> R,
+) -> Result<R, HeapError> {
+    let dict = Rooted::<ManagedDict>::register(ctx, reference);
+    let read = read(ctx, &dict);
+    let _ = dict.remove(ctx);
+    Ok(read)
+}
+
+/// The slot of the entry of the dict `dict` whose key equals `key`, `None`
+/// when the key is absent: the probe of the reads and of the store. The key
+/// is hashed here, so an unhashable key is refused before the dict is read.
+/// Allocates nothing, never collects (M3).
+fn lookup(
+    ctx: &mut AzroThread,
+    dict: &Rooted<ManagedDict>,
+    key: &Element,
+) -> Result<Option<usize>, HeapError> {
+    let hash = hash_of_key(ctx, key)?;
+    let container = dict_container(ctx, dict)?;
+    let (storage, capacity) = dict_storage_of(container)?;
+    let address = address_of(storage)?;
+    let (slot, found) = probe(ctx, address, capacity, hash, Some(key))?;
+    Ok(found.then_some(slot))
+}
+
+/// The reference of the dict container the handle of `dict` names, through
+/// its slot (M1). The kind is read from the object, not from the wrapper.
+fn dict_container(
+    ctx: &mut AzroThread,
+    dict: &Rooted<ManagedDict>,
+) -> Result<ManagedRef, HeapError> {
+    let reference = dict.load(ctx).map_err(unknown_handle)?;
+    let address = address_of(reference)?;
+    if object::header_kind(header_at(address)) != kind::DICT {
+        return Err(HeapError::Runtime(
+            "a handle to a dict names another kind".to_owned(),
+        ));
+    }
+    Ok(reference)
+}
+
+/// The storage object the slot of the dict container `container` names, and
+/// its capacity. The reference is valid until the next collection-capable
+/// call (M2).
+fn dict_storage_of(container: ManagedRef) -> Result<(ManagedRef, usize), HeapError> {
+    let storage = load_slot(container)?
+        .ok_or_else(|| HeapError::Runtime("a dict container names no storage object".to_owned()))?;
+    let word = header_at(address_of(storage)?);
+    if object::header_kind(word) != kind::DICT_STORAGE {
+        return Err(HeapError::Runtime(
+            "a dict container names an object of another kind".to_owned(),
+        ));
+    }
+    Ok((storage, object::header_data(word) as usize))
+}
+
+/// The number of live entries of a dict storage of `capacity` entries at
+/// which the next insertion grows it: seven eighths of the capacity, rounded
+/// down (the plan, section 3). A power of two of at least 8 gives 7, 14, 28,
+/// and a probe of a table at that load always meets a free slot.
+fn full_at(capacity: usize) -> usize {
+    capacity / 8 * 7
+}
+
+/// Allocates the storage object of a dict of `capacity` entries: the complete
+/// zero fill of its payload runs inside `init`, before `post_alloc` (A3), so
+/// no pause and no scan can meet a word of it that holds anything but zero:
+/// the unused reference words and the `used` bytes included.
+fn alloc_dict_storage(ctx: &mut AzroThread, capacity: usize) -> Result<Address, HeapError> {
+    let size = object::dict_storage_bytes(capacity);
+    alloc_object(ctx, kind::DICT_STORAGE, capacity as u64, size, |address| {
+        // SAFETY: the allocation covers `size` bytes: the header word, which
+        // is written already, then the arrays and the bytes, which are zeroed
+        // here over their whole extent, the padding included.
+        unsafe {
+            std::ptr::write_bytes(
+                (address + HEADER_BYTES).to_mut_ptr::<u8>(),
+                0,
+                size - HEADER_BYTES,
+            );
+        }
+    })
+}
+
+/// Whether the entry `index` of the dict storage at `address`, of `capacity`
+/// entries, is occupied.
+fn used_at(address: Address, capacity: usize, index: usize) -> bool {
+    // SAFETY: `index` is below the capacity of a live dict storage; its
+    // `used` byte is within the object.
+    unsafe { (address + object::dict_entry_offsets(capacity, index)[7]).load::<u8>() != 0 }
+}
+
+/// The value of the entry `index` of the dict storage at `address`, of
+/// `capacity` entries, as an element. The reference word is loaded atomically,
+/// as its stores are.
+fn value_at(address: Address, capacity: usize, index: usize) -> Element {
+    let offsets = object::dict_entry_offsets(capacity, index);
+    // SAFETY: the entry `index` is within a live dict storage of `capacity`
+    // entries: its words are within the object.
+    unsafe {
+        Element {
+            meta: (address + offsets[3]).load::<u64>(),
+            payload: (address + offsets[4]).load::<u64>(),
+            reference: ManagedRef::from_bits(
+                atomic_word(address + offsets[5]).load(Ordering::Relaxed),
+            ),
+        }
+    }
+}
+
+/// Walks the probe sequence of `hash` in the dict storage at `address`, of
+/// `capacity` entries (a power of two): the start slot is the low bits of the
+/// hash and the next slot is the one after it, the last wrapping to the first
+/// (linear probing). With `key`, the result is the slot whose key equals it
+/// (`true`), or the first unused slot of the sequence (`false`: the key is
+/// absent, and that slot is where a store puts it). Without a key, the
+/// rehash of a growth asks for the first unused slot. The table is never
+/// full ([`full_at`]), so the walk ends.
+fn probe(
+    ctx: &AzroThread,
+    address: Address,
+    capacity: usize,
+    hash: u64,
+    key: Option<&Element>,
+) -> Result<(usize, bool), HeapError> {
+    debug_assert!(capacity.is_power_of_two() && capacity > 0);
+    let mask = capacity - 1;
+    let mut index = (hash as usize) & mask;
+    loop {
+        if !used_at(address, capacity, index) {
+            return Ok((index, false));
+        }
+        if let Some(key) = key {
+            let offsets = object::dict_entry_offsets(capacity, index);
+            // SAFETY: the entry `index` is within the storage; `hash` is a
+            // plain word.
+            let stored_hash = unsafe { (address + offsets[6]).load::<u64>() };
+            if stored_hash == hash && keys_equal(ctx, address, offsets, key)? {
+                return Ok((index, true));
+            }
+        }
+        index = (index + 1) & mask;
+    }
+}
+
+/// Whether the key stored at the entry of `offsets` (the offsets of its
+/// words) equals `key`: the equality of the table of [`hash_of_key`], so two
+/// keys with one hash are told apart as `==` tells them apart in the
+/// language (A11, the decision (161)). Keys of different families (a number,
+/// a bool, the null value, a string) are never equal; two numbers compare as
+/// `double`s; two strings compare by their bytes.
+fn keys_equal(
+    ctx: &AzroThread,
+    address: Address,
+    offsets: [usize; 8],
+    key: &Element,
+) -> Result<bool, HeapError> {
+    // SAFETY: the offsets are those of an entry within a live dict storage;
+    // the reference word is loaded atomically, as its stores are.
+    let (meta, payload, reference) = unsafe {
+        (
+            (address + offsets[0]).load::<u64>(),
+            (address + offsets[1]).load::<u64>(),
+            atomic_word(address + offsets[2]).load(Ordering::Relaxed),
+        )
+    };
+    Ok(match (meta as u8, key.meta as u8) {
+        (kind::INT | kind::FLOAT, kind::INT | kind::FLOAT) => {
+            numeric_value(meta, payload) == numeric_value(key.meta, key.payload)
+        }
+        (kind::BOOL, kind::BOOL) => payload == key.payload,
+        (kind::NONE, kind::NONE) => true,
+        (kind::STR_STATIC | kind::STR, kind::STR_STATIC | kind::STR) => {
+            let stored = key_bytes(ctx, meta, payload, ManagedRef::from_bits(reference))?;
+            let probe = key_bytes(ctx, key.meta, key.payload, key.reference)?;
+            stored == probe
+        }
+        _ => false,
+    })
+}
+
+/// The value of a number key as the table compares and hashes it: the
+/// `double` the compiled `==` converts an `int` to, or the `float` itself.
+fn numeric_value(meta: u64, payload: u64) -> f64 {
+    if meta as u8 == kind::INT {
+        (payload as i64) as f64
+    } else {
+        f64::from_bits(payload)
+    }
+}
+
+/// The bytes of a string key: those of a static string, from its borrowed
+/// pair (3.3), or those of the managed string its reference names, borrowed
+/// while `ctx` is shared (M2). Any other key is an internal error.
+fn key_bytes<'a>(
+    ctx: &'a AzroThread,
+    meta: u64,
+    payload: u64,
+    reference: ManagedRef,
+) -> Result<&'a [u8], HeapError> {
+    if meta as u8 == kind::STR_STATIC {
+        let len = (meta >> 8) as usize;
+        // SAFETY: the bytes of a static string live in the executable's
+        // static storage for the whole process (3.2) and are borrowed here.
+        return Ok(unsafe { std::slice::from_raw_parts(payload as *const u8, len) });
+    }
+    string_bytes_at(ctx, reference)
+}
+
+/// Stores the pair `key`, `value` with the hash `hash` into the entry `index`
+/// of the dict storage at `address`, of `capacity` entries: the key's two
+/// words, its reference word through the barrier, the value's words the same
+/// way, then the hash and the `used` byte as plain words, the byte last, so
+/// the entry reads occupied once its words are in place (D-C5: the barrier
+/// runs when a reference word holds a reference or will hold one).
+fn store_pair(
+    ctx: &mut AzroThread,
+    address: Address,
+    capacity: usize,
+    index: usize,
+    key: &Element,
+    value: &Element,
+    hash: u64,
+) -> Result<(), HeapError> {
+    let offsets = object::dict_entry_offsets(capacity, index);
+    store_reference_word(ctx, address, offsets[2], key.reference.bits())?;
+    // SAFETY: the entry `index` is within the storage; its words are plain
+    // words, which the collector never loads as slots.
+    unsafe {
+        (address + offsets[0]).store(key.meta);
+        (address + offsets[1]).store(key.payload);
+        (address + offsets[6]).store(hash);
+        (address + offsets[7]).store(1u8);
+    }
+    store_value(ctx, address, capacity, index, value)
+}
+
+/// Stores `value` into the value words of the entry `index` of the dict
+/// storage at `address`, of `capacity` entries: the two plain words, and the
+/// reference word through the barrier of LXR before its atomic store, when
+/// the word holds a reference or will hold one (D-C5). The key of the entry
+/// stays.
+fn store_value(
+    ctx: &mut AzroThread,
+    address: Address,
+    capacity: usize,
+    index: usize,
+    value: &Element,
+) -> Result<(), HeapError> {
+    let offsets = object::dict_entry_offsets(capacity, index);
+    store_reference_word(ctx, address, offsets[5], value.reference.bits())?;
+    // SAFETY: the entry `index` is within the storage; the two words are
+    // plain words.
+    unsafe {
+        (address + offsets[3]).store(value.meta);
+        (address + offsets[4]).store(value.payload);
+    }
+    Ok(())
+}
+
+/// Stores `reference` into the reference word at `offset` of the object at
+/// `address`, through the barrier of LXR before the atomic store: the barrier
+/// runs when the word holds a reference or will hold one (D-C5), and records
+/// the old target and the slot.
+fn store_reference_word(
+    ctx: &mut AzroThread,
+    address: Address,
+    offset: usize,
+    reference: u64,
+) -> Result<(), HeapError> {
+    // SAFETY: `offset` is that of a reference word of a live storage object;
+    // it is loaded atomically, as its stores are.
+    let old = unsafe { atomic_word(address + offset).load(Ordering::Relaxed) };
+    if old != 0 || reference != 0 {
+        let mutator = bound_mutator(ctx)?;
+        let target = (reference != 0).then(|| {
+            // SAFETY: any integer is a valid address value; `reference` is
+            // not zero here.
+            let target = unsafe { Address::from_usize(reference as usize) };
+            AzroVM::reference_at(target)
+        });
+        memory_manager::object_reference_write_pre(
+            mutator,
+            AzroVM::reference_at(address),
+            AzroSlot::from_address(address + offset),
+            target,
+        );
+    }
+    // SAFETY: the word is within the object; it is stored atomically, after
+    // the barrier.
+    unsafe { atomic_word(address + offset).store(reference, Ordering::Relaxed) };
+    Ok(())
+}
+
+/// Rehashes the `capacity` entries of the dict storage `from` into the dict
+/// storage `to`, which holds more: every occupied entry goes through
+/// [`store_pair`] at the first free slot of the probe of its cached hash, so
+/// every reference word of the new storage goes through the barrier (D-C7).
+/// The keys are not read: their hashes travelled with them.
+fn rehash(
+    ctx: &mut AzroThread,
+    from: ManagedRef,
+    capacity: usize,
+    to: Address,
+    to_capacity: usize,
+) -> Result<(), HeapError> {
+    let source = address_of(from)?;
+    for index in 0..capacity {
+        if !used_at(source, capacity, index) {
+            continue;
+        }
+        let offsets = object::dict_entry_offsets(capacity, index);
+        // SAFETY: both objects are live dict storages, of `capacity` and
+        // `to_capacity` entries, and `index` is below `capacity`: the words
+        // of the entry are within the source. The reference words are loaded
+        // atomically, as their stores are.
+        let (key, value, hash) = unsafe {
+            (
+                Element {
+                    meta: (source + offsets[0]).load::<u64>(),
+                    payload: (source + offsets[1]).load::<u64>(),
+                    reference: ManagedRef::from_bits(
+                        atomic_word(source + offsets[2]).load(Ordering::Relaxed),
+                    ),
+                },
+                Element {
+                    meta: (source + offsets[3]).load::<u64>(),
+                    payload: (source + offsets[4]).load::<u64>(),
+                    reference: ManagedRef::from_bits(
+                        atomic_word(source + offsets[5]).load(Ordering::Relaxed),
+                    ),
+                },
+                (source + offsets[6]).load::<u64>(),
+            )
+        };
+        let (slot, _) = probe(ctx, to, to_capacity, hash, None)?;
+        store_pair(ctx, to, to_capacity, slot, &key, &value, hash)?;
+    }
+    Ok(())
+}
+
+/// Roots the reference of `element` in a temporary handle when it carries
+/// one, for a growth that may run a pause (M2).
+fn root_reference(ctx: &mut AzroThread, element: &Element) -> Option<Rooted<()>> {
+    (element.reference.bits() != 0).then(|| Rooted::<()>::register(ctx, element.reference))
+}
+
+/// Reads the reference `reference` again through its temporary root `kept`,
+/// when there is one: the value the pause left in the slot.
+fn reread(
+    ctx: &mut AzroThread,
+    kept: Option<&Rooted<()>>,
+    reference: ManagedRef,
+) -> Result<ManagedRef, HeapError> {
+    match kept {
+        Some(kept) => kept.load(ctx).map_err(unknown_handle),
+        None => Ok(reference),
+    }
+}
+
+fn unroot(ctx: &mut AzroThread, kept: Option<Rooted<()>>) {
+    if let Some(kept) = kept {
+        let _ = kept.remove(ctx);
+    }
+}
+
+/// The finalizer of splitmix64: avalanches a word so that the low bits, which
+/// index a storage of a power of two entries, depend on every bit of the
+/// input.
+fn mix64(mut word: u64) -> u64 {
+    word = (word ^ (word >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    word ^ (word >> 31)
+}
+
+/// FNV-1a over `bytes` (D-C9): the hash of a string key before the
+/// avalanche.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01B3)
+    })
+}
+
+/// A `float` key as the table hashes it: `-0.0` and `0.0` are equal, so they
+/// hash alike; any other value hashes its bits.
+fn canonical_float(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+/// The tags that keep the hash of a `bool` and that of the null value apart
+/// from the hashes of the numbers they could be mistaken for: `true == 1` is
+/// a type error in the language, so `true` is no key `1` (the decision
+/// (161)), and their hashes differ.
+const HASH_OF_BOOL: u64 = 0x9E37_79B9_7F4A_7C15;
+const HASH_OF_NONE: u64 = 0xC2B2_AE3D_27D4_EB4F;
+
 /// The reference of the list container the handle of `list` names, through
 /// its slot (M1). The kind is read from the object, not from the wrapper.
 fn list_container(
@@ -773,10 +1505,10 @@ unsafe fn atomic_word(address: Address) -> &'static std::sync::atomic::AtomicU64
     unsafe { &*(address.to_mut_ptr::<std::sync::atomic::AtomicU64>()) }
 }
 
-/// Stores `storage` into the reference slot of the list container
-/// `container`, through the write barrier of the collector: the barrier runs
-/// before the store, as the plan LXR requires, and records the old target and
-/// the slot.
+/// Stores `storage` into the reference slot of the container `container` (a
+/// list or a dict: both name their storage at offset 8), through the write
+/// barrier of the collector: the barrier runs before the store, as the plan
+/// LXR requires, and records the old target and the slot.
 fn store_storage(
     ctx: &mut AzroThread,
     container: ManagedRef,
@@ -794,11 +1526,11 @@ fn store_storage(
     Ok(())
 }
 
-/// Stores the count of a list container into the data bits of its header
-/// word: a word store with no barrier, for the header word is not a slot.
-/// The kind bits do not change, and the two low bits stay clear.
-fn store_count(address: Address, count: usize) {
-    let word = object::header_word(kind::LIST, count as u64);
+/// Stores the count of a container into the data bits of its header word: a
+/// word store with no barrier, for the header word is not a slot. The kind
+/// bits do not change, and the two low bits stay clear.
+fn store_count(address: Address, kind: u8, count: usize) {
+    let word = object::header_word(kind, count as u64);
     // SAFETY: `address` is the start of a live list container; the store is
     // a whole aligned word, which the workers of a pause read as such.
     unsafe { atomic_word(address).store(word, Ordering::Relaxed) };

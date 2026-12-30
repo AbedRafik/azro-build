@@ -5,7 +5,9 @@
 //! reach a collector that does not exist. The one exception is the release of
 //! the handle that names no slot: there is nothing to release, on any target.
 
-use super::{Element, HeapError, ManagedList, ManagedString, NO_HANDLE, StringOperand};
+use super::{
+    Element, HeapError, ManagedDict, ManagedList, ManagedString, NO_HANDLE, StringOperand,
+};
 use crate::AzroThread;
 use crate::AzroValue;
 use crate::explicit::rooted::{ManagedRef, Rooted};
@@ -167,6 +169,71 @@ pub fn collect(ctx: &mut AzroThread) -> Result<bool, HeapError> {
 /// No object is live where no object can exist.
 pub fn is_live(_reference: ManagedRef) -> bool {
     false
+}
+
+/// Refuses: there is no collector on this target.
+pub fn new_dict(_ctx: &mut AzroThread, _capacity: usize) -> Result<Rooted<ManagedDict>, HeapError> {
+    Err(fail(_ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn dict_of_handle(
+    ctx: &mut AzroThread,
+    _handle: u64,
+) -> Result<Rooted<ManagedDict>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn dict_len(ctx: &mut AzroThread, _dict: &Rooted<ManagedDict>) -> Result<usize, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn dict_get(
+    ctx: &mut AzroThread,
+    _dict: &Rooted<ManagedDict>,
+    _key: Element,
+) -> Result<Element, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn dict_has(
+    ctx: &mut AzroThread,
+    _dict: &Rooted<ManagedDict>,
+    _key: Element,
+) -> Result<bool, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn dict_set(
+    ctx: &mut AzroThread,
+    _dict: &Rooted<ManagedDict>,
+    _key: Element,
+    _value: Element,
+) -> Result<Option<ManagedRef>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn hash_of_key(ctx: &mut AzroThread, _key: &Element) -> Result<u64, HeapError> {
+    Err(fail(ctx))
+}
+
+/// The text of a key a dict of no heap cannot hold: the refusal of the target.
+pub fn key_text(_ctx: &AzroThread, _key: &Element) -> String {
+    HeapError::UnsupportedTarget.text()
+}
+
+/// Refuses: there is no collector on this target.
+pub fn with_dict_reference<R>(
+    ctx: &mut AzroThread,
+    _reference: ManagedRef,
+    _read: impl FnOnce(&mut AzroThread, &Rooted<ManagedDict>) -> R,
+) -> Result<R, HeapError> {
+    Err(fail(ctx))
 }
 
 fn fail(ctx: &mut AzroThread) -> HeapError {

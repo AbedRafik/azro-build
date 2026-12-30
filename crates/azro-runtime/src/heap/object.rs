@@ -128,7 +128,6 @@ pub const fn list_reference_offset(capacity: usize, index: usize) -> usize {
 /// The byte offsets of the words of entry `i` of a dict storage of
 /// `capacity`, in the order of the layout: `kmeta`, `kpay`, `kref`, `vmeta`,
 /// `vpay`, `vref`, `hash`, then the byte `used`.
-#[allow(dead_code)] // the entries of a dict come with a later slice
 #[must_use]
 pub const fn dict_entry_offsets(capacity: usize, index: usize) -> [usize; 8] {
     [

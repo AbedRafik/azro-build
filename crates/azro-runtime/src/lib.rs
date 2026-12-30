@@ -442,7 +442,7 @@ fn floor_div_rem_i64(dividend: i64, divisor: i64) -> Option<(i64, i64)> {
 
 /// The text of a value, as the interpreter's `print` formats it (PRN-3,
 /// interp:174-193).
-fn format_box(value: &AzroValue) -> Result<Vec<u8>, String> {
+pub(crate) fn format_box(value: &AzroValue) -> Result<Vec<u8>, String> {
     let kind = value.kind();
     if kind == kind::INT {
         return Ok((value.payload as i64).to_string().into_bytes());
@@ -1125,7 +1125,7 @@ pub unsafe extern "C" fn azro_rt_release_handle(ctx: *mut AzroThread, handle: u6
 /// The name of a kind of box in the texts of the runtime: the type of the
 /// value in lower case, as the annotation check of the ABI writes it. A kind
 /// the runtime lays out under another number is named by that number.
-fn kind_name(kind: u8) -> &'static str {
+pub(crate) fn kind_name(kind: u8) -> &'static str {
     match kind {
         kind::INT => "int",
         kind::FLOAT => "float",

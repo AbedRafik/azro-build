@@ -2,19 +2,23 @@
 //! plan, the layouts of its objects, its roots and its allocation path.
 //!
 //! The runtime allocates a string, a list container and the storage object
-//! of a list (the layout of a dict container and of its storage is defined,
-//! and no entry creates them yet), roots them through handles, and the
-//! collector LXR reclaims them. Generated code reaches the string through the
-//! ABI services R18 (the concatenation), R19 (the release of a handle), R3
-//! (the print) and R22 (the comparison of two string boxes), which live in
-//! [`crate`] and call [`concat`], [`release`], [`with_string_handle`] and
-//! [`with_two_string_handles`] here: it never reads the bytes of a managed
-//! string itself (M7). The entries of a list ([`new_list`], [`list_len`],
-//! [`list_get`], [`list_set`] and [`list_append`]) are Rust entries of this
-//! module: the services R23 to R27 of the ABI call them through
-//! [`list_of_handle`], [`element_of_box`] and [`box_of_element`] (AZ-0099,
-//! slice 4b), R3 prints a list through [`with_list_reference`], and no
-//! generated code reaches the heap directly.
+//! of a list, a dict container and the storage object of a dict, roots them
+//! through handles, and the collector LXR reclaims them. Generated code reaches
+//! the string through the ABI services R18 (the concatenation), R19 (the
+//! release of a handle), R3 (the print) and R22 (the comparison of two string
+//! boxes), which live in [`crate`] and call [`concat`], [`release`],
+//! [`with_string_handle`] and [`with_two_string_handles`] here: it never reads
+//! the bytes of a managed string itself (M7). The entries of a list
+//! ([`new_list`], [`list_len`], [`list_get`], [`list_set`] and [`list_append`])
+//! are Rust entries of this module: the services R23 to R27 of the ABI call
+//! them through [`list_of_handle`], [`element_of_box`] and [`box_of_element`]
+//! (AZ-0099, slice 4b), R3 prints a list through [`with_list_reference`], and
+//! no generated code reaches the heap directly. The entries of a dict
+//! ([`new_dict`], [`dict_len`], [`dict_get`], [`dict_set`] and [`dict_has`])
+//! follow the same pattern for the services R28 to R32 (AZ-0099, slice 4d):
+//! a key is hashed by [`hash_of_key`] and compared by the same table, which
+//! fixes two keys as equal when `==` says so in the language (the decision
+//! (161) of the Director); [`key_text`] prints a key for the error 18.
 //!
 //! The contracts:
 //!
@@ -68,16 +72,18 @@ mod state;
 pub use error::HeapError;
 #[cfg(not(all(unix, feature = "managed-heap")))]
 pub use fallback::{
-    bind, box_of_element, collect, concat, element_of_box, initialize, is_live, list_append,
-    list_get, list_len, list_of_handle, list_set, load_slot, new_list, new_string, release,
-    shutdown, unbind, with_list_reference, with_string_bytes, with_string_handle,
+    bind, box_of_element, collect, concat, dict_get, dict_has, dict_len, dict_of_handle, dict_set,
+    element_of_box, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_len,
+    list_of_handle, list_set, load_slot, new_dict, new_list, new_string, release, shutdown, unbind,
+    with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
     with_string_reference, with_two_string_handles,
 };
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use imp::{
-    bind, box_of_element, collect, concat, element_of_box, initialize, is_live, list_append,
-    list_get, list_len, list_of_handle, list_set, load_slot, new_list, new_string, release,
-    shutdown, unbind, with_list_reference, with_string_bytes, with_string_handle,
+    bind, box_of_element, collect, concat, dict_get, dict_has, dict_len, dict_of_handle, dict_set,
+    element_of_box, hash_of_key, initialize, is_live, key_text, list_append, list_get, list_len,
+    list_of_handle, list_set, load_slot, new_dict, new_list, new_string, release, shutdown, unbind,
+    with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
     with_string_reference, with_two_string_handles,
 };
 pub use size::{HEAP_BYTES_ENV, HeapSizeError, parse_heap_bytes};
@@ -152,6 +158,13 @@ pub const COLLECTION_LIMIT: usize = 1_000_000;
 /// to a short list, so the total cost of the growths stays proportional to
 /// the number of elements stored. R23 asks for `max(count, 4)`.
 pub const FIRST_LIST_CAPACITY: usize = 4;
+
+/// The capacity of the storage a dict starts with, in entries (D-C4 of the
+/// plan of the collections): a power of two, so the start of a probe is the
+/// low bits of the hash, and large enough that a short dict never grows. A
+/// dict grows when its live entries reach seven eighths of its capacity, by
+/// doubling. R28 asks for `max(2 × count rounded up to a power of two, 8)`.
+pub const FIRST_DICT_CAPACITY: usize = 8;
 
 /// The bits of a handle that name no slot: the payload of an absent box of
 /// kind `AZVK_STR`. The release of this handle does nothing.
@@ -233,6 +246,11 @@ pub struct ManagedString;
 /// `Rooted<ManagedList>` carries the handle; the type itself has no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedList;
+
+/// The type a handle to a dict container names: `AZVK_DICT` (7). A
+/// `Rooted<ManagedDict>` carries the handle; the type itself has no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedDict;
 
 /// The reference of a managed object as the collector sees it: the address of
 /// its header word, or zero for no object. It rides in the slot of a handle.

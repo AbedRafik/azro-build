@@ -66,6 +66,14 @@ pub enum HeapError {
         /// The key, as the language prints it.
         key: String,
     },
+    /// A key of a kind the language refuses in a dict (a list, a dict, a
+    /// function), raised by the services R28, R30, R31 and R32 (the slice 4d,
+    /// D-C8): the type of the key, as the retired interpreter named it. Code
+    /// 8, `AZ_ERR_TYPE`, with the text `type error: unhashable type: <type>`.
+    Unhashable {
+        /// The type of the key, in lower case.
+        ty: String,
+    },
     /// The collector failed in a way the runtime cannot recover from; the
     /// string says how. Code 7, `AZ_ERR_INTERNAL`.
     Runtime(String),
@@ -84,6 +92,7 @@ impl HeapError {
             Self::SizeLimit { .. } => err::SIZE_LIMIT,
             Self::Index { .. } => err::INDEX,
             Self::Key { .. } => err::KEY,
+            Self::Unhashable { .. } => err::TYPE,
         }
     }
 
@@ -110,6 +119,10 @@ impl HeapError {
             }
             .to_string(),
             Self::Key { key } => RuntimeError::KeyNotFound { key: key.clone() }.to_string(),
+            Self::Unhashable { ty } => RuntimeError::TypeError {
+                msg: format!("unhashable type: {ty}"),
+            }
+            .to_string(),
             Self::Runtime(detail) => format!("internal error: the managed heap failed: {detail}"),
         }
     }
