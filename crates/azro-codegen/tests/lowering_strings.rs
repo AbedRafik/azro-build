@@ -1210,7 +1210,8 @@ fn a_ret_of_a_merge_of_two_built_strings_releases_the_handle_the_box_does_not_ca
             .any(|(releases, exit, _)| *exit == Exit::Error && *releases == 2),
         "the error return releases everything:\n{g}"
     );
-    // Two comparisons of a slot with the carried handle, one per kept slot.
+    // Two comparisons of a slot with the carried handle, one per kept slot,
+    // and the release of each in a block of its own.
     assert_eq!(
         g.lines()
             .filter(|line| line.trim_start().starts_with("icmp eq i64"))
@@ -1218,6 +1219,14 @@ fn a_ret_of_a_merge_of_two_built_strings_releases_the_handle_the_box_does_not_ca
         2,
         "{g}"
     );
+    let compared: Vec<(String, Vec<&str>)> = blocks(g)
+        .into_iter()
+        .filter(|(label, _)| label.starts_with("ret.release."))
+        .collect();
+    assert_eq!(compared.len(), 2, "{g}");
+    for (label, lines) in &compared {
+        assert_eq!(count(lines, &release), 1, "{label}: {g}");
+    }
     for env in RUNS {
         let output = run_program_with_env(
             &link_hooked(&compiled, &options),

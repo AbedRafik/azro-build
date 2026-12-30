@@ -1423,14 +1423,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .filter(|(id, _)| kept.contains(*id))
             .map(|(_, slot)| *slot)
             .collect();
-        for slot in &self.handle_slots {
-            if let Some(carried) = carried
-                && transferred.contains(slot)
-            {
-                self.release_unless_carried(*slot, carried, position)?;
-                continue;
-            }
+        let slots: Vec<PointerValue<'ctx>> = self.handle_slots.clone();
+        for slot in &slots {
             if transferred.contains(slot) {
+                if let Some(carried) = carried {
+                    self.release_unless_carried(*slot, carried, position)?;
+                }
                 continue;
             }
             self.release_handle(*slot, position)?;
