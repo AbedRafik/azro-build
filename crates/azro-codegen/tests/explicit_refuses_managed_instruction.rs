@@ -21,7 +21,7 @@
 use azro_codegen::release_plan;
 use azro_ir::verify::verify_module;
 use azro_ir::{
-    Block, FnName, Function, Instruction, Module as IrModule, Op, OperatorCode, SourceLoc,
+    Block, FnName, Function, Instruction, Module as IrModule, Op, OperatorCode, Param, SourceLoc,
     Terminator, Type, ValueId,
 };
 use azro_ownership::{Analysis, Position};
@@ -29,7 +29,8 @@ use azro_verify_pipeline::{ExplicitFunction, IrPoint};
 
 /// A managed instruction, as an emitter that does not check the explicit
 /// domain would build it: the concatenation of two strings (`dyn.binop`, the
-/// service R18) and the five list forms (R23 to R27).
+/// service R18), the five list forms (R23 to R27) and a `call` whose result
+/// is a box (VERIFY-49, F3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Form {
     Concatenation,
@@ -38,15 +39,17 @@ enum Form {
     Get,
     Set,
     Append,
+    Call,
 }
 
-const FORMS: [Form; 6] = [
+const FORMS: [Form; 7] = [
     Form::Concatenation,
     Form::New,
     Form::Len,
     Form::Get,
     Form::Set,
     Form::Append,
+    Form::Call,
 ];
 
 impl Form {
@@ -59,6 +62,7 @@ impl Form {
             Op::ListGet { .. } => Some(Self::Get),
             Op::ListSet { .. } => Some(Self::Set),
             Op::ListAppend { .. } => Some(Self::Append),
+            Op::Call { .. } => Some(Self::Call),
             _ => None,
         }
     }
@@ -72,6 +76,7 @@ impl Form {
             Self::Get => "list.get",
             Self::Set => "list.set",
             Self::Append => "list.append",
+            Self::Call => "call",
         }
     }
 }
@@ -223,8 +228,52 @@ fn holding(name: &str, form: Form) -> Function {
             let value = list_operand(&mut hand);
             hand.statement(Op::ListAppend { list, value });
         }
+        Form::Call => {
+            let list = list_operand(&mut hand);
+            hand.define(
+                Op::Call {
+                    callee: FnName::new(CALLEE.to_owned()),
+                    args: vec![list],
+                },
+                Type::Dynamic,
+            );
+        }
     }
     hand.finish()
+}
+
+/// The name of the callee of the call form.
+const CALLEE: &str = "build";
+
+/// The callee of the call form: `fn @build(xs: dynamic) -> dynamic`, which
+/// returns the box it receives: an ordinary function that no table publishes
+/// and that holds no managed instruction.
+fn callee() -> Function {
+    let mut hand = Hand::new(CALLEE);
+    let parameter = ValueId::new("xs.p".to_owned());
+    hand.function.params.push(Param {
+        name: parameter.clone(),
+        ty: Type::Dynamic,
+    });
+    hand.function.result = Type::Dynamic;
+    hand.function.blocks[0].term = Terminator::Ret {
+        value: Some(parameter),
+        loc: SourceLoc::new(3, 1),
+    };
+    hand.finish()
+}
+
+/// The function `name` holding the one managed instruction of `form`, and its
+/// module: the callee of the call stands beside the function, which no table
+/// publishes.
+fn module_holding(name: &str, form: Form) -> (Function, IrModule) {
+    let function = holding(name, form);
+    let mut functions = Vec::new();
+    if form == Form::Call {
+        functions.push(callee());
+    }
+    functions.push(function.clone());
+    (function, module(functions))
 }
 
 /// A module of `functions`, without slots.
@@ -277,7 +326,7 @@ fn managed_instruction(function: &Function, form: Form) -> (usize, &Instruction)
 #[test]
 fn the_hand_built_modules_pass_the_verifier_and_build_a_plan() {
     for form in FORMS {
-        let function = holding("f", form);
+        let (function, ir) = module_holding("f", form);
         let (index, managed) = managed_instruction(&function, form);
         assert_eq!(
             index,
@@ -294,7 +343,7 @@ fn the_hand_built_modules_pass_the_verifier_and_build_a_plan() {
                 .any(|(_, instruction)| is_explicit(&instruction.op)),
             "{form:?}: no instruction of the explicit domain"
         );
-        verify_module(&module(vec![function.clone()]))
+        verify_module(&ir)
             .unwrap_or_else(|report| panic!("{form:?}: the verifier refuses: {report}"));
         let plan = release_plan::plan(&function, &publication(&function))
             .unwrap_or_else(|error| panic!("{form:?}: no plan: {error}"));
@@ -334,14 +383,10 @@ mod under_llvm {
     /// refuses it as expected, `Err` with the reason it does not, so that
     /// every form is checked before the verdict of the test.
     fn checked_refusal(form: Form) -> Result<(), String> {
-        let function = holding("f", form);
+        let (function, ir) = module_holding("f", form);
         let (index, _) = managed_instruction(&function, form);
         let context = Context::create();
-        let error = match lower_module_with_releases(
-            &context,
-            &module(vec![function.clone()]),
-            &tables(&function),
-        ) {
+        let error = match lower_module_with_releases(&context, &ir, &tables(&function)) {
             Err(error) => error,
             Ok(module) => {
                 // The services of the managed heap the lowering put on the
@@ -414,7 +459,8 @@ mod under_llvm {
     fn a_managed_instruction_inside_an_ordinary_function_is_admitted() {
         for form in FORMS {
             let context = Context::create();
-            lower_module(&context, &module(vec![holding("g", form)]))
+            let (_, ir) = module_holding("g", form);
+            lower_module(&context, &ir)
                 .unwrap_or_else(|error| panic!("{form:?}: an ordinary function lowers: {error}"));
         }
         let clean = Hand::new("f").finish();

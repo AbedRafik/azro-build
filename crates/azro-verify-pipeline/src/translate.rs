@@ -417,6 +417,20 @@ fn type_text(ty: &TypeExpr) -> String {
     }
 }
 
+/// The message of the refusal of a construct that puts a managed object on
+/// the call path of a `mem explicit` function: the `form` of the construct
+/// (a call, a parameter), the rule and E-MEM-MANAGED (AZ-0145; VERIFY-49,
+/// F3). The refusals of the list forms, which share the rule, are written by
+/// [`Builder::list_domain`].
+fn managed_refusal(form: &str) -> String {
+    format!(
+        "{form} inside a `mem explicit` function, which holds owners and references of the explicit \
+         memory domain alone: a list is a managed object on the managed heap, and a `mem explicit` \
+         function creates no managed object, so that its call path does no work of the collector \
+         ({MEM_MANAGED})"
+    )
+}
+
 /// Checks the signature of `def` and returns its parameters of the IR: every
 /// parameter is annotated `int` or `list`, or has no annotation (decision
 /// D0025, extended to `list` by AZ-0099, slice 4c), has no default value, and
@@ -425,7 +439,9 @@ fn type_text(ty: &TypeExpr) -> String {
 /// handle of the list stays the caller's (D-C10). A parameter annotated with
 /// another type takes the function out of the fragment; an owner or a
 /// reference of the explicit domain never crosses a function boundary
-/// (AZ-0145, section 3.6, rule 3).
+/// (AZ-0145, section 3.6, rule 3). A parameter annotated `list` is refused
+/// in a `mem explicit` function: the function holds owners and references
+/// alone (AZ-0145; VERIFY-49, F3).
 pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
     let returns = match &def.return_ty {
         None => true,
@@ -478,6 +494,14 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
             // A parameter annotated `list` is a box: the handle of the list
             // is the caller's (D-C10, AZ-0099 slice 4c).
             let list = matches!(&param.ty, Some(TypeExpr::Name(name)) if name == "list");
+            // A `mem explicit` function holds owners and references alone:
+            // its frame holds no handle of a managed object.
+            if list && def.mem_explicit.is_some() {
+                return Err(Outside::new(
+                    &managed_refusal("a parameter annotated `list`"),
+                    span,
+                ));
+            }
             Ok(Param {
                 name: ValueId::new(format!("{}.p", param.name)),
                 ty: if list { Type::Dynamic } else { Type::Int },
@@ -3075,7 +3099,13 @@ impl<'a> Builder<'a> {
         let mut merged = Vec::new();
         for name in names {
             match (env_then.get(&name), env_else.get(&name)) {
-                (Some(then_value), Some(else_value)) if then_value == else_value => {}
+                // A local assigned the same value in both arms keeps that value
+                // after the merge (VERIFY-49, F6): the value is defined before
+                // the `if`, no block parameter is needed, and the name is bound
+                // at the join as the names the edges carry are.
+                (Some(then_value), Some(else_value)) if then_value == else_value => {
+                    merged.push((name.clone(), then_value.clone()));
+                }
                 (Some(then_value), Some(else_value)) => {
                     let value = self.fresh_value(&format!("{name}."));
                     // The parameter has the type of the two values when
@@ -3871,6 +3901,24 @@ impl<'a> Builder<'a> {
             })
             .collect();
         script.call(name, arguments, self.lines.position(expr.span.start));
+        // A call whose result is a box is refused inside a `mem explicit`
+        // function (AZ-0145; VERIFY-49, F3): the callee creates a managed
+        // object on the managed heap on the call path of the function, which
+        // holds owners and references alone. The lowering refuses the same
+        // call on its side (`managed_instruction` of `azro-codegen`).
+        if self.explicit
+            && let Some(ty) = self.results.and_then(|results| results.get(name))
+            && matches!(ty, Type::Dynamic | Type::Union(_))
+        {
+            let result = match ty {
+                Type::Dynamic => "a list".to_owned(),
+                _ => describe_type(ty),
+            };
+            return Err(Outside::new(
+                &managed_refusal(&format!("a call of `{name}` returning {result}")),
+                expr.span,
+            ));
+        }
         let call = Op::Call {
             callee: FnName::new(name.clone()),
             args: values,
