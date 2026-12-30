@@ -488,11 +488,14 @@ fn a_non_empty_top_level_under_all_is_verified_like_a_function() {
 /// A construct of the top level outside the verified fragment is named as a
 /// construct of the top level (L13-3, AZ-0152): the gate does not say
 /// "inside a function" of a statement that lies at the top level of the file,
-/// directly or in a block of one of its statements. The name is the one the
-/// native entry gives the same construct (`translate::describe_top_level`),
-/// in the diagnostic of the gate and in the finding of the stub of the module
-/// body. A construct whose name is the same at the top level keeps it, and a
-/// construct inside a function keeps the name of a function body.
+/// directly or in a block of one of its statements. For a direct statement of
+/// the top level alone, the name is the one the native entry gives the same
+/// construct (`translate::describe_top_level`); for a construct in a block of
+/// a statement of the top level, the native entry of an ordinary file still
+/// names it as inside a function. The gate gives its name in its diagnostic
+/// and in the finding of the stub of the module body. A construct whose name
+/// is the same at the top level keeps it, and a construct inside a function
+/// keeps the name of a function body.
 #[test]
 fn the_gate_names_a_construct_of_the_top_level_as_one_of_the_top_level() {
     const IMPORT: &str = "an import or an export";
@@ -621,5 +624,35 @@ fn the_witness_of_a_violation_at_the_top_level_names_no_parameter() {
         "{}",
         diagnostic.message
     );
+    assert!(!report.artifact_permitted, "{}", lines(&report));
+}
+
+/// A true violation at a call is a violation whatever the parameters of the
+/// callee (AZ-0152, LANG-18): the search of the witness receives the types of
+/// the parameters of the caller, and the module body has none. With the types
+/// of a callee of five `int` parameters, the search gave up and reported the
+/// violation UNKNOWN (Reachability).
+#[test]
+fn a_violation_at_the_top_level_is_a_violation_whatever_the_parameters_of_the_callee() {
+    let source = format!(
+        "{DIRECTIVE}fn big(a: int, b: int, c: int, d: int, e: int) -> int:\n    requires a < 1000\n    a\n\n? big(2000, 0, 0, 0, 0)\n"
+    );
+    let report = report_of(&source);
+    let failed = report.failed();
+    assert_eq!(failed.len(), 1, "{}", lines(&report));
+    assert_eq!(failed[0].function, module_body(), "{}", lines(&report));
+    let Outcome::Violation { diagnostic } = &failed[0].outcome else {
+        panic!(
+            "the requires clause of the callee is violated at the call: {}",
+            lines(&report)
+        );
+    };
+    assert_eq!(diagnostic.code, "AZ-V-CONTRACT");
+    assert!(
+        diagnostic.message.starts_with(VIOLATION_AT_THE_TOP_LEVEL),
+        "{}",
+        diagnostic.message
+    );
+    assert!(diagnostic.message.ends_with(')'), "{}", diagnostic.message);
     assert!(!report.artifact_permitted, "{}", lines(&report));
 }

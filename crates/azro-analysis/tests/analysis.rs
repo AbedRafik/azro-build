@@ -18,7 +18,9 @@ use azro_analysis::edition::Edition;
 use azro_analysis::ordinary::{OrdinaryOptions, analyze_ordinary, analyze_ordinary_with};
 use azro_analysis::paths::{self, AtReturn, LOOP};
 use azro_analysis::synth::Prover;
-use azro_analysis::verified::{FunctionInput, ParameterFacts, Profile, VerifiedFile, verify_file};
+use azro_analysis::verified::{
+    FileVerdict, FunctionInput, ParameterFacts, Profile, VerifiedFile, verify_file,
+};
 use azro_analysis::vocabulary::{Evidence, Finding, Limit, Outcome, Property};
 use azro_verify_kernel::{Expr, le};
 
@@ -1598,4 +1600,222 @@ fn a_violation_at_a_call_of_a_caller_without_a_parameter_names_no_parameter() {
         "{}",
         diagnostic.message
     );
+}
+
+/// The message of a violation at a call, before the witness of the path.
+const VIOLATION_AT_THE_CALL: &str =
+    "the requires clause of the callee does not hold at the call on the path with ";
+/// The message of a violation at a call, after the witness of the path.
+const CERTIFICATES_OF_THE_KERNEL: &str = " (certificates checked by the kernel: ";
+
+/// The message of the one failed finding of the verdict, which must be a
+/// violation of a `requires` clause of the callee at a call of the function
+/// `caller` (named with its sigil, as a finding names a function).
+fn message_of_the_violation_at_the_call(verdict: &FileVerdict, caller: &str) -> String {
+    let failed = verdict.failed();
+    assert_eq!(failed.len(), 1, "{}", verdict.describe());
+    assert_eq!(
+        failed[0].function,
+        format!("@{caller}"),
+        "{}",
+        verdict.describe()
+    );
+    assert_eq!(failed[0].property, Property::Contracts);
+    let Outcome::Violation { diagnostic } = &failed[0].outcome else {
+        panic!(
+            "expected a VIOLATION at the call, got {}",
+            verdict.describe()
+        );
+    };
+    assert_eq!(diagnostic.code, "AZ-V-CONTRACT");
+    assert!(diagnostic.message.ends_with(')'), "{}", diagnostic.message);
+    diagnostic.message.clone()
+}
+
+/// The message of a violation at a call names `witness`, the assignment of
+/// the parameters of the caller, and no other parameter.
+fn assert_witness_of_the_caller(message: &str, witness: &str) {
+    let expected = format!("{VIOLATION_AT_THE_CALL}{witness}{CERTIFICATES_OF_THE_KERNEL}");
+    assert!(
+        message.starts_with(&expected),
+        "expected `{expected}...`, got `{message}`"
+    );
+}
+
+/// A function `callee` of `arity` `int` parameters whose `requires` clause
+/// refuses a first argument of 1000 or more (nothing when it has no
+/// parameter); its body returns its first parameter, or 0.
+fn callee_of_arity(arity: usize) -> Function {
+    let params: Vec<Param> = (0..arity).map(|i| int_param(&format!("p{i}"))).collect();
+    let result = if arity == 0 { "zero" } else { "p0" };
+    function(
+        "callee",
+        params.clone(),
+        vec![block(
+            "entry",
+            params,
+            vec![constant("zero", 0, 1)],
+            ret(Some(result), 2),
+        )],
+    )
+}
+
+/// The contract of the callee of `callee_of_arity`.
+fn contract_of_the_callee(arity: usize) -> Contract {
+    let requires = if arity == 0 {
+        // A clause that never holds.
+        vec![ContractExpr::eq(ContractExpr::int(1), ContractExpr::int(2))]
+    } else {
+        vec![ContractExpr::lt(
+            ContractExpr::param(0),
+            ContractExpr::int(1000),
+        )]
+    };
+    contract(requires, vec![])
+}
+
+/// A caller of `params` `int` parameters whose single block calls `callee`
+/// with `args`.
+fn caller_calling(params: &[&str], args: Vec<&str>) -> Function {
+    let params: Vec<Param> = params.iter().map(|name| int_param(name)).collect();
+    let args: Vec<ValueId> = args.iter().map(|name| v(name)).collect();
+    function(
+        "caller",
+        params.clone(),
+        vec![block(
+            "entry",
+            params,
+            vec![
+                constant("big", 2000, 1),
+                constant("zero", 0, 2),
+                instr(
+                    Some("r"),
+                    Op::Call {
+                        callee: FnName::new("callee".to_string()),
+                        args,
+                    },
+                    3,
+                ),
+            ],
+            ret(Some("r"), 4),
+        )],
+    )
+}
+
+/// The verdict on a file of the callee and of the caller with the contract
+/// `contract`.
+fn verdict_on_a_call(callee: Function, caller: Function, contract: Contract) -> FileVerdict {
+    let edition = Edition::default();
+    let arity = callee.params.len();
+    let file = contracts_file(
+        vec![
+            FunctionInput::new(&callee, contract_of_the_callee(arity)),
+            FunctionInput::new(&caller, contract),
+        ],
+        &edition,
+    );
+    verify_file(&file)
+}
+
+/// The search of the witness at a call receives the types of the parameters
+/// of the caller, whose path the call lies on, not those of the callee
+/// (AZ-0152, LANG-18). The types of the callee decide which levels the search
+/// assigns and in which range; with them, a true violation was reported
+/// UNKNOWN (Reachability) whenever the callee did not cover the parameters of
+/// the caller. The witness names the parameters of the caller alone: here a
+/// caller of two parameters and a callee of one.
+#[test]
+fn the_witness_at_a_call_names_the_parameters_of_a_caller_of_two_parameters() {
+    let verdict = verdict_on_a_call(
+        callee_of_arity(1),
+        caller_calling(&["n", "m"], vec!["big"]),
+        contract(vec![], vec![]),
+    );
+    let message = message_of_the_violation_at_the_call(&verdict, "caller");
+    assert_witness_of_the_caller(&message, "param 0 = -8, param 1 = -8");
+}
+
+/// The range of the search follows the count of the `int` parameters of the
+/// caller: a caller of one parameter is searched from -8 to 8, so a call on
+/// the path `n > 4` has a witness (`n = 5`) although the callee has three
+/// parameters, which searched it from -2 to 2 and found none.
+#[test]
+fn the_witness_at_a_call_is_searched_in_the_range_of_the_parameters_of_the_caller() {
+    let callee = callee_of_arity(3);
+    let caller = function(
+        "caller",
+        vec![int_param("n")],
+        vec![
+            block(
+                "entry",
+                vec![int_param("n")],
+                vec![
+                    constant("four", 4, 1),
+                    binary("above", BinaryOp::IGt, "n", "four", 2),
+                ],
+                branch("above", "big", "small", vec![], 3),
+            ),
+            block(
+                "big",
+                vec![],
+                vec![
+                    constant("big", 2000, 4),
+                    constant("zero", 0, 5),
+                    instr(
+                        Some("r"),
+                        Op::Call {
+                            callee: FnName::new("callee".to_string()),
+                            args: vec![v("big"), v("zero"), v("zero")],
+                        },
+                        6,
+                    ),
+                ],
+                ret(Some("r"), 7),
+            ),
+            block("small", vec![], vec![], ret(Some("n"), 8)),
+        ],
+    );
+    let verdict = verdict_on_a_call(callee, caller, contract(vec![], vec![]));
+    let message = message_of_the_violation_at_the_call(&verdict, "caller");
+    assert_witness_of_the_caller(&message, "param 0 = 5");
+}
+
+/// A caller of one parameter calling a callee without one: the clause of the
+/// callee speaks of no parameter, and the path is the caller's, so the witness
+/// names the parameter of the caller under its own `requires` clause.
+#[test]
+fn the_witness_at_a_call_of_a_parameterless_callee_names_the_parameter_of_the_caller() {
+    let verdict = verdict_on_a_call(
+        callee_of_arity(0),
+        caller_calling(&["n"], vec![]),
+        contract(
+            vec![ContractExpr::gt(
+                ContractExpr::param(0),
+                ContractExpr::int(0),
+            )],
+            vec![],
+        ),
+    );
+    let message = message_of_the_violation_at_the_call(&verdict, "caller");
+    assert_witness_of_the_caller(&message, "param 0 = 1");
+}
+
+/// A caller of one parameter whose callee has one too: the indices agree, so
+/// the witness was right before the repair and stays the one of the caller,
+/// the first value above 0 under its `requires` clause.
+#[test]
+fn the_witness_at_a_call_of_a_caller_of_one_parameter_is_unchanged() {
+    let verdict = verdict_on_a_call(
+        callee_of_arity(1),
+        caller_calling(&["n"], vec!["big"]),
+        contract(
+            vec![ContractExpr::gt(
+                ContractExpr::param(0),
+                ContractExpr::int(0),
+            )],
+            vec![],
+        ),
+    );
+    let message = message_of_the_violation_at_the_call(&verdict, "caller");
+    assert_witness_of_the_caller(&message, "param 0 = 1");
 }
