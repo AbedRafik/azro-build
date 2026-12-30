@@ -314,6 +314,12 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
 /// function, as the diagnostics of the translation carry it (AZ-0145).
 const MEM_MANAGED: &str = "E-MEM-MANAGED";
 
+/// The dict forms inside a `mem explicit` function carry E-MEM-MANAGED
+/// (AZ-0145). A dict literal is refused at the literal; a `mem explicit`
+/// function holds no handle of a managed object, so its parameter annotated
+/// `dict` is refused at the signature before any form on it (AZ-0145,
+/// VERIFY-49 F3, as a parameter annotated `list` is; the merge of the two
+/// slices): the four cases name the parameter.
 #[test]
 fn the_dict_forms_inside_a_mem_explicit_function_are_refused_with_e_mem_managed() {
     for (source, form) in [
@@ -323,19 +329,19 @@ fn the_dict_forms_inside_a_mem_explicit_function_are_refused_with_e_mem_managed(
         ),
         (
             "fn f(d: dict) mem explicit:\n    ? d[\"a\"]\n    return 1\n",
-            "an index of a dict by a key",
+            "a parameter annotated `dict`",
         ),
         (
             "fn f(d: dict) mem explicit:\n    d[\"a\"] = 1\n    return 1\n",
-            "a store to an entry of a dict",
+            "a parameter annotated `dict`",
         ),
         (
             "fn f(d: dict) mem explicit:\n    ? len(d)\n    return 1\n",
-            "`len` of a dict",
+            "a parameter annotated `dict`",
         ),
         (
             "fn f(d: dict) mem explicit:\n    ? \"a\" in d\n    return 1\n",
-            "`in` on a dict",
+            "a parameter annotated `dict`",
         ),
     ] {
         let diagnostics = translate_module(

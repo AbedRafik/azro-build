@@ -844,9 +844,10 @@ const MANAGED_IN_EXPLICIT: &str = "a managed instruction inside a function publi
 
 /// The first managed instruction of `function`, if any: `dyn.binop` (the
 /// concatenation R18), the list forms (R23 to R27) and the dict forms (R28
-/// to R32), whose lowering puts a
-/// service of the managed heap on the call path. The label of its block, its
-/// index in the block and its text.
+/// to R32), whose lowering puts a service of the managed heap on the call
+/// path, and a `call` whose result is a box (AZ-0145; VERIFY-49, F3): the
+/// callee creates the managed object on the call path of its caller. The
+/// label of its block, its index in the block and its text.
 fn managed_instruction(function: &Function) -> Option<(&str, usize, String)> {
     function.blocks.iter().find_map(|block| {
         block
@@ -854,7 +855,7 @@ fn managed_instruction(function: &Function) -> Option<(&str, usize, String)> {
             .iter()
             .enumerate()
             .find_map(|(index, instruction)| {
-                matches!(
+                let managed = matches!(
                     instruction.op,
                     Op::DynBinop { .. }
                         | Op::ListNew { .. }
@@ -867,8 +868,11 @@ fn managed_instruction(function: &Function) -> Option<(&str, usize, String)> {
                         | Op::DictGet { .. }
                         | Op::DictSet { .. }
                         | Op::DictHas { .. }
-                )
-                .then(|| (block.label.as_str(), index, instruction_text(instruction)))
+                ) || matches!(
+                    (&instruction.op, instruction.ty.as_ref()),
+                    (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_)))
+                );
+                managed.then(|| (block.label.as_str(), index, instruction_text(instruction)))
             })
     })
 }
@@ -3708,8 +3712,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .clone()
                     .expect("call writes its result type; R1");
                 // D-C10 (AZ-0099, slice 4c): a returned box takes the release
-                // of the handle it carries over to this function.
-                let is_box = callee_result == Type::Dynamic;
+                // of the handle it carries over to this function. A result of
+                // several possible types arrives as a box too (VERIFY-49, F4).
+                let is_box = matches!(callee_result, Type::Dynamic | Type::Union(_));
                 let lowered = match (callee_result, call.try_as_basic_value()) {
                     // A function that returns nothing gives the null value.
                     (Type::None, ValueKind::Instruction(_)) => Some(Val::Box(self.none_box())),

@@ -883,7 +883,10 @@ fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> 
 
 /// V2 for a `call`: the callee is a function of the module, the arguments
 /// match its parameters in number and in type, and the written result type
-/// is its result type. `Err` carries the message.
+/// is its result type. A parameter of type `dynamic` receives a box: a bare
+/// scalar is refused by name as a type error (VERIFY-49, F2) instead of
+/// being boxed on the way to a service that refuses it at run time. `Err`
+/// carries the message.
 fn call_types(
     module: &Module,
     facts: &FnFacts,
@@ -905,14 +908,27 @@ fn call_types(
         ));
     }
     for (n, (arg, param)) in args.iter().zip(&target.params).enumerate() {
-        if let Some(actual) = facts.type_of(arg)
-            && !compatible(actual, &param.ty)
-        {
-            return Err(format!(
-                "call needs {} for argument {} and got {actual}",
-                param.ty,
-                n + 1
-            ));
+        if let Some(actual) = facts.type_of(arg) {
+            if !compatible(actual, &param.ty) {
+                return Err(format!(
+                    "call needs {} for argument {} and got {actual}",
+                    param.ty,
+                    n + 1
+                ));
+            }
+            // A parameter of type `dynamic` is annotated `list` by the
+            // source (AZ-0099, slice 4c): a scalar passed there is a type
+            // error. An owner or a reference is left to V12, which names the
+            // boundary it does not cross. The lowering still boxes a scalar
+            // handed to it alone (RTMEM-29), as its safety net.
+            if param.ty == Type::Dynamic && !is_box(actual) && !actual.is_explicit() {
+                return Err(format!(
+                    "call passes {actual} for argument {} of {}, whose parameter is a box: expected list, \
+                     got {actual}",
+                    n + 1,
+                    target.name
+                ));
+            }
         }
     }
     if let Some(written) = written
