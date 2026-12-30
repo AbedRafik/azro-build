@@ -1,0 +1,10 @@
+# Freezes a list returned through two functions: the handle passes from the inner callee to the caller.
+fn inner(n: int) -> list
+    xs = [n]
+    return xs
+
+fn outer(n: int) -> list
+    return inner(n)
+
+ys = outer(7)
+? ys
