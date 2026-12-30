@@ -1378,10 +1378,14 @@ fn a_last_use_before_a_raising_operation_of_its_statement_is_released_before_it(
         assert_eq!(plan.flags.len(), 0, "{name}: {plan:?}");
         assert!(plan.ladder.is_none(), "{name}: {plan:?}");
         assert!(plan.exits.is_empty(), "{name}: {plan:?}");
-        assert_eq!(plan.release_count, 1, "{name}: {plan:?}");
-        let [site] = plan.sites.as_slice() else {
-            panic!("{name}: {}", plan.sites.len())
-        };
+        // The allocation of another owner: that owner keeps its own site.
+        let expected = usize::from(name != "alloc") + 1;
+        assert_eq!(plan.release_count, expected, "{name}: {plan:?}");
+        let site = plan
+            .sites
+            .iter()
+            .find(|at| at.entries.iter().any(|entry| entry.owner == "a"))
+            .unwrap_or_else(|| panic!("{name}: {plan:?}"));
         assert_eq!(
             site.entries,
             vec![entry("a", ReleaseMode::Always)],
