@@ -1514,3 +1514,88 @@ fn ensures_names_the_final_value_of_a_parameter() {
 fn unannotated_parameter_is_checked_at_each_call_site() {
     an_unannotated_parameter_carries_an_implicit_precondition_at_each_call();
 }
+
+/// A violation at a call of a caller without a parameter names no parameter
+/// in its witness (V40-6, AZ-0152): the path of a call is a path of the
+/// caller, and a caller without a parameter, as the module body of a file,
+/// has none to assign. The witness named "param 0 = -8", a parameter of the
+/// callee that the path does not hold.
+#[test]
+fn a_violation_at_a_call_of_a_caller_without_a_parameter_names_no_parameter() {
+    let edition = Edition::default();
+    let callee = function(
+        "inc",
+        vec![int_param("x")],
+        vec![block(
+            "entry",
+            vec![int_param("x")],
+            vec![
+                constant("one", 1, 1),
+                binary("y", BinaryOp::IAdd, "x", "one", 2),
+            ],
+            ret(Some("y"), 3),
+        )],
+    );
+    let caller = function(
+        "module",
+        vec![],
+        vec![block(
+            "entry",
+            vec![],
+            vec![
+                constant("big", 200, 1),
+                instr(
+                    Some("r"),
+                    Op::Call {
+                        callee: FnName::new("inc".to_string()),
+                        args: vec![v("big")],
+                    },
+                    2,
+                ),
+            ],
+            ret(Some("r"), 3),
+        )],
+    );
+    let file = contracts_file(
+        vec![
+            FunctionInput::new(
+                &callee,
+                contract(
+                    vec![ContractExpr::lt(
+                        ContractExpr::param(0),
+                        ContractExpr::int(100),
+                    )],
+                    vec![],
+                ),
+            ),
+            FunctionInput::new(&caller, contract(vec![], vec![])),
+        ],
+        &edition,
+    );
+    let verdict = verify_file(&file);
+    let failed = verdict.failed();
+    assert_eq!(failed.len(), 1, "{}", verdict.describe());
+    assert_eq!(failed[0].function, "@module", "{}", verdict.describe());
+    assert_eq!(failed[0].property, Property::Contracts);
+    let Outcome::Violation { diagnostic } = &failed[0].outcome else {
+        panic!(
+            "expected a VIOLATION at the call, got {}",
+            verdict.describe()
+        );
+    };
+    assert_eq!(diagnostic.code, "AZ-V-CONTRACT");
+    assert!(
+        diagnostic.message.starts_with(
+            "the requires clause of the callee does not hold at the call on the path with no \
+             parameter (certificates checked by the kernel: "
+        ),
+        "{}",
+        diagnostic.message
+    );
+    assert!(diagnostic.message.ends_with(')'), "{}", diagnostic.message);
+    assert!(
+        !diagnostic.message.contains("param 0"),
+        "{}",
+        diagnostic.message
+    );
+}

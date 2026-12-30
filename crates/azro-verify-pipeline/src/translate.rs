@@ -862,6 +862,79 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
     }
 }
 
+/// Names the construct that the translation of the module body refused at
+/// `span`: the statement of `body`, the statements of the top level of a file,
+/// that spans `span`, or the one nested in a block of a statement of `body`,
+/// named as [`describe_top_level`] names it: a construct of the top level is
+/// not inside a function. `None` when no statement spans `span`, or when the
+/// top level has no name of its own for the statement: the name of the
+/// translation of a function body is then right at the top level too (a
+/// `while` loop).
+pub fn describe_top_level_at(body: &[Stmt], span: Span) -> Option<String> {
+    statement_at(body, span).and_then(describe_top_level)
+}
+
+/// The statement of `stmts` that spans `span`, or the one nested in a block
+/// of a statement of `stmts`, at any depth.
+fn statement_at(stmts: &[Stmt], span: Span) -> Option<&Stmt> {
+    if let Some(found) = stmts.iter().find(|stmt| stmt.span == span) {
+        return Some(found);
+    }
+    stmts.iter().find_map(|stmt| {
+        blocks_of(stmt)
+            .into_iter()
+            .find_map(|block| statement_at(block, span))
+    })
+}
+
+/// The blocks of statements that `stmt` holds directly.
+fn blocks_of(stmt: &Stmt) -> Vec<&[Stmt]> {
+    match &stmt.node {
+        StmtKind::If {
+            then_body,
+            elif_clauses,
+            else_body,
+            ..
+        } => {
+            let mut blocks = vec![then_body.as_slice()];
+            blocks.extend(elif_clauses.iter().map(|(_, body)| body.as_slice()));
+            blocks.extend(else_body.iter().map(Vec::as_slice));
+            blocks
+        }
+        StmtKind::Unless {
+            body, else_body, ..
+        } => {
+            let mut blocks = vec![body.as_slice()];
+            blocks.extend(else_body.iter().map(Vec::as_slice));
+            blocks
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::Until { body, .. }
+        | StmtKind::For { body, .. }
+        | StmtKind::Repeat { body, .. } => vec![body.as_slice()],
+        StmtKind::Match {
+            arms, else_body, ..
+        } => {
+            let mut blocks: Vec<&[Stmt]> = arms.iter().map(|arm| arm.body.as_slice()).collect();
+            blocks.extend(else_body.iter().map(Vec::as_slice));
+            blocks
+        }
+        StmtKind::Try {
+            body,
+            catch_clause,
+            finally_body,
+        } => {
+            let mut blocks = vec![body.as_slice()];
+            blocks.extend(catch_clause.iter().map(|catch| catch.body.as_slice()));
+            blocks.extend(finally_body.iter().map(Vec::as_slice));
+            blocks
+        }
+        StmtKind::FnDef(def) => vec![def.body.as_slice()],
+        StmtKind::ClassDef(def) => vec![def.body.as_slice()],
+        _ => Vec::new(),
+    }
+}
+
 /// A type as a refusal names it.
 fn describe_type(ty: &Type) -> String {
     match ty {
@@ -3327,11 +3400,19 @@ impl<'a> Builder<'a> {
 
     /// A list construct inside a `mem explicit` function is refused: the
     /// domain holds owners and references alone in this slice, and the
-    /// ownership analysis reads no list.
+    /// ownership analysis reads no list. The refusal carries E-MEM-MANAGED,
+    /// as that of the concatenation: a list is a managed object, and the
+    /// call path of an explicit function does no work of the collector
+    /// (AZ-0145, the decision (226) of the Director).
     fn list_domain(&self, span: Span) -> Result<(), Outside> {
         if self.explicit {
             return Err(Outside::new(
-                "a list inside a `mem explicit` function, which holds owners and references of the explicit memory domain alone",
+                &format!(
+                    "a list inside a `mem explicit` function, which holds owners and references of \
+                     the explicit memory domain alone: a list is a managed object on the managed \
+                     heap, and a `mem explicit` function creates no managed object, so that its \
+                     call path does no work of the collector ({MEM_MANAGED})"
+                ),
                 span,
             ));
         }
