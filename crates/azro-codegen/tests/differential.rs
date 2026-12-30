@@ -5,8 +5,9 @@
 //! `.status` files of the corpus, or the recording of [`common::recorded_case`]
 //! for a fixture without a file in the corpus. A failing program prints on
 //! stderr the complete text of its error after `error: `, as the runtime
-//! composes it ([`common::runtime_error_text`]); the `.status` file leaves
-//! the kind of the diagnostic out for some errors.
+//! composes it ([`common::runtime_error_text`]); the `.status` file records
+//! that same text, the kind of the error included: the line of the retired
+//! interpreter.
 //!
 //! Artifacts stay under `<profile dir>/azro-slice0/<case>/` (`<case>.o`,
 //! `<case>.before.ll`, `<case>.after.ll`, `program`) so that the run on the
@@ -120,10 +121,10 @@ fn the_compiled_programs_reproduce_the_recorded_runs_on_the_corpus_subset() {
                 if status != Some(1) {
                     mismatches.push(format!("expected exit status 1, got {status:?}"));
                 }
-                // The rule of the corpus (`compat_corpus.rs` of `azro-cli`):
-                // the standard error contains the text of the `.status` file,
-                // which leaves out the kind of the diagnostic (`arithmetic
-                // error: integer division overflow`).
+                // The rule of the corpus, as the tests `run_command` and
+                // `build_command` of `azro-cli` pin it: the standard error is
+                // the text of the `.status` file after `error: `, the kind of
+                // the error included (`arithmetic error: division by zero`).
                 if !stderr.contains(text) {
                     mismatches.push(format!("stderr {stderr:?} does not contain {text:?}"));
                 }
