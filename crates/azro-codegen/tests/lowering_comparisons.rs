@@ -2,8 +2,9 @@
 //! AZ-0099, slice 4e): the lowered text of the corpus case
 //! `syntax_membership_and_identity` names R33 twice, R36 once, R32 once and
 //! R34 three times, with the declarations of R33 to R36 and five releases
-//! before each return (three lists and one dict built by the module, and the
-//! alias of one); a `not in` and an `is not` are one `xor` after the call;
+//! before each return (the four list literals and the one dict literal of
+//! the case; the alias `let b = a` carries the handle of `a` and none of its
+//! own); a `not in` and an `is not` are one `xor` after the call;
 //! the lowered text of `lists_equality` names R35 once. Both cases run
 //! natively against their recording, with and without the collections of the
 //! test hook, and an ad hoc program prints the answers of every form.
@@ -53,8 +54,9 @@ fn count_text(text: &str, needle: &str) -> usize {
     text.lines().filter(|line| line.contains(needle)).count()
 }
 
-/// The number of handles every block that returns releases before its
-/// `ret`, which must be one and the same for all of them.
+/// The number of handles each block that returns releases before its own
+/// `ret`, one entry per return: the counter starts again at each `ret`, so
+/// the error return and the normal return are counted apart.
 fn releases_per_exit(text: &str) -> Vec<usize> {
     let mut releases = Vec::new();
     let mut current = 0;
@@ -65,6 +67,7 @@ fn releases_per_exit(text: &str) -> Vec<usize> {
             current += 1;
         } else if line.trim_start().starts_with("ret ") || line.trim_start() == "ret void" {
             releases.push(current);
+            current = 0;
         }
     }
     releases
@@ -146,8 +149,21 @@ fn the_lowered_text_of_the_membership_case_names_the_services_as_counted() {
     }
     // Four lists and one dict built by the module: five handles, released
     // by the normal return and by the error return before their `ret`.
+    // Five handles, one per value of the case that carries one: the four
+    // list literals (`[1, 2]` of the line 2, `[1]` of the lines 5 and 6 and
+    // `[1]` of the line 9) and the dict literal of the line 4. The alias
+    // `let b = a` is the value of `a` itself and takes no slot; the seven
+    // printed answers are boxes without a handle. Each return, the error
+    // return and the normal one, releases the five once: ten calls of R19
+    // in the text, five before each `ret` (the lowered text of the run
+    // 52804845823 shows `%list.handle.1` to `%4` and `%dict.handle.5`).
     let releases = releases_per_exit(&text);
     assert!(!releases.is_empty(), "no exit in:\n{text}");
+    assert_eq!(
+        releases.len(),
+        2,
+        "an error return and a normal return in:\n{text}"
+    );
     for count in &releases {
         assert_eq!(*count, 5, "every exit releases five handles in:\n{text}");
     }
@@ -175,6 +191,11 @@ fn the_lowered_text_of_lists_equality_names_r35_once() {
         1,
         "{text}"
     );
+    // The case is `? [1, 2] == [1, 2]`: two list literals, so two calls of
+    // R23 and two handle slots (`%list.handle.1` and `%2`); the printed
+    // answer is a box without a handle. Each of the two returns releases the
+    // two handles once: four calls of R19 in the text, two before each
+    // `ret` (the lowered text of the run 52804845823).
     assert_eq!(
         count_text(&text, &format!("call i32 @{}", abi::R23_LIST_NEW)),
         2,
@@ -185,7 +206,13 @@ fn the_lowered_text_of_lists_equality_names_r35_once() {
         0,
         "{text}"
     );
-    for count in releases_per_exit(&text) {
+    let releases = releases_per_exit(&text);
+    assert_eq!(
+        releases.len(),
+        2,
+        "an error return and a normal return in:\n{text}"
+    );
+    for count in releases {
         assert_eq!(count, 2, "{text}");
     }
 }
