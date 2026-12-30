@@ -3390,6 +3390,10 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Result<ValueId, Outside> {
         let op_ast = op;
+        // An operand that is a box may be unboxed below (AZ-0099, slice 4c):
+        // the operands are replaced in place, since the instruction is built
+        // after the block that decides.
+        let (mut lhs, mut rhs) = (lhs, rhs);
         // The native entry (slices R1c and R1d): `/` is the true division and
         // a float operand makes the arithmetic and the comparisons operations
         // on floats. Two ints divide through `itrue_div` and take their power
@@ -3440,32 +3444,30 @@ impl<'a> Builder<'a> {
             // AZ-0099, slice 4c: an operand that is a box (an element read from
             // a list) beside a scalar operand is unboxed to the type of that
             // operand; the lowering checks its kind through R16 first, so an
-            // element of another kind fails with the recorded type error.
+            // element of another kind fails with the recorded type error. The
+            // operands are replaced, not shadowed: the instruction is built
+            // after this block.
             let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool);
-            let lhs = if self.is_box(&lhs) && scalar(&rty) {
-                self.compute_typed(
+            if self.is_box(&lhs) && scalar(&rty) {
+                lhs = self.compute_typed(
                     "t",
                     Op::Unbox {
                         operand: lhs.clone(),
                     },
                     rty.clone(),
                     span,
-                )
-            } else {
-                lhs.clone()
-            };
-            let rhs = if self.is_box(&rhs) && scalar(&lty) {
-                self.compute_typed(
+                );
+            }
+            if self.is_box(&rhs) && scalar(&self.type_of(&lhs)) {
+                rhs = self.compute_typed(
                     "t",
                     Op::Unbox {
                         operand: rhs.clone(),
                     },
-                    lty.clone(),
+                    self.type_of(&lhs),
                     span,
-                )
-            } else {
-                rhs.clone()
-            };
+                );
+            }
             let lty = self.type_of(&lhs);
             let rty = self.type_of(&rhs);
             if matches!(op, BinOp::Pow) && lty == Type::Int && rty == Type::Int {

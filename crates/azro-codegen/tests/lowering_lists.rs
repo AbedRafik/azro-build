@@ -286,11 +286,8 @@ enum Exit {
 fn exits(text: &str) -> Vec<(usize, Exit)> {
     blocks(text)
         .into_iter()
-        .filter_map(|(label, lines)| {
-            let ret = lines
-                .iter()
-                .find(|line| line.starts_with("ret"))
-                .unwrap_or_else(|| panic!("{label}: a block that returns has a ret"));
+        .filter_map(|(_, lines)| {
+            let ret = lines.iter().find(|line| line.starts_with("ret"))?;
             let exit = if ret.contains("zeroinitializer") {
                 Exit::Error
             } else if ret.trim() == "ret void" {

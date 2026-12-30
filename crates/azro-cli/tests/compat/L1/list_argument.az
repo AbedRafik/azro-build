@@ -4,4 +4,4 @@ fn push(xs: list)
 
 xs = [1, 2, 3]
 push(xs)
-? xs.len()
+? len(xs)

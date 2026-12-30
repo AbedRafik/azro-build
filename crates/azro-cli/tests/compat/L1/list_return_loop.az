@@ -6,4 +6,4 @@ fn build(n: int) -> list
     return xs
 
 ys = build(100000)
-? ys.len()
+? len(ys)

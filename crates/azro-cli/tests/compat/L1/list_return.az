@@ -13,6 +13,6 @@ fn show(ys: list) -> int
     return count
 
 ys = build(5)
-? ys.len()
+? len(ys)
 ? show(ys)
 ? ys

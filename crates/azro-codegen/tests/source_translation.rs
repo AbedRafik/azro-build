@@ -619,3 +619,29 @@ fn the_comparison_of_a_built_string_translates_to_the_rows_on_two_boxes() {
         "a `print` takes the result of a comparison, through its box"
     );
 }
+
+/// The cases of the slice 4c (AZ-0099): the loop over a list and a list
+/// across a function boundary translate from source and pass the verifier
+/// of the Typed IR, without LLVM.
+#[test]
+fn the_cases_of_the_loop_over_a_list_and_of_the_boundary_translate_and_verify() {
+    for case in [
+        "for_list",
+        "list_argument",
+        "list_return",
+        "list_return_chain",
+        "list_return_owned",
+        "list_return_loop",
+        "list_return_error",
+    ] {
+        let module = source::translated(case)
+            .unwrap_or_else(|diagnostics| panic!("{case}: {diagnostics:?}"));
+        verify_module(&module).unwrap_or_else(|error| panic!("{case}: {error}"));
+    }
+    // The loop reads its count once and its element once.
+    let module = source::translated("for_list").expect("for_list translates");
+    let text = format!("{module:?}");
+    assert!(text.contains("ListLen"), "for_list:\n{module:?}");
+    assert_eq!(text.matches("ListGet").count(), 1, "for_list:\n{module:?}");
+    assert_eq!(text.matches("Unbox").count(), 1, "for_list:\n{module:?}");
+}
