@@ -496,3 +496,132 @@ fn the_concatenation_runs_natively() {
     assert_eq!(output.status.code(), Some(0));
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
+
+/// The text of the function `name` of a lowered module, from its `define` to
+/// its closing brace.
+fn function_text<'t>(text: &'t str, name: &str) -> &'t str {
+    // The `define` line of the function, not a call of it in an earlier one;
+    // the backend mangles the name (`@azro_fn_<n>_<module>_<n>_<name>`), so
+    // the line is the one whose name ends in `_<name>(`.
+    let suffix = format!("_{name}(");
+    let start = text
+        .lines()
+        .position(|line| line.starts_with("define ") && line.contains(&suffix))
+        .unwrap_or_else(|| panic!("no function `{name}` in the module: {text}"));
+    let offset: usize = text.lines().take(start).map(|line| line.len() + 1).sum();
+    let end = offset + text[offset..].find("\n}").expect("the end of the function") + 2;
+    &text[offset..end]
+}
+
+/// A function builds a string at run time and the handle of that string is
+/// released exactly once at each of its exits (AZ-0140, slice (c); the
+/// principal outcome). The function holds a concatenation and no other raising
+/// instruction: before the slice its translation had no `err` block and the
+/// verifier refused it (V6). Its lowering names R18 once, one handle slot for
+/// the result, and R19 at each exit: the `ret` of the function and the `err`
+/// block R18's status reaches. The three programs of the slice compile from
+/// source and run natively against their output; the conditional expression
+/// merging a built string and a literal, and the loop building a string from
+/// a literal, were refused by the translation before the slice.
+#[test]
+fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
+    let _guard = lock();
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let function = "fn f(n):\n    s = \"a\" + \"b\"\n    if s == \"ab\":\n        n = n + 1\n    return n\n\
+                    ? f(0)\n? f(1)\n";
+    for (tag, source, expected) in [
+        ("concat_in_function", function, "1\n2\n"),
+        (
+            "concat_conditional_literal",
+            "s = \"a\" + \"b\"\nd = s if 1 else \"x\"\n? d == \"ab\"\n? d + \"!\"\n",
+            "true\nab!\n",
+        ),
+        (
+            "concat_loop_literal",
+            "s = \"a\"\nn = 0\nwhile n < 2:\n    s = s + \"b\"\n    n = n + 1\n? s == \"abb\"\n? s\n",
+            "true\nabb\n",
+        ),
+    ] {
+        let options = source::options(tag);
+        let compiled = compile_source(source, tag, &options)
+            .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
+        let program = options.out_dir.join("program");
+        link_executable(&compiled.object_path, &runtime, &program)
+            .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
+        let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+        assert_eq!(
+            stdout_of(&output),
+            expected,
+            "{tag}, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+        assert!(
+            output.stderr.is_empty(),
+            "{tag}: the error stream of a program that ends"
+        );
+        let _ = std::fs::remove_dir_all(&options.out_dir);
+    }
+
+    // The lowered text of the function, before the pipeline alone (the
+    // pipeline may merge blocks): R18 once, its handle slot, and R19 at each
+    // of its exits, the `err` block included.
+    let options = source::options("concat_in_function_text");
+    let compiled =
+        compile_source(function, "concat_in_function_text", &options).expect("the source compiles");
+    let text = function_text(&compiled.ir_before, "f");
+    assert!(
+        compiled.ir_before.contains(abi::R18_DECLARE)
+            && compiled.ir_before.contains(abi::R19_DECLARE),
+        "the declarations of R18 and R19"
+    );
+    assert_eq!(
+        count_text(text, &format!("call i32 @{}", abi::R18_STR_CONCAT)),
+        1,
+        "R18 once: {text}"
+    );
+    // One handle slot, an `alloca i64` of the entry block named by its prefix,
+    // holding the handle of the concatenation or no handle.
+    let slots: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("%concat.handle.") && line.contains("alloca i64"))
+        .collect();
+    assert_eq!(
+        slots.len(),
+        1,
+        "the handle slot of the concatenation: {text}"
+    );
+    // Each exit of the function releases the handle exactly once: the `ret`
+    // of the function and the error edge of R18. The depth check of the
+    // prologue exits before the slot is created and releases nothing; no
+    // other block releases.
+    let mut releasing = 0;
+    for (label, lines) in blocks(text) {
+        let releases = count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE));
+        let returns = lines.iter().filter(|line| line.starts_with("ret")).count();
+        if returns == 0 {
+            assert_eq!(
+                releases, 0,
+                "{label}: a block that does not exit releases nothing"
+            );
+            continue;
+        }
+        if label == "depth_fail:" {
+            assert_eq!(
+                releases, 0,
+                "{label}: the prologue exits before the slot holds a handle"
+            );
+            continue;
+        }
+        assert_eq!(
+            releases, 1,
+            "{label}: the exit releases the handle exactly once: {text}"
+        );
+        releasing += 1;
+    }
+    assert_eq!(
+        releasing, 2,
+        "the ret and the error edge, each releasing once: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
