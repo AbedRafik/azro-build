@@ -432,10 +432,10 @@ fn type_text(ty: &TypeExpr) -> String {
 /// (a call, a parameter), the rule and E-MEM-MANAGED (AZ-0145; VERIFY-49,
 /// F3). The refusals of the list forms, which share the rule, are written by
 /// [`Builder::list_domain`].
-fn managed_refusal(form: &str) -> String {
+fn managed_refusal(form: &str, kind: &str) -> String {
     format!(
         "{form} inside a `mem explicit` function, which holds owners and references of the explicit \
-         memory domain alone: a list is a managed object on the managed heap, and a `mem explicit` \
+         memory domain alone: a {kind} is a managed object on the managed heap, and a `mem explicit` \
          function creates no managed object, so that its call path does no work of the collector \
          ({MEM_MANAGED})"
     )
@@ -518,7 +518,7 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                 && def.mem_explicit.is_some()
             {
                 return Err(Outside::new(
-                    &managed_refusal(&format!("a parameter annotated `{name}`")),
+                    &managed_refusal(&format!("a parameter annotated `{name}`"), name),
                     span,
                 ));
             }
@@ -728,18 +728,20 @@ fn translate_in(
     builder
         .stmts(&def.body, &mut script)
         .map_err(Refusal::Outside)?;
-    // A function whose result is annotated `list` returns a list on some
-    // path (VERIFY-49, F2; the decision (293), L20-7): a scalar returned
-    // where no path returns a list is a type error by name. A scalar
+    // A function whose result is annotated `list` or `dict` returns a value
+    // of that kind on some path (VERIFY-49, F2; VERIFY-52, P3; the decision
+    // (293), L20-7): a scalar returned where no path returns one is a type
+    // error by name. A scalar
     // returned beside a list is boxed at its `ret` (RTMEM-29), as the case
     // `list_return_element` of the corpus freezes it.
     if let Some((span, ty)) = &builder.scalar_return
         && !builder.list_returned
     {
+        let kind = builder.result_kind;
         return Err(Refusal::Outside(Outside::new(
             &format!(
-                "`return` of {ty} in a function whose result is `list`, which returns no list: \
-                 expected list, got {ty}"
+                "`return` of {ty} in a function whose result is `{kind}`, which returns no {kind}: \
+                 expected {kind}, got {ty}"
             ),
             *span,
         )));
@@ -1548,6 +1550,9 @@ struct Builder<'a> {
     /// scalar returned where no path returns a list is then a type error by
     /// name. A scalar returned beside a list keeps the boxing of RTMEM-29.
     list_result: bool,
+    /// The annotation of that result, `list` or `dict`: the kind the
+    /// function must return on some path, named by the refusal.
+    result_kind: &'static str,
     /// The first `return` of a scalar of a function whose result is `list`:
     /// its span and the type returned.
     scalar_return: Option<(Span, Type)>,
@@ -1625,7 +1630,12 @@ impl<'a> Builder<'a> {
             statements: Vec::new(),
             headers: Vec::new(),
             last_exit: None,
-            list_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "list"),
+            list_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "list" || name == "dict"),
+            result_kind: if matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "dict") {
+                "dict"
+            } else {
+                "list"
+            },
             scalar_return: None,
             list_returned: false,
         }
@@ -3773,15 +3783,7 @@ impl<'a> Builder<'a> {
     /// (AZ-0145, the decision (226) of the Director).
     fn list_domain(&self, form: &str, span: Span) -> Result<(), Outside> {
         if self.explicit {
-            return Err(Outside::new(
-                &format!(
-                    "{form} inside a `mem explicit` function, which holds owners and references of \
-                     the explicit memory domain alone: a list is a managed object on the managed \
-                     heap, and a `mem explicit` function creates no managed object, so that its \
-                     call path does no work of the collector ({MEM_MANAGED})"
-                ),
-                span,
-            ));
+            return Err(Outside::new(&managed_refusal(form, "list"), span));
         }
         Ok(())
     }
@@ -3892,15 +3894,7 @@ impl<'a> Builder<'a> {
     /// name of its `form`, as a list construct is (`list_domain`).
     fn dict_domain(&self, form: &str, span: Span) -> Result<(), Outside> {
         if self.explicit {
-            return Err(Outside::new(
-                &format!(
-                    "{form} inside a `mem explicit` function, which holds owners and references of \
-                     the explicit memory domain alone: a dict is a managed object on the managed \
-                     heap, and a `mem explicit` function creates no managed object, so that its \
-                     call path does no work of the collector ({MEM_MANAGED})"
-                ),
-                span,
-            ));
+            return Err(Outside::new(&managed_refusal(form, "dict"), span));
         }
         Ok(())
     }
@@ -4317,12 +4311,17 @@ impl<'a> Builder<'a> {
             && let Some(ty) = self.results.and_then(|results| results.get(name))
             && matches!(ty, Type::Dynamic | Type::Union(_))
         {
-            let result = match ty {
-                Type::Dynamic => "a list".to_owned(),
-                _ => describe_type(ty),
+            // The managed kind of the result: a callee annotated `-> dict`
+            // gives a dict, any other `dynamic` result is a list (VERIFY-53,
+            // F3).
+            let dict = self.dict_callees.contains(name);
+            let (result, kind) = match ty {
+                Type::Dynamic if dict => ("a dict".to_owned(), "dict".to_owned()),
+                Type::Dynamic => ("a list".to_owned(), "list".to_owned()),
+                _ => (describe_type(ty), describe_type(ty)),
             };
             return Err(Outside::new(
-                &managed_refusal(&format!("a call of `{name}` returning {result}")),
+                &managed_refusal(&format!("a call of `{name}` returning {result}"), &kind),
                 expr.span,
             ));
         }

@@ -40,8 +40,8 @@ use super::binding::{AzroSlot, AzroVM};
 use super::object::{self, DICT_SLOT_OFFSET, HEADER_BYTES, LIST_SLOT_OFFSET};
 use super::state;
 use super::{
-    COLLECTION_LIMIT, Element, ManagedDict, ManagedList, ManagedString, NO_HANDLE,
-    STRING_CHAR_LIMIT,
+    COLLECTION_LIMIT, Element, MAX_DICT_CAPACITY, ManagedDict, ManagedList, ManagedString,
+    NO_HANDLE, STRING_CHAR_LIMIT,
 };
 use crate::explicit::rooted::{ManagedRef, RootHandle, RootStructure, Rooted};
 use crate::explicit::status::Status;
@@ -640,7 +640,13 @@ pub fn box_of_element(ctx: &mut AzroThread, element: Element) -> Result<AzroValu
     let meta = if kind == kind::STR {
         let length = match string_bytes_at(ctx, element.reference) {
             Ok(bytes) => bytes.len() as u64,
-            Err(error) => return Err(fail(ctx, error)),
+            Err(error) => {
+                // C5 of the review VERIFY-53: the slot of the element ends
+                // before the error return, so a read that fails roots
+                // nothing (the rule of the handle).
+                let _ = rooted.remove(ctx);
+                return Err(fail(ctx, error));
+            }
         };
         u64::from(kind) | (length << 8)
     } else {
@@ -694,12 +700,13 @@ pub fn with_string_reference<R>(
 /// rooted before the storage is allocated, since that allocation may run a
 /// pause, and the storage is rooted in a temporary handle until the slot of
 /// the container names it through the barrier. A capacity over
-/// [`COLLECTION_LIMIT`] is the error 13, tested before anything is allocated.
-/// An exhausted heap is [`HeapError::OutOfMemory`]; when the storage cannot
-/// be allocated, the handle of the container is released first, so the
-/// creation roots nothing (A4).
+/// [`COLLECTION_LIMIT`] is the error 13, tested before anything is allocated,
+/// and so is a capacity over [`MAX_DICT_CAPACITY`], the largest a dict
+/// storage takes. An exhausted heap is [`HeapError::OutOfMemory`]; when the
+/// storage cannot be allocated, the handle of the container is released
+/// first, so the creation roots nothing (A4).
 pub fn new_dict(ctx: &mut AzroThread, capacity: usize) -> Result<Rooted<ManagedDict>, HeapError> {
-    if capacity > COLLECTION_LIMIT {
+    if capacity > MAX_DICT_CAPACITY {
         return Err(fail(
             ctx,
             HeapError::SizeLimit {
@@ -926,8 +933,10 @@ pub fn dict_at(
 /// The result is the storage object a growth replaced, `None` when the dict
 /// did not grow (A6 reads it before the next collection-capable call, M2). A
 /// count that would pass [`COLLECTION_LIMIT`] is the error 13, tested before
-/// anything is allocated. An exhausted heap is [`HeapError::OutOfMemory`],
-/// with the dict unchanged: its old storage still named by the container.
+/// anything is allocated; a growth stops at [`MAX_DICT_CAPACITY`], where the
+/// entries past seven eighths of the capacity are stored without growing. An
+/// exhausted heap is [`HeapError::OutOfMemory`], with the dict unchanged: its
+/// old storage still named by the container.
 pub fn dict_set(
     ctx: &mut AzroThread,
     dict: &Rooted<ManagedDict>,
@@ -951,12 +960,12 @@ pub fn dict_set(
     }
     let mut replaced = None;
     // The growth comes first when the live entries reach seven eighths of the
-    // capacity, so a probe always meets a free slot.
-    if count >= full_at(capacity) {
-        let grown = capacity
-            .saturating_mul(2)
-            .max(count + 1)
-            .next_power_of_two();
+    // capacity, so a probe always meets a free slot. At the largest capacity
+    // the dict does not grow (`grown_capacity` returns the capacity): the
+    // limit of the count keeps more than 48,000 slots free, so a probe still
+    // meets one (F6 of the review VERIFY-53).
+    let grown = grown_capacity(capacity, count);
+    if count >= full_at(capacity) && grown > capacity {
         // A reference the pair carries does not survive the pause the
         // allocation may run (M2): each is rooted for the growth and read
         // again through its slot afterwards.
@@ -974,8 +983,21 @@ pub fn dict_set(
         // The allocation may have run a pause that moved the container and
         // the old storage: both are read again, through the handle and the
         // slot (M1, M2). No pause can fall from here to the releases below.
-        container = dict_container(ctx, dict)?;
-        let (old, old_capacity) = dict_storage_of(container)?;
+        let again = dict_container(ctx, dict).and_then(|fresh| {
+            dict_storage_of(fresh).map(|(old, old_capacity)| (fresh, old, old_capacity))
+        });
+        let (fresh, old, old_capacity) = match again {
+            Ok(again) => again,
+            Err(error) => {
+                // C4 of the review VERIFY-53: the three temporary roots end
+                // before this error return too.
+                unroot(ctx, kept_key);
+                unroot(ctx, kept_value);
+                let _ = rooted.remove(ctx);
+                return Err(error);
+            }
+        };
+        container = fresh;
         let rehashed = rehash(ctx, old, old_capacity, new_address, grown).and_then(|()| {
             store_storage(
                 ctx,
@@ -1080,6 +1102,20 @@ fn dict_storage_of(container: ManagedRef) -> Result<(ManagedRef, usize), HeapErr
 /// and a probe of a table at that load always meets a free slot.
 fn full_at(capacity: usize) -> usize {
     capacity / 8 * 7
+}
+
+/// The capacity a dict of `capacity` entries takes for the `count` entries
+/// it holds and the one more coming: the next power of two of the double,
+/// at most [`MAX_DICT_CAPACITY`]. The cap is the guardrail of a list
+/// ([`COLLECTION_LIMIT`]) in the only shape a dict storage takes, a power
+/// of two (D-C4): the largest one that holds the limit. At the cap the
+/// result equals the capacity, and the caller does not grow then.
+fn grown_capacity(capacity: usize, count: usize) -> usize {
+    capacity
+        .saturating_mul(2)
+        .max(count + 1)
+        .next_power_of_two()
+        .min(MAX_DICT_CAPACITY)
 }
 
 /// Allocates the storage object of a dict of `capacity` entries: the complete
@@ -1786,4 +1822,33 @@ fn fail(ctx: &mut AzroThread, error: HeapError) -> HeapError {
 
 fn unknown_handle(status: Status) -> HeapError {
     HeapError::Runtime(format!("the handle names no live slot ({status:?})"))
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::{COLLECTION_LIMIT, MAX_DICT_CAPACITY, grown_capacity};
+
+    /// F6 of the review VERIFY-53: a growth doubles up to the largest
+    /// capacity of a dict and stops there. Before, the growth of a dict at
+    /// the limit reached 2^21 entries, a storage of about 119.5 MB.
+    #[test]
+    fn the_growth_of_a_dict_stops_at_the_largest_capacity() {
+        assert_eq!(grown_capacity(8, 7), 16);
+        assert_eq!(grown_capacity(1 << 18, (1 << 18) / 8 * 7), 1 << 19);
+        assert_eq!(
+            grown_capacity(1 << 19, (1 << 19) / 8 * 7),
+            MAX_DICT_CAPACITY
+        );
+        assert_eq!(MAX_DICT_CAPACITY, 1 << 20);
+        // At the largest capacity the dict does not grow: the limit of the
+        // count keeps more than 48,000 slots free.
+        assert_eq!(
+            grown_capacity(MAX_DICT_CAPACITY, (1 << 20) / 8 * 7),
+            MAX_DICT_CAPACITY
+        );
+        assert_eq!(
+            grown_capacity(MAX_DICT_CAPACITY, COLLECTION_LIMIT - 1),
+            MAX_DICT_CAPACITY
+        );
+    }
 }

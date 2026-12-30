@@ -1688,10 +1688,16 @@ pub unsafe extern "C" fn azro_list_append(
 }
 
 /// The dict the box `dict` names, for the services R29 to R32: a box of kind
-/// `AZVK_DICT` whose handle names a live dict container. Any other box is an
-/// internal error (`service` names the caller in the detail); a handle that
-/// names no live slot, or the slot of an object of another kind, is refused
-/// by the heap with the error 7, or the error 14 on a target without a heap.
+/// `AZVK_DICT` whose handle names a live dict container. A box of another
+/// kind of a value is refused with the type error `expected dict, got <type>`
+/// (the condition F2 of the review VERIFY-53): a `str` key indexes a dict
+/// alone in the language, and generated code reaches these services with a
+/// box of a kind the translation could not know, as a value read from a dict.
+/// The all-zero box, a box of an internal kind of the heap and a null
+/// pointer are an internal error (`service` names the caller in the detail);
+/// a handle that names no live slot, or the slot of an object of another
+/// kind, is refused by the heap with the error 7, or the error 14 on a target
+/// without a heap.
 ///
 /// # Safety
 ///
@@ -1710,14 +1716,24 @@ unsafe fn dict_box(
             internal(format_args!("{service} received no dict box")),
         ));
     };
-    if value.kind() != kind::DICT {
+    let kind = value.kind();
+    if kind != kind::DICT {
+        if kind == kind::INVALID || kind >= kind::LIST_STORAGE {
+            return Err(set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "{service} received an invalid box of kind {kind}"
+                )),
+            ));
+        }
         return Err(set_error(
             ctx,
-            err::INTERNAL,
-            internal(format_args!(
-                "{service} received an invalid box of kind {}",
-                value.kind()
-            )),
+            err::TYPE,
+            RuntimeError::TypeError {
+                msg: format!("expected dict, got {}", kind_name(kind)),
+            }
+            .to_string(),
         ));
     }
     // SAFETY: `ctx` is a live thread state of this runtime.
@@ -1745,7 +1761,8 @@ fn element_of(ctx: *mut AzroThread, value: &AzroValue) -> Result<heap::Element, 
 /// slot of the calling thread; on `AZ_OK` it writes to `*out` the box of kind
 /// `AZVK_DICT` (7) whose `payload` is that handle, with nothing above the kind
 /// byte (the box carries no length). The storage holds
-/// `max(2 × count rounded up to a power of two, 8)` entries and every pair is
+/// `max(2 × count rounded up to a power of two, 8)` entries, at most the
+/// largest capacity of a dict, and every pair is
 /// inserted through R31: a key equal to an earlier one replaces its value.
 /// Every key and value is validated before anything is allocated (A9): the
 /// all-zero box, a reserved kind, a handle that names no live slot or the
@@ -1824,7 +1841,7 @@ pub unsafe extern "C" fn azro_dict_new(
         let capacity = (2 * count as usize)
             .max(1)
             .next_power_of_two()
-            .max(heap::FIRST_DICT_CAPACITY);
+            .clamp(heap::FIRST_DICT_CAPACITY, heap::MAX_DICT_CAPACITY);
         let dict = match heap::new_dict(thread, capacity) {
             Ok(dict) => dict,
             Err(error) => return error.code(),
@@ -1861,10 +1878,11 @@ pub unsafe extern "C" fn azro_dict_new(
 ///
 /// Writes the number of entries of the dict to `*out` on `AZ_OK`: the count
 /// in the header word of the container, read through its handle. The service
-/// allocates nothing and never collects (M3). A box of another kind, the
-/// all-zero box and a handle that names no live dict are
-/// `AZ_ERR_INTERNAL`; on a target without a managed heap the service raises
-/// the error 14.
+/// allocates nothing and never collects (M3). A box of another kind of a
+/// value is `AZ_ERR_TYPE` (8) with `expected dict, got <type>` (the condition
+/// F2 of the review VERIFY-53); the all-zero box and a handle that names no
+/// live dict are `AZ_ERR_INTERNAL`; on a target without a managed heap the
+/// service raises the error 14.
 ///
 /// # Safety
 ///
@@ -1916,7 +1934,9 @@ pub unsafe extern "C" fn azro_dict_len(
 /// frame that called (the rule of the handle); a value of any other kind
 /// comes back as its two words. The service allocates nothing on the managed
 /// heap and never collects (M3); a reference value takes a root slot, which
-/// is host memory. A box of another kind for the dict, the all-zero box, a
+/// is host memory. A box of another kind of a value for the dict is
+/// `AZ_ERR_TYPE` (8) with `expected dict, got <type>`: the case
+/// `dict_key_type_error` of the corpus fails here; the all-zero box, a
 /// value box the heap refuses and a handle that names no live dict are
 /// `AZ_ERR_INTERNAL`; on a target without a managed heap the service raises
 /// the error 14.
@@ -1986,8 +2006,9 @@ pub unsafe extern "C" fn azro_dict_get(
 /// cannot hold the growth is `AZ_ERR_OUT_OF_MEMORY` (15), with the dict
 /// unchanged. A key of a kind the language refuses is `AZ_ERR_TYPE` (8) with
 /// `unhashable type: <type>`. The key and the value are any boxes R28 admits;
-/// another is `AZ_ERR_INTERNAL`, as are a box of another kind for the dict,
-/// the all-zero box and a handle that names no live dict. The service may
+/// another is `AZ_ERR_INTERNAL`, as are the all-zero box and a handle that
+/// names no live dict; a box of another kind of a value for the dict is
+/// `AZ_ERR_TYPE` (8) with `expected dict, got <type>`. The service may
 /// allocate and may collect (M3): the container is read again through its
 /// handle after the allocation (M2). On a target without a managed heap the
 /// service raises the error 14.

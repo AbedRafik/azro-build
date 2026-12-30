@@ -670,7 +670,7 @@ fn a_scalar_passed_to_a_box_parameter_is_refused_before_the_lowering() {
             .expect_err("a bare scalar is refused for a box parameter");
     assert_eq!(report.id, "V2", "{report}");
     assert!(
-        report.message.contains("expected list, got int"),
+        report.message.contains("expected list or dict, got int"),
         "{report}"
     );
     // A box passed to the same parameter is taken as it is, and a scalar

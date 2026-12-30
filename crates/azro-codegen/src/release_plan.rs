@@ -645,6 +645,11 @@ fn raises(op: &azro_ir::Op) -> bool {
             | Op::ListGet { .. }
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
+            | Op::DictNew { .. }
+            | Op::DictLen { .. }
+            | Op::DictGet { .. }
+            | Op::DictSet { .. }
+            | Op::DictHas { .. }
     )
 }
 

@@ -31,7 +31,7 @@ fn a_scalar_passed_to_a_parameter_annotated_list_is_refused_with_a_type_error() 
     assert_eq!(report.id, "V2", "{report}");
     assert!(
         report.message.contains("argument 1 of @push")
-            && report.message.contains("expected list, got int"),
+            && report.message.contains("expected list or dict, got int"),
         "{report}"
     );
 }
