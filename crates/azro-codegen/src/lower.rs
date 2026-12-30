@@ -1214,14 +1214,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
         }
         if let Some((key, _)) = self.handle_of.get_key_value(id.as_str()) {
-            sources.insert(key);
+            sources.insert(*key);
         }
         while let Some(current) = queue.pop() {
             if !seen.insert(current) {
                 continue;
             }
             if let Some((key, _)) = self.handle_of.get_key_value(current) {
-                sources.insert(key);
+                sources.insert(*key);
                 continue;
             }
             for block in &self.ir.blocks {
@@ -2400,7 +2400,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .map_err(build)?
                     .into_float_value(),
             ),
-            Kind::Bool => Val::Bool(self.builder.build_int_truncate(payload, self.abi.i8, "")),
+            Kind::Bool => Val::Bool(
+                self.builder
+                    .build_int_truncate(payload, self.abi.i8, "")
+                    .map_err(build)?,
+            ),
             _ => Val::Int(payload),
         })
     }
@@ -3173,6 +3177,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .ty
                     .clone()
                     .expect("call writes its result type; R1");
+                // D-C10 (AZ-0099, slice 4c): a returned box takes the release
+                // of the handle it carries over to this function.
+                let is_box = callee_result == Type::Dynamic;
                 let lowered = match (callee_result, call.try_as_basic_value()) {
                     // A function that returns nothing gives the null value.
                     (Type::None, ValueKind::Instruction(_)) => Some(Val::Box(self.none_box())),
@@ -3201,11 +3208,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     ) => Some(Val::Box(struct_)),
                     _ => unreachable!("a call returns the type of its declaration"),
                 };
-                // D-C10: a returned box takes the release of the handle it
-                // carries over to this function.
-                if let Some(Val::Box(boxed)) = lowered
-                    && callee_result == Type::Dynamic
-                {
+                if is_box && let Some(Val::Box(boxed)) = lowered {
                     let defined = result.expect("a call writes its result; R1");
                     self.take_returned_handle(defined, boxed, position)?;
                 }
