@@ -68,10 +68,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Debug tests
         if: always()
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Release tests
         if: always()
-        run: cargo test --workspace --release --locked
+        run: cargo test --workspace --release --locked --no-fail-fast
   windows:
     name: Windows debug and release tests
     runs-on: windows-latest
@@ -93,10 +93,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-rust-1.100.1-
       - name: Debug tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Release tests
         if: always()
-        run: cargo test --workspace --release --locked
+        run: cargo test --workspace --release --locked --no-fail-fast
   llvm-check:
     name: Linux LLVM 23.1 compile check
     # The first answer of the CI under LLVM: the two crates that carry the feature
@@ -182,7 +182,7 @@ jobs:
       - name: Build the slice runtime
         run: cargo build -p azro-runtime --locked
       - name: Feature tests
-        run: cargo test -p azro-codegen --features llvm23-1 --locked -- --nocapture
+        run: cargo test -p azro-codegen --features llvm23-1 --locked --no-fail-fast -- --nocapture
       - name: Feature clippy
         if: always()
         run: cargo clippy -p azro-codegen --all-targets --features llvm23-1 --locked -- -D warnings
@@ -191,7 +191,7 @@ jobs:
         # (`azroc build`, `azroc run` through the native entry) and every test gated by the
         # feature, which compiles and runs a program. Without the feature the same suite runs
         # in the Linux and Windows jobs, where the gated tests are compiled out.
-        run: cargo test -p azroc --features llvm23-1 --locked -- --nocapture
+        run: cargo test -p azroc --features llvm23-1 --locked --no-fail-fast -- --nocapture
       - name: Native command clippy
         if: always()
         run: cargo clippy -p azroc --all-targets --features llvm23-1 --locked -- -D warnings
