@@ -18,13 +18,17 @@
 //! position of the function, which resolves to the point after its last
 //! statement. The assignment releases resolve to the `at` point of their
 //! statement, before its first instruction. A point in a block no edge
-//! reaches is refused.
+//! reaches is refused. A last use that lies inside the statement that
+//! allocates a new value of its owner (`a = alloc int(*a)`) is released
+//! before that allocation and after its read ([`before_allocation`]): the
+//! `after` of the statement would release the new block.
 //!
 //! What the plan holds:
 //!
 //! | Table of the analysis | Point of the IR | Where the lowering emits it |
 //! |---|---|---|
 //! | a last-use site ([`LastUseRelease`]) | `after` of the statement after which the release runs; before a statement that may fail of the same block (A8, `before_raise`), before its instruction; at the end of the block of the last use (A8, `at_terminator`), the entry of its terminator | before the instruction of that index, or before the terminator |
+//! | a last-use site whose last use lies inside the statement that allocates a new value of its owner (AZ-0145, BACKEND-75) | before that `mem.block.alloc` instruction, after the read of the statement | before the instruction of that index |
 //! | an assignment release ([`ImplicitRelease`]) | `at` of the assignment | before its first instruction |
 //! | the cleanup of a `Return` exit ([`Cleanup`]) | `after` of the `return`, or the end of the function | before the return, at the terminator of that block |
 //! | the ladder, the cleanup of the exit `ErrorBlock` ([`Cleanup`]) | the entry of the `err` block, whatever the position of the table | first in that block, before its `ret_err` |
@@ -285,6 +289,16 @@ pub enum PlanError {
         owner: String,
         cause: &'static str,
     },
+    /// A site whose last use lies inside the statement that allocates a new
+    /// value of its owner, in a block that reads a former value of the owner
+    /// after that allocation (AZ-0145, BACKEND-75): the release, placed
+    /// before the allocation, would free the block that read needs. The
+    /// translation and the ownership analysis disagree.
+    ReadAfterAllocation {
+        function: String,
+        position: String,
+        owner: String,
+    },
 }
 
 impl std::fmt::Display for PlanError {
@@ -340,6 +354,15 @@ impl std::fmt::Display for PlanError {
                 f,
                 "{function}: the owner `{owner}` is released at the end of the block of its last use at \
                  {position}, where {cause}: the translation and the ownership analysis disagree"
+            ),
+            Self::ReadAfterAllocation {
+                function,
+                position,
+                owner,
+            } => write!(
+                f,
+                "{function}: the owner `{owner}` is released before the allocation that defines it \
+                 at {position}, where the Typed IR reads its former block after that allocation"
             ),
         }
     }
@@ -443,36 +466,26 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
     let mut sites: BTreeMap<IrPoint, Vec<ReleaseEntry>> = BTreeMap::new();
     for site in &explicit.analysis.last_use_releases {
         let owner = owner_of_place(&site.place).ok_or_else(|| not_an_owner(&site.place))?;
+        let plan_owner = result
+            .owners
+            .iter()
+            .find(|candidate| candidate.name == owner)
+            .expect("an owner of the plan");
         let point = match site.before_raise {
             // A8: the release runs before the operation that may fail whose
             // entry is the point of the site, never after it.
-            Some(raise) => before_raise_of(
-                function,
-                explicit,
-                &raise,
-                owner,
-                result
-                    .owners
-                    .iter()
-                    .find(|candidate| candidate.name == owner)
-                    .expect("an owner of the plan"),
-            )?,
+            Some(raise) => before_raise_of(function, explicit, &raise, owner, plan_owner)?,
             // A8: a statement that may fail in a block the block of the site
             // reaches: the release runs at the entry of the terminator of
             // the IR block that holds the last read of the owner.
-            None if site.at_terminator => terminator_after_use(
-                function,
-                explicit,
-                &site.position,
-                owner,
-                result
-                    .owners
-                    .iter()
-                    .find(|candidate| candidate.name == owner)
-                    .expect("an owner of the plan"),
-            )?,
+            None if site.at_terminator => {
+                terminator_after_use(function, explicit, &site.position, owner, plan_owner)?
+            }
             None => after_of(function, explicit, &site.position)?,
         };
+        // The last use lies inside the statement that allocates a new value
+        // of the owner: the release precedes that allocation (BACKEND-75).
+        let point = before_allocation(function, explicit, &site.position, plan_owner, point)?;
         let entry = entry_of(&site.place, site.mode, &site.position)?;
         push_unique(&mut sites, point, entry);
     }
@@ -741,6 +754,84 @@ fn terminator_after_use(
             index: block.instrs.len(),
         },
     )
+}
+
+/// The point of a site whose last use lies inside the statement that
+/// allocates a new value of its owner (AZ-0145, BACKEND-75; F1 of the
+/// findings of BACKEND-73): the reassignment `a = alloc int(*a)`, `a = alloc
+/// int(*a + 1)`, `a = alloc int(boom(*a))`. The last use of the old block is
+/// the read inside the statement that defines the owner, and the point the
+/// site resolves to by A1, the `after` of that statement, follows its
+/// allocation: released there, the slot holds the address of the new block,
+/// which is released before its read, released again by the site or the exit
+/// that follows, while the first block is never released.
+///
+/// The release is placed before the instruction of that allocation instead:
+/// the allocation of the statement whose result is a value of the owner. The
+/// read of the old block precedes it (the argument of the allocation was
+/// evaluated before, and a value of the owner defined later reads as the new
+/// block), and it precedes R20: on the error edge of the allocation the old
+/// block is released already. The second pass of the analysis treats the site
+/// as a move out of the owner, so the ladder names the owner for that edge
+/// under a drop flag alone, which the release clears, and the definition
+/// publishes no assignment release: one release of the old block. A point
+/// that precedes the allocation, or that lies in another block, is kept. The
+/// rest of the block after the allocation must read none of the former
+/// values of the owner: a read there would need the block the release frees,
+/// and the translation and the analysis disagree
+/// ([`PlanError::ReadAfterAllocation`]).
+fn before_allocation(
+    function: &Function,
+    explicit: &ExplicitFunction,
+    position: &Position,
+    owner: &PlanOwner,
+    point: IrPoint,
+) -> Result<IrPoint, PlanError> {
+    let Some(statement) = statement_at(explicit, position) else {
+        return Ok(point);
+    };
+    let uses_owner = |value: &ValueId| owner.values.contains(value);
+    for block in &function.blocks {
+        for (index, instruction) in block.instrs.iter().enumerate() {
+            // The event of an allocation carries the start of its statement,
+            // the instruction of the Typed IR the start of the `alloc`
+            // expression: that one is found inside the statement.
+            let allocated = matches!(instruction.op, azro_ir::Op::MemBlockAlloc { .. })
+                && instruction.result.iter().any(uses_owner)
+                && statement.contains(Position::new(
+                    instruction.loc.line as usize,
+                    instruction.loc.column as usize,
+                ));
+            if !allocated || point.block != block.label.as_str() || point.index <= index {
+                continue;
+            }
+            let Some(result) = &instruction.result else {
+                continue;
+            };
+            let former = |value: &ValueId| uses_owner(value) && value != result;
+            let read_after = block.instrs[index + 1..]
+                .iter()
+                .any(|later| match &later.op {
+                    azro_ir::Op::MemBlockRead { pointer } => former(pointer),
+                    azro_ir::Op::MemBlockBorrow { owner: value }
+                    | azro_ir::Op::MemBlockRelease { owner: value } => former(value),
+                    _ => false,
+                });
+            if read_after {
+                return Err(PlanError::ReadAfterAllocation {
+                    function: explicit.name.clone(),
+                    position: position.to_string(),
+                    owner: owner.name.clone(),
+                });
+            }
+            let before = IrPoint {
+                block: block.label.to_string(),
+                index,
+            };
+            return check(function, explicit, position, before);
+        }
+    }
+    Ok(point)
 }
 
 /// The statement that holds `position`: the smallest one whose span contains

@@ -218,11 +218,48 @@ fn native(
 /// is the one of [`link_executable`] with the object of the hook and the two
 /// `--wrap` options; the path of the program comes back.
 fn link_hooked(compiled: &CompiledSlice, options: &CompileOptions, fail_at: u32) -> PathBuf {
+    link_with_hook(
+        compiled,
+        options,
+        &format!("hooked.{fail_at}"),
+        &hook(fail_at),
+    )
+}
+
+/// The text of [`HOOK`] with its allocation number.
+fn hook(fail_at: u32) -> String {
+    HOOK.replace("@FAIL_AT@", &fail_at.to_string())
+}
+
+/// The line the counting hook prints on stderr for each allocation of the
+/// generated code.
+const ALLOCATED: &str = "allocate\n";
+
+/// The text of [`HOOK`] that announces each call of R20 too ([`ALLOCATED`]):
+/// the counts of the allocations and of the releases of a run.
+fn counting_hook(fail_at: u32) -> String {
+    let counted = "    allocations += 1;\n";
+    let text = hook(fail_at);
+    assert!(text.contains(counted), "the hook counts its allocations");
+    text.replace(
+        counted,
+        "    allocations += 1;\n    fputs(\"allocate\\n\", stderr);\n",
+    )
+}
+
+/// Links `compiled` with the runtime and the hook `hook`, already holding its
+/// allocation number, under the name `name`: [`link_hooked`] with another
+/// text of the hook.
+fn link_with_hook(
+    compiled: &CompiledSlice,
+    options: &CompileOptions,
+    name: &str,
+    hook: &str,
+) -> PathBuf {
     let dir = &options.out_dir;
-    let shim = dir.join("hook.c");
-    let shim_object = dir.join(format!("hook.{fail_at}.o"));
-    std::fs::write(&shim, HOOK.replace("@FAIL_AT@", &fail_at.to_string()))
-        .expect("the hook is written");
+    let shim = dir.join(format!("hook.{name}.c"));
+    let shim_object = dir.join(format!("hook.{name}.o"));
+    std::fs::write(&shim, hook).expect("the hook is written");
     let compiler = c_compiler();
     let compiled_shim = Command::new(&compiler)
         .arg("-c")
@@ -237,7 +274,7 @@ fn link_hooked(compiled: &CompiledSlice, options: &CompileOptions, fail_at: u32)
         String::from_utf8_lossy(&compiled_shim.stderr)
     );
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
-    let program = dir.join(format!("program.hooked.{fail_at}"));
+    let program = dir.join(format!("program.{name}"));
     let linked = Command::new(&compiler)
         .arg(&compiled.object_path)
         .arg(&shim_object)
@@ -1045,5 +1082,168 @@ fn a_last_use_before_a_raising_operation_of_another_block_is_released_before_the
             ),
             "{arguments}: {stderr}"
         );
+    }
+}
+
+/// Whether the instruction of `text` at `at` stands in a block of the ladder
+/// of the block of error handling (a label `ladder.`).
+fn in_the_ladder(text: &str, at: usize) -> bool {
+    let start = text[..at].rfind("\n\n").map_or(0, |start| start + 2);
+    text[start..]
+        .lines()
+        .next()
+        .is_some_and(|line| line.trim_start().starts_with("ladder."))
+}
+
+/// The positions in `text` of the calls of `needle` on the ordinary path:
+/// outside the blocks of the ladder, in the order of the text.
+fn ordinary_path(text: &str, needle: &str) -> Vec<usize> {
+    text.match_indices(needle)
+        .filter(|(at, _)| !in_the_ladder(text, *at))
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The counts of the counting hook in the stderr of a run: its allocations
+/// and its releases.
+fn counts(stderr: &str) -> (usize, usize) {
+    (
+        stderr.matches(ALLOCATED).count(),
+        stderr.matches(RELEASED).count(),
+    )
+}
+
+/// AZ-0145 (BACKEND-75; F1 of the findings of BACKEND-73): an owner reassigned
+/// from a read of itself, `a = alloc int(*a)`. The last use of the old block
+/// is the read inside the statement that allocates the new one, so the site
+/// of the old block lies inside that statement. The plan places its release
+/// after the read and before the allocation (R20): on the ordinary path each
+/// block is released once and the new block is read intact; on the error edge
+/// of the new allocation the old block is released already and the ladder
+/// releases nothing again. Before the repair the site resolved to the `after`
+/// of the statement, after the new address was stored in the slot: the new
+/// block was released before its read and released twice, and the first block
+/// was never released. When the statement reads the owner after a call that
+/// may fail, the old block is held across the call and the ladder releases it
+/// there, under the drop flag the release of the site then clears.
+#[test]
+fn an_owner_reassigned_from_a_read_of_itself_releases_each_block_once() {
+    let boom = "fn boom(x: int) -> int:\n    return 1 // x\n\n";
+    // The reassignment, what `? hold(2)` prints, and the argument of `hold`
+    // that makes the call of the statement fail (`boom(0)` raises): one
+    // release on that failure, by the release of the site when it precedes
+    // the call, by the ladder when the call precedes the read.
+    for (name, reassignment, printed, failing_call) in [
+        ("read", "a = alloc int(*a)", "2\n", None),
+        ("sum", "a = alloc int(*a + 1)", "3\n", None),
+        ("call", "a = alloc int(boom(*a))", "0\n", Some(0)),
+        (
+            "call_then_read",
+            "a = alloc int(boom(c - 1) + *a)",
+            "3\n",
+            Some(1),
+        ),
+    ] {
+        let source = |argument: u32| {
+            format!(
+                "{boom}fn hold(c: int) mem explicit -> int:\n    own a = alloc int(c)\n    \
+                 {reassignment}\n    return *a\n\n? hold({argument})\n"
+            )
+        };
+        let tag = format!("reassign_{name}");
+        let (plan, compiled, options) = compile(&source(2), &tag);
+        let hold = function_text(&compiled.ir_before, &tag, "hold");
+        // The ordinary path: two allocations and two releases, the first of
+        // them between the two allocations, the second after the last.
+        let allocations = ordinary_path(hold, R20_CALL);
+        let releases = ordinary_path(hold, R21_CALL);
+        assert_eq!(
+            (allocations.len(), releases.len()),
+            (2, 2),
+            "{name}: {hold}"
+        );
+        assert!(
+            allocations[0] < releases[0]
+                && releases[0] < allocations[1]
+                && allocations[1] < releases[1],
+            "{name}: the old block is released after its allocation and before the new one:\n{hold}"
+        );
+        // A call before the read keeps the old block until it returns: one
+        // drop flag and one rung of the ladder; otherwise neither.
+        let held_across_the_call = name == "call_then_read";
+        assert_eq!(
+            (
+                ladder_labels(hold, ".release").len(),
+                hold.matches("alloca i8").count(),
+                plan.release_count
+            ),
+            (
+                usize::from(held_across_the_call),
+                usize::from(held_across_the_call),
+                2 + usize::from(held_across_the_call)
+            ),
+            "{name}: {plan:?}\n{hold}"
+        );
+        // The native run: each block is released once and the new block is
+        // read intact (`*a` of the new block is the old value).
+        let output = run_hooked(&link_with_hook(
+            &compiled,
+            &options,
+            "counted",
+            &counting_hook(0),
+        ));
+        let (stdout, stderr) = lines(&output);
+        assert_eq!(
+            (
+                output.status.code(),
+                stdout.as_str(),
+                counts(&stderr),
+                stderr.replace(ALLOCATED, "").replace(RELEASED, "").as_str()
+            ),
+            (Some(0), printed, (2, 2), ""),
+            "{name}: {stderr}"
+        );
+        // The new allocation fails (error 13): the old block was released
+        // before R20 and the error edge releases nothing again.
+        let output = run_hooked(&link_with_hook(
+            &compiled,
+            &options,
+            "counted_fail",
+            &counting_hook(2),
+        ));
+        let (stdout, stderr) = lines(&output);
+        assert_eq!(
+            (output.status.code(), stdout.as_str(), counts(&stderr)),
+            (Some(1), "", (2, 1)),
+            "{name}: {stderr}"
+        );
+        assert!(
+            stderr.contains("error: size limit exceeded: "),
+            "{name}: the error of the allocation is reported: {stderr}"
+        );
+        // The call of the statement fails: the old block is released once,
+        // by the release of the site or by the ladder, and the new block is
+        // never allocated.
+        if let Some(argument) = failing_call {
+            let tag = format!("reassign_{name}_call_fails");
+            let (_, compiled, options) = compile(&source(argument), &tag);
+            let output = run_hooked(&link_with_hook(
+                &compiled,
+                &options,
+                "counted_call",
+                &counting_hook(0),
+            ));
+            let (stdout, stderr) = lines(&output);
+            assert_eq!(
+                (
+                    output.status.code(),
+                    stdout.as_str(),
+                    counts(&stderr),
+                    stderr.replace(ALLOCATED, "").replace(RELEASED, "").as_str()
+                ),
+                (Some(1), "", (1, 1), DIVISION_BY_ZERO),
+                "{name}: {stderr}"
+            );
+        }
     }
 }

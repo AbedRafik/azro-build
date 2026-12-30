@@ -3502,3 +3502,90 @@ fn a_last_use_before_a_statement_that_may_fail_of_another_block_is_released_at_t
     assert!(analysis.last_use_releases[0].at_terminator);
     assert!(!analysis.last_use_releases[1].at_terminator);
 }
+
+/// AZ-0145 (BACKEND-75; F1 of the findings of BACKEND-73): the last use of
+/// an owner lies inside the statement that defines it again, `a = alloc
+/// int(*a)`. In the body the read of the old block precedes the `Init` of
+/// the new one, and the site of the old block stands at the entry of that
+/// `Init`: the `at` point of the defining statement, with the position of
+/// the read. The `Init` defines the owner, so the site names no operation
+/// that may fail (`before_raise` is `None`); the second pass treats the site
+/// as a move out, so the `Init` publishes no assignment release and the
+/// ladder of the error edge of the allocation names nothing: the old block
+/// is released before the service R20 is called. The plan of the lowering
+/// places that release before the instruction of the allocation, after the
+/// read (`crates/azro-codegen/tests/release_plan.rs`).
+#[test]
+fn a_last_use_inside_the_statement_that_defines_the_owner_stands_at_its_entry() {
+    use azro_ownership::{BodyBuilder, LocalKind, Operand, Point, Position, analyze};
+    let at = Position::new(2, 5);
+    let statement = Position::new(3, 5);
+    let read = Position::new(3, 19);
+    let mut builder = BodyBuilder::new("hold", "probe.azro");
+    let a = builder.local("a", LocalKind::Owner, at);
+    builder.raising_init(BodyBuilder::place(a), at);
+    builder.read(BodyBuilder::place(a), read);
+    builder.raising_init(BodyBuilder::place(a), statement);
+    builder.read(BodyBuilder::place(a), Position::new(4, 13));
+    builder.return_(Operand::None, Position::new(4, 5));
+    let body = builder.finish(Position::new(5, 1));
+    assert_eq!(
+        body.blocks[0].statements[2].kind,
+        StatementKind::Init {
+            target: BodyBuilder::place(a),
+            can_fail: true
+        }
+    );
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("probe.azro"));
+    // The body: `Init` (0), `Read` (1), `Init` (2), `Read` (3), the
+    // terminator (4). Two sites: the old block at the entry of the `Init`
+    // that replaces it, the new one at the entry of the terminator, after
+    // the read of `return`.
+    assert_eq!(analysis.last_use_releases.len(), 2, "{analysis:?}");
+    let site = &analysis.last_use_releases[0];
+    assert_eq!((site.local, site.place.as_str()), (a, "a"), "{site:?}");
+    assert_eq!(site.point, Point::new(BlockId(0), 2), "{site:?}");
+    assert_eq!(site.position, read, "{site:?}");
+    assert_eq!(site.before_raise, None, "{site:?}");
+    assert_eq!(site.mode, ReleaseMode::Always, "{site:?}");
+    assert_eq!(
+        analysis.last_use_releases[1].point,
+        Point::new(BlockId(0), 4),
+        "{:?}",
+        analysis.last_use_releases[1]
+    );
+    // One release of the old block: no assignment release for the `Init`
+    // and no rung of the ladder for the error edge of its allocation.
+    assert!(analysis.implicit_releases.is_empty(), "{analysis:?}");
+    assert!(
+        analysis
+            .cleanup_of(azro_ownership::ExitKind::ErrorBlock)
+            .is_empty()
+    );
+    assert!(analysis.drop_flags.is_empty(), "{analysis:?}");
+
+    // The shape whose statement reads another local after the owner: the
+    // site follows the read of the owner alone, at the entry of the next
+    // statement of the body, inside the same source statement.
+    let mut builder = BodyBuilder::new("hold", "probe.azro");
+    let c = builder.parameter("c", LocalKind::Copy, Position::new(1, 9));
+    let a = builder.local("a", LocalKind::Owner, at);
+    builder.raising_init(BodyBuilder::place(a), at);
+    builder.read(BodyBuilder::place(a), read);
+    builder.read(BodyBuilder::place(c), Position::new(3, 24));
+    builder.raising_init(BodyBuilder::place(a), statement);
+    builder.read(BodyBuilder::place(a), Position::new(4, 13));
+    builder.return_(Operand::None, Position::new(4, 5));
+    let analysis = analyze(&builder.finish(Position::new(5, 1)));
+    assert!(analysis.is_accepted(), "{}", analysis.render("probe.azro"));
+    assert_eq!(analysis.last_use_releases.len(), 2, "{analysis:?}");
+    assert_eq!(
+        analysis.last_use_releases[0].point,
+        Point::new(BlockId(0), 2),
+        "{:?}",
+        analysis.last_use_releases[0]
+    );
+    assert_eq!(analysis.last_use_releases[0].position, read);
+    assert!(analysis.implicit_releases.is_empty(), "{analysis:?}");
+}
