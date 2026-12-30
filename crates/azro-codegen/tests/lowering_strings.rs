@@ -500,10 +500,13 @@ fn the_concatenation_runs_natively() {
 /// The text of the function `name` of a lowered module, from its `define` to
 /// its closing brace.
 fn function_text<'t>(text: &'t str, name: &str) -> &'t str {
-    // The `define` line of the function, not a call of it in an earlier one.
+    // The `define` line of the function, not a call of it in an earlier one;
+    // the backend mangles the name (`@azro_fn_<n>_<module>_<n>_<name>`), so
+    // the line is the one whose name ends in `_<name>(`.
+    let suffix = format!("_{name}(");
     let start = text
         .lines()
-        .position(|line| line.starts_with("define ") && line.contains(&format!("@{name}(")))
+        .position(|line| line.starts_with("define ") && line.contains(&suffix))
         .unwrap_or_else(|| panic!("no function `{name}` in the module: {text}"));
     let offset: usize = text.lines().take(start).map(|line| line.len() + 1).sum();
     let end = offset + text[offset..].find("\n}").expect("the end of the function") + 2;
@@ -588,6 +591,37 @@ fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
         1,
         "the handle slot of the concatenation: {text}"
     );
-    every_exit_releases(text, 1, 2);
+    // Each exit of the function releases the handle exactly once: the `ret`
+    // of the function and the error edge of R18. The depth check of the
+    // prologue exits before the slot is created and releases nothing; no
+    // other block releases.
+    let mut releasing = 0;
+    for (label, lines) in blocks(text) {
+        let releases = count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE));
+        let returns = lines.iter().filter(|line| line.starts_with("ret")).count();
+        if returns == 0 {
+            assert_eq!(
+                releases, 0,
+                "{label}: a block that does not exit releases nothing"
+            );
+            continue;
+        }
+        if label == "depth_fail:" {
+            assert_eq!(
+                releases, 0,
+                "{label}: the prologue exits before the slot holds a handle"
+            );
+            continue;
+        }
+        assert_eq!(
+            releases, 1,
+            "{label}: the exit releases the handle exactly once: {text}"
+        );
+        releasing += 1;
+    }
+    assert_eq!(
+        releasing, 2,
+        "the ret and the error edge, each releasing once: {text}"
+    );
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
