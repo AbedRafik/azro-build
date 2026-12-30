@@ -57,7 +57,8 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
             ..
         } => "conversions-and-booleans",
         Op::Unary {
-            op: UnaryOp::FNeg, ..
+            op: UnaryOp::FNeg | UnaryOp::FSqrt,
+            ..
         } => "float-arithmetic",
         // `band`, `bor` and `bxor` belong to two families: on two ints to
         // 4.5, on two bools to 4.6.

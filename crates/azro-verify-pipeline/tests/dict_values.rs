@@ -284,22 +284,16 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
         ),
         ("x = 1\n? x.name\n", "a field access"),
         ("xs = [1]\n? xs.name\n", "a field access"),
-        // A comparison of two boxed values keeps its refusal (the slice 4e).
-        (
-            "xs = [1, 2]\n? xs == xs\n",
-            "the operator `==` on a boxed value",
-        ),
-        (
-            "d = {\"a\": 1}\n? d[\"a\"] == d[\"a\"]\n",
-            "the operator `==` on a boxed value",
-        ),
+        // The equality of two boxes and the membership in a list translate
+        // since AZ-0099, slice 4e (`tests/comparisons.rs`); an order of two
+        // boxes keeps its refusal.
         (
             "d = {\"a\": 1}\n? d[\"a\"] < d[\"a\"]\n",
             "the operator `<` on a boxed value",
         ),
         ("xs = [1]\nxs.name = 2\n", "an assignment to a field"),
         ("x = 1\nx.name = 2\n", "an assignment to a field"),
-        ("? 1 in [1, 2]\n", "`in`"),
+        ("? 1 in 2\n", "`in`"),
         ("d = {}\n? d.append(1)\n", "a call of `append`"),
         ("d = {}\n? d[0:1]\n", "a slice"),
     ] {

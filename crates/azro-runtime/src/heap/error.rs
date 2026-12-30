@@ -74,6 +74,15 @@ pub enum HeapError {
         /// The type of the key, in lower case.
         ty: String,
     },
+    /// A comparison of two values (R35) walked deeper than
+    /// [`super::MAX_COMPARISON_DEPTH`] nested containers without meeting two
+    /// references to one object: the walk would not end on two distinct
+    /// containers that contain themselves. Code 9, `AZ_ERR_VALUE`, with the
+    /// limit in the text (AZ-0099, slice 4e).
+    ComparisonTooDeep {
+        /// The depth the comparison passed.
+        max: usize,
+    },
     /// The collector failed in a way the runtime cannot recover from; the
     /// string says how. Code 7, `AZ_ERR_INTERNAL`.
     Runtime(String),
@@ -93,6 +102,7 @@ impl HeapError {
             Self::Index { .. } => err::INDEX,
             Self::Key { .. } => err::KEY,
             Self::Unhashable { .. } => err::TYPE,
+            Self::ComparisonTooDeep { .. } => err::VALUE,
         }
     }
 
@@ -123,6 +133,10 @@ impl HeapError {
                 msg: format!("unhashable type: {ty}"),
             }
             .to_string(),
+            Self::ComparisonTooDeep { max } => RuntimeError::ValueError {
+                msg: format!("comparison nested deeper than {max}"),
+            }
+            .to_string(),
             Self::Runtime(detail) => format!("internal error: the managed heap failed: {detail}"),
         }
     }
@@ -151,6 +165,12 @@ mod tests {
         assert_eq!(err::SIZE_LIMIT, 13);
         assert_eq!(err::INDEX, 17);
         assert_eq!(err::KEY, 18);
+        assert_eq!(err::VALUE, 9);
+        assert_eq!(HeapError::ComparisonTooDeep { max: 512 }.code(), err::VALUE);
+        assert_eq!(
+            HeapError::ComparisonTooDeep { max: 512 }.text(),
+            "value error: comparison nested deeper than 512"
+        );
         let index = HeapError::Index { index: 3, len: 3 };
         assert_eq!(index.code(), err::INDEX);
         assert_eq!(index.text(), "index out of range: 3, length 3");

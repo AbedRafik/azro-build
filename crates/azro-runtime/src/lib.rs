@@ -138,6 +138,10 @@ pub mod err {
     /// the retired interpreter printed it (the decision (266) of the
     /// Director).
     pub const TYPE: i32 = 8;
+    /// 9: `value error: <detail>` (6.1). R35 records it for a comparison
+    /// of two values nested deeper than the limit of the heap, where the
+    /// walk of their containers would not end (AZ-0099, slice 4e).
+    pub const VALUE: i32 = 9;
     /// 13: `size limit exceeded: <limit>` (6.1). R18 raises it for a string
     /// longer than 10,000,000 characters (3.2); the explicit domain raises it
     /// for a size that overflows.
@@ -1320,6 +1324,58 @@ pub unsafe extern "C" fn azro_err_type_check(
     })
 }
 
+/// R37: `azro_status_t azro_err_not_indexable(azro_thread_t* ctx, const azro_value_t* v, uint8_t store)`.
+///
+/// The refusal of a subscript on a value of a kind the language does not
+/// index (AZ-0099, TYPES-19). The lowering calls it on the branch of its
+/// dispatch on the kind byte where the box is neither `AZVK_DICT`,
+/// `AZVK_LIST`, `AZVK_STR_STATIC` nor `AZVK_STR`. It stores the code 8 with the detail
+/// `<type> does not support indexing`, or `<type> does not support item
+/// assignment` when `store` is nonzero, where `<type>` names the kind of the
+/// box through [`kind_name`], and returns the code: the two texts of the
+/// subscript of the retired interpreter (`do_index` and the item
+/// assignment). The all-zero box `AZVK_INVALID` and a null pointer are
+/// `AZ_ERR_INTERNAL`, as for R16. The service allocates nothing and never
+/// collects (M3); `v` is borrowed for the call.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `v` points to a box
+/// borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_not_indexable(
+    ctx: *mut AzroThread,
+    v: *const AzroValue,
+    store: u8,
+) -> i32 {
+    guarded(ctx, "azro_err_not_indexable", || {
+        // SAFETY: `v` points to a box borrowed for the call.
+        let Some(value) = (unsafe { v.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_not_indexable received no box")),
+            );
+        };
+        let kind = value.kind();
+        if kind == kind::INVALID {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_err_not_indexable received an invalid box of kind 0"
+                )),
+            );
+        }
+        let msg = if store == 0 {
+            format!("{} does not support indexing", kind_name(kind))
+        } else {
+            format!("{} does not support item assignment", kind_name(kind))
+        };
+        set_error(ctx, err::TYPE, RuntimeError::TypeError { msg }.to_string())
+    })
+}
+
 /// The list the box `list` names, for the services R24 to R27: a box of kind
 /// `AZVK_LIST` whose handle names a live list container. A box of another
 /// kind of a value is refused with the type error `expected list, got
@@ -2186,6 +2242,298 @@ pub unsafe extern "C" fn azro_dict_has(
                 err::OK
             }
             Err(code) => code,
+        }
+    })
+}
+
+/// R33: `azro_status_t azro_list_has(azro_thread_t* ctx, const azro_value_t* list, const azro_value_t* element, uint8_t* out)`.
+///
+/// Writes 1 to `*out` when an element of the list equals `*element` and 0
+/// otherwise, on `AZ_OK`: the `in` of the language on a list, which raises
+/// nothing for an absent element. The equality of an element is that of R35.
+/// A box of another kind than a list is the error 8 (`expected list, got
+/// <kind>`); the all-zero box, a reserved kind, a handle that names no live
+/// slot and a null `out` are the error 7. The service allocates nothing and
+/// never collects (M3); no store, no barrier. On a target without a managed
+/// heap the service raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `list` and `element` point
+/// to boxes borrowed for the call; `out` is a caller-owned byte, written only
+/// on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_list_has(
+    ctx: *mut AzroThread,
+    list: *const AzroValue,
+    element: *const AzroValue,
+    out: *mut u8,
+) -> i32 {
+    guarded(ctx, "azro_list_has", || {
+        // SAFETY: `ctx` is live and `list` points to a box, per the contract.
+        let list = match unsafe { list_box(ctx, list, "azro_list_has") } {
+            Ok(list) => list,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_list_has received a null out pointer")),
+            );
+        }
+        // SAFETY: `element` points to a box borrowed for the call.
+        let Some(element) = (unsafe { element.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_list_has received no element box")),
+            );
+        };
+        let element = match element_of(ctx, element) {
+            Ok(element) => element,
+            Err(code) => return code,
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let has = heap::list_has(unsafe { &mut *ctx }, &list, element);
+        match has {
+            Ok(has) => {
+                // SAFETY: `out` is the caller's byte.
+                unsafe { *out = u8::from(has) };
+                err::OK
+            }
+            Err(error) => record(ctx, error),
+        }
+    })
+}
+
+/// R34: `azro_status_t azro_is_same(azro_thread_t* ctx, const azro_value_t* a, const azro_value_t* b, uint8_t* out)`.
+///
+/// Writes 1 to `*out` when the boxes `*a` and `*b` name the same object and 0
+/// otherwise, on `AZ_OK`: the `is` of the language on two boxes (M4). Two
+/// boxes that carry a handle (`AZVK_STR`, `AZVK_LIST`, `AZVK_DICT`) name the
+/// same object when the references their slots hold at the call are equal;
+/// two boxes that carry none are the same value when their kinds and their
+/// words are equal, so `null is null`; a box that carries a handle and a box
+/// that carries none are never the same. The all-zero box, a reserved kind
+/// and a handle that names no live slot, or the slot of an object of another
+/// kind, are the error 7; a null `out` is the error 7. The service allocates
+/// nothing and never collects (M3); no store, no barrier. On a target without
+/// a managed heap the service raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `a` and `b` point to boxes
+/// borrowed for the call; `out` is a caller-owned byte, written only on
+/// `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_is_same(
+    ctx: *mut AzroThread,
+    a: *const AzroValue,
+    b: *const AzroValue,
+    out: *mut u8,
+) -> i32 {
+    guarded(ctx, "azro_is_same", || {
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_is_same received a null out pointer")),
+            );
+        }
+        // SAFETY: `a` and `b` point to boxes borrowed for the call.
+        let (Some(a), Some(b)) = (unsafe { a.as_ref() }, unsafe { b.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_is_same received no box")),
+            );
+        };
+        let same = element_of(ctx, a).and_then(|a| {
+            element_of(ctx, b)
+                .and_then(|b| heap::same_object(&a, &b).map_err(|error| record(ctx, error)))
+        });
+        match same {
+            Ok(same) => {
+                // SAFETY: `out` is the caller's byte.
+                unsafe { *out = u8::from(same) };
+                err::OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// R35: `azro_status_t azro_value_eq(azro_thread_t* ctx, const azro_value_t* a, const azro_value_t* b, uint8_t* out)`.
+///
+/// Writes 1 to `*out` when the values `*a` and `*b` are equal and 0 otherwise,
+/// on `AZ_OK`: the `==` of the language on two boxes. Two numbers compare as
+/// `double`s (the decision (161)); two strings by their bytes; two lists when
+/// their elements are equal in order; two dicts when every key of one is a
+/// key of the other with an equal value; a function is equal to itself alone;
+/// values of different kinds are never equal. Two references to one object
+/// are equal without a walk; a path of distinct containers nested deeper than
+/// the limit of the heap is the error 9 (`value error: comparison nested
+/// deeper than 512`). The all-zero box, a reserved kind and a handle that
+/// names no live slot are the error 7; a null `out` is the error 7. The
+/// service allocates nothing and never collects (M3); no store, no barrier.
+/// On a target without a managed heap the service raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `a` and `b` point to boxes
+/// borrowed for the call; `out` is a caller-owned byte, written only on
+/// `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_value_eq(
+    ctx: *mut AzroThread,
+    a: *const AzroValue,
+    b: *const AzroValue,
+    out: *mut u8,
+) -> i32 {
+    guarded(ctx, "azro_value_eq", || {
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_value_eq received a null out pointer")),
+            );
+        }
+        // SAFETY: `a` and `b` point to boxes borrowed for the call.
+        let (Some(a), Some(b)) = (unsafe { a.as_ref() }, unsafe { b.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_value_eq received no box")),
+            );
+        };
+        let equal = element_of(ctx, a).and_then(|a| {
+            element_of(ctx, b).and_then(|b| {
+                heap::values_equal(unsafe { &*ctx }, &a, &b).map_err(|error| record(ctx, error))
+            })
+        });
+        match equal {
+            Ok(equal) => {
+                // SAFETY: `out` is the caller's byte.
+                unsafe { *out = u8::from(equal) };
+                err::OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// R36: `azro_status_t azro_str_contains(azro_thread_t* ctx, const azro_value_t* text, const azro_value_t* part, uint8_t* out)`.
+///
+/// Writes 1 to `*out` when the bytes of `*part` occur in the bytes of `*text`
+/// and 0 otherwise, on `AZ_OK`: the `in` of the language on a string. An
+/// empty `part` occurs in every text. Each operand is a string box, static or
+/// managed; a managed one is read through its handle at the call (M1, M7). A
+/// box of a kind that is not a string is the error 8 (`type error: expected
+/// str, got <kind>`); the all-zero box, a handle that names no live slot or
+/// the slot of an object of another kind, and a null `out` are the error 7.
+/// The service allocates nothing and never collects (M3). On a target without
+/// a managed heap two static strings are served and a managed one raises the
+/// error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `text` and `part` point to
+/// boxes borrowed for the call, whose `AZVK_STR_STATIC` bytes outlive it;
+/// `out` is a caller-owned byte, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_str_contains(
+    ctx: *mut AzroThread,
+    text: *const AzroValue,
+    part: *const AzroValue,
+    out: *mut u8,
+) -> i32 {
+    guarded(ctx, "azro_str_contains", || {
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_str_contains received a null out pointer"
+                )),
+            );
+        }
+        // SAFETY: `text` and `part` point to boxes borrowed for the call.
+        let (Some(text), Some(part)) = (unsafe { text.as_ref() }, unsafe { part.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_str_contains received no box")),
+            );
+        };
+        for value in [text, part] {
+            let kind = value.kind();
+            if matches!(kind, kind::STR_STATIC | kind::STR) {
+                continue;
+            }
+            return if kind == kind::INVALID || kind >= kind::LIST_STORAGE {
+                set_error(
+                    ctx,
+                    err::INTERNAL,
+                    internal(format_args!(
+                        "azro_str_contains received an invalid box of kind {kind}"
+                    )),
+                )
+            } else {
+                set_error(
+                    ctx,
+                    err::TYPE,
+                    RuntimeError::TypeError {
+                        msg: format!("expected str, got {}", kind_name(kind)),
+                    }
+                    .to_string(),
+                )
+            };
+        }
+        // SAFETY: both boxes carry a string, as checked above.
+        let (Some(text), Some(part)) = (unsafe { string_operand(text) }, unsafe {
+            string_operand(part)
+        }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_str_contains received a box of a string it cannot read"
+                )),
+            );
+        };
+        let contains = |text: &[u8], part: &[u8]| {
+            part.is_empty() || text.windows(part.len()).any(|window| window == part)
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let ctx = unsafe { &mut *ctx };
+        let found = match (text, part) {
+            (heap::StringOperand::Static(x), heap::StringOperand::Static(y)) => Ok(contains(x, y)),
+            (heap::StringOperand::Handle(x), heap::StringOperand::Static(y)) => {
+                heap::with_string_handle(ctx, x, |x| contains(x, y))
+            }
+            (heap::StringOperand::Static(x), heap::StringOperand::Handle(y)) => {
+                heap::with_string_handle(ctx, y, |y| contains(x, y))
+            }
+            (heap::StringOperand::Handle(x), heap::StringOperand::Handle(y)) => {
+                heap::with_two_string_handles(ctx, x, y, contains)
+            }
+        };
+        match found {
+            Ok(found) => {
+                // SAFETY: `out` is the caller's byte.
+                unsafe { *out = u8::from(found) };
+                err::OK
+            }
+            Err(error) => set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_str_contains received a box of kind {} it cannot read: {}",
+                    kind::STR,
+                    error.text()
+                )),
+            ),
         }
     })
 }
@@ -3466,6 +3814,33 @@ mod tests {
     /// alone; a box of another kind records the code 8 with the accepted
     /// kinds in ascending order joined by `or`, and the kind of the box; the
     /// text of the index of a list is that of the recorded case
+    /// R37 (AZ-0099, TYPES-19): the two texts of the retired interpreter on
+    /// a value of a kind it does not index, the kind named; the invalid box
+    /// and a null pointer are an internal error.
+    #[test]
+    fn not_indexable_names_the_kind_for_a_read_and_for_a_store() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let int = boxed(kind::INT, 0, 1);
+        let float = boxed(kind::FLOAT, 0, 1.0f64.to_bits());
+        let invalid = boxed(kind::INVALID, 0, 0);
+        // SAFETY: `ctx` is live and owned by this test; the boxes are local.
+        unsafe {
+            assert_eq!(azro_err_not_indexable(ctx, &int, 0), err::TYPE);
+            assert_eq!(ctx.pending_error, 8);
+            assert_eq!(ctx.text, "type error: int does not support indexing");
+            assert_eq!(azro_err_not_indexable(ctx, &int, 1), err::TYPE);
+            assert_eq!(ctx.text, "type error: int does not support item assignment");
+            assert_eq!(azro_err_not_indexable(ctx, &float, 0), err::TYPE);
+            assert_eq!(ctx.text, "type error: float does not support indexing");
+            assert_eq!(azro_err_not_indexable(ctx, &invalid, 0), err::INTERNAL);
+            assert_eq!(
+                azro_err_not_indexable(ctx, std::ptr::null(), 1),
+                err::INTERNAL
+            );
+        }
+    }
+
     /// `list_index_type_error` (decision (186) of the Director).
     #[test]
     fn annotation_check_accepts_its_kinds_and_names_the_others() {

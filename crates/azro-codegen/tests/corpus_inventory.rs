@@ -89,6 +89,14 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "mem_explicit_probe",
         "accepted from source by the native entry (AZ-0145, slice 1b): a `mem explicit` function is translated with its ownership analysis and its releases follow the plan of the analysis through R20 and R21; the driver waits for a hand-built fixture",
     ),
+    (
+        "syntax_membership_and_identity",
+        "accepted from source by the native entry (AZ-0099, slice 4e): `in` on a list through R33, `in` on a string through R36, `in` on a dict through R32, `is` and `is not` through R34; the driver waits for a hand-built fixture",
+    ),
+    (
+        "syntax_import",
+        "accepted from source by the native entry (AZ-0121, slice 1): the four import forms of `math` bind their names, `math.sqrt` is `i2f` then `fsqrt` and `math.pi()` is a constant; the driver waits for a hand-built fixture",
+    ),
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the
@@ -212,6 +220,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0099, slice 4d): the attribute of a dict is the read of its key; the driver waits for a hand-built fixture",
     ),
     (
+        "lists_equality",
+        "accepted from source by the native entry (AZ-0099, slice 4e): `==` on two lists is the equality element by element of R35; the driver waits for a hand-built fixture",
+    ),
+    (
         "dict_argument",
         "accepted from source by the native entry (AZ-0099, slice 4d): a dict passed to a function keeps the handle of its caller (D-C10); the driver waits for a hand-built fixture",
     ),
@@ -225,7 +237,7 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
     ),
     (
         "dict_key_type_error",
-        "accepted from source by the native entry (AZ-0099, the conditions of VERIFY-53): a `str` key on a box that is no dict raises the type error of R30 by name; the driver waits for a hand-built fixture",
+        "accepted from source by the native entry (AZ-0099, the conditions of VERIFY-53): a `str` key on a value that is no dict stops the program with the type error `expected int, got str` (the dispatch on the kind byte of the box sends a list value to the index read as an int; a value of a kind the language does not index gives `<kind> does not support indexing` through R37, AZ-0099, TYPES-19); the driver waits for a hand-built fixture",
     ),
     (
         "dict_return_owned",
@@ -376,8 +388,8 @@ pub const DEFAULT_ARGUMENT: Reason = Reason::translated(
     "has a default value",
 );
 pub const IMPORT: Reason = Reason::translated(
-    "an import or an export: the translation admits one file and no module; it waits for the import of a module; no slice lifts it",
-    "an import or an export",
+    "an import of a module the native path does not know (`list`, in the five cases of L1 and the pipeline): the import of `math` is admitted since AZ-0121, slice 1; `list` waits for the services of its module in the runtime (AZ-0066, TYPES-21)",
+    "is not known to the native path",
 );
 pub const NONE_VALUE: Reason = Reason::translated(
     "the value `none`, written `null`: it waits for `const.none` and the nullable types; no slice lifts it",
@@ -398,14 +410,6 @@ pub const ANNOTATION: Reason = Reason::translated(
 pub const LIST: Reason = Reason::translated(
     "a slice of a list (`xs[a:b]`): it builds a list at run time; the literal, the index, the assignment to an index, `append` and `len` are served since AZ-0099 (slice 4b), and the slice waits for a later slice of that card",
     "a slice",
-);
-pub const MEMBERSHIP: Reason = Reason::translated(
-    "the operator `in` on a list (`2 in [1, 2]`): membership waits for the slice 4e of AZ-0099",
-    "the operator `in`",
-);
-pub const LIST_EQUALITY: Reason = Reason::translated(
-    "the equality of two lists (`[1, 2] == [1, 2]`): it waits for the slice 4e of AZ-0099 (membership, identity and the element-wise equality)",
-    "the operator `==` on a boxed value",
 );
 pub const TUPLE: Reason = Reason::translated(
     "a tuple literal and the operations on tuples: they allocate at run time; they wait for the managed heap (AZ-0099)",
@@ -497,12 +501,10 @@ const REFUSED_L0: &[Refused] = &[
         2,
         1,
     ),
-    refused("syntax_import", &IMPORT, 2, 1),
     refused("syntax_inheritance", &CLASS, 2, 1),
     refused("syntax_lambda", &DEFAULT_ARGUMENT, 5, 5),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
-    refused("syntax_membership_and_identity", &MEMBERSHIP, 2, 3),
     refused("syntax_nested_functions", &NESTED_FUNCTION, 4, 5),
     refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
     refused("syntax_pipeline", &IMPORT, 2, 1),
@@ -523,7 +525,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("list_map", &IMPORT, 4, 1),
     refused("list_map_callee_error", &IMPORT, 3, 1),
     refused("list_map_not_callable", &IMPORT, 3, 1),
-    refused("lists_equality", &LIST_EQUALITY, 2, 3),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
     refused("null_value", &NONE_VALUE, 3, 3),
     refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
@@ -900,14 +901,12 @@ reason! {
     a_class_definition_is_refused => CLASS, "class", ["class Point\n    fn sum(self)\n        return 1\n", 1, 1];
     a_capturing_lambda_is_refused => CAPTURING_LAMBDA, "capturing_lambda", ["fn make(n)\n    return x => x + n\n", 2, 12];
     a_parameter_with_a_default_value_is_refused => DEFAULT_ARGUMENT, "default_argument", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n", 1, 1];
-    an_import_is_refused => IMPORT, "import", ["import math\n", 1, 1, "from math import sqrt\n", 1, 1];
+    an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];
     a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
     a_nested_function_definition_is_refused => NESTED_FUNCTION, "nested_function", ["fn outer()\n    base = 10\n    fn inner()\n        return base\n    return inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
     a_slice_of_a_list_is_refused_with_its_construct_and_its_position => LIST, "list_slice", ["? [1, 2][0:1]\n", 1, 3];
-    membership_in_a_list_is_refused => MEMBERSHIP, "membership", ["? 2 in [1, 2]\n", 1, 3];
-    the_equality_of_two_lists_is_refused => LIST_EQUALITY, "list_equality", ["? [1, 2] == [1, 2]\n", 1, 3];
     a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [a, b] = [10, 20]\n", 1, 1, "let {name} = {\"name\": \"Ada\"}\n", 1, 1];
     a_for_loop_over_a_range_is_refused => FOR_RANGE, "for_over_range", ["for i in range(3)\n    ? i\n", 1, 1];

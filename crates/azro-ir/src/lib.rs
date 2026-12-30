@@ -153,6 +153,29 @@ named_codes! {
     }
 }
 
+impl OperatorCode {
+    /// Whether the code compares its two operands: `AZOP_EQ` to `AZOP_GE`,
+    /// `AZOP_IN`, `AZOP_NOTIN`, `AZOP_IS` and `AZOP_ISNOT`. A `dyn.binop`
+    /// with one of these codes gives a `bool` (the row of 4.11 as the slice
+    /// 4e of AZ-0099 amends it), where a code of arithmetic gives a box.
+    #[must_use]
+    pub const fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq
+                | Self::Ne
+                | Self::Lt
+                | Self::Le
+                | Self::Gt
+                | Self::Ge
+                | Self::In
+                | Self::NotIn
+                | Self::Is
+                | Self::IsNot
+        )
+    }
+}
+
 named_codes! {
     /// An error code, the `AZ_ERR_*` names of `RUNTIME_ABI.md`: the code `C`
     /// of a `raise` terminator.
@@ -369,7 +392,7 @@ pub enum Op {
     /// `dyn.truthy %a -> bool` (4.4).
     DynTruthy { operand: ValueId },
     /// A unary operation of 4.5, 4.6 or 4.7: `ineg`, `bnot`, `i2f`, `b2i`,
-    /// `fneg`.
+    /// `fneg`, `fsqrt`.
     Unary { op: UnaryOp, operand: ValueId },
     /// A binary operation of 4.5 to 4.8.
     Binary {
@@ -500,6 +523,10 @@ pub enum UnaryOp {
     B2I,
     /// `fneg`: unary `-` on a `float`.
     FNeg,
+    /// `fsqrt`: the square root of a `float` (4.7), the `math.sqrt` of the
+    /// language: IEEE 754, so the square root of a negative value is `nan`
+    /// and the one of `-0.0` is `-0.0`. Raises nothing.
+    FSqrt,
 }
 
 impl fmt::Display for UnaryOp {
@@ -510,6 +537,7 @@ impl fmt::Display for UnaryOp {
             Self::I2F => "i2f",
             Self::B2I => "b2i",
             Self::FNeg => "fneg",
+            Self::FSqrt => "fsqrt",
         };
         f.write_str(name)
     }

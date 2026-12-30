@@ -211,7 +211,7 @@ fn evaluate(op: &Op, constants: Constants<'_>) -> Evaluated {
                 Some(boolean) => Evaluated::Value(Value::Int(u64::from(boolean))),
                 None => Evaluated::DoesNotFold,
             },
-            UnaryOp::I2F | UnaryOp::FNeg => Evaluated::NotModelled,
+            UnaryOp::I2F | UnaryOp::FNeg | UnaryOp::FSqrt => Evaluated::NotModelled,
         },
         Op::Truthy { operand } => match constants(operand) {
             Some(Value::Int(bits)) => Evaluated::Value(Value::Bool(bits != 0)),

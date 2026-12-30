@@ -631,7 +631,9 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
                     || arg.clone(),
                     |e| bounded(path, sub(neg(e), Expr::Int(1)), prover, "bnot"),
                 )),
-                UnaryOp::I2F | UnaryOp::B2I | UnaryOp::FNeg => Some(Sym::Tainted(op.to_string())),
+                UnaryOp::I2F | UnaryOp::B2I | UnaryOp::FNeg | UnaryOp::FSqrt => {
+                    Some(Sym::Tainted(op.to_string()))
+                }
             }
         }
         Op::Binary { op, lhs, rhs } => {

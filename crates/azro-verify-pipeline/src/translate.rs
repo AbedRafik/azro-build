@@ -216,8 +216,31 @@
 //! concatenation of two strings, which the lowering builds on the managed
 //! heap, and the four constructs of a list, the literal `[a, b, ...]`, the
 //! index `xs[i]`, the store `xs[i] = v` and the append `xs.append(v)`, each
-//! refused under the name of its form; the call path of an explicit program
+//! //! refused under the name of its form; the call path of an explicit program
 //! does no work of the collector (the decision (226) of the Director).
+//!
+//! # The import of a module (AZ-0121, slice 1)
+//!
+//! An import statement at the top level of the file is a binding of the
+//! translation, never an instruction: nothing of it reaches the Typed IR.
+//! The four forms of a module the native path knows bind a name for the
+//! whole file, as every function of the file is a callee for the whole file:
+//! `import math` and `import math as m` bind the name of the module, or its
+//! alias, to the module; `from math import sqrt` and
+//! `from math import sqrt as root` bind the imported name, or its alias, to
+//! the function. A call of a bound name is decided by the function it names:
+//! `math.sqrt(x)`, `m.sqrt(x)`, `sqrt(x)` and `root(x)` are `i2f` then
+//! `fsqrt` on an `int` `x`, and `fsqrt` on a `float`; `math.pi()`, `m.pi()`
+//! and `pi()` are the `const.float` of the constant. A parameter or a local
+//! that carries a bound name hides the import, and a function of the file
+//! that carries the name of an imported function is the callee. A bound
+//! name as a value, a name the module does not hold, another number of
+//! arguments and an operand of another type are refused by name. An import
+//! of a module the native path does not know, or of a name the module does
+//! not hold, is refused by name with the list of what is known. An import
+//! inside a function, or inside a block of the top level, stays refused. The
+//! verification binds nothing: an import statement of the module body is
+//! read as a statement without an effect.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -349,6 +372,58 @@ const FLOAT_CONVERSION: &str = "float";
 /// of a built-in function, which no service answers.
 const LEN: &str = "len";
 
+/// The modules the native path knows and the names an import of them binds
+/// (AZ-0121, slice 1): `math` holds `pi` and `sqrt`. A module outside this
+/// table is refused by name, with the table.
+const KNOWN_MODULES: &[(&str, &[&str])] = &[("math", &["pi", "sqrt"])];
+
+/// The two names of `math` the native path lowers: `sqrt` and `pi`.
+const SQRT: &str = "sqrt";
+const PI: &str = "pi";
+
+/// What an import statement of the top level of a file binds a name to
+/// (AZ-0121): a binding of the translation, never an instruction of the
+/// Typed IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Imported {
+    /// `import math` or `import math as m`: the name is bound to the module.
+    Module(&'static str),
+    /// `from math import sqrt` or `from math import sqrt as root`: the name
+    /// is bound to the function `name` of the module `module`.
+    Function {
+        module: &'static str,
+        name: &'static str,
+    },
+}
+
+/// The names the import statements of the top level of a file bind, by name:
+/// the table the native entry hands to every function of the file and to its
+/// module body. A name bound twice keeps its last binding.
+pub type Imports = BTreeMap<String, Imported>;
+
+/// The names an import of the module `module` binds.
+fn names_of(module: &str) -> &'static [&'static str] {
+    match KNOWN_MODULES.iter().find(|(known, _)| *known == module) {
+        Some((_, names)) => names,
+        None => &[],
+    }
+}
+
+/// `` `a`, `b` and `c` ``: the names a refusal lists.
+fn quoted_list(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
+}
+
+/// `is` for one name, `are` for more: the verb of the list of a refusal.
+fn verb_of(count: usize) -> &'static str {
+    if count == 1 { "is" } else { "are" }
+}
+
 /// The power of an `int` base by a constant exponent of at least 0, as the
 /// interpreter computes it (`wrapping_pow_i64`): by squaring, every product
 /// wrapping. The lowering of `ipow` emits the same loop.
@@ -440,11 +515,31 @@ fn type_text(ty: &TypeExpr) -> String {
 /// F3). The refusals of the list forms, which share the rule, are written by
 /// [`Builder::list_domain`].
 fn managed_refusal(form: &str, kind: &str) -> String {
+    managed_path_refusal(
+        form,
+        &format!("a {kind} is a managed object on the managed heap"),
+    )
+}
+
+/// The message of the refusal of a call whose result is a box of a kind the
+/// translation does not know (VERIFY-63, R4): whatever the callee builds — a
+/// list, or values its `return` statements do not agree on — it puts a
+/// managed object on the call path of its caller, and the refusal names that
+/// alone, not a kind.
+fn managed_boxed_call(form: &str) -> String {
+    managed_path_refusal(
+        form,
+        "the result is a box, a managed object the callee puts on the call path of its caller",
+    )
+}
+
+/// The refusal of `form` with `what` naming the managed object of the call
+/// path.
+fn managed_path_refusal(form: &str, what: &str) -> String {
     format!(
         "{form} inside a `mem explicit` function, which holds owners and references of the explicit \
-         memory domain alone: a {kind} is a managed object on the managed heap, and a `mem explicit` \
-         function creates no managed object, so that its call path does no work of the collector \
-         ({MEM_MANAGED})"
+         memory domain alone: {what}, and a `mem explicit` function creates no managed object, so \
+         that its call path does no work of the collector ({MEM_MANAGED})"
     )
 }
 
@@ -645,6 +740,8 @@ pub fn translate_function(
         lines,
         false,
         &HashSet::new(),
+        &HashMap::new(),
+        &Imports::new(),
     )
     .map_err(|refusal| match refusal {
         Refusal::Outside(outside) => outside,
@@ -709,6 +806,8 @@ pub fn translate_entry_with(
         lines,
         explicit,
         &HashSet::new(),
+        &HashMap::new(),
+        &Imports::new(),
     )
 }
 
@@ -717,6 +816,9 @@ pub fn translate_entry_with(
 /// Director): the result of a call of one of them is a value the translation
 /// knows to be a dict, as a parameter annotated `dict` is, without a new
 /// shape in the type model.
+///
+/// `imports` is the table of the names the import statements of the top
+/// level of the file bind (AZ-0121): the native entry alone builds it.
 #[allow(clippy::too_many_arguments)]
 pub fn translate_entry_annotated(
     def: &FnDef,
@@ -728,6 +830,8 @@ pub fn translate_entry_annotated(
     lines: &Lines,
     explicit: bool,
     dict_callees: &HashSet<String>,
+    dict_params: &HashMap<String, Vec<bool>>,
+    imports: &Imports,
 ) -> Result<Translated, Refusal> {
     translate_in(
         def,
@@ -739,6 +843,8 @@ pub fn translate_entry_annotated(
         lines,
         explicit,
         dict_callees,
+        dict_params,
+        imports,
     )
 }
 
@@ -753,6 +859,8 @@ fn translate_in(
     lines: &Lines,
     explicit: bool,
     dict_callees: &HashSet<String>,
+    dict_params: &HashMap<String, Vec<bool>>,
+    imports: &Imports,
 ) -> Result<Translated, Refusal> {
     if explicit && results.is_none() {
         return Err(Refusal::Outside(Outside::new(
@@ -782,6 +890,8 @@ fn translate_in(
         at,
         explicit,
         dict_callees,
+        dict_params,
+        imports,
     );
     builder
         .stmts(&def.body, &mut script)
@@ -971,6 +1081,54 @@ fn explicit_statement(stmt: &Stmt) -> &'static str {
     }
 }
 
+/// What the import statement `stmt` binds: the name and what it names. The
+/// path of the module is one name (`math`); a path of several names
+/// (`a.b`) is a module the native path does not know. `Err` is the construct
+/// of the refusal of the statement, with the list of what is known.
+pub fn imported(stmt: &Stmt) -> Result<(String, Imported), String> {
+    let (path, name, alias) = match &stmt.node {
+        StmtKind::Import { path, alias } => (path, None, alias),
+        StmtKind::FromImport { path, name, alias } => (path, Some(name), alias),
+        _ => unreachable!("an import statement"),
+    };
+    let written = path.join(".");
+    let (module, names): (&'static str, &'static [&'static str]) = KNOWN_MODULES
+        .iter()
+        .find(|(known, _)| *known == written)
+        .copied()
+        .ok_or_else(|| {
+            let known: Vec<&str> = KNOWN_MODULES.iter().map(|(known, _)| *known).collect();
+            format!(
+                "an import: the module `{written}` is not known to the native path; {} {}",
+                quoted_list(&known),
+                verb_of(known.len())
+            )
+        })?;
+    let Some(name) = name else {
+        let bound = alias.clone().unwrap_or_else(|| module.to_owned());
+        return Ok((bound, Imported::Module(module)));
+    };
+    let function = names
+        .iter()
+        .copied()
+        .find(|known| *known == name.as_str())
+        .ok_or_else(|| {
+            format!(
+                "an import: `{name}` is not a name of the module `{module}`; {} {}",
+                quoted_list(names),
+                verb_of(names.len())
+            )
+        })?;
+    let bound = alias.clone().unwrap_or_else(|| name.clone());
+    Ok((
+        bound,
+        Imported::Function {
+            module,
+            name: function,
+        },
+    ))
+}
+
 /// Names the construct of a statement outside the fragment.
 pub fn describe_stmt(stmt: &Stmt) -> String {
     match &stmt.node {
@@ -1034,8 +1192,20 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
             ),
             _ => Some(describe_stmt(stmt)),
         },
-        StmtKind::Import { .. } | StmtKind::FromImport { .. } | StmtKind::Export { .. } => {
-            Some("an import or an export".to_owned())
+        // An import of a module the native path knows binds its name for the
+        // file (AZ-0121): the pre-scan of the file records the binding and
+        // never asks here. Inside a block of the top level the statement is
+        // refused, named as one of the top level since the gate asks here
+        // for it; an import the native path refuses keeps the name of its
+        // refusal.
+        StmtKind::Import { .. } | StmtKind::FromImport { .. } => Some(match imported(stmt) {
+            Ok(_) => "an import inside a block of the top level: an import binds at the top \
+                      level of the file alone"
+                .to_owned(),
+            Err(construct) => construct,
+        }),
+        StmtKind::Export { .. } => {
+            Some("an export: the native path compiles one file alone".to_owned())
         }
         StmtKind::ClassDef(_) => Some("a class definition".to_owned()),
         // An owner at the top level of the file: outside a `mem explicit`
@@ -1716,7 +1886,7 @@ fn value_type(op: &Op) -> Type {
         Op::ConstStr(_) => Type::Str,
         Op::ConstNone => Type::None,
         Op::Unary { op, .. } => match op {
-            IrUnaryOp::I2F | IrUnaryOp::FNeg => Type::Float,
+            IrUnaryOp::I2F | IrUnaryOp::FNeg | IrUnaryOp::FSqrt => Type::Float,
             _ => Type::Int,
         },
         Op::Binary { op, .. } => match op {
@@ -1823,6 +1993,13 @@ struct Builder<'a> {
     dicts: HashSet<ValueId>,
     /// The functions of the file whose return annotation is `dict`.
     dict_callees: HashSet<String>,
+    /// The parameters of the file annotated `dict`, by function and by
+    /// position (AZ-0099, TYPES-19; P11 of VERIFY-52).
+    dict_params: HashMap<String, Vec<bool>>,
+    /// The names the import statements of the top level of the file bind
+    /// (AZ-0121): empty for the verification and for a function translated
+    /// alone.
+    imports: &'a Imports,
     /// The `while` loops being translated, innermost last.
     loops: Vec<Loop>,
     /// Whether a `return` gave a value whose type is open.
@@ -1878,6 +2055,8 @@ impl<'a> Builder<'a> {
         at: Position,
         explicit: bool,
         dict_callees: &HashSet<String>,
+        dict_params: &HashMap<String, Vec<bool>>,
+        imports: &'a Imports,
     ) -> Self {
         let mut env = HashMap::new();
         let mut types = HashMap::new();
@@ -1926,6 +2105,8 @@ impl<'a> Builder<'a> {
             lists,
             dicts,
             dict_callees: dict_callees.clone(),
+            dict_params: dict_params.clone(),
+            imports,
             loops: Vec::new(),
             returned_unknown: false,
             constants: HashMap::new(),
@@ -2768,38 +2949,55 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn name(&mut self, name: &str, span: Span, script: &mut Script) -> Result<ValueId, Outside> {
-        if let Some(value) = self.env.get(name).cloned() {
-            script.read(name, self.lines.position(span.start));
-            return Ok(value);
+    /// Why `name` is no value of the function: neither a parameter nor a
+    /// local, or a name an import bound (AZ-0121), which the native path
+    /// calls and never gives a value to.
+    fn unbound(&self, name: &str) -> String {
+        match self.imports.get(name) {
+            Some(Imported::Module(module)) => format!(
+                "`{name}`, which an import binds to the module `{module}`: the native path calls \
+                 its functions (`{name}.{SQRT}(x)`) and gives no value to a module"
+            ),
+            Some(Imported::Function {
+                module,
+                name: function,
+            }) => format!(
+                "`{name}`, which an import binds to `{function}` of the module `{module}`: the \
+                 native path calls it (`{name}(x)`) and gives no value to a function"
+            ),
+            None => format!("`{name}`, which is neither a parameter nor a local of the function"),
         }
-        // A function of the file used as a value (AZ-0066, slice 1): the box
-        // of its descriptor, through `fn.ref`. The verification keeps to its
-        // fragment, and an explicit function holds no function value: a call
-        // of one may put a managed object on the call path.
-        if self.executable() && self.is_function_of_file(name) {
-            if self.explicit {
-                return Err(Outside::new(
-                    &format!(
-                        "the function `{name}` as a value inside a `mem explicit` function: a call of \
-                         the value may put a managed object on the call path ({MEM_MANAGED})"
-                    ),
+    }
+
+    fn name(&mut self, name: &str, span: Span, script: &mut Script) -> Result<ValueId, Outside> {
+        let Some(value) = self.env.get(name).cloned() else {
+            // A function of the file used as a value (AZ-0066, slice 1): the box
+            // of its descriptor, through `fn.ref`. The verification keeps to its
+            // fragment, and an explicit function holds no function value: a call
+            // of one may put a managed object on the call path.
+            if self.executable() && self.is_function_of_file(name) {
+                if self.explicit {
+                    return Err(Outside::new(
+                        &format!(
+                            "the function `{name}` as a value inside a `mem explicit` function: a call of \
+                             the value may put a managed object on the call path ({MEM_MANAGED})"
+                        ),
+                        span,
+                    ));
+                }
+                return Ok(self.compute_typed(
+                    "f",
+                    Op::FnRef {
+                        callee: FnName::new(name.to_owned()),
+                    },
+                    Type::Function,
                     span,
                 ));
             }
-            return Ok(self.compute_typed(
-                "f",
-                Op::FnRef {
-                    callee: FnName::new(name.to_owned()),
-                },
-                Type::Function,
-                span,
-            ));
-        }
-        Err(Outside::new(
-            &format!("`{name}`, which is neither a parameter nor a local of the function"),
-            span,
-        ))
+            return Err(Outside::new(&self.unbound(name), span));
+        };
+        script.read(name, self.lines.position(span.start));
+        Ok(value)
     }
 
     fn stmts(&mut self, list: &[Stmt], script: &mut Script) -> Result<(), Outside> {
@@ -3732,8 +3930,17 @@ impl<'a> Builder<'a> {
         // end without a `return`.
         let all_dead = then_dead && else_dead && self.executable();
         if !all_dead {
-            self.close(then_tail, jump(then_args));
-            self.close(else_tail, jump(else_args));
+            // An arm that returns leaves a tail no edge reaches and that
+            // holds nothing: the block `terminate` opened after its `ret`, or
+            // the merge of a nested `if` whose every arm returns. It is left
+            // out, as `finish` leaves the last block of a function out
+            // (VERIFY-63, R1); a tail that holds instructions is closed.
+            if !then_dead || !then_tail.instrs.is_empty() {
+                self.close(then_tail, jump(then_args));
+            }
+            if !else_dead || !else_tail.instrs.is_empty() {
+                self.close(else_tail, jump(else_args));
+            }
         }
         self.start(merge);
         self.current.params = params;
@@ -4144,13 +4351,32 @@ impl<'a> Builder<'a> {
             // AZ-0099, slice 4d: two boxed operands (two values read from a
             // dict, `d["a"] + d["b"]`) unbox to `int` for an arithmetic
             // operator; the lowering checks each kind through R16, so a value
-            // of another kind fails with the recorded type error. A comparison
-            // of two boxed values keeps its refusal: the equality of two
-            // collections waits for the slice 4e.
+            // of another kind fails with the recorded type error. The
+            // equality and the inequality of two boxed values are the
+            // comparison of two boxes below (slice 4e).
             let arithmetic = matches!(
                 op,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
             );
+            // AZ-0099, slice 4e: `==` and `!=` on two boxes are `dyn.binop`
+            // with the code `AZOP_EQ` or `AZOP_NE`, which the backend lowers
+            // through R35: the equality of two lists is element-wise, of two
+            // dicts entry by entry, of two values that carry no handle their
+            // values as the compiled `==` compares them (`1` is `1.0`). A box
+            // beside a scalar keeps the unboxing below.
+            if matches!(op, BinOp::Eq | BinOp::Ne) && self.is_box(&lhs) && self.is_box(&rhs) {
+                let code = if op == BinOp::Eq {
+                    OperatorCode::Eq
+                } else {
+                    OperatorCode::Ne
+                };
+                return Ok(self.compute_typed(
+                    "t",
+                    Op::DynBinop { op: code, lhs, rhs },
+                    Type::Bool,
+                    span,
+                ));
+            }
             if arithmetic && self.is_box(&lhs) && self.is_box(&rhs) {
                 lhs = self.compute_typed(
                     "t",
@@ -4274,6 +4500,38 @@ impl<'a> Builder<'a> {
             return Err(Outside::new(&managed_refusal(form, "list"), span));
         }
         Ok(())
+    }
+
+    /// `a is b` and `a is not b`: `dyn.binop` with the code `AZOP_IS` or
+    /// `AZOP_ISNOT` on the two boxes (AZ-0099, slice 4e), which the backend
+    /// lowers through R34, the identity of two boxes: two handles name the
+    /// same object when their slots hold the same reference at the call, and
+    /// two values that carry no handle are the same when their words are.
+    /// Each operand is a box: a scalar is boxed and the null value is its
+    /// box. Inside a `mem explicit` function the form is refused by name, as
+    /// a list construct is: the lowering calls a service of the runtime.
+    fn identity(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_refusal("`is` on two boxes", "value of the managed heap"),
+                span,
+            ));
+        }
+        let lhs = self.element_box(left, script)?;
+        let rhs = self.element_box(right, script)?;
+        let code = if op == BinOp::Is {
+            OperatorCode::Is
+        } else {
+            OperatorCode::IsNot
+        };
+        Ok(self.compute_typed("t", Op::DynBinop { op: code, lhs, rhs }, Type::Bool, span))
     }
 
     /// The box of an element of a list: the null value is its box, a box is
@@ -4551,6 +4809,12 @@ impl<'a> Builder<'a> {
 
     /// `k in d`: `dict.has`. `k not in d` is its negation, `beq` of the
     /// answer and `false`, as `not` is.
+    ///
+    /// `x in xs` on a list the translation knows and `part in text` on a
+    /// string it knows (AZ-0099, slice 4e): `dyn.binop` with the code
+    /// `AZOP_IN` or `AZOP_NOTIN` on the two boxes, which the backend lowers
+    /// through R33 (a list) or R36 (a string); a `not in` is negated there.
+    /// Anything else keeps the refusal of the operator.
     fn membership(
         &mut self,
         op: BinOp,
@@ -4559,15 +4823,52 @@ impl<'a> Builder<'a> {
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
-        let dict = self.expr(right, script)?;
-        if !self.is_dict(&dict) {
-            // Not a dict the translation knows: the refusal of the operator.
-            let lhs = self.expr(left, script)?;
-            return self.binary(op, lhs, dict, span);
+        let rhs = self.expr(right, script)?;
+        if !self.is_dict(&rhs) {
+            // Not a dict the translation knows: a list or a string, or the
+            // refusal of the operator.
+            let collection = if self.is_list(&rhs) {
+                self.list_domain("`in` on a list", span)?;
+                Some(rhs.clone())
+            } else if self.is_string(&rhs) {
+                if self.explicit {
+                    return Err(Outside::new(
+                        &managed_refusal("`in` on a string", "string of the managed heap"),
+                        span,
+                    ));
+                }
+                Some(if self.type_of(&rhs) == Type::Str {
+                    self.boxed_as(&rhs, Type::Dynamic, span)
+                } else {
+                    rhs.clone()
+                })
+            } else {
+                None
+            };
+            let Some(collection) = collection else {
+                let lhs = self.expr(left, script)?;
+                return self.binary(op, lhs, rhs, span);
+            };
+            let element = self.element_box(left, script)?;
+            let code = if op == BinOp::In {
+                OperatorCode::In
+            } else {
+                OperatorCode::NotIn
+            };
+            return Ok(self.compute_typed(
+                "t",
+                Op::DynBinop {
+                    op: code,
+                    lhs: element,
+                    rhs: collection,
+                },
+                Type::Bool,
+                span,
+            ));
         }
         self.dict_domain("`in` on a dict", span)?;
         let key = self.element_box(left, script)?;
-        let has = self.compute_typed("t", Op::DictHas { dict, key }, Type::Bool, span);
+        let has = self.compute_typed("t", Op::DictHas { dict: rhs, key }, Type::Bool, span);
         if op == BinOp::In {
             return Ok(has);
         }
@@ -4694,6 +4995,15 @@ impl<'a> Builder<'a> {
                     script,
                 );
             }
+            // `math.sqrt(x)`, `m.pi()` (AZ-0121): the attribute of a name an
+            // import bound to a module, unless a parameter or a local of the
+            // function carries the name.
+            if let ExprKind::Name(object) = &object.node
+                && !self.env.contains_key(object)
+                && let Some(Imported::Module(module)) = self.imports.get(object.as_str())
+            {
+                return self.module_call(module, field, args, kwargs.is_empty(), expr.span, script);
+            }
             return Err(Outside::new("a call whose callee is not a name", expr.span));
         }
         // A call of a value that is not a name: a lambda called where it is
@@ -4723,6 +5033,16 @@ impl<'a> Builder<'a> {
                 &format!("a call of `{name}`, which is a local of the function"),
                 expr.span,
             ));
+        }
+        // `sqrt(x)`, `root(x)`: a name an import bound to a function of a
+        // module (AZ-0121), when no function of the file carries the name.
+        if !self.is_function_of_file(name)
+            && let Some(Imported::Function {
+                module,
+                name: function,
+            }) = self.imports.get(name.as_str())
+        {
+            return self.module_call(module, function, args, kwargs.is_empty(), expr.span, script);
         }
         if let Some(args) = self.print_call(expr) {
             // The value of `print(...)` is the null value (PRN-1), which the
@@ -4797,8 +5117,28 @@ impl<'a> Builder<'a> {
             None => {}
         }
         let mut values = Vec::new();
-        for arg in args {
+        for (position, arg) in args.iter().enumerate() {
             let value = self.expr(arg, script)?;
+            // P11 of VERIFY-52 (AZ-0099, TYPES-19): a list the translation
+            // knows is no argument of a parameter annotated `dict`. Refused
+            // by name, at the argument; a list that reaches the parameter
+            // unseen is read by the lowering as the interpreter reads it.
+            if self.is_list(&value)
+                && self
+                    .dict_params
+                    .get(name.as_str())
+                    .and_then(|params| params.get(position))
+                    == Some(&true)
+            {
+                return Err(Outside::new(
+                    &format!(
+                        "argument {} of `{name}`, a list for a parameter annotated `dict`: \
+                         expected dict, got list",
+                        position + 1
+                    ),
+                    arg.span,
+                ));
+            }
             // AZ-0145, section 3.6, rule 4: an owner or a reference is no
             // argument of a call in this slice.
             let ty = self.type_of(&value);
@@ -4834,19 +5174,27 @@ impl<'a> Builder<'a> {
             && let Some(ty) = self.results.and_then(|results| results.get(name))
             && matches!(ty, Type::Dynamic | Type::Union(_))
         {
-            // The managed kind of the result: a callee annotated `-> dict`
-            // gives a dict, any other `dynamic` result is a list (VERIFY-53,
-            // F3).
+            // The managed object of the result (VERIFY-53, F3): a callee
+            // annotated `-> dict` gives a dict, and the refusal names it. A
+            // result of several possible types is the box of their union. Any
+            // other `dynamic` result is a box whose kind the translation does
+            // not know — a list from a callee annotated `-> list`, or values
+            // an unannotated callee returns that do not agree — so the
+            // refusal names what the callee does and no kind (VERIFY-63, R4).
             let dict = self.dict_callees.contains(name);
-            let (result, kind) = match ty {
-                Type::Dynamic if dict => ("a dict".to_owned(), "dict".to_owned()),
-                Type::Dynamic => ("a list".to_owned(), "list".to_owned()),
-                _ => (describe_type(ty), describe_type(ty)),
+            let message = match ty {
+                Type::Dynamic if dict => {
+                    managed_refusal(&format!("a call of `{name}` returning a dict"), "dict")
+                }
+                Type::Dynamic => {
+                    managed_boxed_call(&format!("a call of `{name}` returning a boxed value"))
+                }
+                _ => managed_refusal(
+                    &format!("a call of `{name}` returning {}", describe_type(ty)),
+                    &describe_type(ty),
+                ),
             };
-            return Err(Outside::new(
-                &managed_refusal(&format!("a call of `{name}` returning {result}"), &kind),
-                expr.span,
-            ));
+            return Err(Outside::new(&message, expr.span));
         }
         let call = Op::Call {
             callee: FnName::new(name.clone()),
@@ -5022,6 +5370,10 @@ impl<'a> Builder<'a> {
             self.lines,
             false,
             &dict_callees,
+            // A lifted lambda declares no parameter of a dict domain and
+            // reads the imports of its file (AZ-0121).
+            &HashMap::new(),
+            &self.imports,
         )
         .map_err(|refusal| match refusal {
             Refusal::Outside(outside) => outside,
@@ -5084,6 +5436,95 @@ impl<'a> Builder<'a> {
         let value = self.compute_typed("t", op, Type::Dynamic, span);
         self.lists.insert(value.clone());
         Ok(value)
+    }
+
+    /// A call of the function `function` of the module `module` through a
+    /// name an import bound (AZ-0121): `math.sqrt(x)`, `m.sqrt(x)`, `sqrt(x)`
+    /// and `root(x)` are `fsqrt` on the `float` of `x`, an `int` converted
+    /// with `i2f` as the compiled `+` converts an operand; `math.pi()`,
+    /// `m.pi()` and `pi()` are the `const.float` of the constant. Another
+    /// name of the module, another number of arguments, a keyword argument
+    /// and an operand of another type are refused by name, so that nothing
+    /// is lowered wrongly.
+    fn module_call(
+        &mut self,
+        module: &'static str,
+        function: &str,
+        args: &[Expr],
+        no_keyword: bool,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if !no_keyword {
+            return Err(Outside::new("a call with keyword arguments", span));
+        }
+        match function {
+            SQRT => {
+                let [arg] = args else {
+                    return Err(Outside::new(
+                        &format!(
+                            "a call of `{module}.{SQRT}` with {} argument{}, where the square root \
+                             takes one",
+                            args.len(),
+                            if args.len() == 1 { "" } else { "s" }
+                        ),
+                        span,
+                    ));
+                };
+                let value = self.expr(arg, script)?;
+                let float = match self.type_of(&value) {
+                    Type::Float => value,
+                    Type::Int => self.compute(
+                        "t",
+                        Op::Unary {
+                            op: IrUnaryOp::I2F,
+                            operand: value,
+                        },
+                        span,
+                    ),
+                    ty => {
+                        return Err(Outside::new(
+                            &format!(
+                                "`{module}.{SQRT}` of {}, where it takes an `int` or a `float`",
+                                describe_type(&ty)
+                            ),
+                            arg.span,
+                        ));
+                    }
+                };
+                Ok(self.compute_typed(
+                    "t",
+                    Op::Unary {
+                        op: IrUnaryOp::FSqrt,
+                        operand: float,
+                    },
+                    Type::Float,
+                    span,
+                ))
+            }
+            PI => {
+                if !args.is_empty() {
+                    return Err(Outside::new(
+                        &format!(
+                            "a call of `{module}.{PI}` with {} argument{}, where it takes none",
+                            args.len(),
+                            if args.len() == 1 { "" } else { "s" }
+                        ),
+                        span,
+                    ));
+                }
+                Ok(self.compute("k", Op::ConstFloat(std::f64::consts::PI), span))
+            }
+            other => Err(Outside::new(
+                &format!(
+                    "a call of `{other}` of the module `{module}`: `{other}` is not a name of the \
+                     module; {} {}",
+                    quoted_list(names_of(module)),
+                    verb_of(names_of(module).len())
+                ),
+                span,
+            )),
+        }
     }
 
     /// The arguments of `expr` when it is a call of the built-in `print`
@@ -5263,6 +5704,14 @@ impl<'a> Builder<'a> {
                 op: op @ (BinOp::In | BinOp::NotIn),
                 right,
             } if self.executable() => self.membership(*op, left, right, span, script),
+            // `a is b` and `a is not b` (AZ-0099, slice 4e): `dyn.binop` with
+            // the code `AZOP_IS` or `AZOP_ISNOT` on the two boxes, which the
+            // backend lowers through R34.
+            ExprKind::BinOp {
+                left,
+                op: op @ (BinOp::Is | BinOp::IsNot),
+                right,
+            } if self.executable() => self.identity(*op, left, right, span, script),
             ExprKind::BinOp { left, op, right } => {
                 let lhs = self.expr(left, script)?;
                 let rhs = self.expr(right, script)?;
@@ -5293,6 +5742,22 @@ impl<'a> Builder<'a> {
             // `d["name"]` through `dict.get`; on anything else the field
             // access stays outside the subset.
             ExprKind::Attr { object, field } if self.executable() => {
+                // `math.sqrt` or `math.pi` as a value (AZ-0121): the native
+                // path calls the names of a module and binds no value to
+                // them.
+                if let ExprKind::Name(object) = &object.node
+                    && !self.env.contains_key(object)
+                    && let Some(Imported::Module(module)) = self.imports.get(object.as_str())
+                {
+                    return Err(Outside::new(
+                        &format!(
+                            "`{object}.{field}`, an attribute of the module `{module}`: the native \
+                             path calls its names (`{object}.{SQRT}(x)`, `{object}.{PI}()`) and \
+                             gives no value to a module or to its functions"
+                        ),
+                        span,
+                    ));
+                }
                 self.dict_attribute(object, field, span, script)
             }
             ExprKind::Slice {

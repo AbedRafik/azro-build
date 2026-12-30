@@ -466,14 +466,14 @@ fn unary_operand(op: UnaryOp) -> Type {
     match op {
         UnaryOp::B2I => Type::Bool,
         UnaryOp::INeg | UnaryOp::BNot | UnaryOp::I2F => Type::Int,
-        UnaryOp::FNeg => Type::Float,
+        UnaryOp::FNeg | UnaryOp::FSqrt => Type::Float,
     }
 }
 
 /// The result type the row of a unary operation fixes.
 fn unary_result(op: UnaryOp) -> Type {
     match op {
-        UnaryOp::I2F | UnaryOp::FNeg => Type::Float,
+        UnaryOp::I2F | UnaryOp::FNeg | UnaryOp::FSqrt => Type::Float,
         UnaryOp::INeg | UnaryOp::BNot | UnaryOp::B2I => Type::Int,
     }
 }
@@ -541,7 +541,17 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::LoadGlobal { .. } | Op::LoadLocal { .. } => Some(Type::Dynamic),
         Op::Unary { op, .. } => Some(unary_result(*op)),
         Op::Binary { op, .. } => binary_result(*op),
-        Op::DynCall { .. } | Op::DynBinop { .. } | Op::DynUnop { .. } => Some(Type::Dynamic),
+        // A comparison of two boxes gives a `bool`, as `dict.has` does
+        // (AZ-0099, slice 4e): the equality, the membership and the identity
+        // of two boxes lower through the services R33 to R36, which answer a
+        // byte a condition reads directly. A code of arithmetic keeps the
+        // box of the row 4.11.
+        Op::DynBinop { op, .. } => Some(if op.is_comparison() {
+            Type::Bool
+        } else {
+            Type::Dynamic
+        }),
+        Op::DynCall { .. } | Op::DynUnop { .. } => Some(Type::Dynamic),
         Op::Box { .. } | Op::Unbox { .. } | Op::Call { .. } => None,
         // The three forms of the explicit domain with a result write it; the
         // release has none (V11).

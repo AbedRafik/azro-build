@@ -129,6 +129,182 @@ fn a_returned_str_compares_natively() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).replace('\r', "")
+}
+
+fn stdout_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).replace('\r', "")
+}
+
+/// AZ-0099, TYPES-19: the two texts of R37, those of the retired interpreter
+/// for a subscript on a value of a kind the language does not index
+/// (`do_index`, `interp:2955`; the store, `interp:1604`, at `41a2eb2`).
+#[test]
+fn a_subscript_on_a_scalar_value_of_a_dict_stops_with_the_interpreter_texts() {
+    let read = native_source("d = {\"a\": 1}\n? d[\"a\"][0]\n", "not_indexable_read");
+    assert_eq!(stdout_of(&read), "", "{read:?}");
+    assert_eq!(
+        stderr_of(&read),
+        "error: type error: int does not support indexing\n"
+    );
+    assert_eq!(read.status.code(), Some(1));
+    let store = native_source("d = {\"a\": 1}\nd[\"a\"][0] = 2\n", "not_indexable_store");
+    assert_eq!(stdout_of(&store), "", "{store:?}");
+    assert_eq!(
+        stderr_of(&store),
+        "error: type error: int does not support item assignment\n"
+    );
+    assert_eq!(store.status.code(), Some(1));
+}
+
+/// AZ-0099, TYPES-19: a value of a dict is indexed and stored as a dict (a
+/// store through it is R31, a missing key the error 18 of R30), and a list
+/// that reaches a `dict` parameter unseen is read as the interpreter reads it.
+#[test]
+fn a_dict_value_and_a_list_for_a_dict_parameter_follow_the_interpreter() {
+    let stored = native_source(
+        "d = {\"a\": {\"b\": 1}}\nd[\"a\"][\"c\"] = 2\n? d[\"a\"][\"c\"]\n",
+        "dict_value_store",
+    );
+    assert_eq!(stdout_of(&stored), "2\n", "{stored:?}");
+    assert_eq!(stored.status.code(), Some(0));
+    assert_eq!(stderr_of(&stored), "");
+    let missing = native_source("d = {\"a\": {\"b\": 1}}\n? d[\"a\"][0]\n", "dict_value_key");
+    assert_eq!(stderr_of(&missing), "error: key not found: `0`\n");
+    assert_eq!(missing.status.code(), Some(1));
+    let list = native_source(
+        "fn pick(d: dict)\n    ? d[0]\n\nxs = {\"a\": [7, 8]}\npick(xs[\"a\"])\n",
+        "list_for_dict_parameter",
+    );
+    assert_eq!(stdout_of(&list), "7\n", "{list:?}");
+    assert_eq!(list.status.code(), Some(0));
+}
+
+/// AZ-0099, TYPES-19: a `bool` index of a list is read as 0 or 1, as the
+/// `as_int` of the retired interpreter reads it (`interp:754-762`).
+#[test]
+fn a_bool_index_of_a_list_reads_0_or_1() {
+    let output = native_source("xs = [5, 6]\n? xs[true]\n? xs[false]\n", "bool_index");
+    assert_eq!(stdout_of(&output), "6\n5\n", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0099, TYPES-19 (the condition 1 of VERIFY-67): the texts the executable
+/// prints today for a store by an `int` key into a string value and for a
+/// subscript on the null value, two recorded divergences from the interpreter
+/// (`str does not support item assignment`, `NoneType`).
+#[test]
+fn a_store_into_a_string_value_and_a_subscript_on_null_keep_their_texts() {
+    let output = native_source(
+        "d = {\"a\": \"xyz\"}\nd[\"a\"][0] = \"q\"\n",
+        "store_into_string",
+    );
+    assert!(
+        stderr_of(&output).contains("error: type error: expected list, got str"),
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let output = native_source("d = {\"a\": null}\n? d[\"a\"][0]\n", "subscript_on_null");
+    assert!(
+        stderr_of(&output).contains("error: type error: none does not support indexing"),
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// AZ-0121, slice 1: `import math` binds the name of the module for the
+/// file. `math.sqrt(x)` is `i2f` then `fsqrt` on an `int`, `fsqrt` on a
+/// `float`: the intrinsic `llvm.sqrt.f64`, printed with the text of the
+/// interpreter.
+#[test]
+fn the_import_of_a_module_compiles_from_source_and_runs_natively() {
+    let output = native_source(
+        "import math\n? math.sqrt(16)\n? math.sqrt(2.25)\n",
+        "import_module",
+    );
+    assert_eq!(stdout_of(&output), "4.0\n1.5\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0121, slice 1: `import math as m` binds the alias to the module.
+/// `m.pi()` is the constant and `m.sqrt(x)` the square root.
+#[test]
+fn the_import_of_a_module_under_an_alias_compiles_from_source_and_runs_natively() {
+    let output = native_source(
+        "import math as m\n? m.pi() > 3\n? m.sqrt(9)\n",
+        "import_alias",
+    );
+    assert_eq!(stdout_of(&output), "true\n3.0\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0121, slice 1: `from math import sqrt` binds the name `sqrt` to the
+/// function of the module.
+#[test]
+fn the_from_import_of_a_name_compiles_from_source_and_runs_natively() {
+    let output = native_source(
+        "from math import sqrt\n? sqrt(25)\n? sqrt(0.25)\n",
+        "from_import",
+    );
+    assert_eq!(stdout_of(&output), "5.0\n0.5\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0121, slice 1: `from math import sqrt as root` binds the alias to the
+/// function of the module, at the top level and inside a function.
+#[test]
+fn the_from_import_of_a_name_under_an_alias_compiles_from_source_and_runs_natively() {
+    let output = native_source(
+        "from math import sqrt as root\nfn side(area)\n    root(area)\n? root(9)\n? side(16)\n",
+        "from_import_alias",
+    );
+    assert_eq!(stdout_of(&output), "3.0\n4.0\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0121, slice 1: an import of a module the native path does not know is
+/// refused by name, where it stands, with the list of what is known.
+#[test]
+fn an_import_of_a_module_the_native_path_does_not_know_is_refused_by_name() {
+    source::refused_by_the_translation(
+        "import list\n? list.sum([1, 2])\n",
+        "import_unknown_module",
+        "an import: the module `list` is not known to the native path; `math` is",
+        1,
+        1,
+    );
+}
+
+/// AZ-0121, slice 1: an import of a name the module does not hold is refused
+/// by name, with the names it holds.
+#[test]
+fn an_import_of_a_name_the_module_does_not_hold_is_refused_by_name() {
+    source::refused_by_the_translation(
+        "from math import floor\n? floor(1.5)\n",
+        "import_unknown_name",
+        "an import: `floor` is not a name of the module `math`; `pi` and `sqrt` are",
+        1,
+        1,
+    );
+}
+
+/// AZ-0121, slice 1: an import inside a function stays refused, by name.
+#[test]
+fn an_import_inside_a_function_is_still_refused_by_name() {
+    source::refused_by_the_translation(
+        "import math\nfn f(x)\n    import math\n    x\n? f(1)\n",
+        "import_in_a_function",
+        "an import or an export inside a function",
+        3,
+        5,
+    );
+}
+
 /// Compiles and runs `case`, then compares with its recording: every line
 /// of the golden status, the exact stdout and the whole of stderr. A program
 /// that ends has `ok` alone in the status, status 0 and an empty stderr. A
@@ -274,6 +450,10 @@ case!(
 case!(logic_and_or_not_compiles_from_source, "logic_and_or_not");
 case!(logic_values_compiles_from_source, "logic_values");
 case!(
+    syntax_membership_and_identity_compiles_from_source,
+    "syntax_membership_and_identity"
+);
+case!(
     mem_explicit_probe_compiles_from_source,
     "mem_explicit_probe"
 );
@@ -288,6 +468,7 @@ case!(
     syntax_augmented_assignment_compiles_from_source,
     "syntax_augmented_assignment"
 );
+case!(syntax_import_compiles_from_source, "syntax_import");
 case!(syntax_power_compiles_from_source, "syntax_power");
 case!(float_literals_compiles_from_source, "float_literals");
 case!(float_arithmetic_compiles_from_source, "float_arithmetic");
@@ -311,6 +492,7 @@ case!(
     "syntax_string_escapes"
 );
 case!(lists_compiles_from_source, "lists");
+case!(lists_equality_compiles_from_source, "lists_equality");
 case!(list_append_compiles_from_source, "list_append");
 case!(
     list_index_out_of_range_compiles_from_source,
@@ -371,11 +553,13 @@ case!(
 /// at run time with their recorded error, plus the three of `map` and
 /// `filter` of AZ-0066 (`list_method_map`, `list_method_filter` and
 /// `list_method_map_error`, which prints before it fails and runs through
-/// the native command tests alone).
+/// the native command tests alone), plus `lists_equality` (AZ-0099,
+/// slice 4e); `syntax_membership_and_identity` joined L0 (slice 4e);
+/// `syntax_import` joined L0 (AZ-0121, slice 1).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 38);
-    assert_eq!(source::ACCEPTED_L1.len(), 37);
+    assert_eq!(ACCEPTED.len(), 40);
+    assert_eq!(source::ACCEPTED_L1.len(), 38);
 }
 
 macro_rules! refused {
@@ -402,7 +586,7 @@ refused!(
 );
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
 refused!(a_class_is_refused, "syntax_class", "a class");
-refused!(an_import_is_refused, "syntax_import", "an import");
+refused!(a_lambda_is_refused, "syntax_lambda", "");
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 refused!(
     a_nested_function_is_refused,

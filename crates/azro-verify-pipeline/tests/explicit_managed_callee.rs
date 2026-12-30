@@ -90,6 +90,15 @@ const OUTSIDE_THE_ENTRY: &str = concat!(
     "    return 0\n",
 );
 
+/// The managed call stands outside the entry block of the callee: `mid`
+/// calls `alloc` in the then arm of its own `if`, and `h` calls `mid`
+/// (VERIFY-63, R3). The closure reads every block of every function.
+const CALLEE_OUTSIDE_ITS_ENTRY: &str = concat!(
+    "fn alloc(n: int) -> int:\n    let xs = [n]\n    return len(xs)\n\n",
+    "fn mid(n: int) -> int:\n    if n > 0:\n        return alloc(n)\n    return 0\n\n",
+    "fn h() mem explicit -> int:\n    return mid(3)\n",
+);
+
 /// A callee of scalars alone.
 const SCALARS: &str = concat!(
     "fn scalars(n: int) -> int:\n    return n + 1\n\n",
@@ -123,13 +132,18 @@ const HOLDER_CALLS_SUM: &str = concat!(
 );
 
 /// The refused programs, with the callee of `h` each one names.
-const REFUSED: [(&str, &str, &str); 6] = [
+const REFUSED: [(&str, &str, &str); 7] = [
     ("direct", DIRECT, "alloc"),
     ("two levels", TWO_LEVELS, "mid"),
     ("recursive", RECURSIVE, "down"),
     ("mutual", MUTUAL, "even"),
     ("string building", STRING_BUILDING, "build"),
     ("outside the entry block", OUTSIDE_THE_ENTRY, "alloc"),
+    (
+        "callee outside its entry block",
+        CALLEE_OUTSIDE_ITS_ENTRY,
+        "mid",
+    ),
 ];
 
 /// The admitted programs.
@@ -256,6 +270,20 @@ fn the_same_calls_inside_an_ordinary_function_translate() {
                 calls_of(h),
                 [("b1", 0, "alloc")],
                 "{name}: the position of the call in `h`"
+            );
+        }
+        if name == "callee outside its entry block" {
+            // The premise of the shape: the managed call of `mid` stands in
+            // a block other than the entry block of `mid`.
+            let mid = module
+                .functions
+                .iter()
+                .find(|function| function.name.as_str() == "mid")
+                .expect("`mid`");
+            assert_eq!(
+                calls_of(mid),
+                [("b1", 0, "alloc")],
+                "{name}: the position of the call in `mid`"
             );
         }
     }
