@@ -7,8 +7,10 @@
 //! box it is, and it concatenates again. Any other operator on a string, and `+` on a string
 //! and a value of another type, stay refused.
 
+use std::collections::BTreeSet;
+
 use azro_ir::verify::verify_module;
-use azro_ir::{BinaryOp, Op, Type};
+use azro_ir::{BinaryOp, Op, Terminator, Type, ValueId};
 use azro_verify_pipeline::translate_module;
 
 /// The module `source` translates to, which must pass the verifier of the
@@ -138,6 +140,243 @@ fn a_built_string_across_a_block_edge_compares_and_concatenates() {
             "{source:?}: no comparison of strings on the parameter of a block"
         );
     }
+}
+
+/// The names the instructions of the module body whose op `is` recognizes
+/// define.
+fn defined_by(module: &azro_ir::Module, is: fn(&Op) -> bool) -> BTreeSet<String> {
+    module.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter(|instruction| instruction.result.is_some() && is(&instruction.op))
+        .map(|instruction| {
+            instruction
+                .result
+                .as_ref()
+                .map(ValueId::as_str)
+                .unwrap_or("")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The arguments each edge into the block `label` of the module body passes:
+/// one list per edge, in textual order.
+fn args_into(module: &azro_ir::Module, label: &str) -> Vec<Vec<String>> {
+    let mut edges = Vec::new();
+    let names = |args: &[ValueId]| args.iter().map(|arg| arg.as_str().to_owned()).collect();
+    for block in &module.functions[0].blocks {
+        match &block.term {
+            Terminator::Jump { target, args, .. } if target.as_str() == label => {
+                edges.push(names(args));
+            }
+            Terminator::Br {
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                for edge in [then_edge, else_edge] {
+                    if edge.target.as_str() == label {
+                        edges.push(names(&edge.args));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    edges
+}
+
+fn is_concatenation(op: &Op) -> bool {
+    matches!(op, Op::DynBinop { .. })
+}
+
+fn is_literal(op: &Op) -> bool {
+    matches!(op, Op::ConstStr(_))
+}
+
+/// Whether the module body compares two strings (`seq`).
+fn compares_strings(module: &azro_ir::Module) -> bool {
+    module.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .any(|instruction| {
+            matches!(
+                instruction.op,
+                Op::Binary {
+                    op: BinaryOp::SEq,
+                    ..
+                }
+            )
+        })
+}
+
+/// A function of the native entry that holds a concatenation and no other
+/// raising instruction (AZ-0140, slice (c); F2 of BACKEND-61): R18 returns a
+/// status and its lowering takes the error edge, so the translation gives the
+/// function its `err` block, which ends in `ret_err`, and the verifier admits
+/// it (V6). The string stays in its function: the function returns a value
+/// computed from it (the decision (173)).
+#[test]
+fn a_function_that_holds_a_concatenation_has_its_err_block() {
+    let source = "fn f(n):\n    s = \"a\" + \"b\"\n    if s == \"ab\":\n        n = n + 1\n    return n\n\
+                  ? f(0)\n? f(1)\n";
+    let module = translated(source);
+    let f = &module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "f")
+        .expect("the function `f`");
+    let err = f
+        .blocks
+        .iter()
+        .find(|block| block.label.as_str() == "err")
+        .expect("the function has its `err` block");
+    assert!(matches!(err.term, Terminator::RetErr));
+    assert!(err.params.is_empty() && err.instrs.is_empty());
+    assert!(
+        f.blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .any(|instruction| is_concatenation(&instruction.op)),
+        "the function holds a concatenation"
+    );
+}
+
+/// A conditional expression whose arms are a built string and a `str` literal
+/// (AZ-0140, slice (c); F3 of BACKEND-61): the merge is a `dynamic`
+/// parameter, as the merge of an `if` is; each arm crosses its edge as it is,
+/// the literal taking its static box where the lowering passes it (ABI 3.3).
+/// The parameter is a string box on every edge, so the comparison and a
+/// concatenation on the result are admitted.
+#[test]
+fn a_conditional_expression_merges_a_built_string_and_a_literal() {
+    for source in [
+        "s = \"a\" + \"b\"\nd = s if 1 else \"x\"\n? d == \"ab\"\n? d + \"!\"\n",
+        "s = \"a\" + \"b\"\nd = \"x\" if 1 else s\n? d == \"ab\"\n",
+    ] {
+        let module = translated(source);
+        let body = &module.functions[0];
+        let merges: Vec<&str> = body
+            .blocks
+            .iter()
+            .filter(|block| block.params.len() == 1 && block.params[0].ty == Type::Dynamic)
+            .map(|block| block.label.as_str())
+            .collect();
+        assert_eq!(merges.len(), 1, "{source:?}: the merge of the arms");
+        let built = defined_by(&module, is_concatenation);
+        let literal = defined_by(&module, is_literal);
+        let edges = args_into(&module, merges[0]);
+        assert_eq!(edges.len(), 2, "{source:?}: two edges into the merge");
+        for edge in &edges {
+            assert_eq!(
+                edge.len(),
+                1,
+                "{source:?}: one argument per edge, {edges:?}"
+            );
+        }
+        let args: Vec<&String> = edges.iter().flat_map(|edge| edge.iter()).collect();
+        assert!(
+            args.iter().any(|arg| built.contains(*arg)),
+            "{source:?}: one edge passes the built string, {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| literal.contains(*arg)),
+            "{source:?}: one edge passes the literal, {args:?}"
+        );
+        assert!(compares_strings(&module), "{source:?}");
+    }
+}
+
+/// A loop that carries a local holding a `str` literal and assigns a built
+/// string to it (AZ-0140, slice (c); F4 of BACKEND-61): the header and the
+/// exit take a `dynamic` parameter; the entry edge passes the literal and the
+/// back edge the concatenation of the body, so the parameter is a string box
+/// on every edge. A body that assigns a literal to the carried string, or
+/// leaves by `break` after building one, passes it the same way.
+#[test]
+fn a_loop_carries_a_local_that_becomes_a_built_string() {
+    for source in [
+        "s = \"a\"\nn = 0\nwhile n < 2:\n    s = s + \"b\"\n    n = n + 1\n? s == \"abb\"\n",
+        "s = \"a\"\nn = 0\nwhile n < 2:\n    n = n + 1\n    s = \"xy\"\n? s == \"xy\"\n",
+        "s = \"a\"\nn = 0\nwhile n < 3:\n    n = n + 1\n    if n > 1:\n        break\n    s = s + \"b\"\n\
+         ? s + \"!\"\n",
+    ] {
+        let module = translated(source);
+        // The header of the loop: its last parameter is the carried string,
+        // `dynamic`; two edges reach it, the entry edge and the back edge.
+        let body = &module.functions[0];
+        let headers: Vec<&str> = body
+            .blocks
+            .iter()
+            .filter(|block| {
+                block.params.len() == 2
+                    && block.params[0].ty == Type::Int
+                    && block.params[1].ty == Type::Dynamic
+                    && matches!(block.term, Terminator::Br { .. })
+            })
+            .map(|block| block.label.as_str())
+            .collect();
+        assert_eq!(headers.len(), 1, "{source:?}: one loop header");
+        let built = defined_by(&module, is_concatenation);
+        let literal = defined_by(&module, is_literal);
+        let edges = args_into(&module, headers[0]);
+        assert_eq!(
+            edges.len(),
+            2,
+            "{source:?}: the entry edge and the back edge"
+        );
+        for edge in &edges {
+            assert_eq!(
+                edge.len(),
+                2,
+                "{source:?}: the counter and the string, {edges:?}"
+            );
+        }
+        // The first edge in textual order is the entry edge: it passes the
+        // literal the local holds where the loop starts.
+        assert!(
+            literal.contains(&edges[0][1]),
+            "{source:?}: the entry edge passes the literal, {edges:?}"
+        );
+        // The back edge passes a string: the concatenation the body built, or
+        // the literal the body assigned.
+        assert!(
+            built.contains(&edges[1][1]) || literal.contains(&edges[1][1]),
+            "{source:?}: the back edge passes a string, {edges:?}"
+        );
+        assert!(
+            compares_strings(&module) || source.contains("? s + \"!\""),
+            "{source:?}"
+        );
+    }
+}
+
+/// A merge of an `if` whose string parameter is not the first (VERIFY-37,
+/// Q4 and the mutant M3 of the analysis): the names merge in alphabetical
+/// order, so a local that keeps an `int` is the first parameter and a local
+/// that receives a built string in one arm and a literal in the other is the
+/// second; the verifier proves that position alone, and the comparison after
+/// the merge is admitted.
+#[test]
+fn a_merge_whose_string_parameter_is_not_the_first_compares() {
+    let source = "s = \"a\" + \"b\"\na = 0\nif 1:\n    a = 1\n    s = s\nelse:\n    a = 2\n    s = \"xyz\"\n\
+                  ? a\n? s == \"ab\"\n";
+    let module = translated(source);
+    let body = &module.functions[0];
+    let merges: Vec<&azro_ir::Block> = body
+        .blocks
+        .iter()
+        .filter(|block| block.params.len() == 2)
+        .collect();
+    assert_eq!(merges.len(), 1, "one merge of two parameters");
+    assert_eq!(merges[0].params[0].ty, Type::Int);
+    assert_eq!(merges[0].params[1].ty, Type::Dynamic);
+    let edges = args_into(&module, merges[0].label.as_str());
+    assert_eq!(edges.len(), 2);
+    assert!(compares_strings(&module));
 }
 
 /// The gate of the verifier decides on the module: a loop whose body assigns

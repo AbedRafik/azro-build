@@ -41,14 +41,16 @@
 //!    handle, and is never a string box.
 //!
 //! Rule 3 is applied optimistically, since a loop header receives its own
-//! parameter back through its back edge: every parameter of a block an edge
-//! reaches is a string box at first, the rules run to a fixpoint under that
-//! assumption, and a parameter an edge then contradicts (an edge passes it a
-//! value the fixpoint does not prove a string box) is withdrawn, until no edge
-//! contradicts any parameter. A loop header whose body concatenates its own
-//! parameter is thus proven (the body's result is a string box whenever the
-//! header's is, and the entry edge passes one), while a parameter with a
-//! mixed edge is withdrawn in the first round.
+//! parameter back through its back edge: every parameter of a block at least
+//! one edge reaches is a string box at first, the rules run to a fixpoint
+//! under that assumption, and a parameter an edge then contradicts (an edge
+//! passes it a value the fixpoint does not prove a string box) is withdrawn,
+//! until no edge contradicts any parameter. A loop header whose body
+//! concatenates its own parameter is thus proven (the body's result is a
+//! string box whenever the header's is, and the entry edge passes one), while
+//! a parameter with a mixed edge is withdrawn in the first round. The
+//! parameter of a block no edge reaches is never assumed: no edge contradicts
+//! it, and nothing proves it either.
 //!
 //! Nothing else is a string box, and nothing else may carry a handle. A
 //! parameter of the function is one never: nothing in the function proves
@@ -83,8 +85,11 @@ pub struct StringPlan<'a> {
     pub managed: BTreeSet<&'a str>,
     /// The values that are string boxes on every path, static
     /// (`AZVK_STR_STATIC`, the `box` of a `str`) or managed (`AZVK_STR`): the
-    /// box of a `str`, the result of a concatenation, and a block parameter
-    /// every edge into whose block passes a string box.
+    /// box of a `str`, the result of a concatenation, and a parameter of a
+    /// block at least one edge enters where every edge into its block passes
+    /// it a string box or a `str` value (which the lowering boxes on that
+    /// edge, rule 3). A block no edge reaches proves nothing about its
+    /// parameters.
     pub strings: BTreeSet<&'a str>,
     /// The blocks whose terminator exits the function (`ret`, `ret_err` or
     /// `raise`): each releases every handle the function registered.
@@ -141,8 +146,8 @@ fn edges(term: &Terminator) -> Vec<(&Label, &[ValueId])> {
     }
 }
 
-/// The string plan of `function`: the greatest fixpoint of the five rules of
-/// the module over its blocks.
+/// The string plan of `function`: the greatest fixpoint of the five rules
+/// over the blocks of the function.
 #[must_use]
 pub fn string_plan(function: &Function) -> StringPlan<'_> {
     // The type of every value: a parameter of the function, a parameter of a
@@ -640,6 +645,25 @@ mod tests {
         let function = with_merge(branch_of_two(["ba", "ba"], ["bone", "ba"]));
         let plan = string_plan(&function);
         assert_eq!(plan.strings, BTreeSet::from(["ba", "merge.second"]));
+    }
+
+    /// The rules run to their fixpoint whatever the textual order of the
+    /// blocks (VERIFY-37, Q5): a concatenation whose definition is written
+    /// after the block that reads its result is still a concatenation, and
+    /// the concatenation that reads it is one too. One pass in textual order
+    /// would visit the reader first and prove nothing about it.
+    #[test]
+    fn a_definition_written_after_its_use_still_converges() {
+        let mut definition = boxed_a();
+        definition.push(add("d", "ba", "ba"));
+        let function = plan_function(vec![
+            ("reader", vec![add("e", "d", "d")], ret()),
+            ("definition", definition, Terminator::RetErr),
+        ]);
+        let plan = string_plan(&function);
+        assert_eq!(plan.concatenations, BTreeSet::from(["d", "e"]));
+        assert_eq!(plan.strings, BTreeSet::from(["ba", "d", "e"]));
+        assert_eq!(plan.exits, BTreeSet::from(["reader", "definition"]));
     }
 
     /// A parameter of the function is never a string box (nothing in the

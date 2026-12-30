@@ -306,6 +306,10 @@ fn raises(op: &Op) -> bool {
         Op::Call { .. } | Op::Print { .. } => true,
         // R20 returns a status: a failed allocation takes the error edge.
         Op::MemBlockAlloc { .. } => true,
+        // The concatenation (AZ-0140, slice (c)): R18 returns a status, its
+        // lowering takes the error edge, and the verifier counts `dyn.binop`
+        // as raising (V6); a function that holds one has its `err` block.
+        Op::DynBinop { .. } | Op::DynUnop { .. } => true,
         // The list services return a status (R23 to R27; AZ-0099, slice 4b).
         Op::ListNew { .. }
         | Op::ListLen { .. }
@@ -1690,6 +1694,13 @@ impl<'a> Builder<'a> {
                 // parameter; the verifier decides whether every edge into the
                 // header passes a string box.
                 Type::Dynamic if self.built_strings.contains(&before[name]) => Type::Dynamic,
+                // A `str` the loop assigns to (AZ-0140, slice (c)): the body
+                // may build a string for it, so the parameter is `dynamic`
+                // too. The entry edge passes the literal, which takes its
+                // static box where the lowering crosses it (ABI 3.3), and the
+                // back edge the string the body built: a string box on every
+                // edge, which the verifier checks.
+                Type::Str => Type::Dynamic,
                 Type::Dynamic if self.provisional => Type::Int,
                 ty => {
                     return Err(Outside::new(
@@ -1729,7 +1740,12 @@ impl<'a> Builder<'a> {
         let mut args = Vec::new();
         for (name, param) in carried.iter().zip(params) {
             let value = self.env[name].clone();
-            if !self.unknown.contains(&value) && self.type_of(&value) != param.ty {
+            // A `str` the body assigns to a carried string (AZ-0140, slice
+            // (c)): the edge passes the literal to the `dynamic` parameter as
+            // the entry edge of the loop does, and the lowering boxes it where
+            // it crosses.
+            let literal = param.ty == Type::Dynamic && self.type_of(&value) == Type::Str;
+            if !literal && !self.unknown.contains(&value) && self.type_of(&value) != param.ty {
                 return Err(Outside::new(
                     &format!(
                         "the local `{name}`, which the body of the `{keyword}` assigns a value of another type"
@@ -3314,9 +3330,15 @@ impl<'a> Builder<'a> {
         let else_events = script.cut(mark);
         let unknown = self.unknown.contains(&then_value) || self.unknown.contains(&else_value);
         let same = !unknown && self.type_of(&then_value) == self.type_of(&else_value);
+        // A string in an arm (AZ-0140, slice (c)): a built string and a `str`
+        // merge into a `dynamic` parameter, as the merge of an `if` does. Each
+        // arm crosses the edge as it is: a built string is a box already, and
+        // a `str` takes its static box where the lowering passes it (ABI
+        // 3.3). The verifier decides whether every edge passes a string box.
+        let string = self.is_string(&then_value) || self.is_string(&else_value);
         let ty = if same {
             self.type_of(&then_value)
-        } else if unknown {
+        } else if string || unknown {
             Type::Dynamic
         } else {
             union_of(&[self.type_of(&then_value), self.type_of(&else_value)]).map_err(
@@ -3327,7 +3349,7 @@ impl<'a> Builder<'a> {
             )?
         };
         let arm = |builder: &mut Self, value: &ValueId, at: Span| {
-            if same {
+            if same || builder.is_string(value) {
                 value.clone()
             } else {
                 builder.boxed_as(value, ty.clone(), at)
@@ -3340,9 +3362,9 @@ impl<'a> Builder<'a> {
         if unknown {
             self.unknown.insert(value.clone());
         }
-        // Both arms pass a string (AZ-0140): the parameter is a built string
-        // the comparisons and the concatenations read.
-        if self.is_string(&then_value) && self.is_string(&else_value) {
+        // A string crosses each edge (AZ-0140): the parameter is a built
+        // string the comparisons and the concatenations read.
+        if string {
             self.built_strings.insert(value.clone());
         }
         let jump = |args| Terminator::Jump {
