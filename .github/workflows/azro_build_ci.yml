@@ -104,7 +104,7 @@ jobs:
     # LLVM build shows is red here in a few minutes, before the job `llvm-feature`
     # below ends its tests.
     # The apt suite below is the one for Ubuntu 24.04 (noble), so the image is pinned.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       # llvm-sys 231 looks for llvm-config only in <prefix>/bin when this is set.
@@ -146,7 +146,7 @@ jobs:
   llvm-feature:
     name: Linux LLVM 23.1 feature tests of azro-codegen and azroc
     # The apt suite below is the one for Ubuntu 24.04 (noble), so the image is pinned.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       # llvm-sys 231 looks for llvm-config only in <prefix>/bin when this is set.
