@@ -1452,6 +1452,10 @@ struct Builder<'a> {
     /// The entry of the terminator of the block the last `terminate` closed:
     /// the `after` point of a statement that ends the flow.
     last_exit: Option<crate::IrPoint>,
+    /// The result of the function is annotated `list` (VERIFY-49, F2): a
+    /// scalar returned is then a type error by name. A function whose result
+    /// is inferred keeps the boxing of a scalar at its `ret` (RTMEM-29).
+    list_result: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -1517,6 +1521,7 @@ impl<'a> Builder<'a> {
             statements: Vec::new(),
             headers: Vec::new(),
             last_exit: None,
+            list_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "list"),
         }
     }
 
@@ -2988,6 +2993,19 @@ impl<'a> Builder<'a> {
                             "{}, returned: a value of the explicit memory domain does not cross a \
                              function boundary",
                             describe_type(&ty)
+                        ),
+                        expr.span,
+                    ));
+                }
+                // A function whose result is annotated `list` returns a list
+                // (VERIFY-49, F2): a scalar returned is a type error by name,
+                // not a value the lowering boxes on the way to a service
+                // that refuses it at run time.
+                if self.list_result && !self.is_box(&value) {
+                    return Err(Outside::new(
+                        &format!(
+                            "`return` of {ty} in a function whose result is `list`: expected list, got \
+                             {ty}"
                         ),
                         expr.span,
                     ));

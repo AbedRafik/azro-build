@@ -648,12 +648,16 @@ fn a_callee_that_created_a_handle_and_returns_on_an_error_releases_it() {
 }
 
 /// A scalar passed to a parameter annotated `list` (VERIFY-48, C2 of
-/// AZ-0099): the argument is boxed at the call, the type of the parameter
-/// being read from the callee, where the verifier of LLVM refused the bare
-/// scalar before. The callee's list service then refuses the box of another
-/// kind at run time.
+/// AZ-0099; VERIFY-49, F2): the verifier of the Typed IR refuses the bare
+/// scalar by name before the lowering, with the type error `expected list,
+/// got int` (`list_forms.rs` of `azro-ir`). Before, the verifier admitted it
+/// and the lowering boxed it at the call, and the list service refused the
+/// box at run time with an internal error; the boxing stays in the lowering
+/// as its safety net, which no verified module reaches. A box passed to the
+/// same parameter is taken as it is, and a scalar passed to a scalar
+/// parameter stays bare.
 #[test]
-fn a_scalar_passed_to_a_box_parameter_is_boxed_at_the_call() {
+fn a_scalar_passed_to_a_box_parameter_is_refused_before_the_lowering() {
     let _guard = lock();
     let mut g = FnBuilder::new("g", &[("xs", Type::Dynamic)], Type::None);
     g.ret(None);
@@ -661,19 +665,13 @@ fn a_scalar_passed_to_a_box_parameter_is_boxed_at_the_call() {
     let five = body.cint(5);
     body.call("g", &[&five], Type::None);
     body.ret(None);
-    let text = lowered_ir(
-        &module("scalar_boxed", vec![body.finish(), g.finish()]),
-        "scalar_boxed",
-        line!(),
-    );
-    let mangled = abi::mangle_function("scalar_boxed", "g");
-    let call = text
-        .lines()
-        .find(|line| line.contains("call ") && line.contains(&format!("@{mangled}")))
-        .unwrap_or_else(|| panic!("no call of g in:\n{text}"));
+    let report =
+        azro_ir::verify::verify_module(&module("scalar_boxed", vec![body.finish(), g.finish()]))
+            .expect_err("a bare scalar is refused for a box parameter");
+    assert_eq!(report.id, "V2", "{report}");
     assert!(
-        call.contains("%azro.value { i64 ") && call.contains("i64 5 }"),
-        "the scalar crosses as a box of its kind:\n{call}"
+        report.message.contains("expected list, got int"),
+        "{report}"
     );
     // A box passed to the same parameter is taken as it is, and a scalar
     // passed to a scalar parameter stays bare.

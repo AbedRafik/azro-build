@@ -9,7 +9,8 @@
 use azro_ir::printer::print_instruction;
 use azro_ir::verify::{VerifierError, verify_module};
 use azro_ir::{
-    Block, FnName, Function, Instruction, Label, Module, Op, SourceLoc, Terminator, Type, ValueId,
+    Block, FnName, Function, Instruction, Label, Module, Op, Param, SourceLoc, Terminator, Type,
+    ValueId,
 };
 
 fn v(name: &str) -> ValueId {
@@ -439,4 +440,77 @@ fn a_store_and_an_append_define_no_value() {
         ),
     ]);
     assert_eq!(error.id, "R1", "{error}");
+}
+
+/// The module of a call of the function `callee`, which takes one parameter
+/// of type `param` (a parameter of type `dynamic` is annotated `list` by the
+/// source), with `argument` for its parameter. The call raises, so the module
+/// function has an `err` block.
+fn call_module(callee: &str, param: Type, argument: Instruction) -> Module {
+    let mut ir = module_of(
+        vec![
+            int("k"),
+            argument,
+            ins(
+                Some("r"),
+                Some(Type::None),
+                Op::Call {
+                    callee: FnName::from(callee),
+                    args: vec![v("arg")],
+                },
+            ),
+        ],
+        true,
+    );
+    ir.functions.push(Function {
+        name: FnName::from(callee),
+        params: vec![Param {
+            name: v("p"),
+            ty: param,
+        }],
+        result: Type::None,
+        loc: None,
+        slots: Vec::new(),
+        blocks: vec![Block {
+            label: Label::from("entry"),
+            params: Vec::new(),
+            instrs: Vec::new(),
+            term: Terminator::Ret {
+                value: None,
+                loc: SourceLoc::new(1, 1),
+            },
+        }],
+    });
+    ir
+}
+
+/// A bare scalar passed to a parameter of type `dynamic` is refused by V2
+/// with a type error (VERIFY-49, F2): before, the verifier admitted it and
+/// the lowering boxed it on the way to a service that refused the box at run
+/// time with an internal error. A box is admitted for that parameter, and a
+/// scalar stays admitted for a scalar parameter and for a union that holds
+/// its type.
+#[test]
+fn a_scalar_passed_to_a_box_parameter_is_refused_by_v2() {
+    let error = verify_module(&call_module("push", Type::Dynamic, int("arg")))
+        .expect_err("a bare scalar is refused for a box parameter");
+    assert_eq!(error.id, "V2", "{error}");
+    assert_eq!(error.position, "@module/entry/2", "{error}");
+    assert!(
+        error.message.contains("argument 1 of @push")
+            && error.message.contains("expected list, got int"),
+        "{error}"
+    );
+    verify_module(&call_module("push", Type::Dynamic, boxed("arg", "k")))
+        .unwrap_or_else(|report| panic!("a box is admitted for a box parameter: {report}"));
+    verify_module(&call_module("h", Type::Int, int("arg")))
+        .unwrap_or_else(|report| panic!("a scalar is admitted for a scalar parameter: {report}"));
+    verify_module(&call_module(
+        "u",
+        Type::Union(vec![Type::Int, Type::Str]),
+        int("arg"),
+    ))
+    .unwrap_or_else(|report| {
+        panic!("a scalar is admitted for a union that holds its type: {report}")
+    });
 }
