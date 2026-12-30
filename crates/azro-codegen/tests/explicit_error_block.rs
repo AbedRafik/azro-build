@@ -1264,7 +1264,7 @@ fn a_plain_reassignment_of_an_owner_releases_each_block_once() {
                   a = alloc int(c)\n    return *a\n\n? hold(2)\n";
     let tag = "reassign_plain";
     let (plan, compiled, options) = compile(source, tag);
-    let hold = function_text(&compiled.ir_before, &tag, "hold");
+    let hold = function_text(&compiled.ir_before, tag, "hold");
     // The ordinary path: two allocations and two releases, the first of them
     // between the two allocations, the second after the last.
     let allocations = ordinary_path(hold, R20_CALL);
