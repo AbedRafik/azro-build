@@ -3629,21 +3629,48 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .append_basic_block(self.value, "global.register");
         let plain = self.context.append_basic_block(self.value, "global.plain");
         let done = self.context.append_basic_block(self.value, "global.done");
+        let meta = self
+            .builder
+            .build_extract_value(boxed, 0, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let kind = self
+            .builder
+            .build_and(meta, self.abi.i64.const_int(0xff, false), "")
+            .map_err(|error| self.llvm(position, error))?;
+        // A box of a kind that carries a handle is registered: a list, a dict
+        // or a built string. The kind decides, never the payload: the payload
+        // of a scalar box is its value and that of a static string an
+        // address, which name no slot.
+        let mut carries = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                kind,
+                self.abi.i64.const_int(abi::kind_code(Kind::List), false),
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        for of_kind in [Kind::Dict, Kind::Str] {
+            let is = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    kind,
+                    self.abi.i64.const_int(abi::kind_code(of_kind), false),
+                    "",
+                )
+                .map_err(|error| self.llvm(position, error))?;
+            carries = self
+                .builder
+                .build_or(carries, is, "")
+                .map_err(|error| self.llvm(position, error))?;
+        }
         let payload = self
             .builder
             .build_extract_value(boxed, 1, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        // A handle of the thread carries its generation in bits 32 to 63;
-        // the all-zero handle and a global one carry nothing there.
-        let bits = self
-            .builder
-            .build_right_shift(payload, self.abi.i64.const_int(32, false), false, "")
-            .map_err(|error| self.llvm(position, error))?;
-        let carries = self
-            .builder
-            .build_int_compare(IntPredicate::NE, bits, self.abi.i64.const_zero(), "")
-            .map_err(|error| self.llvm(position, error))?;
         self.builder
             .build_conditional_branch(carries, register, plain)
             .map_err(|error| self.llvm(position, error))?;
@@ -3674,11 +3701,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let handle = self
             .builder
             .build_load(self.abi.i64, out_handle, "")
-            .map_err(|error| self.llvm(position, error))?
-            .into_int_value();
-        let meta = self
-            .builder
-            .build_extract_value(boxed, 0, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
         let zero = self.abi.value.const_zero();

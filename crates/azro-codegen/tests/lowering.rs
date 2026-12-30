@@ -891,10 +891,13 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
     // alone: the shape refused now is a `store.box` into one from another
     // function. The position is the instruction.
     let slot = azro_ir::SlotId::new("x".to_owned());
-    let body = FnBuilder::new("module", &[], Type::None).finish();
+    let mut body = FnBuilder::new("module", &[], Type::None);
+    body.ret(None);
+    let body = body.finish();
     let mut f = FnBuilder::new("f", &[], Type::None);
     let one = f.cint(1);
     let boxed = f.boxed(&one, Type::Dynamic);
+    f.ret(None);
     let mut function = f.finish();
     function.blocks[0].instrs.push(azro_ir::Instruction {
         result: None,
