@@ -312,8 +312,12 @@ fn two_owners_across_a_call_are_released_once_on_the_failure_and_once_on_the_ret
         (Some(1), "", DIVISION_BY_ZERO),
         "the failure of the call releases both and reports the error"
     );
+    // The name of the function carries the tag of the compilation, so the
+    // two texts differ in their headers alone: the block of error handling
+    // is the same on both.
     let failed = function_text(&compiled.ir_before, "two_owners_fail", "hold");
-    assert_eq!(failed, hold, "the lowering does not depend on the argument");
+    assert_eq!(block(failed, "b_err"), block(hold, "b_err"), "{failed}");
+    assert_eq!(failed.matches(R21_CALL).count(), 4, "{failed}");
 }
 
 #[test]
