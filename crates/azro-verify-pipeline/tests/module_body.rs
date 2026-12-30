@@ -484,3 +484,142 @@ fn a_non_empty_top_level_under_all_is_verified_like_a_function() {
         "the native entry translates the admitted file"
     );
 }
+
+/// A construct of the top level outside the verified fragment is named as a
+/// construct of the top level (L13-3, AZ-0152): the gate does not say
+/// "inside a function" of a statement that lies at the top level of the file,
+/// directly or in a block of one of its statements. The name is the one the
+/// native entry gives the same construct (`translate::describe_top_level`),
+/// in the diagnostic of the gate and in the finding of the stub of the module
+/// body. A construct whose name is the same at the top level keeps it, and a
+/// construct inside a function keeps the name of a function body.
+#[test]
+fn the_gate_names_a_construct_of_the_top_level_as_one_of_the_top_level() {
+    const IMPORT: &str = "an import or an export";
+    const CLASS: &str = "a class definition";
+    for (construct, top, name, position) in [
+        ("an import", "import math\n", IMPORT, (3, 1)),
+        ("a from-import", "from math import sqrt\n", IMPORT, (3, 1)),
+        ("an export", "export small\n", IMPORT, (3, 1)),
+        ("a class", "class Point:\n    pass\n", CLASS, (3, 1)),
+        (
+            "an import in a block of the top level",
+            "let c = 1\nif c != 0:\n    import math\n",
+            IMPORT,
+            (5, 5),
+        ),
+        (
+            "a class in a block of the top level",
+            "let c = 1\nif c != 0:\n    class Point:\n        pass\n",
+            CLASS,
+            (5, 5),
+        ),
+    ] {
+        let source = format!("{DIRECTIVE}{top}\n{SMALL}? small(3)\n");
+        let report = report_of(&source);
+        // The verdict is that of the decision (228): refused, with one
+        // diagnostic of the gate, and the obligations of the stub UNKNOWN.
+        assert!(
+            !report.artifact_permitted,
+            "{construct}: {}",
+            lines(&report)
+        );
+        assert_eq!(
+            report.diagnostics.len(),
+            1,
+            "{construct}: {:?}",
+            report.diagnostics
+        );
+        let diagnostic = &report.diagnostics[0];
+        assert_eq!(diagnostic.function, MODULE_BODY, "{construct}");
+        assert_eq!(
+            (diagnostic.line, diagnostic.column),
+            position,
+            "{construct}"
+        );
+        assert_eq!(diagnostic.message, name, "{construct}");
+        let refused: Vec<&Finding> = report
+            .failed()
+            .iter()
+            .filter(|finding| finding.function == module_body())
+            .collect();
+        assert!(!refused.is_empty(), "{construct}: {}", lines(&report));
+        assert!(
+            refused
+                .iter()
+                .all(|finding| matches!(finding.outcome, Outcome::Unknown { .. })),
+            "{construct}: the obligations of the stub stay UNKNOWN: {}",
+            lines(&report)
+        );
+        // The report never places the construct inside a function, and the
+        // stub of the module body names it as the gate does.
+        assert!(
+            !lines(&report).contains("inside a function"),
+            "{construct}: {}",
+            lines(&report)
+        );
+        assert!(
+            lines(&report).contains(&format!("`@<{name}>`")),
+            "{construct}: {}",
+            lines(&report)
+        );
+    }
+
+    // A construct whose name is the same at the top level keeps it: the gate
+    // refuses the loop as it did.
+    let source = format!("{DIRECTIVE}while 1 < 0:\n    pass\n\n{SMALL}? small(3)\n");
+    let report = report_of(&source);
+    assert!(!report.artifact_permitted, "{}", lines(&report));
+    assert_eq!(report.diagnostics.len(), 1, "{}", lines(&report));
+    assert_eq!(report.diagnostics[0].function, MODULE_BODY);
+    assert_eq!(report.diagnostics[0].message, "a `while` loop");
+
+    // Inside a function, the construct is inside a function: the gate keeps
+    // the name of the translation of a function body.
+    let source = format!("{DIRECTIVE}fn f(x: int) -> int:\n    import math\n    x\n\n? f(1)\n");
+    let report = report_of(&source);
+    assert!(!report.artifact_permitted, "{}", lines(&report));
+    assert_eq!(report.diagnostics.len(), 1, "{}", lines(&report));
+    assert_eq!(report.diagnostics[0].function, "f");
+    assert_eq!(
+        report.diagnostics[0].message,
+        "an import or an export inside a function"
+    );
+}
+
+/// The message of a violation at a call, up to the certificates of the kernel
+/// that end it: the witness of the path names no parameter when the caller
+/// has none (V40-6, AZ-0152).
+const VIOLATION_AT_THE_TOP_LEVEL: &str = "the requires clause of the callee does not hold at the call on the path with no parameter (certificates checked by the kernel: ";
+
+/// The witness of a violation at the top level names no parameter (V40-6,
+/// AZ-0152): the module body has no parameter, so the path is taken whatever
+/// the values of the file; the text named "param 0 = -8", a parameter of the
+/// callee that the path does not hold.
+#[test]
+fn the_witness_of_a_violation_at_the_top_level_names_no_parameter() {
+    let source = format!("{DIRECTIVE}{SMALL}? small(2000)\n");
+    let report = report_of(&source);
+    let failed = report.failed();
+    assert_eq!(failed.len(), 1, "{}", lines(&report));
+    assert_eq!(failed[0].function, module_body(), "{}", lines(&report));
+    let Outcome::Violation { diagnostic } = &failed[0].outcome else {
+        panic!(
+            "the requires clause of the callee is violated at the call: {}",
+            lines(&report)
+        );
+    };
+    assert_eq!(diagnostic.code, "AZ-V-CONTRACT");
+    assert!(
+        diagnostic.message.starts_with(VIOLATION_AT_THE_TOP_LEVEL),
+        "{}",
+        diagnostic.message
+    );
+    assert!(diagnostic.message.ends_with(')'), "{}", diagnostic.message);
+    assert!(
+        !diagnostic.message.contains("param 0"),
+        "{}",
+        diagnostic.message
+    );
+    assert!(!report.artifact_permitted, "{}", lines(&report));
+}
