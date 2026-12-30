@@ -2588,6 +2588,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             };
             self.define(&param.name, param.ty.clone(), lowered);
         }
+        // A dynamic entry reads a scalar parameter behind the type check of
+        // R16, which ends in a continuation block: the body follows it.
+        let entry = self.blocks["entry"];
+        let current = self.builder.get_insert_block();
+        if self.shape == Shape::Dynamic && current.is_some_and(|block| block != entry) {
+            let position = format!("@{}", self.ir.name.as_str());
+            self.builder
+                .build_unconditional_branch(entry)
+                .map_err(|error| self.llvm(position, error))?;
+        }
         Ok(())
     }
 
