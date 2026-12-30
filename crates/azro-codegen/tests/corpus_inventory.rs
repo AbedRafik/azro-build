@@ -89,6 +89,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "syntax_membership_and_identity",
         "accepted from source by the native entry (AZ-0099, slice 4e): `in` on a list through R33, `in` on a string through R36, `in` on a dict through R32, `is` and `is not` through R34; the driver waits for a hand-built fixture",
     ),
+    (
+        "syntax_import",
+        "accepted from source by the native entry (AZ-0121, slice 1): the four import forms of `math` bind their names, `math.sqrt` is `i2f` then `fsqrt` and `math.pi()` is a constant; the driver waits for a hand-built fixture",
+    ),
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the
@@ -372,8 +376,8 @@ pub const DEFAULT_ARGUMENT: Reason = Reason::translated(
     "which has a default value",
 );
 pub const IMPORT: Reason = Reason::translated(
-    "an import or an export: the translation admits one file and no module; it waits for the import of a module; no slice lifts it",
-    "an import or an export",
+    "an import of a module the native path does not know (`list`, in the five cases of L1 and the pipeline): the import of `math` is admitted since AZ-0121, slice 1; `list` waits for the services of its module in the runtime (AZ-0066, TYPES-21)",
+    "is not known to the native path",
 );
 pub const NONE_VALUE: Reason = Reason::translated(
     "the value `none`, written `null`: it waits for `const.none` and the nullable types; no slice lifts it",
@@ -486,7 +490,6 @@ const REFUSED_L0: &[Refused] = &[
         2,
         1,
     ),
-    refused("syntax_import", &IMPORT, 2, 1),
     refused("syntax_inheritance", &CLASS, 2, 1),
     refused("syntax_lambda", &LAMBDA, 2, 10),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
@@ -888,7 +891,7 @@ reason! {
     a_lambda_is_refused => LAMBDA, "lambda", ["double = x => x * 2\n", 1, 10];
     a_call_of_a_local_is_refused => CALL_OF_A_LOCAL, "call_of_a_local", ["fn apply(f, x)\n    return f(x)\n", 2, 12];
     a_parameter_with_a_default_value_is_refused => DEFAULT_ARGUMENT, "default_argument", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n", 1, 1];
-    an_import_is_refused => IMPORT, "import", ["import math\n", 1, 1, "from math import sqrt\n", 1, 1];
+    an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];
     a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
     a_nested_function_definition_is_refused => NESTED_FUNCTION, "nested_function", ["fn outer()\n    base = 10\n    fn inner()\n        return base\n    return inner()\n", 3, 5];

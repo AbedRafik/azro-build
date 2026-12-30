@@ -981,7 +981,7 @@ fn un_op(op: &UnaryOp) -> Option<UnOp> {
         UnaryOp::BNot => UnOp::BNot,
         UnaryOp::B2I => UnOp::B2I,
         UnaryOp::FNeg => UnOp::FNeg,
-        UnaryOp::I2F => return None,
+        UnaryOp::I2F | UnaryOp::FSqrt => return None,
     })
 }
 

@@ -14,7 +14,7 @@ use azro_ir::{
 const AT: SourceLoc = SourceLoc::new(1, 1);
 
 /// The number of instruction cases built by `instruction_cases`.
-const INSTRUCTION_CASES: usize = 70;
+const INSTRUCTION_CASES: usize = 71;
 
 /// The number of terminator cases built by `terminator_cases`.
 const TERMINATOR_CASES: usize = 10;
@@ -198,6 +198,7 @@ fn instruction_cases() -> Vec<(Instruction, String)> {
         defines_typed(Type::Int, unary(UnaryOp::B2I), "  %r = b2i %a -> int @1:1"),
         // 4.7 Float arithmetic
         defines(unary(UnaryOp::FNeg), "  %r = fneg %a @1:1"),
+        defines(unary(UnaryOp::FSqrt), "  %r = fsqrt %a @1:1"),
         // 4.10 Calls
         defines_typed(
             Type::Int,

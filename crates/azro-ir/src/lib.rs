@@ -392,7 +392,7 @@ pub enum Op {
     /// `dyn.truthy %a -> bool` (4.4).
     DynTruthy { operand: ValueId },
     /// A unary operation of 4.5, 4.6 or 4.7: `ineg`, `bnot`, `i2f`, `b2i`,
-    /// `fneg`.
+    /// `fneg`, `fsqrt`.
     Unary { op: UnaryOp, operand: ValueId },
     /// A binary operation of 4.5 to 4.8.
     Binary {
@@ -502,6 +502,10 @@ pub enum UnaryOp {
     B2I,
     /// `fneg`: unary `-` on a `float`.
     FNeg,
+    /// `fsqrt`: the square root of a `float` (4.7), the `math.sqrt` of the
+    /// language: IEEE 754, so the square root of a negative value is `nan`
+    /// and the one of `-0.0` is `-0.0`. Raises nothing.
+    FSqrt,
 }
 
 impl fmt::Display for UnaryOp {
@@ -512,6 +516,7 @@ impl fmt::Display for UnaryOp {
             Self::I2F => "i2f",
             Self::B2I => "b2i",
             Self::FNeg => "fneg",
+            Self::FSqrt => "fsqrt",
         };
         f.write_str(name)
     }

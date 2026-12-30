@@ -455,14 +455,14 @@ fn unary_operand(op: UnaryOp) -> Type {
     match op {
         UnaryOp::B2I => Type::Bool,
         UnaryOp::INeg | UnaryOp::BNot | UnaryOp::I2F => Type::Int,
-        UnaryOp::FNeg => Type::Float,
+        UnaryOp::FNeg | UnaryOp::FSqrt => Type::Float,
     }
 }
 
 /// The result type the row of a unary operation fixes.
 fn unary_result(op: UnaryOp) -> Type {
     match op {
-        UnaryOp::I2F | UnaryOp::FNeg => Type::Float,
+        UnaryOp::I2F | UnaryOp::FNeg | UnaryOp::FSqrt => Type::Float,
         UnaryOp::INeg | UnaryOp::BNot | UnaryOp::B2I => Type::Int,
     }
 }
