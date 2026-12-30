@@ -18,17 +18,19 @@
 //! position of the function, which resolves to the point after its last
 //! statement. The assignment releases resolve to the `at` point of their
 //! statement, before its first instruction. A point in a block no edge
-//! reaches is refused. A last use that lies inside the statement that
+//! reaches is refused. A last use that is a read inside the statement that
 //! allocates a new value of its owner (`a = alloc int(*a)`) is released
 //! before that allocation and after its read ([`before_allocation`]): the
-//! `after` of the statement would release the new block.
+//! `after` of the statement would release the new block. A last use at the
+//! definition of a value of the owner (`own a = alloc int(1)`, then `a = alloc
+//! int(c)`) is released after its statement, where it stands.
 //!
 //! What the plan holds:
 //!
 //! | Table of the analysis | Point of the IR | Where the lowering emits it |
 //! |---|---|---|
 //! | a last-use site ([`LastUseRelease`]) | `after` of the statement after which the release runs; before a statement that may fail of the same block (A8, `before_raise`), before its instruction; at the end of the block of the last use (A8, `at_terminator`), the entry of its terminator | before the instruction of that index, or before the terminator |
-//! | a last-use site whose last use lies inside the statement that allocates a new value of its owner (AZ-0145, BACKEND-75) | before that `mem.block.alloc` instruction, after the read of the statement | before the instruction of that index |
+//! | a last-use site whose last use is a read inside the statement that allocates a new value of its owner, after the allocation instruction (AZ-0145, BACKEND-75) | before that `mem.block.alloc` instruction, after the read of the statement | before the instruction of that index |
 //! | an assignment release ([`ImplicitRelease`]) | `at` of the assignment | before its first instruction |
 //! | the cleanup of a `Return` exit ([`Cleanup`]) | `after` of the `return`, or the end of the function | before the return, at the terminator of that block |
 //! | the ladder, the cleanup of the exit `ErrorBlock` ([`Cleanup`]) | the entry of the `err` block, whatever the position of the table | first in that block, before its `ret_err` |
@@ -756,7 +758,7 @@ fn terminator_after_use(
     )
 }
 
-/// The point of a site whose last use lies inside the statement that
+/// The point of a site whose last use is a read inside the statement that
 /// allocates a new value of its owner (AZ-0145, BACKEND-75; F1 of the
 /// findings of BACKEND-73): the reassignment `a = alloc int(*a)`, `a = alloc
 /// int(*a + 1)`, `a = alloc int(boom(*a))`. The last use of the old block is
@@ -775,11 +777,28 @@ fn terminator_after_use(
 /// as a move out of the owner, so the ladder names the owner for that edge
 /// under a drop flag alone, which the release clears, and the definition
 /// publishes no assignment release: one release of the old block. A point
-/// that precedes the allocation, or that lies in another block, is kept. The
-/// rest of the block after the allocation must read none of the former
-/// values of the owner: a read there would need the block the release frees,
-/// and the translation and the analysis disagree
-/// ([`PlanError::ReadAfterAllocation`]).
+/// that precedes the allocation, or that lies in another block, is kept.
+///
+/// The site moves only when its last use lies after the allocation
+/// instruction in the source (AZ-0145, BACKEND-76; F1 of the review VERIFY-71):
+/// the position of a site is the one of the statement of the ownership body
+/// after which it releases, and the translation gives the event of an
+/// allocation and its instruction the same position, the start of the
+/// statement. A site at that position releases the value that allocation
+/// defines (`own a = alloc int(1)`, then `a = alloc int(c)`: the first block
+/// dies at its definition, and the site follows it, before the next
+/// statement), and its point is sound as it stands; moved before the
+/// allocation, it would release the slot before the block exists. A site
+/// whose position lies after it is a read of the owner inside the statement,
+/// the last use of the value the allocation replaces.
+///
+/// The rest of the block after the allocation must read none of the former
+/// values of the owner: every value of the owner except the ones the
+/// allocations from that instruction on define. A read there would need the
+/// block the release frees, and the translation and the analysis disagree
+/// ([`PlanError::ReadAfterAllocation`]). A value an allocation defines from
+/// that instruction on is the new block, which the read after the allocation
+/// is the last use of: it is not former (`a = alloc int(c)` then `return *a`).
 fn before_allocation(
     function: &Function,
     explicit: &ExplicitFunction,
@@ -791,13 +810,42 @@ fn before_allocation(
         return Ok(point);
     };
     let uses_owner = |value: &ValueId| owner.values.contains(value);
+    // Whether an instruction allocates a value of the owner.
+    let allocates = |instruction: &azro_ir::Instruction| {
+        matches!(instruction.op, azro_ir::Op::MemBlockAlloc { .. })
+            && instruction.result.iter().any(uses_owner)
+    };
+    // The values of the owner the allocations define from the instruction
+    // `index` of the block `label` on, the blocks in their order: the new
+    // blocks. A value of the owner none of them defines is a former one, a
+    // block allocated before that instruction or held on entry.
+    let allocated_from = |label: &str, index: usize| {
+        let mut from = HashSet::new();
+        let mut reached = false;
+        for block in &function.blocks {
+            let skip = if reached {
+                0
+            } else if block.label.as_str() == label {
+                reached = true;
+                index
+            } else {
+                continue;
+            };
+            from.extend(
+                block.instrs[skip..]
+                    .iter()
+                    .filter(|instruction| allocates(instruction))
+                    .filter_map(|instruction| instruction.result.as_ref()),
+            );
+        }
+        from
+    };
     for block in &function.blocks {
         for (index, instruction) in block.instrs.iter().enumerate() {
-            // The event of an allocation carries the start of its statement,
-            // the instruction of the Typed IR the start of the `alloc`
-            // expression: that one is found inside the statement.
-            let allocated = matches!(instruction.op, azro_ir::Op::MemBlockAlloc { .. })
-                && instruction.result.iter().any(uses_owner)
+            // The translation gives the event of an allocation and its
+            // instruction the same position (`bind_owner`): that one is found
+            // inside the statement.
+            let allocated = allocates(instruction)
                 && statement.contains(Position::new(
                     instruction.loc.line as usize,
                     instruction.loc.column as usize,
@@ -805,10 +853,18 @@ fn before_allocation(
             if !allocated || point.block != block.label.as_str() || point.index <= index {
                 continue;
             }
-            let Some(result) = &instruction.result else {
+            // A site at the position of the allocation releases the value it
+            // defines: its point stands.
+            if *position
+                <= Position::new(
+                    instruction.loc.line as usize,
+                    instruction.loc.column as usize,
+                )
+            {
                 continue;
-            };
-            let former = |value: &ValueId| uses_owner(value) && value != result;
+            }
+            let new_values = allocated_from(block.label.as_str(), index);
+            let former = |value: &ValueId| uses_owner(value) && !new_values.contains(value);
             let read_after = block.instrs[index + 1..]
                 .iter()
                 .any(|later| match &later.op {

@@ -1247,3 +1247,82 @@ fn an_owner_reassigned_from_a_read_of_itself_releases_each_block_once() {
         }
     }
 }
+
+/// AZ-0145 (BACKEND-76; F1 of the review VERIFY-71): a plain reassignment of an
+/// owner, `a = alloc int(c)`. The first block is never read: the analysis places
+/// its site at the statement that defines it, and the plan releases it after
+/// that statement, before the reassignment; the site carries the position of
+/// the allocation that defines the block, so it does not move before that
+/// allocation. Before the repair the plan refused the program by a false
+/// `ReadAfterAllocation`. On the ordinary path each block is released once, the
+/// first between the two allocations and the second after its read; when the
+/// second allocation fails (R20) the first block is released already and the
+/// error edge releases nothing again.
+#[test]
+fn a_plain_reassignment_of_an_owner_releases_each_block_once() {
+    let source = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+                  a = alloc int(c)\n    return *a\n\n? hold(2)\n";
+    let tag = "reassign_plain";
+    let (plan, compiled, options) = compile(source, tag);
+    let hold = function_text(&compiled.ir_before, &tag, "hold");
+    // The ordinary path: two allocations and two releases, the first of them
+    // between the two allocations, the second after the last.
+    let allocations = ordinary_path(hold, R20_CALL);
+    let releases = ordinary_path(hold, R21_CALL);
+    assert_eq!((allocations.len(), releases.len()), (2, 2), "{hold}");
+    assert!(
+        allocations[0] < releases[0]
+            && releases[0] < allocations[1]
+            && allocations[1] < releases[1],
+        "the first block is released after its allocation and before the second one:\n{hold}"
+    );
+    // Nothing is held across a statement that may fail: no drop flag, no rung
+    // of the ladder, and the two releases of the sites.
+    assert_eq!(
+        (
+            ladder_labels(hold, ".release").len(),
+            hold.matches("alloca i8").count(),
+            plan.release_count
+        ),
+        (0, 0, 2),
+        "{plan:?}\n{hold}"
+    );
+    // The native run: `? hold(2)` prints the value of the second block, and
+    // each block is released once.
+    let output = run_hooked(&link_with_hook(
+        &compiled,
+        &options,
+        "counted",
+        &counting_hook(0),
+    ));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (
+            output.status.code(),
+            stdout.as_str(),
+            counts(&stderr),
+            stderr.replace(ALLOCATED, "").replace(RELEASED, "").as_str()
+        ),
+        (Some(0), "2\n", (2, 2), ""),
+        "{stderr}"
+    );
+    // The second allocation fails (error 13): the first block was released
+    // before R20, the second was never allocated, and the error edge releases
+    // nothing again.
+    let output = run_hooked(&link_with_hook(
+        &compiled,
+        &options,
+        "counted_fail",
+        &counting_hook(2),
+    ));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (output.status.code(), stdout.as_str(), counts(&stderr)),
+        (Some(1), "", (2, 1)),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("error: size limit exceeded: "),
+        "the error of the allocation is reported: {stderr}"
+    );
+}
