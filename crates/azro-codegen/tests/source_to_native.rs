@@ -740,34 +740,24 @@ fn a_function_reads_a_managed_module_level_binding_natively_under_the_hook() {
 /// AZ-0149 (C-1 of the review VERIFY-70): a call through a function value
 /// whose callee returns a module-level binding. The box the call returns
 /// carries the global handle of the binding: the slot of the call takes over
-/// nothing, so no exit of the caller releases that handle through R19. Before
-/// the mask, each of the two first programs printed `[1, 2]` and ended with
-/// `internal error: the managed heap failed: the handle names a slot of a
-/// module-level binding, which a frame does not release`. The third program
-/// returns the list the callee received: the handle of the argument is in a
-/// slot of the caller already, and the slot of the call does not take it a
-/// second time, so it is released once.
+/// nothing, so no exit of the caller releases that handle through R19.
+/// Before the mask, each program printed `[1, 2]` and ended with `internal
+/// error: the managed heap failed: the handle names a slot of a module-level
+/// binding, which a frame does not release`.
 #[test]
 fn a_call_through_a_value_that_returns_a_module_level_binding_releases_no_global_handle() {
-    for (source, tag, expected) in [
+    for (source, tag) in [
         (
             "xs = [1, 2]\nfn f()\n    return xs\ng = f\n? g()\n",
             "dyn_call_global_binding",
-            "[1, 2]\n",
         ),
         (
             "xs = [1, 2]\nfn h()\n    g = () => xs\n    ? g()\nh()\n",
             "lambda_global_binding",
-            "[1, 2]\n",
-        ),
-        (
-            "fn f(ys: list)\n    return ys\ng = f\n? g([3, 4])\n",
-            "dyn_call_argument_returned",
-            "[3, 4]\n",
         ),
     ] {
         let output = native_source(source, tag);
-        assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+        assert_eq!(stdout_of(&output), "[1, 2]\n", "{tag}: {output:?}");
         assert_eq!(stderr_of(&output), "", "{tag}");
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }

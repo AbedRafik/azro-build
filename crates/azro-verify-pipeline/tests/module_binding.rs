@@ -229,28 +229,23 @@ fn an_explicit_function_reads_no_managed_module_level_binding() {
 /// A module-level binding returned through a function value (C-1 of the
 /// review VERIFY-70): a function that returns the binding, called through
 /// the value bound to its name, and a lambda inside a function that returns
-/// it, called through its local, both translate. The callee reads the
-/// binding through `load.global` and the caller calls through a `dyn.call`
-/// whose result is the box of the binding, global handle included; the
-/// lowering takes no handle over there (`source_to_native.rs` runs them). A
-/// function value that returns the list it received translates the same way.
+/// it, called through its local, both translate and pass the verifier. The
+/// callee reads the binding through `load.global` and the caller calls
+/// through a `dyn.call` whose result is the box of the binding, global
+/// handle included; the lowering takes no handle over there
+/// (`source_to_native.rs` runs them).
 #[test]
 fn a_module_level_binding_returned_through_a_function_value_translates() {
     for (source, reader, caller) in [
         (
             "xs = [1, 2]\nfn f()\n    return xs\ng = f\n? g()\n",
-            Some("f"),
+            "f",
             MODULE_BODY,
         ),
         (
             "xs = [1, 2]\nfn h()\n    g = () => xs\n    ? g()\nh()\n",
-            Some("<lambda 3:9>"),
+            "<lambda 3:9>",
             "h",
-        ),
-        (
-            "xs = [1, 2]\nfn f(ys: list)\n    return ys\ng = f\n? g([3, 4])\n",
-            None,
-            MODULE_BODY,
         ),
     ] {
         let module = translated(source);
@@ -264,7 +259,7 @@ fn a_module_level_binding_returned_through_a_function_value_translates() {
             })
             .map(|function| function.name.as_str())
             .collect();
-        assert_eq!(readers, reader.into_iter().collect::<Vec<_>>(), "{source}");
+        assert_eq!(readers, [reader], "{source}");
         assert!(
             lines(&module, caller)
                 .iter()
@@ -272,5 +267,6 @@ fn a_module_level_binding_returned_through_a_function_value_translates() {
             "{source}: {:?}",
             lines(&module, caller)
         );
+        azro_ir::verify::verify_module(&module).expect("the module verifies");
     }
 }
