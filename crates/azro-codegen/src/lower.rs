@@ -2601,7 +2601,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .builder
                     .get_insert_block()
                     .expect("the continuation of the parameter checks exists");
-                self.blocks.insert("entry".to_owned(), continuation);
+                self.blocks.insert("entry", continuation);
             }
         }
         Ok(())
