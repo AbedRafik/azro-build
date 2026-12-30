@@ -354,11 +354,14 @@ case!(
     "dict_key_type_error"
 );
 
-/// The list of [`ACCEPTED`] is the complement of the refused cases.
+/// The list of [`ACCEPTED`] is the complement of the refused cases. The
+/// accepted cases of L1 are 32 plus the two of the conditions of VERIFY-53
+/// (`dict_unhashable_key`, `dict_key_type_error`), which compile and stop
+/// at run time with their recorded error.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 37);
-    assert_eq!(source::ACCEPTED_L1.len(), 32);
+    assert_eq!(source::ACCEPTED_L1.len(), 34);
 }
 
 macro_rules! refused {
