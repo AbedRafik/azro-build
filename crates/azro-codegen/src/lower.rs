@@ -937,10 +937,10 @@ fn managed_instruction<'a>(
             .enumerate()
             .find_map(|(index, instruction)| {
                 let direct = is_managed_instruction(instruction);
-                let callee = match &instruction.op {
-                    Op::Call { callee, .. } if managed.contains(callee.as_str()) => true,
-                    _ => false,
-                };
+                let callee = matches!(
+                    &instruction.op,
+                    Op::Call { callee, .. } if managed.contains(callee.as_str())
+                );
                 (direct || callee).then(|| {
                     (
                         block.label.as_str(),
