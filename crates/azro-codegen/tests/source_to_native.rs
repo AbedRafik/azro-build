@@ -190,6 +190,29 @@ fn a_bool_index_of_a_list_reads_0_or_1() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+/// AZ-0099, TYPES-19 (the condition 1 of VERIFY-67): the texts the executable
+/// prints today for a store by an `int` key into a string value and for a
+/// subscript on the null value, two recorded divergences from the interpreter
+/// (`str does not support item assignment`, `NoneType`).
+#[test]
+fn a_store_into_a_string_value_and_a_subscript_on_null_keep_their_texts() {
+    let output = native_source(
+        "d = {\"a\": \"xyz\"}\nd[\"a\"][0] = \"q\"\n",
+        "store_into_string",
+    );
+    assert!(
+        stderr_of(&output).contains("error: type error: expected list, got str"),
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let output = native_source("d = {\"a\": null}\n? d[\"a\"][0]\n", "subscript_on_null");
+    assert!(
+        stderr_of(&output).contains("error: type error: none does not support indexing"),
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
 /// AZ-0121, slice 1: `import math` binds the name of the module for the
 /// file. `math.sqrt(x)` is `i2f` then `fsqrt` on an `int`, `fsqrt` on a
 /// `float`: the intrinsic `llvm.sqrt.f64`, printed with the text of the

@@ -440,19 +440,6 @@ struct Abi<'ctx> {
     ptr: inkwell::types::PointerType<'ctx>,
 }
 
-/// R37, the refusal of a subscript on a value of a kind the language does
-/// not index (AZ-0099, TYPES-19): `azro_status_t
-/// azro_err_not_indexable(azro_thread_t* ctx, const azro_value_t* v, uint8_t store)`.
-/// The name is declared here until the ABI page of the codegen is opened to
-/// this slice; its row is in `RUNTIME_ABI.md`.
-const R37_NOT_INDEXABLE: &str = "azro_err_not_indexable";
-
-/// The LLVM intrinsic of the square root of a `double`, for `fsqrt`: the
-/// `math.sqrt` of the language (AZ-0121), IEEE 754, never a service of the
-/// runtime. The name is declared here until the ABI page of the codegen is
-/// opened to this slice, as R37 above is.
-const LLVM_SQRT_F64: &str = "llvm.sqrt.f64";
-
 impl<'ctx> Abi<'ctx> {
     /// A named struct of the ABI listings, with its body.
     fn struct_type(
@@ -681,7 +668,7 @@ impl<'ctx> Abi<'ctx> {
             None,
         );
         let not_indexable = module.add_function(
-            R37_NOT_INDEXABLE,
+            abi::R37_NOT_INDEXABLE,
             Self::fn_type(
                 &void,
                 &[ptr.into(), ptr.into(), i8.into()],
@@ -712,7 +699,7 @@ impl<'ctx> Abi<'ctx> {
             None,
         );
         let sqrt = module.add_function(
-            LLVM_SQRT_F64,
+            abi::LLVM_SQRT_F64,
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),
             None,
         );

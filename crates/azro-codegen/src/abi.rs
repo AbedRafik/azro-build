@@ -182,6 +182,10 @@ pub const R35_DECLARE: &str = "declare i32 @azro_value_eq(ptr, ptr, ptr, ptr)";
 pub const R36_STR_CONTAINS: &str = "azro_str_contains";
 /// The LLVM declaration of R36, as the lowering emits it (6.2).
 pub const R36_DECLARE: &str = "declare i32 @azro_str_contains(ptr, ptr, ptr, ptr)";
+
+/// R37, the refusal of a subscript on a value of a kind the language does not
+/// index (AZ-0099, TYPES-19): `azro_err_not_indexable`.
+pub const R37_NOT_INDEXABLE: &str = "azro_err_not_indexable";
 /// R20, the allocation of an explicit block (AZ-0145, slice 1):
 /// `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
 /// int64_t size, int64_t align, int32_t allocator)`. It allocates `size`
@@ -221,6 +225,8 @@ pub const LLVM_FLOOR_F64: &str = "llvm.floor.f64";
 /// The LLVM intrinsic of the power of two `double`s, for `fpow`: the `powf`
 /// of the interpreter. An intrinsic needs no service of the runtime.
 pub const LLVM_POW_F64: &str = "llvm.pow.f64";
+/// The intrinsic of the square root, as the lowering emits `fsqrt` (AZ-0121, LANG-25).
+pub const LLVM_SQRT_F64: &str = "llvm.sqrt.f64";
 
 /// `AZ_OK` (6.1).
 pub const AZ_OK: i32 = 0;
@@ -530,6 +536,8 @@ mod tests {
             "declare i32 @azro_value_eq(ptr, ptr, ptr, ptr)"
         );
         assert_eq!(R36_STR_CONTAINS, "azro_str_contains");
+        assert_eq!(R37_NOT_INDEXABLE, "azro_err_not_indexable");
+        assert_eq!(LLVM_SQRT_F64, "llvm.sqrt.f64");
         assert_eq!(
             R36_DECLARE,
             "declare i32 @azro_str_contains(ptr, ptr, ptr, ptr)"
