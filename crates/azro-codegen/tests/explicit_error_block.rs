@@ -106,15 +106,18 @@ const MODULO_BY_ZERO: &str = "error: arithmetic error: modulo by zero\n";
 const RELEASED: &str = "release\n";
 
 /// The divisions that may fail, with the error the runtime reports on a
-/// divisor of zero (V2 of the review VERIFY-57: the true division by zero of
-/// an owner held across it gave status 1 and 0 releases).
-const DIVISIONS: &[(&str, &str)] = &[
-    ("4 / c", DIVISION_BY_ZERO),
-    ("4 // c", DIVISION_BY_ZERO),
-    ("4 % c", MODULO_BY_ZERO),
-    ("4.0 / c", DIVISION_BY_ZERO),
-    ("4.0 // c", DIVISION_BY_ZERO),
-    ("4.0 % c", MODULO_BY_ZERO),
+/// divisor of zero and the service whose status is their error edge: none
+/// when the lowering tests the divisor itself and raises through R7 (the
+/// integer true division and the three float operations), R5 or R6 for the
+/// integer floor division and modulo (V2 of the review VERIFY-57: the true
+/// division by zero of an owner held across it gave status 1 and 0 releases).
+const DIVISIONS: &[(&str, &str, &str)] = &[
+    ("4 / c", DIVISION_BY_ZERO, ""),
+    ("4 // c", DIVISION_BY_ZERO, "@azro_num_floor_div_i64("),
+    ("4 % c", MODULO_BY_ZERO, "@azro_num_rem_i64("),
+    ("4.0 / c", DIVISION_BY_ZERO, ""),
+    ("4.0 // c", DIVISION_BY_ZERO, ""),
+    ("4.0 % c", MODULO_BY_ZERO, ""),
 ];
 
 /// The hook of the native runs, linked between the generated code and the
@@ -733,7 +736,7 @@ fn an_owner_held_across_a_failing_allocation_is_released_once() {
 /// binds the ordinary path.
 #[test]
 fn an_owner_held_across_a_failing_division_is_released_once() {
-    for (index, (division, error)) in DIVISIONS.iter().enumerate() {
+    for (index, (division, error, service)) in DIVISIONS.iter().enumerate() {
         let hold = across_a_division(division);
         let tag = format!("failing_division_{index}");
         let (plan, compiled, options) = compile(&program(&hold, "0"), &tag);
@@ -761,9 +764,18 @@ fn an_owner_held_across_a_failing_division_is_released_once() {
         } else {
             azro_ir::ErrorCode::DivByZero
         };
+        // Through R5 or R6, the status of the service is tested and its
+        // failure branches to the block of error handling, like a print.
+        let enters = if service.is_empty() {
+            raise_enters_the_error_block(text, code)
+        } else {
+            text.match_indices(*service)
+                .any(|(at, _)| branch_after(text, at).contains("label %b_err"))
+        };
         assert!(
-            raise_enters_the_error_block(text, code),
-            "{division}: the block that raises does not enter the block of error handling:\n{text}"
+            enters,
+            "{division}: the error edge of the division does not enter the block of error \
+             handling:\n{text}"
         );
         let err = block(text, "b_err");
         assert_eq!(err.matches(R21_CALL).count(), 0, "{division}: {err}");
@@ -796,7 +808,7 @@ fn an_owner_held_across_a_failing_division_is_released_once() {
                 output.status.code(),
                 stdout.as_str(),
                 stderr.matches(RELEASED).count(),
-                stderr.as_str(),
+                stderr.replace(RELEASED, "").as_str(),
             ),
             (Some(0), "1\n", 1, ""),
             "{division}: {stderr}"
