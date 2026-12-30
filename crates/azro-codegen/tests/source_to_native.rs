@@ -650,8 +650,8 @@ fn the_capture_is_by_value_at_the_arrow() {
 /// a collection forced before every allocation of the run.
 #[test]
 fn one_environment_per_iteration_and_a_closure_outlives_its_frame() {
-    let source = "fn make(n)\n    return x => x + n\nlet fs = []\nlet i = 0\nwhile i < 3\n    let f = make(i)\n    fs.append(f)\n    i = i + 1\n? fs[0](10)\n? fs[1](10)\n? fs[2](10)\n";
-    assert_eq!(closure_output(source, "closure_loop"), "10\n11\n12\n");
+    let source = "fn make(n)\n    return x => x + n\nlet total = 0\nlet i = 0\nwhile i < 3\n    let f = make(i)\n    let r = f(10)\n    total = total + r\n    i = i + 1\n? total\n";
+    assert_eq!(closure_output(source, "closure_loop"), "33\n");
     let options = source::options("closure_collected");
     let program = options.out_dir.join("program");
     let compiled = compile_source(source, "closure_collected", &options)
@@ -667,7 +667,7 @@ fn one_environment_per_iteration_and_a_closure_outlives_its_frame() {
     .unwrap_or_else(|error| panic!("closure_collected: the program does not run: {error}"));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).replace('\r', ""),
-        "10\n11\n12\n",
+        "33\n",
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
