@@ -1,4 +1,4 @@
-fn same(x)
+fn same(x: list)
     return x
 xs = [[1], [2]]
 ? xs.map(same)
