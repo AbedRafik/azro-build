@@ -221,6 +221,73 @@ fn the_lowered_text_of_the_boundary_cases_creates_no_list_and_dispatches_on_a_pa
     );
 }
 
+/// What a block that returns does: `Value` returns a box the function
+/// computed, `Error` the all-zero box of an error return (4.1), `Nothing`
+/// no value at all.
+#[derive(Debug, PartialEq)]
+enum Exit {
+    Value,
+    Error,
+    Nothing,
+}
+
+/// Every block of `text` that returns, with the number of handles it
+/// releases before it and what it returns.
+fn exits(text: &str) -> Vec<(usize, Exit)> {
+    blocks(text)
+        .into_iter()
+        .filter_map(|(_, lines)| {
+            let ret = lines.iter().find(|line| line.starts_with("ret"))?;
+            let exit = if ret.contains("zeroinitializer") {
+                Exit::Error
+            } else if ret.trim() == "ret void" {
+                Exit::Nothing
+            } else {
+                Exit::Value
+            };
+            Some((
+                count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
+                exit,
+            ))
+        })
+        .collect()
+}
+
+/// A hand-built module compiled to its text before the pipeline.
+fn lowered_ir(ir: &azro_ir::Module, tag: &str, line: u32) -> String {
+    azro_ir::verify::verify_module(ir).expect("the module is valid Typed IR");
+    let options = options(tag, line);
+    let compiled = compile_slice(ir, &options)
+        .unwrap_or_else(|error| panic!("{tag}: does not lower: {error} ({error:?})"));
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    compiled.ir_before
+}
+
+/// The text of one function of a lowered module, from its `define` to the
+/// line before the next one; the module body is the program entry.
+fn function_text(text: &str, module: &str, function: &str) -> String {
+    let mangled = if function == "module" {
+        abi::PROGRAM_ENTRY.to_owned()
+    } else {
+        abi::mangle_function(module, function)
+    };
+    let starts = |line: &str| line.starts_with("define ") && line.contains(&format!("@{mangled}"));
+    let at = text
+        .lines()
+        .position(starts)
+        .unwrap_or_else(|| panic!("no function {mangled} in:\n{text}"));
+    let end = text
+        .lines()
+        .skip(at + 1)
+        .position(|line| line.starts_with("define ") || line.starts_with("declare "))
+        .map_or(text.lines().count(), |end| at + 1 + end);
+    text.lines()
+        .skip(at)
+        .take(end - at)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A subscript on a box whose kind the IR does not state is a dispatch on
 /// the kind byte (AZ-0099, TYPES-19; the decision (333)): the corpus case
 /// `dict_key_type_error` reads `d["a"]["b"]` on a value of a dict, so its
