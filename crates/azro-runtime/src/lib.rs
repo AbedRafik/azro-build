@@ -10,21 +10,23 @@
 //! is implemented with the list (AZ-0099, slice 4b): the lowering calls it
 //! before a read of a list by an index it cannot prove an `int`, so that the
 //! recorded text `type error: expected int, got float` comes from the one
-//! service that composes it. R17, the comparison of two static strings, is a
-//! service of the design (slice R1e): 6.2 lists its prototype and 6.3
-//! describes it. R18 and R19 are the services of the managed
-//! string (AZ-0099, slice 3): the concatenation of two string values, each a
-//! static string or a managed one, which builds the result on the managed
-//! heap and roots it in a handle; and the release of a handle, which generated
-//! code calls on every exit of a function (rule M5). R3 prints a managed
-//! string through its handle (rule M7). R22 compares two string boxes, a
-//! static or a managed one each, through the same contract as R17 (AZ-0140).
-//! R23 to R27 are the services of the list (AZ-0099, slice 4b): a list built
-//! from element boxes on the managed heap behind a rooted handle, its
-//! length, the read and the write of an element and the append, which may
-//! grow the list; the read of a reference element roots it in a new handle
-//! for the frame that called (the rule of the handle). R3 prints a list as
-//! the retired interpreter did.
+//! service that composes it. A compiled program prints an error of run time
+//! as the retired interpreter did: one line on stderr, `error: <kind>: <text>`,
+//! then the status 1 (R8; the decision (266) of the Director). R17, the
+//! comparison of two static strings, is a service of the design (slice R1e):
+//! 6.2 lists its prototype and 6.3 describes it. R18 and R19 are the services
+//! of the managed string (AZ-0099, slice 3): the concatenation of two string
+//! values, each a static string or a managed one, which builds the result on
+//! the managed heap and roots it in a handle; and the release of a handle,
+//! which generated code calls on every exit of a function (rule M5). R3
+//! prints a managed string through its handle (rule M7). R22 compares two
+//! string boxes, a static or a managed one each, through the same contract as
+//! R17 (AZ-0140). R23 to R27 are the services of the list (AZ-0099, slice
+//! 4b): a list built from element boxes on the managed heap behind a rooted
+//! handle, its length, the read and the write of an element and the append,
+//! which may grow the list; the read of a reference element roots it in a new
+//! handle for the frame that called (the rule of the handle). R3 prints a
+//! list as the retired interpreter did.
 //!
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
 //! Rust type crosses the boundary (7). R1 to R17 create no managed object;
@@ -129,9 +131,12 @@ pub mod err {
     pub const OUTPUT: i32 = 6;
     /// 7: `internal error: <detail>`.
     pub const INTERNAL: i32 = 7;
-    /// 8: `type error: <detail>` (6.1). R22 records it for a box of a kind
-    /// that is not a string, a call the lowering never emits (the plan
-    /// admits string boxes alone).
+    /// 8: `type error: <detail>` (6.1). R16 records it for the index of a
+    /// list that is not an `int`, and R22 for a box of a kind that is not a
+    /// string, a call the lowering never emits (the plan admits string boxes
+    /// alone): both through the display of the diagnostic, with its kind, as
+    /// the retired interpreter printed it (the decision (266) of the
+    /// Director).
     pub const TYPE: i32 = 8;
     /// 13: `size limit exceeded: <limit>` (6.1). R18 raises it for a string
     /// longer than 10,000,000 characters (3.2); the explicit domain raises it
@@ -1162,12 +1167,16 @@ fn accepted_kinds(kinds: u32) -> String {
 /// where `<types>` names the accepted kinds in ascending order joined by
 /// `or` and `<type>` names the kind of the box, and returns the code. The
 /// text is that of the conversion errors of the retired interpreter
-/// (`expected int, got float`). The all-zero box `AZVK_INVALID` is
-/// `AZ_ERR_INTERNAL`. The service allocates nothing and never collects
-/// (M3); `v` is borrowed for the call. The lowering of the list (AZ-0099,
-/// slice 4b) calls it before R25 and R26 for an index whose type it cannot
-/// prove an `int` (D-C6): the index of the corpus case `list_index_type_error`
-/// fails here with the recorded text, never inside the list services.
+/// (`expected int, got float`), a type error whose display writes the kind
+/// before the message: the interpreter printed `error: type error: expected
+/// int, got float` for a `float` index of a list, and R8 prints the same
+/// line for a compiled program (the decision (266) of the Director). The
+/// all-zero box `AZVK_INVALID` is `AZ_ERR_INTERNAL`. The service allocates
+/// nothing and never collects (M3); `v` is borrowed for the call. The
+/// lowering of the list (AZ-0099, slice 4b) calls it before R25 and R26 for
+/// an index whose type it cannot prove an `int` (D-C6): the index of the
+/// corpus case `list_index_type_error` fails here with the recorded text,
+/// never inside the list services.
 ///
 /// # Safety
 ///
@@ -1836,6 +1845,14 @@ pub unsafe extern "C" fn azro_str_cmp(
 
 /// R8: `void azro_rt_fail(azro_thread_t* ctx)`; never returns.
 ///
+/// The line is the line the retired interpreter printed for an error of run
+/// time (the decision (266) of the Director): `error: <text>` on stderr,
+/// with a colon after `error`, where `<text>` is the text of the code with
+/// the kind of its diagnostic (`arithmetic error: division by zero`,
+/// `type error: expected int, got float`). The golden lines of status of the
+/// corpus carry the same text after `error `: the harness of the corpus
+/// compared them by inclusion.
+///
 /// # Safety
 ///
 /// `ctx` is a live thread state; the process ends before it returns.
@@ -2436,13 +2453,16 @@ mod tests {
                     assert_eq!(order, 0, "the box of kind {}", other.kind());
                     assert_eq!(ctx.pending_error, err::TYPE);
                     assert_eq!(err::TYPE, 8);
-                    assert!(
-                        ctx.text
-                            .starts_with("type error: azro_str_cmp compares two strings"),
-                        "{}",
-                        ctx.text
+                    // The text of R22 carries the kind of the diagnostic,
+                    // as R16 does: an internal error of a call the lowering
+                    // never emits, which no golden line records.
+                    assert_eq!(
+                        ctx.text,
+                        format!(
+                            "type error: azro_str_cmp compares two strings and received a box of kind {}",
+                            other.kind()
+                        )
                     );
-                    assert!(ctx.text.contains(&format!("kind {}", other.kind())));
                 }
             }
             // The all-zero box and a missing box: an internal error.
@@ -2552,6 +2572,65 @@ mod tests {
         assert_eq!(kind_name(kind::LIST), "list");
         assert_eq!(kind_name(kind::NATIVE_FUNCTION), "builtin_function");
         assert_eq!(kind_name(99), "a kind the runtime does not name");
+    }
+
+    /// R16 records the text the retired interpreter printed for the index of
+    /// a list by a `float`: its conversion of the index returned the type
+    /// error `expected int, got float` (`crates/azro-interpreter/src/lib.rs`,
+    /// `as_int`, at the commit before the interpreter was retired), which its
+    /// display printed with the kind: `type error: expected int, got float`
+    /// (the decision (266) of the Director). The golden line of status of the
+    /// case `list_index_type_error` carries the same text.
+    #[test]
+    fn annotation_check_records_the_text_of_the_retired_interpreter_for_an_index() {
+        let mut ctx = thread();
+        let float = boxed(kind::FLOAT, 0, 1.0f64.to_bits());
+        // SAFETY: `ctx` is live and owned by this test; the box is local.
+        unsafe {
+            assert_eq!(
+                azro_err_type_check(&mut *ctx, &float, abi_kinds(&[kind::INT])),
+                err::TYPE
+            );
+        }
+        assert_eq!(ctx.pending_error, err::TYPE);
+        assert_eq!(ctx.text, "type error: expected int, got float");
+    }
+
+    /// R8 prints the line of an error of run time as the retired interpreter
+    /// did (the decision (266) of the Director): `error: `, the kind of the
+    /// error, `: `, the text, the newline; then the status 1. The error is
+    /// the one R16 records for a `float` index, so the line is compared from
+    /// its producer to stderr: `error: type error: expected int, got float`.
+    /// The service ends the process, so the scenario runs in a child started
+    /// on this test.
+    #[test]
+    fn a_failure_prints_its_line_as_the_retired_interpreter_did() {
+        const SCENARIO: &str = "AZRO_RT_FAIL_SCENARIO";
+        const NAME: &str = "a_failure_prints_its_line_as_the_retired_interpreter_did";
+        if std::env::var(SCENARIO).ok().as_deref() == Some(NAME) {
+            let mut ctx = thread();
+            let float = boxed(kind::FLOAT, 0, 1.0f64.to_bits());
+            // SAFETY: `ctx` is live and owned by this scenario; the box is
+            // local; R8 ends the process before it returns.
+            unsafe {
+                azro_err_type_check(ctx.as_mut(), &float, abi_kinds(&[kind::INT]));
+                azro_rt_fail(ctx.as_mut());
+            }
+            panic!("R8 returned");
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                &format!("tests::{NAME}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SCENARIO, NAME)
+            .output()
+            .expect("the child process starts");
+        let stderr = String::from_utf8_lossy(&output.stderr).replace('\r', "");
+        assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+        assert_eq!(stderr, "error: type error: expected int, got float\n");
     }
 
     /// The list services refuse, with the code 7 and before any allocation,

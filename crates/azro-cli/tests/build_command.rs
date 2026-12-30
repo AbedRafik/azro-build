@@ -93,7 +93,13 @@ mod with_llvm {
             .output()
             .expect("the executable runs");
         assert_eq!(outcome.status.code(), Some(1));
-        assert!(text(&outcome.stderr).contains("arithmetic error: division by zero"));
+        // The line of the retired interpreter, exactly (the decision (266)
+        // of the Director): `error: `, the kind of the error, the text, the
+        // newline.
+        assert_eq!(
+            text(&outcome.stderr),
+            "error: arithmetic error: division by zero\n"
+        );
         let _ = std::fs::remove_dir_all(program.parent().expect("a directory"));
         // Through `run` itself: the status of the program.
         let text = source("while_loop");

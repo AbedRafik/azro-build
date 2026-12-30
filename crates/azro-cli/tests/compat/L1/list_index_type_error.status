@@ -1,1 +1,1 @@
-error expected int, got float
+error type error: expected int, got float

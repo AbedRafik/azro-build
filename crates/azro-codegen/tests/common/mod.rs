@@ -1262,26 +1262,28 @@ pub fn recorded_case(name: &str) -> Option<RecordedCase> {
 
 /// The recorded result of `fn r(n) { r(n + 1) }; r(0)` (SEMANTICS_SLICE0
 /// RET-6; RUNTIME_ABI 10.3, X18): no corpus case exists. The runtime prints
-/// it after `error: ` with the default maximum call depth (`azro-runtime`,
-/// code 5).
+/// it after `error: ` (R8) with the default maximum call depth
+/// (`azro-runtime`, code 5).
 pub const STACK_OVERFLOW_ERROR: &str = "stack overflow: max depth 1000";
 
 /// The complete text of the error a `.status` file records, as the runtime
-/// prints it after `error: ` (R8): the corpus keeps the kind of the
-/// diagnostic for two of the four arithmetic errors (`arithmetic error:
-/// division by zero`, `arithmetic error: modulo by zero`) and leaves it out
-/// for the two others (`integer division overflow`, `integer modulo
-/// overflow`), while the runtime prints `arithmetic error: ` before the
-/// message of its four arithmetic codes (6.1). The stack overflow is the
-/// recorded [`STACK_OVERFLOW_ERROR`]. A recorded text this function does not
-/// know fails the test that meets it: its expectation is added here, never
-/// guessed.
+/// prints it after `error: ` (R8). A golden line is `error <text>`, and
+/// `<text>` is the text of the error with the kind of its diagnostic, as the
+/// retired interpreter printed it. The two overflows once left the kind out
+/// (`integer division overflow`, `integer modulo overflow`); their golden
+/// lines were corrected (the decision (266) of the Director), so every
+/// arithmetic error is recorded as the runtime prints it. The stack overflow
+/// is the recorded [`STACK_OVERFLOW_ERROR`]. A recorded text this function
+/// does not know fails the test that meets it: its expectation is added
+/// here, never guessed.
 pub fn runtime_error_text(recorded: &str) -> &'static str {
     match recorded {
         "arithmetic error: division by zero" => "arithmetic error: division by zero",
-        "integer division overflow" => "arithmetic error: integer division overflow",
+        "arithmetic error: integer division overflow" => {
+            "arithmetic error: integer division overflow"
+        }
         "arithmetic error: modulo by zero" => "arithmetic error: modulo by zero",
-        "integer modulo overflow" => "arithmetic error: integer modulo overflow",
+        "arithmetic error: integer modulo overflow" => "arithmetic error: integer modulo overflow",
         STACK_OVERFLOW_ERROR => STACK_OVERFLOW_ERROR,
         other => panic!("no complete error text is recorded for {other:?}"),
     }
