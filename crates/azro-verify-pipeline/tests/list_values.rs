@@ -5,7 +5,9 @@
 //! knows to be a list. An index that is not an `int` is boxed, and the
 //! lowering checks it through R16 before the service. An index of a `str`,
 //! `append` on a value that is not a known list, `len` of any other value and
-//! a list inside a `mem explicit` function stay refused by name.
+//! a list inside a `mem explicit` function stay refused by name; the refusal
+//! of the explicit domain carries the identifier of a managed object,
+//! E-MEM-MANAGED (AZ-0145; VERIFY-43, C1).
 
 use azro_ir::{Op, Type};
 use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
@@ -179,4 +181,84 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
             diagnostic.message
         );
     }
+}
+
+/// The identifier of the refusal of a managed object inside a `mem explicit`
+/// function, as the diagnostics of the translation carry it (AZ-0145).
+const MEM_MANAGED: &str = "E-MEM-MANAGED";
+
+/// The diagnostic of the refusal of `source`, whose function `f` is `mem
+/// explicit`: the native entry refuses the file with that one diagnostic,
+/// at `line:column`, and the message names the construct, the rule and the
+/// identifier (VERIFY-43, C1).
+fn refused_managed(source: &str, line: u32, column: u32) -> TranslationDiagnostic {
+    let diagnostics = translate_module(
+        &azro_parser::parse(source).expect("the source parses"),
+        "program",
+        source,
+    )
+    .expect_err("the native entry refuses the file");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = diagnostics.into_iter().next().expect("one diagnostic");
+    assert_eq!(diagnostic.function, "f", "{diagnostic:?}");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (line, column),
+        "{diagnostic:?}"
+    );
+    for part in [
+        MEM_MANAGED,
+        "a list inside a `mem explicit` function",
+        "a `mem explicit` function creates no managed object",
+    ] {
+        assert!(
+            diagnostic.message.contains(part),
+            "{:?} does not name {part:?}",
+            diagnostic.message
+        );
+    }
+    diagnostic
+}
+
+/// A list literal inside a `mem explicit` function creates a list on the
+/// managed heap: refused by name with E-MEM-MANAGED, at the literal.
+#[test]
+fn a_list_literal_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
+    refused_managed("fn f() mem explicit:\n    xs = [1]\n    ? xs\n", 2, 10);
+    // The same statements in an ordinary function: the refusal is that of
+    // the explicit domain alone.
+    translated("fn g():\n    xs = [1]\n    ? xs\n");
+}
+
+/// The read of an element inside a `mem explicit` function roots the
+/// element and reads a managed list: refused by name with E-MEM-MANAGED, at
+/// the index.
+#[test]
+fn an_index_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
+    refused_managed("fn f(xs) mem explicit -> int:\n    return xs[0]\n", 2, 12);
+    translated("xs = [1]\n? xs[0]\n");
+}
+
+/// The store to an element inside a `mem explicit` function writes a
+/// managed list: refused by name with E-MEM-MANAGED, at the statement.
+#[test]
+fn a_store_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
+    refused_managed(
+        "fn f(xs) mem explicit -> int:\n    xs[0] = 1\n    return 1\n",
+        2,
+        5,
+    );
+    translated("xs = [1]\nxs[0] = 1\n? xs\n");
+}
+
+/// `append` inside a `mem explicit` function grows a managed list: refused
+/// by name with E-MEM-MANAGED, at the call.
+#[test]
+fn an_append_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
+    refused_managed(
+        "fn f(xs) mem explicit -> int:\n    xs.append(1)\n    return 1\n",
+        2,
+        5,
+    );
+    translated("xs = [1]\nxs.append(2)\n? xs\n");
 }
