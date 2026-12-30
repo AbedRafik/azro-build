@@ -460,11 +460,17 @@ fn an_analysis_that_names_a_local_the_function_does_not_declare_is_an_error() {
 }
 
 #[test]
-fn a_cleanup_of_an_exit_the_slice_does_not_lower_is_refused() {
+fn a_cleanup_of_an_exit_the_lowering_does_not_lower_is_refused() {
     let function = function_with_entry();
+    // The two exits that stay refused (AZ-0145, slice 2): a jump that leaves
+    // the scope of its source and the return of an error in an ordinary
+    // block. The ladder of the block of error handling is lowered
+    // (`the_ladder_is_placed_at_the_entry_of_the_error_block`).
     for (exit, kind) in [
-        (ExitKind::ScopeExit, "ScopeExit"),
-        (ExitKind::ErrorBlock, "ErrorBlock"),
+        (
+            ExitKind::ScopeExit,
+            "ScopeExit (an owner still held where the scope it is declared in ends)",
+        ),
         (ExitKind::ReturnError, "ReturnError"),
     ] {
         let mut analysis = Analysis::default();
@@ -481,10 +487,329 @@ fn a_cleanup_of_an_exit_the_slice_does_not_lower_is_refused() {
         let publication = publication("f", analysis, Vec::new(), vec![owner("o")]);
         let error = release_plan::plan(&function, &publication).expect_err("not lowered");
         assert!(
-            matches!(&error, release_plan::PlanError::ExitNotLowered { exit, .. } if exit.contains(kind)),
+            matches!(&error, release_plan::PlanError::ExitNotLowered { exit, .. } if *exit == kind),
             "{error}"
         );
     }
+}
+
+// ----- the ladder of the block of error handling (AZ-0145, slice 2) -----
+//
+// Each program below holds `fn boom(x: int) -> int: return 1 // x`, which
+// fails at run time on the path `x` is 0.
+
+/// Two owners held across a call that may fail: the ladder releases both,
+/// unconditionally, and so does the return.
+const TWO_OWNERS: &str = "fn boom(x: int) -> int:\n    return 1 // x\n\nfn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+                          own b = alloc int(2)\n    let t = boom(c)\n    \
+                          return *a + *b + t\n\n";
+/// A path acquired after the first call that may fail (F2, shape (i), of the
+/// findings of TYPES-14): `b` holds a value at the second call alone, so the
+/// ladder releases it under its drop flag, which no other release reads: the
+/// return releases it unconditionally.
+const LATE_PATH: &str = "fn boom(x: int) -> int:\n    return 1 // x\n\nfn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+                         let u = boom(c)\n    own b = alloc int(2)\n    let v = boom(1 - c)\n    \
+                         return *a + *b + u + v\n\n";
+/// An owner released at its last use before the call: the ladder does not
+/// name it.
+const EARLY_LAST_USE: &str = "fn boom(x: int) -> int:\n    return 1 // x\n\nfn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
+                              let t = *a\n    own b = alloc int(2)\n    let v = boom(c)\n    \
+                              return t + *b + v\n\n";
+
+/// The position of the statement of line `line` of the published function.
+fn statement_at(explicit: &ExplicitFunction, line: usize) -> Position {
+    explicit
+        .statements
+        .iter()
+        .find(|statement| statement.start.line == line)
+        .map(|statement| statement.start)
+        .unwrap_or_else(|| panic!("no statement begins at line {line}"))
+}
+
+fn action(place: &str, local: usize, mode: ReleaseMode) -> azro_ownership::CleanupAction {
+    azro_ownership::CleanupAction {
+        local: azro_ownership::LocalId(local),
+        place: place.to_owned(),
+        mode,
+    }
+}
+
+fn cleanup(
+    exit: ExitKind,
+    position: Position,
+    actions: Vec<azro_ownership::CleanupAction>,
+) -> Cleanup {
+    Cleanup {
+        exit,
+        point: azro_ownership::Point::new(azro_ownership::BlockId(0), 0),
+        position,
+        actions,
+    }
+}
+
+/// An analysis with these tables and nothing else.
+fn tables(
+    cleanup: Vec<Cleanup>,
+    drop_flags: Vec<azro_ownership::DropFlag>,
+    last_use_releases: Vec<azro_ownership::LastUseRelease>,
+) -> Analysis {
+    Analysis {
+        cleanup,
+        drop_flags,
+        last_use_releases,
+        ..Analysis::default()
+    }
+}
+
+/// The Typed IR of `function` translated from `source` with its publication,
+/// whose side tables `tables` replaces: what the analysis publishes for a
+/// call that may fail, which the translation does not record today (F1 of
+/// the findings of BACKEND-66), written here as the fixtures of TYPES-14
+/// pin it.
+fn published(
+    source: &str,
+    tag: &str,
+    function: &str,
+    tables: impl FnOnce(&ExplicitFunction) -> Analysis,
+) -> (azro_ir::Function, ExplicitFunction) {
+    let mut translated = translated(source, tag);
+    let publication = translated
+        .explicit
+        .remove(function)
+        .expect("the function is published");
+    let publication = ExplicitFunction {
+        analysis: tables(&publication),
+        ..publication
+    };
+    let function = translated
+        .module
+        .functions
+        .into_iter()
+        .find(|f| f.name.as_str() == function)
+        .expect("the function is in the module");
+    (function, publication)
+}
+
+/// The point of the entry of the terminator of the `entry` block.
+fn terminator_of(function: &azro_ir::Function) -> IrPoint {
+    let entry = function
+        .blocks
+        .iter()
+        .find(|block| block.label.as_str() == "entry")
+        .expect("the entry block");
+    point("entry", entry.instrs.len())
+}
+
+#[test]
+fn the_ladder_is_placed_at_the_entry_of_the_error_block() {
+    let (function, publication) = published(TWO_OWNERS, "two_owners", "hold", |explicit| {
+        // The tables of the analysis for this body: the ladder, at the
+        // position of the call, and the cleanup of the return.
+        tables(
+            vec![
+                cleanup(
+                    ExitKind::ErrorBlock,
+                    statement_at(explicit, 7),
+                    vec![
+                        action("a", 1, ReleaseMode::Always),
+                        action("b", 2, ReleaseMode::Always),
+                    ],
+                ),
+                cleanup(
+                    ExitKind::Return,
+                    statement_at(explicit, 8),
+                    vec![
+                        action("a", 1, ReleaseMode::Always),
+                        action("b", 2, ReleaseMode::Always),
+                    ],
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+        )
+    });
+    let plan = release_plan::plan(&function, &publication).expect("the ladder is lowered");
+    let both = vec![
+        entry("a", ReleaseMode::Always),
+        entry("b", ReleaseMode::Always),
+    ];
+    // The ladder lies at the entry of the `err` block, whatever the position
+    // of its table: the point after the call releases nothing.
+    assert_eq!(
+        plan.ladder,
+        Some(release_plan::ReleasesAt {
+            point: point("err", 0),
+            entries: both.clone(),
+        })
+    );
+    assert_eq!(
+        plan.exits,
+        vec![release_plan::ReleasesAt {
+            point: terminator_of(&function),
+            entries: both.clone(),
+        }]
+    );
+    assert!(plan.sites.is_empty() && plan.flags.is_empty());
+    assert!(plan.sets.is_empty() && plan.clears.is_empty());
+    assert_eq!(
+        plan.release_count, 4,
+        "two on the error path, two on the return"
+    );
+    assert_eq!(plan.ladder_at(&point("err", 0)), both.as_slice());
+    assert!(plan.ladder_at(&point("err", 1)).is_empty());
+    assert!(plan.ladder_at(&terminator_of(&function)).is_empty());
+}
+
+#[test]
+fn a_path_acquired_after_a_call_is_released_under_its_flag() {
+    let (function, publication) = published(LATE_PATH, "late_path", "hold", |explicit| {
+        let allocated = statement_at(explicit, 7);
+        let returned = statement_at(explicit, 9);
+        // The flag of `b` is read by the ladder alone: the return releases
+        // `b` unconditionally and clears it there.
+        tables(
+            vec![
+                cleanup(
+                    ExitKind::ErrorBlock,
+                    statement_at(explicit, 8),
+                    vec![
+                        action("a", 1, ReleaseMode::Always),
+                        action("b", 2, ReleaseMode::IfFlag(0)),
+                    ],
+                ),
+                cleanup(
+                    ExitKind::Return,
+                    returned,
+                    vec![
+                        action("a", 1, ReleaseMode::Always),
+                        action("b", 2, ReleaseMode::Always),
+                    ],
+                ),
+            ],
+            vec![azro_ownership::DropFlag {
+                id: 0,
+                local: azro_ownership::LocalId(2),
+                place: "b".to_owned(),
+                set_at: vec![allocated],
+                clear_at: vec![returned],
+            }],
+            Vec::new(),
+        )
+    });
+    let plan = release_plan::plan(&function, &publication).expect("the ladder is lowered");
+    assert_eq!(
+        plan.ladder,
+        Some(release_plan::ReleasesAt {
+            point: point("err", 0),
+            entries: vec![
+                entry("a", ReleaseMode::Always),
+                release_plan::ReleaseEntry {
+                    mode: ReleaseMode::IfFlag(0),
+                    ..entry("b", ReleaseMode::Always)
+                },
+            ],
+        })
+    );
+    // The flag is lowered as every flag: set after the allocation of `b`,
+    // and cleared by the release of the return that reads no flag.
+    assert_eq!(plan.flags.len(), 1);
+    assert_eq!(plan.flags[0].id, 0);
+    assert_eq!(plan.flags[0].owner, "b");
+    let set = plan.sets.keys().cloned().collect::<Vec<_>>();
+    let allocated = publication
+        .statements
+        .iter()
+        .find(|statement| statement.start.line == 7)
+        .map(|statement| statement.after.clone())
+        .expect("the allocation of `b`");
+    assert_eq!(set, vec![allocated.clone()]);
+    assert_eq!(plan.sets_at(&allocated), &[0]);
+    assert!(
+        plan.clears.is_empty(),
+        "the clear is the one of the release of the return"
+    );
+    let exits = plan.exits;
+    assert_eq!(exits.len(), 1);
+    assert_eq!(
+        exits[0].entries,
+        vec![
+            entry("a", ReleaseMode::Always),
+            release_plan::ReleaseEntry {
+                mode: ReleaseMode::Always,
+                clears: vec![0],
+                ..entry("b", ReleaseMode::Always)
+            },
+        ]
+    );
+    assert_eq!(plan.release_count, 4);
+}
+
+#[test]
+fn an_owner_released_before_the_call_is_not_in_the_ladder() {
+    let (function, publication) = published(EARLY_LAST_USE, "early_last_use", "hold", |explicit| {
+        // The site of `a` follows its last read; the ladder and the return
+        // name `b` alone.
+        tables(
+            vec![
+                cleanup(
+                    ExitKind::ErrorBlock,
+                    statement_at(explicit, 8),
+                    vec![action("b", 2, ReleaseMode::Always)],
+                ),
+                cleanup(
+                    ExitKind::Return,
+                    statement_at(explicit, 9),
+                    vec![action("b", 2, ReleaseMode::Always)],
+                ),
+            ],
+            Vec::new(),
+            vec![azro_ownership::LastUseRelease {
+                local: azro_ownership::LocalId(1),
+                place: "a".to_owned(),
+                point: azro_ownership::Point::new(azro_ownership::BlockId(0), 5),
+                position: statement_at(explicit, 6),
+                mode: ReleaseMode::Always,
+            }],
+        )
+    });
+    let plan = release_plan::plan(&function, &publication).expect("the ladder is lowered");
+    assert_eq!(plan.sites.len(), 1);
+    assert_eq!(plan.sites[0].entries, vec![entry("a", ReleaseMode::Always)]);
+    assert_eq!(
+        plan.ladder,
+        Some(release_plan::ReleasesAt {
+            point: point("err", 0),
+            entries: vec![entry("b", ReleaseMode::Always)],
+        })
+    );
+    assert_eq!(plan.exits.len(), 1);
+    assert_eq!(plan.exits[0].entries, vec![entry("b", ReleaseMode::Always)]);
+    assert_eq!(plan.release_count, 3, "the site, the ladder, the return");
+}
+
+/// A ladder whose `err` block the IR does not hold is refused: the release
+/// would never be emitted.
+#[test]
+fn a_ladder_without_an_error_block_is_an_error_of_the_compiler() {
+    // An owner declared and never allocated: the function holds no raising
+    // instruction, so its IR has no `err` block.
+    let source = "fn hold() mem explicit -> int:\n    own a\n    return 1\n\n";
+    let (function, publication) = published(source, "no_call", "hold", |explicit| {
+        tables(
+            vec![cleanup(
+                ExitKind::ErrorBlock,
+                statement_at(explicit, 2),
+                vec![action("a", 1, ReleaseMode::Always)],
+            )],
+            Vec::new(),
+            Vec::new(),
+        )
+    });
+    let error = release_plan::plan(&function, &publication).expect_err("no err block");
+    assert!(
+        matches!(&error, release_plan::PlanError::NoPoint { point, .. } if point == "err/0"),
+        "{error}"
+    );
 }
 
 #[test]
