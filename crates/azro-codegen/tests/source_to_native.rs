@@ -1,11 +1,12 @@
 //! The native entry on Azro source text (slice R1, `llvm23-1`): each
 //! accepted case of the corpus (L0, and the float cases of L1 since slice
 //! R1d) is compiled from its source text, linked with the runtime static
-//! library and run, under the limit every native program has; its stdout
-//! and its exit status are compared with the `.out` and the `.status` the
-//! corpus records, as `differential.rs` compares the fixtures. A refused
-//! case is refused by the translation, with the construct and its
-//! position, and nothing is compiled.
+//! library and run, under the limit every native program has; its stdout,
+//! its exit status and the whole of its stderr are compared with the `.out`
+//! and the `.status` the corpus records, exactly: a failing program prints
+//! the golden line of its error and nothing else (the decision (255) of the
+//! Director). A refused case is refused by the translation, with the
+//! construct and its position, and nothing is compiled.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -127,39 +128,47 @@ fn a_returned_str_compares_natively() {
     assert_eq!(output.status.code(), Some(0));
 }
 
-/// Compiles and runs `case`, then compares with its recording: the exact
-/// stdout; status 0 for a program that ends, and for a failing one status 1
-/// with the recorded error on stderr.
+/// Compiles and runs `case`, then compares with its recording: every line
+/// of the golden status, the exact stdout and the whole of stderr. A program
+/// that ends has `ok` alone in the status, status 0 and an empty stderr. A
+/// program that fails has one golden line `error <text>`, and its stderr is
+/// exactly that line with its newline: status 1 and no stdout. The errors of
+/// run time follow the retired interpreter (the decision (255) of the
+/// Director), so nothing is compared by inclusion.
 fn check(case: &str) {
     let dir = source::dir_of(case);
     let expected = std::fs::read_to_string(dir.join(format!("{case}.out")))
         .unwrap_or_else(|error| panic!("{case}: {error}"))
         .replace('\r', "");
     let status = std::fs::read_to_string(dir.join(format!("{case}.status")))
-        .unwrap_or_else(|error| panic!("{case}: {error}"));
+        .unwrap_or_else(|error| panic!("{case}: {error}"))
+        .replace('\r', "");
     let output = native(case);
     let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).replace('\r', "");
     let code = output.status.code();
-    if status.lines().next() == Some("ok") {
-        assert!(
-            stdout == expected && code == Some(0),
-            "{case}: expected {:?} with status 0, got {:?} with status {code:?}; stderr: {stderr}",
-            expected,
-            stdout
-        );
-    } else {
-        let error = status
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim_start_matches("error ")
-            .trim()
-            .to_owned();
-        assert!(
-            stdout.is_empty() && code == Some(1) && stderr.contains(&error),
-            "{case}: expected the error {error:?} with status 1 and no stdout, got status {code:?}, stdout {stdout:?}, stderr {stderr:?}"
-        );
+    let mut lines = status.lines();
+    let first = lines.next();
+    let alone = lines.next().is_none();
+    match first {
+        Some("ok") if alone => {
+            assert!(
+                stdout == expected && code == Some(0) && stderr.is_empty(),
+                "{case}: expected {:?} with status 0 and an empty stderr, got {:?} with status {code:?} and stderr {stderr:?}",
+                expected,
+                stdout
+            );
+        }
+        Some(error) if alone && error.starts_with("error ") => {
+            let line = format!("{error}\n");
+            assert!(
+                stdout.is_empty() && code == Some(1) && stderr == line,
+                "{case}: expected stderr {line:?} with status 1 and no stdout, got status {code:?}, stdout {stdout:?}, stderr {stderr:?}"
+            );
+        }
+        _ => {
+            panic!("{case}: the golden status is one line, `ok` or `error <text>`, got {status:?}")
+        }
     }
 }
 

@@ -1262,12 +1262,12 @@ pub fn recorded_case(name: &str) -> Option<RecordedCase> {
 
 /// The recorded result of `fn r(n) { r(n + 1) }; r(0)` (SEMANTICS_SLICE0
 /// RET-6; RUNTIME_ABI 10.3, X18): no corpus case exists. The runtime prints
-/// it after `error: ` with the default maximum call depth (`azro-runtime`,
-/// code 5).
+/// it after `error ` (R8, without a colon: the decision (255) of the
+/// Director) with the default maximum call depth (`azro-runtime`, code 5).
 pub const STACK_OVERFLOW_ERROR: &str = "stack overflow: max depth 1000";
 
 /// The complete text of the error a `.status` file records, as the runtime
-/// prints it after `error: ` (R8): the corpus keeps the kind of the
+/// prints it after `error ` (R8): the corpus keeps the kind of the
 /// diagnostic for two of the four arithmetic errors (`arithmetic error:
 /// division by zero`, `arithmetic error: modulo by zero`) and leaves it out
 /// for the two others (`integer division overflow`, `integer modulo

@@ -9,7 +9,8 @@
 //! one fails to link with an undefined symbol. R16, the annotation check,
 //! is implemented with the list (AZ-0099, slice 4b): the lowering calls it
 //! before a read of a list by an index it cannot prove an `int`, so that the
-//! recorded text `type error: expected int, got float` comes from the one
+//! recorded text `expected int, got float`, bare as the retired interpreter
+//! printed it (the decision (255) of the Director), comes from the one
 //! service that composes it. R17, the comparison of two static strings, is a
 //! service of the design (slice R1e): 6.2 lists its prototype and 6.3
 //! describes it. R18 and R19 are the services of the managed
@@ -129,9 +130,11 @@ pub mod err {
     pub const OUTPUT: i32 = 6;
     /// 7: `internal error: <detail>`.
     pub const INTERNAL: i32 = 7;
-    /// 8: `type error: <detail>` (6.1). R22 records it for a box of a kind
-    /// that is not a string, a call the lowering never emits (the plan
-    /// admits string boxes alone).
+    /// 8: `type error: <detail>`, or the bare text of the retired
+    /// interpreter for the index of a list (6.1). R16 records
+    /// `expected int, got float` for it (the decision (255) of the
+    /// Director); R22 records the kind for a box that is not a string, a
+    /// call the lowering never emits (the plan admits string boxes alone).
     pub const TYPE: i32 = 8;
     /// 13: `size limit exceeded: <limit>` (6.1). R18 raises it for a string
     /// longer than 10,000,000 characters (3.2); the explicit domain raises it
@@ -1158,16 +1161,20 @@ fn accepted_kinds(kinds: u32) -> String {
 /// The annotation check. Bit number `k` of `kinds` is set for each kind of
 /// box the annotation accepts. When the kind byte of `*v` is one of them the
 /// service returns `AZ_OK` and leaves the thread state unchanged; otherwise
-/// it stores the code 8 with the detail `expected <types>, got <type>`,
+/// it stores the code 8 with the text `expected <types>, got <type>`,
 /// where `<types>` names the accepted kinds in ascending order joined by
 /// `or` and `<type>` names the kind of the box, and returns the code. The
 /// text is that of the conversion errors of the retired interpreter
-/// (`expected int, got float`). The all-zero box `AZVK_INVALID` is
-/// `AZ_ERR_INTERNAL`. The service allocates nothing and never collects
-/// (M3); `v` is borrowed for the call. The lowering of the list (AZ-0099,
-/// slice 4b) calls it before R25 and R26 for an index whose type it cannot
-/// prove an `int` (D-C6): the index of the corpus case `list_index_type_error`
-/// fails here with the recorded text, never inside the list services.
+/// (`expected int, got float`), written by this service alone: neither the
+/// kind `type error: ` of the display of `RuntimeError::TypeError`, which
+/// the diagnostics of the compiler keep at compile time, nor a colon after
+/// `error` precedes it on stderr (the decision (255) of the Director). The
+/// all-zero box `AZVK_INVALID` is `AZ_ERR_INTERNAL`. The service allocates
+/// nothing and never collects (M3); `v` is borrowed for the call. The
+/// lowering of the list (AZ-0099, slice 4b) calls it before R25 and R26 for
+/// an index whose type it cannot prove an `int` (D-C6): the index of the
+/// corpus case `list_index_type_error` fails here with the recorded text,
+/// never inside the list services.
 ///
 /// # Safety
 ///
@@ -1202,17 +1209,17 @@ pub unsafe extern "C" fn azro_err_type_check(
         if u32::from(kind) < u32::BITS && kinds & (1u32 << kind) != 0 {
             return err::OK;
         }
+        // The text is recorded bare, as the retired interpreter printed it
+        // for the index of a list (decision (255)): the message of a type
+        // error without the kind its display writes before it.
         set_error(
             ctx,
             err::TYPE,
-            RuntimeError::TypeError {
-                msg: format!(
-                    "expected {}, got {}",
-                    accepted_kinds(kinds),
-                    kind_name(kind)
-                ),
-            }
-            .to_string(),
+            format!(
+                "expected {}, got {}",
+                accepted_kinds(kinds),
+                kind_name(kind)
+            ),
         )
     })
 }
@@ -1777,14 +1784,14 @@ pub unsafe extern "C" fn azro_str_cmp(
                     )),
                 )
             } else {
+                // The text keeps the kind of the diagnostic: an internal
+                // error of a call the lowering never emits, written in its
+                // message and not through a display of the compiler.
                 refuse(
                     err::TYPE,
-                    RuntimeError::TypeError {
-                        msg: format!(
-                            "azro_str_cmp compares two strings and received a box of kind {kind}"
-                        ),
-                    }
-                    .to_string(),
+                    format!(
+                        "type error: azro_str_cmp compares two strings and received a box of kind {kind}"
+                    ),
                 )
             };
         }
@@ -1836,6 +1843,11 @@ pub unsafe extern "C" fn azro_str_cmp(
 
 /// R8: `void azro_rt_fail(azro_thread_t* ctx)`; never returns.
 ///
+/// The line is the line of status of the corpus (the decision (255) of the
+/// Director): `error <text>`, without a colon after `error`, exactly as the
+/// retired interpreter printed the errors of run time and as the golden
+/// lines of status of the corpus carry them.
+///
 /// # Safety
 ///
 /// `ctx` is a live thread state; the process ends before it returns.
@@ -1849,7 +1861,7 @@ pub unsafe extern "C" fn azro_rt_fail(ctx: *mut AzroThread) {
     };
     // This write lies outside the panic handling (4.2): no catch, no macro.
     write_stderr_line(&format!(
-        "error: {}\n",
+        "error {}\n",
         sanitize_terminal_text(&text, ERROR_TEXT_MAX_CHARS)
     ));
     let _ = std::io::stdout().flush();
@@ -2436,13 +2448,16 @@ mod tests {
                     assert_eq!(order, 0, "the box of kind {}", other.kind());
                     assert_eq!(ctx.pending_error, err::TYPE);
                     assert_eq!(err::TYPE, 8);
-                    assert!(
-                        ctx.text
-                            .starts_with("type error: azro_str_cmp compares two strings"),
-                        "{}",
-                        ctx.text
+                    // The text of R22 keeps the kind of the diagnostic: an
+                    // internal error of a call the lowering never emits, not
+                    // a text of the corpus.
+                    assert_eq!(
+                        ctx.text,
+                        format!(
+                            "type error: azro_str_cmp compares two strings and received a box of kind {}",
+                            other.kind()
+                        )
                     );
-                    assert!(ctx.text.contains(&format!("kind {}", other.kind())));
                 }
             }
             // The all-zero box and a missing box: an internal error.
@@ -2496,15 +2511,12 @@ mod tests {
                 err::TYPE
             );
             assert_eq!(ctx.pending_error, 8);
-            assert_eq!(ctx.text, "type error: expected int, got float");
+            assert_eq!(ctx.text, "expected int, got float");
             assert_eq!(
                 azro_err_type_check(ctx, &float, abi_kinds(&[kind::NONE, kind::INT, kind::STR])),
                 err::TYPE
             );
-            assert_eq!(
-                ctx.text,
-                "type error: expected int or none or str, got float"
-            );
+            assert_eq!(ctx.text, "expected int or none or str, got float");
             assert_eq!(
                 azro_err_type_check(ctx, &string, abi_kinds(&[kind::STR_STATIC])),
                 err::OK
@@ -2513,14 +2525,14 @@ mod tests {
                 azro_err_type_check(ctx, &string, abi_kinds(&[kind::INT])),
                 err::TYPE
             );
-            assert_eq!(ctx.text, "type error: expected int, got str");
+            assert_eq!(ctx.text, "expected int, got str");
             // A `bool` is not an `int` for the check (F4: the retired
             // interpreter accepted `true` as 1; the compiled program refuses).
             assert_eq!(
                 azro_err_type_check(ctx, &boolean, abi_kinds(&[kind::INT])),
                 err::TYPE
             );
-            assert_eq!(ctx.text, "type error: expected int, got bool");
+            assert_eq!(ctx.text, "expected int, got bool");
             // The all-zero box and a missing box are internal errors.
             assert_eq!(
                 azro_err_type_check(ctx, &invalid, abi_kinds(&[kind::INT])),
@@ -2552,6 +2564,65 @@ mod tests {
         assert_eq!(kind_name(kind::LIST), "list");
         assert_eq!(kind_name(kind::NATIVE_FUNCTION), "builtin_function");
         assert_eq!(kind_name(99), "a kind the runtime does not name");
+    }
+
+    /// R16 records the bare text of the retired interpreter for the index of
+    /// a list, `expected int, got float`: the golden line of status of the
+    /// case `list_index_type_error` is `error expected int, got float`, with
+    /// neither a colon after `error` nor the kind `type error: ` before the
+    /// text (the decision (255) of the Director). The display of
+    /// `RuntimeError::TypeError`, which the diagnostics of the compiler keep
+    /// at compile time, is not used for it.
+    #[test]
+    fn annotation_check_records_the_bare_text_of_the_retired_interpreter() {
+        let mut ctx = thread();
+        let float = boxed(kind::FLOAT, 0, 1.0f64.to_bits());
+        // SAFETY: `ctx` is live and owned by this test; the box is local.
+        unsafe {
+            assert_eq!(
+                azro_err_type_check(&mut *ctx, &float, abi_kinds(&[kind::INT])),
+                err::TYPE
+            );
+        }
+        assert_eq!(ctx.pending_error, err::TYPE);
+        assert_eq!(ctx.text, "expected int, got float");
+    }
+
+    /// R8 prints the line of status of the corpus (the decision (255) of the
+    /// Director): `error <text>` on stderr, without a colon after `error`,
+    /// then the status 1; stderr holds nothing else. The service ends the
+    /// process, so the scenario runs in a child started on this test.
+    #[test]
+    fn a_failure_prints_the_line_of_status_of_the_corpus() {
+        const SCENARIO: &str = "AZRO_RT_FAIL_SCENARIO";
+        const NAME: &str = "a_failure_prints_the_line_of_status_of_the_corpus";
+        if std::env::var(SCENARIO).ok().as_deref() == Some(NAME) {
+            let mut ctx = thread();
+            // SAFETY: `ctx` is live and owned by this scenario; R8 ends the
+            // process before it returns.
+            unsafe {
+                set_error(
+                    ctx.as_mut(),
+                    err::TYPE,
+                    "expected int, got float".to_owned(),
+                );
+                azro_rt_fail(ctx.as_mut());
+            }
+            panic!("R8 returned");
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                &format!("tests::{NAME}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SCENARIO, NAME)
+            .output()
+            .expect("the child process starts");
+        let stderr = String::from_utf8_lossy(&output.stderr).replace('\r', "");
+        assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+        assert_eq!(stderr, "error expected int, got float\n");
     }
 
     /// The list services refuse, with the code 7 and before any allocation,
