@@ -346,9 +346,9 @@ mod under_llvm {
                 Ok(module) => {
                     // The services of the managed heap the lowering put on
                     // the call path of the explicit function.
-                    let services: Vec<&str> = module
-                        .print_to_string()
-                        .to_string_lossy()
+                    let text = module.print_to_string();
+                    let text = text.to_string_lossy();
+                    let services: Vec<&str> = text
                         .lines()
                         .filter(|line| line.contains("call ") && line.contains("@azro_"))
                         .collect();
