@@ -4726,4 +4726,145 @@ mod function_values {
         assert_eq!(ctx.call_depth, 0);
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     }
+
+    /// The entry of a function of the test that answers its argument.
+    unsafe extern "C" fn same(
+        _ctx: *mut AzroThread,
+        _argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        // SAFETY: R13 hands one positional argument to an entry of one parameter.
+        unsafe { *argv }
+    }
+
+    /// The entry of a function of the test that answers 1.
+    unsafe extern "C" fn one(
+        _ctx: *mut AzroThread,
+        _argc: u64,
+        _argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        int_box(1)
+    }
+
+    /// The list `[[1], [2], [3]]` built through R23.
+    fn nested(ctx: &mut AzroThread) -> AzroValue {
+        let mut elements = [AzroValue {
+            meta: 0,
+            payload: 0,
+        }; 3];
+        for (index, slot) in elements.iter_mut().enumerate() {
+            let inner = [int_box(1), int_box(2), int_box(3)][index];
+            // SAFETY: `ctx` is live and owned here; `inner` is live for the call.
+            let status = unsafe {
+                azro_list_new(
+                    &mut *ctx,
+                    1,
+                    &inner as *const AzroValue,
+                    slot as *mut AzroValue,
+                )
+            };
+            assert_eq!(status, 0);
+        }
+        let mut list = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned here; `elements` is live for the call.
+        let status = unsafe {
+            azro_list_new(
+                &mut *ctx,
+                elements.len() as u64,
+                elements.as_ptr(),
+                &mut list,
+            )
+        };
+        assert_eq!(status, 0);
+        list
+    }
+
+    /// The kinds of the elements of `list`.
+    fn kinds(ctx: &mut AzroThread, list: &AzroValue) -> Vec<u8> {
+        let mut len = 0u64;
+        assert_eq!(unsafe { azro_list_len(ctx, list, &mut len) }, 0);
+        (0..len)
+            .map(|index| {
+                let mut element = AzroValue {
+                    meta: 0,
+                    payload: 0,
+                };
+                assert_eq!(
+                    unsafe { azro_list_get(ctx, list, index as i64, &mut element) },
+                    0
+                );
+                element.meta as u8
+            })
+            .collect()
+    }
+
+    /// F1 of VERIFY-69: a filter that keeps a list element stores the element
+    /// itself, so its root lives until the new list holds it; the read that
+    /// failed with the error 7 succeeds now.
+    #[test]
+    fn a_filter_that_keeps_its_list_elements_stores_them() {
+        let mut ctx = thread();
+        let list = nested(&mut ctx);
+        let callback = function_box(descriptor(one));
+        let (status, built) = map(&mut ctx, &list, &callback, 1);
+        assert_eq!(status, 0, "the pending error is {}", ctx.pending_error);
+        let built = built.expect("a list is built");
+        assert_eq!(kinds(&mut ctx, &built), vec![kind::LIST; 3]);
+        assert_eq!(ctx.pending_error, 0);
+    }
+
+    /// F1 of VERIFY-69 through `map`: an entry that answers its argument
+    /// stores the element itself.
+    #[test]
+    fn a_map_whose_entry_answers_its_argument_stores_the_elements() {
+        let mut ctx = thread();
+        let list = nested(&mut ctx);
+        let callback = function_box(descriptor(same));
+        let (status, built) = map(&mut ctx, &list, &callback, 0);
+        assert_eq!(status, 0, "the pending error is {}", ctx.pending_error);
+        let built = built.expect("a list is built");
+        assert_eq!(kinds(&mut ctx, &built), vec![kind::LIST; 3]);
+        assert_eq!(ctx.pending_error, 0);
+    }
+
+    /// F2 of VERIFY-69: the limit of the call-depth bracket comes before the
+    /// argument checks (ABI 6.3): a call at the limit fails with the code 5
+    /// even when its arguments are wrong, and `call_depth` is unchanged.
+    #[test]
+    fn the_limit_of_the_depth_comes_before_the_argument_checks() {
+        let mut ctx = thread();
+        ctx.call_depth = ctx.max_call_depth;
+        let callback = function_box(descriptor(double));
+        let argument = int_box(3);
+        let out_of_place = int_box(4);
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned here; the arguments are live for the call.
+        let status = unsafe {
+            crate::azro_dy_call(
+                &mut *ctx,
+                &callback,
+                2,
+                [argument, out_of_place].as_ptr(),
+                0,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        assert_eq!(status, 5);
+        assert_eq!(ctx.pending_error, 5);
+        assert_eq!(
+            ctx.call_depth, ctx.max_call_depth,
+            "the refused call does not count"
+        );
+    }
 }

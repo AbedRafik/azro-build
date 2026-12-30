@@ -94,6 +94,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     "list_method_map",
     "list_method_filter",
     "list_method_map_error",
+    "list_method_identity",
+    "list_method_filter_identity",
+    "function_value_print",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

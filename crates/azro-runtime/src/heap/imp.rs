@@ -802,21 +802,26 @@ pub fn list_map(
             payload: 0,
         };
         let called = call(ctx, &element_box, &mut result);
-        if rooted {
-            // The root of the element ends here: nothing of the element is
-            // read after its call.
-            let _ = release(ctx, element_box.payload);
-        }
         if let Err(code) = called {
-            // A4: the list that was not built roots nothing.
+            // A4: the list that was not built roots nothing, and the root of
+            // the element ends here.
+            if rooted {
+                let _ = release(ctx, element_box.payload);
+            }
             let _ = built.remove(ctx);
             return Err(code);
         }
+        // The root of the element lives until the new list holds the element
+        // or drops it (AZ-0066, F1 of VERIFY-69): its handle is read until
+        // then and never after its release.
         let stored = if filter {
             match truthy(ctx, &result) {
                 Ok(true) => Some(element_box),
                 Ok(false) => None,
                 Err(error) => {
+                    if rooted {
+                        let _ = release(ctx, element_box.payload);
+                    }
                     let _ = built.remove(ctx);
                     return Err(error.code());
                 }
@@ -825,11 +830,20 @@ pub fn list_map(
             Some(result)
         };
         let Some(stored) = stored else {
+            if rooted {
+                let _ = release(ctx, element_box.payload);
+            }
             continue;
         };
-        let carries_handle = matches!(stored.kind(), kind::STR | kind::LIST | kind::DICT);
+        // A kept element is the element itself: the root released after the
+        // store is its own. A result of the callback carries its own handle.
+        let kept = stored.meta == element_box.meta && stored.payload == element_box.payload;
+        let carries_handle = !kept && matches!(stored.kind(), kind::STR | kind::LIST | kind::DICT);
         let appended =
             element_of_box(ctx, &stored).and_then(|element| list_append(ctx, &built, element));
+        if rooted {
+            let _ = release(ctx, element_box.payload);
+        }
         if carries_handle {
             // The new list holds the object by its reference from the store
             // on: the handle of the box names a root nothing needs again.

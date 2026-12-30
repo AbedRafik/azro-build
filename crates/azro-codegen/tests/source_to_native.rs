@@ -589,6 +589,18 @@ case!(
 );
 case!(list_method_map_compiles_from_source, "list_method_map");
 case!(
+    list_method_identity_compiles_from_source,
+    "list_method_identity"
+);
+case!(
+    list_method_filter_identity_compiles_from_source,
+    "list_method_filter_identity"
+);
+case!(
+    function_value_print_compiles_from_source,
+    "function_value_print"
+);
+case!(
     list_method_filter_compiles_from_source,
     "list_method_filter"
 );
@@ -607,7 +619,7 @@ case!(
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 40);
-    assert_eq!(source::ACCEPTED_L1.len(), 38);
+    assert_eq!(source::ACCEPTED_L1.len(), 41);
 }
 
 macro_rules! refused {
