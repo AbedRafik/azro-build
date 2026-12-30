@@ -265,6 +265,14 @@ pub enum PlanError {
     },
     /// A release under a flag the analysis did not publish.
     NoFlag { function: String, flag: usize },
+    /// A site that precedes a statement that may fail (A8) names a position
+    /// where the Typed IR holds no raising instruction after a read of its
+    /// owner: the translation and the ownership analysis disagree.
+    NoRaise {
+        function: String,
+        position: String,
+        owner: String,
+    },
 }
 
 impl std::fmt::Display for PlanError {
@@ -301,6 +309,15 @@ impl std::fmt::Display for PlanError {
             Self::NoFlag { function, flag } => write!(
                 f,
                 "{function}: a release under the drop flag {flag}, which the analysis did not publish"
+            ),
+            Self::NoRaise {
+                function,
+                position,
+                owner,
+            } => write!(
+                f,
+                "{function}: the owner `{owner}` is released before the operation that may fail at \
+                 {position}, where the Typed IR holds no such operation after its last read"
             ),
         }
     }
@@ -403,7 +420,25 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
     // The last-use sites, grouped per point of the IR.
     let mut sites: BTreeMap<IrPoint, Vec<ReleaseEntry>> = BTreeMap::new();
     for site in &explicit.analysis.last_use_releases {
-        let point = after_of(function, explicit, &site.position)?;
+        let point = match site.before_raise {
+            // A8: the release runs before the operation that may fail whose
+            // entry is the point of the site, never after it.
+            Some(raise) => {
+                let owner = owner_of_place(&site.place).ok_or_else(|| not_an_owner(&site.place))?;
+                before_raise_of(
+                    function,
+                    explicit,
+                    &raise,
+                    owner,
+                    result
+                        .owners
+                        .iter()
+                        .find(|candidate| candidate.name == owner)
+                        .expect("an owner of the plan"),
+                )?
+            }
+            None => after_of(function, explicit, &site.position)?,
+        };
         let entry = entry_of(&site.place, site.mode, &site.position)?;
         push_unique(&mut sites, point, entry);
     }
@@ -502,6 +537,68 @@ pub fn plan(function: &Function, explicit: &ExplicitFunction) -> Result<ReleaseP
             .map(|at| at.entries.len())
             .sum::<usize>();
     Ok(result)
+}
+
+/// The point before the instruction of the raising operation at `position`
+/// (A8): the first instruction that raises at `position` (an allocation: in
+/// the statement of `position`),
+/// after which the rest of its block reads no value of `owner` before one
+/// defines a new one. The translation gives the event of the ownership body
+/// and the instruction of the Typed IR the same position (the start of the
+/// expression, of the statement for an allocation). Several operations nest
+/// at one position (`a // b // c`): the analysis places the site before the
+/// first one that follows the last read of the owner, and a read that
+/// follows a candidate shows that it is not that one. A candidate followed
+/// by a read before a new definition would free the block that read needs.
+fn before_raise_of(
+    function: &Function,
+    explicit: &ExplicitFunction,
+    position: &Position,
+    owner: &str,
+    plan_owner: &PlanOwner,
+) -> Result<IrPoint, PlanError> {
+    let uses_owner = |value: &ValueId| plan_owner.values.contains(value);
+    let statement = statement_at(explicit, position);
+    for block in &function.blocks {
+        for (index, instruction) in block.instrs.iter().enumerate() {
+            // The event of an allocation carries the start of its statement,
+            // the instruction of the Typed IR the start of the `alloc`
+            // expression: that one is found inside the statement.
+            let located = instruction.loc
+                == azro_ir::SourceLoc::new(position.line as u32, position.column as u32)
+                || (matches!(instruction.op, azro_ir::Op::MemBlockAlloc { .. })
+                    && statement.is_some_and(|statement| {
+                        statement.contains(Position::new(
+                            instruction.loc.line as usize,
+                            instruction.loc.column as usize,
+                        ))
+                    }));
+            if !raises(&instruction.op) || !located {
+                continue;
+            }
+            // The rest of the block: a new value of the owner ends the
+            // current one; a read of one of its values refuses the candidate.
+            let sound = block.instrs[index..].iter().all(|later| match &later.op {
+                azro_ir::Op::MemBlockRead { pointer } => !uses_owner(pointer),
+                azro_ir::Op::MemBlockBorrow { owner: value }
+                | azro_ir::Op::MemBlockRelease { owner: value } => !uses_owner(value),
+                azro_ir::Op::MemBlockAlloc { .. } => later.result.as_ref().is_none_or(uses_owner),
+                _ => true,
+            });
+            if sound {
+                let point = IrPoint {
+                    block: block.label.to_string(),
+                    index,
+                };
+                return check(function, explicit, position, point);
+            }
+        }
+    }
+    Err(PlanError::NoRaise {
+        function: explicit.name.clone(),
+        position: position.to_string(),
+        owner: owner.to_owned(),
+    })
 }
 
 /// The statement that holds `position`: the smallest one whose span contains

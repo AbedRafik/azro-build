@@ -3378,3 +3378,41 @@ fn t_o2_an_owner_whose_leaves_moved_out_on_one_arm_is_released_by_itself() {
          the owner at the exit, with no site between"
     );
 }
+
+/// A8 (AZ-0145, TYPES-20): the site of an owner whose last use precedes a
+/// statement that may fail lies at the entry of that statement, and the
+/// analysis names that statement: the release runs before it, so the error
+/// edge of the statement finds the block released already.
+#[test]
+fn a_last_use_before_a_statement_that_may_fail_is_released_before_it() {
+    use azro_ownership::{BodyBuilder, LocalKind, Operand, Position, analyze};
+    let at = Position::new(2, 5);
+    let division = Position::new(3, 18);
+    let mut builder = BodyBuilder::new("hold", "probe.azro");
+    let a = builder.local("a", LocalKind::Owner, at);
+    builder.raising_init(BodyBuilder::place(a), at);
+    builder.read(BodyBuilder::place(a), Position::new(3, 13));
+    builder.call("division", Vec::new(), true, division);
+    builder.return_(Operand::None, Position::new(3, 5));
+    let body = builder.finish(Position::new(4, 1));
+    let analysis = analyze(&body);
+    assert!(analysis.is_accepted(), "{}", analysis.render("probe.azro"));
+    assert_eq!(analysis.last_use_releases.len(), 1);
+    assert_eq!(analysis.last_use_releases[0].before_raise, Some(division));
+    assert!(
+        analysis
+            .cleanup_of(azro_ownership::ExitKind::ErrorBlock)
+            .is_empty()
+    );
+    assert!(analysis.drop_flags.is_empty());
+    // A site that follows a last use before a statement that cannot fail
+    // names no operation.
+    let mut builder = BodyBuilder::new("hold", "probe.azro");
+    let a = builder.local("a", LocalKind::Owner, at);
+    builder.raising_init(BodyBuilder::place(a), at);
+    builder.read(BodyBuilder::place(a), Position::new(3, 13));
+    builder.return_(Operand::None, Position::new(3, 5));
+    let analysis = analyze(&builder.finish(Position::new(4, 1)));
+    assert_eq!(analysis.last_use_releases.len(), 1);
+    assert_eq!(analysis.last_use_releases[0].before_raise, None);
+}
