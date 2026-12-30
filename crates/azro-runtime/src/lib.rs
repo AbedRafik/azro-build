@@ -799,9 +799,12 @@ fn format_dict(
         out.extend_from_slice(b"<...>");
         return Ok(());
     }
-    let identity = dict
-        .load(ctx)
-        .map_err(|status| format!("the handle of the dict names no live slot ({status:?})"))?
+    // The identity of the container is resolved as every service of a list
+    // resolves its handle (AZ-0149; V-1 of the review VERIFY-66): a global
+    // handle names a slot of the global root table, which `Rooted::load`
+    // alone does not reach.
+    let identity = heap::dict_reference(ctx, dict)
+        .map_err(|error| error.text())?
         .bits();
     if active.contains(&identity) {
         out.extend_from_slice(b"{...}");
@@ -846,9 +849,8 @@ fn format_list(
         out.extend_from_slice(b"<...>");
         return Ok(());
     }
-    let identity = list
-        .load(ctx)
-        .map_err(|status| format!("the handle of the list names no live slot ({status:?})"))?
+    let identity = heap::list_reference(ctx, list)
+        .map_err(|error| error.text())?
         .bits();
     if active.contains(&identity) {
         out.extend_from_slice(b"[...]");
@@ -1215,6 +1217,37 @@ pub unsafe extern "C" fn azro_rt_release_handle(ctx: *mut AzroThread, handle: u6
         // SAFETY: `ctx` is a live thread state of this runtime.
         match heap::release(unsafe { &mut *ctx }, handle) {
             Ok(()) => err::OK,
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// Roots the value the handle `handle` names in a new slot of the global
+/// root table (AZ-0149, the compiler side of the global root): the
+/// registration of the value of a module-level binding by the module body.
+/// `out` receives the bits of the global handle on `AZ_OK`; a value of a kind
+/// that carries no handle, a handle that names no live slot and a thread
+/// state that is not bound raise the error 7 and write nothing. The service
+/// allocates nothing on the managed heap and never collects.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime, bound as a mutator, and
+/// `out` is a valid, aligned and writable address of a `uint64_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_rt_global_register(
+    ctx: *mut AzroThread,
+    handle: u64,
+    out: *mut u64,
+) -> i32 {
+    guarded(ctx, "azro_rt_global_register", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        match heap::global_register(unsafe { &mut *ctx }, handle) {
+            Ok(global) => {
+                // SAFETY: `out` is a valid address of a `uint64_t` (the contract).
+                unsafe { *out = global };
+                err::OK
+            }
             Err(error) => error.code(),
         }
     })

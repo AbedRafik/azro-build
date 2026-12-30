@@ -556,7 +556,11 @@ fn a_received_dict_a_callee_returns_is_not_taken_by_the_function_that_received_i
         7,
         "three kinds per box and the comparison of the two handles:\n{sink_text}"
     );
-    assert_eq!(count_text(&sink_text, "select i1"), 3, "{sink_text}");
+    // The fourth `select` masks a global handle (AZ-0149): a returned box
+    // carries one when a module-level binding holds its value, and the
+    // caller takes no global handle over; the `icmp ne i64` beside it is
+    // not counted here.
+    assert_eq!(count_text(&sink_text, "select i1"), 4, "{sink_text}");
     // The body owns one slot, its dict.
     for (releases, _) in exits(&function_text(&text, "dict_received", "module")) {
         assert!(releases == 0 || releases == 1, "the body:\n{text}");

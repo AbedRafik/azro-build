@@ -74,9 +74,9 @@
 //! of an error in an ordinary block (`ReturnError`). The exits by `return`
 //! and the ladder of the block of error handling are lowered (AZ-0145).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use azro_ir::{Function, Type, ValueId};
+use azro_ir::{Function, Op, Type, ValueId};
 use azro_ownership::{ExitKind, Position, ReleaseMode};
 use azro_verify_pipeline::{ExplicitFunction, IrPoint, StatementPoint};
 
@@ -1076,5 +1076,105 @@ mod tests {
             assert!(raises(&op), "{op:?} raises");
         }
         assert!(!raises(&Op::ConstInt(1)));
+    }
+}
+
+/// Whether `function` hands a box read from a module-level slot to a release
+/// (AZ-0149). A `load.global` gives a box that carries a global handle or no
+/// handle: the lowering gives that box no slot of the frame, so no exit
+/// releases a handle for it, and R19 refuses a global handle anyway. The one
+/// form that would hand such a box to a release is a `store.box` of the value
+/// a `load.global` defines inside a function, which the translation never
+/// emits: the module body alone stores into a module-level slot. The value
+/// of the first such store, if any.
+pub fn store_of_a_loaded_global(function: &Function) -> Option<String> {
+    let loaded: BTreeSet<&str> = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .filter_map(|instruction| match (&instruction.result, &instruction.op) {
+            (Some(result), Op::LoadGlobal { .. }) => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .find_map(|instruction| match &instruction.op {
+            Op::StoreBox { operand, .. } if loaded.contains(operand.as_str()) => {
+                Some(operand.to_string())
+            }
+            _ => None,
+        })
+}
+
+#[cfg(test)]
+mod global_handle_tests {
+    use azro_ir::{
+        Block, FnName, Function, Instruction, Label, Op, SlotId, SourceLoc, Terminator, Type,
+        ValueId,
+    };
+
+    use super::store_of_a_loaded_global;
+
+    /// A function of one block whose instructions are `ops`, each defining
+    /// `r<i>`.
+    fn function_of(ops: Vec<Op>) -> Function {
+        Function {
+            name: FnName::new("f".to_owned()),
+            params: Vec::new(),
+            result: Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks: vec![Block {
+                label: Label::new("entry".to_owned()),
+                params: Vec::new(),
+                instrs: ops
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, op)| Instruction {
+                        result: Some(ValueId::new(format!("r{index}"))),
+                        ty: None,
+                        op,
+                        loc: SourceLoc::new(2, 5),
+                    })
+                    .collect(),
+                term: Terminator::RetErr,
+            }],
+        }
+    }
+
+    fn load() -> Op {
+        Op::LoadGlobal {
+            slot: SlotId::new("global.x".to_owned()),
+        }
+    }
+
+    /// A function that prints a box read from a module-level slot releases
+    /// nothing for it: no store hands the box to a release.
+    #[test]
+    fn a_box_loaded_from_a_module_level_slot_reaches_no_release() {
+        let function = function_of(vec![
+            load(),
+            Op::Print {
+                operand: ValueId::new("r0".to_owned()),
+            },
+        ]);
+        assert_eq!(store_of_a_loaded_global(&function), None);
+    }
+
+    /// The form the rule forbids is seen: a store of the loaded box inside a
+    /// function names the loaded value.
+    #[test]
+    fn a_store_of_a_loaded_box_is_named() {
+        let function = function_of(vec![
+            load(),
+            Op::StoreBox {
+                slot: SlotId::new("global.y".to_owned()),
+                operand: ValueId::new("r0".to_owned()),
+            },
+        ]);
+        assert_eq!(store_of_a_loaded_global(&function), Some("%r0".to_owned()));
     }
 }
