@@ -3,6 +3,7 @@
 # The workflow validates task-owned agent branches with Linux and Windows tests,
 # plus the LLVM 23.1 feature tests on Linux: the backend (Inkwell 0.11.0,
 # llvm-sys 231) and the native commands of `azroc` behind the feature `llvm23-1`.
+# A compile check under LLVM answers first, in a few minutes.
 # Agent branches receive the same required validation jobs before code promotion.
 name: build
 on:
@@ -96,6 +97,52 @@ jobs:
       - name: Release tests
         if: always()
         run: cargo test --workspace --release --locked
+  llvm-check:
+    name: Linux LLVM 23.1 compile check
+    # The first answer of the CI under LLVM: the two crates that carry the feature
+    # are compiled, tests included, and nothing runs. A compile error that only the
+    # LLVM build shows is red here in a few minutes, before the job `llvm-feature`
+    # below ends its tests.
+    # The apt suite below is the one for Ubuntu 24.04 (noble), so the image is pinned.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # llvm-sys 231 looks for llvm-config only in <prefix>/bin when this is set.
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    steps:
+      - name: Check out the snapshot
+        shell: bash
+        run: git clone --no-tags --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_WORKSPACE"
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustc --version
+          cargo --version
+      - name: Cache the cargo registry
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-rust-1.100.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-1.100.1-
+      - name: Install LLVM 23 from the LLVM apt repository
+        # Signed by the LLVM apt key (fingerprint 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421).
+        # llvm-23-dev brings libllvm23, libffi-dev, libncurses-dev, libxml2-dev and
+        # libz3-dev; libpolly-23-dev carries the static Polly archive that llvm-sys names
+        # (without it run 50525969481 failed); the rest serve static system libraries.
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          test "$(gpg --show-keys --with-colons /etc/apt/trusted.gpg.d/apt.llvm.org.asc | awk -F: '$1 == "fpr" { print $10; exit }')" = "6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-23-dev libpolly-23-dev libedit-dev libcurl4-openssl-dev zlib1g-dev libzstd-dev
+          "$LLVM_SYS_231_PREFIX/bin/llvm-config" --version
+      - name: Compile check under LLVM
+        # `--all-targets` compiles the libraries, the binaries and the tests of the two
+        # crates: the tests gated by the feature are compiled out without it, which is
+        # where the errors of the agent branches hide. The feature is not run here; the
+        # job `llvm-feature` runs it.
+        run: cargo check -p azro-codegen -p azroc --all-targets --features llvm23-1 --locked
   llvm-feature:
     name: Linux LLVM 23.1 feature tests of azro-codegen and azroc
     # The apt suite below is the one for Ubuntu 24.04 (noble), so the image is pinned.
