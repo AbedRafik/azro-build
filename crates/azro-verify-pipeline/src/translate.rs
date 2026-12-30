@@ -3048,6 +3048,7 @@ impl<'a> Builder<'a> {
                 script.read(target, at);
                 let rhs = self.expr(value, script)?;
                 let result = self.binary(*op, current, rhs, span)?;
+                self.division_edge(*op, at, script);
                 self.env.insert(target.clone(), result);
                 script.write(target, at);
                 Ok(())
@@ -3646,6 +3647,21 @@ impl<'a> Builder<'a> {
                 ),
                 span,
             )),
+        }
+    }
+
+    /// Records the error edge of a division or a modulo inside a `mem
+    /// explicit` function (AZ-0145, section 3.6, rule 8; V2 of the review
+    /// VERIFY-57): `/`, `//` and `%` lower to a row that tests its divisor
+    /// and raises (`itrue_div`, `ifloor_div`, `imod`, `fdiv`, `ffloor_div`,
+    /// `fmod`), so the ownership body holds a statement that may fail there,
+    /// whose error edge carries the owners held across it to the ladder of
+    /// the block of error handling. The operands were read before it: the
+    /// statement reads nothing more. Only an explicit function is concerned:
+    /// an ordinary one holds no owner.
+    fn division_edge(&self, op: BinOp, at: Position, script: &mut Script) {
+        if self.explicit && matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod) {
+            script.divide(at);
         }
     }
 
@@ -4593,7 +4609,9 @@ impl<'a> Builder<'a> {
             ExprKind::BinOp { left, op, right } => {
                 let lhs = self.expr(left, script)?;
                 let rhs = self.expr(right, script)?;
-                self.binary(*op, lhs, rhs, span)
+                let value = self.binary(*op, lhs, rhs, span)?;
+                self.division_edge(*op, self.lines.position(span.start), script);
+                Ok(value)
             }
             ExprKind::Call { .. } => self.call(expr, script),
             // A list literal (AZ-0099, slice 4b): the boxes of its elements,
@@ -4755,6 +4773,17 @@ enum Event {
     Print {
         at: Position,
     },
+    /// A division or a modulo inside a `mem explicit` function, which may
+    /// fail on a divisor of zero: the integer true division, the integer floor
+    /// division and modulo (R5 and R6) and the float division, floor division
+    /// and modulo test their divisor and raise. Like a call that may fail, it
+    /// gives the analysis an error edge to the block of error handling and the
+    /// ladder that releases there every owner held across it (AZ-0145, rule
+    /// 8; V2 of the review VERIFY-57). The operands were read before, so the
+    /// service reads no local of the ownership body.
+    Division {
+        at: Position,
+    },
     /// `let r = &o` or `let s = r`: a reference local declared.
     RefLocal {
         name: String,
@@ -4855,6 +4884,10 @@ impl Script {
 
     fn print(&mut self, at: Position) {
         self.events.push(Event::Print { at });
+    }
+
+    fn divide(&mut self, at: Position) {
+        self.events.push(Event::Division { at });
     }
 
     fn ref_local(&mut self, name: &str, at: Position) {
@@ -4975,6 +5008,11 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
             // that may fail, and no argument.
             Event::Print { at } => {
                 builder.call("print", Vec::new(), true, *at);
+            }
+            // A division or a modulo may fail on a divisor of zero: the same
+            // error edge as a call that may fail, and no argument.
+            Event::Division { at } => {
+                builder.call("division", Vec::new(), true, *at);
             }
             Event::RefLocal { name, at } => {
                 let id = builder.local(name, LocalKind::SharedRef, *at);

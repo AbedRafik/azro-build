@@ -907,14 +907,19 @@ fn drop_flags(
             // service that may fail, and the ladder reads the flag on that
             // error edge, where it must find it clear. A release under the
             // flag clears it itself; a clear the tables already place at the
-            // line of the assignment is not repeated. The entries of the
-            // tables are kept as they are: two rules may clear one flag at
-            // the same position (a site and the move it reads), and the
+            // position of the assignment, the statement of the release, is
+            // not repeated. The position is compared as a whole, not its
+            // line alone (V6 of the review VERIFY-57): two statements of a
+            // body may stand on one line, and a clear of another statement
+            // of that line must not hide the one of the release, or the
+            // ladder would free the old block a second time. The entries of
+            // the tables are kept as they are: two rules may clear one flag
+            // at the same position (a site and the move it reads), and the
             // fixtures of TYPES-14 list both.
             for release in assignments {
                 if paths.paths[leaf.0].place.base == release.local
                     && release.mode == ReleaseMode::Always
-                    && !clear_at.iter().any(|at| at.line == release.position.line)
+                    && !clear_at.contains(&release.position)
                 {
                     clear_at.push(release.position);
                 }

@@ -5,19 +5,24 @@
 //! ownership analysis builds for the block of error handling, and exactly
 //! once on its return. The statements that may fail are the call of LANG-19
 //! and, since the error edges of an allocation and of a print are modelled,
-//! the allocation through R20 and the print service R3.
+//! the allocation through R20 and the print service R3; and, since the error
+//! edges of the divisions are modelled (AZ-0145, section 3.6, rule 8; V2 of
+//! the review VERIFY-57), a division or a modulo (`/`, `//` and `%`), whose
+//! block of the raise enters the block of error handling.
 //!
-//! The translation records the call, the allocation and the print in the
-//! ownership body (`Event::Call`, `Event::Init` and `Event::Print` of
-//! `translate.rs`, replayed through `BodyBuilder::call` and
-//! `BodyBuilder::raising_init`), so the analysis publishes their error edges
-//! and the ladder from the source text alone: the programs go through the
-//! native entry ([`compile_source`]), the real translation, the real
-//! analysis, the real lowering and the real runtime. No table is written by
-//! hand (F1, F2 and F3 of the findings of BACKEND-66: before the events, the
-//! analysis published no cleanup and the plan no ladder for these sources;
-//! before the error edges of R20 and R3, their failure returned without
-//! entering the block of error handling and the owners held were leaked).
+//! The translation records the call, the allocation, the print and the
+//! division in the ownership body (`Event::Call`, `Event::Init`,
+//! `Event::Print` and `Event::Division` of `translate.rs`, replayed through
+//! `BodyBuilder::call` and `BodyBuilder::raising_init`), so the analysis
+//! publishes their error edges and the ladder from the source text alone: the
+//! programs go through the native entry ([`compile_source`]), the real
+//! translation, the real analysis, the real lowering and the real runtime. No
+//! table is written by hand (F1, F2 and F3 of the findings of BACKEND-66:
+//! before the events, the analysis published no cleanup and the plan no
+//! ladder for these sources; before the error edges of R20 and R3, their
+//! failure returned without entering the block of error handling and the
+//! owners held were leaked; before the event `Division` and the edge of the
+//! block that raises, a division by zero leaked the owners held across it).
 //!
 //! Two consequences of the error edges of the allocations bind the text: a
 //! rung is under a drop flag when the owner holds nothing on another error
@@ -77,14 +82,40 @@ const ACROSS_A_PRINT: &str = "fn hold(c: int) mem explicit -> int:\n    own a = 
 /// An owner held across the allocation of another owner (R20).
 const ACROSS_AN_ALLOCATION: &str = "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    \
                                     own b = alloc int(2)\n    return *a + *b\n\n";
+/// An owner held across a division of line 4, written `division`: `/`, `//`
+/// and `%` on ints or on a float and an int. The integer true division and
+/// the float division, floor division and modulo test their divisor in the
+/// lowering itself and raise through R7; the integer floor division and
+/// modulo raise through R5 and R6.
+fn across_a_division(division: &str) -> String {
+    format!(
+        "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    let t = {division}\n    \
+         return *a\n\n"
+    )
+}
 
 const R21_CALL: &str = "call void @azro_mem_block_release";
 const R20_CALL: &str = "call i32 @azro_mem_block_alloc";
 const R3_CALL: &str = "@azro_io_print_value";
+const R7_CALL: &str = "@azro_err_raise(";
 /// The error of `boom(0)`, as the retired interpreter reports it.
 const DIVISION_BY_ZERO: &str = "error: arithmetic error: division by zero\n";
+/// The error of a modulo by zero.
+const MODULO_BY_ZERO: &str = "error: arithmetic error: modulo by zero\n";
 /// The line the hook prints on stderr for each release of the generated code.
 const RELEASED: &str = "release\n";
+
+/// The divisions that may fail, with the error the runtime reports on a
+/// divisor of zero (V2 of the review VERIFY-57: the true division by zero of
+/// an owner held across it gave status 1 and 0 releases).
+const DIVISIONS: &[(&str, &str)] = &[
+    ("4 / c", DIVISION_BY_ZERO),
+    ("4 // c", DIVISION_BY_ZERO),
+    ("4 % c", MODULO_BY_ZERO),
+    ("4.0 / c", DIVISION_BY_ZERO),
+    ("4.0 // c", DIVISION_BY_ZERO),
+    ("4.0 % c", MODULO_BY_ZERO),
+];
 
 /// The hook of the native runs, linked between the generated code and the
 /// runtime through `--wrap`: the calls of the generated code reach the hook
@@ -359,6 +390,23 @@ fn under_a_flag(hold: &str, entry: &str, owner: &str) {
 /// The program `? hold(<argument>)` after `hold` and `boom`.
 fn program(hold: &str, argument: &str) -> String {
     format!("{BOOM}{hold}? hold({argument})\n")
+}
+
+/// Whether the block that raises `code` of `text` enters the block of error
+/// handling: the instruction that follows the call of R7 is the branch to
+/// `b_err`, whose label comes next.
+fn raise_enters_the_error_block(text: &str, code: azro_ir::ErrorCode) -> bool {
+    let call_code = format!("i32 {})", azro_codegen::abi::error_code(code));
+    text.match_indices(R7_CALL).any(|(at, _)| {
+        let line_end = at + text[at..].find('\n').unwrap_or(text.len() - at);
+        if !text[..line_end].ends_with(&call_code) {
+            return false;
+        }
+        let after = text[line_end..].trim_start();
+        after
+            .strip_prefix("br label %b_err")
+            .is_some_and(|rest| rest.trim_start().starts_with("b_err:"))
+    })
 }
 
 #[test]
@@ -660,4 +708,88 @@ fn an_owner_held_across_a_failing_allocation_is_released_once() {
         (Some(0), "3\n", 2),
         "{stderr}"
     );
+}
+
+/// An owner held across a division that fails is released exactly once
+/// (AZ-0145, section 3.6, rule 8; V2 of the review VERIFY-57). The lowered
+/// text binds the edge: the block that raises enters the block of error
+/// handling, whose ladder releases the owner under its drop flag (it holds
+/// nothing on the error edge of its own allocation). Before the repair, the
+/// block that raised made the error return itself: the plan of these sources
+/// held no ladder, and `? hold(0)` ended with status 1 and 0 releases. The
+/// native run binds the count for each division of the language; the control
+/// binds the ordinary path.
+#[test]
+fn an_owner_held_across_a_failing_division_is_released_once() {
+    for (index, (division, error)) in DIVISIONS.iter().enumerate() {
+        let hold = across_a_division(division);
+        let tag = format!("failing_division_{index}");
+        let (plan, compiled, options) = compile(&program(&hold, "0"), &tag);
+        let text = function_text(&compiled.ir_before, &tag, "hold");
+        // One release on the ordinary path (the last use of `a` in the
+        // `return`) and one in the ladder, under the one drop flag.
+        assert_eq!(plan.release_count, 2, "{division}: {plan:?}");
+        assert_eq!(text.matches(R21_CALL).count(), 2, "{division}:\n{text}");
+        assert_eq!(text.matches("alloca i8").count(), 1, "{division}:\n{text}");
+        assert_eq!(
+            plan.ladder.as_ref().map(|ladder| ladder.entries.clone()),
+            Some(vec![release_plan::ReleaseEntry {
+                owner: "a".to_owned(),
+                element: azro_ir::Type::Int,
+                align: 8,
+                mode: azro_ownership::ReleaseMode::IfFlag(0),
+                clears: Vec::new(),
+            }]),
+            "{division}: {plan:?}"
+        );
+        // The block that raises is the error edge of the division: it enters
+        // the block of error handling, whose label follows it.
+        assert!(
+            raise_enters_the_error_block(
+                &text,
+                if *error == MODULO_BY_ZERO {
+                    azro_ir::ErrorCode::ModByZero
+                } else {
+                    azro_ir::ErrorCode::DivByZero
+                }
+            ),
+            "{division}: the block that raises does not enter the block of error handling:\n{text}"
+        );
+        let err = block(&text, "b_err");
+        assert_eq!(err.matches(R21_CALL).count(), 0, "{division}: {err}");
+        under_a_flag(&text, err, "a");
+        assert!(
+            block(&text, &after_of(&rung_label(&text, "a"))).contains("ret i64"),
+            "{division}:\n{text}"
+        );
+        // The native run: the divisor is zero, the division fails, and the
+        // owner held across it is released exactly once, by the ladder.
+        let output = run_hooked(&link_hooked(&compiled, &options, 0));
+        let (stdout, stderr) = lines(&output);
+        assert_eq!(
+            (
+                output.status.code(),
+                stdout.as_str(),
+                stderr.matches(RELEASED).count(),
+                stderr.replace(RELEASED, "").as_str(),
+            ),
+            (Some(1), "", 1, *error),
+            "{division}: {stderr}"
+        );
+        // The control: the divisor is 2, the ordinary path releases the
+        // owner once, at its last use.
+        let (_, compiled, options) = compile(&program(&hold, "2"), &format!("{tag}_ok"));
+        let output = run_hooked(&link_hooked(&compiled, &options, 0));
+        let (stdout, stderr) = lines(&output);
+        assert_eq!(
+            (
+                output.status.code(),
+                stdout.as_str(),
+                stderr.matches(RELEASED).count(),
+                stderr.as_str(),
+            ),
+            (Some(0), "1\n", 1, ""),
+            "{division}: {stderr}"
+        );
+    }
 }

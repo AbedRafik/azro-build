@@ -934,6 +934,53 @@ fn the_ladder_of_the_sources_is_built_from_the_translation() {
     assert_eq!(plan.release_count, 3, "{plan:?}");
 }
 
+/// An owner held across a division (AZ-0145, section 3.6, rule 8; V2 of the
+/// review VERIFY-57): the translation records the error edge of `/`, `//` and
+/// `%` in the ownership body, so the analysis publishes the ladder and the
+/// plan places it at the entry of the `err` block, under the flag the
+/// allocation sets. Before the event `Division` of `translate.rs`, the plan
+/// of these sources held no ladder and no flag: the block that raised
+/// returned from the function and the owner leaked.
+#[test]
+fn the_ladder_of_a_division_is_built_from_the_translation() {
+    for division in ["4 / c", "4 // c", "4 % c", "4.0 / c", "4.0 // c", "4.0 % c"] {
+        let source = format!(
+            "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    let t = {division}\n    \
+             return *a\n\n? hold(2)\n"
+        );
+        let plan = plan_of(&source, "division_source", "hold");
+        assert_eq!(
+            ladder_of(&plan),
+            Some((
+                point("err", 0),
+                vec![release_plan::ReleaseEntry {
+                    clears: Vec::new(),
+                    ..entry("a", ReleaseMode::IfFlag(0))
+                }],
+            )),
+            "{division}: {plan:?}"
+        );
+        assert_eq!(plan.flags.len(), 1, "{division}: {plan:?}");
+        assert_eq!(plan.flags[0].owner, "a", "{division}: {plan:?}");
+        // One site on the ordinary path, the last use of `a` in the
+        // `return`, which clears the flag; one flag set after the allocation.
+        assert_eq!(plan.sites.len(), 1, "{division}: {plan:?}");
+        assert_eq!(
+            by_owner(plan.sites[0].entries.clone()),
+            by_owner(vec![release_plan::ReleaseEntry {
+                clears: vec![0],
+                ..entry("a", ReleaseMode::Always)
+            }]),
+            "{division}: {plan:?}"
+        );
+        assert_eq!(plan.sets.len(), 1, "{division}: {plan:?}");
+        assert_eq!(plan.sets.values().flatten().collect::<Vec<_>>(), vec![&0]);
+        assert!(plan.clears.is_empty(), "{division}: {plan:?}");
+        assert!(plan.exits.is_empty(), "{division}: {plan:?}");
+        assert_eq!(plan.release_count, 2, "{division}: {plan:?}");
+    }
+}
+
 /// A ladder whose `err` block the IR does not hold is refused: the release
 /// would never be emitted.
 #[test]
