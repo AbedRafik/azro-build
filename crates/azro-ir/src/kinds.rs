@@ -20,11 +20,12 @@
 use crate::{Kind, Op};
 
 /// The managed kind of the box an instruction produces, when it states one:
-/// `AZVK_LIST` for `list.new`, `AZVK_DICT` for `dict.new`.
+/// `AZVK_LIST` for `list.new` and for the new list of `list.map` and
+/// `list.filter` (AZ-0066), `AZVK_DICT` for `dict.new`.
 #[must_use]
 pub fn produced_kind(op: &Op) -> Option<Kind> {
     match op {
-        Op::ListNew { .. } => Some(Kind::List),
+        Op::ListNew { .. } | Op::ListMap { .. } | Op::ListFilter { .. } => Some(Kind::List),
         Op::DictNew { .. } => Some(Kind::Dict),
         _ => None,
     }

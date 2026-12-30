@@ -1,0 +1,293 @@
+//! The translation of a function value (AZ-0066, slice 1): a function of
+//! the file used as a value is `fn.ref` of it; a lambda without captures is
+//! lifted into a function of the module named by the position of its arrow,
+//! and its value is `fn.ref` of that function; a call through a value is
+//! `dyn.call` with the argument boxes, and a parameter the body calls is of
+//! type `function`; `xs.map(f)` and `xs.filter(f)` are `list.map` and
+//! `list.filter` on the list with the callback. A lambda that captures a
+//! parameter or a local of its enclosing function, a lambda with a default
+//! value or an annotation other than `int`, `map` with a callback that is not
+//! a function, `map` on a value that is not a known list, and every form
+//! inside a `mem explicit` function stay refused by name.
+
+use azro_ir::Type;
+use azro_ir::printer::{print_function, print_module};
+use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
+
+/// The module `source` translates to, which must pass the verifier of the
+/// Typed IR.
+fn translated(source: &str) -> azro_ir::Module {
+    let ast = azro_parser::parse(source).expect("the source parses");
+    let module = translate_module(&ast, "program", source)
+        .unwrap_or_else(|diagnostics| panic!("refused: {diagnostics:?}"));
+    azro_ir::verify::verify_module(&module).expect("the module passes the verifier");
+    module
+}
+
+fn text(source: &str) -> String {
+    print_module(&translated(source))
+}
+
+fn refused(source: &str) -> TranslationDiagnostic {
+    translate_module(
+        &azro_parser::parse(source).expect("the source parses"),
+        "program",
+        source,
+    )
+    .expect_err("the program is refused")
+    .remove(0)
+}
+
+/// The lines of the module body, without their locations.
+fn body(module: &azro_ir::Module) -> Vec<String> {
+    module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "module")
+        .expect("the module body")
+        .blocks[0]
+        .instrs
+        .iter()
+        .map(|instruction| {
+            azro_ir::printer::print_instruction(instruction)
+                .trim_end()
+                .rsplit_once(' ')
+                .map_or_else(String::new, |(line, _)| line.trim().to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn a_function_of_the_file_as_a_value_is_a_fn_ref() {
+    let module = translated("fn double(x)\n    return x * 2\nlet f = double\n");
+    assert_eq!(
+        body(&module),
+        vec!["%f1 = fn.ref @double -> function"],
+        "{module:?}"
+    );
+    // The value crosses as a box: the parameter of the function it is given
+    // to is of type `function` when the body calls it.
+    let module = translated(
+        "fn double(x)\n    return x * 2\nfn apply(g, x)\n    return g(x)\n? apply(double, 3)\n",
+    );
+    let apply = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "apply")
+        .expect("apply is a function of the module");
+    assert_eq!(apply.params[0].ty, Type::Function);
+    assert_eq!(apply.params[1].ty, Type::Int);
+    assert_eq!(apply.result, Type::Dynamic);
+    let ops = body(&module);
+    assert_eq!(ops[0], "%f1 = fn.ref @double -> function");
+    assert_eq!(ops[2], "%t3 = call @apply(%f1, %k2) -> dynamic");
+    let apply_text = print_function(apply);
+    assert!(
+        apply_text.contains(" = dyn.call %g.p, [%t1] -> dynamic"),
+        "{apply_text}"
+    );
+}
+
+#[test]
+fn a_call_through_a_local_holding_a_function_is_a_dyn_call() {
+    let module = translated("fn double(x)\n    return x * 2\nlet f = double\n? f(2)\n");
+    let ops = body(&module);
+    assert_eq!(
+        ops,
+        vec![
+            "%f1 = fn.ref @double -> function",
+            "%k2 = const.int 2",
+            "%t3 = box %k2 -> dynamic",
+            "%t4 = dyn.call %f1, [%t3] -> dynamic",
+            "print %t4",
+        ]
+    );
+}
+
+#[test]
+fn a_lambda_without_captures_is_lifted_into_a_function_of_the_module() {
+    let module = translated("let f = x => x * 2\n? f(21)\n");
+    let names: Vec<&str> = module
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["module", "<lambda 1:9>"], "{names:?}");
+    let lambda = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<lambda 1:9>")
+        .expect("the lifted lambda");
+    assert_eq!(lambda.params[0].name.as_str(), "x.p");
+    assert_eq!(lambda.params[0].ty, Type::Int);
+    assert_eq!(lambda.result, Type::Int);
+    let ops = body(&module);
+    assert_eq!(ops[0], "%f1 = fn.ref @<lambda 1:9> -> function");
+    assert!(
+        matches!(ops[3].as_str(), "%t4 = dyn.call %f1, [%t3] -> dynamic"),
+        "{ops:?}"
+    );
+    // The body of the lambda: `x * 2` returned.
+    let text = print_function(lambda);
+    assert!(text.contains(" = imul %x.p, %k"), "{text}");
+}
+
+#[test]
+fn a_lambda_called_where_it_is_written_is_a_call_through_its_value() {
+    let module = translated("? (() => 42)()\n");
+    let ops = body(&module);
+    assert_eq!(
+        ops,
+        vec![
+            "%f1 = fn.ref @<lambda 1:4> -> function",
+            "%t2 = dyn.call %f1, [] -> dynamic",
+            "print %t2",
+        ]
+    );
+}
+
+#[test]
+fn a_lambda_with_two_parameters_receives_two_boxes() {
+    let module = translated("let add = (a, b) => a + b\n? add(1, 2)\n");
+    let ops = body(&module);
+    assert!(
+        ops.iter()
+            .any(|line| line == "%t6 = dyn.call %f1, [%t3, %t5] -> dynamic"),
+        "{ops:?}"
+    );
+    assert!(text("let add = (a, b) => a + b\n? add(1, 2)\n").contains(" = iadd %a.p, %b.p"));
+}
+
+#[test]
+fn map_and_filter_with_a_named_function_or_a_lambda_are_the_two_forms() {
+    let module = translated(
+        "fn double(x)\n    return x * 2\nnums = [1, 2, 3]\n? nums.map(double)\n? nums.filter(x => x % 2 == 1)\n",
+    );
+    let ops = body(&module);
+    assert!(ops[6].contains(" = list.new ["), "{ops:?}");
+    assert_eq!(
+        ops[7..],
+        [
+            "%f8 = fn.ref @double -> function",
+            "%t9 = list.map %t7, %f8 -> dynamic",
+            "print %t9",
+            "%f10 = fn.ref @<lambda 5:15> -> function",
+            "%t11 = list.filter %t7, %f10 -> dynamic",
+            "print %t11",
+        ]
+    );
+    let names: Vec<&str> = module
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["double", "module", "<lambda 5:15>"]);
+    // The result of each form is a list the translation knows: it maps again.
+    let text = text("nums = [1]\n? nums.map(x => x).map(x => x)\n");
+    assert_eq!(text.matches(" = list.map ").count(), 2, "{text}");
+}
+
+#[test]
+fn a_lambda_that_captures_is_refused_by_name() {
+    let diagnostic = refused("fn make_adder(n)\n    return x => x + n\nlet add3 = make_adder(3)\n");
+    assert!(
+        diagnostic.message.contains(
+            "a lambda that captures `n`, a parameter or a local of its enclosing function: a \
+             capturing lambda is outside this slice (the capture is the next slice)"
+        ),
+        "{diagnostic:?}"
+    );
+    assert_eq!((diagnostic.line, diagnostic.column), (2, 12));
+    // A local of the module body is captured too.
+    let diagnostic = refused("n = 3\nlet f = x => x + n\n");
+    assert!(
+        diagnostic.message.contains("a lambda that captures `n`"),
+        "{diagnostic:?}"
+    );
+}
+
+#[test]
+fn a_lambda_with_a_default_value_or_an_annotation_is_refused_by_name() {
+    let diagnostic = refused("let f = (a, b = 10) => a + b\n");
+    assert!(
+        diagnostic
+            .message
+            .contains("a lambda whose parameter `b` has a default value"),
+        "{diagnostic:?}"
+    );
+    let diagnostic = refused("let f = (a: list) => a\n");
+    assert!(
+        diagnostic
+            .message
+            .contains("a lambda whose parameter `a` is annotated with a type other than `int`"),
+        "{diagnostic:?}"
+    );
+}
+
+#[test]
+fn a_callback_that_is_not_a_function_is_refused_by_name() {
+    let diagnostic = refused("nums = [1]\n? nums.map(5)\n");
+    assert!(
+        diagnostic.message.contains(
+            "a call of `map` with a callback that is not a function: a value of type an `int`"
+        ),
+        "{diagnostic:?}"
+    );
+    let diagnostic = refused("n = 1\n? n.map(x => x)\n");
+    assert!(
+        diagnostic
+            .message
+            .contains("a call of `map` on a value the translation does not know to be a list"),
+        "{diagnostic:?}"
+    );
+}
+
+#[test]
+fn the_forms_are_refused_inside_a_mem_explicit_function() {
+    let diagnostic = refused("fn f(x) mem explicit\n    let g = f\n    return x\n");
+    assert!(
+        diagnostic
+            .message
+            .contains("the function `f` as a value inside a `mem explicit` function"),
+        "{diagnostic:?}"
+    );
+    let diagnostic = refused("fn f(x) mem explicit\n    let g = x => x\n    return x\n");
+    assert!(
+        diagnostic
+            .message
+            .contains("a lambda inside a `mem explicit` function"),
+        "{diagnostic:?}"
+    );
+    // A parameter an explicit function calls is no function value: the call
+    // of the local stays refused as before.
+    let diagnostic = refused("fn f(g, x) mem explicit\n    return g(x)\n");
+    assert!(
+        diagnostic
+            .message
+            .contains("a call of `g`, which is a local of the function"),
+        "{diagnostic:?}"
+    );
+}
+
+/// The corpus case `syntax_first_class_functions`: every line translates.
+#[test]
+fn the_first_class_functions_case_translates() {
+    let text = text(
+        "fn double(x)\n    return x * 2\nfn apply(f, x)\n    return f(x)\nlet f = double\n? f(2)\n? apply(double, 3)\n? apply(x => x + 1, 1)\n",
+    );
+    assert_eq!(text.matches(" = fn.ref ").count(), 3, "{text}");
+    assert_eq!(text.matches(" = dyn.call ").count(), 2, "{text}");
+    assert!(text.contains("fn @<lambda 8:9>("), "{text}");
+}
+
+/// The lambda reads a function of the file: no capture.
+#[test]
+fn a_lambda_may_call_a_function_of_the_file() {
+    let module = translated("fn double(x)\n    return x * 2\n? [1, 2].map(x => double(x) + 1)\n");
+    assert!(
+        module
+            .functions
+            .iter()
+            .any(|function| function.name.as_str() == "<lambda 3:14>")
+    );
+}

@@ -48,8 +48,8 @@ use super::globals::{self, GlobalHandle};
 use super::object::{self, DICT_SLOT_OFFSET, HEADER_BYTES, LIST_SLOT_OFFSET};
 use super::state;
 use super::{
-    COLLECTION_LIMIT, Element, MAX_COMPARISON_DEPTH, MAX_DICT_CAPACITY, ManagedDict, ManagedList,
-    ManagedString, NO_HANDLE, STRING_CHAR_LIMIT,
+    COLLECTION_LIMIT, Element, FIRST_LIST_CAPACITY, MAX_COMPARISON_DEPTH, MAX_DICT_CAPACITY,
+    ManagedDict, ManagedList, ManagedString, NO_HANDLE, STRING_CHAR_LIMIT,
 };
 use crate::explicit::rooted::{ManagedRef, RootHandle, Rooted};
 use crate::explicit::status::Status;
@@ -721,6 +721,126 @@ pub fn list_append(
         count + 1,
     );
     Ok(replaced)
+}
+
+/// Whether the box `value` is truthy, by the table of R15 (BOOL-1): a `bool`
+/// by its value, an `int` and a `float` when not zero (so a NaN is truthy), a
+/// string when not empty, the null value never, a function always, and a
+/// list or a dict when not empty, their count read through the handle of the
+/// box. A box of a kind the table does not name is an internal error.
+/// Allocates nothing, never collects (M3).
+fn truthy(ctx: &mut AzroThread, value: &AzroValue) -> Result<bool, HeapError> {
+    match value.kind() {
+        kind::BOOL | kind::INT => Ok(value.payload != 0),
+        kind::FLOAT => Ok(f64::from_bits(value.payload) != 0.0),
+        kind::STR_STATIC | kind::STR => Ok((value.meta >> 8) != 0),
+        kind::NONE => Ok(false),
+        kind::FUNCTION | kind::NATIVE_FUNCTION => Ok(true),
+        kind::LIST => {
+            let list = Rooted::<ManagedList>::from_handle(RootHandle::from_bits(value.payload));
+            list_len(ctx, &list).map(|len| len != 0)
+        }
+        kind::DICT => {
+            let dict = Rooted::<ManagedDict>::from_handle(RootHandle::from_bits(value.payload));
+            dict_len(ctx, &dict).map(|len| len != 0)
+        }
+        other => Err(HeapError::Runtime(format!(
+            "a box of kind {other} has no truthiness"
+        ))),
+    }
+}
+
+/// Calls `call` once per element of the list `list`, from left to right, and
+/// builds the new list of R38 (AZ-0066, slice 1): the result of each call
+/// when `filter` is false, or the element itself when `filter` is true and
+/// the result of its call is truthy ([`truthy`]). The count is read once
+/// before the first call and each element is read by its index right before
+/// its call (M2), as a box rooted for the call when it carries a reference
+/// ([`box_of_element`]): the call may run a collection. The root of the
+/// element ends after the call; the handle of a result that carries one is
+/// released once the new list stores the result, which the list then keeps
+/// alive by its reference. An error of a call ends the entry: the new list
+/// is uprooted (A4) and the code of the error is returned, the effects of
+/// the calls that ran being kept. A list that shrank under a call is visited
+/// up to its remaining elements. The new list is returned rooted: its handle
+/// belongs to the frame that called the service, which releases it through
+/// R19 on every exit (the rule of the handle). Allocates on the managed heap
+/// and may collect (M3): the creation of the new list and the growths of its
+/// storage.
+pub fn list_map(
+    ctx: &mut AzroThread,
+    list: &Rooted<ManagedList>,
+    filter: bool,
+    mut call: impl FnMut(&mut AzroThread, &AzroValue, &mut AzroValue) -> Result<(), i32>,
+) -> Result<Rooted<ManagedList>, i32> {
+    let len = list_len(ctx, list).map_err(|error| error.code())?;
+    let capacity = if filter {
+        FIRST_LIST_CAPACITY
+    } else {
+        len.max(FIRST_LIST_CAPACITY)
+    };
+    let built = new_list(ctx, capacity).map_err(|error| error.code())?;
+    for index in 0..len {
+        let element = match list_get(ctx, list, index) {
+            Ok(element) => element,
+            Err(HeapError::Index { .. }) => break,
+            Err(error) => {
+                let _ = built.remove(ctx);
+                return Err(error.code());
+            }
+        };
+        let rooted = element.reference.bits() != 0;
+        let element_box = match box_of_element(ctx, element) {
+            Ok(element_box) => element_box,
+            Err(error) => {
+                let _ = built.remove(ctx);
+                return Err(error.code());
+            }
+        };
+        let mut result = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        let called = call(ctx, &element_box, &mut result);
+        if rooted {
+            // The root of the element ends here: nothing of the element is
+            // read after its call.
+            let _ = release(ctx, element_box.payload);
+        }
+        if let Err(code) = called {
+            // A4: the list that was not built roots nothing.
+            let _ = built.remove(ctx);
+            return Err(code);
+        }
+        let stored = if filter {
+            match truthy(ctx, &result) {
+                Ok(true) => Some(element_box),
+                Ok(false) => None,
+                Err(error) => {
+                    let _ = built.remove(ctx);
+                    return Err(error.code());
+                }
+            }
+        } else {
+            Some(result)
+        };
+        let Some(stored) = stored else {
+            continue;
+        };
+        let carries_handle = matches!(stored.kind(), kind::STR | kind::LIST | kind::DICT);
+        let appended =
+            element_of_box(ctx, &stored).and_then(|element| list_append(ctx, &built, element));
+        if carries_handle {
+            // The new list holds the object by its reference from the store
+            // on: the handle of the box names a root nothing needs again.
+            let _ = release(ctx, stored.payload);
+        }
+        if let Err(error) = appended {
+            let _ = built.remove(ctx);
+            return Err(error.code());
+        }
+    }
+    Ok(built)
 }
 
 /// The list the handle `handle` names, the `payload` of a box of kind

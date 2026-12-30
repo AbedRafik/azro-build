@@ -1,0 +1,10 @@
+# Freezes the map of a list through the native entry (AZ-0066): the callback is
+# called once per element from left to right, a named function or a lambda, and
+# an empty list that never calls its callback.
+fn loud(n)
+    ? n
+    n * 2
+nums = [1, 2, 3]
+? nums.map(x => x * 2)
+? nums.map(loud)
+? [].map(x => 1 // 0)

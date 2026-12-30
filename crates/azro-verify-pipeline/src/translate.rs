@@ -246,8 +246,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use azro_ast::{
-    AssignTarget, BinOp, ContractKind, Expr, ExprKind, FnDef, Span, Stmt, StmtKind, TypeExpr,
-    UnaryOp,
+    AssignTarget, BinOp, ContractKind, Expr, ExprKind, FnDef, Param as AstParam, Span, Spanned,
+    Stmt, StmtKind, TypeExpr, UnaryOp,
 };
 use azro_ir::{
     BLOCK_ALIGN, BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, OperatorCode,
@@ -345,6 +345,9 @@ fn raises(op: &Op) -> bool {
         | Op::DictGet { .. }
         | Op::DictSet { .. }
         | Op::DictHas { .. } => true,
+        // R13 and R38 return a status (AZ-0066, slice 1): a call through a
+        // value and the callback forms take the error edge on a failure.
+        Op::DynCall { .. } | Op::ListMap { .. } | Op::ListFilter { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -479,6 +482,10 @@ pub struct Translated {
     /// correspondence the lowering reads (AZ-0145, slice 1); `None` for every
     /// other function and for the verification.
     pub explicit: Option<crate::ExplicitFunction>,
+    /// The functions lifted from the lambdas without captures of the body,
+    /// in source order (AZ-0066, slice 1): a lambda is a function of the
+    /// module, named by its position, that the body names through `fn.ref`.
+    pub lambdas: Vec<Function>,
 }
 
 /// Whether a written type is a type of the explicit domain, `own<T, A>` or
@@ -562,6 +569,15 @@ fn managed_path_refusal(form: &str, what: &str) -> String {
 /// explicit` function: the function holds owners and references alone
 /// (AZ-0145; VERIFY-49, F3).
 pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
+    // A parameter the body calls is a function (AZ-0066, slice 1): the
+    // arguments decide nothing about its type, and a call of it is a call
+    // through a value, which the runtime checks. An explicit function holds
+    // no function value, so its parameters stay as they were.
+    let called = if def.mem_explicit.is_none() {
+        uses_of(&def.body).1
+    } else {
+        BTreeSet::new()
+    };
     let returns = match &def.return_ty {
         None => true,
         Some(TypeExpr::Name(name)) => name == "int" || name == "list" || name == "dict",
@@ -654,6 +670,8 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                     Type::Dynamic
                 } else if string {
                     Type::Str
+                } else if called.contains(&param.name) {
+                    Type::Function
                 } else {
                     Type::Int
                 },
@@ -930,6 +948,7 @@ fn translate_in(
     statements.append(&mut builder.headers);
     statements.sort_by_key(|statement| (statement.start, std::cmp::Reverse(statement.end)));
     let owners = std::mem::take(&mut builder.owners);
+    let lambdas = std::mem::take(&mut builder.lambdas);
     let mut function = builder.finish(def, params);
     function.result = function_result(def, &returned, returned_none, falls_off);
     if function.result != Type::None {
@@ -974,6 +993,7 @@ fn translate_in(
         locals,
         result_open: returned.is_empty() && returned_unknown && !returned_none,
         explicit: published,
+        lambdas,
     })
 }
 
@@ -1655,6 +1675,244 @@ fn bitwise_op(op: BinOp) -> Option<BinaryOp> {
 /// literal or an integer operation (the unary `-` of the fragment), `bool`
 /// for a comparison, `str` for a `const.str`, `none` for a `const.none` and
 /// `dynamic` for the result of a call, which the frontend does not know.
+/// The names the statements `list` read and the names they call, at any
+/// depth (AZ-0066, slice 1): every name of an expression, and every name
+/// that is the callee of a call. A lambda's body counts too: a name of the
+/// enclosing function that a lambda reads is a capture, which the lambda
+/// refuses by name.
+fn uses_of(list: &[Stmt]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut uses = (BTreeSet::new(), BTreeSet::new());
+    for stmt in list {
+        uses_of_statement(stmt, &mut uses);
+    }
+    uses
+}
+
+/// The names the expression `expr` reads and calls.
+fn uses_of_expression(expr: &Expr) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut uses = (BTreeSet::new(), BTreeSet::new());
+    uses_of_expression_in(expr, &mut uses);
+    uses
+}
+
+type Uses = (BTreeSet<String>, BTreeSet<String>);
+
+fn uses_of_statements(list: &[Stmt], uses: &mut Uses) {
+    for stmt in list {
+        uses_of_statement(stmt, uses);
+    }
+}
+
+fn uses_of_statement(stmt: &Stmt, uses: &mut Uses) {
+    match &stmt.node {
+        StmtKind::Let { value, .. } | StmtKind::LetDestruct { value, .. } => {
+            uses_of_expression_in(value, uses);
+        }
+        StmtKind::Assign { target, value } => {
+            match target {
+                AssignTarget::Name(_) => {}
+                AssignTarget::Index { object, index } => {
+                    uses_of_expression_in(object, uses);
+                    uses_of_expression_in(index, uses);
+                }
+                AssignTarget::Attr { object, .. } => uses_of_expression_in(object, uses),
+            }
+            uses_of_expression_in(value, uses);
+        }
+        StmtKind::AugAssign { value, .. } => uses_of_expression_in(value, uses),
+        StmtKind::Return(value) => {
+            if let Some(expr) = value {
+                uses_of_expression_in(expr, uses);
+            }
+        }
+        StmtKind::Expr(expr) => uses_of_expression_in(expr, uses),
+        StmtKind::FnDef(def) => uses_of_statements(&def.body, uses),
+        StmtKind::ClassDef(def) => uses_of_statements(&def.body, uses),
+        StmtKind::If {
+            condition,
+            then_body,
+            elif_clauses,
+            else_body,
+        } => {
+            uses_of_expression_in(condition, uses);
+            uses_of_statements(then_body, uses);
+            for (clause, body) in elif_clauses {
+                uses_of_expression_in(clause, uses);
+                uses_of_statements(body, uses);
+            }
+            if let Some(body) = else_body {
+                uses_of_statements(body, uses);
+            }
+        }
+        StmtKind::Unless {
+            condition,
+            body,
+            else_body,
+        } => {
+            uses_of_expression_in(condition, uses);
+            uses_of_statements(body, uses);
+            if let Some(body) = else_body {
+                uses_of_statements(body, uses);
+            }
+        }
+        StmtKind::While { condition, body } | StmtKind::Until { condition, body } => {
+            uses_of_expression_in(condition, uses);
+            uses_of_statements(body, uses);
+        }
+        StmtKind::For { iter, body, .. } => {
+            uses_of_expression_in(iter, uses);
+            uses_of_statements(body, uses);
+        }
+        StmtKind::Repeat { count, body } => {
+            uses_of_expression_in(count, uses);
+            uses_of_statements(body, uses);
+        }
+        StmtKind::Match {
+            expr,
+            arms,
+            else_body,
+        } => {
+            uses_of_expression_in(expr, uses);
+            for arm in arms {
+                uses_of_expression_in(&arm.pattern, uses);
+                uses_of_statements(&arm.body, uses);
+            }
+            if let Some(body) = else_body {
+                uses_of_statements(body, uses);
+            }
+        }
+        StmtKind::Try {
+            body,
+            catch_clause,
+            finally_body,
+        } => {
+            uses_of_statements(body, uses);
+            if let Some(catch) = catch_clause {
+                uses_of_statements(&catch.body, uses);
+            }
+            if let Some(body) = finally_body {
+                uses_of_statements(body, uses);
+            }
+        }
+        StmtKind::Raise(expr) => uses_of_expression_in(expr, uses),
+        StmtKind::OwnAlloc { value, .. } => uses_of_expression_in(value, uses),
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Pass
+        | StmtKind::Import { .. }
+        | StmtKind::FromImport { .. }
+        | StmtKind::Export { .. }
+        | StmtKind::OwnDecl { .. } => {}
+    }
+}
+
+fn uses_of_optional(expr: &Option<Box<Expr>>, uses: &mut Uses) {
+    if let Some(expr) = expr {
+        uses_of_expression_in(expr, uses);
+    }
+}
+
+fn uses_of_expression_in(expr: &Expr, uses: &mut Uses) {
+    match &expr.node {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::None => {}
+        ExprKind::Name(name) => {
+            uses.0.insert(name.clone());
+        }
+        ExprKind::BinOp { left, right, .. } => {
+            uses_of_expression_in(left, uses);
+            uses_of_expression_in(right, uses);
+        }
+        ExprKind::Range { start, end } => {
+            uses_of_expression_in(start, uses);
+            uses_of_expression_in(end, uses);
+        }
+        ExprKind::UnaryOp { operand, .. }
+        | ExprKind::Await(operand)
+        | ExprKind::Deref(operand)
+        | ExprKind::Borrow { place: operand }
+        | ExprKind::Alloc { value: operand, .. } => uses_of_expression_in(operand, uses),
+        ExprKind::Call {
+            callee,
+            args,
+            kwargs,
+        } => {
+            if let ExprKind::Name(name) = &callee.node {
+                uses.1.insert(name.clone());
+            }
+            uses_of_expression_in(callee, uses);
+            for arg in args {
+                uses_of_expression_in(arg, uses);
+            }
+            for (_, value) in kwargs {
+                uses_of_expression_in(value, uses);
+            }
+        }
+        ExprKind::Attr { object, .. } => uses_of_expression_in(object, uses),
+        ExprKind::Index { object, index } => {
+            uses_of_expression_in(object, uses);
+            uses_of_expression_in(index, uses);
+        }
+        ExprKind::Slice {
+            object,
+            start,
+            end,
+            step,
+        } => {
+            uses_of_expression_in(object, uses);
+            uses_of_optional(start, uses);
+            uses_of_optional(end, uses);
+            uses_of_optional(step, uses);
+        }
+        ExprKind::List(items) | ExprKind::Tuple(items) => {
+            for item in items {
+                uses_of_expression_in(item, uses);
+            }
+        }
+        ExprKind::Dict(entries) => {
+            for (key, value) in entries {
+                uses_of_expression_in(key, uses);
+                uses_of_expression_in(value, uses);
+            }
+        }
+        ExprKind::Lambda { body, .. } => uses_of_expression_in(body, uses),
+        ExprKind::IfExpr {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            uses_of_expression_in(condition, uses);
+            uses_of_expression_in(then_expr, uses);
+            uses_of_expression_in(else_expr, uses);
+        }
+        ExprKind::InterpStr(parts) => {
+            for part in parts {
+                if let azro_ast::InterpPart::Var(name) = part {
+                    uses.0.insert(name.clone());
+                }
+            }
+        }
+        ExprKind::Pipeline {
+            input,
+            callee,
+            extra_args,
+        } => {
+            uses_of_expression_in(input, uses);
+            uses_of_expression_in(callee, uses);
+            for arg in extra_args {
+                uses_of_expression_in(arg, uses);
+            }
+        }
+        ExprKind::NullCoalesce { left, right } => {
+            uses_of_expression_in(left, uses);
+            uses_of_expression_in(right, uses);
+        }
+    }
+}
+
 fn value_type(op: &Op) -> Type {
     match op {
         Op::ConstInt(_) => Type::Int,
@@ -1700,6 +1958,7 @@ fn value_type(op: &Op) -> Type {
             _ => Type::Int,
         },
         Op::Call { .. } => Type::Dynamic,
+        Op::FnRef { .. } => Type::Function,
         _ => Type::Dynamic,
     }
 }
@@ -1814,6 +2073,8 @@ struct Builder<'a> {
     scalar_return: Option<(Span, Type)>,
     /// Whether a `return` of a function whose result is `list` gave a list.
     list_returned: bool,
+    /// The functions lifted from the lambdas of the body (AZ-0066, slice 1).
+    lambdas: Vec<Function>,
 }
 
 impl<'a> Builder<'a> {
@@ -1898,6 +2159,7 @@ impl<'a> Builder<'a> {
             },
             scalar_return: None,
             list_returned: false,
+            lambdas: Vec::new(),
         }
     }
 
@@ -2743,11 +3005,32 @@ impl<'a> Builder<'a> {
     }
 
     fn name(&mut self, name: &str, span: Span, script: &mut Script) -> Result<ValueId, Outside> {
-        let value = self
-            .env
-            .get(name)
-            .cloned()
-            .ok_or_else(|| Outside::new(&self.unbound(name), span))?;
+        let Some(value) = self.env.get(name).cloned() else {
+            // A function of the file used as a value (AZ-0066, slice 1): the box
+            // of its descriptor, through `fn.ref`. The verification keeps to its
+            // fragment, and an explicit function holds no function value: a call
+            // of one may put a managed object on the call path.
+            if self.executable() && self.is_function_of_file(name) {
+                if self.explicit {
+                    return Err(Outside::new(
+                        &format!(
+                            "the function `{name}` as a value inside a `mem explicit` function: a call of \
+                             the value may put a managed object on the call path ({MEM_MANAGED})"
+                        ),
+                        span,
+                    ));
+                }
+                return Ok(self.compute_typed(
+                    "f",
+                    Op::FnRef {
+                        callee: FnName::new(name.to_owned()),
+                    },
+                    Type::Function,
+                    span,
+                ));
+            }
+            return Err(Outside::new(&self.unbound(name), span));
+        };
         script.read(name, self.lines.position(span.start));
         Ok(value)
     }
@@ -4725,11 +5008,27 @@ impl<'a> Builder<'a> {
             return Err(Outside::new(&describe_expr(expr), expr.span));
         };
         // `xs.append(v)` (AZ-0099, slice 4b): the append service R27 on a
-        // list the translation knows; any other call whose callee is not a
-        // name stays outside the subset.
+        // list the translation knows; `xs.map(f)` and `xs.filter(f)` (AZ-0066,
+        // slice 1): the service R38 on a list the translation knows, once per
+        // element; any other call whose callee is not a name stays outside the
+        // subset.
         if let ExprKind::Attr { object, field } = &callee.node {
             if self.executable() && field == "append" && kwargs.is_empty() && args.len() == 1 {
                 return self.list_append(object, &args[0], expr.span, script);
+            }
+            if self.executable()
+                && matches!(field.as_str(), "map" | "filter")
+                && kwargs.is_empty()
+                && args.len() == 1
+            {
+                return self.list_transform(
+                    object,
+                    &args[0],
+                    field == "filter",
+                    field.as_str(),
+                    expr.span,
+                    script,
+                );
             }
             // `math.sqrt(x)`, `m.pi()` (AZ-0121): the attribute of a name an
             // import bound to a module, unless a parameter or a local of the
@@ -4742,13 +5041,29 @@ impl<'a> Builder<'a> {
             }
             return Err(Outside::new("a call whose callee is not a name", expr.span));
         }
+        // A call of a value that is not a name: a lambda called where it is
+        // written (`(() => 42)()`) is a call through its function value
+        // (AZ-0066, slice 1); any other callee stays outside the subset.
+        if let ExprKind::Lambda { params, body } = &callee.node {
+            if !self.executable() {
+                return Err(Outside::new("a lambda", expr.span));
+            }
+            let function = self.lambda(params, body, callee.span, script)?;
+            return self.call_of_value(&function, "the lambda", args, expr.span, script);
+        }
         let ExprKind::Name(name) = &callee.node else {
             return Err(Outside::new("a call whose callee is not a name", expr.span));
         };
         if !kwargs.is_empty() {
             return Err(Outside::new("a call with keyword arguments", expr.span));
         }
-        if self.env.contains_key(name) {
+        if let Some(function) = self.env.get(name).cloned() {
+            // A call through a function value (AZ-0066, slice 1): `dyn.call`,
+            // which the runtime checks; a local that holds no function stays
+            // outside the subset, as before.
+            if self.executable() && self.type_of(&function) == Type::Function {
+                return self.call_of_value(&function, name, args, expr.span, script);
+            }
             return Err(Outside::new(
                 &format!("a call of `{name}`, which is a local of the function"),
                 expr.span,
@@ -4939,6 +5254,222 @@ impl<'a> Builder<'a> {
         if dict && self.type_of(&value) == Type::Dynamic {
             self.dicts.insert(value.clone());
         }
+        Ok(value)
+    }
+
+    /// A call through the function value `callee`, the local `name` of the
+    /// function (AZ-0066, slice 1): `dyn.call` with the callee box and the
+    /// argument boxes, whose result is `dynamic`, since the callee is not
+    /// known here; R13 checks the arguments and runs the function (T22). The
+    /// value of a call is never an owner or a reference (V12). Inside a `mem
+    /// explicit` function the call is refused by name: the callee is not
+    /// known and may put a managed object on the call path.
+    fn call_of_value(
+        &mut self,
+        callee: &ValueId,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &format!(
+                    "a call of {name} through a function value inside a `mem explicit` function: the \
+                     callee is not known and may put a managed object on the call path ({MEM_MANAGED})"
+                ),
+                span,
+            ));
+        }
+        let mut values = Vec::new();
+        for arg in args {
+            let value = self.expr(arg, script)?;
+            let ty = self.type_of(&value);
+            if ty.is_explicit() {
+                return Err(Outside::new(
+                    &format!(
+                        "{}, as an argument of a call through a function value: a value of the \
+                         explicit memory domain does not cross a function boundary",
+                        describe_type(&ty)
+                    ),
+                    arg.span,
+                ));
+            }
+            values.push(self.boxed(&value, arg.span));
+        }
+        Ok(self.compute_typed(
+            "t",
+            Op::DynCall {
+                callee: callee.clone(),
+                args: values,
+                kwargs: Vec::new(),
+            },
+            Type::Dynamic,
+            span,
+        ))
+    }
+
+    /// A lambda without captures (AZ-0066, slice 1), lifted into a function
+    /// of the module named by the position of its arrow: its parameters are
+    /// those of the lambda, without annotation or default, and its body is
+    /// the return of the expression. The value of the lambda is `fn.ref` of
+    /// that function. A lambda that reads a parameter or a local of the
+    /// enclosing function captures it: refused by name, since a function of
+    /// the module receives `ctx` and its parameters only (T23; RUNTIME_ABI
+    /// 4.4: `env` is zero). A parameter with a default value, or annotated
+    /// with a type other than `int`, is refused by name too.
+    fn lambda(
+        &mut self,
+        params: &[AstParam],
+        body: &Expr,
+        span: Span,
+        _script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &format!(
+                    "a lambda inside a `mem explicit` function, which holds owners and references \
+                     alone: the value of the lambda is a function whose call may put a managed \
+                     object on the call path ({MEM_MANAGED})"
+                ),
+                span,
+            ));
+        }
+        for param in params {
+            if param.default.is_some() {
+                return Err(Outside::new(
+                    &format!(
+                        "a lambda whose parameter `{}` has a default value: a parameter with a default \
+                         value is outside this slice",
+                        param.name
+                    ),
+                    span,
+                ));
+            }
+            if let Some(ty) = &param.ty
+                && !matches!(ty, TypeExpr::Name(name) if name == "int")
+            {
+                return Err(Outside::new(
+                    &format!(
+                        "a lambda whose parameter `{}` is annotated with a type other than `int`",
+                        param.name
+                    ),
+                    span,
+                ));
+            }
+        }
+        // The capture: a name the body reads that is not a parameter of the
+        // lambda and is a parameter or a local of the enclosing function.
+        let own: BTreeSet<&str> = params.iter().map(|param| param.name.as_str()).collect();
+        let (read, _) = uses_of_expression(body);
+        if let Some(captured) = read
+            .iter()
+            .find(|name| !own.contains(name.as_str()) && self.env.contains_key(name.as_str()))
+        {
+            return Err(Outside::new(
+                &format!(
+                    "a lambda that captures `{captured}`, a parameter or a local of its enclosing \
+                     function: a capturing lambda is outside this slice (the capture is the next \
+                     slice)",
+                ),
+                span,
+            ));
+        }
+        let at = self.lines.loc(span.start);
+        let name = format!("<lambda {}:{}>", at.line, at.column);
+        let def = FnDef {
+            name: name.clone(),
+            params: params.to_vec(),
+            return_ty: None,
+            body: vec![Spanned::new(StmtKind::Return(Some(body.clone())), span)],
+            mem_explicit: None,
+            is_async: false,
+            contracts: Vec::new(),
+        };
+        let ir_params: Vec<Param> = params
+            .iter()
+            .map(|param| Param {
+                name: ValueId::new(format!("{}.p", param.name)),
+                ty: Type::Int,
+            })
+            .collect();
+        let callees = self.callees.clone();
+        let dict_callees = self.dict_callees.clone();
+        let translated = translate_in(
+            &def,
+            span,
+            ir_params,
+            &callees,
+            self.results,
+            self.provisional,
+            self.lines,
+            false,
+            &dict_callees,
+            // A lifted lambda declares no parameter of a dict domain and
+            // reads the imports of its file (AZ-0121).
+            &HashMap::new(),
+            self.imports,
+        )
+        .map_err(|refusal| match refusal {
+            Refusal::Outside(outside) => outside,
+            Refusal::Ownership(_) => unreachable!("a lambda is never under the modifier"),
+        })?;
+        self.lambdas.extend(translated.lambdas);
+        self.lambdas.push(translated.function);
+        Ok(self.compute_typed(
+            "f",
+            Op::FnRef {
+                callee: FnName::new(name),
+            },
+            Type::Function,
+            span,
+        ))
+    }
+
+    /// `xs.map(f)` and `xs.filter(f)` (AZ-0066, slice 1): `list.map` or
+    /// `list.filter` on a list the translation knows, with a callback that
+    /// is a function value or a box (the runtime refuses a box that is no
+    /// function by the error 11); the result is a new list the translation
+    /// knows, built by R38 once per element from left to right. A scalar
+    /// callback is refused by name: it is never a function.
+    fn list_transform(
+        &mut self,
+        object: &Expr,
+        callback: &Expr,
+        filter: bool,
+        form: &str,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.list_domain(&format!("`{form}` of a list"), span)?;
+        let list = self.expr(object, script)?;
+        if !self.is_list(&list) {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{form}` on a value the translation does not know to be a list"
+                ),
+                object.span,
+            ));
+        }
+        let callback_span = callback.span;
+        let callback = self.expr(callback, script)?;
+        let ty = self.type_of(&callback);
+        if !matches!(ty, Type::Function | Type::Dynamic | Type::Union(_)) {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{form}` with a callback that is not a function: a value of type {}",
+                    describe_type(&ty)
+                ),
+                callback_span,
+            ));
+        }
+        let op = if filter {
+            Op::ListFilter { list, callback }
+        } else {
+            Op::ListMap { list, callback }
+        };
+        let value = self.compute_typed("t", op, Type::Dynamic, span);
+        self.lists.insert(value.clone());
         Ok(value)
     }
 
@@ -5224,6 +5755,11 @@ impl<'a> Builder<'a> {
                 Ok(value)
             }
             ExprKind::Call { .. } => self.call(expr, script),
+            // A lambda without captures (AZ-0066, slice 1): a function of the
+            // module, named through `fn.ref`.
+            ExprKind::Lambda { params, body } if self.executable() => {
+                self.lambda(params, body, span, script)
+            }
             // A list literal (AZ-0099, slice 4b): the boxes of its elements,
             // then `list.new`, which builds the list on the managed heap.
             ExprKind::List(items) if self.executable() => self.list_literal(items, span, script),

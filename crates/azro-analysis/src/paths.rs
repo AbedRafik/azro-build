@@ -709,6 +709,10 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::DictLen { .. } => Some(Sym::Tainted("dict.len".to_owned())),
         Op::DictHas { .. } => Some(Sym::Tainted("dict.has".to_owned())),
         Op::DictSet { .. } => None,
+        // The forms of a function value (AZ-0066) decide nothing: a function value and
+        // the new list of a callback are tainted, as a value read from a collection is.
+        Op::FnRef { .. } => Some(Sym::Tainted("fn.ref".to_owned())),
+        Op::ListMap { .. } | Op::ListFilter { .. } => Some(Sym::Tainted("list.*".to_owned())),
     };
     put(path, instr, value);
 }

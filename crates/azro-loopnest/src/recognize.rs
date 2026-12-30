@@ -723,7 +723,12 @@ impl<'a> Recognizer<'a> {
             | Op::DictLen { .. }
             | Op::DictGet { .. }
             | Op::DictSet { .. }
-            | Op::DictHas { .. } => Err(at!(Unsupported)),
+            | Op::DictHas { .. }
+            // The forms of a function value (AZ-0066): refused as Unsupported, as a function
+            // that holds a form the loop nest does not model is.
+            | Op::ListMap { .. }
+            | Op::ListFilter { .. }
+            | Op::FnRef { .. } => Err(at!(Unsupported)),
         }
     }
 

@@ -20,12 +20,15 @@ use std::collections::{BTreeSet, HashMap};
 use crate::{Function, Instruction, Op, Type};
 
 /// Whether `instruction` is a managed instruction: `dyn.binop` (the
-/// concatenation R18), the list forms (R23 to R27) and the dict forms (R28
-/// to R32), whose lowering puts a service of the managed heap on the call
-/// path, and a `call` whose result is a box (VERIFY-49, F3): the callee
-/// creates the managed object on the call path of its caller. The other
-/// forms do no work of the collector by themselves: a `box` is built inline,
-/// and a `call` whose result is a scalar is refused by its callee alone
+/// concatenation R18), the list forms (R23 to R27), the forms of a callback
+/// `list.map` and `list.filter` (R38, AZ-0066) and the dict forms (R28 to
+/// R32), whose lowering puts a service of the managed heap on the call
+/// path; `dyn.call`, whose callee is not known and may create or read a
+/// managed object (AZ-0066); and a `call` whose result is a box (VERIFY-49,
+/// F3): the callee creates the managed object on the call path of its
+/// caller. The other forms do no work of the collector by themselves: a
+/// `box` is built inline, a `fn.ref` is a constant of the executable, and a
+/// `call` whose result is a scalar is refused by its callee alone
 /// ([`calls_managed_function`]).
 pub fn is_managed_instruction(instruction: &Instruction) -> bool {
     matches!(
@@ -36,6 +39,9 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
             | Op::ListGet { .. }
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
+            | Op::ListMap { .. }
+            | Op::ListFilter { .. }
+            | Op::DynCall { .. }
             | Op::DictNew { .. }
             | Op::DictLen { .. }
             | Op::DictGet { .. }

@@ -181,6 +181,9 @@ fn op_text(op: &Op) -> String {
         Op::DictGet { dict, key } => format!("dict.get {dict}, {key}"),
         Op::DictSet { dict, key, value } => format!("dict.set {dict}, {key}, {value}"),
         Op::DictHas { dict, key } => format!("dict.has {dict}, {key}"),
+        Op::FnRef { callee } => format!("fn.ref {callee}"),
+        Op::ListMap { list, callback } => format!("list.map {list}, {callback}"),
+        Op::ListFilter { list, callback } => format!("list.filter {list}, {callback}"),
     }
 }
 

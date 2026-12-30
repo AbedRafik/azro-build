@@ -183,9 +183,12 @@ fn compatible(s: &Type, t: &Type) -> bool {
     }
 }
 
-/// A box (section 3): `union(...)` or `dynamic`.
+/// A box (section 3): `union(...)`, `dynamic`, or a `function` value, which
+/// is the box `AZVK_FUNCTION` of a function of the module (AZ-0066, slice 1;
+/// RUNTIME_ABI 3.1 and 4.4): it crosses a boundary, is stored and is passed
+/// to a service as the two other boxes are, and is never boxed again.
 fn is_box(ty: &Type) -> bool {
-    matches!(ty, Type::Union(_) | Type::Dynamic)
+    matches!(ty, Type::Union(_) | Type::Dynamic | Type::Function)
 }
 
 /// The rank of a type in the table of section 2 of `TYPE_MODEL.md`, the
@@ -263,7 +266,8 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::ConstStr(_)
         | Op::ConstNone
         | Op::LoadGlobal { .. }
-        | Op::LoadLocal { .. } => Vec::new(),
+        | Op::LoadLocal { .. }
+        | Op::FnRef { .. } => Vec::new(),
         Op::Box { operand }
         | Op::Unbox { operand }
         | Op::KindTest { operand, .. }
@@ -309,6 +313,10 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
                     .map(|(n, value)| Use::numbered(value, "value", n + 1)),
             )
             .collect(),
+        Op::ListMap { list, callback } | Op::ListFilter { list, callback } => vec![
+            Use::new(list, "the list"),
+            Use::new(callback, "the callback"),
+        ],
         Op::DictLen { dict } => vec![Use::new(dict, "the dict")],
         Op::DictGet { dict, key } | Op::DictHas { dict, key } => {
             vec![Use::new(dict, "the dict"), Use::numbered(key, "key", 1)]
@@ -431,6 +439,9 @@ fn op_name(op: &Op) -> String {
         Op::DictGet { .. } => "dict.get",
         Op::DictSet { .. } => "dict.set",
         Op::DictHas { .. } => "dict.has",
+        Op::FnRef { .. } => "fn.ref",
+        Op::ListMap { .. } => "list.map",
+        Op::ListFilter { .. } => "list.filter",
         Op::Unary { op, .. } => return op.to_string(),
         Op::Binary { op, .. } => return op.to_string(),
     };
@@ -549,6 +560,10 @@ fn row_result(op: &Op) -> Option<Type> {
         // The list forms (V13): a new list and a read element are boxes, the
         // length is an `int`, a store and an append define nothing.
         Op::ListNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
+        // A function value is a box of kind `AZVK_FUNCTION` (AZ-0066); the
+        // new list of `list.map` and `list.filter` is a box, as `list.new`.
+        Op::FnRef { .. } => Some(Type::Function),
+        Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
         // The dict forms (V13, AZ-0099 slice 4d): a new dict and a read value
@@ -892,6 +907,11 @@ fn operand_types(
                         return Err(failure(V2, position, message));
                     }
                 }
+                Op::FnRef { callee } => {
+                    if let Err(message) = fn_ref_types(module, callee) {
+                        return Err(failure(V2, position, message));
+                    }
+                }
                 Op::StoreBox { slot, operand } => {
                     if let Some(actual) = facts.type_of(operand)
                         && !is_box(actual)
@@ -907,6 +927,22 @@ fn operand_types(
         }
     }
     Ok(())
+}
+
+/// V2 for a `fn.ref` (AZ-0066, slice 1): the callee is a function of the
+/// module other than the module body, which has no dynamic entry (it takes
+/// no arguments of a call and returns nothing), so the value names a
+/// function a call through a value can reach. `Err` carries the message.
+fn fn_ref_types(module: &Module, callee: &FnName) -> Result<(), String> {
+    match module.functions.iter().find(|f| f.name == *callee) {
+        Some(_) if callee.as_str() == "module" => {
+            Err("fn.ref names @module, the module body, which has no dynamic entry".to_owned())
+        }
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "fn.ref names {callee}, which is not a function of the module"
+        )),
+    }
 }
 
 /// V2 for a `call`: the callee is a function of the module, the arguments
@@ -1199,6 +1235,9 @@ fn raises(op: &Op) -> bool {
         | Op::DictGet { .. }
         | Op::DictSet { .. }
         | Op::DictHas { .. } => true,
+        // R38 returns a status: a callback that is not callable, an error of
+        // a call of the callback and a failed allocation take the error edge.
+        Op::ListMap { .. } | Op::ListFilter { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -2314,6 +2353,13 @@ fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
                     takes_box(facts, Use::new(list, "the list"), &name, &position)?;
                     takes_box(facts, Use::numbered(value, "operand", 1), &name, &position)?;
                 }
+                // AZ-0066: the callback of `list.map` and `list.filter` is a
+                // box (a `function` value is one); a scalar is refused here,
+                // before the service could refuse it at run time.
+                Op::ListMap { list, callback } | Op::ListFilter { list, callback } => {
+                    takes_box(facts, Use::new(list, "the list"), &name, &position)?;
+                    takes_box(facts, Use::new(callback, "the callback"), &name, &position)?;
+                }
                 Op::DictNew { keys, values } => {
                     if keys.len() != values.len() {
                         return Err(failure(
@@ -2392,9 +2438,11 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
             let name = op_name(&instr.op);
             let (object, wants) = match &instr.op {
                 Op::ListNew { .. } | Op::DictNew { .. } => continue,
-                Op::ListLen { list } | Op::ListGet { list, .. } | Op::ListAppend { list, .. } => {
-                    (list, Kind::List)
-                }
+                Op::ListLen { list }
+                | Op::ListGet { list, .. }
+                | Op::ListAppend { list, .. }
+                | Op::ListMap { list, .. }
+                | Op::ListFilter { list, .. } => (list, Kind::List),
                 Op::ListSet { list, .. } => (list, Kind::List),
                 Op::DictLen { dict } | Op::DictGet { dict, .. } | Op::DictHas { dict, .. } => {
                     (dict, Kind::Dict)
