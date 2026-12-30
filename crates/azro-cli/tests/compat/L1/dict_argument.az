@@ -1,0 +1,8 @@
+# Freezes a dict passed to a function: the callee stores an entry and the caller reads the change after the return.
+fn add(d: dict)
+    d["c"] = 3
+
+d = {"a": 1, "b": 2}
+add(d)
+? len(d)
+? d["c"]

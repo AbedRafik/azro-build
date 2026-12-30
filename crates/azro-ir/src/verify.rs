@@ -38,7 +38,9 @@ const R6: (&str, &str) = ("R6", "block structure");
 /// V13 (AZ-0099, slice 4b; the plan of the collections, section 4): the five
 /// list forms take a box for the list, for every element and for the stored
 /// value, and an index that is an `int` or a box; the lowering checks an
-/// index that is not an `int` through R16 before the service.
+/// index that is not an `int` through R16 before the service. The dict forms
+/// (slice 4d) take a box for the dict, for every key and for every value,
+/// and a `dict.new` takes as many values as keys.
 const V13: (&str, &str) = ("V13", "list forms");
 
 /// A failure of the verifier.
@@ -281,6 +283,26 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
             Use::new(list, "the list"),
             Use::numbered(value, "operand", 1),
         ],
+        Op::DictNew { keys, values } => keys
+            .iter()
+            .enumerate()
+            .map(|(n, value)| Use::numbered(value, "key", n + 1))
+            .chain(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(n, value)| Use::numbered(value, "value", n + 1)),
+            )
+            .collect(),
+        Op::DictLen { dict } => vec![Use::new(dict, "the dict")],
+        Op::DictGet { dict, key } | Op::DictHas { dict, key } => {
+            vec![Use::new(dict, "the dict"), Use::numbered(key, "key", 1)]
+        }
+        Op::DictSet { dict, key, value } => vec![
+            Use::new(dict, "the dict"),
+            Use::numbered(key, "key", 1),
+            Use::numbered(value, "operand", 2),
+        ],
         Op::Binary { lhs, rhs, .. } | Op::DynBinop { lhs, rhs, .. } => {
             vec![
                 Use::numbered(lhs, "operand", 1),
@@ -389,6 +411,11 @@ fn op_name(op: &Op) -> String {
         Op::ListGet { .. } => "list.get",
         Op::ListSet { .. } => "list.set",
         Op::ListAppend { .. } => "list.append",
+        Op::DictNew { .. } => "dict.new",
+        Op::DictLen { .. } => "dict.len",
+        Op::DictGet { .. } => "dict.get",
+        Op::DictSet { .. } => "dict.set",
+        Op::DictHas { .. } => "dict.has",
         Op::Unary { op, .. } => return op.to_string(),
         Op::Binary { op, .. } => return op.to_string(),
     };
@@ -499,6 +526,13 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::ListNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
+        // The dict forms (V13, AZ-0099 slice 4d): a new dict and a read value
+        // are boxes, the length is an `int`, the membership is a `bool`, and
+        // a store defines nothing.
+        Op::DictNew { .. } | Op::DictGet { .. } => Some(Type::Dynamic),
+        Op::DictLen { .. } => Some(Type::Int),
+        Op::DictHas { .. } => Some(Type::Bool),
+        Op::DictSet { .. } => None,
     }
 }
 
@@ -1109,7 +1143,13 @@ fn raises(op: &Op) -> bool {
         | Op::ListLen { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
-        | Op::ListAppend { .. } => true,
+        | Op::ListAppend { .. }
+        // The dict services return a status (R28 to R32) and may fail.
+        | Op::DictNew { .. }
+        | Op::DictLen { .. }
+        | Op::DictGet { .. }
+        | Op::DictSet { .. }
+        | Op::DictHas { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -1404,6 +1444,7 @@ fn written_result_types(facts: &[FnFacts]) -> Result<(), VerifierError> {
                         | Op::MemBlockRelease { .. }
                         | Op::ListSet { .. }
                         | Op::ListAppend { .. }
+                        | Op::DictSet { .. }
                 );
                 if instr.result.is_none() && !no_result {
                     let message = format!("{name} defines no value and its row has one");
@@ -1414,7 +1455,8 @@ fn written_result_types(facts: &[FnFacts]) -> Result<(), VerifierError> {
                     | Op::Print { .. }
                     | Op::MemBlockRelease { .. }
                     | Op::ListSet { .. }
-                    | Op::ListAppend { .. } => match (&instr.ty, &instr.result) {
+                    | Op::ListAppend { .. }
+                    | Op::DictSet { .. } => match (&instr.ty, &instr.result) {
                         (Some(written), _) => Some(format!(
                             "{name} writes the result type {written} and its row has no result"
                         )),
@@ -2175,9 +2217,11 @@ fn explicit_values(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierErr
 /// V13 (AZ-0099, slice 4b): the five list forms take a box for the list,
 /// for every element of a `list.new` and for the value of a `list.set` or a
 /// `list.append`; the index of a `list.get` or a `list.set` is an `int` or a
-/// box, which the lowering checks through R16 unless it is an `int`. An
-/// owner or a reference of the explicit domain never reaches them (V12
-/// covers that through the uses).
+/// box, which the lowering checks through R16 unless it is an `int`. The
+/// five dict forms (slice 4d) take a box for the dict, for every key and for
+/// every value, and a `dict.new` takes as many values as keys. An owner or a
+/// reference of the explicit domain never reaches them (V12 covers that
+/// through the uses).
 fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
     let takes_box =
         |facts: &FnFacts, u: Use<'_>, name: &str, position: &str| -> Result<(), VerifierError> {
@@ -2220,6 +2264,42 @@ fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
                 Op::ListAppend { list, value } => {
                     takes_box(facts, Use::new(list, "the list"), &name, &position)?;
                     takes_box(facts, Use::numbered(value, "operand", 1), &name, &position)?;
+                }
+                Op::DictNew { keys, values } => {
+                    if keys.len() != values.len() {
+                        return Err(failure(
+                            V13,
+                            position,
+                            format!(
+                                "{name} takes as many values as keys and got {} key(s) and {} value(s)",
+                                keys.len(),
+                                values.len()
+                            ),
+                        ));
+                    }
+                    for (n, key) in keys.iter().enumerate() {
+                        takes_box(facts, Use::numbered(key, "key", n + 1), &name, &position)?;
+                    }
+                    for (n, value) in values.iter().enumerate() {
+                        takes_box(
+                            facts,
+                            Use::numbered(value, "value", n + 1),
+                            &name,
+                            &position,
+                        )?;
+                    }
+                }
+                Op::DictLen { dict } => {
+                    takes_box(facts, Use::new(dict, "the dict"), &name, &position)?;
+                }
+                Op::DictGet { dict, key } | Op::DictHas { dict, key } => {
+                    takes_box(facts, Use::new(dict, "the dict"), &name, &position)?;
+                    takes_box(facts, Use::numbered(key, "key", 1), &name, &position)?;
+                }
+                Op::DictSet { dict, key, value } => {
+                    takes_box(facts, Use::new(dict, "the dict"), &name, &position)?;
+                    takes_box(facts, Use::numbered(key, "key", 1), &name, &position)?;
+                    takes_box(facts, Use::numbered(value, "operand", 2), &name, &position)?;
                 }
                 _ => {}
             }

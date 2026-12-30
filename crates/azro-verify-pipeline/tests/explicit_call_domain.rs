@@ -88,6 +88,40 @@ fn a_list_parameter_of_a_mem_explicit_function_is_refused_with_e_mem_managed() {
     translated("fn h(xs: list) -> int:\n    return 0\n");
 }
 
+/// A dict is a managed object as a list is (AZ-0099, slice 4d): a parameter
+/// annotated `dict` and a call of a callee annotated `-> dict` are refused
+/// inside a `mem explicit` function by the same rule (the merge of the two
+/// slices). The text of the refusal of the call names a list for every
+/// callee whose result is a box (the record (296) of the Director).
+#[test]
+fn a_dict_parameter_and_a_call_returning_a_dict_inside_a_mem_explicit_function_are_refused() {
+    refused(
+        "fn f(d: dict) mem explicit -> int:\n    return 0\n",
+        "f",
+        &[
+            MEM_MANAGED,
+            "a parameter annotated `dict` inside a `mem explicit` function",
+            "a `mem explicit` function creates no managed object",
+        ],
+    );
+    translated("fn h(d: dict) -> int:\n    return 0\n");
+    refused(
+        "fn build() -> dict:\n    return {\"a\": 1}\n\nfn f() mem explicit -> int:\n    \
+         let d = build()\n    return 0\n",
+        "f",
+        &[
+            MEM_MANAGED,
+            "a call of `build`",
+            "inside a `mem explicit` function",
+            "a `mem explicit` function creates no managed object",
+        ],
+    );
+    translated(
+        "fn build() -> dict:\n    return {\"a\": 1}\n\nfn h() -> int:\n    let d = build()\n    \
+         return 0\n",
+    );
+}
+
 /// q1 and q4 of the review: before, the read after the merge was refused
 /// with "`ys`, which is neither a parameter nor a local of the function".
 #[test]

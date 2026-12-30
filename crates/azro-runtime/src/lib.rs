@@ -442,7 +442,7 @@ fn floor_div_rem_i64(dividend: i64, divisor: i64) -> Option<(i64, i64)> {
 
 /// The text of a value, as the interpreter's `print` formats it (PRN-3,
 /// interp:174-193).
-fn format_box(value: &AzroValue) -> Result<Vec<u8>, String> {
+pub(crate) fn format_box(value: &AzroValue) -> Result<Vec<u8>, String> {
     let kind = value.kind();
     if kind == kind::INT {
         return Ok((value.payload as i64).to_string().into_bytes());
@@ -655,6 +655,10 @@ pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const
         if box_.kind() == kind::LIST {
             return print_managed_list(ctx, box_);
         }
+        // A dict is read through its handle the same way (AZ-0099, slice 4d).
+        if box_.kind() == kind::DICT {
+            return print_managed_dict(ctx, box_);
+        }
         let Some(mut text) = format_box(box_).ok() else {
             return set_error(
                 ctx,
@@ -731,6 +735,83 @@ fn format_list_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, S
     Ok(text)
 }
 
+/// R3 on a box of kind `AZVK_DICT`: the dict through its handle, formatted
+/// as the retired interpreter printed it, then the line. A handle that names
+/// no live dict is an internal error: the compiler released a handle it still
+/// prints, or the box was never built by R28.
+fn print_managed_dict(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
+    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
+    // R3).
+    let text = format_dict_box(unsafe { &mut *ctx }, value);
+    match text {
+        Ok(mut text) => {
+            // PRN-3: the value and a line.
+            text.push(b'\n');
+            write_stdout(ctx, &text)
+        }
+        Err(error) => set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "azro_io_print_value received a box of kind {} it cannot read: {}",
+                kind::DICT,
+                error
+            )),
+        ),
+    }
+}
+
+/// The text of the dict the handle of `value` names, without the line.
+fn format_dict_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, String> {
+    let dict = heap::dict_of_handle(ctx, value.payload).map_err(|error| error.text())?;
+    let mut text = Vec::new();
+    format_dict(ctx, &dict, &mut Vec::new(), 0, &mut text)?;
+    Ok(text)
+}
+
+/// Writes the dict `dict` as the retired interpreter formatted it: `{` and
+/// `}` around its entries joined by `, `, each a key and its value separated
+/// by `: `, both formatted as nested values; a dict that is being formatted
+/// already, because it contains itself, is `{...}`; a value nested deeper
+/// than [`MAX_FORMAT_DEPTH`] is `<...>`. The entries follow the order of the
+/// slots of the storage, which is deterministic for one dict; nothing here
+/// collects, so a reference identifies its container for the whole call (M3).
+fn format_dict(
+    ctx: &mut AzroThread,
+    dict: &Rooted<heap::ManagedDict>,
+    active: &mut Vec<u64>,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if depth > MAX_FORMAT_DEPTH {
+        out.extend_from_slice(b"<...>");
+        return Ok(());
+    }
+    let identity = dict
+        .load(ctx)
+        .map_err(|status| format!("the handle of the dict names no live slot ({status:?})"))?
+        .bits();
+    if active.contains(&identity) {
+        out.extend_from_slice(b"{...}");
+        return Ok(());
+    }
+    active.push(identity);
+    let count = heap::dict_len(ctx, dict).map_err(|error| error.text())?;
+    out.push(b'{');
+    let formatted = (0..count).try_for_each(|rank| {
+        if rank > 0 {
+            out.extend_from_slice(b", ");
+        }
+        let (key, value) = heap::dict_at(ctx, dict, rank).map_err(|error| error.text())?;
+        format_element(ctx, key, active, depth + 1, out)?;
+        out.extend_from_slice(b": ");
+        format_element(ctx, value, active, depth + 1, out)
+    });
+    out.push(b'}');
+    active.pop();
+    formatted
+}
+
 /// The depth above which the retired interpreter prints `<...>` for a value
 /// inside a container.
 const MAX_FORMAT_DEPTH: usize = 128;
@@ -799,6 +880,11 @@ fn format_element(
             .map_err(|error| error.text()),
             kind::LIST => heap::with_list_reference(ctx, element.reference, |ctx, nested| {
                 format_list(ctx, nested, active, depth, out)
+            })
+            .map_err(|error| error.text())
+            .and_then(|formatted| formatted),
+            kind::DICT => heap::with_dict_reference(ctx, element.reference, |ctx, nested| {
+                format_dict(ctx, nested, active, depth, out)
             })
             .map_err(|error| error.text())
             .and_then(|formatted| formatted),
@@ -1125,7 +1211,7 @@ pub unsafe extern "C" fn azro_rt_release_handle(ctx: *mut AzroThread, handle: u6
 /// The name of a kind of box in the texts of the runtime: the type of the
 /// value in lower case, as the annotation check of the ABI writes it. A kind
 /// the runtime lays out under another number is named by that number.
-fn kind_name(kind: u8) -> &'static str {
+pub(crate) fn kind_name(kind: u8) -> &'static str {
     match kind {
         kind::INT => "int",
         kind::FLOAT => "float",
@@ -1597,6 +1683,411 @@ pub unsafe extern "C" fn azro_list_append(
         match appended {
             Ok(_) => err::OK,
             Err(error) => error.code(),
+        }
+    })
+}
+
+/// The dict the box `dict` names, for the services R29 to R32: a box of kind
+/// `AZVK_DICT` whose handle names a live dict container. Any other box is an
+/// internal error (`service` names the caller in the detail); a handle that
+/// names no live slot, or the slot of an object of another kind, is refused
+/// by the heap with the error 7, or the error 14 on a target without a heap.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `dict` points to a box
+/// borrowed for the call.
+unsafe fn dict_box(
+    ctx: *mut AzroThread,
+    dict: *const AzroValue,
+    service: &str,
+) -> Result<Rooted<heap::ManagedDict>, i32> {
+    // SAFETY: `dict` points to a box borrowed for the call.
+    let Some(value) = (unsafe { dict.as_ref() }) else {
+        return Err(set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!("{service} received no dict box")),
+        ));
+    };
+    if value.kind() != kind::DICT {
+        return Err(set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "{service} received an invalid box of kind {}",
+                value.kind()
+            )),
+        ));
+    }
+    // SAFETY: `ctx` is a live thread state of this runtime.
+    heap::dict_of_handle(unsafe { &mut *ctx }, value.payload).map_err(|error| error.code())
+}
+
+/// Stores the code and the text of `error` in the thread state and returns
+/// the code: for a refusal of an entry of the heap that records none itself
+/// (an unhashable key, the limit of a collection, an absent key).
+fn record(ctx: *mut AzroThread, error: heap::HeapError) -> i32 {
+    set_error(ctx, error.code(), error.text())
+}
+
+/// The element the box `value` builds, resolved through the heap; a box the
+/// heap refuses is recorded as the error 7 (A9).
+fn element_of(ctx: *mut AzroThread, value: &AzroValue) -> Result<heap::Element, i32> {
+    // SAFETY: `ctx` is a live thread state of this runtime.
+    heap::element_of_box(unsafe { &mut *ctx }, value).map_err(|error| error.code())
+}
+
+/// R28: `azro_status_t azro_dict_new(azro_thread_t* ctx, uint64_t count, const azro_value_t* keys, const azro_value_t* values, azro_value_t* out)`.
+///
+/// Builds a dict of the `count` pairs of key and value boxes at `keys` and
+/// `values`, on the managed heap, and roots its container in a new handle
+/// slot of the calling thread; on `AZ_OK` it writes to `*out` the box of kind
+/// `AZVK_DICT` (7) whose `payload` is that handle, with nothing above the kind
+/// byte (the box carries no length). The storage holds
+/// `max(2 × count rounded up to a power of two, 8)` entries and every pair is
+/// inserted through R31: a key equal to an earlier one replaces its value.
+/// Every key and value is validated before anything is allocated (A9): the
+/// all-zero box, a reserved kind, a handle that names no live slot or the
+/// slot of an object of another kind are `AZ_ERR_INTERNAL`; a key of a kind
+/// the language refuses (a list, a dict, a function) is `AZ_ERR_TYPE` (8)
+/// with `unhashable type: <type>` (D-C8). A count above 1,000,000 is
+/// `AZ_ERR_SIZE_LIMIT` (13), tested before anything is allocated. The service
+/// may collect: each pair is resolved again right before its store, since a
+/// pause moves the object its handle names (M1, M2). On a failure nothing is
+/// written to `out` and no handle stays registered (A4); on a target without
+/// a managed heap the service raises the error 14. The handle of the
+/// container belongs to the frame that called, which releases it through R19
+/// on every exit (the rule of the handle).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `keys` and `values` point to
+/// `count` boxes borrowed for the call; `out` is a caller-owned 16-byte slot,
+/// written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_dict_new(
+    ctx: *mut AzroThread,
+    count: u64,
+    keys: *const AzroValue,
+    values: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_dict_new", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        // 13 before anything is allocated (D-C12).
+        if count as usize > heap::COLLECTION_LIMIT {
+            return record(
+                ctx,
+                heap::HeapError::SizeLimit {
+                    limit: heap::COLLECTION_LIMIT,
+                },
+            );
+        }
+        if count > 0 && (keys.is_null() || values.is_null()) {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_dict_new received a null key or value array"
+                )),
+            );
+        }
+        // SAFETY: `keys` and `values` point to `count` boxes borrowed for the
+        // call; null pointers with no pair are the empty slices.
+        let (keys, values) = unsafe {
+            if count == 0 {
+                (&[][..], &[][..])
+            } else {
+                (
+                    std::slice::from_raw_parts(keys, count as usize),
+                    std::slice::from_raw_parts(values, count as usize),
+                )
+            }
+        };
+        // A9: every key and value is validated, and every key hashed, before
+        // the first allocation.
+        for value in keys.iter().chain(values) {
+            if let Err(code) = element_of(ctx, value) {
+                return code;
+            }
+        }
+        for key in keys {
+            match element_of(ctx, key)
+                .and_then(|key| heap::hash_of_key(thread, &key).map_err(|error| record(ctx, error)))
+            {
+                Ok(_) => {}
+                Err(code) => return code,
+            }
+        }
+        let capacity = (2 * count as usize)
+            .max(1)
+            .next_power_of_two()
+            .max(heap::FIRST_DICT_CAPACITY);
+        let dict = match heap::new_dict(thread, capacity) {
+            Ok(dict) => dict,
+            Err(error) => return error.code(),
+        };
+        for (key, value) in keys.iter().zip(values) {
+            // The allocation above and the growths below may have run a pause
+            // that moved the objects the handles name: each pair is resolved
+            // again right before its store (M1, M2).
+            let stored = element_of(ctx, key).and_then(|key| {
+                element_of(ctx, value).and_then(|value| {
+                    heap::dict_set(thread, &dict, key, value).map_err(|error| record(ctx, error))
+                })
+            });
+            if stored.is_err() {
+                // A4: nothing stays rooted for a dict that was not built.
+                let _ = dict.remove(thread);
+                return unsafe { ctx.as_ref() }
+                    .map(|thread| thread.pending_error)
+                    .unwrap_or(err::INTERNAL);
+            }
+        }
+        // SAFETY: `out` is the caller's 16-byte slot.
+        unsafe {
+            *out = AzroValue {
+                meta: u64::from(kind::DICT),
+                payload: dict.handle().bits(),
+            }
+        };
+        err::OK
+    })
+}
+
+/// R29: `azro_status_t azro_dict_len(azro_thread_t* ctx, const azro_value_t* dict, uint64_t* out)`.
+///
+/// Writes the number of entries of the dict to `*out` on `AZ_OK`: the count
+/// in the header word of the container, read through its handle. The service
+/// allocates nothing and never collects (M3). A box of another kind, the
+/// all-zero box and a handle that names no live dict are
+/// `AZ_ERR_INTERNAL`; on a target without a managed heap the service raises
+/// the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `dict` points to a box
+/// borrowed for the call; `out` is a caller-owned 8-byte slot, written only
+/// on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_dict_len(
+    ctx: *mut AzroThread,
+    dict: *const AzroValue,
+    out: *mut u64,
+) -> i32 {
+    guarded(ctx, "azro_dict_len", || {
+        // SAFETY: `ctx` is live and `dict` points to a box, per the contract.
+        let dict = match unsafe { dict_box(ctx, dict, "azro_dict_len") } {
+            Ok(dict) => dict,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_dict_len received a null out pointer")),
+            );
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        match heap::dict_len(unsafe { &mut *ctx }, &dict) {
+            Ok(len) => {
+                // SAFETY: `out` is the caller's 8-byte slot.
+                unsafe { *out = len as u64 };
+                err::OK
+            }
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R30: `azro_status_t azro_dict_get(azro_thread_t* ctx, const azro_value_t* dict, const azro_value_t* key, azro_value_t* out)`.
+///
+/// Writes the box of the value of the entry whose key equals `*key` to `*out`
+/// on `AZ_OK`. Two keys are equal when `==` says so in the language: `1` and
+/// `1.0` are one key, a string equals the string of its bytes (the decision
+/// (161)). An absent key is `AZ_ERR_KEY` (18) with the text of the retired
+/// interpreter, ``key not found: `<key>` ``, the key as the language prints
+/// it. A key of a kind the language refuses is `AZ_ERR_TYPE` (8) with
+/// `unhashable type: <type>` (D-C8). A value of a kind that carries a handle
+/// (`AZVK_STR`, `AZVK_LIST`, `AZVK_DICT`) comes back as a box whose handle is
+/// a **new** root slot of the calling thread, released through R19 by the
+/// frame that called (the rule of the handle); a value of any other kind
+/// comes back as its two words. The service allocates nothing on the managed
+/// heap and never collects (M3); a reference value takes a root slot, which
+/// is host memory. A box of another kind for the dict, the all-zero box, a
+/// value box the heap refuses and a handle that names no live dict are
+/// `AZ_ERR_INTERNAL`; on a target without a managed heap the service raises
+/// the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `dict` and `key` point to
+/// boxes borrowed for the call; `out` is a caller-owned 16-byte slot, written
+/// only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_dict_get(
+    ctx: *mut AzroThread,
+    dict: *const AzroValue,
+    key: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_dict_get", || {
+        // SAFETY: `ctx` is live and `dict` points to a box, per the contract.
+        let dict = match unsafe { dict_box(ctx, dict, "azro_dict_get") } {
+            Ok(dict) => dict,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_dict_get received a null out pointer")),
+            );
+        }
+        // SAFETY: `key` points to a box borrowed for the call.
+        let Some(key) = (unsafe { key.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_dict_get received no key box")),
+            );
+        };
+        let key = match element_of(ctx, key) {
+            Ok(key) => key,
+            Err(code) => return code,
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        let read = heap::dict_get(thread, &dict, key)
+            .map_err(|error| record(ctx, error))
+            .and_then(|value| heap::box_of_element(thread, value).map_err(|error| error.code()));
+        match read {
+            Ok(box_) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = box_ };
+                err::OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// R31: `azro_status_t azro_dict_set(azro_thread_t* ctx, const azro_value_t* dict, const azro_value_t* key, const azro_value_t* value)`.
+///
+/// Stores the box `*value` in the dict under the key `*key`: the value of an
+/// equal key present is replaced; otherwise the pair is inserted and the
+/// count grows by one. When the live entries reach seven eighths of the
+/// capacity the dict grows first: a new storage object is allocated, which
+/// may run a collection, and every pair is hashed again into it; the old one
+/// is left to the collector. A count that would pass 1,000,000 is
+/// `AZ_ERR_SIZE_LIMIT` (13), tested before anything is allocated; a heap that
+/// cannot hold the growth is `AZ_ERR_OUT_OF_MEMORY` (15), with the dict
+/// unchanged. A key of a kind the language refuses is `AZ_ERR_TYPE` (8) with
+/// `unhashable type: <type>`. The key and the value are any boxes R28 admits;
+/// another is `AZ_ERR_INTERNAL`, as are a box of another kind for the dict,
+/// the all-zero box and a handle that names no live dict. The service may
+/// allocate and may collect (M3): the container is read again through its
+/// handle after the allocation (M2). On a target without a managed heap the
+/// service raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `dict`, `key` and `value`
+/// point to boxes borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_dict_set(
+    ctx: *mut AzroThread,
+    dict: *const AzroValue,
+    key: *const AzroValue,
+    value: *const AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_dict_set", || {
+        // SAFETY: `ctx` is live and `dict` points to a box, per the contract.
+        let dict = match unsafe { dict_box(ctx, dict, "azro_dict_set") } {
+            Ok(dict) => dict,
+            Err(code) => return code,
+        };
+        // SAFETY: `key` and `value` point to boxes borrowed for the call.
+        let (Some(key), Some(value)) = (unsafe { key.as_ref() }, unsafe { value.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_dict_set received no key or no value box"
+                )),
+            );
+        };
+        let stored = element_of(ctx, key).and_then(|key| {
+            element_of(ctx, value).and_then(|value| {
+                // SAFETY: `ctx` is a live thread state of this runtime.
+                heap::dict_set(unsafe { &mut *ctx }, &dict, key, value)
+                    .map_err(|error| record(ctx, error))
+            })
+        });
+        match stored {
+            Ok(_) => err::OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// R32: `azro_status_t azro_dict_has(azro_thread_t* ctx, const azro_value_t* dict, const azro_value_t* key, uint8_t* out)`.
+///
+/// Writes 1 to `*out` when the dict holds an entry whose key equals `*key`
+/// and 0 otherwise, on `AZ_OK`: the `in` of the language on a dict, which
+/// raises nothing for an absent key. The equality and the refusals of the key
+/// are those of R30. The service allocates nothing and never collects (M3).
+/// On a target without a managed heap the service raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `dict` and `key` point to
+/// boxes borrowed for the call; `out` is a caller-owned byte, written only on
+/// `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_dict_has(
+    ctx: *mut AzroThread,
+    dict: *const AzroValue,
+    key: *const AzroValue,
+    out: *mut u8,
+) -> i32 {
+    guarded(ctx, "azro_dict_has", || {
+        // SAFETY: `ctx` is live and `dict` points to a box, per the contract.
+        let dict = match unsafe { dict_box(ctx, dict, "azro_dict_has") } {
+            Ok(dict) => dict,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_dict_has received a null out pointer")),
+            );
+        }
+        // SAFETY: `key` points to a box borrowed for the call.
+        let Some(key) = (unsafe { key.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_dict_has received no key box")),
+            );
+        };
+        let key = match element_of(ctx, key) {
+            Ok(key) => key,
+            Err(code) => return code,
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let has =
+            heap::dict_has(unsafe { &mut *ctx }, &dict, key).map_err(|error| record(ctx, error));
+        match has {
+            Ok(has) => {
+                // SAFETY: `out` is the caller's byte.
+                unsafe { *out = u8::from(has) };
+                err::OK
+            }
+            Err(code) => code,
         }
     })
 }

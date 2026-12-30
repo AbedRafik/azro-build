@@ -116,6 +116,47 @@ pub const R26_DECLARE: &str = "declare i32 @azro_list_set(ptr, ptr, i64, ptr)";
 pub const R27_LIST_APPEND: &str = "azro_list_append";
 /// The LLVM declaration of R27, as the lowering emits it (6.2).
 pub const R27_DECLARE: &str = "declare i32 @azro_list_append(ptr, ptr, ptr)";
+/// R28, the creation of a dict (AZ-0099, slice 4d):
+/// `azro_status_t azro_dict_new(azro_thread_t* ctx, uint64_t count, const
+/// azro_value_t* keys, const azro_value_t* values, azro_value_t* out)`.
+/// Builds a dict of the `count` pairs of key and value boxes on the managed
+/// heap and writes the box `AZVK_DICT` to `out` on `AZ_OK`. It may collect;
+/// it raises the error 8 for an unhashable key, the error 13 over 1,000,000
+/// pairs, the error 15 on an exhausted heap, the error 7 for a box it cannot
+/// store and the error 14 on a target without a managed heap.
+pub const R28_DICT_NEW: &str = "azro_dict_new";
+/// The LLVM declaration of R28, as the lowering emits it (6.2).
+pub const R28_DECLARE: &str = "declare i32 @azro_dict_new(ptr, i64, ptr, ptr, ptr)";
+/// R29, the length of a dict: `azro_status_t azro_dict_len(azro_thread_t*
+/// ctx, const azro_value_t* dict, uint64_t* out)`. Allocates nothing and
+/// never collects; the error 7 for a box that is no live dict.
+pub const R29_DICT_LEN: &str = "azro_dict_len";
+/// The LLVM declaration of R29, as the lowering emits it (6.2).
+pub const R29_DECLARE: &str = "declare i32 @azro_dict_len(ptr, ptr, ptr)";
+/// R30, the read by a key: `azro_status_t azro_dict_get(azro_thread_t* ctx,
+/// const azro_value_t* dict, const azro_value_t* key, azro_value_t* out)`.
+/// An absent key is the error 18 with the text of the retired interpreter
+/// and an unhashable key the error 8. A value that carries a handle comes
+/// back under a new handle of the calling frame, released through R19.
+pub const R30_DICT_GET: &str = "azro_dict_get";
+/// The LLVM declaration of R30, as the lowering emits it (6.2).
+pub const R30_DECLARE: &str = "declare i32 @azro_dict_get(ptr, ptr, ptr, ptr)";
+/// R31, the store by a key: `azro_status_t azro_dict_set(azro_thread_t*
+/// ctx, const azro_value_t* dict, const azro_value_t* key, const
+/// azro_value_t* value)`. It may allocate and collect when the dict grows;
+/// the errors 13 and 15 leave the dict unchanged, an unhashable key is the
+/// error 8.
+pub const R31_DICT_SET: &str = "azro_dict_set";
+/// The LLVM declaration of R31, as the lowering emits it (6.2).
+pub const R31_DECLARE: &str = "declare i32 @azro_dict_set(ptr, ptr, ptr, ptr)";
+/// R32, the membership of a key: `azro_status_t azro_dict_has(azro_thread_t*
+/// ctx, const azro_value_t* dict, const azro_value_t* key, uint8_t* out)`.
+/// Writes 1 or 0 to `out` on `AZ_OK`: the `in` of the language on a dict,
+/// which raises nothing for an absent key. Allocates nothing and never
+/// collects.
+pub const R32_DICT_HAS: &str = "azro_dict_has";
+/// The LLVM declaration of R32, as the lowering emits it (6.2).
+pub const R32_DECLARE: &str = "declare i32 @azro_dict_has(ptr, ptr, ptr, ptr)";
 /// R20, the allocation of an explicit block (AZ-0145, slice 1):
 /// `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
 /// int64_t size, int64_t align, int32_t allocator)`. It allocates `size`
@@ -192,6 +233,11 @@ pub const SLICE_SUBSET: &str = "int and bool constants and bindings, a float con
      end), the assignment to an index, `append` and `len` of a list (the list \
      lives on the managed heap behind a handle, prints as the retired \
      interpreter printed it and does not cross a function boundary), \
+     the dict literal, the index of a dict by a key, the assignment by a key, the \
+     attribute of a dict as a key, `in` on a dict and `len` of a dict (the keys \
+     `1` and `1.0` are one key, an absent key raises key not found; the dict lives \
+     on the managed heap behind a handle and prints as the retired interpreter \
+     printed it), \
      the explicit memory domain inside a `mem explicit` function (own v = alloc int(v) or \
      alloc float(v) through R20, the shared borrow &v and the read *v or *r, release(v) through \
      R21, the owners released exactly once at the sites of the ownership analysis, under a drop \
@@ -364,6 +410,8 @@ mod tests {
             "the concatenation of two strings with + and += (each operand a static string or a managed one",
             "is released on every exit of the function and does not cross a function boundary",
             "the list literal, the index of a list (a negative index counts from the end)",
+            "the dict literal, the index of a dict by a key, the assignment by a key, the attribute of a dict as a key",
+            "`in` on a dict and `len` of a dict (the keys `1` and `1.0` are one key, an absent key raises key not found",
             "the explicit memory domain inside a `mem explicit` function (own v = alloc int(v) or",
             "a value of the domain does not cross a function boundary, is never boxed and a loop is refused inside such a function",
         ] {
@@ -420,6 +468,29 @@ mod tests {
         );
         assert_eq!(R27_LIST_APPEND, "azro_list_append");
         assert_eq!(R27_DECLARE, "declare i32 @azro_list_append(ptr, ptr, ptr)");
+        // The dict (AZ-0099, slice 4d): R28 to R32.
+        assert_eq!(R28_DICT_NEW, "azro_dict_new");
+        assert_eq!(
+            R28_DECLARE,
+            "declare i32 @azro_dict_new(ptr, i64, ptr, ptr, ptr)"
+        );
+        assert_eq!(R29_DICT_LEN, "azro_dict_len");
+        assert_eq!(R29_DECLARE, "declare i32 @azro_dict_len(ptr, ptr, ptr)");
+        assert_eq!(R30_DICT_GET, "azro_dict_get");
+        assert_eq!(
+            R30_DECLARE,
+            "declare i32 @azro_dict_get(ptr, ptr, ptr, ptr)"
+        );
+        assert_eq!(R31_DICT_SET, "azro_dict_set");
+        assert_eq!(
+            R31_DECLARE,
+            "declare i32 @azro_dict_set(ptr, ptr, ptr, ptr)"
+        );
+        assert_eq!(R32_DICT_HAS, "azro_dict_has");
+        assert_eq!(
+            R32_DECLARE,
+            "declare i32 @azro_dict_has(ptr, ptr, ptr, ptr)"
+        );
         // The explicit domain (AZ-0145): R20 and R21, the next two free numbers.
         assert_eq!(R20_MEM_BLOCK_ALLOC, "azro_mem_block_alloc");
         assert_eq!(R21_MEM_BLOCK_RELEASE, "azro_mem_block_release");

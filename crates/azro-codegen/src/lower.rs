@@ -196,8 +196,8 @@ use inkwell::types::{
     BasicMetadataTypeEnum, BasicTypeEnum, FloatType, FunctionType, IntType, StructType, VoidType,
 };
 use inkwell::values::{
-    AggregateValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FloatValue, FunctionValue,
-    InstructionValue, IntValue, PhiValue, PointerValue, StructValue, ValueKind,
+    AggregateValueEnum, ArrayValue, BasicValue, BasicValueEnum, CallSiteValue, FloatValue,
+    FunctionValue, InstructionValue, IntValue, PhiValue, PointerValue, StructValue, ValueKind,
 };
 use inkwell::{FloatPredicate, IntPredicate};
 
@@ -361,6 +361,12 @@ struct Abi<'ctx> {
     list_get: FunctionValue<'ctx>,
     list_set: FunctionValue<'ctx>,
     list_append: FunctionValue<'ctx>,
+    /// R28 to R32, the services of the dict (AZ-0099, slice 4d).
+    dict_new: FunctionValue<'ctx>,
+    dict_len: FunctionValue<'ctx>,
+    dict_get: FunctionValue<'ctx>,
+    dict_set: FunctionValue<'ctx>,
+    dict_has: FunctionValue<'ctx>,
     /// R20, the allocation of an explicit block: the address goes to a
     /// caller's slot on `AZ_OK`.
     mem_alloc: FunctionValue<'ctx>,
@@ -551,6 +557,56 @@ impl<'ctx> Abi<'ctx> {
             ),
             None,
         );
+        // R28: `azro_status_t azro_dict_new(azro_thread_t* ctx, uint64_t count, const azro_value_t* keys, const azro_value_t* values, azro_value_t* out)`.
+        let dict_new = module.add_function(
+            abi::R28_DICT_NEW,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), i64.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R29: `azro_status_t azro_dict_len(azro_thread_t* ctx, const azro_value_t* dict, uint64_t* out)`.
+        let dict_len = module.add_function(
+            abi::R29_DICT_LEN,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R30: `azro_status_t azro_dict_get(azro_thread_t* ctx, const azro_value_t* dict, const azro_value_t* key, azro_value_t* out)`.
+        let dict_get = module.add_function(
+            abi::R30_DICT_GET,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R31: `azro_status_t azro_dict_set(azro_thread_t* ctx, const azro_value_t* dict, const azro_value_t* key, const azro_value_t* value)`.
+        let dict_set = module.add_function(
+            abi::R31_DICT_SET,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R32: `azro_status_t azro_dict_has(azro_thread_t* ctx, const azro_value_t* dict, const azro_value_t* key, uint8_t* out)`.
+        let dict_has = module.add_function(
+            abi::R32_DICT_HAS,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
         let floor = module.add_function(
             abi::LLVM_FLOOR_F64,
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),
@@ -606,6 +662,11 @@ impl<'ctx> Abi<'ctx> {
             list_get,
             list_set,
             list_append,
+            dict_new,
+            dict_len,
+            dict_get,
+            dict_set,
+            dict_has,
             mem_alloc,
             mem_release,
             floor,
@@ -668,12 +729,18 @@ fn raises(op: &Op) -> bool {
             | Op::DynUnop { .. }
             // R20 returns a status: a failed allocation takes the error edge.
             | Op::MemBlockAlloc { .. }
-            // The list services return a status (R23 to R27).
+            // The list services return a status (R23 to R27) and the dict
+            // services too (R28 to R32).
             | Op::ListNew { .. }
             | Op::ListLen { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
+            | Op::DictNew { .. }
+            | Op::DictLen { .. }
+            | Op::DictGet { .. }
+            | Op::DictSet { .. }
+            | Op::DictHas { .. }
     )
 }
 
@@ -776,11 +843,11 @@ const MANAGED_IN_EXPLICIT: &str = "a managed instruction inside a function publi
                                    work of the collector";
 
 /// The first managed instruction of `function`, if any: `dyn.binop` (the
-/// concatenation R18) and the list forms (R23 to R27), whose lowering puts a
-/// service of the managed heap on the call path, and a `call` whose result is
-/// a box (AZ-0145; VERIFY-49, F3): the callee creates the managed object on
-/// the call path of its caller. The label of its block, its index in the
-/// block and its text.
+/// concatenation R18), the list forms (R23 to R27) and the dict forms (R28
+/// to R32), whose lowering puts a service of the managed heap on the call
+/// path, and a `call` whose result is a box (AZ-0145; VERIFY-49, F3): the
+/// callee creates the managed object on the call path of its caller. The
+/// label of its block, its index in the block and its text.
 fn managed_instruction(function: &Function) -> Option<(&str, usize, String)> {
     function.blocks.iter().find_map(|block| {
         block
@@ -796,6 +863,11 @@ fn managed_instruction(function: &Function) -> Option<(&str, usize, String)> {
                         | Op::ListGet { .. }
                         | Op::ListSet { .. }
                         | Op::ListAppend { .. }
+                        | Op::DictNew { .. }
+                        | Op::DictLen { .. }
+                        | Op::DictGet { .. }
+                        | Op::DictSet { .. }
+                        | Op::DictHas { .. }
                 ) || matches!(
                     (&instruction.op, instruction.ty.as_ref()),
                     (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_)))
@@ -1610,6 +1682,25 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .collect();
         for id in lists {
             let slot = self.entry_handle_slot("list.handle.")?;
+            self.handle_slots.push(slot);
+            self.handle_of.insert(id, slot);
+        }
+        // The slot of the handle of every `dict.new` and `dict.get` (AZ-0099,
+        // slice 4d), on the rule of the handle: one slot per read, released
+        // by every exit through R19.
+        let dicts: Vec<&'f str> = self
+            .ir
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .filter_map(|instruction| {
+                let id = instruction.result.as_ref()?;
+                matches!(instruction.op, Op::DictNew { .. } | Op::DictGet { .. })
+                    .then(|| id.as_str())
+            })
+            .collect();
+        for id in dicts {
+            let slot = self.entry_handle_slot("dict.handle.")?;
             self.handle_slots.push(slot);
             self.handle_of.insert(id, slot);
         }
@@ -2589,7 +2680,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         })
     }
 
-    /// The slot of the handle of `defined`, a `list.new` or a `list.get`.
+    /// The slot of the handle of `defined`: a concatenation, a `list.new`, a
+    /// `list.get`, a `dict.new`, a `dict.get` or a call whose result is a box.
     fn handle_slot(
         &self,
         defined: Option<&'f ValueId>,
@@ -2736,6 +2828,226 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_store(self.handle_slot(defined, position)?, handle)
             .map_err(|error| self.llvm(position, error))?;
         Ok(Val::Box(boxed))
+    }
+
+    /// `dict.new`: the key boxes and the value boxes into two arrays of the
+    /// entry block (the verifier holds the two lists the same length, V13),
+    /// then R28 with the count and their addresses; the status is tested
+    /// before the result is read; the handle of the box `AZVK_DICT` goes to
+    /// the slot of the frame that every exit releases through R19.
+    fn dict_new(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        keys: &[ValueId],
+        values: &[ValueId],
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        if keys.len() != values.len() {
+            return Err(self.internal(
+                position,
+                format!(
+                    "dict.new takes {} keys and {} values: the verifier admits equal lists",
+                    keys.len(),
+                    values.len()
+                ),
+            ));
+        }
+        let array_ty = self.abi.value.array_type(keys.len() as u32);
+        let mut key_array = array_ty.const_zero();
+        let mut value_array = array_ty.const_zero();
+        let insert = |array: ArrayValue<'ctx>,
+                      operand: &ValueId,
+                      index: u32|
+         -> Result<ArrayValue<'ctx>, LoweringError> {
+            let boxed = self.boxed_operand(operand, position)?;
+            match self
+                .builder
+                .build_insert_value(array, boxed, index, "")
+                .map_err(|error| self.llvm(position, error))?
+            {
+                AggregateValueEnum::ArrayValue(array) => Ok(array),
+                _ => unreachable!("an insertvalue on an array gives an array"),
+            }
+        };
+        for (index, (key, value)) in keys.iter().zip(values).enumerate() {
+            key_array = insert(key_array, key, index as u32)?;
+            value_array = insert(value_array, value, index as u32)?;
+        }
+        let key_slots = self.entry_alloca(array_ty, "dict.keys.")?;
+        let value_slots = self.entry_alloca(array_ty, "dict.values.")?;
+        self.builder
+            .build_store(key_slots, key_array)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder
+            .build_store(value_slots, value_array)
+            .map_err(|error| self.llvm(position, error))?;
+        let out = self.entry_alloca(self.abi.value, "dict.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.dict_new,
+                &[
+                    self.ctx().into(),
+                    self.abi.i64.const_int(keys.len() as u64, false).into(),
+                    key_slots.into(),
+                    value_slots.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R28 returns the error 8 for an unhashable key, the error 13 over
+        // the limit of the language, the error 15 on an exhausted heap, the
+        // error 7 for a box it cannot store and the error 14 on a target
+        // without a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// `dict.len`: R29 with the dict box in a slot; the status, then the
+    /// length.
+    fn dict_len(
+        &mut self,
+        dict: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let slot = self.box_slot(self.boxed_operand(dict, position)?, "dict.a.", position)?;
+        let out = self.entry_alloca(self.abi.i64, "dict.len.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.dict_len,
+                &[self.ctx().into(), slot.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let length = self
+            .builder
+            .build_load(self.abi.i64, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        Ok(Val::Int(length))
+    }
+
+    /// `dict.get`: R30 with the dict box and the key box in slots, the
+    /// status, then the value read. Its handle goes to the slot of the frame
+    /// only when the value carries one, as for a read element (decision
+    /// (187)).
+    fn dict_get(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        dict: &ValueId,
+        key: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let slot = self.box_slot(self.boxed_operand(dict, position)?, "dict.a.", position)?;
+        let key = self.box_slot(self.boxed_operand(key, position)?, "dict.k.", position)?;
+        let out = self.entry_alloca(self.abi.value, "dict.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.dict_get,
+                &[self.ctx().into(), slot.into(), key.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R30 returns the error 18 for an absent key, with the text of the
+        // retired interpreter, and the error 8 for an unhashable key.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self.carried_handle(boxed, position)?;
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// `dict.set`: R31 with the dict box, the key box and the value box in
+    /// slots; the status. The growth the service may run allocates on the
+    /// managed heap.
+    fn dict_set(
+        &mut self,
+        dict: &ValueId,
+        key: &ValueId,
+        value: &ValueId,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let slot = self.box_slot(self.boxed_operand(dict, position)?, "dict.a.", position)?;
+        let key = self.box_slot(self.boxed_operand(key, position)?, "dict.k.", position)?;
+        let value = self.box_slot(self.boxed_operand(value, position)?, "dict.v.", position)?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.dict_set,
+                &[self.ctx().into(), slot.into(), key.into(), value.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R31 returns the error 8 for an unhashable key, the error 13 at the
+        // limit of the language and the error 15 when the heap cannot hold
+        // the growth, with the dict unchanged.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)
+    }
+
+    /// `dict.has`: R32 with the dict box and the key box in slots; the
+    /// status, then the byte read as a `bool`.
+    fn dict_has(
+        &mut self,
+        dict: &ValueId,
+        key: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let slot = self.box_slot(self.boxed_operand(dict, position)?, "dict.a.", position)?;
+        let key = self.box_slot(self.boxed_operand(key, position)?, "dict.k.", position)?;
+        let out = self.entry_alloca(self.abi.i8, "dict.has.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.dict_has,
+                &[self.ctx().into(), slot.into(), key.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R32 returns the error 8 for an unhashable key; an absent key is
+        // the byte 0, not an error.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let byte = self
+            .builder
+            .build_load(self.abi.i8, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let has = self
+            .builder
+            .build_int_compare(IntPredicate::NE, byte, self.abi.i8.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Bool(has))
     }
 
     /// The handle a box carries, or the handle that names no slot: the
@@ -2984,6 +3296,24 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             Op::ListSet { list, index, value } => self.list_set(list, index, value, position)?,
             Op::ListAppend { list, value } => self.list_append(list, value, position)?,
+            // The dict forms (AZ-0099, slice 4d): the calls of R28 to R32.
+            Op::DictNew { keys, values } => {
+                let value = self.dict_new(result, keys, values, &name, position)?;
+                define(self, value);
+            }
+            Op::DictLen { dict } => {
+                let value = self.dict_len(dict, &name, position)?;
+                define(self, value);
+            }
+            Op::DictGet { dict, key } => {
+                let value = self.dict_get(result, dict, key, &name, position)?;
+                define(self, value);
+            }
+            Op::DictSet { dict, key, value } => self.dict_set(dict, key, value, position)?,
+            Op::DictHas { dict, key } => {
+                let value = self.dict_has(dict, key, &name, position)?;
+                define(self, value);
+            }
             Op::KindTest { .. }
             | Op::StoreBox { .. }
             | Op::LoadGlobal { .. }

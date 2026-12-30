@@ -1,0 +1,13 @@
+# Freezes a dict the caller owns and gets back: its release stays the release of the caller.
+fn choose(d: dict, flag: int) -> dict
+    if flag
+        return d
+    other = {"k": 9}
+    return other
+
+d = {"x": 1}
+a = choose(d, 1)
+b = choose(d, 0)
+? a["x"]
+? b["k"]
+? len(d)

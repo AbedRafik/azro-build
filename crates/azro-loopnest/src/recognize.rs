@@ -718,7 +718,12 @@ impl<'a> Recognizer<'a> {
             | Op::ListLen { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
-            | Op::ListAppend { .. } => Err(at!(Unsupported)),
+            | Op::ListAppend { .. }
+            | Op::DictNew { .. }
+            | Op::DictLen { .. }
+            | Op::DictGet { .. }
+            | Op::DictSet { .. }
+            | Op::DictHas { .. } => Err(at!(Unsupported)),
         }
     }
 

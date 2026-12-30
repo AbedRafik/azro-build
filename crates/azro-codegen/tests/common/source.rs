@@ -78,6 +78,13 @@ pub const ACCEPTED_L1: &[&str] = &[
     "list_index_type_error",
     "list_element_type_error",
     "syntax_multiline_brackets",
+    "dicts",
+    "dict_missing_key",
+    "dict_multi_key_lookups",
+    "syntax_dict_attribute_access",
+    "dict_argument",
+    "dict_return",
+    "dict_return_owned",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

@@ -136,7 +136,12 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         | Op::ListLen { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
-        | Op::ListAppend { .. } => "dynamic-operations",
+        | Op::ListAppend { .. }
+        | Op::DictNew { .. }
+        | Op::DictLen { .. }
+        | Op::DictGet { .. }
+        | Op::DictSet { .. }
+        | Op::DictHas { .. } => "dynamic-operations",
     }
 }
 

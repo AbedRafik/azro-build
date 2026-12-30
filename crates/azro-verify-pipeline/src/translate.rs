@@ -316,6 +316,12 @@ fn raises(op: &Op) -> bool {
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. } => true,
+        // The dict services return a status (R28 to R32; AZ-0099, slice 4d).
+        Op::DictNew { .. }
+        | Op::DictLen { .. }
+        | Op::DictGet { .. }
+        | Op::DictSet { .. }
+        | Op::DictHas { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -437,19 +443,20 @@ fn managed_refusal(form: &str) -> String {
 
 /// Checks the signature of `def` and returns its parameters of the IR: every
 /// parameter is annotated `int` or `list`, or has no annotation (decision
-/// D0025, extended to `list` by AZ-0099, slice 4c), has no default value, and
-/// the return type is `int`, `list` or absent. A parameter annotated `list`
-/// is a box of `dynamic` type that the translation knows to be a list: the
-/// handle of the list stays the caller's (D-C10). A parameter annotated with
+/// D0025, extended to `list` by AZ-0099, slice 4c, and to `dict` by slice 4d),
+/// has no default value, and the return type is `int`, `list`, `dict` or
+/// absent. A parameter annotated `list` or `dict` is a box of `dynamic` type
+/// that the translation knows to be a list or a dict: the handle of the
+/// collection stays the caller's (D-C10). A parameter annotated with
 /// another type takes the function out of the fragment; an owner or a
 /// reference of the explicit domain never crosses a function boundary
-/// (AZ-0145, section 3.6, rule 3). A parameter annotated `list` is refused
-/// in a `mem explicit` function: the function holds owners and references
-/// alone (AZ-0145; VERIFY-49, F3).
+/// (AZ-0145, section 3.6, rule 3). A parameter annotated `list` or `dict`
+/// is refused in a `mem explicit` function: the function holds owners and
+/// references alone (AZ-0145; VERIFY-49, F3).
 pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
     let returns = match &def.return_ty {
         None => true,
-        Some(TypeExpr::Name(name)) => name == "int" || name == "list",
+        Some(TypeExpr::Name(name)) => name == "int" || name == "list" || name == "dict",
         Some(_) => false,
     };
     if !returns {
@@ -457,9 +464,9 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
         return Err(Outside::new(
             &match explicit {
                 Some(what) => format!(
-                    "a return type other than `int` and `list`: {what} of the explicit memory domain, which does not cross a function boundary"
+                    "a return type other than `int`, `list` and `dict`: {what} of the explicit memory domain, which does not cross a function boundary"
                 ),
-                None => "a return type other than `int` and `list`".to_owned(),
+                None => "a return type other than `int`, `list` and `dict`".to_owned(),
             },
             span,
         ));
@@ -469,7 +476,9 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
         .map(|param| {
             let typed = match &param.ty {
                 None => true,
-                Some(TypeExpr::Name(name)) => name == "int" || name == "list",
+                Some(TypeExpr::Name(name)) => {
+                    name == "int" || name == "list" || name == "dict"
+                }
                 Some(_) => false,
             };
             if !typed {
@@ -482,7 +491,7 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                             param.name
                         ),
                         None => format!(
-                            "the parameter `{}`, which is annotated with a type other than `int` and `list`",
+                            "the parameter `{}`, which is annotated with a type other than `int`, `list` and `dict`",
                             param.name
                         ),
                     },
@@ -495,20 +504,27 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                     span,
                 ));
             }
-            // A parameter annotated `list` is a box: the handle of the list
-            // is the caller's (D-C10, AZ-0099 slice 4c).
-            let list = matches!(&param.ty, Some(TypeExpr::Name(name)) if name == "list");
+            // A parameter annotated `list` or `dict` is a box: the handle of
+            // the collection is the caller's (D-C10, AZ-0099 slices 4c and 4d).
+            let collection = match &param.ty {
+                Some(TypeExpr::Name(name)) if name == "list" || name == "dict" => Some(name.as_str()),
+                _ => None,
+            };
+            let boxed = collection.is_some();
             // A `mem explicit` function holds owners and references alone:
-            // its frame holds no handle of a managed object.
-            if list && def.mem_explicit.is_some() {
+            // its frame holds no handle of a managed object. A list and a dict
+            // are both managed objects (AZ-0145; VERIFY-49, F3).
+            if let Some(name) = collection
+                && def.mem_explicit.is_some()
+            {
                 return Err(Outside::new(
-                    &managed_refusal("a parameter annotated `list`"),
+                    &managed_refusal(&format!("a parameter annotated `{name}`")),
                     span,
                 ));
             }
             Ok(Param {
                 name: ValueId::new(format!("{}.p", param.name)),
-                ty: if list { Type::Dynamic } else { Type::Int },
+                ty: if boxed { Type::Dynamic } else { Type::Int },
             })
         })
         .collect()
@@ -570,11 +586,20 @@ pub fn translate_function(
     callees: &[(String, usize)],
     lines: &Lines,
 ) -> Result<Translated, Outside> {
-    translate_in(def, span, params, callees, None, false, lines, false).map_err(|refusal| {
-        match refusal {
-            Refusal::Outside(outside) => outside,
-            Refusal::Ownership(_) => unreachable!("the verification runs no ownership analysis"),
-        }
+    translate_in(
+        def,
+        span,
+        params,
+        callees,
+        None,
+        false,
+        lines,
+        false,
+        &HashSet::new(),
+    )
+    .map_err(|refusal| match refusal {
+        Refusal::Outside(outside) => outside,
+        Refusal::Ownership(_) => unreachable!("the verification runs no ownership analysis"),
     })
 }
 
@@ -634,6 +659,37 @@ pub fn translate_entry_with(
         provisional,
         lines,
         explicit,
+        &HashSet::new(),
+    )
+}
+
+/// [`translate_entry_with`] with the functions of the file whose return
+/// annotation is `dict` (AZ-0099, slice 4d; the decision (291) of the
+/// Director): the result of a call of one of them is a value the translation
+/// knows to be a dict, as a parameter annotated `dict` is, without a new
+/// shape in the type model.
+#[allow(clippy::too_many_arguments)]
+pub fn translate_entry_annotated(
+    def: &FnDef,
+    span: Span,
+    params: Vec<Param>,
+    callees: &[(String, usize)],
+    results: &HashMap<String, Type>,
+    provisional: bool,
+    lines: &Lines,
+    explicit: bool,
+    dict_callees: &HashSet<String>,
+) -> Result<Translated, Refusal> {
+    translate_in(
+        def,
+        span,
+        params,
+        callees,
+        Some(results),
+        provisional,
+        lines,
+        explicit,
+        dict_callees,
     )
 }
 
@@ -647,6 +703,7 @@ fn translate_in(
     provisional: bool,
     lines: &Lines,
     explicit: bool,
+    dict_callees: &HashSet<String>,
 ) -> Result<Translated, Refusal> {
     if explicit && results.is_none() {
         return Err(Refusal::Outside(Outside::new(
@@ -666,6 +723,7 @@ fn translate_in(
         &mut script,
         at,
         explicit,
+        dict_callees,
     );
     builder
         .stmts(&def.body, &mut script)
@@ -906,6 +964,12 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
         // the loop where it stands.
         StmtKind::For { iter, .. } => match &iter.node {
             ExprKind::List(_) => None,
+            // The iteration of a dict stays outside the slice (AZ-0099, 4d).
+            ExprKind::Dict(_) => Some(
+                "a `for` loop over a dict: the iteration of a dict is outside the slice, since the \
+                 order of its entries is not stable under an insertion"
+                    .to_owned(),
+            ),
             _ => Some(describe_stmt(stmt)),
         },
         StmtKind::Import { .. } | StmtKind::FromImport { .. } | StmtKind::Export { .. } => {
@@ -1446,6 +1510,14 @@ struct Builder<'a> {
     /// their type is `dynamic`: the results of a list literal (AZ-0099,
     /// slice 4b). A name bound to one of them is the same value.
     lists: HashSet<ValueId>,
+    /// The values the translation knows to be dicts at run time although
+    /// their type is `dynamic` (AZ-0099, slice 4d; the decision (291)): the
+    /// results of a dict literal, of a call of a function annotated `-> dict`
+    /// and a parameter annotated `dict`. A name bound to one of them is the
+    /// same value.
+    dicts: HashSet<ValueId>,
+    /// The functions of the file whose return annotation is `dict`.
+    dict_callees: HashSet<String>,
     /// The `while` loops being translated, innermost last.
     loops: Vec<Loop>,
     /// Whether a `return` gave a value whose type is open.
@@ -1495,16 +1567,21 @@ impl<'a> Builder<'a> {
         script: &mut Script,
         at: Position,
         explicit: bool,
+        dict_callees: &HashSet<String>,
     ) -> Self {
         let mut env = HashMap::new();
         let mut types = HashMap::new();
         // A parameter annotated `list` is a list the translation knows (AZ-0099,
-        // slice 4c): `append`, the index, `len` and the loop recognise it.
+        // slice 4c): `append`, the index, `len` and the loop recognise it; one
+        // annotated `dict` is a dict the translation knows (slice 4d).
         let mut lists = HashSet::new();
+        let mut dicts = HashSet::new();
         for (source, param) in def.params.iter().zip(params) {
             env.insert(source.name.clone(), param.name.clone());
             types.insert(param.name.clone(), param.ty.clone());
-            if param.ty == Type::Dynamic {
+            if matches!(&source.ty, Some(TypeExpr::Name(name)) if name == "dict") {
+                dicts.insert(param.name.clone());
+            } else if param.ty == Type::Dynamic {
                 lists.insert(param.name.clone());
             }
             script.parameter(&source.name, at);
@@ -1537,6 +1614,8 @@ impl<'a> Builder<'a> {
             unknown: HashSet::new(),
             built_strings: HashSet::new(),
             lists,
+            dicts,
+            dict_callees: dict_callees.clone(),
             loops: Vec::new(),
             returned_unknown: false,
             constants: HashMap::new(),
@@ -1985,6 +2064,24 @@ impl<'a> Builder<'a> {
     /// to be a list (a literal, a parameter annotated `list`). `None` for any
     /// other iterable, which keeps the refusal by name of the loop.
     fn for_list(&mut self, iter: &Expr, script: &mut Script) -> Result<Option<ValueId>, Outside> {
+        // The iteration of a dict stays outside the slice (AZ-0099, slice 4d):
+        // a rank-based iteration is not stable under an insertion. Refused by
+        // name, before the loop is taken for one over a list.
+        let is_dict = match &iter.node {
+            ExprKind::Dict(_) => true,
+            ExprKind::Name(name) => self
+                .env
+                .get(name)
+                .is_some_and(|value| self.dicts.contains(value)),
+            _ => false,
+        };
+        if is_dict {
+            return Err(Outside::new(
+                "a `for` loop over a dict: the iteration of a dict is outside the slice, since the \
+                 order of its entries is not stable under an insertion",
+                iter.span,
+            ));
+        }
         let known = match &iter.node {
             ExprKind::List(_) => true,
             // A name bound to a box of another kind than a string: a list
@@ -2767,11 +2864,17 @@ impl<'a> Builder<'a> {
             }
             StmtKind::Assign { target, value } => {
                 let AssignTarget::Name(name) = target else {
-                    // `xs[i] = v` (AZ-0099, slice 4b): `list.set`.
+                    // `xs[i] = v` (AZ-0099, slice 4b): `list.set`; `d[k] = v`
+                    // (slice 4d): `dict.set`.
                     let AssignTarget::Index { object, index } = target else {
-                        return Err(Outside::new("an assignment to a field", span));
+                        // `d.name = v` on a dict the translation knows (AZ-0099,
+                        // slice 4d): `d["name"] = v` through `dict.set`.
+                        let AssignTarget::Attr { object, field } = target else {
+                            return Err(Outside::new("an assignment to a field", span));
+                        };
+                        return self.dict_attribute_assign(object, field, value, span, script);
                     };
-                    return self.list_index_assign(object, index, value, span, script);
+                    return self.collection_index_assign(object, index, value, span, script);
                 };
                 // The native entry defines a name nothing defined yet, as the
                 // interpreter does (`x = 1` at the top level of a file).
@@ -3540,6 +3643,26 @@ impl<'a> Builder<'a> {
             // operands are replaced, not shadowed: the instruction is built
             // after this block.
             let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool);
+            // AZ-0099, slice 4d: two boxed operands (two values read from a
+            // dict, `d["a"] + d["b"]`) unbox to `int` for an arithmetic
+            // operator; the lowering checks each kind through R16, so a value
+            // of another kind fails with the recorded type error. A comparison
+            // of two boxed values keeps its refusal: the equality of two
+            // collections waits for the slice 4e.
+            let arithmetic = matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
+            );
+            if arithmetic && self.is_box(&lhs) && self.is_box(&rhs) {
+                lhs = self.compute_typed(
+                    "t",
+                    Op::Unbox {
+                        operand: lhs.clone(),
+                    },
+                    Type::Int,
+                    span,
+                );
+            }
             if self.is_box(&lhs) && scalar(&rty) {
                 lhs = self.compute_typed(
                     "t",
@@ -3683,22 +3806,28 @@ impl<'a> Builder<'a> {
     /// interpreter raises a type error for a scalar.
     fn list_operand(&mut self, object: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
         let list = self.expr(object, script)?;
-        if self.is_list(&list) {
-            return Ok(list);
+        self.list_value(&list, object.span)
+    }
+
+    /// The checks of [`Self::list_operand`] on a value already read: the
+    /// object of an index or of a store is evaluated once.
+    fn list_value(&self, list: &ValueId, span: Span) -> Result<ValueId, Outside> {
+        if self.is_list(list) {
+            return Ok(list.clone());
         }
-        if self.is_string(&list) || self.type_of(&list) == Type::Str {
+        if self.is_string(list) || self.type_of(list) == Type::Str {
             return Err(Outside::new(
                 "an index of a `str` value, which builds a string at run time",
-                object.span,
+                span,
             ));
         }
-        if !self.is_box(&list) {
+        if !self.is_box(list) {
             return Err(Outside::new(
-                &format!("an index of {}", describe_type(&self.type_of(&list))),
-                object.span,
+                &format!("an index of {}", describe_type(&self.type_of(list))),
+                span,
             ));
         }
-        Ok(list)
+        Ok(list.clone())
     }
 
     /// The index of a read or of a store: an `int` as it is; any other
@@ -3730,37 +3859,6 @@ impl<'a> Builder<'a> {
         Ok(list)
     }
 
-    /// `xs[i]`: `list.get`, whose result is a box.
-    fn list_index(
-        &mut self,
-        object: &Expr,
-        index: &Expr,
-        span: Span,
-        script: &mut Script,
-    ) -> Result<ValueId, Outside> {
-        self.list_domain("an index of a list", span)?;
-        let list = self.list_operand(object, script)?;
-        let index = self.list_index_value(index, script)?;
-        Ok(self.compute_typed("t", Op::ListGet { list, index }, Type::Dynamic, span))
-    }
-
-    /// `xs[i] = v`: `list.set`, which defines no value.
-    fn list_index_assign(
-        &mut self,
-        object: &Expr,
-        index: &Expr,
-        value: &Expr,
-        span: Span,
-        script: &mut Script,
-    ) -> Result<(), Outside> {
-        self.list_domain("a store to an element of a list", span)?;
-        let list = self.list_operand(object, script)?;
-        let index = self.list_index_value(index, script)?;
-        let value = self.element_box(value, script)?;
-        self.emit(None, None, Op::ListSet { list, index, value }, span);
-        Ok(())
-    }
-
     /// `xs.append(v)`: `list.append` on a list the translation knows; the
     /// value of the call is the null value, as the interpreter gives (PRN-1).
     fn list_append(
@@ -3781,6 +3879,246 @@ impl<'a> Builder<'a> {
         let value = self.element_box(value, script)?;
         self.emit(None, None, Op::ListAppend { list, value }, span);
         Ok(self.compute("k", Op::ConstNone, span))
+    }
+
+    /// Whether `value` is a dict the translation knows: a dict literal, a
+    /// parameter annotated `dict` or the result of a callee annotated
+    /// `-> dict` (AZ-0099, slice 4d).
+    fn is_dict(&self, value: &ValueId) -> bool {
+        self.dicts.contains(value)
+    }
+
+    /// A dict construct inside a `mem explicit` function is refused under the
+    /// name of its `form`, as a list construct is (`list_domain`).
+    fn dict_domain(&self, form: &str, span: Span) -> Result<(), Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &format!(
+                    "{form} inside a `mem explicit` function, which holds owners and references of \
+                     the explicit memory domain alone: a dict is a managed object on the managed \
+                     heap, and a `mem explicit` function creates no managed object, so that its \
+                     call path does no work of the collector ({MEM_MANAGED})"
+                ),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The object of an index, a store or an attribute: its value, and
+    /// whether the translation knows it to be a dict.
+    fn indexed(&mut self, object: &Expr, script: &mut Script) -> Result<(ValueId, bool), Outside> {
+        let value = self.expr(object, script)?;
+        let dict = self.is_dict(&value);
+        Ok((value, dict))
+    }
+
+    /// `{k1: v1, ...}`: `dict.new` of the boxes of the keys and of the
+    /// values; the result is a value the translation knows to be a dict.
+    fn dict_literal(
+        &mut self,
+        entries: &[(Expr, Expr)],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.dict_domain("a dict literal", span)?;
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut values = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            keys.push(self.element_box(key, script)?);
+            values.push(self.element_box(value, script)?);
+        }
+        let dict = self.compute_typed("t", Op::DictNew { keys, values }, Type::Dynamic, span);
+        self.dicts.insert(dict.clone());
+        Ok(dict)
+    }
+
+    /// `d[k]`: `dict.get`, whose result is a box.
+    fn dict_index(
+        &mut self,
+        dict: &ValueId,
+        key: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.dict_domain("an index of a dict by a key", span)?;
+        let key = self.element_box(key, script)?;
+        Ok(self.compute_typed(
+            "t",
+            Op::DictGet {
+                dict: dict.clone(),
+                key,
+            },
+            Type::Dynamic,
+            span,
+        ))
+    }
+
+    /// `xs[i]` or `d[k]`: `list.get` or `dict.get`, by what the translation
+    /// knows the object to be (a box of another kind than a string goes to
+    /// R25, which refuses it at run time if it is no list, as before). A
+    /// `str` key on a box of an unknown kind (a value read from a dict, as
+    /// `nested["x"]["y"]`) is `dict.get`: a string indexes a dict alone in the
+    /// language, and R30 refuses a box that is no dict. The object and the
+    /// index are each evaluated once.
+    fn collection_index(
+        &mut self,
+        object: &Expr,
+        index: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let (value, dict) = self.indexed(object, script)?;
+        if dict {
+            return self.dict_index(&value, index, span, script);
+        }
+        // The refusal of the domain comes first, then that of a `str` object
+        // or of a scalar, as before.
+        self.list_domain("an index of a list", span)?;
+        let list = self.list_value(&value, object.span)?;
+        let read = self.expr(index, script)?;
+        let string_key = self.is_string(&read) || self.type_of(&read) == Type::Str;
+        if string_key && !self.is_list(&list) {
+            self.dict_domain("an index of a dict by a key", span)?;
+            let key = self.boxed(&read, index.span);
+            return Ok(self.compute_typed(
+                "t",
+                Op::DictGet { dict: list, key },
+                Type::Dynamic,
+                span,
+            ));
+        }
+        let index = if self.type_of(&read) == Type::Int || self.is_box(&read) {
+            read
+        } else {
+            self.boxed(&read, index.span)
+        };
+        Ok(self.compute_typed("t", Op::ListGet { list, index }, Type::Dynamic, span))
+    }
+
+    /// `d[k] = v`: `dict.set`, which defines no value.
+    fn dict_index_assign(
+        &mut self,
+        dict: &ValueId,
+        key: &Expr,
+        value: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        self.dict_domain("a store to an entry of a dict", span)?;
+        let key = self.element_box(key, script)?;
+        let value = self.element_box(value, script)?;
+        self.emit(
+            None,
+            None,
+            Op::DictSet {
+                dict: dict.clone(),
+                key,
+                value,
+            },
+            span,
+        );
+        Ok(())
+    }
+
+    /// `xs[i] = v` or `d[k] = v`: `list.set` or `dict.set`.
+    fn collection_index_assign(
+        &mut self,
+        object: &Expr,
+        index: &Expr,
+        value: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let (operand, dict) = self.indexed(object, script)?;
+        if dict {
+            return self.dict_index_assign(&operand, index, value, span, script);
+        }
+        // The object is evaluated once: the refusal of the domain comes
+        // first, then the checks of the operand on the value read above.
+        self.list_domain("a store to an element of a list", span)?;
+        let list = self.list_value(&operand, object.span)?;
+        let index = self.list_index_value(index, script)?;
+        let value = self.element_box(value, script)?;
+        self.emit(None, None, Op::ListSet { list, index, value }, span);
+        Ok(())
+    }
+
+    /// `d.name = v`: the attribute as a key, `d["name"] = v` through
+    /// `dict.set`, on a dict the translation knows; any other assignment to a
+    /// field stays outside the subset.
+    fn dict_attribute_assign(
+        &mut self,
+        object: &Expr,
+        field: &str,
+        value: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let (dict, known) = self.indexed(object, script)?;
+        if !known {
+            return Err(Outside::new("an assignment to a field", span));
+        }
+        self.dict_domain("a store to an entry of a dict by an attribute", span)?;
+        let key = self.compute("k", Op::ConstStr(field.to_owned()), object.span);
+        let key = self.boxed(&key, object.span);
+        let value = self.element_box(value, script)?;
+        self.emit(None, None, Op::DictSet { dict, key, value }, span);
+        Ok(())
+    }
+
+    /// `k in d`: `dict.has`. `k not in d` is its negation, `beq` of the
+    /// answer and `false`, as `not` is.
+    fn membership(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let dict = self.expr(right, script)?;
+        if !self.is_dict(&dict) {
+            // Not a dict the translation knows: the refusal of the operator.
+            let lhs = self.expr(left, script)?;
+            return self.binary(op, lhs, dict, span);
+        }
+        self.dict_domain("`in` on a dict", span)?;
+        let key = self.element_box(left, script)?;
+        let has = self.compute_typed("t", Op::DictHas { dict, key }, Type::Bool, span);
+        if op == BinOp::In {
+            return Ok(has);
+        }
+        let no = self.compute("k", Op::ConstBool(false), span);
+        Ok(self.compute(
+            "t",
+            Op::Binary {
+                op: BinaryOp::BEq,
+                lhs: has,
+                rhs: no,
+            },
+            span,
+        ))
+    }
+
+    /// `d.name`: the attribute as a key, `d["name"]` through `dict.get`, on
+    /// a dict the translation knows; any other field access stays outside
+    /// the subset.
+    fn dict_attribute(
+        &mut self,
+        object: &Expr,
+        field: &str,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let (dict, known) = self.indexed(object, script)?;
+        if !known {
+            return Err(Outside::new("a field access", span));
+        }
+        self.dict_domain("an attribute of a dict as a key", span)?;
+        let key = self.compute("k", Op::ConstStr(field.to_owned()), object.span);
+        let key = self.boxed(&key, object.span);
+        Ok(self.compute_typed("t", Op::DictGet { dict, key }, Type::Dynamic, span))
     }
 
     fn is_string(&self, value: &ValueId) -> bool {
@@ -3899,6 +4237,15 @@ impl<'a> Builder<'a> {
             // if it is no list (AZ-0099, slice 4c). Inside a `mem explicit`
             // function the service stays out of the call path: refused by
             // name like the other list forms (AZ-0099, VERIFY-48 C4).
+            if self.dicts.contains(&list) {
+                self.dict_domain("`len` of a dict", expr.span)?;
+                return Ok(self.compute_typed(
+                    "t",
+                    Op::DictLen { dict: list },
+                    Type::Int,
+                    expr.span,
+                ));
+            }
             if self.lists.contains(&list) || (self.is_box(&list) && !self.is_string(&list)) {
                 self.list_domain("`len` of a list", expr.span)?;
                 return Ok(self.compute_typed("t", Op::ListLen { list }, Type::Int, expr.span));
@@ -3983,7 +4330,8 @@ impl<'a> Builder<'a> {
             callee: FnName::new(name.clone()),
             args: values,
         };
-        Ok(match self.results {
+        let dict = self.dict_callees.contains(name);
+        let value = match self.results {
             Some(results) => match results.get(name).cloned() {
                 Some(ty) => self.compute_typed("t", call, ty, expr.span),
                 None if self.provisional => self.compute_open("t", call, expr.span),
@@ -3995,7 +4343,13 @@ impl<'a> Builder<'a> {
                 }
             },
             None => self.compute("t", call, expr.span),
-        })
+        };
+        // A callee annotated `-> dict` gives a dict the translation knows
+        // (the decision (291)): its index, its store, `in` and `len` follow.
+        if dict && self.type_of(&value) == Type::Dynamic {
+            self.dicts.insert(value.clone());
+        }
+        Ok(value)
     }
 
     /// The arguments of `expr` when it is a call of the built-in `print`
@@ -4163,6 +4517,13 @@ impl<'a> Builder<'a> {
             {
                 self.logical(*op, left, right, span, script)
             }
+            // `k in d` and `k not in d` on a dict the translation knows
+            // (AZ-0099, slice 4d): `dict.has`.
+            ExprKind::BinOp {
+                left,
+                op: op @ (BinOp::In | BinOp::NotIn),
+                right,
+            } if self.executable() => self.membership(*op, left, right, span, script),
             ExprKind::BinOp { left, op, right } => {
                 let lhs = self.expr(left, script)?;
                 let rhs = self.expr(right, script)?;
@@ -4172,9 +4533,21 @@ impl<'a> Builder<'a> {
             // A list literal (AZ-0099, slice 4b): the boxes of its elements,
             // then `list.new`, which builds the list on the managed heap.
             ExprKind::List(items) if self.executable() => self.list_literal(items, span, script),
-            // The read of an element of a list, `xs[i]`: `list.get`.
+            // A dict literal (AZ-0099, slice 4d): the boxes of its keys and of
+            // its values, then `dict.new`.
+            ExprKind::Dict(entries) if self.executable() => {
+                self.dict_literal(entries, span, script)
+            }
+            // The read by an index or by a key, `xs[i]` or `d[k]`: `list.get`
+            // or `dict.get`, by what the translation knows the object to be.
             ExprKind::Index { object, index } if self.executable() => {
-                self.list_index(object, index, span, script)
+                self.collection_index(object, index, span, script)
+            }
+            // The attribute of a dict as a key, `d.name` (AZ-0099, slice 4d):
+            // `d["name"]` through `dict.get`; on anything else the field
+            // access stays outside the subset.
+            ExprKind::Attr { object, field } if self.executable() => {
+                self.dict_attribute(object, field, span, script)
             }
             ExprKind::Slice {
                 object,

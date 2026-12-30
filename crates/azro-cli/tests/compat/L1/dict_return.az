@@ -1,0 +1,10 @@
+# Freezes a dict returned by a function: the caller reads its length and its entries after the return.
+fn build(n: int) -> dict
+    d = {"a": n}
+    d["b"] = n + 1
+    return d
+
+d = build(5)
+? len(d)
+? d["a"]
+? d["b"]

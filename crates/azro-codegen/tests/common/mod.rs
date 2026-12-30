@@ -393,6 +393,56 @@ impl FnBuilder {
         )
     }
 
+    /// `%d = dict.new [%k, ...], [%v, ...] -> dynamic` (AZ-0099, slice 4d):
+    /// the function raises (V6). The result is the box `AZVK_DICT` of a
+    /// handle the function releases on every exit.
+    pub fn dict_new(&mut self, keys: &[&ValueId], values: &[&ValueId]) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::DictNew {
+                keys: keys.iter().map(|key| (*key).clone()).collect(),
+                values: values.iter().map(|value| (*value).clone()).collect(),
+            },
+            None,
+            Some(Type::Dynamic),
+        )
+    }
+
+    /// `%v = dict.get %d, %k -> dynamic` (AZ-0099, slice 4d): the function
+    /// raises (V6). The result is the box of the value, which may carry a
+    /// handle.
+    pub fn dict_get(&mut self, dict: &ValueId, key: &ValueId) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::DictGet {
+                dict: dict.clone(),
+                key: key.clone(),
+            },
+            None,
+            Some(Type::Dynamic),
+        )
+    }
+
+    /// `%n = dict.len %d -> int` (AZ-0099, slice 4d): the function raises.
+    pub fn dict_len(&mut self, dict: &ValueId) -> ValueId {
+        self.raising = true;
+        self.instruction(Op::DictLen { dict: dict.clone() }, None, Some(Type::Int))
+    }
+
+    /// `dict.set %d, %k, %v` (AZ-0099, slice 4d): the function raises.
+    pub fn dict_set(&mut self, dict: &ValueId, key: &ValueId, value: &ValueId) {
+        self.raising = true;
+        self.instruction(
+            Op::DictSet {
+                dict: dict.clone(),
+                key: key.clone(),
+                value: value.clone(),
+            },
+            None,
+            None,
+        );
+    }
+
     /// `ret %v`, or `ret` when the function returns `none`.
     pub fn ret(&mut self, value: Option<&ValueId>) {
         self.terminator(Terminator::Ret {

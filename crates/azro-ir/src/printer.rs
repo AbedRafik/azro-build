@@ -174,6 +174,13 @@ fn op_text(op: &Op) -> String {
             format!("list.set {list}, {index}, {value}")
         }
         Op::ListAppend { list, value } => format!("list.append {list}, {value}"),
+        Op::DictNew { keys, values: vals } => {
+            format!("dict.new [{}], [{}]", values(keys), values(vals))
+        }
+        Op::DictLen { dict } => format!("dict.len {dict}"),
+        Op::DictGet { dict, key } => format!("dict.get {dict}, {key}"),
+        Op::DictSet { dict, key, value } => format!("dict.set {dict}, {key}, {value}"),
+        Op::DictHas { dict, key } => format!("dict.has {dict}, {key}"),
     }
 }
 
