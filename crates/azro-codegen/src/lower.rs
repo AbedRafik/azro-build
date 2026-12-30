@@ -4750,12 +4750,20 @@ mod owner_parameter_tests {
             }],
             ..ReleasePlan::default()
         };
+        // The module lowered holds the function alone; it lowers no call, so
+        // the signatures of the module are never read.
+        let ir_module = IrModule {
+            name: "owner_parameter".to_owned(),
+            slots: Vec::new(),
+            functions: vec![ir.clone()],
+        };
         FunctionLowerer {
             context: &context,
             builder: &builder,
             abi: &abi,
             functions: &functions,
             strings: &strings,
+            module: &ir_module,
             ir: &ir,
             value,
             prologue: None,

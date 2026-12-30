@@ -563,6 +563,7 @@ fn a_dynamic_addition_that_is_not_a_concatenation_stays_refused() {
     let CodegenError::Lowering(LoweringError::Unsupported {
         reason,
         instruction,
+        position: _,
     }) = error
     else {
         panic!("the lowering must refuse the addition: {error:?}");
