@@ -213,7 +213,9 @@ fn a_reference_the_live_arm_of_an_if_defines_alone_is_refused_by_name_when_the_o
         let diagnostics =
             azro_verify_pipeline::translate_module(&ast, "program", source).expect_err("refused");
         assert!(
-            diagnostics[0].message.contains("defined in one arm of an `if` only"),
+            diagnostics[0]
+                .message
+                .contains("defined in one arm of an `if` only"),
             "{source:?}: {:?}",
             diagnostics[0].message
         );
