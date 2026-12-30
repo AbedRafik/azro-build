@@ -1,0 +1,18 @@
+# Freezes a list returned by a function: the caller reads its length, iterates it and prints it after the return.
+fn build(n: int) -> list
+    xs = []
+    xs.append(n)
+    xs.append(n + 1)
+    return xs
+
+fn show(ys: list) -> int
+    count = 0
+    for y in ys
+        ? y
+        count += 1
+    return count
+
+ys = build(5)
+? ys.len()
+? show(ys)
+? ys

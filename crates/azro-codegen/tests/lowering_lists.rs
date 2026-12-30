@@ -5,10 +5,11 @@
 //! times, R26 once and R24 once, and no concatenation of strings; every exit
 //! of the module body releases the eleven handles of its six lists and its
 //! five reads through R19 (the rule of the handle); a float index is checked
-//! through R16 before R25; a list passed as an argument or returned is
-//! refused at the boundary of function (C1 of VERIFY-41), on Typed IR built
-//! with [`common::FnBuilder`]: the translation types a parameter without an
-//! annotation as an `int`, so no program of the subset passes a list.
+//! through R16 before R25; a list crosses a boundary of function under
+//! D-C10 (AZ-0099, slice 4c): an argument keeps the handle of its caller, a
+//! returned box transfers its release to the receiver, and the programs of
+//! the corpus that pass, return, iterate and discard lists run natively
+//! against the runtime, with and without the collections of the test hook.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -17,12 +18,11 @@ mod common;
 use std::sync::Mutex;
 
 use azro_codegen::abi;
-use azro_codegen::{
-    CodegenError, CompileOptions, LoweringError, Optimization, compile_slice, compile_source,
-};
+use azro_codegen::link::{link_executable, locate_runtime_staticlib};
+use azro_codegen::{CompileOptions, Optimization, compile_slice, compile_source};
 use azro_ir::Type;
 use common::source;
-use common::{FnBuilder, module};
+use common::{FnBuilder, PROGRAM_LIMIT_SECONDS, module, run_program_with_env};
 
 /// LLVM's target initialisation is not a per-context service: the tests of
 /// this binary take this lock so that they do not initialise it concurrently.
@@ -215,26 +215,113 @@ fn list_append_calls_r27_once() {
     every_exit_releases(&text, 1, 2);
 }
 
-/// The refusal of the lowering for a module where a value that may carry a
-/// handle leaves its function: the reason names a list (the text of
-/// `LIST_BOUNDARY`, a constant of the lowering).
-fn list_boundary_refusal(ir: &azro_ir::Module, tag: &str, line: u32) -> &'static str {
-    azro_ir::verify::verify_module(ir).expect("the module is valid Typed IR");
-    let error =
-        compile_slice(ir, &options(tag, line)).expect_err("a list does not leave its function");
-    let CodegenError::Lowering(LoweringError::Unsupported { reason, .. }) = error else {
-        panic!("{tag}: the lowering must refuse the list as an unsupported construct: {error:?}");
-    };
-    reason
+/// The lowered text of `for_list` (AZ-0099, slice 4c): R24 once, before the
+/// header of the loop, R25 once, at the start of its body, and R16 once, for
+/// the element unboxed to an `int` by the addition; the two handles of the
+/// body (the list and the element) are released on each exit.
+#[test]
+fn the_lowered_text_of_for_list_names_r24_once_and_r25_once() {
+    let _guard = lock();
+    let text = lowered("for_list", "for_list_text", line!());
+    for (service, calls) in [
+        (abi::R24_LIST_LEN, 1),
+        (abi::R25_LIST_GET, 1),
+        (abi::R16_ERR_TYPE_CHECK, 1),
+        (abi::R23_LIST_NEW, 1),
+    ] {
+        assert_eq!(
+            count_text(&text, &format!("call i32 @{service}")),
+            calls,
+            "{service} in:\n{text}"
+        );
+    }
+    every_exit_releases(&text, 2, 2);
 }
 
-/// A list does not cross a boundary of function (C1 of VERIFY-41): a list
-/// passed as an argument and a list returned are refused with the reason of a
-/// list, since the function releases the handle on each of its exits and the
-/// receiver would hold a released handle. A read element, which may carry a
-/// handle, is refused the same way.
+/// A program of the corpus compiled from source, linked with the runtime
+/// and run with `env` in its environment.
+fn native_source(case: &str, tag: &str, env: &[(&str, &str)]) -> std::process::Output {
+    let options = CompileOptions {
+        optimization: Optimization::Default,
+        out_dir: std::env::temp_dir().join(format!("azro-lists-{tag}-{}", std::process::id())),
+        stem: tag.to_owned(),
+        target_triple: None,
+    };
+    let compiled = compile_source(&source::source_of(case), case, &options)
+        .unwrap_or_else(|error| panic!("{case}: does not compile: {error} ({error:?})"));
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    let program = options.out_dir.join("program");
+    link_executable(&compiled.object_path, &runtime, &program)
+        .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
+    let output = run_program_with_env(&program, PROGRAM_LIMIT_SECONDS, env)
+        .unwrap_or_else(|error| panic!("{tag}: the program does not run: {error}"));
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    output
+}
+
+fn stdout_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).replace('\r', "")
+}
+
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).replace('\r', "")
+}
+
+/// The environments a program runs in: alone, and under the test hook of
+/// the heap, which collects before every allocation.
+const RUNS: [&[(&str, &str)]; 2] = [&[], &[("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]];
+
+/// What a block that returns does: `Value` returns a box the function
+/// computed, `Error` the all-zero box of an error return (4.1), `Nothing`
+/// no value at all.
+#[derive(Debug, PartialEq)]
+enum Exit {
+    Value,
+    Error,
+    Nothing,
+}
+
+/// Every block of `text` that returns, with the number of handles it
+/// releases before it and what it returns.
+fn exits(text: &str) -> Vec<(usize, Exit)> {
+    blocks(text)
+        .into_iter()
+        .filter_map(|(label, lines)| {
+            let ret = lines
+                .iter()
+                .find(|line| line.starts_with("ret"))
+                .unwrap_or_else(|| panic!("{label}: a block that returns has a ret"));
+            let exit = if ret.contains("zeroinitializer") {
+                Exit::Error
+            } else if ret.trim() == "ret void" {
+                Exit::Nothing
+            } else {
+                Exit::Value
+            };
+            Some((
+                count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
+                exit,
+            ))
+        })
+        .collect()
+}
+
+/// A hand-built module compiled to its text before the pipeline.
+fn lowered_ir(ir: &azro_ir::Module, tag: &str, line: u32) -> String {
+    azro_ir::verify::verify_module(ir).expect("the module is valid Typed IR");
+    let options = options(tag, line);
+    let compiled = compile_slice(ir, &options)
+        .unwrap_or_else(|error| panic!("{tag}: does not lower: {error} ({error:?})"));
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    compiled.ir_before
+}
+
+/// A list passed as an argument keeps the handle of its caller (D-C10,
+/// AZ-0099 slice 4c): the lowering no longer refuses it, and a read element,
+/// which may carry a handle, crosses as well. The callee releases the
+/// handles it registered alone (none here), and the caller its own.
 #[test]
-fn a_list_does_not_cross_a_function_boundary() {
+fn a_list_passed_as_an_argument_keeps_the_handle_of_its_caller() {
     let _guard = lock();
     for (tag, element) in [("list_argument", false), ("read_argument", true)] {
         let mut g = FnBuilder::new("g", &[("x", Type::Dynamic)], Type::None);
@@ -251,30 +338,180 @@ fn a_list_does_not_cross_a_function_boundary() {
         };
         f.call("g", &[&argument], Type::None);
         f.ret(None);
-        let reason =
-            list_boundary_refusal(&module(tag, vec![f.finish(), g.finish()]), tag, line!());
+        let text = lowered_ir(&module(tag, vec![f.finish(), g.finish()]), tag, line!());
+        let own = if element { 2 } else { 1 };
+        let counts: Vec<usize> = exits(&text)
+            .into_iter()
+            .map(|(releases, _)| releases)
+            .collect();
         assert!(
-            reason.contains("a list does not cross a function boundary"),
-            "{tag}: {reason}"
+            counts
+                .iter()
+                .all(|releases| *releases == 0 || *releases == own),
+            "{tag}: the callee releases nothing and the caller its {own} handles: {counts:?}\n{text}"
         );
-        assert!(reason.contains("releases its handle"), "{tag}: {reason}");
+        assert!(
+            counts.contains(&0) && counts.contains(&own),
+            "{tag}: {counts:?}\n{text}"
+        );
     }
-    // A list returned.
+}
+
+/// A list returned transfers its release to the caller (D-C10): the callee
+/// does not release, at the `ret` that returns it, the handle of the box it
+/// returns and releases the others; its error returns release everything
+/// (A10); the caller holds one slot for the call, whether it keeps the
+/// returned box or discards it, and releases it on each of its exits.
+#[test]
+fn a_returned_list_transfers_its_release_to_the_caller() {
+    let _guard = lock();
     let mut g = FnBuilder::new("g", &[], Type::Dynamic);
     let one = g.cint(1);
     let boxed = g.boxed(&one, Type::Dynamic);
-    let list = g.list_new(&[&boxed]);
-    g.ret(Some(&list));
+    let returned = g.list_new(&[&boxed]);
+    let _other = g.list_new(&[&boxed]);
+    g.ret(Some(&returned));
     let mut f = FnBuilder::new("module", &[], Type::None);
-    let _read = f.call("g", &[], Type::Dynamic);
+    // The caller discards the returned box: its slot exists and is released.
+    let _discarded = f.call("g", &[], Type::Dynamic);
     f.ret(None);
-    let reason = list_boundary_refusal(
+    let text = lowered_ir(
         &module("list_returned", vec![f.finish(), g.finish()]),
         "list_returned",
         line!(),
     );
+    let mut seen = [false; 3];
+    for (releases, exit) in exits(&text) {
+        let at = match exit {
+            Exit::Value => {
+                assert_eq!(
+                    releases, 1,
+                    "the callee keeps the handle of the returned list and releases the other"
+                );
+                0
+            }
+            Exit::Error => {
+                assert_eq!(releases, 2, "an error return releases everything");
+                1
+            }
+            Exit::Nothing => {
+                assert_eq!(releases, 1, "the caller releases the slot of the call");
+                2
+            }
+        };
+        seen[at] = true;
+    }
     assert!(
-        reason.contains("a list does not cross a function boundary"),
-        "{reason}"
+        seen.iter().all(|seen| *seen),
+        "a value return, an error return and a return of the caller:\n{text}"
     );
+}
+
+/// A list passed to a function that appends to it: the caller reads the
+/// change after the return.
+#[test]
+fn a_list_passed_to_a_function_is_changed_and_read_after_the_return() {
+    let _guard = lock();
+    for env in RUNS {
+        let output = native_source("list_argument", "list_argument", env);
+        assert_eq!(stdout_of(&output), "4\n", "stderr: {}", stderr_of(&output));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_of(&output)
+        );
+    }
+}
+
+/// A list built by a callee is used after the return: its length, a loop
+/// over it inside a function that receives it, and its print; the transfer
+/// holds through two functions, and a list the caller owns and gets back is
+/// released once.
+#[test]
+fn a_list_built_by_a_callee_is_used_after_the_return() {
+    let _guard = lock();
+    for (case, expected) in [
+        ("list_return", "2\n5\n6\n2\n[5, 6]\n"),
+        ("list_return_chain", "[7]\n"),
+        ("list_return_owned", "[1]\n[9]\n[1]\n"),
+    ] {
+        for env in RUNS {
+            let output = native_source(case, case, env);
+            assert_eq!(
+                stdout_of(&output),
+                expected,
+                "{case}: stderr: {}",
+                stderr_of(&output)
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{case}: stderr: {}",
+                stderr_of(&output)
+            );
+        }
+    }
+    // The caller of `choose` owns three slots (its list and the two calls):
+    // the handle of the list it got back stays in the slot of its list, and
+    // the slot of that call holds none.
+    let text = lowered("list_return_owned", "list_return_owned_text", line!());
+    for (releases, exit) in exits(&text) {
+        match exit {
+            Exit::Nothing => assert_eq!(releases, 3, "the caller:\n{text}"),
+            Exit::Value => assert!(
+                releases <= 1,
+                "the callee releases at most its own list:\n{text}"
+            ),
+            Exit::Error => assert_eq!(releases, 1, "the callee:\n{text}"),
+        }
+    }
+}
+
+/// A list a function builds through 100,000 appends in a loop reaches its
+/// caller whole under the hook of the collector, which collects before every
+/// allocation.
+#[test]
+fn a_list_built_in_a_loop_of_100_000_iterations_reaches_the_caller_under_the_hook() {
+    let _guard = lock();
+    let output = native_source(
+        "list_return_loop",
+        "list_return_loop",
+        &[("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")],
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "100000\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_of(&output)
+    );
+}
+
+/// A callee that created a handle and returns on an error releases it: its
+/// error return releases every slot (A10), and the program ends with the
+/// recorded error.
+#[test]
+fn a_callee_that_created_a_handle_and_returns_on_an_error_releases_it() {
+    let _guard = lock();
+    let text = lowered("list_return_error", "list_return_error_text", line!());
+    assert!(
+        exits(&text)
+            .iter()
+            .any(|(releases, exit)| *exit == Exit::Error && *releases == 2),
+        "the callee releases the list it built and the slot of the read that failed:\n{text}"
+    );
+    let output = native_source("list_return_error", "list_return_error", &[]);
+    assert!(
+        stderr_of(&output).contains("index out of range: 5, length 2"),
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_ne!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "stderr: {}", stderr_of(&output));
 }

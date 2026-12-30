@@ -1,0 +1,9 @@
+# Freezes a list a function builds through 100000 appends in a loop: it reaches the caller whole.
+fn build(n: int) -> list
+    xs = []
+    repeat n
+        xs.append(1)
+    return xs
+
+ys = build(100000)
+? ys.len()

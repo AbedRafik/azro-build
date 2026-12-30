@@ -274,7 +274,9 @@ fn the_edges_of_a_while_loop_pass_the_values_of_the_current_iteration() {
 
 #[test]
 fn a_function_outside_the_subset_is_a_diagnostic_not_a_stub() {
-    let source = "fn f(n)\n    for x in [1]\n        ? x\n\n? f(1)\n";
+    // A loop over a range: outside the subset (a loop over a list is
+    // translated, AZ-0099 slice 4c).
+    let source = "fn f(n)\n    for x in range(3)\n        ? x\n\n? f(1)\n";
     let module = azro_parser::parse(source).expect("parses");
     let diagnostics =
         azro_verify_pipeline::translate_module(&module, "stub", source).expect_err("refused");

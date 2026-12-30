@@ -1325,14 +1325,14 @@ fn v2_operand_types() {
             )
         ),
         probe!(
-            "v2_unbox_of_a_dynamic_value",
+            "v2_unbox_of_a_dynamic_value_to_a_string",
             module_of(vec![simple(
                 "f",
                 Type::Int,
                 vec![
                     ci("a", 1),
                     boxed("d", "a", Type::Dynamic),
-                    unboxed("r", "d", Type::Int)
+                    unboxed("r", "d", Type::Str)
                 ],
                 ret(Some("r"))
             )]),
@@ -1340,7 +1340,7 @@ fn v2_operand_types() {
                 "V2",
                 "operand types",
                 "@f/entry/2",
-                "unbox needs a union with the member int for operand 1 and got dynamic"
+                "unbox needs a union with the member str for operand 1 and got dynamic"
             )
         ),
         probe!(

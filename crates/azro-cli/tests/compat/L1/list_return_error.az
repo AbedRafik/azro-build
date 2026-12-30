@@ -1,0 +1,7 @@
+# Freezes a callee that built a list and returns on an error: it releases the handles it created.
+fn build() -> list
+    xs = [1, 2]
+    return xs[5]
+
+ys = build()
+? ys

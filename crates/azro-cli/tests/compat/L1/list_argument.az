@@ -1,0 +1,7 @@
+# Freezes a list passed to a function: the callee appends to it and the caller reads the change after the return.
+fn push(xs: list)
+    xs.append(4)
+
+xs = [1, 2, 3]
+push(xs)
+? xs.len()
