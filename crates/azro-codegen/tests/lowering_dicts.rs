@@ -179,27 +179,34 @@ fn the_lowered_text_of_dicts_names_the_dict_services_as_counted() {
 }
 
 /// The lowered text of the three cases of a boundary of function: no list is
-/// built, and the dict services alone are named except in one place. A
-/// subscript store on a parameter of the callee dispatches on the kind byte
-/// of the box (AZ-0099, TYPES-19; the decision (333)): the arm of a list
-/// names `azro_list_set`, so a list service appears at most once per case,
-/// in that arm alone, although no list is built.
+/// built, and the dict services alone are named except in the arms of the
+/// dispatches. A subscript on a box the IR does not state the kind of (a
+/// `dict` parameter, a dict a callee returned) is lowered as a dispatch on
+/// the kind byte (AZ-0099, TYPES-19; the decision (333)): its arm of a list
+/// names the list service once. So the calls of a list service are counted
+/// per subscript of that kind: the store through the `dict` parameter of
+/// `add` (`dict_argument`); the two reads of the dict `build` returned
+/// (`dict_return`); the two reads of the dicts `choose` returned
+/// (`dict_return_owned`).
 #[test]
 fn the_lowered_text_of_the_boundary_cases_names_a_list_service_in_the_dispatch_arm_alone() {
     let _guard = lock();
-    for case in ["dict_argument", "dict_return", "dict_return_owned"] {
+    for (case, list_get, list_set) in [
+        ("dict_argument", 0, 1),
+        ("dict_return", 2, 0),
+        ("dict_return_owned", 2, 0),
+    ] {
         let text = lowered(case, case, line!());
-        assert_eq!(
-            count_text(&text, &format!("call i32 @{}", abi::R23_LIST_NEW)),
-            0,
-            "{} in {case}:\n{text}",
-            abi::R23_LIST_NEW
-        );
-        for service in [abi::R25_LIST_GET, abi::R26_LIST_SET, abi::R27_LIST_APPEND] {
-            let calls = count_text(&text, &format!("call i32 @{service}"));
-            assert!(
-                calls <= 1,
-                "{service} is named {calls} times in {case}, at most once expected:\n{text}"
+        for (service, calls) in [
+            (abi::R23_LIST_NEW, 0),
+            (abi::R25_LIST_GET, list_get),
+            (abi::R26_LIST_SET, list_set),
+            (abi::R27_LIST_APPEND, 0),
+        ] {
+            assert_eq!(
+                count_text(&text, &format!("call i32 @{service}")),
+                calls,
+                "{service} in {case}:\n{text}"
             );
         }
         assert!(
