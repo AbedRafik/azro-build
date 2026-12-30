@@ -718,6 +718,20 @@ fn top_level_outside(body: &[Stmt], mut outside: Outside) -> Outside {
     outside
 }
 
+/// The refusal of the translation of the module body by the native entry
+/// when it falls on an import (AZ-0121; the decision (372) of the Director):
+/// the body translates as a function, which names the statement as inside
+/// one; an import inside a block of the top level is named as the gate names
+/// it ([`translate::describe_import_at`]), with the refusal of the import
+/// itself when the native path refuses it. Any other construct keeps the
+/// name of the translation of a function body.
+fn import_outside(body: &[Stmt], mut outside: Outside) -> Outside {
+    if let Some(construct) = translate::describe_import_at(body, outside.span) {
+        outside.construct = construct;
+    }
+    outside
+}
+
 /// The module body of `module`: the function that holds the statements of the
 /// top level of the file, as the native entry ([`translate_plain`]) and the
 /// gate ([`verify_module`]) both translate it. It is `@module`
@@ -969,6 +983,9 @@ fn translate_plain(
             Span::new(0, 0),
         )),
         Err(Refusal::Outside(outside)) => {
+            // An import inside a block of the top level is named as the gate
+            // names it (AZ-0121), so that the two entries name it alike.
+            let outside = import_outside(&module_def.body, outside);
             diagnostics.push(TranslationDiagnostic::new(MODULE_BODY, outside, lines));
         }
         Err(Refusal::Ownership(_)) => unreachable!("the module body is never under the modifier"),

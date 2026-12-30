@@ -372,6 +372,12 @@ const FLOAT_CONVERSION: &str = "float";
 /// of a built-in function, which no service answers.
 const LEN: &str = "len";
 
+/// The built-ins the translation recognises by the name of a call: an import
+/// never binds one of their names (AZ-0121; one name, one binding), since the
+/// statement `print(1)` and the expression `print(1)` would otherwise resolve
+/// two ways, the built-in and the import.
+const BUILTINS: &[&str] = &[PRINT, LEN, FLOAT_CONVERSION, RELEASE];
+
 /// The modules the native path knows and the names an import of them binds
 /// (AZ-0121, slice 1): `math` holds `pi` and `sqrt`. A module outside this
 /// table is refused by name, with the table.
@@ -1084,7 +1090,9 @@ fn explicit_statement(stmt: &Stmt) -> &'static str {
 /// What the import statement `stmt` binds: the name and what it names. The
 /// path of the module is one name (`math`); a path of several names
 /// (`a.b`) is a module the native path does not know. `Err` is the construct
-/// of the refusal of the statement, with the list of what is known.
+/// of the refusal of the statement: the module, with the list of what is
+/// known; a name the module does not hold, with the names it holds; or the
+/// bound name, when a built-in carries it ([`BUILTINS`]).
 pub fn imported(stmt: &Stmt) -> Result<(String, Imported), String> {
     let (path, name, alias) = match &stmt.node {
         StmtKind::Import { path, alias } => (path, None, alias),
@@ -1106,7 +1114,7 @@ pub fn imported(stmt: &Stmt) -> Result<(String, Imported), String> {
         })?;
     let Some(name) = name else {
         let bound = alias.clone().unwrap_or_else(|| module.to_owned());
-        return Ok((bound, Imported::Module(module)));
+        return bound_import(bound, Imported::Module(module));
     };
     let function = names
         .iter()
@@ -1120,13 +1128,24 @@ pub fn imported(stmt: &Stmt) -> Result<(String, Imported), String> {
             )
         })?;
     let bound = alias.clone().unwrap_or_else(|| name.clone());
-    Ok((
+    bound_import(
         bound,
         Imported::Function {
             module,
             name: function,
         },
-    ))
+    )
+}
+
+/// The binding of an import under the name `bound`: refused when a built-in
+/// carries the name ([`BUILTINS`]), with `Err` the construct of the refusal.
+fn bound_import(bound: String, imported: Imported) -> Result<(String, Imported), String> {
+    if BUILTINS.contains(&bound.as_str()) {
+        return Err(format!(
+            "an import: `{bound}` is a name of the built-ins; the native path does not re-bind it"
+        ));
+    }
+    Ok((bound, imported))
 }
 
 /// Names the construct of a statement outside the fragment.
@@ -1228,6 +1247,22 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
 /// `while` loop).
 pub fn describe_top_level_at(body: &[Stmt], span: Span) -> Option<String> {
     statement_at(body, span).and_then(describe_top_level)
+}
+
+/// Names the import statement that the translation of the module body
+/// refused at `span`, as [`describe_top_level`] names it: an import inside a
+/// block of the top level, with the text of the gate, or the refusal of the
+/// import itself when the native path refuses it. `None` for any other
+/// statement: the name of the translation of a function body stands for it.
+pub fn describe_import_at(body: &[Stmt], span: Span) -> Option<String> {
+    statement_at(body, span)
+        .filter(|stmt| {
+            matches!(
+                stmt.node,
+                StmtKind::Import { .. } | StmtKind::FromImport { .. }
+            )
+        })
+        .and_then(describe_top_level)
 }
 
 /// The statement of `stmts` that spans `span`, or the one nested in a block
