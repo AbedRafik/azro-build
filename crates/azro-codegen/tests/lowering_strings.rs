@@ -332,14 +332,14 @@ fn a_built_string_crosses_a_function_boundary_as_the_rule_of_the_handle_says() {
         !callee.contains("alloca i64, ptr %concat.handle."),
         "the callee opens no slot for its argument:\n{callee}"
     );
-    for (releases, _, label) in exits_of(&callee) {
+    for (releases, _, label) in exits_of(callee) {
         assert_eq!(
             releases, 0,
             "{label}: the callee releases nothing:\n{callee}"
         );
     }
     let caller = function_text(&text, "main");
-    let exits = exits_of(&caller);
+    let exits = exits_of(caller);
     assert!(
         !exits.is_empty() && exits.iter().all(|(releases, _, _)| *releases == 1),
         "every exit of the caller releases the handle it owns once:\n{caller}"
@@ -363,13 +363,13 @@ fn a_built_string_crosses_a_function_boundary_as_the_rule_of_the_handle_says() {
     );
     let callee = function_text(&text, "g");
     assert_eq!(
-        count_text(&callee, &format!("call i32 @{}", abi::R18_STR_CONCAT)),
+        count_text(callee, &format!("call i32 @{}", abi::R18_STR_CONCAT)),
         2,
         "two concatenations in the callee:\n{callee}"
     );
     let mut everything = false;
     let mut kept = false;
-    for (releases, exit, label) in exits_of(&callee) {
+    for (releases, exit, label) in exits_of(callee) {
         match exit {
             Exit::Value => {
                 assert_eq!(
@@ -395,14 +395,18 @@ fn a_built_string_crosses_a_function_boundary_as_the_rule_of_the_handle_says() {
         "a value exit and an error exit:\n{callee}"
     );
     let caller = function_text(&text, "main");
+    // The builder may give the name of the slot a suffix.
+    let call_slots = caller
+        .lines()
+        .filter(|line| line.contains("= alloca i64") && line.contains("%call.handle."))
+        .count();
     assert_eq!(
-        count_text(&caller, "alloca i64, ptr %call.handle."),
-        1,
+        call_slots, 1,
         "one slot for the handle the call brings back:\n{caller}"
     );
     // The module body holds no call bracket: its exits are its `ret` and
     // the error edge of the call and of the print, each releasing the slot.
-    let exits = exits_of(&caller);
+    let exits = exits_of(caller);
     assert!(
         !exits.is_empty()
             && exits
@@ -444,7 +448,7 @@ fn a_built_string_crosses_a_function_boundary_and_runs_natively() {
             "concat_both",
             "fn g():\n    return \"a\" + \"b\"\nfn f(x: str):\n    ? x + \"!\"\n    return 0\n\
              fn k():\n    t = g()\n    f(t)\n    ? t\n    return t\n? k()\n? k() == \"ab\"\n",
-            "ab!\nab\nab\ntrue\n",
+            "ab!\nab\nab\nab!\nab\ntrue\n",
         ),
         (
             "concat_str_parameter_compares",
@@ -493,7 +497,7 @@ fn a_built_string_crosses_a_function_boundary_and_runs_natively() {
     .expect("the source compiles");
     let callee = function_text(&compiled.ir_before, "f");
     assert_eq!(
-        count_text(&callee, &format!("call i64 @{}", abi::R22_STR_CMP)),
+        count_text(callee, &format!("call i64 @{}", abi::R22_STR_CMP)),
         1,
         "the parameter compares through R22:\n{callee}"
     );
