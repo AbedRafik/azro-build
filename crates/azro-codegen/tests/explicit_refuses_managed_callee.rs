@@ -380,7 +380,7 @@ mod under_llvm {
         else {
             return Err(format!("not an unsupported instruction: {error:?}"));
         };
-        let expected = format!("@h/entry/{index}");
+        let expected = format!("@h/{block}/{index}");
         if position != &expected {
             return Err(format!("the position is {position:?}, not {expected:?}"));
         }
