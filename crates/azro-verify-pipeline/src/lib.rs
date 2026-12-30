@@ -503,6 +503,9 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
             });
         }
         Err(outside) => {
+            // The construct is at the top level of the file, not inside a
+            // function: the gate names it as the top level names it.
+            let outside = top_level_outside(&module_def.body, outside);
             diagnostics.push(TranslationDiagnostic::new(
                 MODULE_BODY,
                 outside.clone(),
@@ -701,6 +704,17 @@ pub fn translate_admitted(
     translate_plain(&module, name, source, &lines)
         .map_err(|error| error.diagnostics(&lines))
         .map(|translated| translated.module)
+}
+
+/// The refusal of the translation of the module body: the construct is a
+/// statement of the top level of the file, so the gate names it as the top
+/// level names it ([`translate::describe_top_level_at`]) and not as a
+/// construct inside a function.
+fn top_level_outside(body: &[Stmt], mut outside: Outside) -> Outside {
+    if let Some(construct) = translate::describe_top_level_at(body, outside.span) {
+        outside.construct = construct;
+    }
+    outside
 }
 
 /// The module body of `module`: the function that holds the statements of the
