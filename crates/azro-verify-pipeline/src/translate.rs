@@ -127,7 +127,8 @@
 //!   AZOP_ADD` on the two operand boxes, which the backend lowers through
 //!   the concatenation service of the managed heap (R18); its result is a
 //!   `dynamic` value the translation knows to be a string, so it prints and
-//!   concatenates again.
+//!   concatenates again. Inside a `mem explicit` function it is refused by
+//!   name (E-MEM-MANAGED): the function creates no managed object.
 //! - The float arithmetic other than `/` and `%` (`+`, `-`, `*`, `**`), the
 //!   comparisons of floats and the unary `-` of a float stayed outside the
 //!   subset until slice R1d, whose rules follow.
@@ -210,7 +211,11 @@
 //! and a release site inside a loop would not be sound), an alignment other
 //! than the default of 8, an element other than `int` or `float`, and every
 //! use of a value of the domain outside the forms above (an argument, a
-//! returned value, a printed value, a condition).
+//! returned value, a printed value, a condition). A construct that creates
+//! a managed object is refused by name too (E-MEM-MANAGED): the
+//! concatenation of two strings today, which the lowering builds on the
+//! managed heap; the call path of an explicit program does no work of the
+//! collector (the decision (226) of the Director).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -264,6 +269,25 @@ const RELEASE: &str = "release";
 fn mem_exit(construct: &str, span: Span) -> Outside {
     Outside::new(
         &format!("{construct} outside a `mem explicit` function ({MEM_EXIT})"),
+        span,
+    )
+}
+
+/// The identifier of the refusal of a construct that creates a managed
+/// object inside a `mem explicit` function (AZ-0145, the decision (226) of
+/// the Director, on the mandate of the owner: the call path of an explicit
+/// program does no work of the collector).
+const MEM_MANAGED: &str = "E-MEM-MANAGED";
+
+/// The refusal of a construct that creates a managed object inside a
+/// `mem explicit` function: the message names the construct and the rule.
+fn mem_managed(construct: &str, span: Span) -> Outside {
+    Outside::new(
+        &format!(
+            "{construct}, which creates a managed object on the managed heap: a `mem explicit` function \
+             creates no managed object, so that its call path does no work of the collector \
+             ({MEM_MANAGED})"
+        ),
         span,
     )
 }
@@ -2125,7 +2149,13 @@ impl<'a> Builder<'a> {
     /// `release(o)`: a call of the name `release` that no parameter, no local
     /// and no function of the file binds, with one positional argument
     /// (AZ-0145, section 1.4: the release is recognised by its name, as
-    /// `print` is). `None` in an ordinary function, where the name is a call.
+    /// `print` is). `None` in an ordinary function, where the name is a call,
+    /// and for a call of any other name or with another number of
+    /// arguments: that call is decided by the rules of every call
+    /// ([`Builder::call`]). The argument is read only once the
+    /// conditions hold (`then`, not `then_some`: the closure runs after the
+    /// test), so a call with no argument is not an index out of bounds
+    /// (AZ-0145, the repair of F-T17-3 of TYPES-17).
     fn release_call<'e>(&self, expr: &'e Expr) -> Option<&'e Expr> {
         if !self.explicit {
             return None;
@@ -2146,7 +2176,7 @@ impl<'a> Builder<'a> {
             && !self.env.contains_key(name)
             && !self.is_function_of_file(name)
             && args.len() == 1)
-            .then_some(&args[0])
+            .then(|| &args[0])
     }
 
     /// `release(o)`: the explicit release of an owner (R21 at run time). The
@@ -3438,12 +3468,28 @@ impl<'a> Builder<'a> {
     /// lowers through R18. The result has the type `dynamic` and is recorded
     /// as a string, so it prints as a box and concatenates again. It does
     /// not cross a function boundary: the backend refuses that.
+    ///
+    /// Inside a `mem explicit` function the concatenation is refused by name
+    /// (AZ-0145, the decision (226) of the Director; V39-1 of VERIFY-39; the
+    /// section 1.1 of `HYBRID_MEMORY_AND_AI_VERIFICATION.md`: no collector
+    /// executes on the call path of an explicit program). It creates a
+    /// managed object, a string on the managed heap, and its lowering puts
+    /// the services R18 and R19 on the call path of the function. This is
+    /// the single place the concatenation is built, so a binding, an
+    /// argument of a call and an augmented assignment are all refused here,
+    /// before anything is emitted for it.
     fn string_concatenation(
         &mut self,
         lhs: ValueId,
         rhs: ValueId,
         span: Span,
     ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(mem_managed(
+                "the concatenation of two strings with `+` or `+=`",
+                span,
+            ));
+        }
         let lhs = if self.type_of(&lhs) == Type::Str {
             self.boxed_as(&lhs, Type::Dynamic, span)
         } else {

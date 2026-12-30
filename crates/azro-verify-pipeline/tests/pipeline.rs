@@ -299,6 +299,81 @@ fn a_call_into_another_file_is_unknown() {
     );
 }
 
+/// The same interprocedural UNKNOWN with a file of functions alone (the
+/// condition C3 of VERIFY-40): without the import at the top level, the gate
+/// translates the module body and refuses nothing at the top level, and the
+/// obligation of `twice` is still UNKNOWN, because the callee `helper` is no
+/// function of the file. The file fails closed: no artifact, and the native
+/// entry refuses it with the single refusal of the gate.
+#[test]
+fn a_call_into_another_file_is_unknown_with_a_file_of_functions_alone() {
+    let source = "@verify contracts\nfn twice(x: int) -> int:\n    ensures result == x + x\n    helper(x) + x\n";
+    let report = pipe_report(source);
+    // Nothing is outside the verified fragment: the refusal is the
+    // obligation alone, an UNKNOWN of the contract of the callee.
+    assert!(report.diagnostics.is_empty(), "{}", pipe_lines(&report));
+    assert!(!report.artifact_permitted, "{}", pipe_lines(&report));
+    let unknown: Vec<&Finding> = report
+        .failed()
+        .iter()
+        .filter(|finding| finding.function == "@twice")
+        .filter(|finding| {
+            matches!(
+                &finding.outcome,
+                Outcome::Unknown {
+                    limit: azro_analysis::vocabulary::Limit::Unsupported(what),
+                } if what == "interprocedural: the contract of `@helper` is not in the file"
+            )
+        })
+        .collect();
+    assert_eq!(unknown.len(), 1, "{}", pipe_lines(&report));
+    assert_eq!(
+        unknown[0].property,
+        Property::Contracts,
+        "{}",
+        pipe_lines(&report)
+    );
+    // The position of the call, the fourth line of the file.
+    assert_eq!(
+        unknown[0].position.map(|loc| loc.line),
+        Some(4),
+        "{}",
+        pipe_lines(&report)
+    );
+    // The findings are those of `twice` and of the module body, which is
+    // empty; none of `helper`.
+    assert!(
+        report
+            .findings()
+            .iter()
+            .all(|finding| finding.function == "@twice" || finding.function == "@module"),
+        "{}",
+        pipe_lines(&report)
+    );
+    assert!(
+        report.describe().iter().any(|line| line.contains("twice")
+            && line.contains("helper")
+            && line.contains("UNKNOWN")),
+        "{}",
+        pipe_lines(&report)
+    );
+    // The native entry: the single refusal of the gate, before any
+    // translation, on the module body at 1:1.
+    let module = azro_parser::parse(source).expect("the source parses");
+    let diagnostics = azro_verify_pipeline::translate_module(&module, "program", source)
+        .expect_err("the gate refuses the file");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].function, "module");
+    assert_eq!((diagnostics[0].line, diagnostics[0].column), (1, 1));
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("a verified file the verification refuses"),
+        "{}",
+        diagnostics[0].message
+    );
+}
+
 #[test]
 fn a_forged_certificate_is_rejected() {
     let dir = pipe_temp_dir("forged");
@@ -1716,4 +1791,194 @@ fn an_ordinary_file_publishes_no_explicit_function() {
     );
     assert!(translated.explicit.is_empty());
     assert_eq!(translated.module.functions.len(), 2);
+}
+
+// ----- the repairs of LANG-14 (AZ-0145): the decisions (222) and (226) -----
+
+/// A call by name with no argument inside a `mem explicit` function is a
+/// call like any other (F-T17-3 of TYPES-17; the decision (222)).
+/// `release_call` read `args[0]` before it counted the arguments, and the
+/// translation panicked on every call without an argument. A callee of the
+/// file that takes no parameter translates, as it does in an ordinary
+/// function; a name that is no function of the file is refused by name, as
+/// an ordinary function refuses it; `release` without its one argument is
+/// no release, and its call is refused like any call of an unknown name.
+#[test]
+fn a_call_by_name_with_no_argument_inside_a_mem_explicit_function_is_decided_like_any_call() {
+    // The reproducer of F-T17-3: `g` is a function of the file with no
+    // parameter; the call translates and the function is published.
+    let reproducer = "fn g() -> int:\n    return 1\nfn f() mem explicit -> int:\n    let a = g()\n    return a\n";
+    let translated = translate_ok(reproducer, "reproducer");
+    assert!(
+        translated.explicit.contains_key("f"),
+        "the function is published"
+    );
+    assert!(
+        !translated.explicit.contains_key("g"),
+        "`g` is an ordinary function"
+    );
+
+    // A name that is no function of the file: refused by name, inside a
+    // `mem explicit` function as inside an ordinary one, at the same place.
+    let unknown = "a call of `g`, which is not a function of the file";
+    refused_at(
+        "fn f() mem explicit -> int:\n    let a = g()\n    return a\n",
+        "explicit-unknown",
+        unknown,
+        2,
+        13,
+    );
+    refused_at(
+        "fn f() -> int:\n    let a = g()\n    return a\n",
+        "ordinary-unknown",
+        unknown,
+        2,
+        13,
+    );
+    // `release` with no argument and with two: never the release, which
+    // takes one owner, but a call of a name that is no function of the
+    // file, at the statement.
+    for (name, source, line) in [
+        (
+            "release-none",
+            "fn f() mem explicit -> int:\n    release()\n    return 1\n",
+            2,
+        ),
+        (
+            "release-two",
+            "fn f() mem explicit -> int:\n    own o = alloc int(1)\n    \
+             release(o, o)\n    return *o\n",
+            3,
+        ),
+    ] {
+        refused_at(
+            source,
+            name,
+            "a call of `release`, which is not a function of the file",
+            line,
+            5,
+        );
+    }
+    // A call with no argument as the statement of a `release` site, and as
+    // the value of a `return`: decided, never a panic.
+    translate_ok(
+        "fn g() -> int:\n    return 1\nfn f() mem explicit -> int:\n    own o = alloc int(1)\n    \
+         g()\n    return *o\n",
+        "statement",
+    );
+    translate_ok(
+        "fn g() -> int:\n    return 1\nfn f() mem explicit -> int:\n    return g()\n",
+        "returned",
+    );
+}
+
+/// The identifier of the refusal of a managed object inside a `mem explicit`
+/// function, as the diagnostics of the translation carry it.
+const MEM_MANAGED: &str = "E-MEM-MANAGED";
+
+/// A `mem explicit` function creates no managed object (AZ-0145; the
+/// decision (226) of the Director, on the mandate of the owner: no work of
+/// the collector on the call path of an explicit program; V39-1 of
+/// VERIFY-39). The concatenation of two strings builds a string on the
+/// managed heap, through the services R18 and R19: it is refused by name
+/// in a binding, as an argument of a call, in a `?`, and as an augmented
+/// assignment; the file is refused and nothing is produced for it.
+#[test]
+fn a_concatenation_inside_a_mem_explicit_function_is_refused_by_name() {
+    for (name, source, line, column) in [
+        (
+            "binding",
+            "fn f() mem explicit:\n    let s = \"a\" + \"b\"\n    ? s\n",
+            2,
+            13,
+        ),
+        (
+            "print",
+            "fn f() mem explicit:\n    print(\"a\" + \"b\")\n",
+            2,
+            11,
+        ),
+        (
+            "question",
+            "fn f() mem explicit:\n    ? \"a\" + \"b\"\n",
+            2,
+            7,
+        ),
+        (
+            "augmented",
+            "fn f() mem explicit:\n    let s = \"a\"\n    s += \"b\"\n",
+            3,
+            5,
+        ),
+        (
+            "chain",
+            "fn f() mem explicit:\n    let s = \"a\" + \"b\" + \"c\"\n",
+            2,
+            13,
+        ),
+    ] {
+        // The diagnostic names the construct, the rule and the identifier.
+        refused_at(source, name, "E-MEM-MANAGED", line, column);
+        let diagnostics = refusals(source, name);
+        assert_eq!(diagnostics.len(), 1, "{name}: {diagnostics:?}");
+        let message = &diagnostics[0].3;
+        for part in [
+            "the concatenation of two strings",
+            "a `mem explicit` function creates no managed object",
+            MEM_MANAGED,
+        ] {
+            assert!(
+                message.contains(part),
+                "{name}: {message:?} does not name {part:?}"
+            );
+        }
+        // The native entry fails closed: no module for the file, and the one
+        // diagnostic of the refusal.
+        let module = azro_parser::parse(source).expect("the source parses");
+        let diagnostics =
+            translate_module(&module, name, source).expect_err("the native entry refuses the file");
+        assert_eq!(diagnostics.len(), 1, "{name}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].function, "f", "{name}");
+        assert_eq!(
+            (diagnostics[0].line, diagnostics[0].column),
+            (line, column),
+            "{name}"
+        );
+    }
+}
+
+/// An ordinary function still concatenates: the refusal is that of the
+/// explicit domain alone. The module body concatenates too.
+#[test]
+fn an_ordinary_function_still_concatenates() {
+    let translated = translate_ok(
+        "fn f():\n    let s = \"a\" + \"b\"\n    ? s\n\n? \"a\" + \"b\"\n",
+        "ordinary",
+    );
+    assert!(translated.explicit.is_empty());
+    let concatenations = |name: &str| {
+        translated
+            .module
+            .functions
+            .iter()
+            .filter(|function| function.name.as_str() == name)
+            .flat_map(|function| &function.blocks)
+            .flat_map(|block| &block.instrs)
+            .filter(|instruction| {
+                matches!(
+                    instruction.op,
+                    azro_ir::Op::DynBinop {
+                        op: azro_ir::OperatorCode::Add,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(concatenations("f"), 1, "the function `f` concatenates");
+    assert_eq!(
+        concatenations(azro_verify_pipeline::MODULE_BODY),
+        1,
+        "the module body concatenates"
+    );
 }
