@@ -418,7 +418,7 @@ fn two_owners_across_a_call_are_released_once_on_the_failure_and_once_on_the_ret
             output.status.code(),
             stdout.as_str(),
             stderr.matches(RELEASED).count(),
-            stderr.replace(RELEASED, "")
+            stderr.replace(RELEASED, "").as_str()
         ),
         (Some(1), "", 2, DIVISION_BY_ZERO),
         "{stderr}"
