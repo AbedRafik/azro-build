@@ -3483,30 +3483,31 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .append_basic_block(self.value, "global.register");
         let plain = self.context.append_basic_block(self.value, "global.plain");
         let done = self.context.append_basic_block(self.value, "global.done");
-        let build = |error: BuilderError| self.llvm(position, error);
         let payload = self
             .builder
             .build_extract_value(boxed, 1, "")
-            .map_err(build)?
+            .map_err(|error| self.llvm(position, error))?
             .into_int_value();
         // A handle of the thread carries its generation in bits 32 to 63;
         // the all-zero handle and a global one carry nothing there.
         let bits = self
             .builder
             .build_right_shift(payload, self.abi.i64.const_int(32, false), false, "")
-            .map_err(build)?;
+            .map_err(|error| self.llvm(position, error))?;
         let carries = self
             .builder
             .build_int_compare(IntPredicate::NE, bits, self.abi.i64.const_zero(), "")
-            .map_err(build)?;
+            .map_err(|error| self.llvm(position, error))?;
         self.builder
             .build_conditional_branch(carries, register, plain)
-            .map_err(build)?;
+            .map_err(|error| self.llvm(position, error))?;
         self.builder.position_at_end(plain);
-        self.builder.build_store(out, boxed).map_err(build)?;
+        self.builder
+            .build_store(out, boxed)
+            .map_err(|error| self.llvm(position, error))?;
         self.builder
             .build_unconditional_branch(done)
-            .map_err(build)?;
+            .map_err(|error| self.llvm(position, error))?;
         self.builder.position_at_end(register);
         let service = self.abi.global_register.ok_or_else(|| {
             self.internal(
@@ -3522,34 +3523,38 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 &[self.ctx().into(), payload.into(), out_handle.into()],
                 "",
             )
-            .map_err(build)?;
+            .map_err(|error| self.llvm(position, error))?;
         let status = self.status(call, position)?;
         self.branch_on_error(status, position)?;
         let handle = self
             .builder
             .build_load(self.abi.i64, out_handle, "")
-            .map_err(build)?
+            .map_err(|error| self.llvm(position, error))?
             .into_int_value();
         let meta = self
             .builder
             .build_extract_value(boxed, 0, "")
-            .map_err(build)?
+            .map_err(|error| self.llvm(position, error))?
             .into_int_value();
         let registered = self
             .abi
             .value
             .const_named_struct(&[meta.into(), handle.into()]);
-        self.builder.build_store(out, registered).map_err(build)?;
+        self.builder
+            .build_store(out, registered)
+            .map_err(|error| self.llvm(position, error))?;
         self.builder
             .build_unconditional_branch(done)
-            .map_err(build)?;
+            .map_err(|error| self.llvm(position, error))?;
         self.builder.position_at_end(done);
         let stored = self
             .builder
             .build_load(self.abi.value, out, "")
-            .map_err(build)?
+            .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
-        self.builder.build_store(global, stored).map_err(build)?;
+        self.builder
+            .build_store(global, stored)
+            .map_err(|error| self.llvm(position, error))?;
         Ok(())
     }
 

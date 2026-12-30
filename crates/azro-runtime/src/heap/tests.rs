@@ -3776,8 +3776,11 @@ mod scenarios {
         assert_eq!(status, err::OK, "{}", ctx.text);
         let (status, dict) = dict_new(&mut ctx, &[int_box(1)], &[int_box(2)]);
         assert_eq!(status, err::OK, "{}", ctx.text);
-        let list_handle = stored_into_a_binding(&mut ctx, &list);
-        let dict_handle = stored_into_a_binding(&mut ctx, &dict);
+        let list_handle = heap::global_register(&mut ctx, list.payload).expect("the slot");
+        let dict_handle = heap::global_register(&mut ctx, dict.payload).expect("the slot");
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+        assert_eq!(release(&mut ctx, dict.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0, "no frame holds the values");
         let list_binding = binding_box(&list, list_handle);
         let dict_binding = binding_box(&dict, dict_handle);
         assert!(heap::collect(&mut ctx).expect("the pause moves both objects"));
