@@ -189,7 +189,7 @@ mod with_llvm {
 
     #[test]
     fn run_of_a_refused_file_is_a_refusal_and_never_runs_the_interpreter() {
-        let text = "for x in [1, 2]\n    ? x\n";
+        let text = "for x in range(2)\n    ? x\n";
         let module = azro_parser::parse(text).expect("parses");
         let failure = azro_cli::native::run(Path::new("for.az"), text, &module)
             .expect_err("the file is refused");

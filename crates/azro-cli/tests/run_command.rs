@@ -121,7 +121,7 @@ mod with_llvm {
     fn a_file_outside_the_subset_is_refused_with_its_construct() {
         let dir = temp_dir("for");
         let program = dir.join("for.az");
-        fs::write(&program, "for x in [1, 2]\n    ? x\n").expect("the program is written");
+        fs::write(&program, "for x in range(2)\n    ? x\n").expect("the program is written");
         for output in both_run(&program) {
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             assert!(output.stdout.is_empty(), "{output:?}");
