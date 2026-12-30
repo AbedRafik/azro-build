@@ -744,22 +744,20 @@ fn an_owner_held_across_a_failing_division_is_released_once() {
         );
         // The block that raises is the error edge of the division: it enters
         // the block of error handling, whose label follows it.
+        let code = if *error == MODULO_BY_ZERO {
+            azro_ir::ErrorCode::ModByZero
+        } else {
+            azro_ir::ErrorCode::DivByZero
+        };
         assert!(
-            raise_enters_the_error_block(
-                &text,
-                if *error == MODULO_BY_ZERO {
-                    azro_ir::ErrorCode::ModByZero
-                } else {
-                    azro_ir::ErrorCode::DivByZero
-                }
-            ),
+            raise_enters_the_error_block(text, code),
             "{division}: the block that raises does not enter the block of error handling:\n{text}"
         );
-        let err = block(&text, "b_err");
+        let err = block(text, "b_err");
         assert_eq!(err.matches(R21_CALL).count(), 0, "{division}: {err}");
-        under_a_flag(&text, err, "a");
+        under_a_flag(text, err, "a");
         assert!(
-            block(&text, &after_of(&rung_label(&text, "a"))).contains("ret i64"),
+            block(text, &after_of(&rung_label(text, "a"))).contains("ret i64"),
             "{division}:\n{text}"
         );
         // The native run: the divisor is zero, the division fails, and the

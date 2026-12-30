@@ -1546,23 +1546,26 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// The error return of a terminator that raises (`ret_err`, `raise`) in
-    /// the block it stands. In the block of error handling the ladder has
-    /// run already ([`Self::lower_plan_at`], AZ-0145, slice 2), so the error
-    /// return follows; in any other block of a `mem explicit` function the
-    /// lowering refuses the terminator by name: the analysis builds the
-    /// ladder from the error edges the translation records, and the
-    /// translation emits `ret_err` in the block of error handling alone and
-    /// `raise` nowhere (BACKEND-70, AZ-0145), so an emitter that produced one
-    /// elsewhere would reach the ladder with a state the tables never
+    /// the block `label` of the IR it stands. In the block of error handling
+    /// the ladder has run already ([`Self::lower_plan_at`], AZ-0145, slice
+    /// 2), so the error return follows; in any other block of a `mem explicit`
+    /// function the lowering refuses the terminator by name: the analysis
+    /// builds the ladder from the error edges the translation records, and
+    /// the translation emits `ret_err` in the block of error handling alone
+    /// and `raise` nowhere (BACKEND-70, AZ-0145), so an emitter that produced
+    /// one elsewhere would reach the ladder with a state the tables never
     /// considered: an owner released twice or never. An ordinary function
     /// holds no owner of the domain and makes the error return as before.
+    /// The block is read from the IR, not from the builder: a ladder whose
+    /// rungs are under a flag leaves the builder in the continuation of its
+    /// last rung, a block appended after the block of error handling.
     fn raising_terminator_return(
         &self,
         position: &str,
         terminator: &str,
+        label: &str,
     ) -> Result<(), LoweringError> {
-        let at_error_block = self.builder.get_insert_block() == self.err_block;
-        if self.release_plan.is_some() && !at_error_block {
+        if self.release_plan.is_some() && label != "err" {
             return Err(unsupported(
                 position,
                 format!("{terminator} in a block other than the block of error handling"),
@@ -2414,7 +2417,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             },
             true,
         )?;
-        self.lower_terminator(&block.term, &self.position(label, block.instrs.len()))
+        self.lower_terminator(
+            &block.term,
+            &self.position(label, block.instrs.len()),
+            label,
+        )
     }
 
     /// The boxed form of a scalar: the kind byte in `meta`, the payload in
@@ -4485,6 +4492,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         &mut self,
         terminator: &'f Terminator,
         position: &str,
+        label: &str,
     ) -> Result<(), LoweringError> {
         let predecessor = self
             .builder
@@ -4529,13 +4537,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Terminator::Ret { value: None, .. } => {
                 self.return_value(None, position, &BTreeSet::new())?
             }
-            Terminator::RetErr => self.raising_terminator_return(position, "ret_err")?,
+            Terminator::RetErr => self.raising_terminator_return(position, "ret_err", label)?,
             Terminator::Raise { code, .. } => {
                 let code_value = self.abi.i32.const_int(abi::error_code(*code) as u64, true);
                 self.builder
                     .build_call(self.abi.raise, &[self.ctx().into(), code_value.into()], "")
                     .map_err(|error| self.llvm(position, error))?;
-                self.raising_terminator_return(position, "raise")?
+                self.raising_terminator_return(position, "raise", label)?
             }
             Terminator::RaiseType { .. } | Terminator::RaiseUndefined { .. } => {
                 return Err(unsupported(
