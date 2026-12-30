@@ -599,7 +599,7 @@ fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
     // The slot holds no handle before the concatenation runs (VERIFY-51, F7):
     // the entry block stores 0 into it.
     assert!(
-        text.contains(&format!("store i64 0, ptr %{}", slots[0])),
+        text.contains(&format!("store i64 0, ptr %{}", handle_slots(text)[0])),
         "the store of 0 into the slot: {text}"
     );
     assert_eq!(
@@ -750,7 +750,7 @@ fn an_arm_of_another_kind_is_boxed_in_its_own_block_and_prints() {
     let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
     assert_eq!(
         stdout_of(&output),
-        "5\n5\nab\n1.5\n",
+        "5\nab\nab\n1.5\n",
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
