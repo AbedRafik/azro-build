@@ -5,7 +5,10 @@
 //! times, R26 once and R24 once, and no concatenation of strings; every exit
 //! of the module body releases the eleven handles of its six lists and its
 //! five reads through R19 (the rule of the handle); a float index is checked
-//! through R16 before R25.
+//! through R16 before R25; a list passed as an argument or returned is
+//! refused at the boundary of function (C1 of VERIFY-41), on Typed IR built
+//! with [`common::FnBuilder`]: the translation types a parameter without an
+//! annotation as an `int`, so no program of the subset passes a list.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -14,8 +17,12 @@ mod common;
 use std::sync::Mutex;
 
 use azro_codegen::abi;
-use azro_codegen::{CompileOptions, Optimization, compile_source};
+use azro_codegen::{
+    CodegenError, CompileOptions, LoweringError, Optimization, compile_slice, compile_source,
+};
+use azro_ir::Type;
 use common::source;
+use common::{FnBuilder, module};
 
 /// LLVM's target initialisation is not a per-context service: the tests of
 /// this binary take this lock so that they do not initialise it concurrently.
@@ -206,4 +213,68 @@ fn list_append_calls_r27_once() {
         "{text}"
     );
     every_exit_releases(&text, 1, 2);
+}
+
+/// The refusal of the lowering for a module where a value that may carry a
+/// handle leaves its function: the reason names a list (the text of
+/// `LIST_BOUNDARY`, a constant of the lowering).
+fn list_boundary_refusal(ir: &azro_ir::Module, tag: &str, line: u32) -> &'static str {
+    azro_ir::verify::verify_module(ir).expect("the module is valid Typed IR");
+    let error =
+        compile_slice(ir, &options(tag, line)).expect_err("a list does not leave its function");
+    let CodegenError::Lowering(LoweringError::Unsupported { reason, .. }) = error else {
+        panic!("{tag}: the lowering must refuse the list as an unsupported construct: {error:?}");
+    };
+    reason
+}
+
+/// A list does not cross a boundary of function (C1 of VERIFY-41): a list
+/// passed as an argument and a list returned are refused with the reason of a
+/// list, since the function releases the handle on each of its exits and the
+/// receiver would hold a released handle. A read element, which may carry a
+/// handle, is refused the same way.
+#[test]
+fn a_list_does_not_cross_a_function_boundary() {
+    let _guard = lock();
+    for (tag, element) in [("list_argument", false), ("read_argument", true)] {
+        let mut g = FnBuilder::new("g", &[("x", Type::Dynamic)], Type::None);
+        g.ret(None);
+        let mut f = FnBuilder::new("module", &[], Type::None);
+        let one = f.cint(1);
+        let boxed = f.boxed(&one, Type::Dynamic);
+        let list = f.list_new(&[&boxed]);
+        let argument = if element {
+            let zero = f.cint(0);
+            f.list_get(&list, &zero)
+        } else {
+            list.clone()
+        };
+        f.call("g", &[&argument], Type::None);
+        f.ret(None);
+        let reason =
+            list_boundary_refusal(&module(tag, vec![f.finish(), g.finish()]), tag, line!());
+        assert!(
+            reason.contains("a list does not cross a function boundary"),
+            "{tag}: {reason}"
+        );
+        assert!(reason.contains("releases its handle"), "{tag}: {reason}");
+    }
+    // A list returned.
+    let mut g = FnBuilder::new("g", &[], Type::Dynamic);
+    let one = g.cint(1);
+    let boxed = g.boxed(&one, Type::Dynamic);
+    let list = g.list_new(&[&boxed]);
+    g.ret(Some(&list));
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let _read = f.call("g", &[], Type::Dynamic);
+    f.ret(None);
+    let reason = list_boundary_refusal(
+        &module("list_returned", vec![f.finish(), g.finish()]),
+        "list_returned",
+        line!(),
+    );
+    assert!(
+        reason.contains("a list does not cross a function boundary"),
+        "{reason}"
+    );
 }

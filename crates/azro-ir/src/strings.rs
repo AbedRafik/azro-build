@@ -20,7 +20,7 @@
 //!
 //! # The rules
 //!
-//! [`string_plan`] computes the greatest fixpoint of four rules over the
+//! [`string_plan`] computes the greatest fixpoint of five rules over the
 //! blocks of the function:
 //!
 //! 1. The `box` of a value of type `str` is a string box, static
@@ -36,6 +36,9 @@
 //!    then proves nothing about it, whatever the other edges pass.
 //! 4. Every block whose terminator exits the function (`ret`, `ret_err` or
 //!    `raise`) is an exit.
+//! 5. The result of a `list.new` or of a `list.get` is a list or the element
+//!    of one read through its handle (AZ-0099, slice 4b): it may carry a
+//!    handle, and is never a string box.
 //!
 //! Rule 3 is applied optimistically, since a loop header receives its own
 //! parameter back through its back edge: every parameter of a block an edge
@@ -47,17 +50,19 @@
 //! header's is, and the entry edge passes one), while a parameter with a
 //! mixed edge is withdrawn in the first round.
 //!
-//! Nothing else is a string box. A parameter of the function is one never:
-//! nothing in the function proves what a caller passes. The result of a call,
-//! an `unbox`, the read of a slot or the box of a value of another type is one
-//! neither. The verifier refuses such a value as a `dynamic` operand of the
-//! six comparisons, and the lowering builds no concatenation on it.
+//! Nothing else is a string box, and nothing else may carry a handle. A
+//! parameter of the function is one never: nothing in the function proves
+//! what a caller passes. The result of a call, an `unbox`, the read of a slot
+//! or the box of a value of another type is one neither. The verifier refuses
+//! such a value as a `dynamic` operand of the six comparisons, and the
+//! lowering builds no concatenation on it.
 //!
-//! A block parameter that receives a concatenation result on one edge *may*
-//! carry a handle on that edge: [`StringPlan::managed`] follows any edge,
-//! since the function keeps the handle alive whatever edge is taken, while
-//! [`StringPlan::strings`] follows every edge, since a service that receives
-//! the box must find a string on every path.
+//! A block parameter that receives a concatenation result, a new list or a
+//! read element on one edge *may* carry a handle on that edge:
+//! [`StringPlan::managed`] follows any edge, since the function keeps the
+//! handle alive whatever edge is taken, while [`StringPlan::strings`] follows
+//! every edge, since a service that receives the box must find a string on
+//! every path.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -70,10 +75,11 @@ pub struct StringPlan<'a> {
     /// The values a concatenation defines: each registers a handle, and the
     /// function releases every one of them on each of its exits.
     pub concatenations: BTreeSet<&'a str>,
-    /// The values that may carry a handle: a concatenation result, or a block
-    /// parameter one of them reaches through an edge. Such a value stays in
-    /// its function: the lowering refuses it as an argument or a returned
-    /// value, since the function releases the handle on its exit.
+    /// The values that may carry a handle: a concatenation result, a new list
+    /// or a read element (`list.new`, `list.get`), or a block parameter one
+    /// of them reaches through an edge. Such a value stays in its function:
+    /// the lowering refuses it as an argument or a returned value, since the
+    /// function releases the handle on its exit.
     pub managed: BTreeSet<&'a str>,
     /// The values that are string boxes on every path, static
     /// (`AZVK_STR_STATIC`, the `box` of a `str`) or managed (`AZVK_STR`): the
@@ -135,7 +141,7 @@ fn edges(term: &Terminator) -> Vec<(&Label, &[ValueId])> {
     }
 }
 
-/// The string plan of `function`: the greatest fixpoint of the four rules of
+/// The string plan of `function`: the greatest fixpoint of the five rules of
 /// the module over its blocks.
 #[must_use]
 pub fn string_plan(function: &Function) -> StringPlan<'_> {
@@ -185,7 +191,7 @@ pub fn string_plan(function: &Function) -> StringPlan<'_> {
         .flat_map(|(_, block)| block.params.iter().map(|param| param.name.as_str()))
         .collect();
     loop {
-        // Rules 1, 2 and 4 under the assumption, to their fixpoint.
+        // Rules 1, 2, 4 and 5 under the assumption, to their fixpoint.
         let mut plan = StringPlan {
             strings: assumed.clone(),
             ..StringPlan::default()
@@ -212,6 +218,11 @@ pub fn string_plan(function: &Function) -> StringPlan<'_> {
                             changed |= plan.strings.insert(id);
                             changed |= plan.managed.insert(id);
                             changed |= plan.concatenations.insert(id);
+                        }
+                        // Rule 5: a new list and a read element may carry a
+                        // handle.
+                        Op::ListNew { .. } | Op::ListGet { .. } => {
+                            changed |= plan.managed.insert(id);
                         }
                         _ => {}
                     }
@@ -647,5 +658,88 @@ mod tests {
         assert_eq!(plan.strings, BTreeSet::from(["bx", "c"]));
         assert!(!plan.is_string_box(&value("x")));
         assert!(!plan.is_string_box(&value("bxx")));
+    }
+
+    /// `%l = list.new [%element] -> dynamic`.
+    fn list_new(list: &str, elements: &[&str]) -> Instruction {
+        Instruction {
+            result: Some(value(list)),
+            ty: Some(Type::Dynamic),
+            op: Op::ListNew {
+                elements: elements.iter().map(|element| value(element)).collect(),
+            },
+            loc: SourceLoc::new(1, 1),
+        }
+    }
+
+    /// `%e = list.get %list, %index -> dynamic`.
+    fn list_get(element: &str, list: &str, index: &str) -> Instruction {
+        Instruction {
+            result: Some(value(element)),
+            ty: Some(Type::Dynamic),
+            op: Op::ListGet {
+                list: value(list),
+                index: value(index),
+            },
+            loc: SourceLoc::new(1, 1),
+        }
+    }
+
+    /// The list forms (AZ-0099, slice 4b; the rule of the lists): the results
+    /// of `list.new` and of `list.get` may carry a handle, so the plan names
+    /// them; a block parameter an edge passes one of them to may too, even
+    /// when another edge passes it a box that is not a list; and nothing else
+    /// does: not the box of an element, not the length, not the parameter
+    /// every edge passes the box of the element to. The list forms prove no
+    /// string box and name no exit.
+    #[test]
+    fn the_plan_names_the_results_of_the_list_forms_and_their_block_parameters() {
+        // `%one = const.int 1`, `%bone = box %one`, `%l = list.new [%bone]`,
+        // `%i = const.int 0`, `%e = list.get %l, %i`, `%n = list.len %l`;
+        // `br %cond, merge(%e, %bone), merge(%bone, %e)`.
+        let mut entry = boxed_int();
+        entry.push(list_new("l", &["bone"]));
+        entry.push(int("i", 0));
+        entry.push(list_get("e", "l", "i"));
+        entry.push(Instruction {
+            result: Some(value("n")),
+            ty: Some(Type::Int),
+            op: Op::ListLen { list: value("l") },
+            loc: SourceLoc::new(1, 1),
+        });
+        let edge = |args: [&str; 2]| Edge {
+            target: Label::new("merge".to_owned()),
+            args: args.map(value).into_iter().collect(),
+        };
+        let term = Terminator::Br {
+            cond: value("cond"),
+            then_edge: edge(["e", "bone"]),
+            else_edge: edge(["bone", "e"]),
+            loc: SourceLoc::new(1, 1),
+        };
+        let mut function = plan_function(vec![("entry", entry, term)]);
+        function.blocks.push(Block {
+            label: Label::new("merge".to_owned()),
+            params: vec![param("merge.first"), param("merge.second")],
+            instrs: Vec::new(),
+            term: ret(),
+        });
+        let plan = string_plan(&function);
+        // Each parameter receives the read on one edge: both may carry its
+        // handle, whatever the other edge passes.
+        assert_eq!(
+            plan.managed,
+            BTreeSet::from(["l", "e", "merge.first", "merge.second"])
+        );
+        // The same function whose edges both pass the box of the element at
+        // the second position: the second parameter carries no handle.
+        if let Terminator::Br { else_edge, .. } = &mut function.blocks[0].term {
+            else_edge.args = vec![value("e"), value("bone")];
+        }
+        let plan = string_plan(&function);
+        assert_eq!(plan.managed, BTreeSet::from(["l", "e", "merge.first"]));
+        assert!(plan.concatenations.is_empty());
+        assert!(plan.strings.is_empty());
+        assert_eq!(plan.exits, BTreeSet::from(["merge"]));
     }
 }

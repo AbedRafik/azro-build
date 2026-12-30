@@ -511,9 +511,18 @@ impl Builder {
     }
 }
 
-/// Whether the row of an operation defines a value.
+/// Whether the row of an operation defines a value: every row but the store
+/// of a box, `print`, the release of a block of the explicit domain and the
+/// two list forms that change a list in place (R1 of the verifier).
 fn has_result(op: &Op) -> bool {
-    !matches!(op, Op::StoreBox { .. } | Op::Print { .. })
+    !matches!(
+        op,
+        Op::StoreBox { .. }
+            | Op::Print { .. }
+            | Op::MemBlockRelease { .. }
+            | Op::ListSet { .. }
+            | Op::ListAppend { .. }
+    )
 }
 
 /// The operands of an instruction.
@@ -898,4 +907,59 @@ pub fn emit(
     f.blocks.extend(builder.blocks);
     verify_module(&module).map_err(|error| EmissionRefused::Verifier(error.to_string()))?;
     Ok(module)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows that define no value (C5 of VERIFY-41): the emitter gives a
+    /// result to every row but the store of a box, `print`, the release of a
+    /// block of the explicit domain and the two list forms that change a list
+    /// in place, `list.set` and `list.append`; a module it emitted with a
+    /// result on one of them would be refused by R1. No pass reaches the
+    /// list forms today (the recognizer refuses them); the rule is complete.
+    #[test]
+    fn has_result_excludes_the_rows_that_define_no_value() {
+        let v = |name: &str| ValueId::from(name);
+        for op in [
+            Op::StoreBox {
+                slot: azro_ir::SlotId::from("s"),
+                operand: v("x"),
+            },
+            Op::Print { operand: v("x") },
+            Op::MemBlockRelease { owner: v("o") },
+            Op::ListSet {
+                list: v("l"),
+                index: v("i"),
+                value: v("x"),
+            },
+            Op::ListAppend {
+                list: v("l"),
+                value: v("x"),
+            },
+        ] {
+            assert!(!has_result(&op), "{op:?} defines no value");
+        }
+        for op in [
+            Op::ConstInt(1),
+            Op::Box { operand: v("x") },
+            Op::MemBlockAlloc {
+                value: v("x"),
+                align: 8,
+            },
+            Op::MemBlockBorrow { owner: v("o") },
+            Op::MemBlockRead { pointer: v("p") },
+            Op::ListNew {
+                elements: vec![v("x")],
+            },
+            Op::ListLen { list: v("l") },
+            Op::ListGet {
+                list: v("l"),
+                index: v("i"),
+            },
+        ] {
+            assert!(has_result(&op), "{op:?} defines a value");
+        }
+    }
 }

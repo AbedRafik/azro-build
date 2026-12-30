@@ -364,6 +364,35 @@ impl FnBuilder {
         self.dyn_binop(OperatorCode::Add, lhs, rhs)
     }
 
+    /// `%l = list.new [%a, ...] -> dynamic` (AZ-0099, slice 4b): the function
+    /// raises (V6). The result is the box `AZVK_LIST` of a handle the
+    /// function releases on every exit, so it does not cross a boundary of
+    /// function.
+    pub fn list_new(&mut self, elements: &[&ValueId]) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::ListNew {
+                elements: elements.iter().map(|element| (*element).clone()).collect(),
+            },
+            None,
+            Some(Type::Dynamic),
+        )
+    }
+
+    /// `%e = list.get %l, %i -> dynamic`: the function raises (V6). The
+    /// result is the box of the element, which may carry a handle.
+    pub fn list_get(&mut self, list: &ValueId, index: &ValueId) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::ListGet {
+                list: list.clone(),
+                index: index.clone(),
+            },
+            None,
+            Some(Type::Dynamic),
+        )
+    }
+
     /// `ret %v`, or `ret` when the function returns `none`.
     pub fn ret(&mut self, value: Option<&ValueId>) {
         self.terminator(Terminator::Ret {

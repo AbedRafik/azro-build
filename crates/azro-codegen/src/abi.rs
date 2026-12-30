@@ -292,65 +292,18 @@ pub fn mangle_function(module: &str, function: &str) -> String {
 
 /// The string plan of `function`: [`azro_ir::strings::string_plan`], the
 /// every-edge analysis of the Typed IR, free of LLVM, that decides which
-/// values of a function are string boxes. The verifier's row of the six
-/// comparisons of strings admits a `dynamic` operand by it, and the lowering
-/// follows the same plan: it builds as the concatenation R18 each
-/// `dyn.binop Add` whose two operands the plan proves string boxes, and
-/// releases a handle on each exit the plan names. The delegation keeps the
-/// callers of the lowering unchanged.
+/// values of a function are string boxes and which may carry a handle. The
+/// verifier's row of the six comparisons of strings admits a `dynamic`
+/// operand by it, and the lowering follows the same plan: it builds as the
+/// concatenation R18 each `dyn.binop Add` whose two operands the plan proves
+/// string boxes, releases a handle on each exit the plan names, and refuses
+/// at a boundary of function every value the plan names `managed` (a
+/// concatenation result, a new list or a read element, and a block parameter
+/// one of them reaches). The delegation keeps the callers of the lowering
+/// unchanged.
 #[must_use]
 pub fn string_plan(function: &azro_ir::Function) -> StringPlan<'_> {
-    let mut plan = azro_ir::strings::string_plan(function);
-    // The list forms (AZ-0099, slice 4b): a new list and a read element are
-    // boxes that may carry a handle, and a block parameter that an edge
-    // carries one of them to is one too, as for a concatenation result. The
-    // analysis of the strings decides nothing about them, so the rule runs
-    // here, to its fixpoint, on the plan that analysis answers.
-    let by_label: std::collections::HashMap<&str, &azro_ir::Block> = function
-        .blocks
-        .iter()
-        .map(|block| (block.label.as_str(), block))
-        .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &function.blocks {
-            for instruction in &block.instrs {
-                let Some(id) = instruction.result.as_ref() else {
-                    continue;
-                };
-                if matches!(
-                    instruction.op,
-                    azro_ir::Op::ListNew { .. } | azro_ir::Op::ListGet { .. }
-                ) {
-                    changed |= plan.managed.insert(id.as_str());
-                }
-            }
-            let edges: Vec<(&azro_ir::Label, &[azro_ir::ValueId])> = match &block.term {
-                azro_ir::Terminator::Jump { target, args, .. } => vec![(target, args.as_slice())],
-                azro_ir::Terminator::Br {
-                    then_edge,
-                    else_edge,
-                    ..
-                } => vec![
-                    (&then_edge.target, then_edge.args.as_slice()),
-                    (&else_edge.target, else_edge.args.as_slice()),
-                ],
-                _ => Vec::new(),
-            };
-            for (target, args) in edges {
-                let Some(target) = by_label.get(target.as_str()) else {
-                    continue;
-                };
-                for (param, arg) in target.params.iter().zip(args) {
-                    if plan.managed.contains(arg.as_str()) {
-                        changed |= plan.managed.insert(param.name.as_str());
-                    }
-                }
-            }
-        }
-    }
-    plan
+    azro_ir::strings::string_plan(function)
 }
 
 #[cfg(test)]
@@ -482,5 +435,100 @@ mod tests {
         assert_eq!(error_code(ErrorCode::OutOfMemory), 15);
         assert_eq!(NO_HANDLE, 0);
         assert_eq!(kind_code(Kind::Str), 17);
+    }
+
+    /// The list forms (AZ-0099, slice 4b; C1 of VERIFY-41): the plan the
+    /// lowering follows names the results of `list.new` and of `list.get`,
+    /// which register a handle, and a block parameter an edge passes one of
+    /// them to, which may carry it; no other value is named. The rule is the
+    /// one of [`azro_ir::strings::string_plan`], which this wrapper follows.
+    #[test]
+    fn the_plan_names_the_lists_and_their_block_parameters() {
+        use azro_ir::{
+            Block, FnName, Function, Instruction, Label, Op, Param, SourceLoc, Terminator, Type,
+            ValueId,
+        };
+        let v = |name: &str| ValueId::from(name);
+        let ins = |result: &str, ty: Type, op| Instruction {
+            result: Some(v(result)),
+            ty: Some(ty),
+            op,
+            loc: SourceLoc::new(1, 1),
+        };
+        let function = Function {
+            name: FnName::from("module"),
+            params: Vec::new(),
+            result: Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks: vec![
+                Block {
+                    label: Label::from("entry"),
+                    params: Vec::new(),
+                    instrs: vec![
+                        ins("k", Type::Int, Op::ConstInt(1)),
+                        ins("b", Type::Dynamic, Op::Box { operand: v("k") }),
+                        ins(
+                            "l",
+                            Type::Dynamic,
+                            Op::ListNew {
+                                elements: vec![v("b")],
+                            },
+                        ),
+                        ins("i", Type::Int, Op::ConstInt(0)),
+                        ins(
+                            "e",
+                            Type::Dynamic,
+                            Op::ListGet {
+                                list: v("l"),
+                                index: v("i"),
+                            },
+                        ),
+                        ins("n", Type::Int, Op::ListLen { list: v("l") }),
+                    ],
+                    term: Terminator::Jump {
+                        target: Label::from("next"),
+                        args: vec![v("e"), v("b"), v("n")],
+                        loc: SourceLoc::new(1, 1),
+                    },
+                },
+                Block {
+                    label: Label::from("next"),
+                    params: vec![
+                        Param {
+                            name: v("next.e"),
+                            ty: Type::Dynamic,
+                        },
+                        Param {
+                            name: v("next.b"),
+                            ty: Type::Dynamic,
+                        },
+                        Param {
+                            name: v("next.n"),
+                            ty: Type::Int,
+                        },
+                    ],
+                    instrs: Vec::new(),
+                    term: Terminator::Ret {
+                        value: None,
+                        loc: SourceLoc::new(1, 1),
+                    },
+                },
+            ],
+        };
+        let plan = string_plan(&function);
+        assert!(plan.managed.contains("l"), "{:?}", plan.managed);
+        assert!(plan.managed.contains("e"), "{:?}", plan.managed);
+        assert!(plan.managed.contains("next.e"), "{:?}", plan.managed);
+        for other in ["k", "b", "i", "n", "next.b", "next.n"] {
+            assert!(
+                !plan.managed.contains(other),
+                "{other} in {:?}",
+                plan.managed
+            );
+        }
+        assert_eq!(plan.managed.len(), 3, "{:?}", plan.managed);
+        assert!(plan.concatenations.is_empty());
+        assert!(plan.strings.is_empty());
     }
 }
