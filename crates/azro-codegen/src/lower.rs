@@ -2589,14 +2589,20 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             self.define(&param.name, param.ty.clone(), lowered);
         }
         // A dynamic entry reads a scalar parameter behind the type check of
-        // R16, which ends in a continuation block: the body follows it.
-        let entry = self.blocks["entry"];
-        let current = self.builder.get_insert_block();
-        if self.shape == Shape::Dynamic && current.is_some_and(|block| block != entry) {
-            let position = format!("@{}", self.ir.name.as_str());
-            self.builder
-                .build_unconditional_branch(entry)
-                .map_err(|error| self.llvm(position, error))?;
+        // R16, which ends in a continuation block: the body of the IR entry
+        // block is emitted in the last of them.
+        if self.shape == Shape::Dynamic {
+            let continued = self
+                .builder
+                .get_insert_block()
+                .is_some_and(|block| block != self.blocks["entry"]);
+            if continued {
+                let continuation = self
+                    .builder
+                    .get_insert_block()
+                    .expect("the continuation of the parameter checks exists");
+                self.blocks.insert("entry".to_owned(), continuation);
+            }
         }
         Ok(())
     }
@@ -3600,10 +3606,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             self.builder.build_gep(
                 self.abi.value,
                 argv,
-                &[
-                    self.abi.i64.const_zero(),
-                    self.abi.i64.const_int(index as u64, false),
-                ],
+                &[self.abi.i64.const_int(index as u64, false)],
                 "",
             )
         }
