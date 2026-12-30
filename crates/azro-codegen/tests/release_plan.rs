@@ -1375,8 +1375,15 @@ fn a_last_use_before_a_raising_operation_of_its_statement_is_released_before_it(
     ] {
         let tag = format!("before_raise_{name}");
         let plan = plan_of(&format!("{head}{tail}? hold(2)\n"), &tag, "hold");
-        assert_eq!(plan.flags.len(), 0, "{name}: {plan:?}");
-        assert!(plan.ladder.is_none(), "{name}: {plan:?}");
+        // `4 // c // *a`: the owner is held across the first division, so
+        // the ladder names it under a flag; the site precedes the second.
+        let held_across_first = name == "nested";
+        assert_eq!(
+            usize::from(held_across_first),
+            plan.flags.len(),
+            "{name}: {plan:?}"
+        );
+        assert_eq!(plan.ladder.is_some(), held_across_first, "{name}: {plan:?}");
         assert!(plan.exits.is_empty(), "{name}: {plan:?}");
         // The owner has one site; the allocation of another owner keeps
         // that owner's own site, so the count of the plan is not pinned.
@@ -1393,11 +1400,16 @@ fn a_last_use_before_a_raising_operation_of_its_statement_is_released_before_it(
             .iter()
             .find(|at| at.entries.iter().any(|entry| entry.owner == "a"))
             .unwrap_or_else(|| panic!("{name}: {plan:?}"));
-        assert_eq!(
-            site.entries,
-            vec![entry("a", ReleaseMode::Always)],
-            "{name}"
-        );
+        let expected = entry("a", ReleaseMode::Always);
+        let expected = if held_across_first {
+            release_plan::ReleaseEntry {
+                clears: vec![0],
+                ..expected
+            }
+        } else {
+            expected
+        };
+        assert_eq!(site.entries, vec![expected], "{name}");
         let function = translated(&format!("{head}{tail}? hold(2)\n"), &tag)
             .module
             .functions
