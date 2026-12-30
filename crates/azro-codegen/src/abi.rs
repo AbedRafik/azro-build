@@ -157,6 +157,31 @@ pub const R31_DECLARE: &str = "declare i32 @azro_dict_set(ptr, ptr, ptr, ptr)";
 pub const R32_DICT_HAS: &str = "azro_dict_has";
 /// The LLVM declaration of R32, as the lowering emits it (6.2).
 pub const R32_DECLARE: &str = "declare i32 @azro_dict_has(ptr, ptr, ptr, ptr)";
+
+/// R33, the membership of an element in a list:
+/// `azro_status_t azro_list_has(azro_thread_t* ctx, const azro_value_t* list,
+/// const azro_value_t* element, uint8_t* out)`.
+pub const R33_LIST_HAS: &str = "azro_list_has";
+/// The LLVM declaration of R33, as the lowering emits it (6.2).
+pub const R33_DECLARE: &str = "declare i32 @azro_list_has(ptr, ptr, ptr, ptr)";
+/// R34, the identity of two boxes:
+/// `azro_status_t azro_is_same(azro_thread_t* ctx, const azro_value_t* a,
+/// const azro_value_t* b, uint8_t* out)`.
+pub const R34_IS_SAME: &str = "azro_is_same";
+/// The LLVM declaration of R34, as the lowering emits it (6.2).
+pub const R34_DECLARE: &str = "declare i32 @azro_is_same(ptr, ptr, ptr, ptr)";
+/// R35, the equality of two values:
+/// `azro_status_t azro_value_eq(azro_thread_t* ctx, const azro_value_t* a,
+/// const azro_value_t* b, uint8_t* out)`.
+pub const R35_VALUE_EQ: &str = "azro_value_eq";
+/// The LLVM declaration of R35, as the lowering emits it (6.2).
+pub const R35_DECLARE: &str = "declare i32 @azro_value_eq(ptr, ptr, ptr, ptr)";
+/// R36, the membership of a part in a string:
+/// `azro_status_t azro_str_contains(azro_thread_t* ctx, const azro_value_t*
+/// text, const azro_value_t* part, uint8_t* out)`.
+pub const R36_STR_CONTAINS: &str = "azro_str_contains";
+/// The LLVM declaration of R36, as the lowering emits it (6.2).
+pub const R36_DECLARE: &str = "declare i32 @azro_str_contains(ptr, ptr, ptr, ptr)";
 /// R20, the allocation of an explicit block (AZ-0145, slice 1):
 /// `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
 /// int64_t size, int64_t align, int32_t allocator)`. It allocates `size`
@@ -490,6 +515,24 @@ mod tests {
         assert_eq!(
             R32_DECLARE,
             "declare i32 @azro_dict_has(ptr, ptr, ptr, ptr)"
+        );
+        // The comparison of two boxes (AZ-0099, slice 4e): R33 to R36.
+        assert_eq!(R33_LIST_HAS, "azro_list_has");
+        assert_eq!(
+            R33_DECLARE,
+            "declare i32 @azro_list_has(ptr, ptr, ptr, ptr)"
+        );
+        assert_eq!(R34_IS_SAME, "azro_is_same");
+        assert_eq!(R34_DECLARE, "declare i32 @azro_is_same(ptr, ptr, ptr, ptr)");
+        assert_eq!(R35_VALUE_EQ, "azro_value_eq");
+        assert_eq!(
+            R35_DECLARE,
+            "declare i32 @azro_value_eq(ptr, ptr, ptr, ptr)"
+        );
+        assert_eq!(R36_STR_CONTAINS, "azro_str_contains");
+        assert_eq!(
+            R36_DECLARE,
+            "declare i32 @azro_str_contains(ptr, ptr, ptr, ptr)"
         );
         // The explicit domain (AZ-0145): R20 and R21, the next two free numbers.
         assert_eq!(R20_MEM_BLOCK_ALLOC, "azro_mem_block_alloc");

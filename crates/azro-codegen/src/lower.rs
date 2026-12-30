@@ -244,36 +244,6 @@ use crate::release_plan::{self, PlanError, ReleaseEntry, ReleasePlan};
 
 use block::{Leaf, ReleaseContext, lower_releases};
 
-/// The services of the comparison of two boxes (AZ-0099, slice 4e), numbered
-/// after R32: their names and the declarations the lowering emits, as
-/// [`abi`] holds those of R23 to R32. They are defined here because that
-/// module is outside the paths of the slice; they join it at integration.
-///
-/// R33, the membership of an element in a list:
-/// `azro_status_t azro_list_has(azro_thread_t* ctx, const azro_value_t* list,
-/// const azro_value_t* element, uint8_t* out)`.
-pub const R33_LIST_HAS: &str = "azro_list_has";
-/// The LLVM declaration of R33, as the lowering emits it (6.2).
-pub const R33_DECLARE: &str = "declare i32 @azro_list_has(ptr, ptr, ptr, ptr)";
-/// R34, the identity of two boxes:
-/// `azro_status_t azro_is_same(azro_thread_t* ctx, const azro_value_t* a,
-/// const azro_value_t* b, uint8_t* out)`.
-pub const R34_IS_SAME: &str = "azro_is_same";
-/// The LLVM declaration of R34, as the lowering emits it (6.2).
-pub const R34_DECLARE: &str = "declare i32 @azro_is_same(ptr, ptr, ptr, ptr)";
-/// R35, the equality of two values:
-/// `azro_status_t azro_value_eq(azro_thread_t* ctx, const azro_value_t* a,
-/// const azro_value_t* b, uint8_t* out)`.
-pub const R35_VALUE_EQ: &str = "azro_value_eq";
-/// The LLVM declaration of R35, as the lowering emits it (6.2).
-pub const R35_DECLARE: &str = "declare i32 @azro_value_eq(ptr, ptr, ptr, ptr)";
-/// R36, the membership of a part in a string:
-/// `azro_status_t azro_str_contains(azro_thread_t* ctx, const azro_value_t*
-/// text, const azro_value_t* part, uint8_t* out)`.
-pub const R36_STR_CONTAINS: &str = "azro_str_contains";
-/// The LLVM declaration of R36, as the lowering emits it (6.2).
-pub const R36_DECLARE: &str = "declare i32 @azro_str_contains(ptr, ptr, ptr, ptr)";
-
 fn unsupported(
     position: impl Into<String>,
     instruction: impl Into<String>,
@@ -716,10 +686,10 @@ impl<'ctx> Abi<'ctx> {
                 Some(i32.into()),
             )
         };
-        let list_has = module.add_function(R33_LIST_HAS, compared(), None);
-        let is_same = module.add_function(R34_IS_SAME, compared(), None);
-        let value_eq = module.add_function(R35_VALUE_EQ, compared(), None);
-        let str_contains = module.add_function(R36_STR_CONTAINS, compared(), None);
+        let list_has = module.add_function(abi::R33_LIST_HAS, compared(), None);
+        let is_same = module.add_function(abi::R34_IS_SAME, compared(), None);
+        let value_eq = module.add_function(abi::R35_VALUE_EQ, compared(), None);
+        let str_contains = module.add_function(abi::R36_STR_CONTAINS, compared(), None);
         let floor = module.add_function(
             abi::LLVM_FLOOR_F64,
             Self::fn_type(&void, &[f64.into()], Some(f64.into())),

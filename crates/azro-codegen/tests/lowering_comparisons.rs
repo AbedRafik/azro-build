@@ -16,11 +16,11 @@ mod common;
 use std::sync::Mutex;
 
 use azro_codegen::abi;
-use azro_codegen::link::{link_executable, locate_runtime_staticlib};
-use azro_codegen::lower::{
+use azro_codegen::abi::{
     R33_DECLARE, R33_LIST_HAS, R34_DECLARE, R34_IS_SAME, R35_DECLARE, R35_VALUE_EQ, R36_DECLARE,
     R36_STR_CONTAINS,
 };
+use azro_codegen::link::{link_executable, locate_runtime_staticlib};
 use azro_codegen::{CompileOptions, Optimization, compile_source};
 use common::source;
 use common::{PROGRAM_LIMIT_SECONDS, run_program_with_env};
