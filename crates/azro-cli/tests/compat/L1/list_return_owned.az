@@ -1,0 +1,14 @@
+# Freezes a list the caller owns and gets back: its release stays the release of the caller.
+fn choose(xs: list, flag: int) -> list
+    if flag
+        return xs
+    ys = []
+    ys.append(9)
+    return ys
+
+xs = [1]
+a = choose(xs, 1)
+b = choose(xs, 0)
+? a
+? b
+? xs

@@ -64,6 +64,13 @@ pub const ACCEPTED_L1: &[&str] = &[
     "syntax_string_escapes",
     "lists",
     "list_append",
+    "for_list",
+    "list_argument",
+    "list_return",
+    "list_return_chain",
+    "list_return_owned",
+    "list_return_loop",
+    "list_return_error",
     "list_index_out_of_range",
     "list_index_type_error",
     "syntax_multiline_brackets",
@@ -222,9 +229,11 @@ pub fn refused_by_the_parser(source: &str, tag: &str, construct: &str, line: u32
 
 /// A `for` loop, outside the file-level fragment, is refused with its
 /// construct and its position.
+/// A `for` loop over anything but a list the translation knows is refused
+/// by name: a range here (a loop over a list is translated, AZ-0099 slice 4c).
 pub fn for_loop_is_refused() {
     refused_by_the_translation(
-        "i = 0\nfor x in [1, 2]\n    ? x\n",
+        "i = 0\nfor x in range(2)\n    ? x\n",
         "for_loop",
         "`for` loop",
         2,

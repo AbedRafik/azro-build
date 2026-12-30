@@ -136,6 +136,34 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0099, slice 4b): `append` on a list literal through R27; the driver waits for a hand-built fixture",
     ),
     (
+        "for_list",
+        "accepted from source by the native entry (AZ-0099, slice 4c): the loop over a list reads its count once through R24 and each element once through R25; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_argument",
+        "accepted from source by the native entry (AZ-0099, slice 4c): a list passed to a function keeps the handle of its caller (D-C10); the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_return",
+        "accepted from source by the native entry (AZ-0099, slice 4c): a list returned by a function transfers its release to the caller (D-C10); the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_return_chain",
+        "accepted from source by the native entry (AZ-0099, slice 4c): a list returned through two functions transfers its release at each level; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_return_owned",
+        "accepted from source by the native entry (AZ-0099, slice 4c): a list the caller owns and gets back is not taken twice; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_return_loop",
+        "accepted from source by the native entry (AZ-0099, slice 4c): a list built through 100000 appends in a loop reaches the caller whole; the driver waits for a hand-built fixture",
+    ),
+    (
+        "list_return_error",
+        "accepted from source by the native entry (AZ-0099, slice 4c): a callee that built a list and returns on an error releases its handles; the driver waits for a hand-built fixture",
+    ),
+    (
         "list_index_out_of_range",
         "accepted from source by the native entry (AZ-0099, slice 4b): an index past the end raises the error 17 of R25 with the recorded text; the driver waits for a hand-built fixture",
     ),
@@ -430,7 +458,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("dict_multi_key_lookups", &DICT, 3, 10),
     refused("dicts", &DICT, 4, 10),
     refused("for_dict", &FOR_COLLECTION, 5, 1),
-    refused("for_list", &FOR_COLLECTION, 3, 1),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
     refused("for_range", &FOR_RANGE, 2, 1),
     refused("for_string", &FOR_COLLECTION, 2, 1),
@@ -831,7 +858,7 @@ reason! {
     a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [a, b] = [10, 20]\n", 1, 1, "let {name} = {\"name\": \"Ada\"}\n", 1, 1];
     a_for_loop_over_a_range_is_refused => FOR_RANGE, "for_over_range", ["for i in range(3)\n    ? i\n", 1, 1];
-    a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for x in [1, 2]\n    ? x\n", 1, 1];
+    a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for c in \"abc\"\n    ? c\n", 1, 1, "for v in (10, 20)\n    ? v\n", 1, 1];
     a_range_literal_is_refused => RANGE, "range", ["? 1..5\n", 1, 3];
     an_index_of_a_str_is_refused => STRING_INDEX, "string_index", ["s = \"abc\"\n? s[0]\n", 2, 3];
     a_slice_of_a_str_is_refused => STRING_SLICE, "string_slice", ["s = \"abc\"\n? s[1:3]\n", 2, 3];

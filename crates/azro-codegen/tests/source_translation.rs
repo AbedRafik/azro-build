@@ -274,7 +274,9 @@ fn the_edges_of_a_while_loop_pass_the_values_of_the_current_iteration() {
 
 #[test]
 fn a_function_outside_the_subset_is_a_diagnostic_not_a_stub() {
-    let source = "fn f(n)\n    for x in [1]\n        ? x\n\n? f(1)\n";
+    // A loop over a range: outside the subset (a loop over a list is
+    // translated, AZ-0099 slice 4c).
+    let source = "fn f(n)\n    for x in range(3)\n        ? x\n\n? f(1)\n";
     let module = azro_parser::parse(source).expect("parses");
     let diagnostics =
         azro_verify_pipeline::translate_module(&module, "stub", source).expect_err("refused");
@@ -616,4 +618,30 @@ fn the_comparison_of_a_built_string_translates_to_the_rows_on_two_boxes() {
         printed,
         "a `print` takes the result of a comparison, through its box"
     );
+}
+
+/// The cases of the slice 4c (AZ-0099): the loop over a list and a list
+/// across a function boundary translate from source and pass the verifier
+/// of the Typed IR, without LLVM.
+#[test]
+fn the_cases_of_the_loop_over_a_list_and_of_the_boundary_translate_and_verify() {
+    for case in [
+        "for_list",
+        "list_argument",
+        "list_return",
+        "list_return_chain",
+        "list_return_owned",
+        "list_return_loop",
+        "list_return_error",
+    ] {
+        let module = source::translated(case)
+            .unwrap_or_else(|diagnostics| panic!("{case}: {diagnostics:?}"));
+        verify_module(&module).unwrap_or_else(|error| panic!("{case}: {error}"));
+    }
+    // The loop reads its count once and its element once.
+    let module = source::translated("for_list").expect("for_list translates");
+    let text = format!("{module:?}");
+    assert!(text.contains("ListLen"), "for_list:\n{module:?}");
+    assert_eq!(text.matches("ListGet").count(), 1, "for_list:\n{module:?}");
+    assert_eq!(text.matches("Unbox").count(), 1, "for_list:\n{module:?}");
 }
