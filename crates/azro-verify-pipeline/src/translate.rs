@@ -212,10 +212,12 @@
 //! than the default of 8, an element other than `int` or `float`, and every
 //! use of a value of the domain outside the forms above (an argument, a
 //! returned value, a printed value, a condition). A construct that creates
-//! a managed object is refused by name too (E-MEM-MANAGED): the
-//! concatenation of two strings today, which the lowering builds on the
-//! managed heap; the call path of an explicit program does no work of the
-//! collector (the decision (226) of the Director).
+//! or uses a managed object is refused by name too (E-MEM-MANAGED): the
+//! concatenation of two strings, which the lowering builds on the managed
+//! heap, and the four constructs of a list, the literal `[a, b, ...]`, the
+//! index `xs[i]`, the store `xs[i] = v` and the append `xs.append(v)`, each
+//! refused under the name of its form; the call path of an explicit program
+//! does no work of the collector (the decision (226) of the Director).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -3398,17 +3400,18 @@ impl<'a> Builder<'a> {
         self.lists.contains(value)
     }
 
-    /// A list construct inside a `mem explicit` function is refused: the
-    /// domain holds owners and references alone in this slice, and the
+    /// A list construct inside a `mem explicit` function is refused under the
+    /// name of its `form` (the literal, the index, the store, the append):
+    /// the domain holds owners and references alone in this slice, and the
     /// ownership analysis reads no list. The refusal carries E-MEM-MANAGED,
     /// as that of the concatenation: a list is a managed object, and the
     /// call path of an explicit function does no work of the collector
     /// (AZ-0145, the decision (226) of the Director).
-    fn list_domain(&self, span: Span) -> Result<(), Outside> {
+    fn list_domain(&self, form: &str, span: Span) -> Result<(), Outside> {
         if self.explicit {
             return Err(Outside::new(
                 &format!(
-                    "a list inside a `mem explicit` function, which holds owners and references of \
+                    "{form} inside a `mem explicit` function, which holds owners and references of \
                      the explicit memory domain alone: a list is a managed object on the managed \
                      heap, and a `mem explicit` function creates no managed object, so that its \
                      call path does no work of the collector ({MEM_MANAGED})"
@@ -3476,7 +3479,7 @@ impl<'a> Builder<'a> {
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
-        self.list_domain(span)?;
+        self.list_domain("a list literal", span)?;
         let mut elements = Vec::with_capacity(items.len());
         for item in items {
             elements.push(self.element_box(item, script)?);
@@ -3494,7 +3497,7 @@ impl<'a> Builder<'a> {
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
-        self.list_domain(span)?;
+        self.list_domain("an index of a list", span)?;
         let list = self.list_operand(object, script)?;
         let index = self.list_index_value(index, script)?;
         Ok(self.compute_typed("t", Op::ListGet { list, index }, Type::Dynamic, span))
@@ -3509,7 +3512,7 @@ impl<'a> Builder<'a> {
         span: Span,
         script: &mut Script,
     ) -> Result<(), Outside> {
-        self.list_domain(span)?;
+        self.list_domain("a store to an element of a list", span)?;
         let list = self.list_operand(object, script)?;
         let index = self.list_index_value(index, script)?;
         let value = self.element_box(value, script)?;
@@ -3526,7 +3529,7 @@ impl<'a> Builder<'a> {
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
-        self.list_domain(span)?;
+        self.list_domain("an append to a list", span)?;
         let list = self.expr(object, script)?;
         if !self.is_list(&list) {
             return Err(Outside::new(

@@ -5,9 +5,10 @@
 //! knows to be a list. An index that is not an `int` is boxed, and the
 //! lowering checks it through R16 before the service. An index of a `str`,
 //! `append` on a value that is not a known list, `len` of any other value and
-//! a list inside a `mem explicit` function stay refused by name; the refusal
-//! of the explicit domain carries the identifier of a managed object,
-//! E-MEM-MANAGED (AZ-0145; VERIFY-43, C1).
+//! the four list constructs inside a `mem explicit` function stay refused by
+//! name, each under the name of its form; the refusal of the explicit domain
+//! carries the identifier of a managed object, E-MEM-MANAGED (AZ-0145;
+//! VERIFY-43, C1).
 
 use azro_ir::{Op, Type};
 use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
@@ -150,8 +151,8 @@ fn an_index_that_is_not_an_int_is_boxed() {
 
 /// The refusals by name: an index of a `str` or of a scalar, `append` on a
 /// value that is not a known list, a method other than `append`, `len` of
-/// another value, a slice of a list, and a list inside a `mem explicit`
-/// function.
+/// another value, a slice of a list, and a list literal inside a `mem
+/// explicit` function.
 #[test]
 fn the_constructs_outside_the_subset_are_refused_by_name() {
     for (source, construct) in [
@@ -171,7 +172,7 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
     xs = [1]
     return 1
 ",
-            "a list inside a `mem explicit` function",
+            "a list literal inside a `mem explicit` function",
         ),
     ] {
         let diagnostic = refused(source);
@@ -189,9 +190,9 @@ const MEM_MANAGED: &str = "E-MEM-MANAGED";
 
 /// The diagnostic of the refusal of `source`, whose function `f` is `mem
 /// explicit`: the native entry refuses the file with that one diagnostic,
-/// at `line:column`, and the message names the construct, the rule and the
-/// identifier (VERIFY-43, C1).
-fn refused_managed(source: &str, line: u32, column: u32) -> TranslationDiagnostic {
+/// at `line:column`, and the message names the `form` of the construct
+/// refused, the rule and the identifier (VERIFY-43, C1; VERIFY-46, V46-7).
+fn refused_managed(source: &str, form: &str, line: u32, column: u32) -> TranslationDiagnostic {
     let diagnostics = translate_module(
         &azro_parser::parse(source).expect("the source parses"),
         "program",
@@ -206,9 +207,11 @@ fn refused_managed(source: &str, line: u32, column: u32) -> TranslationDiagnosti
         (line, column),
         "{diagnostic:?}"
     );
+    // The form refused is named, beside the function that refuses it.
+    let named = format!("{form} inside a `mem explicit` function");
     for part in [
         MEM_MANAGED,
-        "a list inside a `mem explicit` function",
+        named.as_str(),
         "a `mem explicit` function creates no managed object",
     ] {
         assert!(
@@ -224,7 +227,12 @@ fn refused_managed(source: &str, line: u32, column: u32) -> TranslationDiagnosti
 /// managed heap: refused by name with E-MEM-MANAGED, at the literal.
 #[test]
 fn a_list_literal_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
-    refused_managed("fn f() mem explicit:\n    xs = [1]\n    ? xs\n", 2, 10);
+    refused_managed(
+        "fn f() mem explicit:\n    xs = [1]\n    ? xs\n",
+        "a list literal",
+        2,
+        10,
+    );
     // The same statements in an ordinary function: the refusal is that of
     // the explicit domain alone.
     translated("fn g():\n    xs = [1]\n    ? xs\n");
@@ -235,7 +243,12 @@ fn a_list_literal_inside_a_mem_explicit_function_is_refused_with_e_mem_managed()
 /// the index.
 #[test]
 fn an_index_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
-    refused_managed("fn f(xs) mem explicit -> int:\n    return xs[0]\n", 2, 12);
+    refused_managed(
+        "fn f(xs) mem explicit -> int:\n    return xs[0]\n",
+        "an index of a list",
+        2,
+        12,
+    );
     translated("xs = [1]\n? xs[0]\n");
 }
 
@@ -245,6 +258,7 @@ fn an_index_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
 fn a_store_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
     refused_managed(
         "fn f(xs) mem explicit -> int:\n    xs[0] = 1\n    return 1\n",
+        "a store to an element of a list",
         2,
         5,
     );
@@ -257,6 +271,7 @@ fn a_store_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
 fn an_append_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
     refused_managed(
         "fn f(xs) mem explicit -> int:\n    xs.append(1)\n    return 1\n",
+        "an append to a list",
         2,
         5,
     );
