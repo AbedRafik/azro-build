@@ -2668,7 +2668,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?;
         let one_or_zero = self
             .builder
-            .build_int_z_ext(truth, self.abi.i64, "")
+            .build_int_z_extend(truth, self.abi.i64, "")
             .map_err(|error| self.llvm(position, error))?;
         Ok(self
             .builder
@@ -3337,17 +3337,45 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// A fresh block of the function.
-    fn block(&self, prefix: &str) -> BasicBlock<'ctx> {
+    fn block(&mut self, prefix: &str) -> BasicBlock<'ctx> {
         self.context
             .append_basic_block(self.value, &self.fresh_name(prefix))
     }
 
-    /// The branch of a dispatch that refuses the subscript: R33 on the box
+    /// Whether the box is of a kind the interpreter indexes with an `int`:
+    /// a list, or a string in either of its boxes (`AZVK_STR_STATIC`, a
+    /// literal that crossed a boundary; `AZVK_STR`, a concatenation). The
+    /// list service then reads the index: it refuses a key of another kind
+    /// by name, as the interpreter's `as_int` does.
+    fn int_indexed(
+        &self,
+        boxed: StructValue<'ctx>,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        let build = |error: BuilderError| self.llvm(position, error);
+        let list_or_static = self
+            .builder
+            .build_or(
+                self.kind_is(boxed, Kind::List, position)?,
+                self.kind_is(boxed, Kind::StrStatic, position)?,
+                "",
+            )
+            .map_err(build)?;
+        self.builder
+            .build_or(
+                list_or_static,
+                self.kind_is(boxed, Kind::Str, position)?,
+                "",
+            )
+            .map_err(build)
+    }
+
+    /// The branch of a dispatch that refuses the subscript: R37 on the box
     /// in a slot, `store` naming the text; the error edge follows.
     fn refuse_subscript(
         &mut self,
         boxed: StructValue<'ctx>,
-        store: u8,
+        store: bool,
         position: &str,
     ) -> Result<(), LoweringError> {
         let slot = self.box_slot(boxed, "sub.a.", position)?;
@@ -3371,19 +3399,18 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// state (AZ-0099, TYPES-19; the decision (333)): a dispatch on the kind
     /// byte of the box, as `do_index` of the retired interpreter reads the
     /// object. `AZVK_DICT` takes the dict service with the key as a box;
-    /// `AZVK_LIST` takes the list service with the index read as an `int`
-    /// (R16 refuses another kind of key by name); a string box takes the list
-    /// service too, which refuses it by name: a character is outside the
-    /// subset; every other kind raises `<type> does not support indexing`
-    /// through R33. The result of each branch goes to one slot of the entry
-    /// block, read at the join; the handle of the result goes to the slot of
-    /// the instruction in the branch that defines it.
+    /// a list or a string takes the list service with the index read as an
+    /// `int` (R16 refuses another kind of key by name); a character of a
+    /// string is outside the subset, so the list service refuses the string
+    /// box by name; every other kind raises `<type> does not support
+    /// indexing` through R37. The result of each branch goes to one slot of
+    /// the entry block, read at the join; the handle of the result goes to
+    /// the slot of the instruction in the branch that defines it.
     fn subscript_read(
         &mut self,
         defined: Option<&'f ValueId>,
         object: &ValueId,
         key: &ValueId,
-        dict_form: bool,
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
@@ -3404,26 +3431,18 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 self.kind_is(boxed, Kind::Dict, position)?,
                 dict_block,
                 other_block,
-                "",
             )
             .map_err(|error| self.llvm(position, error))?;
         // The dict branch.
         self.builder.position_at_end(dict_block);
-        let read = self.dict_read(defined, boxed, self.key_box(key, position)?, name, position)?;
+        let dict_key = self.key_box(key, position)?;
+        let read = self.dict_read(defined, boxed, dict_key, name, position)?;
         self.store_box(merge, read, position)?;
         self.jump(join, position)?;
         // The other kinds: a list or a string takes the index as an `int`.
         self.builder.position_at_end(other_block);
-        let indexable = self
-            .builder
-            .build_or(
-                self.kind_is(boxed, Kind::List, position)?,
-                self.kind_is(boxed, Kind::Str, position)?,
-                "",
-            )
-            .map_err(|error| self.llvm(position, error))?;
         self.builder
-            .build_conditional_branch(indexable, list_block, none_block, "")
+            .build_conditional_branch(self.int_indexed(boxed, position)?, list_block, none_block)
             .map_err(|error| self.llvm(position, error))?;
         self.builder.position_at_end(list_block);
         let read = self.list_get(defined, object, key, name, position)?;
@@ -3434,7 +3453,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         self.builder
             .build_store(merge, self.none_box())
             .map_err(|error| self.llvm(position, error))?;
-        self.refuse_subscript(boxed, 0, position)?;
+        self.refuse_subscript(boxed, false, position)?;
         self.jump(join, position)?;
         self.builder.position_at_end(join);
         Ok(Val::Box(
@@ -3446,14 +3465,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// A store by a subscript whose object is a box of a kind the IR does not
-    /// state: the dispatch of [`Self::subscript_read`] on R31, R26 and R33
+    /// state: the dispatch of [`Self::subscript_read`] on R31, R26 and R37,
     /// with the text of the item assignment.
     fn subscript_write(
         &mut self,
         object: &ValueId,
         key: &ValueId,
         value: &ValueId,
-        dict_form: bool,
         position: &str,
     ) -> Result<(), LoweringError> {
         match self.stated_kind(object) {
@@ -3472,29 +3490,21 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 self.kind_is(boxed, Kind::Dict, position)?,
                 dict_block,
                 other_block,
-                "",
             )
             .map_err(|error| self.llvm(position, error))?;
         self.builder.position_at_end(dict_block);
-        self.dict_write(boxed, self.key_box(key, position)?, value, position)?;
+        let dict_key = self.key_box(key, position)?;
+        self.dict_write(boxed, dict_key, value, position)?;
         self.jump(join, position)?;
         self.builder.position_at_end(other_block);
-        let indexable = self
-            .builder
-            .build_or(
-                self.kind_is(boxed, Kind::List, position)?,
-                self.kind_is(boxed, Kind::Str, position)?,
-                "",
-            )
-            .map_err(|error| self.llvm(position, error))?;
         self.builder
-            .build_conditional_branch(indexable, list_block, none_block, "")
+            .build_conditional_branch(self.int_indexed(boxed, position)?, list_block, none_block)
             .map_err(|error| self.llvm(position, error))?;
         self.builder.position_at_end(list_block);
         self.list_set(object, key, value, position)?;
         self.jump(join, position)?;
         self.builder.position_at_end(none_block);
-        self.refuse_subscript(boxed, 1, position)?;
+        self.refuse_subscript(boxed, true, position)?;
         self.jump(join, position)?;
         self.builder.position_at_end(join);
         Ok(())
@@ -3503,22 +3513,25 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     fn jump(&mut self, to: BasicBlock<'ctx>, position: &str) -> Result<(), LoweringError> {
         self.builder
             .build_unconditional_branch(to)
-            .map_err(|error| self.llvm(position, error))
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
     }
 
+    /// A box read by a branch of a dispatch, stored to the slot the join
+    /// reads.
     fn store_box(
         &mut self,
         slot: PointerValue<'ctx>,
         value: Val<'ctx>,
         position: &str,
     ) -> Result<(), LoweringError> {
-        match value {
-            Val::Box(boxed) => self
-                .builder
-                .build_store(slot, boxed)
-                .map_err(|error| self.llvm(position, error)),
-            _ => Err(self.internal(position, "a subscript read did not give a box")),
-        }
+        let Val::Box(boxed) = value else {
+            return Err(self.internal(position, "a subscript read did not give a box"));
+        };
+        self.builder
+            .build_store(slot, boxed)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
     }
 
     /// R30 on a dict box and a key box given as values, with the handle of
@@ -3656,11 +3669,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             // alone; a box of a kind the IR does not state is dispatched on
             // its kind byte (AZ-0099, TYPES-19).
             Op::ListGet { list, index } => {
-                let value = self.subscript_read(result, list, index, false, &name, position)?;
+                let value = self.subscript_read(result, list, index, &name, position)?;
                 define(self, value);
             }
             Op::ListSet { list, index, value } => {
-                self.subscript_write(list, index, value, false, position)?;
+                self.subscript_write(list, index, value, position)?;
             }
             Op::ListAppend { list, value } => self.list_append(list, value, position)?,
             // The dict forms (AZ-0099, slice 4d): the calls of R28 to R32.
@@ -3673,11 +3686,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 define(self, value);
             }
             Op::DictGet { dict, key } => {
-                let value = self.subscript_read(result, dict, key, true, &name, position)?;
+                let value = self.subscript_read(result, dict, key, &name, position)?;
                 define(self, value);
             }
             Op::DictSet { dict, key, value } => {
-                self.subscript_write(dict, key, value, true, position)?;
+                self.subscript_write(dict, key, value, position)?;
             }
             Op::DictHas { dict, key } => {
                 let value = self.dict_has(dict, key, &name, position)?;

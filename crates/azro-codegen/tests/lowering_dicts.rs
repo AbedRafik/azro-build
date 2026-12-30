@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use azro_codegen::abi;
 use azro_codegen::link::{link_executable, locate_runtime_staticlib};
 use azro_codegen::{CompileOptions, Optimization, compile_slice, compile_source};
-use azro_ir::Type;
+use azro_ir::{Kind, Type};
 use common::source;
 use common::{FnBuilder, PROGRAM_LIMIT_SECONDS, module, run_program_with_env};
 
@@ -354,9 +354,11 @@ fn function_text(text: &str, module: &str, function: &str) -> String {
 /// A subscript on a box whose kind the IR does not state is a dispatch on
 /// the kind byte (AZ-0099, TYPES-19; the decision (333)): the corpus case
 /// `dict_key_type_error` reads `d["a"]["b"]` on a value of a dict, so its
-/// lowered text compares the kind byte with `AZVK_DICT` and `AZVK_LIST`,
-/// declares R37 and calls it on the branch of the kinds the language does
-/// not index, and reads the index as an `int` (R16) on the branch of a list.
+/// lowered text declares R37 and calls it once, on the branch of the kinds
+/// the language does not index; the dispatch compares the kind byte with
+/// `AZVK_DICT`, then with `AZVK_LIST`, `AZVK_STR_STATIC` and `AZVK_STR`, and
+/// holds a dict branch (R30 once more) and a list branch (R25, with the key
+/// read as an `int` through R16).
 #[test]
 fn a_subscript_on_a_box_of_an_unstated_kind_dispatches_on_its_kind_byte() {
     let _guard = lock();
@@ -365,25 +367,31 @@ fn a_subscript_on_a_box_of_an_unstated_kind_dispatches_on_its_kind_byte() {
         text.contains("declare i32 @azro_err_not_indexable(ptr, ptr, i8)"),
         "{text}"
     );
-    assert_eq!(
-        count_text(&text, "call i32 @azro_err_not_indexable"),
-        1,
-        "{text}"
-    );
-    assert_eq!(count_text(&text, "call i32 @azro_dict_get"), 1, "{text}");
-    assert_eq!(count_text(&text, "call i32 @azro_list_get"), 1, "{text}");
-    assert_eq!(
-        count_text(&text, "call i32 @azro_err_type_check"),
-        1,
-        "{text}"
-    );
-    // The kind byte against 7 (`AZVK_DICT`) and 6 (`AZVK_LIST`).
-    assert!(text.contains("and i64 %"), "{text}");
-    let comparisons = text
-        .lines()
-        .filter(|line| line.starts_with("  %") && line.contains("icmp eq i64"))
-        .count();
-    assert_eq!(comparisons, 3, "{text}");
+    for (service, calls) in [
+        ("azro_err_not_indexable", 1),
+        (abi::R30_DICT_GET, 2),
+        (abi::R25_LIST_GET, 1),
+        ("azro_err_type_check", 1),
+    ] {
+        assert_eq!(
+            count_text(&text, &format!("call i32 @{service}")),
+            calls,
+            "{service} in:\n{text}"
+        );
+    }
+    // The kind byte against 7 (`AZVK_DICT`), 6 (`AZVK_LIST`), 4
+    // (`AZVK_STR_STATIC`) and 17 (`AZVK_STR`).
+    for kind in [Kind::Dict, Kind::List, Kind::StrStatic, Kind::Str] {
+        let suffix = format!(", {}", abi::kind_code(kind));
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with("  %")
+                    && line.contains(" = icmp eq i64 ")
+                    && line.ends_with(&suffix)
+            }),
+            "no comparison of the kind byte with {kind:?} in:\n{text}"
+        );
+    }
 }
 
 /// A dict passed as an argument keeps the handle of its caller (D-C10,

@@ -1312,12 +1312,12 @@ pub unsafe extern "C" fn azro_err_type_check(
     })
 }
 
-/// R33: `azro_status_t azro_err_not_indexable(azro_thread_t* ctx, const azro_value_t* v, uint8_t store)`.
+/// R37: `azro_status_t azro_err_not_indexable(azro_thread_t* ctx, const azro_value_t* v, uint8_t store)`.
 ///
 /// The refusal of a subscript on a value of a kind the language does not
 /// index (AZ-0099, TYPES-19). The lowering calls it on the branch of its
 /// dispatch on the kind byte where the box is neither `AZVK_DICT`,
-/// `AZVK_LIST` nor `AZVK_STR`. It stores the code 8 with the detail
+/// `AZVK_LIST`, `AZVK_STR_STATIC` nor `AZVK_STR`. It stores the code 8 with the detail
 /// `<type> does not support indexing`, or `<type> does not support item
 /// assignment` when `store` is nonzero, where `<type>` names the kind of the
 /// box through [`kind_name`], and returns the code: the two texts of the

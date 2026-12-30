@@ -827,6 +827,23 @@ fn translate_plain(
         )
         .map(|def| def.name.clone())
         .collect();
+    // The parameters of the file annotated `dict`, by function and by
+    // position (AZ-0099, TYPES-19; P11 of VERIFY-52): a list the translation
+    // knows is refused by name as the argument of one of them, at the call.
+    let dict_params: HashMap<String, Vec<bool>> = defs
+        .iter()
+        .map(|def| {
+            (
+                def.name.clone(),
+                def.params
+                    .iter()
+                    .map(|param| {
+                        matches!(&param.ty, Some(azro_ast::TypeExpr::Name(name)) if name == "dict")
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
     let mut results: HashMap<String, Type> = HashMap::new();
     let mut functions: Vec<Function> = Vec::new();
     let mut explicit: BTreeMap<String, ExplicitFunction> = BTreeMap::new();
@@ -855,6 +872,7 @@ fn translate_plain(
                         lines,
                         def.mem_explicit.is_some(),
                         &dict_callees,
+                        &dict_params,
                     )
                 });
             match translated {
@@ -899,6 +917,7 @@ fn translate_plain(
         lines,
         false,
         &dict_callees,
+        &dict_params,
     ) {
         Ok(translated) if translated.function.result == Type::None => {
             functions.push(translated.function);

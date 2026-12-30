@@ -660,6 +660,7 @@ pub fn translate_entry_with(
         lines,
         explicit,
         &HashSet::new(),
+        &HashMap::new(),
     )
 }
 
@@ -679,6 +680,7 @@ pub fn translate_entry_annotated(
     lines: &Lines,
     explicit: bool,
     dict_callees: &HashSet<String>,
+    dict_params: &HashMap<String, Vec<bool>>,
 ) -> Result<Translated, Refusal> {
     translate_in(
         def,
@@ -690,6 +692,7 @@ pub fn translate_entry_annotated(
         lines,
         explicit,
         dict_callees,
+        dict_params,
     )
 }
 
@@ -704,6 +707,7 @@ fn translate_in(
     lines: &Lines,
     explicit: bool,
     dict_callees: &HashSet<String>,
+    dict_params: &HashMap<String, Vec<bool>>,
 ) -> Result<Translated, Refusal> {
     if explicit && results.is_none() {
         return Err(Refusal::Outside(Outside::new(
@@ -724,6 +728,7 @@ fn translate_in(
         at,
         explicit,
         dict_callees,
+        dict_params,
     );
     builder
         .stmts(&def.body, &mut script)
@@ -1524,6 +1529,9 @@ struct Builder<'a> {
     dicts: HashSet<ValueId>,
     /// The functions of the file whose return annotation is `dict`.
     dict_callees: HashSet<String>,
+    /// The parameters of the file annotated `dict`, by function and by
+    /// position (AZ-0099, TYPES-19; P11 of VERIFY-52).
+    dict_params: HashMap<String, Vec<bool>>,
     /// The `while` loops being translated, innermost last.
     loops: Vec<Loop>,
     /// Whether a `return` gave a value whose type is open.
@@ -1577,6 +1585,7 @@ impl<'a> Builder<'a> {
         at: Position,
         explicit: bool,
         dict_callees: &HashSet<String>,
+        dict_params: &HashMap<String, Vec<bool>>,
     ) -> Self {
         let mut env = HashMap::new();
         let mut types = HashMap::new();
@@ -1625,6 +1634,7 @@ impl<'a> Builder<'a> {
             lists,
             dicts,
             dict_callees: dict_callees.clone(),
+            dict_params: dict_params.clone(),
             loops: Vec::new(),
             returned_unknown: false,
             constants: HashMap::new(),
@@ -4382,8 +4392,28 @@ impl<'a> Builder<'a> {
             None => {}
         }
         let mut values = Vec::new();
-        for arg in args {
+        for (position, arg) in args.iter().enumerate() {
             let value = self.expr(arg, script)?;
+            // P11 of VERIFY-52 (AZ-0099, TYPES-19): a list the translation
+            // knows is no argument of a parameter annotated `dict`. Refused
+            // by name, at the argument; a list that reaches the parameter
+            // unseen is read by the lowering as the interpreter reads it.
+            if self.is_list(&value)
+                && self
+                    .dict_params
+                    .get(name.as_str())
+                    .and_then(|params| params.get(position))
+                    == Some(&true)
+            {
+                return Err(Outside::new(
+                    &format!(
+                        "argument {} of `{name}`, a list for a parameter annotated `dict`: \
+                         expected dict, got list",
+                        position + 1
+                    ),
+                    arg.span,
+                ));
+            }
             // AZ-0145, section 3.6, rule 4: an owner or a reference is no
             // argument of a call in this slice.
             let ty = self.type_of(&value);
