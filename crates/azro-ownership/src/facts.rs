@@ -8,8 +8,9 @@
 //! in a scope that its target block does not is a jump that leaves a scope.
 //! The other three exits are the [`TerminatorKind::Return`] (a return), the
 //! [`TerminatorKind::ReturnError`] (the return of an error) and the error
-//! block of the function ([`Body::error_block`]), which every call declared
-//! with `can_fail` reaches through its implicit error edge.
+//! block of the function ([`Body::error_block`]), which every statement
+//! declared with `can_fail` (a call, an allocation) reaches through its
+//! implicit error edge.
 
 use std::fmt;
 
@@ -256,7 +257,12 @@ impl Argument {
 pub enum StatementKind {
     /// `a = alloc ...` or a call result assigned to `a`: `target` receives a
     /// fresh value. An owner that may still hold a value releases it first.
-    Init { target: Place },
+    /// `can_fail` gives the implicit error edge from the point of the
+    /// statement to the error block of the function: an allocation may fail
+    /// after the old value of `target` was released and before the new one
+    /// exists, so on that edge `target` holds no value (AZ-0145, the error
+    /// edges of an allocation).
+    Init { target: Place, can_fail: bool },
     /// `own b = a`: the value of `source` moves into `target`.
     Move { target: Place, source: Place },
     /// `let y = a.x` where `a.x` is copied.
@@ -279,6 +285,25 @@ pub enum StatementKind {
         arguments: Vec<Argument>,
         can_fail: bool,
     },
+}
+
+impl StatementKind {
+    /// Whether the statement may fail: it has an implicit error edge from
+    /// its point to the error block of the function.
+    pub fn can_fail(&self) -> bool {
+        match self {
+            StatementKind::Init { can_fail, .. } | StatementKind::Call { can_fail, .. } => {
+                *can_fail
+            }
+            StatementKind::Move { .. }
+            | StatementKind::Copy { .. }
+            | StatementKind::Write { .. }
+            | StatementKind::Read { .. }
+            | StatementKind::Release { .. }
+            | StatementKind::SharedBorrow { .. }
+            | StatementKind::ExclusiveBorrow { .. } => false,
+        }
+    }
 }
 
 /// A statement with its position.

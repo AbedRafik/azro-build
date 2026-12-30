@@ -902,7 +902,7 @@ impl<'ctx> Lowering<'ctx> {
         let function = frame.function;
         let slots = &frame.slots;
         match kind {
-            StatementKind::Init { target } => {
+            StatementKind::Init { target, .. } => {
                 // The assignment releases the old value under its mode, then
                 // stores the new value and sets the flags of the owner.
                 let releases: Vec<(Leaf<'ctx>, ReleaseMode)> = analysis

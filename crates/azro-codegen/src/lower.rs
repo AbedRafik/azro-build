@@ -160,10 +160,12 @@
 //! of the exit `ErrorBlock`, one table for every call that may fail, where
 //! every error edge of a call arrives with the state entering the call, an
 //! action under the drop flag of its path unless every edge releases it
-//! unconditionally. The error edges the ownership analysis does not model —
-//! the failure of an allocation (R20) and of the print service (R3) — make
-//! the error return without entering that block in a function that holds a
-//! ladder, so the ladder runs on the error edges of the calls alone. A
+//! unconditionally. The failure of an allocation (R20) and of the print
+//! service (R3) enters that block too: the analysis models their error edges
+//! (AZ-0145), and on the edge of an allocation the ladder finds the drop
+//! flag of its owner clear, since the assignment released the old value
+//! before the service was called. The conditions the lowering tests itself
+//! still return without entering that block. A
 //! function that holds a `mem.*` instruction with no
 //! plan is refused: the translation and the lowering never disagree
 //! silently. A function the tables publish as explicit and that holds a
@@ -1568,64 +1570,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         self.builder
             .build_conditional_branch(failed, err, continuation)
             .map_err(|error| self.llvm(position, error))?;
-        self.builder.position_at_end(continuation);
-        Ok(())
-    }
-
-    /// The error edge after a service whose failure the ownership analysis
-    /// does not model (AZ-0145, slice 2): [`Self::branch_on_error`] in a
-    /// function without a ladder, as before. In a function whose plan holds
-    /// the ladder of the block of error handling, the edge makes the error
-    /// return without entering that block ([`Self::return_on_error`]): the
-    /// ladder was built for the state entering a call, and the analysis
-    /// publishes no cleanup for this edge.
-    fn service_error_edge(
-        &mut self,
-        status: IntValue<'ctx>,
-        position: &str,
-    ) -> Result<(), LoweringError> {
-        if self
-            .release_plan
-            .as_ref()
-            .is_some_and(|plan| plan.ladder.is_some())
-        {
-            self.return_on_error(status, position)
-        } else {
-            self.branch_on_error(status, position)
-        }
-    }
-
-    /// The error edge that enters no block of error handling: `br` to a
-    /// fresh block that makes the error return, otherwise to a fresh
-    /// continuation block where the builder continues. For the failure of an
-    /// allocation (R20) and of the print service (R3) in a function that
-    /// holds a ladder (AZ-0145, slice 2): at the failure of an allocation
-    /// the slot of its owner still names the block that the assignment
-    /// released before it, or no block, so the ladder there would release
-    /// that block twice, or release no block and record an internal error.
-    /// The owners that hold a value on this edge are not released, as in a
-    /// function without a ladder: the analysis models the error edge of a
-    /// call alone.
-    fn return_on_error(
-        &mut self,
-        status: IntValue<'ctx>,
-        position: &str,
-    ) -> Result<(), LoweringError> {
-        let failed = self
-            .builder
-            .build_int_compare(IntPredicate::NE, status, self.abi.i32.const_zero(), "")
-            .map_err(|error| self.llvm(position, error))?;
-        let failure = self
-            .context
-            .append_basic_block(self.value, &self.fresh_name("fail"));
-        let continuation = self
-            .context
-            .append_basic_block(self.value, &self.fresh_name("ok"));
-        self.builder
-            .build_conditional_branch(failed, failure, continuation)
-            .map_err(|error| self.llvm(position, error))?;
-        self.builder.position_at_end(failure);
-        self.return_error(position)?;
         self.builder.position_at_end(continuation);
         Ok(())
     }
@@ -3857,10 +3801,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .builder
                     .build_call(self.abi.print_value, &[self.ctx().into(), slot.into()], "")
                     .map_err(|error| self.llvm(position, error))?;
-                // R3 returns AZ_ERR_OUTPUT on a failing standard output. In a
-                // function that holds a ladder, the edge enters no ladder.
+                // R3 returns AZ_ERR_OUTPUT on a failing standard output: the
+                // error edge enters the block of error handling, whose ladder
+                // releases the owners held across the print (AZ-0145).
                 let status = self.status(call, position)?;
-                self.service_error_edge(status, position)?;
+                self.branch_on_error(status, position)?;
             }
             // The explicit memory domain (AZ-0145, section 2.3). R20
             // allocates the block and writes its address into the slot of the
@@ -3921,11 +3866,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     )
                     .map_err(|error| self.llvm(position, error))?;
                 // R20 returns its status: the error 13, the error 15 on an
-                // exhausted host memory, the error 14; the error edge follows.
-                // In a function that holds a ladder, that edge enters no
-                // ladder: the analysis models the error edge of a call alone.
+                // exhausted host memory, the error 14; the error edge follows
+                // into the block of error handling, whose ladder releases the
+                // owners held across the allocation. The old value of the
+                // owner was released above (the assignment release, before
+                // this instruction) and cleared its drop flag, so the ladder
+                // does not release it again (AZ-0145).
                 let status = self.status(call, position)?;
-                self.service_error_edge(status, position)?;
+                self.branch_on_error(status, position)?;
                 let address = self
                     .builder
                     .build_load(self.abi.ptr, slot, "mem.block")

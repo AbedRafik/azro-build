@@ -57,7 +57,7 @@ impl MovePaths {
 
     fn record_statement(&mut self, kind: &StatementKind) {
         match kind {
-            StatementKind::Init { target }
+            StatementKind::Init { target, .. }
             | StatementKind::Write { target }
             | StatementKind::Read { place: target }
             | StatementKind::Release { place: target } => {

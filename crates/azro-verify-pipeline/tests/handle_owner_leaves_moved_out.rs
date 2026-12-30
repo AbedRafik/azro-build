@@ -152,7 +152,13 @@ fn every_owner_the_source_declares_is_an_owner_of_pure_memory_without_a_leaf() {
         .analysis;
     assert!(analysis.is_accepted(), "{}", analysis.render("shape.az"));
     assert!(analysis.last_use_releases.is_empty());
-    let exits = &analysis.cleanup;
+    // The allocations raise too (AZ-0145): the ladder of the block of error
+    // handling is published beside the exit; the return is the one read here.
+    let exits: Vec<_> = analysis
+        .cleanup
+        .iter()
+        .filter(|cleanup| cleanup.exit != azro_ownership::ExitKind::ErrorBlock)
+        .collect();
     assert_eq!(exits.len(), 1);
     assert_eq!(
         (
@@ -184,7 +190,16 @@ fn every_owner_the_source_declares_is_an_owner_of_pure_memory_without_a_leaf() {
             ("b", "4:19".to_owned(), ReleaseMode::Always)
         ]
     );
-    assert!(analysis.cleanup.is_empty());
+    // The allocations raise too (AZ-0145): the ladders stay out of the
+    // count, as above; no other exit releases anything.
+    assert!(
+        analysis
+            .cleanup
+            .iter()
+            .all(|cleanup| cleanup.exit == azro_ownership::ExitKind::ErrorBlock),
+        "{}",
+        analysis.render("shape.az")
+    );
 
     // No table of either publication names a leaf of an owner: no owner the
     // source declares has a part.

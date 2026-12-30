@@ -65,7 +65,7 @@ pub fn holds_a_block(body: &Body, place: &Place) -> bool {
 /// The local a statement defines, when it defines one as a whole.
 pub fn definition(kind: &StatementKind) -> Option<Place> {
     match kind {
-        StatementKind::Init { target }
+        StatementKind::Init { target, .. }
         | StatementKind::Move { target, .. }
         | StatementKind::Copy { target, .. } => {
             if target.through_reference() {
@@ -86,7 +86,7 @@ pub fn definition(kind: &StatementKind) -> Option<Place> {
 /// The accesses of a statement, in the order where they happen.
 pub fn statement_accesses(kind: &StatementKind) -> Vec<Access> {
     match kind {
-        StatementKind::Init { target } => {
+        StatementKind::Init { target, .. } => {
             vec![Access::new(target.clone(), AccessKind::Write, "assignment")]
         }
         StatementKind::Move { target, source } => vec![
