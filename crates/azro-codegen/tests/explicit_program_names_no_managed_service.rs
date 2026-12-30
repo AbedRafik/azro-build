@@ -21,12 +21,12 @@
 //! here. The lowering reads no source position, so no name depends on the
 //! lines of the file.
 //!
-//! The names of the runtime all carry `azro`, and a service without it would
+//! The names of the runtime all carry `azro`, and a callee without it would
 //! escape that reading: so every callee of a `call` is read, before and after
 //! the pipeline, and must be a function the module defines or a service of
-//! the closed list [`EXPLICIT`], [`ORDINARY`] and [`LIBRARY`]. A callee that
-//! is none of them fails the test, and a `call` whose callee is not read
-//! fails it too.
+//! the closed list [`EXPLICIT`], [`ORDINARY`], [`LIBRARY`] and [`PIPELINE`].
+//! A callee that is none of them fails the test, and a `call` whose callee
+//! is not read fails it too.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -106,6 +106,21 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
 ];
 
+/// The intrinsics the default pipeline adds around a frame slot of a
+/// function it inlines: the marks of the lifetime of the slot. They are
+/// marks for the compiler, which lowers them to no instruction, and no
+/// service of the runtime is called.
+const PIPELINE: &[(&str, &str)] = &[
+    (
+        "llvm.lifetime.start.p0",
+        "opens the lifetime of a frame slot",
+    ),
+    (
+        "llvm.lifetime.end.p0",
+        "closes the lifetime of a frame slot",
+    ),
+];
+
 /// The first program of the plan of AZ-0145 (its section 4.1): an owner
 /// allocated, read directly and through a loan, released at its last use.
 const PROBE: &str = "fn probe() mem explicit -> int:\n    own o = alloc int(21)\n    let r = &o\n    \
@@ -173,10 +188,11 @@ fn classified(name: &str) -> bool {
         || ORDINARY.iter().any(|(service, _)| *service == name)
 }
 
-/// Whether `callee` is a service of the closed list: one the lowering may
-/// call from an explicit program, with or without `azro` in its name.
+/// Whether `callee` is a service of the closed list: one the lowering or the
+/// pipeline may call from an explicit program, with or without `azro` in its
+/// name.
 fn classified_callee(callee: &str) -> bool {
-    [EXPLICIT, ORDINARY, LIBRARY]
+    [EXPLICIT, ORDINARY, LIBRARY, PIPELINE]
         .iter()
         .any(|services| services.iter().any(|(service, _)| *service == callee))
 }
