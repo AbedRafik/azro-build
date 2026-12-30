@@ -170,6 +170,14 @@ pub mod err {
     /// service that reads a dict by a key (R30, the slice 4d of AZ-0099);
     /// the code and its text exist since the slice 4b.
     pub const KEY: i32 = 18;
+    /// 11: `` `<type>` is not callable `` (6.1): R13 for a callee box that is
+    /// no function, and R38 for a callback that is no function, raised before
+    /// any element is read (AZ-0066, slice 1).
+    pub const NOT_CALLABLE: i32 = 11;
+    /// 12: `wrong number of arguments: expected <p>, got <n>` (6.1): R13
+    /// when the arguments of a call through a value do not match the
+    /// parameters of the function (AZ-0066, slice 1).
+    pub const WRONG_ARG_COUNT: i32 = 12;
 }
 
 /// The default `max_call_depth` (5.2): 1000 nested calls.
@@ -2537,6 +2545,391 @@ fn unsupported_block(size: i64, align: i64, allocator: i32) -> String {
         "unsupported explicit block: size {size}, alignment {align}, allocator {allocator}: \
          the size and the alignment are not negative and the allocator is the host allocator alone (0)"
     )
+}
+
+/// The box of a callback of R38: a function of the program (`AZVK_FUNCTION`)
+/// or a native function (`AZVK_NATIVE_FUNCTION`) whose payload is the address
+/// of a descriptor with an entry (4.4). Any other kind of a value is the
+/// error 11 with the type name of the value, as R13 refuses it; the all-zero
+/// box, a reserved kind, a null payload and a descriptor without an entry
+/// are the error 7.
+unsafe fn callback_box(
+    ctx: *mut AzroThread,
+    callback: *const AzroValue,
+    service: &str,
+) -> Result<AzroValue, i32> {
+    // SAFETY: `callback` points to a box borrowed for the call.
+    let Some(value) = (unsafe { callback.as_ref() }) else {
+        return Err(set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!("{service} received no callback box")),
+        ));
+    };
+    let kind = value.kind();
+    if kind != kind::FUNCTION && kind != kind::NATIVE_FUNCTION {
+        if kind == kind::INVALID || kind >= kind::LIST_STORAGE {
+            return Err(set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "{service} received an invalid box of kind {kind}"
+                )),
+            ));
+        }
+        return Err(set_error(
+            ctx,
+            err::NOT_CALLABLE,
+            RuntimeError::NotCallable {
+                name: kind_name(kind).to_owned(),
+            }
+            .to_string(),
+        ));
+    }
+    // SAFETY: the payload of a function box is the address of a static
+    // descriptor (4.4); a null one names no descriptor.
+    if unsafe { callback_descriptor(value) }.is_none() {
+        return Err(set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "{service} received a function box whose descriptor or entry is null"
+            )),
+        ));
+    }
+    Ok(*value)
+}
+
+/// The descriptor a function box names, when its payload is the address of
+/// a descriptor whose entry is not null.
+///
+/// # Safety
+///
+/// `value` is a box of kind `AZVK_FUNCTION` or `AZVK_NATIVE_FUNCTION`, so
+/// its payload is the address of a static descriptor that lives for the
+/// whole process (4.3).
+unsafe fn callback_descriptor(value: &AzroValue) -> Option<&'static AzroFnDesc> {
+    if value.payload == 0 {
+        return None;
+    }
+    // SAFETY: the payload addresses a static descriptor, per the contract.
+    let descriptor = unsafe { &*(value.payload as *const AzroFnDesc) };
+    descriptor.entry.map(|_| descriptor)
+}
+
+/// The bytes of the name of `descriptor`, in static storage.
+///
+/// # Safety
+///
+/// `descriptor` is a static descriptor whose `name` is null or addresses
+/// `name_len` bytes that live for the whole process (4.3).
+unsafe fn descriptor_name(descriptor: &AzroFnDesc) -> Option<&'static [u8]> {
+    if descriptor.name.is_null() {
+        return None;
+    }
+    // SAFETY: the name lives in static storage for the whole process.
+    Some(unsafe { std::slice::from_raw_parts(descriptor.name, descriptor.name_len as usize) })
+}
+
+/// R13: `azro_status_t azro_dy_call(azro_thread_t* ctx, const azro_value_t* callee, uint64_t argc, const azro_value_t* argv, uint64_t kwargc, const azro_kwarg_t* kwargv, azro_value_t* out)`.
+///
+/// The dynamic call (RUNTIME_ABI 6.3, R13; AZ-0066, slice 1): a call through
+/// a function value. Generated code has already evaluated the callee and the
+/// arguments. The service dispatches on the kind of `*callee`: a function of
+/// the program (`AZVK_FUNCTION`) runs the call-depth bracket of 5.2 first,
+/// and over the limit R7 has stored the code 5 and the service returns it
+/// without reading an argument; a native function (`AZVK_NATIVE_FUNCTION`)
+/// has no bracket (built-ins do not count towards the depth); any other kind
+/// of a value is the error 11 with the type name of the value (`` `int` is
+/// not callable ``); the all-zero box, a reserved kind and a descriptor
+/// without an entry are the error 7. The argument checks of the interpreter
+/// follow, with the name in the descriptor: more positional arguments than
+/// parameters is the error 12 with `expected <param_count>, got <argc>`; a
+/// keyword argument whose name is no parameter is the error 8 with
+/// `<f>() got an unexpected keyword argument '<kw>'`; a keyword that names a
+/// parameter that received a positional argument is the error 8 with
+/// `<f>() got multiple values for argument '<p>'`; a parameter without
+/// argument and without default is the error 12 with `expected <param_count>,
+/// got <argc + kwargc>`. The entry of the descriptor is then called with
+/// `(ctx, argc, argv, kwargc, kwargv)`; it binds the arguments, checks an
+/// annotated parameter through R16 and runs the body (4.1). On the return of
+/// a function of the program `call_depth` is restored, and the box the entry
+/// returned is written to `*out` when no error is pending; an error the
+/// called code raised is returned as the status. The service allocates
+/// nothing itself and collects only through the code it calls (M3).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `callee`, `argv` and
+/// `kwargv` point to the boxes and the keyword arguments borrowed for the
+/// call; `out` is a caller-owned 16-byte slot, written only when no error is
+/// pending.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_dy_call(
+    ctx: *mut AzroThread,
+    callee: *const AzroValue,
+    argc: u64,
+    argv: *const AzroValue,
+    kwargc: u64,
+    kwargv: *const AzroKwarg,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_dy_call", || {
+        dy_call(ctx, callee, argc, argv, kwargc, kwargv, out)
+    })
+}
+
+/// The body of R13, which the service of a callback (R38) calls once per
+/// element with the callback box as the callee: one call path for every call
+/// through a value.
+fn dy_call(
+    ctx: *mut AzroThread,
+    callee: *const AzroValue,
+    argc: u64,
+    argv: *const AzroValue,
+    kwargc: u64,
+    kwargv: *const AzroKwarg,
+    out: *mut AzroValue,
+) -> i32 {
+    // SAFETY: `callee` points to a box borrowed for the call, per the
+    // contract of the service.
+    let callee = match unsafe { callback_box(ctx, callee, "azro_dy_call") } {
+        Ok(callee) => callee,
+        Err(code) => return code,
+    };
+    // SAFETY: the box has a descriptor with an entry, as `callback_box` checked.
+    let descriptor = unsafe { callback_descriptor(&callee) }.expect("a descriptor with an entry");
+    // SAFETY: the name of a static descriptor lives for the whole process.
+    let name = unsafe { descriptor_name(descriptor) }
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .unwrap_or_default();
+    // Step 2: the argument checks, in the order of the interpreter. The
+    // compiler of this slice writes no default on a parameter.
+    let param_count = descriptor.param_count;
+    if argc > param_count {
+        return set_error(
+            ctx,
+            err::WRONG_ARG_COUNT,
+            RuntimeError::WrongArgCount {
+                expected: param_count as usize,
+                got: argc as usize,
+            }
+            .to_string(),
+        );
+    }
+    if argc + kwargc < param_count {
+        return set_error(
+            ctx,
+            err::WRONG_ARG_COUNT,
+            RuntimeError::WrongArgCount {
+                expected: param_count as usize,
+                got: (argc + kwargc) as usize,
+            }
+            .to_string(),
+        );
+    }
+    // SAFETY: `kwargv` points to `kwargc` keyword arguments borrowed for the
+    // call, and is null when there are none.
+    let keywords = unsafe {
+        if kwargc == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(kwargv, kwargc as usize)
+        }
+    };
+    // SAFETY: `params` addresses `param_count` declared parameters of a
+    // static descriptor, or is null when there are none.
+    let params = if param_count == 0 {
+        &[][..]
+    } else {
+        // SAFETY: a descriptor with parameters addresses them in static storage.
+        unsafe { std::slice::from_raw_parts(descriptor.params, param_count as usize) }
+    };
+    let parameter_of = |kwarg: &AzroKwarg| -> Option<usize> {
+        if kwarg.name.is_null() {
+            return None;
+        }
+        // SAFETY: the name of a keyword argument is static storage of
+        // `name_len` bytes.
+        let name = unsafe { std::slice::from_raw_parts(kwarg.name, kwarg.name_len as usize) };
+        params.iter().position(|param| {
+            std::ptr::eq(param.name, kwarg.name) || {
+                // SAFETY: the name of a parameter is static storage too.
+                !param.name.is_null()
+                    && unsafe { std::slice::from_raw_parts(param.name, param.name_len as usize) }
+                        == name
+            }
+        })
+    };
+    for kwarg in keywords {
+        // SAFETY: the name of a keyword argument is static storage of
+        // `name_len` bytes, or null.
+        let written = String::from_utf8_lossy(unsafe { unsafe_name(kwarg) }).into_owned();
+        match parameter_of(kwarg) {
+            None => {
+                return set_error(
+                    ctx,
+                    err::TYPE,
+                    RuntimeError::TypeError {
+                        msg: format!("{name}() got an unexpected keyword argument '{written}'"),
+                    }
+                    .to_string(),
+                );
+            }
+            Some(position) if position < argc as usize => {
+                return set_error(
+                    ctx,
+                    err::TYPE,
+                    RuntimeError::TypeError {
+                        msg: format!("{name}() got multiple values for argument '{written}'"),
+                    }
+                    .to_string(),
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    // Step 1, for a function of the program: the call-depth bracket. The
+    // failed call does not count: `call_depth` is unchanged, R7 stores the
+    // code 5 and the service returns it.
+    let function = callee.kind() == kind::FUNCTION;
+    if function {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        let new_depth = thread.call_depth.saturating_add(1);
+        if new_depth > thread.max_call_depth {
+            let code = unsafe { azro_err_raise(ctx, err::STACK_OVERFLOW) };
+            return code;
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        unsafe { (*ctx).call_depth = new_depth };
+    }
+    // Step 3: the entry binds the arguments and runs the body.
+    // SAFETY: the arguments are borrowed for the call, as the entry expects.
+    let result = unsafe {
+        (descriptor.entry.expect("an entry checked above"))(ctx, argc, argv, kwargc, kwargv)
+    };
+    // Step 4: the exit of the bracket, then the box of the result.
+    if function {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        thread.call_depth = thread.call_depth.saturating_sub(1);
+    }
+    // SAFETY: `ctx` is a live thread state of this runtime.
+    let pending = unsafe { (*ctx).pending_error };
+    if pending == 0 {
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_dy_call received a null out pointer")),
+            );
+        }
+        // SAFETY: `out` is the caller's 16-byte slot.
+        unsafe { *out = result };
+    }
+    pending
+}
+
+/// The bytes of the name of a keyword argument; empty when it is null.
+///
+/// # Safety
+///
+/// `kwarg.name` is null or addresses `kwarg.name_len` bytes in static
+/// storage.
+unsafe fn unsafe_name(kwarg: &AzroKwarg) -> &'static [u8] {
+    if kwarg.name.is_null() {
+        return &[];
+    }
+    // SAFETY: the name lives in static storage for the whole process.
+    unsafe { std::slice::from_raw_parts(kwarg.name, kwarg.name_len as usize) }
+}
+
+/// R38: `azro_status_t azro_list_map(azro_thread_t* ctx, const azro_value_t* list, const azro_value_t* callback, uint8_t filter, azro_value_t* out)`.
+///
+/// Calls the function `*callback` once per element of the list `*list`, from
+/// left to right, through R13 with the element as its one argument, and
+/// writes to `*out` on `AZ_OK` the box of a **new** list: the results of the
+/// calls when `filter` is zero (the `map` of the language), or the elements
+/// whose call answered a truthy value when `filter` is nonzero (the
+/// `filter`; the table of truthiness of R15: `false`, `0`, `0.0`, the empty
+/// string and `null` are dropped). The count of the list is read once, before
+/// the first call, and an element is read by its index before each call: an
+/// element the callback appends to the list is not visited. A callback that
+/// is no function is the error 11 with the type name of the value, raised
+/// before any element is read (`` `int` is not callable ``); a box of another
+/// kind of a value for the list is `AZ_ERR_TYPE` (8) with `expected list,
+/// got <type>`. An error of a call ends the service: the effects of the calls
+/// that ran are kept, the new list is discarded, nothing is written to `out`
+/// and no handle of it stays registered (A4), and the code of the error is
+/// returned. Each element read that carries a reference is rooted for its
+/// call, and the handle of a result the callback returned is released once
+/// the new list holds the result: the handle of the new list alone belongs to
+/// the frame that called, which releases it through R19 on every exit (the
+/// rule of the handle). The service allocates on the managed heap and may
+/// collect, before the first call and at a growth of the new list (M3); an
+/// exhausted heap is `AZ_ERR_OUT_OF_MEMORY` (15). On a target without a
+/// managed heap the service raises the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `list` and `callback` point
+/// to boxes borrowed for the call; `out` is a caller-owned 16-byte slot,
+/// written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_list_map(
+    ctx: *mut AzroThread,
+    list: *const AzroValue,
+    callback: *const AzroValue,
+    filter: u8,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_list_map", || {
+        // SAFETY: `ctx` is live and `list` points to a box, per the contract.
+        let list = match unsafe { list_box(ctx, list, "azro_list_map") } {
+            Ok(list) => list,
+            Err(code) => return code,
+        };
+        // SAFETY: `callback` points to a box borrowed for the call.
+        let callback = match unsafe { callback_box(ctx, callback, "azro_list_map") } {
+            Ok(callback) => callback,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_list_map received a null out pointer")),
+            );
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        let built = heap::list_map(thread, &list, filter != 0, |ctx, element, result| {
+            let status = dy_call(
+                ctx,
+                &callback,
+                1,
+                element as *const AzroValue,
+                0,
+                std::ptr::null(),
+                result,
+            );
+            (status == err::OK).then_some(()).ok_or(status)
+        });
+        match built {
+            Ok(built) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe {
+                    *out = AzroValue {
+                        meta: u64::from(kind::LIST),
+                        payload: built.handle().bits(),
+                    }
+                };
+                err::OK
+            }
+            Err(code) => code,
+        }
+    })
 }
 
 /// R20: `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,

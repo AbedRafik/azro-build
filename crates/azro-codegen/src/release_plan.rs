@@ -980,6 +980,10 @@ fn raises(op: &azro_ir::Op) -> bool {
             | Op::DictGet { .. }
             | Op::DictSet { .. }
             | Op::DictHas { .. }
+            // The forms of a callback (AZ-0066): R38 returns a status and the
+            // lowering takes the error edge on a failure. `fn.ref` raises nothing.
+            | Op::ListMap { .. }
+            | Op::ListFilter { .. }
     )
 }
 

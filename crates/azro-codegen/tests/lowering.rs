@@ -876,16 +876,9 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
         "{report}"
     );
 
-    // A parameter of a type outside the slice: the position is the function
-    // (a `float` parameter is a `double`: see
-    // `a_float_crosses_the_boundaries_as_a_double`).
-    let mut g = FnBuilder::new("f", &[("p", Type::Function)], Type::None);
-    g.ret(None);
-    assert_refused(
-        refused(&module("m", vec![g.finish()]), &options),
-        "parameter %p of type function",
-        "@f",
-    );
+    // A parameter of type `function` is in the slice since AZ-0066 (slice
+    // 1): it crosses the boundary as the box of a function value, and the
+    // native run of `syntax_first_class_functions` covers it.
 
     // A module-level slot: the position is the slot.
     let slotted = azro_ir::Module {

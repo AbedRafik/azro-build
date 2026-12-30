@@ -576,6 +576,10 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         DictLen { dict } => vec![dict],
         DictGet { dict, key } | DictHas { dict, key } => vec![dict, key],
         DictSet { dict, key, value } => vec![dict, key, value],
+        // The forms of a function value (AZ-0066): their true operands, although
+        // `recognize.rs` refuses the three forms as Unsupported before anything is emitted.
+        FnRef { .. } => Vec::new(),
+        ListMap { list, callback } | ListFilter { list, callback } => vec![list, callback],
     }
 }
 

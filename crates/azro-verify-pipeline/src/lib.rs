@@ -910,6 +910,9 @@ fn translate_plain(
                         explicit.insert(def.name.clone(), published);
                     }
                     functions.push(translated.function);
+                    // The functions lifted from the lambdas of the body
+                    // (AZ-0066, slice 1) are functions of the module.
+                    functions.extend(translated.lambdas);
                 }
                 Err(refusal) => match refusal {
                     Refusal::Outside(outside) => {
@@ -957,6 +960,9 @@ fn translate_plain(
     ) {
         Ok(translated) if translated.function.result == Type::None => {
             functions.push(translated.function);
+            // The functions lifted from the lambdas of the top level
+            // (AZ-0066, slice 1).
+            functions.extend(translated.lambdas);
         }
         Ok(_) => diagnostics.push(at_file(
             "a `return` with a value at the top level of the file",

@@ -320,9 +320,13 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                             changed |= plan.managed.insert(id);
                         }
                         // Rule 5: a new list and a read element may carry a
-                        // handle, as a new dict and a read value (slice 4d).
+                        // handle, as a new dict and a read value (slice 4d),
+                        // and the new list of `list.map` and `list.filter`
+                        // (AZ-0066).
                         Op::ListNew { .. }
                         | Op::ListGet { .. }
+                        | Op::ListMap { .. }
+                        | Op::ListFilter { .. }
                         | Op::DictNew { .. }
                         | Op::DictGet { .. } => {
                             changed |= plan.managed.insert(id);
