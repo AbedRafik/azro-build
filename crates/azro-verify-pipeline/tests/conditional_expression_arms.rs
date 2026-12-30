@@ -6,7 +6,9 @@
 //! passed a value nothing defined, and the verifier refused the program with
 //! V1 ("argument ... of jump is not defined") where the translation decides.
 //! The union of two scalars (`1.5 if 1 else 5`) boxes each arm the same way,
-//! and a box beside a scalar stays refused by name.
+//! and a box beside a scalar stays refused by name, with a message of its
+//! own; an arm that is a box already (a `union`, a list) beside a string
+//! crosses its edge as it is, not boxed again.
 
 use azro_ir::verify::verify_module;
 use azro_ir::{Block, Module, Op, Terminator, Type};
@@ -21,23 +23,39 @@ fn translated(source: &str) -> Module {
     module
 }
 
-/// The one block of the module body whose single parameter has the type
-/// `ty`: the merge of the arms of a conditional expression.
-fn merge(module: &Module, ty: Type) -> &Block {
-    let merges: Vec<&Block> = module.functions[0]
+/// The function `name` of the module. The module body is not the first
+/// function: a function the file defines may come first.
+fn function<'m>(module: &'m Module, name: &str) -> &'m azro_ir::Function {
+    module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == name)
+        .unwrap_or_else(|| panic!("no function {name}: {module:?}"))
+}
+
+/// The function of the Typed IR that holds the statements of the top level
+/// of the file.
+fn body(module: &Module) -> &azro_ir::Function {
+    function(module, azro_verify_pipeline::MODULE_BODY)
+}
+
+/// The one block of `function` whose single parameter has the type `ty`: the
+/// merge of the arms of a conditional expression.
+fn merge(function: &azro_ir::Function, ty: Type) -> &Block {
+    let merges: Vec<&Block> = function
         .blocks
         .iter()
         .filter(|block| block.params.len() == 1 && block.params[0].ty == ty)
         .collect();
-    assert_eq!(merges.len(), 1, "one merge of the arms: {module:?}");
+    assert_eq!(merges.len(), 1, "one merge of the arms: {function:?}");
     merges[0]
 }
 
-/// For each edge into the block `label` of the module body, the argument it
+/// For each edge into the block `label` of `function`, the argument it
 /// passes and the block the edge leaves.
-fn edges_into<'m>(module: &'m Module, label: &str) -> Vec<(String, &'m Block)> {
+fn edges_into<'m>(function: &'m azro_ir::Function, label: &str) -> Vec<(String, &'m Block)> {
     let mut edges = Vec::new();
-    for block in &module.functions[0].blocks {
+    for block in &function.blocks {
         match &block.term {
             Terminator::Jump { target, args, .. } if target.as_str() == label => {
                 for arg in args {
@@ -74,9 +92,9 @@ fn defines(block: &Block, name: &str, is: fn(&Op) -> bool) -> bool {
     })
 }
 
-/// Whether a block of the module body defines `name` by a concatenation.
-fn concatenated(module: &Module, name: &str) -> bool {
-    module.functions[0]
+/// Whether a block of `function` defines `name` by a concatenation.
+fn concatenated(function: &azro_ir::Function, name: &str) -> bool {
+    function
         .blocks
         .iter()
         .any(|block| defines(block, name, is_concatenation))
@@ -88,6 +106,174 @@ fn is_box(op: &Op) -> bool {
 
 fn is_concatenation(op: &Op) -> bool {
     matches!(op, Op::DynBinop { .. })
+}
+
+/// The type of the parameter `name` of a block of `function`, if a block has
+/// one so named.
+fn parameter_type(function: &azro_ir::Function, name: &str) -> Option<Type> {
+    function.blocks.iter().find_map(|block| {
+        block
+            .params
+            .iter()
+            .find(|param| param.name.as_str() == name)
+            .map(|param| param.ty.clone())
+    })
+}
+
+/// The op of the instruction of `function` whose result is `name`.
+fn op_of<'m>(function: &'m azro_ir::Function, name: &str) -> Option<&'m Op> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .find(|instruction| {
+            instruction
+                .result
+                .as_ref()
+                .is_some_and(|result| result.as_str() == name)
+        })
+        .map(|instruction| &instruction.op)
+}
+
+/// An arm that is a box already (AZ-0140; F2 of VERIFY-55): the union of two
+/// scalars, the merge of a nested conditional expression or of `and`, a list
+/// literal or a call returning a list, beside a string (built or a `str`).
+/// Like a scalar beside a string, it merges into a `dynamic` parameter, and
+/// the box crosses its edge as it is. Before the repair the arm boxed it
+/// again, and the verifier refused the program (R5: `box` takes a scalar and
+/// got `union(int, float)`). No edge passes a box its own block builds.
+#[test]
+fn an_arm_that_is_a_box_already_crosses_its_edge_as_it_is() {
+    let mut failures = Vec::new();
+    for (source, name) in [
+        // The union of a nested conditional expression beside a built string,
+        // in the second arm and in the first.
+        (
+            "s = \"a\" + \"b\"\nd = s if 1 else (1 if 1 else 1.5)\n? d\n",
+            azro_verify_pipeline::MODULE_BODY,
+        ),
+        (
+            "s = \"a\" + \"b\"\nd = (1 if 1 else 1.5) if 1 else s\n? d\n",
+            azro_verify_pipeline::MODULE_BODY,
+        ),
+        // The union beside a `str`, and the union of `and`.
+        (
+            "d = \"a\" if 1 else (1 if 1 else 1.5)\n? d\n",
+            azro_verify_pipeline::MODULE_BODY,
+        ),
+        (
+            "n = 1\nd = \"a\" if 1 else (n and 1.5)\n? d\n",
+            azro_verify_pipeline::MODULE_BODY,
+        ),
+        // A list literal, and a call returning a list, beside a `str`.
+        (
+            "d = \"a\" if 1 else [1]\n? d\n",
+            azro_verify_pipeline::MODULE_BODY,
+        ),
+        (
+            "fn g(n) -> list:\n    return [n]\nd = \"a\" if 1 else g(1)\n? d\n",
+            azro_verify_pipeline::MODULE_BODY,
+        ),
+        // The same inside a function: its merge is in the function.
+        (
+            "fn f(n) -> int:\n    d = \"a\" if n else (1 if n else 1.5)\n    ? d\n    return 1\n\
+             ? f(1)\n? f(0)\n",
+            "f",
+        ),
+    ] {
+        // Every shape is judged: a failure of one does not hide the others.
+        if let Err(failure) = crosses_as_it_is(source, name) {
+            failures.push(format!("{source:?}: {failure}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} shape(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Whether the merge of the arms of the one conditional expression of the
+/// function `name` of the module built from `source` passes the string on
+/// one edge and the box already on the other, and the module passes the
+/// verifier.
+fn crosses_as_it_is(source: &str, name: &str) -> Result<(), String> {
+    let ast = azro_parser::parse(source).expect("the source parses");
+    let module = azro_verify_pipeline::translate_module(&ast, "program", source)
+        .map_err(|diagnostics| format!("refused: {diagnostics:?}"))?;
+    let function = function(&module, name);
+    let merge = merge(function, Type::Dynamic);
+    let edges = edges_into(function, merge.label.as_str());
+    if edges.len() != 2 {
+        return Err(format!("two edges into the merge, {edges:?}"));
+    }
+    let strings = edges
+        .iter()
+        .filter(|(arg, _)| {
+            concatenated(function, arg) || matches!(op_of(function, arg), Some(Op::ConstStr(_)))
+        })
+        .count();
+    if strings != 1 {
+        return Err(format!("one edge passes the string, {edges:?}"));
+    }
+    let boxes = edges
+        .iter()
+        .filter(|(arg, _)| {
+            matches!(parameter_type(function, arg), Some(Type::Union(_)))
+                || matches!(
+                    op_of(function, arg),
+                    Some(Op::ListNew { .. } | Op::Call { .. })
+                )
+        })
+        .count();
+    if boxes != 1 {
+        return Err(format!(
+            "one edge passes a value that is a box already, {edges:?}"
+        ));
+    }
+    for (arg, block) in &edges {
+        if defines(block, arg, is_box) {
+            return Err(format!(
+                "{arg} is boxed again in the block of its edge: {:?}",
+                block.instrs
+            ));
+        }
+    }
+    verify_module(&module).map_err(|error| error.to_string())
+}
+
+/// A box beside a scalar has no union: refused by name. The message names
+/// the arms of a conditional expression (F3 of VERIFY-55); `and` and `or`
+/// keep theirs.
+#[test]
+fn a_box_beside_a_scalar_stays_refused_by_name() {
+    for source in [
+        "d = [1] if 1 else 5\n? d\n",
+        "fn f(n) -> list:\n    return [n]\nd = f(1) if 1 else 5\n? d\n",
+    ] {
+        let ast = azro_parser::parse(source).expect("the source parses");
+        let diagnostics =
+            azro_verify_pipeline::translate_module(&ast, "program", source).expect_err("refused");
+        assert_eq!(
+            diagnostics[0].message,
+            "a conditional expression whose arms have no common type: one arm is a boxed value \
+             (`union` or `dynamic`) and the other is not a string, so the arms are neither two \
+             scalars nor a string beside a value of another kind",
+            "{source:?}"
+        );
+    }
+    // `and` and `or` keep their message: the box is the right operand (the
+    // left one is a condition, refused elsewhere when it is a box).
+    for source in ["n = 1\nd = n and [1]\n? d\n", "d = 1 or [1]\n? d\n"] {
+        let ast = azro_parser::parse(source).expect("the source parses");
+        let diagnostics =
+            azro_verify_pipeline::translate_module(&ast, "program", source).expect_err("refused");
+        assert_eq!(
+            diagnostics[0].message, "a logical operator on a boxed value",
+            "{source:?}"
+        );
+    }
 }
 
 /// The box instruction of `block` whose result is `name`.
@@ -119,12 +305,12 @@ fn a_built_string_beside_a_value_of_another_kind_translates() {
         "s = \"a\" + \"b\"\nd = 5 if 1 else s\n? d\n",
     ] {
         let module = translated(source);
-        let merge = merge(&module, Type::Dynamic);
-        let edges = edges_into(&module, merge.label.as_str());
+        let merge = merge(body(&module), Type::Dynamic);
+        let edges = edges_into(body(&module), merge.label.as_str());
         assert_eq!(edges.len(), 2, "{source:?}: two edges into the merge");
         let strings = edges
             .iter()
-            .filter(|(arg, _)| concatenated(&module, arg))
+            .filter(|(arg, _)| concatenated(body(&module), arg))
             .count();
         let boxes = edges
             .iter()
@@ -172,8 +358,8 @@ fn a_built_string_beside_a_value_of_another_kind_translates() {
 #[test]
 fn a_union_of_two_scalars_boxes_each_arm_in_its_own_block() {
     let module = translated("d = 1.5 if 1 else 5\n? d\n");
-    let merge = merge(&module, Type::Union(vec![Type::Int, Type::Float]));
-    let edges = edges_into(&module, merge.label.as_str());
+    let merge = merge(body(&module), Type::Union(vec![Type::Int, Type::Float]));
+    let edges = edges_into(body(&module), merge.label.as_str());
     assert_eq!(edges.len(), 2, "two edges into the merge");
     for (arg, block) in &edges {
         assert!(
@@ -189,34 +375,14 @@ fn a_union_of_two_scalars_boxes_each_arm_in_its_own_block() {
     }
 }
 
-/// A box beside a scalar has no union: refused by name, as before.
-#[test]
-fn a_box_beside_a_scalar_stays_refused_by_name() {
-    for source in [
-        "d = [1] if 1 else 5\n? d\n",
-        "fn f(n) -> list:\n    return [n]\nd = f(1) if 1 else 5\n? d\n",
-    ] {
-        let ast = azro_parser::parse(source).expect("the source parses");
-        let diagnostics =
-            azro_verify_pipeline::translate_module(&ast, "program", source).expect_err("refused");
-        assert!(
-            diagnostics[0]
-                .message
-                .contains("a logical operator on a boxed value"),
-            "{source:?}: {:?}",
-            diagnostics[0].message
-        );
-    }
-}
-
 /// The merge holds a box on every edge, so the print takes it as it is: the
 /// value of the merge is recorded as a built string (F8 of VERIFY-51 keeps
 /// the comparison and the concatenation on it refused where they matter).
 #[test]
 fn the_merge_of_a_string_and_a_scalar_prints() {
     let module = translated("s = \"a\" + \"b\"\nd = s if 1 else 5\n? d\n");
-    let merge = merge(&module, Type::Dynamic);
-    let printed = module.functions[0]
+    let merge = merge(body(&module), Type::Dynamic);
+    let printed = body(&module)
         .blocks
         .iter()
         .flat_map(|block| &block.instrs)

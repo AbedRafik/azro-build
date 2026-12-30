@@ -735,13 +735,17 @@ fn an_exit_before_the_concatenation_releases_the_handle_the_slot_holds() {
 /// (AZ-0140; F3 of VERIFY-51): the arm of the other kind crosses its edge as
 /// the box its own block builds, and the print takes the merge as it is.
 /// Before the repair the translation lost that box and the verifier refused
-/// the program. The union of two scalars lowers the same way.
+/// the program. The union of two scalars lowers the same way. A built string
+/// beside a value that is a box already (F2 of VERIFY-55), the union of a
+/// nested conditional expression: the box crosses its edge as it is, and the
+/// print takes either side of the merge.
 #[test]
 fn an_arm_of_another_kind_is_boxed_in_its_own_block_and_prints() {
     let _guard = lock();
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
     let source = "s = \"a\" + \"b\"\nn = 0\n? s if n else 5\n? 5 if n else s\n? s if 1 else 5\n\
-                  ? 1.5 if 1 else 5\n";
+                  ? 1.5 if 1 else 5\n? s if 1 else (1 if 1 else 1.5)\n\
+                  ? s if 0 else (1 if 0 else 1.5)\n";
     let options = source::options("concat_other_arm");
     let compiled =
         compile_source(source, "concat_other_arm", &options).expect("the source compiles");
@@ -750,7 +754,7 @@ fn an_arm_of_another_kind_is_boxed_in_its_own_block_and_prints() {
     let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
     assert_eq!(
         stdout_of(&output),
-        "5\nab\nab\n1.5\n",
+        "5\nab\nab\n1.5\nab\n1.5\n",
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
