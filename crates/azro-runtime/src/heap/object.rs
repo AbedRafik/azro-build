@@ -53,6 +53,9 @@ pub const DICT_ENTRY_USED_BYTES: usize = 1;
 /// The bytes of one entry of a dict storage: seven words (the six arrays
 /// and `hash`) and one byte of `used`: 57 bytes (amendment A1).
 pub const DICT_ENTRY_BYTES: usize = 7 * 8 + DICT_ENTRY_USED_BYTES;
+/// The byte offset of the word of an environment that names the static
+/// descriptor of its lifted function (AZ-0066, slice 2).
+pub const ENVIRONMENT_DESCRIPTOR_OFFSET: usize = 8;
 
 const KIND_SHIFT: u32 = 2;
 const DATA_SHIFT: u32 = 10;
@@ -104,6 +107,36 @@ pub const fn list_storage_bytes(capacity: usize) -> usize {
 #[must_use]
 pub const fn dict_storage_bytes(capacity: usize) -> usize {
     HEADER_BYTES + round_up_to_word(DICT_ENTRY_BYTES * capacity)
+}
+
+/// The byte size of the environment of a closure holding `count` captured
+/// values: the header word (the count in its data bits), one word naming the
+/// static descriptor of the lifted function, then the arrays `meta`, `pay`
+/// and `ref` of `count` words each, as a list storage holds its elements.
+#[must_use]
+pub const fn environment_bytes(count: usize) -> usize {
+    HEADER_BYTES + OBJECT_ALIGN + LIST_ENTRY_WORDS * OBJECT_ALIGN * count
+}
+
+/// The byte offsets of the three words of the captured value `index` of an
+/// environment of `count` values: `meta`, `pay` and `ref`.
+#[must_use]
+pub const fn environment_offsets(count: usize, index: usize) -> [usize; 3] {
+    [
+        HEADER_BYTES + OBJECT_ALIGN * (1 + index),
+        HEADER_BYTES + OBJECT_ALIGN * (1 + count + index),
+        HEADER_BYTES + OBJECT_ALIGN * (1 + 2 * count + index),
+    ]
+}
+
+/// The byte offsets of the reference words of an environment of `count`
+/// captured values: `ref[0 .. count]`, half open.
+#[must_use]
+pub const fn environment_reference_offsets(count: usize) -> (usize, usize) {
+    (
+        environment_offsets(count, 0)[2],
+        environment_offsets(count, 0)[2] + OBJECT_ALIGN * count,
+    )
 }
 
 /// The byte offset of `meta[i]` in a list storage of `capacity`.
@@ -168,15 +201,17 @@ pub const fn object_bytes(word: u64) -> Option<usize> {
         kind::DICT => Some(DICT_BYTES),
         kind::LIST_STORAGE => Some(list_storage_bytes(header_data(word) as usize)),
         kind::DICT_STORAGE => Some(dict_storage_bytes(header_data(word) as usize)),
+        kind::ENVIRONMENT => Some(environment_bytes(header_data(word) as usize)),
         _ => None,
     }
 }
 
 /// The byte offsets of the reference slots of a kind with a fixed layout,
 /// and only those: the slots [`super`] hands to the collector when it scans
-/// an object. The storage objects have a layout that follows their capacity;
-/// their reference words are enumerated by [`list_reference_offsets`] and
-/// [`dict_reference_offsets`].
+/// an object. The storage objects and the environment of a closure have a
+/// layout that follows their count; their reference words are enumerated by
+/// [`list_reference_offsets`], [`dict_reference_offsets`] and
+/// [`environment_reference_offsets`].
 #[must_use]
 pub const fn reference_slot_offsets(kind: u8) -> &'static [usize] {
     match kind {
@@ -273,7 +308,8 @@ mod tests {
         assert_eq!(reference_slot_offsets(25), &[] as &[usize]);
         assert_eq!(object_bytes(header_word(1, 0)), None);
         assert_eq!(object_bytes(header_word(8, 0)), None);
-        assert_eq!(object_bytes(header_word(26, 0)), None);
+        assert_eq!(object_bytes(header_word(26, 0)), Some(environment_bytes(0)));
+        assert_eq!(object_bytes(header_word(27, 0)), None);
         assert_eq!(round_up_to_word(usize::MAX - 8), usize::MAX - 7);
     }
 

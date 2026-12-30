@@ -2568,7 +2568,6 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
                                     .to_owned(),
                             ),
                             Some(target) => {
-                                let expected = target.params.len().saturating_sub(1);
                                 match target.params.first() {
                                     None => Some(format!(
                                         "fn.closure names {callee}, which has no parameter for its environment"
@@ -2576,11 +2575,6 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
                                     Some(env) if env.ty != Type::Function => Some(format!(
                                         "fn.closure names {callee}, whose first parameter {} is {} and not the environment of type function",
                                         env.name, env.ty
-                                    )),
-                                    Some(_) if captured.len() != expected => Some(format!(
-                                        "fn.closure captures {} value(s) and {callee} takes {} beyond its environment",
-                                        captured.len(),
-                                        expected
                                     )),
                                     Some(_) => None,
                                 }

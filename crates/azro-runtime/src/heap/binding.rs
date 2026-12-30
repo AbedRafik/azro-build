@@ -340,6 +340,15 @@ impl Scanning<AzroVM> for AzroVM {
                     visit_reference_words(start, words, slot_visitor);
                 }
             }
+            // The environment of a closure (AZ-0066, slice 2): its captured
+            // values are elements, and only their `ref` words are slots.
+            kind::ENVIRONMENT => {
+                visit_reference_words(
+                    start,
+                    object::environment_reference_offsets(capacity),
+                    slot_visitor,
+                );
+            }
             _ => {
                 for offset in object::reference_slot_offsets(kind) {
                     slot_visitor.visit_slot(AzroSlot::from_address(start + *offset));

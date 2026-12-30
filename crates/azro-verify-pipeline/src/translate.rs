@@ -746,6 +746,7 @@ pub fn translate_function(
         &HashSet::new(),
         &HashMap::new(),
         &Imports::new(),
+        None,
     )
     .map_err(|refusal| match refusal {
         Refusal::Outside(outside) => outside,
@@ -812,6 +813,7 @@ pub fn translate_entry_with(
         &HashSet::new(),
         &HashMap::new(),
         &Imports::new(),
+        None,
     )
 }
 
@@ -849,6 +851,7 @@ pub fn translate_entry_annotated(
         dict_callees,
         dict_params,
         imports,
+        None,
     )
 }
 
@@ -865,6 +868,7 @@ fn translate_in(
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
     imports: &Imports,
+    environment: Option<(Param, Vec<(String, Type)>)>,
 ) -> Result<Translated, Refusal> {
     if explicit && results.is_none() {
         return Err(Refusal::Outside(Outside::new(
@@ -883,6 +887,12 @@ fn translate_in(
     }
     let mut script = Script::default();
     let at = lines.position(span.start);
+    let mut params = params;
+    // A lambda that captures (AZ-0066, slice 2): its environment is the
+    // first parameter of the lifted function, and every captured name is
+    // bound at the entry to the value the environment holds, before the
+    // body reads it.
+    let environment = environment;
     let mut builder = Builder::new(
         lines,
         def,
@@ -897,6 +907,12 @@ fn translate_in(
         dict_params,
         imports,
     );
+    if let Some((env, names)) = &environment {
+        builder.bind_captures(env, names, span);
+        // The environment is the first parameter of the lifted function; the
+        // builder bound the parameters of the lambda alone.
+        params.insert(0, env.clone());
+    }
     builder
         .stmts(&def.body, &mut script)
         .map_err(Refusal::Outside)?;
@@ -2045,6 +2061,10 @@ struct Builder<'a> {
     list_returned: bool,
     /// The functions lifted from the lambdas of the body (AZ-0066, slice 1).
     lambdas: Vec<Function>,
+    /// Whether the function is the module body: a name it binds is a
+    /// module-level binding, which a lambda cannot capture yet (AZ-0066,
+    /// slice 2; the module-level bindings wait for BACKEND-74).
+    top_level: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -2130,6 +2150,45 @@ impl<'a> Builder<'a> {
             scalar_return: None,
             list_returned: false,
             lambdas: Vec::new(),
+            top_level: def.name == crate::MODULE_BODY,
+        }
+    }
+
+    /// Binds every name a lifted lambda captures (AZ-0066, slice 2) to a
+    /// read of its environment, the first parameter `env` of the lifted
+    /// function: `%n = closure.get %env, i` for the captured value `i`, in
+    /// the order the `fn.closure` lists them. The environment holds boxes; a
+    /// name the enclosing function typed as a scalar is read back as that
+    /// scalar through an `unbox`, whose check the box of the arrow always
+    /// passes (the verifier ties no type to the read yet); a box (a
+    /// `function` value, a list, a built string) is bound as the box read.
+    fn bind_captures(&mut self, env: &Param, captures: &[(String, Type)], span: Span) {
+        self.types.insert(env.name.clone(), Type::Function);
+        for (index, (name, ty)) in captures.iter().enumerate() {
+            let read = self.compute_typed(
+                "n",
+                Op::ClosureGet {
+                    env: env.name.clone(),
+                    index: index as u32,
+                },
+                Type::Dynamic,
+                span,
+            );
+            let value = match ty {
+                Type::Int | Type::Float | Type::Bool => {
+                    let scalar = self.fresh_value("c");
+                    self.types.insert(scalar.clone(), ty.clone());
+                    self.emit(
+                        Some(scalar.clone()),
+                        Some(ty.clone()),
+                        Op::Unbox { operand: read },
+                        span,
+                    );
+                    scalar
+                }
+                _ => read,
+            };
+            self.env.insert(name.clone(), value);
         }
     }
 
@@ -5328,23 +5387,64 @@ impl<'a> Builder<'a> {
                 ));
             }
         }
-        // The capture: a name the body reads that is not a parameter of the
-        // lambda and is a parameter or a local of the enclosing function.
+        // The capture (AZ-0066, slice 2): a name the body reads that is not a
+        // parameter of the lambda and is a parameter or a local of the
+        // enclosing function is captured by value, read where the arrow
+        // stands. A name of a module-level binding, and an owner or a
+        // reference of the explicit domain, are refused by name. A name the
+        // enclosing function does not bind is left to the lifted function: a
+        // function of the file resolves to its value, anything else is
+        // refused there by name.
         let own: BTreeSet<&str> = params.iter().map(|param| param.name.as_str()).collect();
         let (read, _) = uses_of_expression(body);
-        if let Some(captured) = read
-            .iter()
-            .find(|name| !own.contains(name.as_str()) && self.env.contains_key(name.as_str()))
-        {
-            return Err(Outside::new(
-                &format!(
-                    "a lambda that captures `{captured}`, a parameter or a local of its enclosing \
-                     function: a capturing lambda is outside this slice (the capture is the next \
-                     slice)",
-                ),
-                span,
-            ));
+        let mut captured: Vec<(String, ValueId)> = Vec::new();
+        for name in &read {
+            if own.contains(name.as_str()) {
+                continue;
+            }
+            let Some(value) = self.env.get(name) else {
+                continue;
+            };
+            if self.top_level {
+                return Err(Outside::new(
+                    &format!(
+                        "a lambda that captures `{name}`, a module-level binding: a lambda may \
+                         capture a parameter or a local of its enclosing function alone (the \
+                         module-level bindings wait for a later slice)"
+                    ),
+                    span,
+                ));
+            }
+            if self.is_explicit_local(name) || self.type_of(value).is_explicit() {
+                return Err(Outside::new(
+                    &format!(
+                        "a lambda that captures `{name}`, an owner or a reference of the explicit \
+                         memory domain: a value of that domain does not enter the environment of \
+                         a closure"
+                    ),
+                    span,
+                ));
+            }
+            captured.push((name.clone(), value.clone()));
         }
+        let captured_values: Vec<ValueId> = captured
+            .iter()
+            .map(|(_, value)| {
+                let ty = self.type_of(value);
+                // A box (a `function` value is one) is captured as it is; a
+                // scalar takes its box.
+                if matches!(ty, Type::Dynamic | Type::Union(_) | Type::Function) {
+                    value.clone()
+                } else {
+                    self.boxed(value, span)
+                }
+            })
+            .collect();
+        let capture_names: Vec<String> = captured.iter().map(|(name, _)| name).cloned().collect();
+        let capture_types: Vec<(String, Type)> = captured
+            .iter()
+            .map(|(name, value)| (name.clone(), self.type_of(value)))
+            .collect();
         let at = self.lines.loc(span.start);
         let name = format!("<lambda {}:{}>", at.line, at.column);
         let def = FnDef {
@@ -5363,6 +5463,17 @@ impl<'a> Builder<'a> {
                 ty: Type::Int,
             })
             .collect();
+        // The environment precedes the parameters of the lambda when it
+        // captures; a lambda without captures keeps the form of slice 1.
+        let environment = (!capture_names.is_empty()).then(|| {
+            let env = Param {
+                name: ValueId::new(format!("{name}.env")),
+                ty: Type::Function,
+            };
+            // `translate_in` makes the environment the first parameter of the
+            // lifted function once the lambda's own are bound.
+            (env, capture_types.clone())
+        });
         let callees = self.callees.clone();
         let dict_callees = self.dict_callees.clone();
         let translated = translate_in(
@@ -5379,6 +5490,7 @@ impl<'a> Builder<'a> {
             // reads the imports of its file (AZ-0121).
             &HashMap::new(),
             self.imports,
+            environment,
         )
         .map_err(|refusal| match refusal {
             Refusal::Outside(outside) => outside,
@@ -5386,14 +5498,19 @@ impl<'a> Builder<'a> {
         })?;
         self.lambdas.extend(translated.lambdas);
         self.lambdas.push(translated.function);
-        Ok(self.compute_typed(
-            "f",
+        // A lambda without captures is the value of its function (slice 1);
+        // a lambda that captures creates its environment where it stands.
+        let op = if capture_names.is_empty() {
             Op::FnRef {
                 callee: FnName::new(name),
-            },
-            Type::Function,
-            span,
-        ))
+            }
+        } else {
+            Op::FnClosure {
+                callee: FnName::new(name),
+                captured: captured_values,
+            }
+        };
+        Ok(self.compute_typed("f", op, Type::Function, span))
     }
 
     /// `xs.map(f)` and `xs.filter(f)` (AZ-0066, slice 1): `list.map` or

@@ -103,6 +103,17 @@ pub mod kind {
     /// managed heap ([`heap::object`]), which no box carries. The capacity is
     /// in the data bits of its header word.
     pub const DICT_STORAGE: u8 = 25;
+    /// The kind of the environment of a closure (AZ-0066, slice 2): an
+    /// internal kind of the managed heap, which no box carries. A function
+    /// box flagged [`FUNCTION_CLOSURE`] carries a handle to it. The count of
+    /// its captured values is in the data bits of its header word.
+    pub const ENVIRONMENT: u8 = 26;
+    /// The flag of a function box that is a closure (AZ-0066, slice 2; ABI
+    /// 3.3: bits 8 to 63 of `meta` are kind-specific): bit 8 of `meta`. The
+    /// `payload` of such a box is a rooted handle to the environment object
+    /// ([`ENVIRONMENT`]) of the closure, not the address of a descriptor; the
+    /// environment names the static descriptor of the lifted function.
+    pub const FUNCTION_CLOSURE: u64 = 1 << 8;
     /// `AZVK_STR` (3.3): a rooted handle to a managed string, in `payload`,
     /// and its byte length above the kind byte, in bits 8 to 63 of `meta`
     /// (as the box `AZVK_STR_STATIC` carries it). R18 produces it (the
@@ -671,6 +682,11 @@ pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const
         if box_.kind() == kind::DICT {
             return print_managed_dict(ctx, box_);
         }
+        // A closure names its descriptor through its environment (AZ-0066,
+        // slice 2): the handle of the box is read by the runtime alone (M7).
+        if box_.kind() == kind::FUNCTION && box_.meta & kind::FUNCTION_CLOSURE != 0 {
+            return print_closure(ctx, box_);
+        }
         let Some(mut text) = format_box(box_).ok() else {
             return set_error(
                 ctx,
@@ -685,6 +701,42 @@ pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const
         text.push(b'\n');
         write_stdout(ctx, &text)
     })
+}
+
+/// R3 on a function box flagged as a closure (AZ-0066, slice 2): the name
+/// of the lifted function, read from the static descriptor its environment
+/// names through its handle, then the line; the text is that of a function
+/// of the program (`<function <name>>`). A handle that names no environment
+/// is an internal error.
+fn print_closure(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
+    // SAFETY: `ctx` is a live thread state of this runtime (the contract of R3).
+    let text = match heap::environment_descriptor(unsafe { &mut *ctx }, value.payload) {
+        Ok(address) if address != 0 => {
+            // The descriptor is read by `format_box`, as for a function box.
+            match format_box(&AzroValue {
+                meta: u64::from(kind::FUNCTION),
+                payload: address,
+            }) {
+                Ok(mut text) => {
+                    text.push(b'\n');
+                    Ok(text)
+                }
+                Err(detail) => Err(detail),
+            }
+        }
+        Ok(_) => Err("an environment names no descriptor".to_owned()),
+        Err(error) => Err(error.text().to_owned()),
+    };
+    match text {
+        Ok(text) => write_stdout(ctx, &text),
+        Err(detail) => set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "azro_io_print_value received a closure whose name cannot be read: {detail}"
+            )),
+        ),
+    }
 }
 
 /// R3 on a box of kind `AZVK_STR`: the bytes of the managed string through
@@ -2587,8 +2639,9 @@ unsafe fn callback_box(
         ));
     }
     // SAFETY: the payload of a function box is the address of a static
-    // descriptor (4.4); a null one names no descriptor.
-    if unsafe { callback_descriptor(value) }.is_none() {
+    // descriptor (4.4), or the handle of an environment that names one
+    // (AZ-0066, slice 2); a null one names no descriptor.
+    if unsafe { callee_descriptor(ctx, value) }.is_none() {
         return Err(set_error(
             ctx,
             err::INTERNAL,
@@ -2598,6 +2651,36 @@ unsafe fn callback_box(
         ));
     }
     Ok(*value)
+}
+
+/// The descriptor a function box names: the static descriptor of a function
+/// of the program (4.4), or, for a box flagged as a closure (AZ-0066, slice
+/// 2), the static descriptor its environment names through the handle of
+/// the box. `None` when the descriptor or its entry is null, when the
+/// handle names no live environment, or when the target has no managed
+/// heap. The descriptor lives in the executable for the whole process.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `value` is a box of kind
+/// `AZVK_FUNCTION` or `AZVK_NATIVE_FUNCTION`.
+unsafe fn callee_descriptor(
+    ctx: *mut AzroThread,
+    value: &AzroValue,
+) -> Option<&'static AzroFnDesc> {
+    if value.kind() != kind::FUNCTION || value.meta & kind::FUNCTION_CLOSURE == 0 {
+        // SAFETY: the payload is the address of a static descriptor, per the
+        // contract of a function box that is no closure.
+        return unsafe { callback_descriptor(value) };
+    }
+    // SAFETY: `ctx` is a live thread state, per the contract.
+    let address = heap::environment_descriptor(unsafe { &mut *ctx }, value.payload).ok()?;
+    if address == 0 {
+        return None;
+    }
+    // SAFETY: an environment names a static descriptor of the executable.
+    let descriptor = unsafe { &*(address as *const AzroFnDesc) };
+    descriptor.entry.map(|_| descriptor)
 }
 
 /// The descriptor a function box names, when its payload is the address of
@@ -2698,7 +2781,14 @@ fn dy_call(
         Err(code) => return code,
     };
     // SAFETY: the box has a descriptor with an entry, as `callback_box` checked.
-    let descriptor = unsafe { callback_descriptor(&callee) }.expect("a descriptor with an entry");
+    let descriptor =
+        unsafe { callee_descriptor(ctx, &callee) }.expect("a descriptor with an entry");
+    // A closure (AZ-0066, slice 2) hands its environment to the entry of
+    // its lifted function as the first argument: the entry binds it as its
+    // first parameter, the environment of the function in the Typed IR. The
+    // arity is checked against the parameters of the lambda alone, as the
+    // descriptor lists them.
+    let closure = callee.meta & kind::FUNCTION_CLOSURE != 0;
     // SAFETY: the name of a static descriptor lives for the whole process.
     let name = unsafe { descriptor_name(descriptor) }
         .map(|name| String::from_utf8_lossy(name).into_owned())
@@ -2804,10 +2894,38 @@ fn dy_call(
         // SAFETY: `ctx` is a live thread state of this runtime.
         unsafe { (*ctx).call_depth = new_depth };
     }
-    // Step 3: the entry binds the arguments and runs the body.
+    // Step 3: the entry binds the arguments and runs the body. For a
+    // closure the argument array is the callee box followed by the
+    // arguments: in a stack buffer up to eight arguments, on the host heap
+    // beyond.
+    let mut inline: [AzroValue; 9] = [callee; 9];
+    let mut spilled: Vec<AzroValue> = Vec::new();
+    let (effective_argc, effective_argv) = if closure {
+        let count = argc as usize;
+        if count + 1 <= inline.len() {
+            // SAFETY: `argv` points to `argc` boxes borrowed for the call.
+            unsafe { std::ptr::copy_nonoverlapping(argv, inline.as_mut_ptr().add(1), count) };
+            (argc + 1, inline.as_ptr())
+        } else {
+            spilled.reserve(count + 1);
+            spilled.push(callee);
+            // SAFETY: `argv` points to `argc` boxes borrowed for the call.
+            let rest = unsafe { std::slice::from_raw_parts(argv, count) };
+            spilled.extend_from_slice(rest);
+            (argc + 1, spilled.as_ptr())
+        }
+    } else {
+        (argc, argv)
+    };
     // SAFETY: the arguments are borrowed for the call, as the entry expects.
     let result = unsafe {
-        (descriptor.entry.expect("an entry checked above"))(ctx, argc, argv, kwargc, kwargv)
+        (descriptor.entry.expect("an entry checked above"))(
+            ctx,
+            effective_argc,
+            effective_argv,
+            kwargc,
+            kwargv,
+        )
     };
     // Step 4: the exit of the bracket, then the box of the result.
     if function {
@@ -2928,6 +3046,181 @@ pub unsafe extern "C" fn azro_list_map(
                 err::OK
             }
             Err(code) => code,
+        }
+    })
+}
+
+/// R39: `azro_status_t azro_closure_new(azro_thread_t* ctx, const azro_fn_desc_t* descriptor, uint64_t count, const azro_value_t* values, azro_value_t* out)`.
+///
+/// Creates the environment of a closure (AZ-0066, slice 2) on the managed
+/// heap: an object holding the address of the static `descriptor` of the
+/// lifted function and the `count` captured `values`, in order, each as the
+/// heap stores an element (a box that carries a handle by the reference its
+/// handle names, A9). The environment is rooted in a new handle slot of the
+/// calling thread, and on `AZ_OK` the box written to `*out` is the function
+/// value of the closure: kind `AZVK_FUNCTION`, bit 8 of `meta` set, and the
+/// handle in `payload`. The frame that called owns the handle and releases
+/// it through R19 on every exit, unless the value leaves with a returned box
+/// (the rule of the handle). The capture is by value: a change of a captured
+/// local afterwards is not seen by the closure. A null descriptor, a null
+/// array with a count, a value that is no element and a descriptor without
+/// an entry are the error 7; a count over the limit of the heap is the error
+/// 13, before anything is allocated; an exhausted heap is the error 15 and a
+/// target without a managed heap the error 14. The service allocates on the
+/// managed heap and may collect (M3).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `descriptor` is null or
+/// addresses a static descriptor of the executable; `values` points to
+/// `count` boxes borrowed for the call; `out` is a caller-owned 16-byte slot,
+/// written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_closure_new(
+    ctx: *mut AzroThread,
+    descriptor: *const AzroFnDesc,
+    count: u64,
+    values: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_closure_new", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        // SAFETY: `descriptor` is null or addresses a static descriptor, per
+        // the contract; the null case is tested first.
+        if descriptor.is_null() || unsafe { (*descriptor).entry.is_none() } {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_closure_new received a null descriptor or a descriptor without an entry"
+                )),
+            );
+        }
+        if count as usize > heap::COLLECTION_LIMIT {
+            return set_error(
+                ctx,
+                err::SIZE_LIMIT,
+                heap::HeapError::SizeLimit {
+                    limit: heap::COLLECTION_LIMIT,
+                }
+                .text(),
+            );
+        }
+        if count > 0 && values.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_closure_new received a null value array")),
+            );
+        }
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_closure_new received a null out pointer")),
+            );
+        }
+        // SAFETY: `values` points to `count` boxes borrowed for the call; a
+        // null pointer with no value is the empty slice.
+        let boxes = unsafe {
+            if count == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(values, count as usize)
+            }
+        };
+        // A9: every value is resolved before the first allocation.
+        let mut elements = Vec::with_capacity(count as usize);
+        for value in boxes {
+            match heap::element_of_box(thread, value) {
+                Ok(element) => elements.push(element),
+                Err(error) => return error.code(),
+            }
+        }
+        // The address of the static descriptor, which is not null.
+        let address = descriptor as u64;
+        match heap::new_environment(thread, address, &elements) {
+            Ok(environment) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe {
+                    *out = AzroValue {
+                        meta: u64::from(kind::FUNCTION) | kind::FUNCTION_CLOSURE,
+                        payload: environment.handle().bits(),
+                    }
+                };
+                err::OK
+            }
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R40: `azro_status_t azro_closure_get(azro_thread_t* ctx, const azro_value_t* closure, uint64_t index, azro_value_t* out)`.
+///
+/// Reads the captured value at `index` of the environment of the closure
+/// box `*closure` (AZ-0066, slice 2), through its handle, and writes its box
+/// to `*out` on `AZ_OK`. A captured value that carries a reference comes
+/// back as a box with a **new** handle of the calling thread (the rule of
+/// the handle), which the frame releases through R19 on every exit, as a
+/// `list.get` does; the environment itself keeps the object by its
+/// reference. A box that is no closure, an index out of range, a handle that
+/// names no live environment and a null `out` are the error 7. The service
+/// allocates nothing on the managed heap and never collects (M3).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `closure` points to a box
+/// borrowed for the call; `out` is a caller-owned 16-byte slot, written only
+/// on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_closure_get(
+    ctx: *mut AzroThread,
+    closure: *const AzroValue,
+    index: u64,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_closure_get", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        let Some(value) = (unsafe { closure.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_closure_get received no closure box")),
+            );
+        };
+        if value.kind() != kind::FUNCTION
+            || value.meta & kind::FUNCTION_CLOSURE == 0
+            || out.is_null()
+        {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_closure_get received a box of kind {} that is no closure, or a null out pointer",
+                    value.kind()
+                )),
+            );
+        }
+        let read = heap::environment_of_handle(thread, value.payload).and_then(|environment| {
+            let element = heap::environment_get(thread, &environment, index as usize)?;
+            heap::box_of_element(thread, element)
+        });
+        match read {
+            Ok(boxed) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = boxed };
+                err::OK
+            }
+            Err(error) => {
+                let code = if matches!(error, heap::HeapError::Runtime(_)) {
+                    err::INTERNAL
+                } else {
+                    error.code()
+                };
+                set_error(ctx, code, error.text())
+            }
         }
     })
 }

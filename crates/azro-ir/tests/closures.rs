@@ -270,14 +270,14 @@ fn a_lifted_function_whose_first_parameter_is_not_the_environment_is_refused() {
 }
 
 #[test]
-fn a_count_of_captured_values_that_disagrees_with_the_parameters_is_refused() {
+fn a_closure_may_capture_more_values_than_the_lambda_has_parameters() {
+    // The captured values live in the environment, not among the parameters
+    // of the lifted function: the count is free, and the index of a read is
+    // checked against it.
     let mut instrs = int_box("k");
     instrs.extend(int_box("q"));
     instrs.push(creation(vec![v("kb"), v("qb")]));
-    let module = module_of(vec![lifted(true), body(instrs, true)]);
-    let error = error_of(&module);
-    assert_eq!(error.id, "V15");
-    assert!(error.message.contains("captures 2 value(s)"), "{error}");
+    assert!(verify_module(&module_of(vec![lifted(true), body(instrs, true)])).is_ok());
 }
 
 #[test]
