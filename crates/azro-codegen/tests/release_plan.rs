@@ -1375,9 +1375,11 @@ fn a_last_use_before_a_raising_operation_of_its_statement_is_released_before_it(
     ] {
         let tag = format!("before_raise_{name}");
         let plan = plan_of(&format!("{head}{tail}? hold(2)\n"), &tag, "hold");
-        // `4 // c // *a`: the owner is held across the first division, so
-        // the ladder names it under a flag; the site precedes the second.
-        let held_across_first = name == "nested";
+        // `4 // c // *a` and `*a // boom(1) // *a`: the owner is read, then
+        // held across the first raising operation (a division, a call), then
+        // read again, so the ladder names it under a flag and the site
+        // precedes the second raising operation.
+        let held_across_first = matches!(name, "nested" | "nested_call");
         assert_eq!(
             usize::from(held_across_first),
             plan.flags.len(),
