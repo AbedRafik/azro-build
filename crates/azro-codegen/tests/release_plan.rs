@@ -396,6 +396,7 @@ fn site_analysis(mode: ReleaseMode) -> Analysis {
             point: azro_ownership::Point::new(azro_ownership::BlockId(0), 1),
             position: Position::new(2, 10),
             mode,
+            before_raise: None,
         });
     analysis
 }
@@ -790,6 +791,7 @@ fn an_owner_released_before_the_call_is_not_in_the_ladder() {
                 place: "a".to_owned(),
                 point: azro_ownership::Point::new(azro_ownership::BlockId(0), 5),
                 position: statement_at(explicit, 6),
+                before_raise: None,
                 mode: ReleaseMode::Always,
             }],
         )
@@ -1352,4 +1354,92 @@ fn a_flag_set_on_entry_that_the_analysis_did_not_publish_is_named() {
             flag: 7,
         }
     );
+}
+
+/// A8 (AZ-0145, TYPES-20): a last use of an owner that precedes an operation
+/// that may fail of the same source statement is released before that
+/// operation, after its read: one site before the raising instruction, no
+/// flag and no ladder, where the site of the whole statement stood after the
+/// operation and leaked the block on its failure.
+#[test]
+fn a_last_use_before_a_raising_operation_of_its_statement_is_released_before_it() {
+    let head = "fn boom(x: int) -> int:\n    return x\n\nfn hold(c: int) mem explicit -> int:\n    \
+                own a = alloc int(1)\n    ";
+    for (name, tail) in [
+        ("div", "return *a + 4 // c\n\n"),
+        ("call", "let t = boom(*a)\n    return t\n\n"),
+        ("alloc", "own b = alloc int(*a)\n    return *b\n\n"),
+        ("print", "print(*a)\n    return 1\n\n"),
+        ("nested", "return 4 // c // *a\n\n"),
+        ("nested_call", "return *a // boom(1) // *a\n\n"),
+    ] {
+        let tag = format!("before_raise_{name}");
+        let plan = plan_of(&format!("{head}{tail}? hold(2)\n"), &tag, "hold");
+        // `4 // c // *a` and `*a // boom(1) // *a`: the owner is read, then
+        // held across the first raising operation (a division, a call), then
+        // read again, so the ladder names it under a flag and the site
+        // precedes the second raising operation.
+        let held_across_first = matches!(name, "nested" | "nested_call");
+        assert_eq!(
+            usize::from(held_across_first),
+            plan.flags.len(),
+            "{name}: {plan:?}"
+        );
+        assert_eq!(plan.ladder.is_some(), held_across_first, "{name}: {plan:?}");
+        assert!(plan.exits.is_empty(), "{name}: {plan:?}");
+        // The owner has one site; the allocation of another owner keeps
+        // that owner's own site, so the count of the plan is not pinned.
+        assert_eq!(
+            plan.sites
+                .iter()
+                .filter(|at| at.entries.iter().any(|entry| entry.owner == "a"))
+                .count(),
+            1,
+            "{name}: {plan:?}"
+        );
+        let site = plan
+            .sites
+            .iter()
+            .find(|at| at.entries.iter().any(|entry| entry.owner == "a"))
+            .unwrap_or_else(|| panic!("{name}: {plan:?}"));
+        let expected = entry("a", ReleaseMode::Always);
+        let expected = if held_across_first {
+            release_plan::ReleaseEntry {
+                clears: vec![0],
+                ..expected
+            }
+        } else {
+            expected
+        };
+        assert_eq!(site.entries, vec![expected], "{name}");
+        let function = translated(&format!("{head}{tail}? hold(2)\n"), &tag)
+            .module
+            .functions
+            .into_iter()
+            .find(|f| f.name.as_str() == "hold")
+            .expect("`hold`");
+        let block = function
+            .blocks
+            .iter()
+            .find(|block| block.label.as_str() == site.point.block)
+            .expect("the block of the site");
+        assert!(site.point.index < block.instrs.len(), "{name}: {site:?}");
+        let raising = &block.instrs[site.point.index].op;
+        assert!(
+            matches!(
+                raising,
+                azro_ir::Op::Binary { .. }
+                    | azro_ir::Op::Call { .. }
+                    | azro_ir::Op::MemBlockAlloc { .. }
+                    | azro_ir::Op::Print { .. }
+            ),
+            "{name}: {raising:?}"
+        );
+        assert!(
+            block.instrs[..site.point.index]
+                .iter()
+                .any(|instruction| matches!(instruction.op, azro_ir::Op::MemBlockRead { .. })),
+            "{name}: the release does not follow the read of the owner"
+        );
+    }
 }

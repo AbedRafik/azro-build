@@ -815,3 +815,84 @@ fn an_owner_held_across_a_failing_division_is_released_once() {
         );
     }
 }
+
+/// A8 (AZ-0145, TYPES-20): a last use of the owner that precedes the
+/// division of its statement. Before, the site of the whole `return` stood
+/// after the division: the plan held `flags=0 sites=1 ladder=None` and
+/// `? hold(0)` ended with status 1 and 0 releases. The release now precedes
+/// the operation that may fail.
+const LAST_USE_BEFORE_THE_DIVISION: &str =
+    "fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    return *a + 4 // c\n\n";
+
+#[test]
+fn a_last_use_before_a_division_of_its_statement_is_released_before_it() {
+    let hold = LAST_USE_BEFORE_THE_DIVISION;
+    let (plan, compiled, options) = compile(&program(hold, "0"), "last_use_before_division");
+    let text = function_text(&compiled.ir_before, "last_use_before_division", "hold");
+    assert_eq!(plan.flags.len(), 0, "{plan:?}");
+    assert!(plan.ladder.is_none(), "{plan:?}");
+    assert_eq!(plan.sites.len(), 1, "{plan:?}");
+    assert_eq!(plan.release_count, 1, "{plan:?}");
+    assert_eq!(text.matches(R21_CALL).count(), 1, "{text}");
+    assert_eq!(text.matches("alloca i8").count(), 0, "{text}");
+    let release = text.find(R21_CALL).expect("the release");
+    let division = text.find("@azro_num_floor_div_i64(").expect("the division");
+    assert!(release < division, "{text}");
+    let output = run_hooked(&link_hooked(&compiled, &options, 0));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (
+            output.status.code(),
+            stdout.as_str(),
+            stderr.matches(RELEASED).count(),
+            stderr.replace(RELEASED, "").as_str()
+        ),
+        (Some(1), "", 1, DIVISION_BY_ZERO),
+        "{stderr}"
+    );
+    let (_, compiled, options) = compile(&program(hold, "2"), "last_use_before_division_ok");
+    let output = run_hooked(&link_hooked(&compiled, &options, 0));
+    let (stdout, stderr) = lines(&output);
+    assert_eq!(
+        (
+            output.status.code(),
+            stdout.as_str(),
+            stderr.matches(RELEASED).count()
+        ),
+        (Some(0), "3\n", 1),
+        "{stderr}"
+    );
+    // The shapes of the probe that released once keep their one release.
+    for (name, tail, error) in [
+        (
+            "arg",
+            "let t = boom(4 // c)\n    return *a\n\n",
+            DIVISION_BY_ZERO,
+        ),
+        (
+            "cond",
+            "if 4 // c == 2:\n        return *a\n    return *a\n\n",
+            DIVISION_BY_ZERO,
+        ),
+        ("ret_before", "return 4 // c + *a\n\n", DIVISION_BY_ZERO),
+        ("mod", "let t = 4 % c\n    return *a\n\n", MODULO_BY_ZERO),
+    ] {
+        let hold =
+            format!("fn hold(c: int) mem explicit -> int:\n    own a = alloc int(1)\n    {tail}");
+        let (plan, compiled, options) = compile(&program(&hold, "0"), &format!("probe_{name}"));
+        assert_eq!(plan.flags.len(), 1, "{name}: {plan:?}");
+        assert!(plan.ladder.is_some(), "{name}: {plan:?}");
+        let output = run_hooked(&link_hooked(&compiled, &options, 0));
+        let (stdout, stderr) = lines(&output);
+        assert_eq!(
+            (
+                output.status.code(),
+                stdout.as_str(),
+                stderr.matches(RELEASED).count(),
+                stderr.replace(RELEASED, "").as_str()
+            ),
+            (Some(1), "", 1, error),
+            "{name}: {stderr}"
+        );
+    }
+}

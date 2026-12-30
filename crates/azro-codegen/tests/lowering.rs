@@ -1400,37 +1400,26 @@ fn power_function(exponent: i64) -> azro_ir::Module {
     module("m", vec![f.finish(), m.finish()])
 }
 
-/// Slice R1e, AZ-0140: a function `@f(a: str, b: str) -> bool` comparing
-/// its two parameters, each the box `AZVK_STR_STATIC` it received, after a
-/// block edge. Two static strings compare inline, with no service (ABI
-/// 3.4): the borrowed pair is read from each box (`extractvalue` of `meta`
-/// and of `payload`, `lshr` by 8 for the length, `inttoptr` for the
-/// address), the byte lengths are compared and `memcmp` runs once. `==` and
-/// `!=` compare the lengths first and read the bytes, on the common length,
-/// only when they are equal: a branch around the call and a `phi` of its
-/// two edges. The four orders run `memcmp` on the shorter length and take
-/// the sign of its result where the bytes differ and otherwise the order of
-/// the lengths, then apply the predicate to that order with one `icmp` with
-/// 0. No call of R17; the comparison raises nothing: no error edge and no
-/// service but the raise of the depth bracket.
+/// AZ-0140, slice (c): the six comparison rows on two `str` parameters of a
+/// function go through R22, across a block edge as well: a parameter
+/// annotated `str` may carry a built string its caller concatenated, whose
+/// payload is a handle and not an address (M7), so the lowering reads no
+/// byte and no length of it itself; R22 compares the two boxes and each row
+/// applies its predicate to the returned order with one `icmp` with 0. No
+/// call of `memcmp` and no call of R17; the comparison raises nothing: no
+/// error edge and no service but the raise of the depth bracket. Before the
+/// slice these rows compared inline; two literals still do (the next test).
 #[test]
-fn the_str_comparisons_of_two_boxes_compare_inline_without_a_service() {
+fn the_str_comparisons_of_two_str_parameters_compare_through_r22() {
     let _guard = lock();
-    fn owned(rows: &[(&str, usize)]) -> Vec<(String, usize)> {
-        rows.iter()
-            .map(|(fragment, count)| ((*fragment).to_owned(), *count))
-            .collect()
-    }
-    // A row, the predicate it applies, and how many `icmp` carry that
-    // predicate on an `i64`: the comparison of the lengths has the same one
-    // as the row for `<` and `>`.
-    for (row, predicate, predicate_rows, order) in [
-        (BinaryOp::SEq, "eq", 1usize, false),
-        (BinaryOp::SNe, "ne", 0, false),
-        (BinaryOp::SLt, "slt", 2, true),
-        (BinaryOp::SLe, "sle", 1, true),
-        (BinaryOp::SGt, "sgt", 2, true),
-        (BinaryOp::SGe, "sge", 1, true),
+    let service = format!("call i64 @{}", abi::R22_STR_CMP);
+    for (row, predicate) in [
+        (BinaryOp::SEq, "eq"),
+        (BinaryOp::SNe, "ne"),
+        (BinaryOp::SLt, "slt"),
+        (BinaryOp::SLe, "sle"),
+        (BinaryOp::SGt, "sgt"),
+        (BinaryOp::SGe, "sge"),
     ] {
         let mut f = FnBuilder::new("f", &[("a", Type::Str), ("b", Type::Str)], Type::Bool);
         let a = ValueId::new("a".to_owned());
@@ -1442,34 +1431,18 @@ fn the_str_comparisons_of_two_boxes_compare_inline_without_a_service() {
         let mut m = FnBuilder::new("module", &[], Type::None);
         m.ret(None);
         let text = text_of(&module("m", vec![f.finish(), m.finish()]));
-        let mut rows = owned(&[
-            ("declare i32 @memcmp(ptr, ptr, i64)", 1),
-            ("call i32 @memcmp(ptr ", 1),
-            (" = extractvalue %azro.value ", 4),
-            (" = lshr i64 ", 2),
-            (" = inttoptr i64 ", 2),
-            ("call i32 @azro_err_raise(ptr %0, i32 5)", 1),
-            ("call ", 2),
-        ]);
-        if order {
-            rows.extend(owned(&[
-                (" = icmp slt i32 ", 1),
-                (" = icmp sgt i32 ", 1),
-                (" = select i1 ", 5),
-            ]));
-            rows.push((format!(" = icmp {predicate} i64 "), predicate_rows));
-        } else {
-            rows.extend(owned(&[(" = icmp eq i64 ", 1), (" = phi i1 ", 1)]));
-            rows.push((format!(" = icmp {predicate} i32 "), 1));
-        }
-        let rows: Vec<(&str, usize)> = rows
-            .iter()
-            .map(|(fragment, count)| (fragment.as_str(), *count))
-            .collect();
-        rows_of(&text, &rows);
+        rows_of(
+            &text,
+            &[
+                (service.as_str(), 1),
+                ("call i32 @memcmp(ptr ", 0),
+                ("call i64 @azro_str_cmp_static(", 0),
+                ("call i32 @azro_err_raise(ptr %0, i32 5)", 1),
+            ],
+        );
         assert!(
-            !text.contains("azro_str_cmp_static"),
-            "two static strings call no service:\n{text}"
+            text.contains(&format!(" = icmp {predicate} i64 ")),
+            "the row {predicate} applies its predicate to the order:\n{text}"
         );
         assert!(
             !text.contains("b_err"),
@@ -1477,7 +1450,6 @@ fn the_str_comparisons_of_two_boxes_compare_inline_without_a_service() {
         );
     }
 }
-
 /// Slice R1e, AZ-0140: two literals compared in the module body compare
 /// inline: `memcmp` receives the two constants of the module and the
 /// shorter of their lengths (`@azro.str.1`, `@azro.str.2` and 2 for `ab` and
@@ -1510,14 +1482,17 @@ fn two_literals_compare_inline_through_memcmp_on_the_shorter_length() {
     assert!(!text.contains("azro_str_cmp_static"), "{text}");
 }
 
-/// Slice R1e, AZ-0140: a `str` parameter of a function compared with a
-/// literal reads the parameter's box and the constant of the literal, and
-/// compares inline: the lengths first, then `memcmp` on the common length
-/// behind a branch, for `==`. The comparison does not raise, so a function
-/// whose only service call is the raise of its depth bracket has no error
-/// block.
+/// AZ-0140, slice (c): a `str` parameter of a function may carry a built
+/// string its caller concatenated, whose payload is a handle and not an
+/// address (M7): its comparison with a literal goes through R22, which reads
+/// a managed operand through its handle and a static one by its address, and
+/// the predicate applies to the returned order with one `icmp` with 0. No
+/// byte of the parameter is read inline. The comparison does not raise, so a
+/// function whose only service call is the raise of its depth bracket has no
+/// error block. Before the slice the parameter compared inline, with
+/// `memcmp`; two literals still do (the test that follows the next one).
 #[test]
-fn a_box_and_a_literal_compare_inline_without_an_error_block() {
+fn a_str_parameter_may_be_a_built_string_and_compares_through_r22() {
     let _guard = lock();
     let mut f = FnBuilder::new("f", &[("s", Type::Str)], Type::Bool);
     let s = ValueId::new("s".to_owned());
@@ -1527,18 +1502,16 @@ fn a_box_and_a_literal_compare_inline_without_an_error_block() {
     let mut m = FnBuilder::new("module", &[], Type::None);
     m.ret(None);
     let text = text_of(&module("m", vec![f.finish(), m.finish()]));
+    let service = format!("call i64 @{}", abi::R22_STR_CMP);
     rows_of(
         &text,
         &[
-            (" = icmp eq i64 ", 1),
-            (" = extractvalue %azro.value ", 2),
-            (" = lshr i64 ", 1),
-            (" = inttoptr i64 ", 1),
-            ("call i32 @memcmp(ptr ", 1),
-            (" = icmp eq i32 ", 1),
-            (" = phi i1 ", 1),
+            (service.as_str(), 1),
+            ("call i32 @memcmp(ptr ", 0),
+            ("call i64 @azro_str_cmp_static(", 0),
         ],
     );
+    assert!(text.contains(" = icmp eq i64 "), "{text}");
     assert!(!text.contains("azro_str_cmp_static"), "{text}");
     assert!(!text.contains("b_err"), "{text}");
 }
