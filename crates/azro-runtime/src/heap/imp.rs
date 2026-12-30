@@ -845,9 +845,13 @@ pub fn dict_get(
     key: Element,
 ) -> Result<Element, HeapError> {
     let Some(slot) = lookup(ctx, dict, &key)? else {
-        return Err(HeapError::Key {
-            key: key_text(ctx, &key),
-        });
+        // Recorded in the thread state, as every refusal of the heap is.
+        return Err(fail(
+            ctx,
+            HeapError::Key {
+                key: key_text(ctx, &key),
+            },
+        ));
     };
     let container = dict_container(ctx, dict)?;
     let (storage, capacity) = dict_storage_of(container)?;
@@ -896,9 +900,10 @@ pub fn dict_at(
         }
         seen += 1;
     }
-    Err(HeapError::Runtime(format!(
-        "the rank {rank} names no entry of the dict"
-    )))
+    Err(fail(
+        ctx,
+        HeapError::Runtime(format!("the rank {rank} names no entry of the dict")),
+    ))
 }
 
 /// Stores `value` in the dict `dict` under the key `key` (R31): the value of

@@ -220,8 +220,11 @@ pub fn string_plan(function: &Function) -> StringPlan<'_> {
                             changed |= plan.concatenations.insert(id);
                         }
                         // Rule 5: a new list and a read element may carry a
-                        // handle.
-                        Op::ListNew { .. } | Op::ListGet { .. } => {
+                        // handle, as a new dict and a read value (slice 4d).
+                        Op::ListNew { .. }
+                        | Op::ListGet { .. }
+                        | Op::DictNew { .. }
+                        | Op::DictGet { .. } => {
                             changed |= plan.managed.insert(id);
                         }
                         _ => {}

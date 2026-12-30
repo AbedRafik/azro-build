@@ -217,9 +217,11 @@ pub fn dict_set(
     Err(fail(ctx))
 }
 
-/// Refuses: there is no collector on this target.
+/// Refuses: there is no collector on this target. The thread state is borrowed
+/// for reading only (the hash allocates nothing and records nothing), so the
+/// error is returned to the service, which records it.
 pub fn hash_of_key(_ctx: &AzroThread, _key: &Element) -> Result<u64, HeapError> {
-    Err(fail(ctx))
+    Err(HeapError::UnsupportedTarget)
 }
 
 /// The text of a key a dict of no heap cannot hold: the refusal of the target.

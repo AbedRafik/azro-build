@@ -2526,6 +2526,872 @@ mod scenarios {
         assert_eq!(release(&mut ctx, list.payload), err::OK);
     }
 
+    // The services of a dict (slice 4d): R28 to R32 and R3 on a dict, each
+    // in a process of its own with a heap.
+
+    /// The box `AZVK_DICT` whose payload is `handle`.
+    fn dict_box(handle: u64) -> crate::AzroValue {
+        crate::AzroValue {
+            meta: u64::from(crate::kind::DICT),
+            payload: handle,
+        }
+    }
+
+    /// The box `AZVK_FLOAT` of `value`: its bit pattern, as the lowering
+    /// writes it.
+    fn float_box(value: f64) -> crate::AzroValue {
+        crate::AzroValue {
+            meta: u64::from(crate::kind::FLOAT),
+            payload: value.to_bits(),
+        }
+    }
+
+    /// A box the heap refuses: the all-zero box.
+    fn zero_box() -> crate::AzroValue {
+        crate::AzroValue {
+            meta: 0,
+            payload: 0,
+        }
+    }
+
+    /// A box of a reserved kind.
+    fn reserved_box() -> crate::AzroValue {
+        crate::AzroValue {
+            meta: 200,
+            payload: 0,
+        }
+    }
+
+    /// R28 on the pairs `keys[n]` and `values[n]`: the status and the box it
+    /// wrote (a sentinel when it failed, which must still be there).
+    fn dict_new(
+        ctx: &mut AzroThread,
+        keys: &[crate::AzroValue],
+        values: &[crate::AzroValue],
+    ) -> (i32, crate::AzroValue) {
+        assert_eq!(keys.len(), values.len());
+        let mut out = crate::AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live
+        // for the call and `out` is its own slot.
+        let status = unsafe {
+            crate::azro_dict_new(
+                ctx,
+                keys.len() as u64,
+                keys.as_ptr(),
+                values.as_ptr(),
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+
+    /// R30 on the box `dict` with the key box `key`: the status and the box it
+    /// wrote.
+    fn dict_get(
+        ctx: &mut AzroThread,
+        dict: &crate::AzroValue,
+        key: &crate::AzroValue,
+    ) -> (i32, crate::AzroValue) {
+        let mut out = crate::AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { crate::azro_dict_get(ctx, dict, key, &mut out) };
+        (status, out)
+    }
+
+    /// R29 on the box `dict`: the status and the length it wrote.
+    fn dict_len(ctx: &mut AzroThread, dict: &crate::AzroValue) -> (i32, u64) {
+        let mut length = 5;
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live.
+        let status = unsafe { crate::azro_dict_len(ctx, dict, &mut length) };
+        (status, length)
+    }
+
+    /// R32 on the box `dict` with the key box `key`: the status and the byte
+    /// it wrote (a sentinel when it failed).
+    fn dict_has(
+        ctx: &mut AzroThread,
+        dict: &crate::AzroValue,
+        key: &crate::AzroValue,
+    ) -> (i32, u8) {
+        let mut has = 5;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { crate::azro_dict_has(ctx, dict, key, &mut has) };
+        (status, has)
+    }
+
+    /// R31 on the box `dict`: the status.
+    fn dict_set(
+        ctx: &mut AzroThread,
+        dict: &crate::AzroValue,
+        key: &crate::AzroValue,
+        value: &crate::AzroValue,
+    ) -> i32 {
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        unsafe { crate::azro_dict_set(ctx, dict, key, value) }
+    }
+
+    /// A static string element of `text`, as generated code passes one.
+    fn static_text(text: &[u8]) -> heap::Element {
+        heap::Element::immediate(
+            u64::from(crate::kind::STR_STATIC) | ((text.len() as u64) << 8),
+            text.as_ptr() as u64,
+        )
+    }
+
+    /// The text of a formatted dict with its entries in any order: the
+    /// entries sorted, so a dict of several keys compares without its order
+    /// of slots.
+    fn sorted_entries(text: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(text);
+        let inner = text
+            .strip_prefix('{')
+            .and_then(|text| text.strip_suffix('}'))
+            .expect("a dict formats between braces");
+        let mut entries: Vec<String> = inner
+            .split(", ")
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// R28 builds a dict behind one handle, two equal keys of the literal
+    /// keep the last value, R29 reads the count, R30 reads by a key, R32
+    /// answers the membership, the empty dict has the length 0, and R19
+    /// releases the handle: the slots of the thread return to their count of
+    /// entry.
+    fn the_dict_services_build_read_and_release() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, dict) = dict_new(
+            &mut ctx,
+            &[static_box_of(b"a"), static_box_of(b"b")],
+            &[int_box(1), int_box(2)],
+        );
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(dict.kind(), crate::kind::DICT);
+        assert_eq!(
+            dict.meta,
+            u64::from(crate::kind::DICT),
+            "nothing above the kind byte"
+        );
+        assert_eq!(ctx.roots().live_slots(), 1, "the handle of the container");
+        assert_eq!(ctx.pending_error, 0);
+        assert_eq!(dict_len(&mut ctx, &dict), (err::OK, 2));
+        assert_eq!(
+            dict_get(&mut ctx, &dict, &static_box_of(b"b")).1,
+            int_box(2)
+        );
+        assert_eq!(
+            dict_has(&mut ctx, &dict, &static_box_of(b"a")),
+            (err::OK, 1)
+        );
+        assert_eq!(
+            dict_has(&mut ctx, &dict, &static_box_of(b"z")),
+            (err::OK, 0)
+        );
+        assert_eq!(
+            ctx.roots().live_slots(),
+            1,
+            "an immediate registers no slot"
+        );
+        // The empty dict: no key or value pointer is needed.
+        let (status, empty) = dict_new(&mut ctx, &[], &[]);
+        assert_eq!(status, err::OK);
+        assert_eq!(dict_len(&mut ctx, &empty), (err::OK, 0));
+        assert_eq!(
+            dict_has(&mut ctx, &empty, &static_box_of(b"a")),
+            (err::OK, 0)
+        );
+        assert_eq!(ctx.roots().live_slots(), 2);
+        // Two equal keys in the literal: one entry, the last value (R31).
+        let (status, twice) = dict_new(
+            &mut ctx,
+            &[static_box_of(b"k"), static_box_of(b"k")],
+            &[int_box(1), int_box(2)],
+        );
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(dict_len(&mut ctx, &twice), (err::OK, 1));
+        assert_eq!(
+            dict_get(&mut ctx, &twice, &static_box_of(b"k")).1,
+            int_box(2)
+        );
+        for handle in [dict.payload, empty.payload, twice.payload] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(ctx.pending_error, 0);
+    }
+
+    /// R28 refuses, before anything is allocated, a count over the limit of
+    /// the language (the error 13), a null key or value array with pairs, and
+    /// a key or a value that is not a box the heap stores: a reserved kind,
+    /// the all-zero box, a handle that names no live slot (A9, the error 7);
+    /// a key of a kind the language refuses is the error 8 with `unhashable
+    /// type: <type>` (D-C8). Each leaves the result untouched and roots
+    /// nothing. R29 to R32 refuse a box that is no dict and a null out
+    /// pointer with the error 7, before they read anything.
+    fn the_dict_service_refuses_before_it_allocates() {
+        let mut ctx = bound(HEAP_BYTES);
+        let too_many = vec![int_box(1); heap::COLLECTION_LIMIT + 1];
+        let (status, out) = dict_new(&mut ctx, &too_many, &too_many);
+        assert_eq!(status, err::SIZE_LIMIT);
+        assert_eq!(ctx.text, "size limit exceeded: 1000000");
+        assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
+        drop(too_many);
+        let one = [int_box(1)];
+        let mut out = crate::AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; `out` is its own.
+        assert_eq!(
+            unsafe { crate::azro_dict_new(&mut *ctx, 1, one.as_ptr(), std::ptr::null(), &mut out) },
+            err::INTERNAL
+        );
+        assert_eq!((out.meta, out.payload), (7, 9));
+        let (status, list) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let (status, dict) = dict_new(&mut ctx, &[static_box_of(b"a")], &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let before = ctx.roots().live_slots();
+        assert_eq!(before, 2);
+        let refused = [
+            reserved_box(),
+            zero_box(),
+            dict_box(8),
+            crate::AzroValue {
+                meta: u64::from(crate::kind::STR),
+                payload: 8,
+            },
+            crate::AzroValue {
+                meta: u64::from(crate::kind::REF),
+                payload: 8,
+            },
+        ];
+        for bad in refused {
+            let (status, out) = dict_new(&mut ctx, &[one[0], bad], &[int_box(1), int_box(2)]);
+            assert_eq!(status, err::INTERNAL, "the key of kind {}", bad.kind());
+            assert_eq!(ctx.pending_error, err::INTERNAL);
+            assert_eq!((out.meta, out.payload), (7, 9));
+            let (status, out) = dict_new(&mut ctx, &[int_box(1), int_box(2)], &[one[0], bad]);
+            assert_eq!(status, err::INTERNAL, "the value of kind {}", bad.kind());
+            assert_eq!((out.meta, out.payload), (7, 9));
+            assert_eq!(ctx.roots().live_slots(), before, "nothing stays rooted");
+        }
+        for (key, ty) in [(list, "list"), (dict, "dict")] {
+            let (status, out) = dict_new(&mut ctx, &[key], &[int_box(1)]);
+            assert_eq!(status, err::TYPE, "a key of type {ty}");
+            assert_eq!(ctx.pending_error, err::TYPE);
+            assert_eq!(ctx.text, format!("type error: unhashable type: {ty}"));
+            assert_eq!((out.meta, out.payload), (7, 9));
+            assert_eq!(ctx.roots().live_slots(), before, "nothing stays rooted");
+        }
+        // R29 to R32 on a box that is no dict: the error 7, nothing read.
+        let key = static_box_of(b"a");
+        assert_eq!(dict_len(&mut ctx, &int_box(1)), (err::INTERNAL, 5));
+        assert_eq!(dict_get(&mut ctx, &int_box(1), &key), (err::INTERNAL, out));
+        assert_eq!(dict_has(&mut ctx, &zero_box(), &key), (err::INTERNAL, 5));
+        assert_eq!(
+            dict_set(&mut ctx, &dict_box(8), &key, &int_box(1)),
+            err::INTERNAL
+        );
+        assert_eq!(dict_len(&mut ctx, &dict_box(8)), (err::INTERNAL, 5));
+        // A null out pointer is an internal error of the caller.
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live.
+        assert_eq!(
+            unsafe { crate::azro_dict_len(&mut *ctx, &dict, std::ptr::null_mut()) },
+            err::INTERNAL
+        );
+        assert_eq!(
+            unsafe { crate::azro_dict_get(&mut *ctx, &dict, &key, std::ptr::null_mut()) },
+            err::INTERNAL
+        );
+        assert_eq!(
+            unsafe { crate::azro_dict_has(&mut *ctx, &dict, &key, std::ptr::null_mut()) },
+            err::INTERNAL
+        );
+        assert_eq!(
+            dict_len(&mut ctx, &dict),
+            (err::OK, 1),
+            "the dict is intact"
+        );
+        assert_eq!(release(&mut ctx, list.payload), err::OK);
+        assert_eq!(release(&mut ctx, dict.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// R30 reads by a key and raises the error 18 for an absent one, with the
+    /// key as the language prints it (its bytes for a string); it refuses an
+    /// unhashable key with the error 8; a value that carries a handle comes
+    /// back under a new handle of the calling thread, which reads the nested
+    /// dict after a pause. R32 raises nothing for an absent key.
+    fn the_dict_service_reads_and_raises_the_error_18() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, dict) = dict_new(
+            &mut ctx,
+            &[static_box_of(b"a"), static_box_of(b"b")],
+            &[int_box(1), int_box(2)],
+        );
+        assert_eq!(status, err::OK);
+        assert_eq!(ctx.roots().live_slots(), 1);
+        assert_eq!(
+            dict_get(&mut ctx, &dict, &static_box_of(b"a")),
+            (err::OK, int_box(1))
+        );
+        assert_eq!(
+            ctx.roots().live_slots(),
+            1,
+            "an immediate registers no slot"
+        );
+        let sentinel = crate::AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        for (key, text) in [
+            (static_box_of(b"z"), "key not found: `z`"),
+            (int_box(7), "key not found: `7`"),
+            (float_box(2.5), "key not found: `2.5`"),
+            (bool_box(true), "key not found: `true`"),
+        ] {
+            let (status, out) = dict_get(&mut ctx, &dict, &key);
+            assert_eq!(status, err::KEY, "the key {text}");
+            assert_eq!(ctx.pending_error, err::KEY);
+            assert_eq!(ctx.text, text);
+            assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
+        }
+        // A built string as a key: its bytes name it in the error.
+        let key = built_string(&mut ctx, b"mi", b"ssing");
+        let (status, _) = dict_get(&mut ctx, &dict, &key);
+        assert_eq!(status, err::KEY);
+        assert_eq!(ctx.text, "key not found: `missing`");
+        assert_eq!(release(&mut ctx, key.payload), err::OK);
+        // R32 answers the membership; both refuse an unhashable key.
+        assert_eq!(
+            dict_has(&mut ctx, &dict, &static_box_of(b"b")),
+            (err::OK, 1)
+        );
+        assert_eq!(
+            dict_has(&mut ctx, &dict, &static_box_of(b"z")),
+            (err::OK, 0)
+        );
+        assert_eq!(dict_has(&mut ctx, &dict, &dict), (err::TYPE, 5));
+        assert_eq!(ctx.text, "type error: unhashable type: dict");
+        assert_eq!(dict_get(&mut ctx, &dict, &dict), (err::TYPE, sentinel));
+        // A value that carries a handle: a nested dict, under a new handle.
+        let (status, inner) = dict_new(&mut ctx, &[static_box_of(b"y")], &[int_box(7)]);
+        assert_eq!(status, err::OK);
+        let (status, nested) = dict_new(&mut ctx, &[static_box_of(b"x")], &[inner]);
+        assert_eq!(status, err::OK);
+        assert_eq!(release(&mut ctx, inner.payload), err::OK);
+        heap::collect(&mut ctx).expect("the pause");
+        assert_eq!(ctx.roots().live_slots(), 2);
+        let (status, read) = dict_get(&mut ctx, &nested, &static_box_of(b"x"));
+        assert_eq!(status, err::OK);
+        assert_eq!(read.kind(), crate::kind::DICT);
+        assert_ne!(read.payload, inner.payload, "a new handle for the read");
+        assert_eq!(ctx.roots().live_slots(), 3, "the read registered one slot");
+        assert_eq!(
+            dict_get(&mut ctx, &read, &static_box_of(b"y")).1,
+            int_box(7)
+        );
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 2);
+        for handle in [dict.payload, nested.payload] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// The equality of the keys is the one of the compiled `==` (A11, the
+    /// decision (161)): `1` and `1.0` are one key, read and written through
+    /// either; `true` and the null value are keys of their own, which neither
+    /// `1` nor `0` finds; a static string and a built one of the same bytes
+    /// are one key.
+    fn the_keys_one_one_float_and_true_follow_the_decision_161() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, dict) = dict_new(
+            &mut ctx,
+            &[int_box(1), bool_box(true), none_box()],
+            &[int_box(10), int_box(20), int_box(30)],
+        );
+        assert_eq!(status, err::OK);
+        assert_eq!(dict_len(&mut ctx, &dict), (err::OK, 3), "three keys");
+        assert_eq!(dict_get(&mut ctx, &dict, &float_box(1.0)).1, int_box(10));
+        assert_eq!(dict_get(&mut ctx, &dict, &int_box(1)).1, int_box(10));
+        assert_eq!(dict_get(&mut ctx, &dict, &bool_box(true)).1, int_box(20));
+        assert_eq!(dict_get(&mut ctx, &dict, &none_box()).1, int_box(30));
+        assert_eq!(dict_has(&mut ctx, &dict, &int_box(1)), (err::OK, 1));
+        assert_eq!(
+            dict_has(&mut ctx, &dict, &int_box(0)),
+            (err::OK, 0),
+            "the null value is no 0"
+        );
+        // A store through 1.0 replaces the value of the key 1: still three keys.
+        assert_eq!(
+            dict_set(&mut ctx, &dict, &float_box(1.0), &int_box(11)),
+            err::OK
+        );
+        assert_eq!(dict_len(&mut ctx, &dict), (err::OK, 3));
+        assert_eq!(dict_get(&mut ctx, &dict, &int_box(1)).1, int_box(11));
+        assert_eq!(
+            dict_set(&mut ctx, &dict, &int_box(2), &int_box(50)),
+            err::OK
+        );
+        assert_eq!(dict_get(&mut ctx, &dict, &float_box(2.0)).1, int_box(50));
+        // Strings: static and built, one key.
+        let built = built_string(&mut ctx, b"na", b"me");
+        assert_eq!(dict_set(&mut ctx, &dict, &built, &int_box(60)), err::OK);
+        assert_eq!(release(&mut ctx, built.payload), err::OK);
+        heap::collect(&mut ctx).expect("the pause");
+        assert_eq!(dict_len(&mut ctx, &dict), (err::OK, 5));
+        assert_eq!(
+            dict_get(&mut ctx, &dict, &static_box_of(b"name")).1,
+            int_box(60)
+        );
+        assert_eq!(release(&mut ctx, dict.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(ctx.pending_error, 0, "no service refused anything");
+    }
+
+    /// R31 replaces the value of a key present without growing the count and
+    /// inserts an absent one; an unhashable key is the error 8 and a key or a
+    /// value the heap refuses is the error 7, each with the dict unchanged; a
+    /// managed string is stored by its reference: the handle of the value
+    /// released, the string stays readable through the dict after a pause.
+    fn the_dict_service_writes_and_raises_its_errors() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, dict) = dict_new(
+            &mut ctx,
+            &[static_box_of(b"a"), static_box_of(b"b")],
+            &[int_box(1), int_box(2)],
+        );
+        assert_eq!(status, err::OK);
+        assert_eq!(
+            dict_set(&mut ctx, &dict, &static_box_of(b"a"), &int_box(10)),
+            err::OK
+        );
+        assert_eq!(
+            dict_get(&mut ctx, &dict, &static_box_of(b"a")).1,
+            int_box(10)
+        );
+        assert_eq!(dict_len(&mut ctx, &dict), (err::OK, 2));
+        assert_eq!(
+            dict_set(&mut ctx, &dict, &int_box(3), &bool_box(true)),
+            err::OK
+        );
+        assert_eq!(dict_len(&mut ctx, &dict), (err::OK, 3));
+        assert_eq!(dict_get(&mut ctx, &dict, &int_box(3)).1, bool_box(true));
+        assert_eq!(ctx.roots().live_slots(), 1);
+        let (status, other) = dict_new(&mut ctx, &[], &[]);
+        assert_eq!(status, err::OK);
+        for key in [other, dict] {
+            assert_eq!(dict_set(&mut ctx, &dict, &key, &int_box(9)), err::TYPE);
+            assert_eq!(ctx.text, "type error: unhashable type: dict");
+        }
+        for bad in [reserved_box(), zero_box(), dict_box(8)] {
+            assert_eq!(dict_set(&mut ctx, &dict, &bad, &int_box(9)), err::INTERNAL);
+            assert_eq!(
+                dict_set(&mut ctx, &dict, &static_box_of(b"a"), &bad),
+                err::INTERNAL
+            );
+            assert_eq!(ctx.pending_error, err::INTERNAL);
+        }
+        assert_eq!(dict_len(&mut ctx, &dict), (err::OK, 3), "unchanged");
+        assert_eq!(
+            dict_get(&mut ctx, &dict, &static_box_of(b"a")).1,
+            int_box(10),
+            "unchanged"
+        );
+        // A managed string stored by its reference.
+        let string = built_string(&mut ctx, b"over", b"written");
+        assert_eq!(
+            dict_set(&mut ctx, &dict, &static_box_of(b"a"), &string),
+            err::OK
+        );
+        assert_eq!(release(&mut ctx, string.payload), err::OK);
+        heap::collect(&mut ctx).expect("the pause");
+        let (status, read) = dict_get(&mut ctx, &dict, &static_box_of(b"a"));
+        assert_eq!(status, err::OK);
+        assert_ne!(read.payload, string.payload);
+        assert_eq!(string_bytes(&mut ctx, &read), b"overwritten");
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        assert_eq!(release(&mut ctx, dict.payload), err::OK);
+        assert_eq!(release(&mut ctx, other.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        // A successful service writes no error (6.1): the code of the last
+        // refusal stays pending.
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+    }
+
+    /// R31 raises the error 13 when the count would pass the limit of the
+    /// language: a dict filled to 1,000,000 entries on a heap that holds it,
+    /// then one key too many, with the dict unchanged and usable.
+    fn the_dict_service_raises_the_error_13_at_the_limit() {
+        let mut ctx = bound(512 * 1024 * 1024);
+        let (status, dict) = dict_new(&mut ctx, &[], &[]);
+        assert_eq!(status, err::OK);
+        for key in 0..heap::COLLECTION_LIMIT as i64 {
+            assert_eq!(
+                dict_set(&mut ctx, &dict, &int_box(key), &int_box(key)),
+                err::OK
+            );
+        }
+        assert_eq!(dict_len(&mut ctx, &dict), (err::OK, 1_000_000));
+        assert_eq!(
+            dict_set(&mut ctx, &dict, &int_box(-1), &int_box(0)),
+            err::SIZE_LIMIT
+        );
+        assert_eq!(ctx.text, "size limit exceeded: 1000000");
+        assert_eq!(dict_len(&mut ctx, &dict), (err::OK, 1_000_000));
+        assert_eq!(dict_has(&mut ctx, &dict, &int_box(-1)), (err::OK, 0));
+        assert_eq!(
+            dict_get(&mut ctx, &dict, &int_box(999_999)).1,
+            int_box(999_999)
+        );
+        assert_eq!(release(&mut ctx, dict.payload), err::OK);
+    }
+
+    /// R3 on a dict formats it as the retired interpreter did: the braces
+    /// around the entries joined by `, `, each a key and its value separated
+    /// by `: `, a static string and a managed one in single quotes, the
+    /// immediates as `print` writes them, a nested dict, and a dict that
+    /// contains itself as `{...}`. A temporary root ends with the print.
+    fn the_print_service_formats_a_dict_like_the_interpreter() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, empty) = dict_new(&mut ctx, &[], &[]);
+        assert_eq!(status, err::OK);
+        let (status, person) = dict_new(
+            &mut ctx,
+            &[static_box_of(b"name")],
+            &[static_box_of(b"Ada")],
+        );
+        assert_eq!(status, err::OK);
+        let (status, one) = dict_new(&mut ctx, &[int_box(1)], &[static_box_of(b"one")]);
+        assert_eq!(status, err::OK);
+        let (status, inner) = dict_new(&mut ctx, &[static_box_of(b"y")], &[int_box(7)]);
+        assert_eq!(status, err::OK);
+        let (status, nested) = dict_new(&mut ctx, &[static_box_of(b"x")], &[inner]);
+        assert_eq!(status, err::OK);
+        let managed = built_string(&mut ctx, b"over", b"\twritten");
+        let (status, built) = dict_new(&mut ctx, &[static_box_of(b"k")], &[managed]);
+        assert_eq!(status, err::OK);
+        let (status, mixed) = dict_new(
+            &mut ctx,
+            &[int_box(1), int_box(2), int_box(3)],
+            &[bool_box(true), none_box(), int_box(3)],
+        );
+        assert_eq!(status, err::OK);
+        assert_eq!(release(&mut ctx, inner.payload), err::OK);
+        assert_eq!(release(&mut ctx, managed.payload), err::OK);
+        let formatted = |ctx: &mut AzroThread, dict: &crate::AzroValue| {
+            crate::format_dict_box(ctx, dict).expect("the dict formats")
+        };
+        assert_eq!(formatted(&mut ctx, &empty), b"{}".to_vec());
+        assert_eq!(formatted(&mut ctx, &person), b"{'name': 'Ada'}".to_vec());
+        assert_eq!(formatted(&mut ctx, &one), b"{1: 'one'}".to_vec());
+        assert_eq!(formatted(&mut ctx, &nested), b"{'x': {'y': 7}}".to_vec());
+        assert_eq!(
+            formatted(&mut ctx, &built),
+            b"{'k': 'over\\twritten'}".to_vec()
+        );
+        assert_eq!(
+            sorted_entries(&formatted(&mut ctx, &mixed)),
+            ["1: true", "2: null", "3: 3"].map(str::to_owned).to_vec()
+        );
+        // A dict that contains itself.
+        let (status, itself) = dict_new(&mut ctx, &[], &[]);
+        assert_eq!(status, err::OK);
+        assert_eq!(
+            dict_set(&mut ctx, &itself, &static_box_of(b"me"), &itself),
+            err::OK
+        );
+        assert_eq!(formatted(&mut ctx, &itself), b"{'me': {...}}".to_vec());
+        assert_eq!(
+            ctx.roots().live_slots(),
+            7,
+            "a temporary root ends with the print"
+        );
+        // R3 writes the text and the line.
+        // SAFETY: `ctx` is live and owned by the scenario; the box is local.
+        assert_eq!(
+            unsafe { crate::azro_io_print_value(&mut *ctx, &one) },
+            err::OK
+        );
+        for handle in [
+            empty.payload,
+            person.payload,
+            one.payload,
+            nested.payload,
+            built.payload,
+            mixed.payload,
+            itself.payload,
+        ] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// A dict passed to a callee and returned by it is the same box under the
+    /// handle of its builder: the callee reads and writes it through that
+    /// handle and registers no slot; back in the builder the handle is
+    /// released once, and a second release of it is the error 7.
+    fn a_dict_crosses_a_call_and_comes_back_under_the_same_handle() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, dict) = dict_new(&mut ctx, &[static_box_of(b"a")], &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let received = dict;
+        assert_eq!(dict_len(&mut ctx, &received), (err::OK, 1));
+        assert_eq!(
+            dict_set(&mut ctx, &received, &static_box_of(b"b"), &int_box(2)),
+            err::OK
+        );
+        assert_eq!(ctx.roots().live_slots(), 1, "the callee registered no slot");
+        let returned = received;
+        assert_eq!(
+            returned.payload, dict.payload,
+            "the caller gets its own handle back"
+        );
+        assert_eq!(release(&mut ctx, returned.payload), err::OK);
+        assert_eq!(
+            release(&mut ctx, dict.payload),
+            err::INTERNAL,
+            "released exactly once"
+        );
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// (slice 4d) A dict of the first capacity filled past its growth point
+    /// twice grows twice (at 7 and at 14 live entries), each growth handing
+    /// back the storage it replaced; the old storages are reclaimed by the
+    /// next pause (A6); every key reads back, an absent one is the error 18,
+    /// and the ranks of the print name each entry once.
+    fn a_dict_grows_twice_and_reads_back() {
+        let mut ctx = bound(HEAP_BYTES);
+        let dict = heap::new_dict(&mut ctx, heap::FIRST_DICT_CAPACITY).expect("the dict");
+        let mut growths = 0;
+        let mut old_storages = Vec::new();
+        for value in 0..15u64 {
+            if let Some(old) =
+                heap::dict_set(&mut ctx, &dict, int(value), int(value + 100)).expect("the store")
+            {
+                growths += 1;
+                assert_eq!(
+                    heap::dict_len(&mut ctx, &dict).expect("the handle resolves"),
+                    value as usize + 1,
+                    "the growth comes before the insertion"
+                );
+                old_storages.push(old);
+            }
+        }
+        assert_eq!(growths, 2, "at 7 and at 14 live entries");
+        assert_eq!(heap::dict_len(&mut ctx, &dict), Ok(15));
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        for old in old_storages {
+            assert!(!heap::is_live(old), "the old storage is reclaimed");
+        }
+        let storage = heap::load_slot(reference_of(&mut ctx, &dict))
+            .expect("the slot reads")
+            .expect("the storage");
+        assert_eq!(
+            crate::heap::object::header_data(word_at(storage, 0)),
+            32,
+            "the capacity doubled twice"
+        );
+        for value in 0..15u64 {
+            let read = heap::dict_get(&mut ctx, &dict, int(value)).expect("reads");
+            assert_eq!(
+                (read.meta, read.payload, read.reference.bits()),
+                (u64::from(crate::kind::INT), value + 100, 0)
+            );
+            assert!(heap::dict_has(&mut ctx, &dict, int(value)).expect("the probe"));
+        }
+        assert!(!heap::dict_has(&mut ctx, &dict, int(15)).expect("the probe"));
+        assert!(matches!(
+            heap::dict_get(&mut ctx, &dict, int(15)),
+            Err(HeapError::Key { .. })
+        ));
+        assert_eq!(ctx.pending_error, err::KEY);
+        let mut keys = Vec::new();
+        for rank in 0..15 {
+            let (key, value) = heap::dict_at(&mut ctx, &dict, rank).expect("the rank");
+            assert_eq!(value, int(key.payload + 100));
+            keys.push(key.payload);
+        }
+        keys.sort_unstable();
+        assert_eq!(keys, (0..15u64).collect::<Vec<_>>());
+        assert!(matches!(
+            heap::dict_at(&mut ctx, &dict, 15),
+            Err(HeapError::Runtime(_))
+        ));
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        assert_eq!(dict.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// (slice 4d, the barrier on a key that is a built string) The dict
+    /// stores the reference of a managed string used as a key; the handle of
+    /// the string is released; a pause that moves the string updates the
+    /// reference word of the entry, since the scan of the storage treats it as
+    /// a slot: the key is found by its bytes after the pause. A growth then
+    /// rehashes the entry into a new storage, reading the key through the
+    /// barrier, and the key is found again after another pause, the string
+    /// staying alive through the dict alone.
+    fn a_built_string_key_survives_a_pause_and_a_growth() {
+        let mut ctx = bound(HEAP_BYTES);
+        let string = heap::new_string(&mut ctx, b"built key").expect("the string");
+        let dict = heap::new_dict(&mut ctx, heap::FIRST_DICT_CAPACITY).expect("the dict");
+        let key = heap::Element::referenced(crate::kind::STR, reference_of(&mut ctx, &string));
+        assert_eq!(heap::dict_set(&mut ctx, &dict, key, int(1)), Ok(None));
+        assert_eq!(string.remove(&mut ctx), Status::Ok);
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        let probe = static_text(b"built key");
+        assert!(heap::dict_has(&mut ctx, &dict, probe).expect("the probe"));
+        assert_eq!(
+            heap::dict_get(&mut ctx, &dict, probe).expect("reads"),
+            int(1)
+        );
+        // Seven other keys: the eighth live entry grows the dict, and the
+        // rehash reads the moved key through the barrier.
+        let mut grew = false;
+        for value in 10..17u64 {
+            grew |= heap::dict_set(&mut ctx, &dict, int(value), int(value))
+                .expect("the store")
+                .is_some();
+        }
+        assert!(grew, "the dict grew");
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        assert!(heap::dict_has(&mut ctx, &dict, probe).expect("the probe after the growth"));
+        assert_eq!(
+            heap::dict_get(&mut ctx, &dict, probe).expect("reads"),
+            int(1)
+        );
+        assert_eq!(heap::dict_len(&mut ctx, &dict), Ok(8));
+        // A second built string of the same bytes is the same key; one of
+        // other bytes is a new key.
+        let twin = heap::new_string(&mut ctx, b"built key").expect("the string");
+        let twin_key = heap::Element::referenced(crate::kind::STR, reference_of(&mut ctx, &twin));
+        assert!(heap::dict_has(&mut ctx, &dict, twin_key).expect("the probe"));
+        assert_eq!(twin.remove(&mut ctx), Status::Ok);
+        let other = heap::new_string(&mut ctx, b"built kez").expect("the string");
+        let other_key = heap::Element::referenced(crate::kind::STR, reference_of(&mut ctx, &other));
+        assert_eq!(heap::dict_set(&mut ctx, &dict, other_key, int(2)), Ok(None));
+        assert_eq!(other.remove(&mut ctx), Status::Ok);
+        assert_eq!(heap::dict_len(&mut ctx, &dict), Ok(9));
+        // The built key goes with the dict: nothing names it afterwards.
+        let container = reference_of(&mut ctx, &dict);
+        let storage = heap::load_slot(container)
+            .expect("the slot reads")
+            .expect("the storage");
+        assert_eq!(dict.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        heap::collect(&mut ctx).expect("the full pause");
+        assert!(!heap::is_live(container));
+        assert!(!heap::is_live(storage));
+    }
+
+    /// (slice 4d, A6) A dict that contains itself, kept by nothing, is
+    /// reclaimed by a full pause with its storage; a value a store replaced
+    /// is reclaimed by the next pause, and a value another entry keeps stays.
+    fn a_dict_kept_by_nothing_is_reclaimed_with_its_replaced_values() {
+        let mut ctx = bound(HEAP_BYTES);
+        let dict = heap::new_dict(&mut ctx, heap::FIRST_DICT_CAPACITY).expect("the dict");
+        let itself = reference_of(&mut ctx, &dict);
+        heap::dict_set(
+            &mut ctx,
+            &dict,
+            int(1),
+            heap::Element::referenced(crate::kind::DICT, itself),
+        )
+        .expect("the store");
+        let string = heap::new_string(&mut ctx, b"replaced").expect("the string");
+        let value = heap::Element::referenced(crate::kind::STR, reference_of(&mut ctx, &string));
+        heap::dict_set(&mut ctx, &dict, int(2), value).expect("the store");
+        assert_eq!(string.remove(&mut ctx), Status::Ok);
+        heap::collect(&mut ctx).expect("the pause");
+        let container = reference_of(&mut ctx, &dict);
+        let storage = heap::load_slot(container)
+            .expect("the slot reads")
+            .expect("the storage");
+        assert!(heap::is_live(container) && heap::is_live(storage));
+        assert_eq!(heap::dict_len(&mut ctx, &dict), Ok(2));
+        let kept = heap::dict_get(&mut ctx, &dict, int(2))
+            .expect("reads")
+            .reference;
+        assert!(heap::is_live(kept), "the string is live through the entry");
+        // The store below allocates nothing, so the reference is current.
+        heap::dict_set(&mut ctx, &dict, int(2), int(9)).expect("the store");
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        assert!(!heap::is_live(kept), "the replaced value is reclaimed");
+        // The pause above may have moved the container: its reference is read
+        // again, right before the handle that keeps it ends.
+        let container = reference_of(&mut ctx, &dict);
+        let storage = heap::load_slot(container)
+            .expect("the slot reads")
+            .expect("the storage");
+        assert_eq!(dict.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        heap::collect(&mut ctx).expect("the full pause");
+        assert!(!heap::is_live(container));
+        assert!(!heap::is_live(storage));
+    }
+
+    /// (slice 4d) Every word of an unused entry of a dict storage reads zero,
+    /// the reference words and the `used` byte included, before and after a
+    /// growth: the scan of the storage meets no stale reference (A3).
+    fn every_unused_word_of_a_dict_storage_reads_zero() {
+        let mut ctx = bound(HEAP_BYTES);
+        let dict = heap::new_dict(&mut ctx, heap::FIRST_DICT_CAPACITY).expect("the dict");
+        let storage_of = |ctx: &mut AzroThread| -> (ManagedRef, usize) {
+            let storage = heap::load_slot(reference_of(ctx, &dict))
+                .expect("the slot reads")
+                .expect("the storage");
+            let capacity = crate::heap::object::header_data(word_at(storage, 0)) as usize;
+            (storage, capacity)
+        };
+        let unused_read_zero = |ctx: &mut AzroThread, live: usize| {
+            let (storage, capacity) = storage_of(ctx);
+            let mut used = 0;
+            for index in 0..capacity {
+                let offsets = crate::heap::object::dict_entry_offsets(capacity, index);
+                // The byte `used`, read alone: the word that starts there
+                // holds the bytes of the next seven entries.
+                // SAFETY: the byte `used` of entry `index` is within the storage.
+                let used_byte =
+                    unsafe { std::ptr::read((storage.bits() as usize + offsets[7]) as *const u8) };
+                if used_byte != 0 {
+                    used += 1;
+                    continue;
+                }
+                for offset in &offsets[..7] {
+                    assert_eq!(
+                        word_at(storage, *offset),
+                        0,
+                        "word at {offset} of entry {index}"
+                    );
+                }
+            }
+            assert_eq!(used, live);
+        };
+        unused_read_zero(&mut ctx, 0);
+        for value in 0..7u64 {
+            heap::dict_set(&mut ctx, &dict, int(value), int(value)).expect("the store");
+        }
+        unused_read_zero(&mut ctx, 7);
+        heap::dict_set(&mut ctx, &dict, int(7), int(7))
+            .expect("the growth")
+            .expect("the dict grew");
+        unused_read_zero(&mut ctx, 8);
+        assert_eq!(storage_of(&mut ctx).1, 16);
+        assert_eq!(dict.remove(&mut ctx), Status::Ok);
+    }
+
     macro_rules! under_the_hook {
         ($($scenario:ident => $test:ident),* $(,)?) => {$(
             #[test]
@@ -2558,6 +3424,17 @@ mod scenarios {
         the_list_service_writes_and_raises_its_errors => the_list_service_writes_and_raises_its_errors_under_the_hook,
         the_list_service_appends_and_a_failed_growth_leaves_the_list => the_append_service_fails_under_the_hook_on_the_smallest_heap,
         the_print_service_formats_a_list_like_the_interpreter => the_print_service_formats_a_list_under_the_hook,
+        a_dict_grows_twice_and_reads_back => a_dict_grows_twice_under_the_hook,
+        a_dict_crosses_a_call_and_comes_back_under_the_same_handle => a_dict_crosses_a_call_under_the_hook,
+        a_built_string_key_survives_a_pause_and_a_growth => a_built_string_key_survives_under_the_hook,
+        a_dict_kept_by_nothing_is_reclaimed_with_its_replaced_values => a_dict_is_reclaimed_under_the_hook,
+        every_unused_word_of_a_dict_storage_reads_zero => the_unused_words_of_a_dict_storage_are_zero_under_the_hook,
+        the_dict_services_build_read_and_release => the_dict_services_build_read_and_release_under_the_hook,
+        the_dict_service_refuses_before_it_allocates => the_dict_service_refuses_before_it_allocates_under_the_hook,
+        the_dict_service_reads_and_raises_the_error_18 => the_dict_service_reads_and_raises_18_under_the_hook,
+        the_keys_one_one_float_and_true_follow_the_decision_161 => the_keys_one_one_float_and_true_under_the_hook,
+        the_dict_service_writes_and_raises_its_errors => the_dict_service_writes_and_raises_its_errors_under_the_hook,
+        the_print_service_formats_a_dict_like_the_interpreter => the_print_service_formats_a_dict_under_the_hook,
     }
     without_the_hook! {
         element_kept_by_a_storage_survives => storage_keeps_its_element,
@@ -2577,6 +3454,18 @@ mod scenarios {
         the_list_service_appends_and_a_failed_growth_leaves_the_list => the_append_service_leaves_the_list_without_the_hook,
         the_list_service_raises_the_error_13_at_the_limit => the_list_service_raises_the_error_13_without_the_hook,
         the_print_service_formats_a_list_like_the_interpreter => the_print_service_formats_a_list_without_the_hook,
+        a_dict_grows_twice_and_reads_back => a_dict_grows_twice,
+        a_dict_crosses_a_call_and_comes_back_under_the_same_handle => a_dict_crosses_a_call,
+        a_built_string_key_survives_a_pause_and_a_growth => a_built_string_key_survives_a_pause_and_a_growth_without_the_hook,
+        a_dict_kept_by_nothing_is_reclaimed_with_its_replaced_values => a_dict_kept_by_nothing_is_reclaimed,
+        every_unused_word_of_a_dict_storage_reads_zero => the_unused_words_of_a_dict_storage_are_zero,
+        the_dict_services_build_read_and_release => the_dict_services_build_read_and_release_without_the_hook,
+        the_dict_service_refuses_before_it_allocates => the_dict_service_refuses_before_it_allocates_without_the_hook,
+        the_dict_service_reads_and_raises_the_error_18 => the_dict_service_reads_and_raises_18_without_the_hook,
+        the_keys_one_one_float_and_true_follow_the_decision_161 => the_keys_one_one_float_and_true_without_the_hook,
+        the_dict_service_writes_and_raises_its_errors => the_dict_service_writes_and_raises_its_errors_without_the_hook,
+        the_dict_service_raises_the_error_13_at_the_limit => the_dict_service_raises_the_error_13_without_the_hook,
+        the_print_service_formats_a_dict_like_the_interpreter => the_print_service_formats_a_dict_without_the_hook,
     }
 }
 

@@ -700,6 +700,13 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::ListNew { .. } | Op::ListGet { .. } => Some(Sym::Tainted("list.*".to_owned())),
         Op::ListLen { .. } => Some(Sym::Tainted("list.len".to_owned())),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
+        // The dict forms (AZ-0099, slice 4d) decide nothing more: a read
+        // value is tainted like a read element, the length and the
+        // membership are tainted, a store defines nothing.
+        Op::DictNew { .. } | Op::DictGet { .. } => Some(Sym::Tainted("dict.*".to_owned())),
+        Op::DictLen { .. } => Some(Sym::Tainted("dict.len".to_owned())),
+        Op::DictHas { .. } => Some(Sym::Tainted("dict.has".to_owned())),
+        Op::DictSet { .. } => None,
     };
     put(path, instr, value);
 }

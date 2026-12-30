@@ -433,6 +433,35 @@ pub enum Op {
     /// `list.append %l, %v`: appends the box `%v` to the list `%l` through
     /// R27, which may grow the list. Raises.
     ListAppend { list: ValueId, value: ValueId },
+    /// `dict.new [%k, ...], [%v, ...] -> dynamic`: builds a dict whose
+    /// entries are the pairs of the key boxes `%k`, ... and the value boxes
+    /// `%v`, ... on the managed heap through R28 (AZ-0099, slice 4d); the
+    /// two lists have the same length, and a key equal to an earlier one
+    /// keeps the last value. The result is the box `AZVK_DICT` of a handle
+    /// the function releases on every exit. Raises: the error edge of a
+    /// failed creation.
+    DictNew {
+        keys: Vec<ValueId>,
+        values: Vec<ValueId>,
+    },
+    /// `dict.len %d -> int`: the number of entries of the dict `%d`, a box,
+    /// through R29. Raises.
+    DictLen { dict: ValueId },
+    /// `dict.get %d, %k -> dynamic`: the value of the entry of the dict `%d`
+    /// whose key equals the key box `%k`, through R30; an absent key raises
+    /// the error 18. Raises.
+    DictGet { dict: ValueId, key: ValueId },
+    /// `dict.set %d, %k, %v`: stores the value box `%v` in the dict `%d`
+    /// under the key box `%k` through R31, which may grow the dict. Raises.
+    DictSet {
+        dict: ValueId,
+        key: ValueId,
+        value: ValueId,
+    },
+    /// `dict.has %d, %k -> bool`: whether the dict `%d` holds an entry whose
+    /// key equals the key box `%k`, through R32: the `in` of the language on
+    /// a dict, which raises nothing for an absent key. Raises.
+    DictHas { dict: ValueId, key: ValueId },
 }
 
 /// The opcodes with one operand.

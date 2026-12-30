@@ -570,6 +570,10 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         ListGet { list, index } => vec![list, index],
         ListSet { list, index, value } => vec![list, index, value],
         ListAppend { list, value } => vec![list, value],
+        DictNew { keys, values } => keys.iter().chain(values).collect(),
+        DictLen { dict } => vec![dict],
+        DictGet { dict, key } | DictHas { dict, key } => vec![dict, key],
+        DictSet { dict, key, value } => vec![dict, key, value],
     }
 }
 
