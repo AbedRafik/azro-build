@@ -1047,7 +1047,7 @@ fn an_owner_reassigned_from_a_read_of_itself_releases_each_block_once() {
                 output.status.code(),
                 stdout.as_str(),
                 counts(&stderr),
-                stderr.replace(ALLOCATED, "").replace(RELEASED, "")
+                stderr.replace(ALLOCATED, "").replace(RELEASED, "").as_str()
             ),
             (Some(0), printed, (2, 2), ""),
             "{name}: {stderr}"
@@ -1092,7 +1092,7 @@ fn an_owner_reassigned_from_a_read_of_itself_releases_each_block_once() {
                     output.status.code(),
                     stdout.as_str(),
                     counts(&stderr),
-                    stderr.replace(ALLOCATED, "").replace(RELEASED, "")
+                    stderr.replace(ALLOCATED, "").replace(RELEASED, "").as_str()
                 ),
                 (Some(1), "", (1, 1), DIVISION_BY_ZERO),
                 "{name}: {stderr}"
