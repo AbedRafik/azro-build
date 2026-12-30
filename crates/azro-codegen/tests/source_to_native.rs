@@ -353,15 +353,29 @@ case!(
     dict_key_type_error_compiles_from_source,
     "dict_key_type_error"
 );
+case!(
+    syntax_first_class_functions_compiles_from_source,
+    "syntax_first_class_functions"
+);
+case!(list_method_map_compiles_from_source, "list_method_map");
+case!(
+    list_method_filter_compiles_from_source,
+    "list_method_filter"
+);
 
 /// The list of [`ACCEPTED`] is the complement of the refused cases. The
-/// accepted cases of L1 are 32 plus the two of the conditions of VERIFY-53
+/// accepted cases of L0 include `syntax_first_class_functions` (AZ-0066,
+/// slice 1: a function value and a call through a value). The accepted
+/// cases of L1 are 32 plus the two of the conditions of VERIFY-53
 /// (`dict_unhashable_key`, `dict_key_type_error`), which compile and stop
-/// at run time with their recorded error.
+/// at run time with their recorded error, plus the three of `map` and
+/// `filter` of AZ-0066 (`list_method_map`, `list_method_filter` and
+/// `list_method_map_error`, which prints before it fails and runs through
+/// the native command tests alone).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 37);
-    assert_eq!(source::ACCEPTED_L1.len(), 34);
+    assert_eq!(ACCEPTED.len(), 38);
+    assert_eq!(source::ACCEPTED_L1.len(), 37);
 }
 
 macro_rules! refused {
