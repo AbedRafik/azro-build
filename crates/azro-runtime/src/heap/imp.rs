@@ -28,6 +28,13 @@
 //! [`box_of_element`], which roots a reference element in a new handle for
 //! generated code (the rule of the handle); R3 prints a list through
 //! [`with_list_reference`] and [`with_string_reference`].
+//!
+//! A handle of generated code names a slot of the root structure of the
+//! calling thread or, for the value of a module-level binding, a slot of the
+//! global root table (AZ-0149, [`super::globals`]): every entry resolves
+//! either kind through [`reference_of_handle`], and [`global_register`],
+//! [`global_store`], [`global_load`] and [`global_release`] are the entries
+//! of the table.
 
 use std::sync::atomic::Ordering;
 
@@ -37,13 +44,14 @@ use mmtk::{AllocationSemantics, Mutator, memory_manager};
 use super::HeapError;
 use super::StringOperand;
 use super::binding::{AzroSlot, AzroVM};
+use super::globals::{self, GlobalHandle};
 use super::object::{self, DICT_SLOT_OFFSET, HEADER_BYTES, LIST_SLOT_OFFSET};
 use super::state;
 use super::{
     COLLECTION_LIMIT, Element, MAX_DICT_CAPACITY, ManagedDict, ManagedList, ManagedString,
     NO_HANDLE, STRING_CHAR_LIMIT,
 };
-use crate::explicit::rooted::{ManagedRef, RootHandle, RootStructure, Rooted};
+use crate::explicit::rooted::{ManagedRef, RootHandle, Rooted};
 use crate::explicit::status::Status;
 use crate::{AzroThread, AzroValue, kind};
 
@@ -135,8 +143,7 @@ pub fn with_string_handle<R>(
     handle: u64,
     read: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, HeapError> {
-    let reference = string_reference(ctx.roots(), RootHandle::from_bits(handle))
-        .map_err(|error| fail(ctx, error))?;
+    let reference = string_reference(ctx, handle).map_err(|error| fail(ctx, error))?;
     let bytes = match string_bytes_at(ctx, reference) {
         Ok(bytes) => bytes,
         Err(error) => return Err(fail(ctx, error)),
@@ -157,10 +164,8 @@ pub fn with_two_string_handles<R>(
     b: u64,
     read: impl FnOnce(&[u8], &[u8]) -> R,
 ) -> Result<R, HeapError> {
-    let a = string_reference(ctx.roots(), RootHandle::from_bits(a))
-        .map_err(|error| fail(ctx, error))?;
-    let b = string_reference(ctx.roots(), RootHandle::from_bits(b))
-        .map_err(|error| fail(ctx, error))?;
+    let a = string_reference(ctx, a).map_err(|error| fail(ctx, error))?;
+    let b = string_reference(ctx, b).map_err(|error| fail(ctx, error))?;
     let a_bytes = match string_bytes_at(ctx, a) {
         Ok(bytes) => bytes,
         Err(error) => return Err(fail(ctx, error)),
@@ -177,10 +182,21 @@ pub fn with_two_string_handles<R>(
 /// slot and is accepted: generated code releases a handle slot of its frame
 /// that a branch left empty. A handle that names no live slot, because it
 /// was removed or belongs to another thread, is refused: a root is removed
-/// exactly once.
+/// exactly once. The handle of a module-level binding is refused too
+/// (AZ-0149): a frame releases the handles it registered alone (the rule of
+/// the handle), and the binding ends its root through [`global_release`].
 pub fn release(ctx: &mut AzroThread, handle: u64) -> Result<(), HeapError> {
     if handle == NO_HANDLE {
         return Ok(());
+    }
+    if GlobalHandle::is_global(handle) {
+        return Err(fail(
+            ctx,
+            HeapError::Runtime(
+                "the handle names a slot of a module-level binding, which a frame does not release"
+                    .to_owned(),
+            ),
+        ));
     }
     match ctx.roots_mut().remove(RootHandle::from_bits(handle)) {
         Status::Ok => Ok(()),
@@ -188,6 +204,127 @@ pub fn release(ctx: &mut AzroThread, handle: u64) -> Result<(), HeapError> {
             ctx,
             HeapError::Runtime(format!("the handle names no live slot ({status:?})")),
         )),
+    }
+}
+
+/// Roots the value the handle `handle` names in a new slot of the global
+/// root table (AZ-0149), and returns the bits of the [`GlobalHandle`] that
+/// names the slot: the `payload` of the box of a module-level binding.
+/// `handle` names a live slot of the root structure of `ctx`, or a slot of
+/// the table itself (a value rooted for a second binding); its object must
+/// be of a kind that carries a handle. The value is rooted before the call
+/// and after it, and nothing between can pause, since the entry allocates
+/// nothing (the birth rule). The handle `handle` stays: its owner releases
+/// it as before. An exhausted table is an internal error.
+pub fn global_register(ctx: &mut AzroThread, handle: u64) -> Result<u64, HeapError> {
+    state::mmtk().map_err(|error| fail(ctx, error))?;
+    let reference = match reference_of_handle(ctx, handle) {
+        Ok(reference) => reference,
+        Err(error) => return Err(fail(ctx, error)),
+    };
+    let address = match address_of(reference) {
+        Ok(address) => address,
+        Err(error) => return Err(fail(ctx, error)),
+    };
+    if !matches!(
+        object::header_kind(header_at(address)),
+        kind::STR | kind::LIST | kind::DICT
+    ) {
+        return Err(fail(
+            ctx,
+            HeapError::Runtime(
+                "a value of a kind that carries no handle was given to the global root table"
+                    .to_owned(),
+            ),
+        ));
+    }
+    globals::register(reference)
+        .map(|handle| handle.bits())
+        .map_err(|error| fail(ctx, error))
+}
+
+/// Overwrites the slot the global handle `handle` names with the value the
+/// handle `source` names: the assignment of a new managed value to a
+/// module-level binding. `source` names a live slot of the root structure of
+/// `ctx` or of the table, and the value is rooted in that slot before the
+/// store and in the global slot after it; nothing between can pause, since
+/// the entry allocates nothing (the birth rule). [`NO_HANDLE`] as `source`
+/// empties the slot, the way a binding takes a value of a kind that carries
+/// no handle. The value the slot held is rooted by it no longer: a later
+/// pause reclaims it, unless another slot names it. A handle that is not a
+/// global handle, or that names no live slot, is an internal error.
+pub fn global_store(ctx: &mut AzroThread, handle: u64, source: u64) -> Result<(), HeapError> {
+    state::mmtk().map_err(|error| fail(ctx, error))?;
+    let handle = global_handle(ctx, handle)?;
+    let value = if source == NO_HANDLE {
+        ManagedRef::from_bits(0)
+    } else {
+        match reference_of_handle(ctx, source) {
+            Ok(reference) => reference,
+            Err(error) => return Err(fail(ctx, error)),
+        }
+    };
+    globals::store(handle, value)
+        .map(|_| ())
+        .map_err(|status| fail(ctx, unknown_handle(status)))
+}
+
+/// The reference the global handle `handle` names, through its slot (M1);
+/// the reference is valid until the next collection-capable call (M2). A
+/// handle that is not a global handle, or that names no live slot, is an
+/// internal error. Allocates nothing, never collects (M3).
+pub fn global_load(ctx: &mut AzroThread, handle: u64) -> Result<ManagedRef, HeapError> {
+    state::mmtk().map_err(|error| fail(ctx, error))?;
+    let handle = global_handle(ctx, handle)?;
+    globals::load(handle).map_err(|status| fail(ctx, unknown_handle(status)))
+}
+
+/// Ends the global root the handle `handle` names: its slot is removed at
+/// the call, so the value it held is reclaimed by a later pause, unless
+/// another slot names it. A handle that is not a global handle, or that names
+/// no live slot, is refused: a root is removed exactly once. Allocates
+/// nothing, never collects (M3).
+pub fn global_release(ctx: &mut AzroThread, handle: u64) -> Result<(), HeapError> {
+    state::mmtk().map_err(|error| fail(ctx, error))?;
+    let handle = global_handle(ctx, handle)?;
+    match globals::remove(handle) {
+        Status::Ok => Ok(()),
+        status => Err(fail(ctx, unknown_handle(status))),
+    }
+}
+
+/// The number of live slots of the global root table of the process.
+pub fn global_live_slots() -> usize {
+    globals::live_slots()
+}
+
+/// The global handle whose bits are `handle`, or the error of a handle that
+/// is not one.
+fn global_handle(ctx: &mut AzroThread, handle: u64) -> Result<GlobalHandle, HeapError> {
+    if !GlobalHandle::is_global(handle) {
+        return Err(fail(
+            ctx,
+            HeapError::Runtime(format!(
+                "the handle {handle:#x} does not name a slot of a module-level binding"
+            )),
+        ));
+    }
+    Ok(GlobalHandle::from_bits(handle))
+}
+
+/// The reference the handle `handle` of a box of generated code names,
+/// through the slot it names (M1): a slot of the root structure of `ctx`, or
+/// a slot of the global root table when the handle is a global one
+/// (AZ-0149). The reference is valid until the next collection-capable call
+/// (M2). A handle that names no live slot is an internal error of the
+/// runtime. Allocates nothing, never collects (M3).
+fn reference_of_handle(ctx: &AzroThread, handle: u64) -> Result<ManagedRef, HeapError> {
+    if GlobalHandle::is_global(handle) {
+        globals::load(GlobalHandle::from_bits(handle)).map_err(unknown_handle)
+    } else {
+        ctx.roots()
+            .load(RootHandle::from_bits(handle))
+            .map_err(unknown_handle)
     }
 }
 
@@ -284,7 +421,7 @@ fn operand_bytes<'s>(
     match operand {
         StringOperand::Static(bytes) => Ok(bytes),
         StringOperand::Handle(handle) => {
-            let reference = string_reference(ctx.roots(), RootHandle::from_bits(handle))?;
+            let reference = string_reference(ctx, handle)?;
             string_bytes_at(ctx, reference)
         }
     }
@@ -292,8 +429,8 @@ fn operand_bytes<'s>(
 
 /// The reference of the managed string the handle names, through its slot
 /// (M1); the reference is valid until the next collection-capable call (M2).
-fn string_reference(roots: &RootStructure, handle: RootHandle) -> Result<ManagedRef, HeapError> {
-    let reference = roots.load(handle).map_err(unknown_handle)?;
+fn string_reference(ctx: &AzroThread, handle: u64) -> Result<ManagedRef, HeapError> {
+    let reference = reference_of_handle(ctx, handle)?;
     let address = address_of(reference)?;
     if object::header_kind(header_at(address)) != kind::STR {
         return Err(HeapError::Runtime(
@@ -606,7 +743,9 @@ pub fn element_of_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Element
 }
 
 /// The element of `value` (see [`element_of_box`]); its refusals carry their
-/// error without recording it in the thread state.
+/// error without recording it in the thread state. The handle of a box may
+/// name a slot of the table of the global roots (AZ-0149): a value read from
+/// a module-level binding is stored by the reference its global handle names.
 fn element_of_box_unrecorded(ctx: &AzroThread, value: &AzroValue) -> Result<Element, HeapError> {
     match value.kind() {
         kind::INT
@@ -617,10 +756,7 @@ fn element_of_box_unrecorded(ctx: &AzroThread, value: &AzroValue) -> Result<Elem
         | kind::FUNCTION
         | kind::NATIVE_FUNCTION => Ok(Element::immediate(value.meta, value.payload)),
         kind::STR | kind::LIST | kind::DICT => {
-            let reference = ctx
-                .roots()
-                .load(RootHandle::from_bits(value.payload))
-                .map_err(unknown_handle)?;
+            let reference = reference_of_handle(ctx, value.payload)?;
             let address = address_of(reference)?;
             if object::header_kind(header_at(address)) != value.kind() {
                 return Err(HeapError::Runtime(format!(
@@ -1089,7 +1225,9 @@ fn dict_container(
     ctx: &mut AzroThread,
     dict: &Rooted<ManagedDict>,
 ) -> Result<ManagedRef, HeapError> {
-    let reference = dict.load(ctx).map_err(unknown_handle)?;
+    // The handle may name a slot of the global root table (AZ-0149): a dict
+    // read from a module-level binding.
+    let reference = reference_of_handle(ctx, dict.handle().bits())?;
     let address = address_of(reference)?;
     if object::header_kind(header_at(address)) != kind::DICT {
         return Err(HeapError::Runtime(
@@ -1474,7 +1612,9 @@ fn list_container(
     ctx: &mut AzroThread,
     list: &Rooted<ManagedList>,
 ) -> Result<ManagedRef, HeapError> {
-    let reference = list.load(ctx).map_err(unknown_handle)?;
+    // The handle may name a slot of the global root table (AZ-0149): a list
+    // read from a module-level binding.
+    let reference = reference_of_handle(ctx, list.handle().bits())?;
     let address = address_of(reference)?;
     if object::header_kind(header_at(address)) != kind::LIST {
         return Err(HeapError::Runtime(
