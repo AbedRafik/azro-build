@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::{
-    BLOCK_ALIGN, BinaryOp, Block, FnName, Function, Instruction, Label, Module, Op, Param, SlotId,
-    SourceLoc, Terminator, Type, UnaryOp, ValueId,
+    BLOCK_ALIGN, BinaryOp, Block, FnName, Function, Instruction, Kind, Label, Module, Op, Param,
+    SlotId, SourceLoc, Terminator, Type, UnaryOp, ValueId,
 };
 
 const V1: (&str, &str) = ("V1", "definition before use");
@@ -42,6 +42,13 @@ const R6: (&str, &str) = ("R6", "block structure");
 /// (slice 4d) take a box for the dict, for every key and for every value,
 /// and a `dict.new` takes as many values as keys.
 const V13: (&str, &str) = ("V13", "list forms");
+/// V14 (AZ-0099, TYPES-19): the managed kind of a box. A collection form
+/// refuses an object that is a box of the other managed kind, as the
+/// instruction producing it states it: the list forms take no `dict.new`
+/// result and the dict forms take no `list.new` result. A box whose kind the
+/// IR does not state (a parameter, a call result, a read) is admitted by every
+/// form: its kind is read at run time.
+const V14: (&str, &str) = ("V14", "managed kind of a box");
 
 /// A failure of the verifier.
 ///
@@ -126,6 +133,11 @@ pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
     // operands consistently.
     for facts in &facts {
         list_forms(facts)?;
+    }
+    // The managed kind of a box (AZ-0099, TYPES-19), after V13 typed the
+    // operands of the forms as boxes.
+    for facts in &facts {
+        managed_kinds(facts)?;
     }
     Ok(())
 }
@@ -2356,4 +2368,60 @@ fn takes_index(
         )),
         None => Ok(()),
     }
+}
+
+/// V14: the object of a collection form is a box whose kind the instruction
+/// that defines it may state (`kinds::produced_kind`). A list form refuses a
+/// `dict.new` result and a dict form refuses a `list.new` result; a value
+/// defined by any other instruction, or a parameter, states no kind and is
+/// admitted.
+fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
+    for block in &facts.function.blocks {
+        for (index, instr) in block.instrs.iter().enumerate() {
+            let position = at(&facts.function.name, block.label.as_str(), index);
+            let name = op_name(&instr.op);
+            let (object, wants) = match &instr.op {
+                Op::ListNew { .. } | Op::DictNew { .. } => continue,
+                Op::ListLen { list } | Op::ListGet { list, .. } | Op::ListAppend { list, .. } => {
+                    (list, Kind::List)
+                }
+                Op::ListSet { list, .. } => (list, Kind::List),
+                Op::DictLen { dict } | Op::DictGet { dict, .. } | Op::DictHas { dict, .. } => {
+                    (dict, Kind::Dict)
+                }
+                Op::DictSet { dict, .. } => (dict, Kind::Dict),
+                _ => continue,
+            };
+            let Some(definition) = facts.defs.get(object.as_str()) else {
+                continue;
+            };
+            let Site::Instr(b, i) = definition.site else {
+                continue;
+            };
+            let Some(produced) = facts.function.blocks[b].instrs.get(i) else {
+                continue;
+            };
+            let Some(kind) = crate::kinds::produced_kind(&produced.op) else {
+                continue;
+            };
+            if kind != wants {
+                return Err(failure(
+                    V14,
+                    position,
+                    format!(
+                        "{name} takes a {} for {} and got a {} box: {object} is defined by {}",
+                        crate::kinds::kind_name(wants),
+                        if wants == Kind::List {
+                            "the list"
+                        } else {
+                            "the dict"
+                        },
+                        crate::kinds::kind_name(kind),
+                        op_name(&produced.op)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }

@@ -63,6 +63,15 @@ const STRING_BUILDING: &str = concat!(
     "fn h() mem explicit -> int:\n    return build(3)\n",
 );
 
+/// The call stands in a block other than the entry: the then arm of an `if`
+/// (VERIFY-59, condition 1). The translation refuses at 7:16, the lowering
+/// at `@h/b1/0`.
+const OUTSIDE_THE_ENTRY: &str = concat!(
+    "fn alloc(n: int) -> int:\n    let xs = [n]\n    return len(xs)\n\n",
+    "fn h(n: int) mem explicit -> int:\n    if n > 0:\n        return alloc(n)\n",
+    "    return 0\n",
+);
+
 /// A callee of scalars alone.
 const SCALARS: &str = concat!(
     "fn scalars(n: int) -> int:\n    return n + 1\n\n",
@@ -97,13 +106,22 @@ const HOLDER_CALLS_SUM: &str = concat!(
     "fn h() mem explicit -> int:\n    return sum(3)\n",
 );
 
-/// The programs refused, with the callee of `h` each one names.
-const REFUSED: [(&str, &str, &str); 5] = [
-    ("direct", DIRECT, "alloc"),
-    ("two levels", TWO_LEVELS, "mid"),
-    ("recursive", RECURSIVE, "down"),
-    ("mutual", MUTUAL, "even"),
-    ("string building", STRING_BUILDING, "build"),
+/// The programs refused, with the callee of `h` each one names and the
+/// position of its call in `h`: the label of the block that holds it and its
+/// index in that block, as the lowering writes the position of an
+/// instruction (`@h/b1/0` for the shape outside the entry block).
+const REFUSED: [(&str, &str, &str, &str); 6] = [
+    ("direct", DIRECT, "alloc", "entry/1"),
+    ("two levels", TWO_LEVELS, "mid", "entry/1"),
+    ("recursive", RECURSIVE, "down", "entry/1"),
+    ("mutual", MUTUAL, "even", "entry/1"),
+    ("string building", STRING_BUILDING, "build", "entry/1"),
+    (
+        "outside the entry block",
+        OUTSIDE_THE_ENTRY,
+        "alloc",
+        "b1/0",
+    ),
 ];
 
 /// The programs admitted.
@@ -139,21 +157,26 @@ fn translated(source: &str) -> TranslatedModule {
 /// would build it: `h` is translated as an ordinary function, the bodies of
 /// every function being the same.
 fn unchecked(source: &str) -> TranslatedModule {
-    let automatic = source.replacen("fn h() mem explicit -> int:", "fn h() -> int:", 1);
+    let automatic = source.replacen(" mem explicit -> int:", " -> int:", 1);
     assert_ne!(automatic, source, "the header of `h` carries the modifier");
     translated(&automatic)
 }
 
-/// The line and the column of the call of `callee` on the last line of
-/// `source`, the body of `h`: read from the text, not from the IR.
+/// The line and the column of the call of `callee` in the body of `h`: the
+/// first line after the header of `h` that holds `callee(`, read from the
+/// text, not from the IR. The call stands in the entry block or in a block
+/// of a branch of `h` (VERIFY-59, condition 1).
 fn call_position(source: &str, callee: &str) -> (u32, u32) {
-    let last = source.lines().next_back().expect("a last line");
-    let column = last
-        .find(&format!("return {callee}("))
-        .expect("the call follows `return`")
-        + "return ".len()
-        + 1;
-    (source.lines().count() as u32, column as u32)
+    let mut lines = source.lines().enumerate();
+    lines
+        .by_ref()
+        .find(|(_, line)| line.starts_with("fn h("))
+        .expect("the header of `h`");
+    let (index, line) = lines
+        .find(|(_, line)| line.contains(&format!("{callee}(")))
+        .expect("the call of the callee in the body of `h`");
+    let column = line.find(&format!("{callee}(")).expect("the callee") + 1;
+    (index as u32 + 1, column as u32)
 }
 
 /// The function `name` of `module`.
@@ -165,16 +188,23 @@ fn function<'a>(module: &'a IrModule, name: &str) -> &'a Function {
         .unwrap_or_else(|| panic!("no function `{name}`"))
 }
 
-/// The calls of `function`: the index of each instruction `call @callee` in
-/// the entry block, with the name of its callee.
-fn calls(function: &Function) -> Vec<(usize, &str)> {
-    function.blocks[0]
-        .instrs
+/// The calls of `function`, in the order of its blocks: the label of the
+/// block of each instruction `call @callee`, its index in that block and the
+/// name of its callee (VERIFY-59, condition 1: a call stands in the entry
+/// block or in a block of a branch of the function).
+fn calls(function: &Function) -> Vec<(&str, usize, &str)> {
+    function
+        .blocks
         .iter()
-        .enumerate()
-        .filter_map(|(index, instruction)| match &instruction.op {
-            Op::Call { callee, .. } => Some((index, callee.as_str())),
-            _ => None,
+        .flat_map(|block| {
+            block
+                .instrs
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, instruction)| match &instruction.op {
+                    Op::Call { callee, .. } => Some((block.label.as_str(), index, callee.as_str())),
+                    _ => None,
+                })
         })
         .collect()
 }
@@ -207,7 +237,7 @@ fn holds_managed(module: &IrModule) -> bool {
 /// of `h` places no release.
 #[test]
 fn the_translation_refuses_the_call_at_its_line_and_admits_the_controls() {
-    for (name, source, callee) in REFUSED {
+    for (name, source, callee, position) in REFUSED {
         let diagnostics = diagnostics(source);
         assert_eq!(diagnostics.len(), 1, "{name}: {diagnostics:?}");
         let diagnostic = &diagnostics[0];
@@ -227,7 +257,12 @@ fn the_translation_refuses_the_call_at_its_line_and_admits_the_controls() {
         let h = function(&module.module, "h");
         let calls = calls(h);
         assert_eq!(calls.len(), 1, "{name}: one call in `h`: {calls:?}");
-        assert_eq!(calls[0].1, callee, "{name}: the callee of the call");
+        assert_eq!(calls[0].2, callee, "{name}: the callee of the call");
+        assert_eq!(
+            format!("{}/{}", calls[0].0, calls[0].1),
+            position,
+            "{name}: the position of the call in `h`"
+        );
         assert!(
             holds_managed(&module.module),
             "{name}: a callee touches a managed object"
@@ -316,10 +351,23 @@ mod under_llvm {
     /// The refusal of the call of `callee` inside `h`, published as explicit:
     /// `Ok` when the lowering refuses it as expected, `Err` with the reason
     /// it does not, so that every program is checked before the verdict.
-    fn checked_refusal(name: &str, source: &str, callee: &str) -> Result<(), String> {
+    fn checked_refusal(
+        name: &str,
+        source: &str,
+        callee: &str,
+        position: &str,
+    ) -> Result<(), String> {
         let module = unchecked(source);
         let h = function(&module.module, "h");
-        let (index, _) = calls(h)[0];
+        let calls = calls(h);
+        let [(block, index, _)] = calls[..] else {
+            return Err(format!("the calls of `h` are {calls:?}, not one"));
+        };
+        if format!("{block}/{index}") != position {
+            return Err(format!(
+                "the call stands at `@h/{block}/{index}`, not at `@h/{position}`"
+            ));
+        }
         let error = match lowered(source) {
             Err(error) => error,
             Ok(()) => return Err("the lowering admits the call".to_owned()),
@@ -332,7 +380,7 @@ mod under_llvm {
         else {
             return Err(format!("not an unsupported instruction: {error:?}"));
         };
-        let expected = format!("@h/entry/{index}");
+        let expected = format!("@h/{block}/{index}");
         if position != &expected {
             return Err(format!("the position is {position:?}, not {expected:?}"));
         }
@@ -360,8 +408,8 @@ mod under_llvm {
     {
         let failures: Vec<String> = REFUSED
             .iter()
-            .filter_map(|(name, source, callee)| {
-                checked_refusal(name, source, callee)
+            .filter_map(|(name, source, callee, position)| {
+                checked_refusal(name, source, callee, position)
                     .err()
                     .map(|why| format!("{name}: {why}"))
             })
@@ -395,11 +443,11 @@ mod under_llvm {
     #[test]
     fn the_translation_and_the_lowering_refuse_and_admit_the_same_shapes() {
         let mut disagreements = Vec::new();
-        for (name, source, _) in REFUSED {
+        for (name, source, callee, position) in REFUSED {
             if diagnostics(source).is_empty() {
                 disagreements.push(format!("{name}: the translation admits the file"));
             }
-            if let Err(error) = checked_refusal(name, source, "") {
+            if let Err(error) = checked_refusal(name, source, callee, position) {
                 disagreements.push(format!("{name}: {error}"));
             }
         }

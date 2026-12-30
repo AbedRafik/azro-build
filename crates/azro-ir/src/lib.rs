@@ -9,7 +9,9 @@
 //! The textual form of section 6.1 is printed by [`printer`]. A [`Block`] is
 //! a list of [`Instruction`]s followed by exactly one [`Terminator`]. The
 //! invariants V1 to V10 of section 7 are checked by
-//! [`verify::verify_module`].
+//! [`verify::verify_module`]. The managed instructions, and the functions
+//! that put a managed object on the call path of their caller, are named by
+//! [`managed`], for the translation and the lowering together.
 
 use std::fmt;
 
@@ -736,6 +738,8 @@ pub struct Module {
     pub functions: Vec<Function>,
 }
 
+pub mod kinds;
+pub mod managed;
 pub mod printer;
 pub mod strings;
 pub mod verify;
