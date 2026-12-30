@@ -171,7 +171,7 @@
 
 pub mod block;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use azro_ir::{
     BinaryOp, Block, ErrorCode, Function, Instruction, Kind, Label, Module as IrModule, Op,
@@ -235,10 +235,6 @@ const EXPLICIT_BOUNDARY: &str = "an owner or a reference of the explicit memory 
 /// Why a managed string does not cross a function boundary: its function
 /// releases its handle on every exit (rule M5).
 const MANAGED_STRING_BOUNDARY: &str = "a managed string does not cross a function boundary in this slice: the function releases its handle on every exit (rule M5), so an argument or a returned value would carry a released handle";
-
-/// Why a list does not cross a function boundary: the rule of the managed
-/// string for the handle of a `list.new` or of a `list.get`.
-const LIST_BOUNDARY: &str = "a list does not cross a function boundary in this slice: the function releases its handle on every exit (rule M5), so an argument or a returned value would carry a released handle";
 
 /// Why a shift of another count than a constant in `0..=63` is refused.
 const SHIFT_COUNT: &str = "a shift whose count is not a constant in 0..=63: its error edge goes through R12, which the runtime does not implement";
@@ -1202,9 +1198,24 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// R19 is not branched on: the service fails only for a handle that names
     /// no live slot, a fault of the lowering, and then records code 7, which
     /// the caller or the end of the program reports (6.5); branching to `err`
-    /// from the error return itself would not end.
-    fn release_handles(&self, position: &str) -> Result<(), LoweringError> {
+    /// from the error return itself would not end. Rule M5 with the slots of
+    /// the values in `kept` left in place: the handles a `ret` transfers to
+    /// the caller with the box it returns (D-C10, AZ-0099 slice 4c).
+    fn release_handles_except(
+        &self,
+        kept: &BTreeSet<&str>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let transferred: Vec<PointerValue<'ctx>> = self
+            .handle_of
+            .iter()
+            .filter(|(id, _)| kept.contains(*id))
+            .map(|(_, slot)| *slot)
+            .collect();
         for slot in &self.handle_slots {
+            if transferred.contains(slot) {
+                continue;
+            }
             let handle = self
                 .builder
                 .build_load(self.abi.i64, *slot, "")
@@ -1217,20 +1228,88 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(())
     }
 
-    /// A value that may carry a handle does not leave its function: the
-    /// function releases the handle on every exit, so an argument or a
-    /// returned value would hand out a released handle. Refused until a
-    /// later slice moves the release to the receiver.
+    /// The edges out of a terminator: the label each one enters and the
+    /// arguments it passes there.
+    fn edges(terminator: &Terminator) -> Vec<(&str, &[ValueId])> {
+        match terminator {
+            Terminator::Jump { target, args, .. } => vec![(target.as_str(), args)],
+            Terminator::Br {
+                then_edge,
+                else_edge,
+                ..
+            } => vec![
+                (then_edge.target.as_str(), &then_edge.args),
+                (else_edge.target.as_str(), &else_edge.args),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The values whose slot a box may carry the handle of (D-C10, AZ-0099
+    /// slice 4c): `id` itself when it registers a handle (a concatenation, a
+    /// `list.new`, a `list.get` or a call whose result is a box); for a block
+    /// parameter, the sources of the value each edge into its block passes at
+    /// its position, to a fixpoint since a loop header receives its own
+    /// parameter back. Empty for a value that carries no handle of this
+    /// function.
+    fn sources(&self, id: &ValueId) -> BTreeSet<&'f str> {
+        let mut sources = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut queue: Vec<&'f str> = Vec::new();
+        for block in &self.ir.blocks {
+            for param in &block.params {
+                if param.name.as_str() == id.as_str() {
+                    queue.push(param.name.as_str());
+                }
+            }
+        }
+        if let Some((key, _)) = self.handle_of.get_key_value(id.as_str()) {
+            sources.insert(*key);
+        }
+        while let Some(current) = queue.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if let Some((key, _)) = self.handle_of.get_key_value(current) {
+                sources.insert(*key);
+                continue;
+            }
+            for block in &self.ir.blocks {
+                for (position, param) in block.params.iter().enumerate() {
+                    if param.name.as_str() != current {
+                        continue;
+                    }
+                    for predecessor in &self.ir.blocks {
+                        for (target, args) in Self::edges(&predecessor.term) {
+                            if target == block.label.as_str()
+                                && let Some(arg) = args.get(position)
+                            {
+                                queue.push(arg.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sources
+    }
+
+    /// A managed string does not leave its function: the function releases
+    /// its handle on every exit, so an argument or a returned value would hand
+    /// out a released handle (rule M5). A list does (D-C10, AZ-0099 slice 4c):
+    /// an argument keeps the handle of its caller, and a returned box takes
+    /// the release of its handle over to the receiver.
     fn crosses_no_boundary(&self, id: &ValueId, position: &str) -> Result<(), LoweringError> {
-        if self.plan.managed.contains(id.as_str()) {
-            // A list value (the result of a `list.new` or of a `list.get`
-            // that reached a block parameter) is refused like a string.
-            let (what, reason) = if self.plan.concatenations.contains(id.as_str()) {
-                (format!("the managed string {id}"), MANAGED_STRING_BOUNDARY)
-            } else {
-                (format!("the list {id}"), LIST_BOUNDARY)
-            };
-            return Err(unsupported(position, what, reason));
+        if self
+            .sources(id)
+            .iter()
+            .any(|source| self.plan.concatenations.contains(*source))
+        {
+            return Err(unsupported(
+                position,
+                format!("the managed string {id}"),
+                MANAGED_STRING_BOUNDARY,
+            ));
         }
         // AZ-0145, section 3.6, rule 3: an owner or a reference of the explicit
         // domain does not cross a function boundary either (V12).
@@ -1248,13 +1327,15 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// The exit half of the bracket, then `ret`: on both returns. Every
-    /// handle of the function is released first (rule M5).
+    /// handle of the function is released first (rule M5), except the ones
+    /// in `kept`, which leave with the returned box (D-C10).
     fn return_value(
         &self,
         value: Option<BasicValueEnum<'ctx>>,
         position: &str,
+        kept: &BTreeSet<&'f str>,
     ) -> Result<(), LoweringError> {
-        self.release_handles(position)?;
+        self.release_handles_except(kept, position)?;
         if let Some(old_depth) = self.old_depth {
             let depth = self.thread_field(abi::THREAD_CALL_DEPTH, position)?;
             self.builder
@@ -1272,7 +1353,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// The error return: the exit half of the bracket, then `ret` of the zero
     /// value of the result type.
     fn return_error(&self, position: &str) -> Result<(), LoweringError> {
-        self.return_value(self.zero_result(), position)
+        self.return_value(self.zero_result(), position, &BTreeSet::new())
     }
 
     /// The status of a service call, an `i32` (6.1).
@@ -1449,6 +1530,26 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .collect();
         for id in lists {
             let slot = self.entry_handle_slot("list.handle.")?;
+            self.handle_slots.push(slot);
+            self.handle_of.insert(id, slot);
+        }
+        // The slot of the handle a call brings back (AZ-0099, slice 4c,
+        // D-C10): one per call whose result is a box, filled after the call
+        // with the handle the returned box carries when it carries one and no
+        // slot of this function already holds it. Created before any block
+        // lowers, like the others, so every exit releases it.
+        let calls: Vec<&'f str> = self
+            .ir
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .filter(|instruction| {
+                matches!(instruction.op, Op::Call { .. }) && instruction.ty == Some(Type::Dynamic)
+            })
+            .filter_map(|instruction| instruction.result.as_ref().map(ValueId::as_str))
+            .collect();
+        for id in calls {
+            let slot = self.entry_handle_slot("call.handle.")?;
             self.handle_slots.push(slot);
             self.handle_of.insert(id, slot);
         }
@@ -2298,6 +2399,66 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .into_int_value())
     }
 
+    /// `unbox` to an `int`, a `float` or a `bool` (AZ-0099, slice 4c): R16
+    /// with the kinds of the target on the box, which records the type error
+    /// of an element of another kind (the `expected int, got float` of the
+    /// corpus), then its payload, read as the index of a list is. An `unbox`
+    /// to another type stays outside the slice.
+    fn unboxed(
+        &mut self,
+        operand: &ValueId,
+        target: Option<&Type>,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let kind = match target {
+            Some(Type::Int) => Kind::Int,
+            Some(Type::Float) => Kind::Float,
+            Some(Type::Bool) => Kind::Bool,
+            Some(other) => {
+                return Err(unsupported(
+                    position,
+                    format!("unbox -> {other}"),
+                    "an `unbox` to a type other than int, float or bool is outside the slice",
+                ));
+            }
+            None => return Err(self.internal(position, "unbox writes no result type; R1")),
+        };
+        let boxed = self.boxed_operand(operand, position)?;
+        let slot = self.box_slot(boxed, "unbox.", position)?;
+        let kinds = self.abi.i32.const_int(1 << abi::kind_code(kind), false);
+        let call = self
+            .builder
+            .build_call(
+                self.abi.type_check,
+                &[self.ctx().into(), slot.into(), kinds.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let payload = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let build = |error: BuilderError| self.llvm(position, error);
+        Ok(match kind {
+            // The bit pattern of the double, as `box_value` wrote it.
+            Kind::Float => Val::Float(
+                self.builder
+                    .build_bit_cast(payload, self.abi.f64, "")
+                    .map_err(build)?
+                    .into_float_value(),
+            ),
+            Kind::Bool => Val::Bool(
+                self.builder
+                    .build_int_truncate(payload, self.abi.i8, "")
+                    .map_err(build)?,
+            ),
+            _ => Val::Int(payload),
+        })
+    }
+
     /// The slot of the handle of `defined`, a `list.new` or a `list.get`.
     fn handle_slot(
         &self,
@@ -2440,6 +2601,21 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_load(self.abi.value, out, name)
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
+        let handle = self.carried_handle(boxed, position)?;
+        self.builder
+            .build_store(self.handle_slot(defined, position)?, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// The handle a box carries, or the handle that names no slot: the
+    /// payload of a box of kind `AZVK_LIST`, `AZVK_DICT` or `AZVK_STR` (3.3).
+    /// A box of another kind carries none.
+    fn carried_handle(
+        &self,
+        boxed: StructValue<'ctx>,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
         let build = |error: BuilderError| self.llvm(position, error);
         let meta = self
             .builder
@@ -2473,7 +2649,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_extract_value(boxed, 1, "")
             .map_err(build)?
             .into_int_value();
-        let handle = self
+        Ok(self
             .builder
             .build_select(
                 carries,
@@ -2482,11 +2658,49 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 "",
             )
             .map_err(build)?
-            .into_int_value();
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(build)?;
-        Ok(Val::Box(boxed))
+            .into_int_value())
+    }
+
+    /// D-C10: the caller stores the handle the returned box carries in the
+    /// slot of the call, unless a slot of the caller already holds it: such a
+    /// handle is a list the caller owns, one it passed and got back, directly
+    /// or through another callee, and its release stays the caller's. The
+    /// comparison is emitted inline, once per slot of the caller.
+    fn take_returned_handle(
+        &mut self,
+        defined: &'f ValueId,
+        boxed: StructValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let build = |error: BuilderError| self.llvm(position, error);
+        let mut handle = self.carried_handle(boxed, position)?;
+        let own = self.handle_slot(Some(defined), position)?;
+        for slot in &self.handle_slots {
+            if *slot == own {
+                continue;
+            }
+            let held = self
+                .builder
+                .build_load(self.abi.i64, *slot, "")
+                .map_err(build)?
+                .into_int_value();
+            let same = self
+                .builder
+                .build_int_compare(IntPredicate::EQ, handle, held, "")
+                .map_err(build)?;
+            handle = self
+                .builder
+                .build_select(
+                    same,
+                    self.abi.i64.const_int(abi::NO_HANDLE, false),
+                    handle,
+                    "",
+                )
+                .map_err(build)?
+                .into_int_value();
+        }
+        self.builder.build_store(own, handle).map_err(build)?;
+        Ok(())
     }
 
     /// `list.set`: the index (R16 first for a box), then R26 with the list
@@ -2619,7 +2833,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Op::ListSet { list, index, value } => self.list_set(list, index, value, position)?,
             Op::ListAppend { list, value } => self.list_append(list, value, position)?,
             Op::KindTest { .. }
-            | Op::Unbox { .. }
             | Op::StoreBox { .. }
             | Op::LoadGlobal { .. }
             | Op::LoadLocal { .. }
@@ -2632,6 +2845,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     instruction_text(instruction),
                     "slots, dynamic operations and box tests are outside the slice",
                 ));
+            }
+            // `unbox` of an element read from a list to an `int`, a `float`
+            // or a `bool` (AZ-0099, slice 4c).
+            Op::Unbox { operand } => {
+                let value = self.unboxed(operand, instruction.ty.as_ref(), position)?;
+                define(self, value);
             }
             Op::Truthy { operand } => {
                 let truth = match self.value(operand)? {
@@ -3008,6 +3227,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .ty
                     .clone()
                     .expect("call writes its result type; R1");
+                // D-C10 (AZ-0099, slice 4c): a returned box takes the release
+                // of the handle it carries over to this function.
+                let is_box = callee_result == Type::Dynamic;
                 let lowered = match (callee_result, call.try_as_basic_value()) {
                     // A function that returns nothing gives the null value.
                     (Type::None, ValueKind::Instruction(_)) => Some(Val::Box(self.none_box())),
@@ -3036,6 +3258,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     ) => Some(Val::Box(struct_)),
                     _ => unreachable!("a call returns the type of its declaration"),
                 };
+                if is_box && let Some(Val::Box(boxed)) = lowered {
+                    let defined = result.expect("a call writes its result; R1");
+                    self.take_returned_handle(defined, boxed, position)?;
+                }
                 if let Some(value) = lowered {
                     define(self, value);
                 }
@@ -3723,9 +3949,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             } => {
                 self.crosses_no_boundary(value, position)?;
                 let returned = self.boundary_value(self.value(value)?, position)?;
-                self.return_value(Some(returned), position)?;
+                // D-C10 (AZ-0099, slice 4c): the box that leaves takes the
+                // release of the handle it carries over to the caller, so the
+                // slots its value may hold stay in place at this exit alone.
+                // The error return releases everything (A10).
+                let transferred = self.sources(value);
+                self.return_value(Some(returned), position, &transferred)?;
             }
-            Terminator::Ret { value: None, .. } => self.return_value(None, position)?,
+            Terminator::Ret { value: None, .. } => {
+                self.return_value(None, position, &BTreeSet::new())?
+            }
             Terminator::RetErr => self.return_error(position)?,
             Terminator::Raise { code, .. } => {
                 let code_value = self.abi.i32.const_int(abi::error_code(*code) as u64, true);

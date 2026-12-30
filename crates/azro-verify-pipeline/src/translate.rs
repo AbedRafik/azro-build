@@ -418,25 +418,28 @@ fn type_text(ty: &TypeExpr) -> String {
 }
 
 /// Checks the signature of `def` and returns its parameters of the IR: every
-/// parameter is annotated `int` or has no annotation (decision D0025), has
-/// no default value, and the return type is `int` or absent. A parameter
-/// annotated with another type takes the function out of the fragment; an
-/// owner or a reference of the explicit domain never crosses a function
-/// boundary (AZ-0145, section 3.6, rule 3).
+/// parameter is annotated `int` or `list`, or has no annotation (decision
+/// D0025, extended to `list` by AZ-0099, slice 4c), has no default value, and
+/// the return type is `int`, `list` or absent. A parameter annotated `list`
+/// is a box of `dynamic` type that the translation knows to be a list: the
+/// handle of the list stays the caller's (D-C10). A parameter annotated with
+/// another type takes the function out of the fragment; an owner or a
+/// reference of the explicit domain never crosses a function boundary
+/// (AZ-0145, section 3.6, rule 3).
 pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
-    let returns_int = match &def.return_ty {
+    let returns = match &def.return_ty {
         None => true,
-        Some(TypeExpr::Name(name)) => name == "int",
+        Some(TypeExpr::Name(name)) => name == "int" || name == "list",
         Some(_) => false,
     };
-    if !returns_int {
+    if !returns {
         let explicit = def.return_ty.as_ref().and_then(explicit_type);
         return Err(Outside::new(
             &match explicit {
                 Some(what) => format!(
-                    "a return type other than `int`: {what} of the explicit memory domain, which does not cross a function boundary"
+                    "a return type other than `int` and `list`: {what} of the explicit memory domain, which does not cross a function boundary"
                 ),
-                None => "a return type other than `int`".to_owned(),
+                None => "a return type other than `int` and `list`".to_owned(),
             },
             span,
         ));
@@ -446,7 +449,7 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
         .map(|param| {
             let typed = match &param.ty {
                 None => true,
-                Some(TypeExpr::Name(name)) => name == "int",
+                Some(TypeExpr::Name(name)) => name == "int" || name == "list",
                 Some(_) => false,
             };
             if !typed {
@@ -459,7 +462,7 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                             param.name
                         ),
                         None => format!(
-                            "the parameter `{}`, which is annotated with a type other than `int`",
+                            "the parameter `{}`, which is annotated with a type other than `int` and `list`",
                             param.name
                         ),
                     },
@@ -472,9 +475,12 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                     span,
                 ));
             }
+            // A parameter annotated `list` is a box: the handle of the list
+            // is the caller's (D-C10, AZ-0099 slice 4c).
+            let list = matches!(&param.ty, Some(TypeExpr::Name(name)) if name == "list");
             Ok(Param {
                 name: ValueId::new(format!("{}.p", param.name)),
-                ty: Type::Int,
+                ty: if list { Type::Dynamic } else { Type::Int },
             })
         })
         .collect()
@@ -850,6 +856,14 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
         | StmtKind::While { .. }
         | StmtKind::Pass => None,
         StmtKind::Until { .. } | StmtKind::Repeat { .. } | StmtKind::Unless { .. } => None,
+        // A `for` loop over a list literal (AZ-0099, slice 4c): the translation
+        // of the module body decides. Over anything else the statement is
+        // refused here, before the body translates, so that the refusal names
+        // the loop where it stands.
+        StmtKind::For { iter, .. } => match &iter.node {
+            ExprKind::List(_) => None,
+            _ => Some(describe_stmt(stmt)),
+        },
         StmtKind::Import { .. } | StmtKind::FromImport { .. } | StmtKind::Export { .. } => {
             Some("an import or an export".to_owned())
         }
@@ -1030,7 +1044,8 @@ fn assigned_in(list: &[Stmt]) -> BTreeSet<String> {
                 }
                 StmtKind::While { body, .. }
                 | StmtKind::Until { body, .. }
-                | StmtKind::Repeat { body, .. } => walk(body, names),
+                | StmtKind::Repeat { body, .. }
+                | StmtKind::For { body, .. } => walk(body, names),
                 StmtKind::Unless {
                     body, else_body, ..
                 } => {
@@ -1057,10 +1072,10 @@ struct Loop {
     exit: Label,
     exit_params: Vec<Param>,
     carried: Vec<String>,
-    /// `while`, `until` or `repeat`, as a refusal names the loop.
+    /// `while`, `until`, `repeat` or `for`, as a refusal names the loop.
     keyword: &'static str,
-    /// A `repeat`: the value the counter holds in the body, which `continue`
-    /// and the end of the body pass back to the header.
+    /// A `repeat` or a `for`: the value the counter holds in the body, which
+    /// `continue` and the end of the body pass back to the header.
     counter: Option<ValueId>,
 }
 
@@ -1071,6 +1086,10 @@ enum Head<'e> {
     Condition { condition: &'e Expr, inverted: bool },
     /// `repeat count`.
     Count(&'e Expr),
+    /// `for name in list` (AZ-0099, slice 4c): the list is evaluated once
+    /// before the header and its count read once through R24 (A10); the body
+    /// reads its element through R25 at its start and binds it to `name`.
+    List { list: ValueId, name: String },
 }
 
 /// Names the construct of an expression outside the fragment.
@@ -1426,9 +1445,15 @@ impl<'a> Builder<'a> {
     ) -> Self {
         let mut env = HashMap::new();
         let mut types = HashMap::new();
+        // A parameter annotated `list` is a list the translation knows (AZ-0099,
+        // slice 4c): `append`, the index, `len` and the loop recognise it.
+        let mut lists = HashSet::new();
         for (source, param) in def.params.iter().zip(params) {
             env.insert(source.name.clone(), param.name.clone());
             types.insert(param.name.clone(), param.ty.clone());
+            if param.ty == Type::Dynamic {
+                lists.insert(param.name.clone());
+            }
             script.parameter(&source.name, at);
         }
         Self {
@@ -1458,7 +1483,7 @@ impl<'a> Builder<'a> {
             provisional,
             unknown: HashSet::new(),
             built_strings: HashSet::new(),
-            lists: HashSet::new(),
+            lists,
             loops: Vec::new(),
             returned_unknown: false,
             constants: HashMap::new(),
@@ -1704,6 +1729,7 @@ impl<'a> Builder<'a> {
             } => "while",
             Head::Condition { inverted: true, .. } => "until",
             Head::Count(_) => "repeat",
+            Head::List { .. } => "for",
         };
         let carried: Vec<String> = assigned_in(body)
             .into_iter()
@@ -1721,6 +1747,21 @@ impl<'a> Builder<'a> {
         let total = match &given {
             Head::Count(count) => {
                 let total = self.repeat_count(count, script)?;
+                args.insert(0, self.compute("k", Op::ConstInt(0), span));
+                let counter = self.fresh_value("k");
+                self.types.insert(counter.clone(), Type::Int);
+                head_params.push(Param {
+                    name: counter,
+                    ty: Type::Int,
+                });
+                Some(total)
+            }
+            // A10: the count of the list is read once, before the header, so
+            // every R25 of the body reads an element of the box the entry
+            // captured, as the retired interpreter iterates a copy.
+            Head::List { list, .. } => {
+                let total =
+                    self.compute_typed("t", Op::ListLen { list: list.clone() }, Type::Int, span);
                 args.insert(0, self.compute("k", Op::ConstInt(0), span));
                 let counter = self.fresh_value("k");
                 self.types.insert(counter.clone(), Type::Int);
@@ -1761,6 +1802,7 @@ impl<'a> Builder<'a> {
             None => match &given {
                 Head::Condition { condition, .. } => self.condition(condition, script)?,
                 Head::Count(_) => unreachable!("a count was evaluated"),
+                Head::List { .. } => unreachable!("the length of the list was evaluated"),
             },
         };
         // The body is the `then` edge of the header, except for `until`.
@@ -1828,6 +1870,28 @@ impl<'a> Builder<'a> {
             );
             self.loops.last_mut().expect("the loop was pushed").counter = Some(next);
         }
+        if let Head::List { list, name } = &given {
+            // The element of the iteration: read through R25 with its own slot
+            // of handle, and bound to the loop variable, a local of the body
+            // alone (the translation refuses a loop variable that already
+            // names a local).
+            let index = self
+                .loops
+                .last()
+                .map(|loopy| loopy.head_params[0].name.clone())
+                .expect("the loop was pushed");
+            let element = self.compute_typed(
+                "t",
+                Op::ListGet {
+                    list: list.clone(),
+                    index,
+                },
+                Type::Dynamic,
+                span,
+            );
+            self.env.insert(name.clone(), element);
+            script.local(name, self.lines.position(span.start));
+        }
         self.stmts(body, script)?;
         if !self.dead {
             let args = self.back_edge_args()?;
@@ -1846,6 +1910,28 @@ impl<'a> Builder<'a> {
                 .insert(name.clone(), self.current.params[index].name.clone());
         }
         Ok(())
+    }
+
+    /// The list a `for` loop iterates, when the translation knows one
+    /// (AZ-0099, slice 4c): a list literal, or a name the translation knows
+    /// to be a list (a literal, a parameter annotated `list`). `None` for any
+    /// other iterable, which keeps the refusal by name of the loop.
+    fn for_list(&mut self, iter: &Expr, script: &mut Script) -> Result<Option<ValueId>, Outside> {
+        let known = match &iter.node {
+            ExprKind::List(_) => true,
+            // A name bound to a box of another kind than a string: a list
+            // the callee returned, which the service refuses at run time if
+            // it is no list.
+            ExprKind::Name(name) => self.env.get(name).is_some_and(|value| {
+                self.lists.contains(value) || (self.is_box(value) && !self.is_string(value))
+            }),
+            _ => false,
+        };
+        if !known {
+            return Ok(None);
+        }
+        self.list_domain("a `for` loop over a list", iter.span)?;
+        Ok(Some(self.list_operand(iter, script)?))
     }
 
     /// `break` or `continue` of the innermost loop.
@@ -2790,6 +2876,38 @@ impl<'a> Builder<'a> {
             StmtKind::Repeat { count, body } if self.executable() => {
                 self.loop_shape(Head::Count(count), body, span, script)
             }
+            // `for name in xs` over a list the translation knows (AZ-0099,
+            // slice 4c): the shape of `repeat`, with the count read once through
+            // R24 and the element read through R25 at the start of the body.
+            // The loop variable lives in the body alone, so one that already
+            // names a local is refused: a read after the loop would find the
+            // old value. Any other iterable keeps the refusal by name.
+            StmtKind::For { name, iter, body } if self.executable() => {
+                match self.for_list(iter, script)? {
+                    Some(list) => {
+                        if self.env.contains_key(name) {
+                            return Err(Outside::new(
+                                &format!(
+                                    "the loop variable `{name}` of a `for` loop over a list, which is \
+                                     already a local of the function: the loop variable lives in the \
+                                     body of the loop alone in this slice"
+                                ),
+                                span,
+                            ));
+                        }
+                        self.loop_shape(
+                            Head::List {
+                                list,
+                                name: name.clone(),
+                            },
+                            body,
+                            span,
+                            script,
+                        )
+                    }
+                    None => Err(Outside::new(&describe_stmt(stmt), span)),
+                }
+            }
             // `unless cond: body else: other` is an `if` whose edges are swapped.
             StmtKind::Unless {
                 condition,
@@ -3274,6 +3392,10 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Result<ValueId, Outside> {
         let op_ast = op;
+        // An operand that is a box may be unboxed below (AZ-0099, slice 4c):
+        // the operands are replaced in place, since the instruction is built
+        // after the block that decides.
+        let (mut lhs, mut rhs) = (lhs, rhs);
         // The native entry (slices R1c and R1d): `/` is the true division and
         // a float operand makes the arithmetic and the comparisons operations
         // on floats. Two ints divide through `itrue_div` and take their power
@@ -3321,6 +3443,35 @@ impl<'a> Builder<'a> {
                 };
                 return Ok(self.compute("t", Op::Binary { op: row, lhs, rhs }, span));
             }
+            // AZ-0099, slice 4c: an operand that is a box (an element read from
+            // a list) beside a scalar operand is unboxed to the type of that
+            // operand; the lowering checks its kind through R16 first, so an
+            // element of another kind fails with the recorded type error. The
+            // operands are replaced, not shadowed: the instruction is built
+            // after this block.
+            let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool);
+            if self.is_box(&lhs) && scalar(&rty) {
+                lhs = self.compute_typed(
+                    "t",
+                    Op::Unbox {
+                        operand: lhs.clone(),
+                    },
+                    rty.clone(),
+                    span,
+                );
+            }
+            if self.is_box(&rhs) && scalar(&self.type_of(&lhs)) {
+                rhs = self.compute_typed(
+                    "t",
+                    Op::Unbox {
+                        operand: rhs.clone(),
+                    },
+                    self.type_of(&lhs),
+                    span,
+                );
+            }
+            let lty = self.type_of(&lhs);
+            let rty = self.type_of(&rhs);
             if matches!(op, BinOp::Pow) && lty == Type::Int && rty == Type::Int {
                 return self.int_power(lhs, rhs, span);
             }
@@ -3653,7 +3804,10 @@ impl<'a> Builder<'a> {
         // a built-in function no service answers.
         if self.executable() && name == LEN && !self.is_function_of_file(name) && args.len() == 1 {
             let list = self.expr(&args[0], script)?;
-            if self.lists.contains(&list) {
+            // A list the translation knows, or a box of another kind than a
+            // string (a list a callee returned): R24 refuses it at run time
+            // if it is no list (AZ-0099, slice 4c).
+            if self.lists.contains(&list) || (self.is_box(&list) && !self.is_string(&list)) {
                 return Ok(self.compute_typed("t", Op::ListLen { list }, Type::Int, expr.span));
             }
         }

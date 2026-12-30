@@ -750,8 +750,11 @@ fn operand_types(module: &Module, facts: &FnFacts) -> Result<(), VerifierError> 
                 }
                 Op::Unbox { operand } => {
                     if let (Some(actual), Some(member)) = (facts.type_of(operand), &instr.ty) {
-                        let holds =
-                            matches!(actual, Type::Union(members) if members.contains(member));
+                        let holds = matches!(actual, Type::Union(members) if members.contains(member))
+                            // AZ-0099, slice 4c: an element read from a list is
+                            // `dynamic`; the lowering checks its kind through R16.
+                            || (matches!(actual, Type::Dynamic)
+                                && matches!(member, Type::Int | Type::Float | Type::Bool));
                         if !holds {
                             let message = if matches!(actual, Type::Union(_)) {
                                 format!(

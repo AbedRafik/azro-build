@@ -359,12 +359,12 @@ fn failing_cases() -> Vec<(&'static str, Module, &'static str, &'static str)> {
             "operand types",
         ),
         (
-            "V2: unbox of a dynamic value",
+            "V2: unbox of a dynamic value to a string",
             no_err(
                 vec![
                     ci("a", 1),
                     boxed("u", "a", Type::Dynamic),
-                    unboxed("x", "u", Type::Int),
+                    unboxed("x", "u", Type::Str),
                 ],
                 ret(Some("a")),
             ),
