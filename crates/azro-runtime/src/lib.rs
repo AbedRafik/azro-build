@@ -142,6 +142,11 @@ pub mod err {
     /// of two values nested deeper than the limit of the heap, where the
     /// walk of their containers would not end (AZ-0099, slice 4e).
     pub const VALUE: i32 = 9;
+    /// 10: ``name `<name>` is not defined `` (6.1): the read of a
+    /// module-level binding before the module body stores it (AZ-0149). R41
+    /// raises it with the name of the binding; R7, which receives a code
+    /// alone, composes no text for it.
+    pub const UNDEFINED_NAME: i32 = 10;
     /// 13: `size limit exceeded: <limit>` (6.1). R18 raises it for a string
     /// longer than 10,000,000 characters (3.2); the explicit domain raises it
     /// for a size that overflows.
@@ -1046,6 +1051,42 @@ pub unsafe extern "C" fn azro_err_raise(ctx: *mut AzroThread, code: i32) -> i32 
                 internal(format_args!("unknown error code {code}")),
             ),
         }
+    })
+}
+
+/// R41: `azro_status_t azro_err_undefined_name(azro_thread_t* ctx, const uint8_t* name, uint64_t name_len)`.
+///
+/// The read of a module-level binding before the module body stores it
+/// (AZ-0149; C-2 of the review VERIFY-70). The lowering calls it where it
+/// would call R7 with the code 10: R7 receives a code alone and names no
+/// binding. The service stores the code 10 with the line of the retired
+/// interpreter, ``name `<name>` is not defined``, and returns the code. It
+/// allocates nothing on the managed heap and never collects (M3); `name`
+/// is borrowed for the call, and bytes that are not UTF-8 are replaced.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `name` points to
+/// `name_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_undefined_name(
+    ctx: *mut AzroThread,
+    name: *const u8,
+    name_len: u64,
+) -> i32 {
+    guarded(ctx, "azro_err_undefined_name", || {
+        let name = if name_len == 0 {
+            String::new()
+        } else {
+            // SAFETY: `name` points to `name_len` readable bytes (the contract).
+            let bytes = unsafe { std::slice::from_raw_parts(name, name_len as usize) };
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        set_error(
+            ctx,
+            err::UNDEFINED_NAME,
+            RuntimeError::UndefinedName { name }.to_string(),
+        )
     })
 }
 
@@ -3468,6 +3509,35 @@ mod tests {
                     ctx.text
                 );
             }
+        }
+    }
+
+    /// R41 names the binding a read of an unstored module-level slot found
+    /// (AZ-0149): the code 10 and the line of the retired interpreter,
+    /// whatever the length of the name; a name of no byte is the empty name.
+    #[test]
+    fn undefined_name_stores_the_code_10_with_the_name_of_the_binding() {
+        let mut ctx = thread();
+        // SAFETY: `ctx` is live and owned by this test; each name is a
+        // readable slice of the length passed.
+        unsafe {
+            for bytes in [b"x".as_slice(), b"a_long_name_of_a_binding".as_slice()] {
+                assert_eq!(
+                    azro_err_undefined_name(&mut *ctx, bytes.as_ptr(), bytes.len() as u64),
+                    err::UNDEFINED_NAME
+                );
+                assert_eq!(ctx.pending_error, err::UNDEFINED_NAME);
+                assert_eq!(ctx.pending_error, 10);
+                assert_eq!(
+                    ctx.text,
+                    format!("name `{}` is not defined", String::from_utf8_lossy(bytes))
+                );
+            }
+            assert_eq!(
+                azro_err_undefined_name(&mut *ctx, std::ptr::null(), 0),
+                err::UNDEFINED_NAME
+            );
+            assert_eq!(ctx.text, "name `` is not defined");
         }
     }
 
