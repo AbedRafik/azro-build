@@ -827,7 +827,7 @@ const LAST_USE_BEFORE_THE_DIVISION: &str =
 #[test]
 fn a_last_use_before_a_division_of_its_statement_is_released_before_it() {
     let hold = LAST_USE_BEFORE_THE_DIVISION;
-    let (plan, compiled, options) = compile(&program(&hold, "0"), "last_use_before_division");
+    let (plan, compiled, options) = compile(&program(hold, "0"), "last_use_before_division");
     let text = function_text(&compiled.ir_before, "last_use_before_division", "hold");
     assert_eq!(plan.flags.len(), 0, "{plan:?}");
     assert!(plan.ladder.is_none(), "{plan:?}");
@@ -850,7 +850,7 @@ fn a_last_use_before_a_division_of_its_statement_is_released_before_it() {
         (Some(1), "", 1, DIVISION_BY_ZERO),
         "{stderr}"
     );
-    let (_, compiled, options) = compile(&program(&hold, "2"), "last_use_before_division_ok");
+    let (_, compiled, options) = compile(&program(hold, "2"), "last_use_before_division_ok");
     let output = run_hooked(&link_hooked(&compiled, &options, 0));
     let (stdout, stderr) = lines(&output);
     assert_eq!(
