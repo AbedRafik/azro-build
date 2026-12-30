@@ -290,7 +290,7 @@ fn the_len_of_a_list_a_callee_returned_into_a_mem_explicit_function_is_refused_w
     refused_managed(
         "fn build() -> list:\n    return [1]\n\nfn f() mem explicit -> int:\n    xs = build()\n    \
          return len(xs)\n",
-        "a call of `build` returning a list",
+        "a call of `build` returning a boxed value",
         5,
         10,
     );
