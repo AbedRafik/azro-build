@@ -206,7 +206,7 @@ fn a_function_of_the_file_that_carries_an_imported_name_is_the_callee() {
 fn an_import_of_a_module_the_native_path_does_not_know_is_refused_by_name() {
     for (source, module) in [
         ("import json\n", "json"),
-        ("import list\n? list.sum([1])\n", "list"),
+        ("import dict\n? dict.sum([1])\n", "list"),
         ("import a.b\n", "a.b"),
         ("from json import pi\n", "json"),
     ] {
