@@ -274,6 +274,10 @@ case!(
 case!(logic_and_or_not_compiles_from_source, "logic_and_or_not");
 case!(logic_values_compiles_from_source, "logic_values");
 case!(
+    syntax_membership_and_identity_compiles_from_source,
+    "syntax_membership_and_identity"
+);
+case!(
     mem_explicit_probe_compiles_from_source,
     "mem_explicit_probe"
 );
@@ -311,6 +315,7 @@ case!(
     "syntax_string_escapes"
 );
 case!(lists_compiles_from_source, "lists");
+case!(lists_equality_compiles_from_source, "lists_equality");
 case!(list_append_compiles_from_source, "list_append");
 case!(
     list_index_out_of_range_compiles_from_source,

@@ -3760,13 +3760,32 @@ impl<'a> Builder<'a> {
             // AZ-0099, slice 4d: two boxed operands (two values read from a
             // dict, `d["a"] + d["b"]`) unbox to `int` for an arithmetic
             // operator; the lowering checks each kind through R16, so a value
-            // of another kind fails with the recorded type error. A comparison
-            // of two boxed values keeps its refusal: the equality of two
-            // collections waits for the slice 4e.
+            // of another kind fails with the recorded type error. The
+            // equality and the inequality of two boxed values are the
+            // comparison of two boxes below (slice 4e).
             let arithmetic = matches!(
                 op,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
             );
+            // AZ-0099, slice 4e: `==` and `!=` on two boxes are `dyn.binop`
+            // with the code `AZOP_EQ` or `AZOP_NE`, which the backend lowers
+            // through R35: the equality of two lists is element-wise, of two
+            // dicts entry by entry, of two values that carry no handle their
+            // values as the compiled `==` compares them (`1` is `1.0`). A box
+            // beside a scalar keeps the unboxing below.
+            if matches!(op, BinOp::Eq | BinOp::Ne) && self.is_box(&lhs) && self.is_box(&rhs) {
+                let code = if op == BinOp::Eq {
+                    OperatorCode::Eq
+                } else {
+                    OperatorCode::Ne
+                };
+                return Ok(self.compute_typed(
+                    "t",
+                    Op::DynBinop { op: code, lhs, rhs },
+                    Type::Bool,
+                    span,
+                ));
+            }
             if arithmetic && self.is_box(&lhs) && self.is_box(&rhs) {
                 lhs = self.compute_typed(
                     "t",
@@ -3890,6 +3909,38 @@ impl<'a> Builder<'a> {
             return Err(Outside::new(&managed_refusal(form, "list"), span));
         }
         Ok(())
+    }
+
+    /// `a is b` and `a is not b`: `dyn.binop` with the code `AZOP_IS` or
+    /// `AZOP_ISNOT` on the two boxes (AZ-0099, slice 4e), which the backend
+    /// lowers through R34, the identity of two boxes: two handles name the
+    /// same object when their slots hold the same reference at the call, and
+    /// two values that carry no handle are the same when their words are.
+    /// Each operand is a box: a scalar is boxed and the null value is its
+    /// box. Inside a `mem explicit` function the form is refused by name, as
+    /// a list construct is: the lowering calls a service of the runtime.
+    fn identity(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_refusal("`is` on two boxes", "value of the managed heap"),
+                span,
+            ));
+        }
+        let lhs = self.element_box(left, script)?;
+        let rhs = self.element_box(right, script)?;
+        let code = if op == BinOp::Is {
+            OperatorCode::Is
+        } else {
+            OperatorCode::IsNot
+        };
+        Ok(self.compute_typed("t", Op::DynBinop { op: code, lhs, rhs }, Type::Bool, span))
     }
 
     /// The box of an element of a list: the null value is its box, a box is
@@ -4167,6 +4218,12 @@ impl<'a> Builder<'a> {
 
     /// `k in d`: `dict.has`. `k not in d` is its negation, `beq` of the
     /// answer and `false`, as `not` is.
+    ///
+    /// `x in xs` on a list the translation knows and `part in text` on a
+    /// string it knows (AZ-0099, slice 4e): `dyn.binop` with the code
+    /// `AZOP_IN` or `AZOP_NOTIN` on the two boxes, which the backend lowers
+    /// through R33 (a list) or R36 (a string); a `not in` is negated there.
+    /// Anything else keeps the refusal of the operator.
     fn membership(
         &mut self,
         op: BinOp,
@@ -4175,15 +4232,52 @@ impl<'a> Builder<'a> {
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
-        let dict = self.expr(right, script)?;
-        if !self.is_dict(&dict) {
-            // Not a dict the translation knows: the refusal of the operator.
-            let lhs = self.expr(left, script)?;
-            return self.binary(op, lhs, dict, span);
+        let rhs = self.expr(right, script)?;
+        if !self.is_dict(&rhs) {
+            // Not a dict the translation knows: a list or a string, or the
+            // refusal of the operator.
+            let collection = if self.is_list(&rhs) {
+                self.list_domain("`in` on a list", span)?;
+                Some(rhs.clone())
+            } else if self.is_string(&rhs) {
+                if self.explicit {
+                    return Err(Outside::new(
+                        &managed_refusal("`in` on a string", "string of the managed heap"),
+                        span,
+                    ));
+                }
+                Some(if self.type_of(&rhs) == Type::Str {
+                    self.boxed_as(&rhs, Type::Dynamic, span)
+                } else {
+                    rhs.clone()
+                })
+            } else {
+                None
+            };
+            let Some(collection) = collection else {
+                let lhs = self.expr(left, script)?;
+                return self.binary(op, lhs, rhs, span);
+            };
+            let element = self.element_box(left, script)?;
+            let code = if op == BinOp::In {
+                OperatorCode::In
+            } else {
+                OperatorCode::NotIn
+            };
+            return Ok(self.compute_typed(
+                "t",
+                Op::DynBinop {
+                    op: code,
+                    lhs: element,
+                    rhs: collection,
+                },
+                Type::Bool,
+                span,
+            ));
         }
         self.dict_domain("`in` on a dict", span)?;
         let key = self.element_box(left, script)?;
-        let has = self.compute_typed("t", Op::DictHas { dict, key }, Type::Bool, span);
+        let has = self.compute_typed("t", Op::DictHas { dict: rhs, key }, Type::Bool, span);
         if op == BinOp::In {
             return Ok(has);
         }
@@ -4632,6 +4726,14 @@ impl<'a> Builder<'a> {
                 op: op @ (BinOp::In | BinOp::NotIn),
                 right,
             } if self.executable() => self.membership(*op, left, right, span, script),
+            // `a is b` and `a is not b` (AZ-0099, slice 4e): `dyn.binop` with
+            // the code `AZOP_IS` or `AZOP_ISNOT` on the two boxes, which the
+            // backend lowers through R34.
+            ExprKind::BinOp {
+                left,
+                op: op @ (BinOp::Is | BinOp::IsNot),
+                right,
+            } if self.executable() => self.identity(*op, left, right, span, script),
             ExprKind::BinOp { left, op, right } => {
                 let lhs = self.expr(left, script)?;
                 let rhs = self.expr(right, script)?;
