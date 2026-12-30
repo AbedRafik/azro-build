@@ -394,18 +394,30 @@ fn program(hold: &str, argument: &str) -> String {
 
 /// Whether the block that raises `code` of `text` enters the block of error
 /// handling: the instruction that follows the call of R7 is the branch to
-/// `b_err`, whose label comes next.
+/// `b_err`, and the label of `b_err` names the block that raises among its
+/// predecessors (LLVM prints the blocks in the order of their creation, so
+/// the block of error handling comes first in the text).
 fn raise_enters_the_error_block(text: &str, code: azro_ir::ErrorCode) -> bool {
     let call_code = format!("i32 {})", azro_codegen::abi::error_code(code));
+    let error_block = text
+        .lines()
+        .find(|line| line.starts_with("b_err:"))
+        .unwrap_or("");
     text.match_indices(R7_CALL).any(|(at, _)| {
         let line_end = at + text[at..].find('\n').unwrap_or(text.len() - at);
         if !text[..line_end].ends_with(&call_code) {
             return false;
         }
-        let after = text[line_end..].trim_start();
-        after
-            .strip_prefix("br label %b_err")
-            .is_some_and(|rest| rest.trim_start().starts_with("b_err:"))
+        let raising = text[..line_end].rfind("\n\n").map_or(0, |start| start + 2);
+        let label = text[raising..]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or_default();
+        let enters = text[line_end..].trim_start().starts_with("br label %b_err");
+        enters && error_block.contains(&format!("%{label}"))
     })
 }
 
@@ -743,7 +755,7 @@ fn an_owner_held_across_a_failing_division_is_released_once() {
             "{division}: {plan:?}"
         );
         // The block that raises is the error edge of the division: it enters
-        // the block of error handling, whose label follows it.
+        // the block of error handling, which names it among its predecessors.
         let code = if *error == MODULO_BY_ZERO {
             azro_ir::ErrorCode::ModByZero
         } else {
