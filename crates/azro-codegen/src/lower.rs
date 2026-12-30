@@ -758,13 +758,47 @@ pub fn lower_module<'ctx>(
     lower_module_with_releases(context, ir, &BTreeMap::new())
 }
 
+/// The reason a managed instruction is refused inside a function published
+/// as `mem explicit`.
+const MANAGED_IN_EXPLICIT: &str = "a managed instruction inside a function published as `mem explicit`: \
+                                   the function creates no managed object, and its call path does no \
+                                   work of the collector";
+
+/// The first managed instruction of `function`, if any: `dyn.binop` (the
+/// concatenation R18) and the list forms (R23 to R27), whose lowering puts a
+/// service of the managed heap on the call path. The label of its block, its
+/// index in the block and its text.
+fn managed_instruction(function: &Function) -> Option<(&str, usize, String)> {
+    function.blocks.iter().find_map(|block| {
+        block
+            .instrs
+            .iter()
+            .enumerate()
+            .find_map(|(index, instruction)| {
+                matches!(
+                    instruction.op,
+                    Op::DynBinop { .. }
+                        | Op::ListNew { .. }
+                        | Op::ListLen { .. }
+                        | Op::ListGet { .. }
+                        | Op::ListSet { .. }
+                        | Op::ListAppend { .. }
+                )
+                .then(|| (block.label.as_str(), index, instruction_text(instruction)))
+            })
+    })
+}
+
 /// Lowers one verified Typed IR module to an LLVM module of `context`, with
 /// the publication of each `mem explicit` function of the module: its
 /// ownership analysis and the correspondence with the IR
 /// (`azro_verify_pipeline::translate_module_with_ownership`). A function
 /// that holds a `mem.*` instruction and has no publication is refused: the
 /// plan of its releases cannot be built, and nothing is lowered through a
-/// fallback.
+/// fallback. A published function that holds a managed instruction
+/// (`dyn.binop`, a list form) is refused too, before its plan is built: the
+/// translation refuses each of them by name, and the lowering does not
+/// depend on that check alone.
 pub fn lower_module_with_releases<'ctx>(
     context: &'ctx Context,
     ir: &IrModule,
@@ -835,6 +869,22 @@ pub fn lower_module_with_releases<'ctx>(
     // publication is refused here (AZ-0145, section 3.6, rule 11).
     let mut plans: BTreeMap<&str, ReleasePlan> = BTreeMap::new();
     for function in &ir.functions {
+        let position = format!("@{}", function.name.as_str());
+        // A function the tables publish as `mem explicit` holds no managed
+        // instruction (AZ-0145; the decision (226) of the Director: the call
+        // path of an explicit program does no work of the collector). The
+        // translation refuses each by name (E-MEM-MANAGED); the lowering
+        // refuses it too, whatever its plan, so that an emitter admitted
+        // without that check of the domain cannot open the path silently.
+        if let Some((block, index, text)) = managed_instruction(function)
+            && explicit.contains_key(function.name.as_str())
+        {
+            return Err(unsupported(
+                format!("{position}/{block}/{index}"),
+                format!("{text} in {}", function.name.as_str()),
+                MANAGED_IN_EXPLICIT,
+            ));
+        }
         let holds = function
             .blocks
             .iter()
@@ -848,7 +898,6 @@ pub fn lower_module_with_releases<'ctx>(
                         | Op::MemBlockRelease { .. }
                 )
             });
-        let position = format!("@{}", function.name.as_str());
         match (explicit.get(function.name.as_str()), holds) {
             (Some(published), _) => {
                 let plan =

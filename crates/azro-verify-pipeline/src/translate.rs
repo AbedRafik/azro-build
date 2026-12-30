@@ -3400,11 +3400,19 @@ impl<'a> Builder<'a> {
 
     /// A list construct inside a `mem explicit` function is refused: the
     /// domain holds owners and references alone in this slice, and the
-    /// ownership analysis reads no list.
+    /// ownership analysis reads no list. The refusal carries E-MEM-MANAGED,
+    /// as that of the concatenation: a list is a managed object, and the
+    /// call path of an explicit function does no work of the collector
+    /// (AZ-0145, the decision (226) of the Director).
     fn list_domain(&self, span: Span) -> Result<(), Outside> {
         if self.explicit {
             return Err(Outside::new(
-                "a list inside a `mem explicit` function, which holds owners and references of the explicit memory domain alone",
+                &format!(
+                    "a list inside a `mem explicit` function, which holds owners and references of \
+                     the explicit memory domain alone: a list is a managed object on the managed \
+                     heap, and a `mem explicit` function creates no managed object, so that its \
+                     call path does no work of the collector ({MEM_MANAGED})"
+                ),
                 span,
             ));
         }
