@@ -1,0 +1,3 @@
+# Freezes that a str key on a value that is no dict stops the program with a type error by name.
+d = {"a": [1, 2]}
+? d["a"]["b"]

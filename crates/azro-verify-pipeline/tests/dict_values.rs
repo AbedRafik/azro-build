@@ -75,6 +75,8 @@ fn the_corpus_cases_translate_to_their_dict_forms() {
         "dict_argument",
         "dict_return",
         "dict_return_owned",
+        "dict_unhashable_key",
+        "dict_key_type_error",
     ] {
         let path = format!("../azro-cli/tests/compat/L1/{name}.az");
         let source = std::fs::read_to_string(&path).expect("the corpus case");

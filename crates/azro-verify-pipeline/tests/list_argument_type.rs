@@ -31,7 +31,7 @@ fn a_scalar_passed_to_a_parameter_annotated_list_is_refused_with_a_type_error() 
     assert_eq!(report.id, "V2", "{report}");
     assert!(
         report.message.contains("argument 1 of @push")
-            && report.message.contains("expected list, got int"),
+            && report.message.contains("expected list or dict, got int"),
         "{report}"
     );
 }
@@ -56,6 +56,26 @@ fn a_scalar_returned_by_a_function_whose_result_is_list_is_refused_by_the_transl
     assert_eq!(diagnostic.function, "f", "{diagnostic:?}");
     assert!(
         diagnostic.message.contains("expected list, got int"),
+        "{diagnostic:?}"
+    );
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (2, 12),
+        "{diagnostic:?}"
+    );
+}
+
+/// The same refusal under `-> dict` (P3 of VERIFY-52): the rule on the
+/// scalar `ret` covers the two annotations of a collection.
+#[test]
+fn a_scalar_returned_by_a_function_whose_result_is_dict_is_refused_by_the_translation() {
+    let source = "fn f() -> dict:\n    return 0\n";
+    let diagnostics = translated(source).expect_err("the native entry refuses the file");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.function, "f", "{diagnostic:?}");
+    assert!(
+        diagnostic.message.contains("expected dict, got int"),
         "{diagnostic:?}"
     );
     assert_eq!(

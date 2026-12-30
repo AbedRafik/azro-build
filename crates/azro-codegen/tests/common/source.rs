@@ -85,6 +85,8 @@ pub const ACCEPTED_L1: &[&str] = &[
     "dict_argument",
     "dict_return",
     "dict_return_owned",
+    "dict_unhashable_key",
+    "dict_key_type_error",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

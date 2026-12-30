@@ -498,7 +498,7 @@ fn a_scalar_passed_to_a_box_parameter_is_refused_by_v2() {
     assert_eq!(error.position, "@module/entry/2", "{error}");
     assert!(
         error.message.contains("argument 1 of @push")
-            && error.message.contains("expected list, got int"),
+            && error.message.contains("expected list or dict, got int"),
         "{error}"
     );
     verify_module(&call_module("push", Type::Dynamic, boxed("arg", "k")))

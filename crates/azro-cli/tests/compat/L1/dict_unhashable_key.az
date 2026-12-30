@@ -1,0 +1,3 @@
+# Freezes that a key of a kind the language refuses stops the program with a type error.
+d = {}
+d[[1, 2]] = 3

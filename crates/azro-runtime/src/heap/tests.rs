@@ -2793,10 +2793,19 @@ mod scenarios {
             assert_eq!((out.meta, out.payload), (7, 9));
             assert_eq!(ctx.roots().live_slots(), before, "nothing stays rooted");
         }
-        // R29 to R32 on a box that is no dict: the error 7, nothing read.
+        // R29 to R32 on a box of another kind of a value: the type error by
+        // name (F2 of the review VERIFY-53; before, the error 7), nothing
+        // read. The all-zero box stays the error 7.
         let key = static_box_of(b"a");
-        assert_eq!(dict_len(&mut ctx, &int_box(1)), (err::INTERNAL, 5));
-        assert_eq!(dict_get(&mut ctx, &int_box(1), &key), (err::INTERNAL, out));
+        assert_eq!(dict_len(&mut ctx, &int_box(1)), (err::TYPE, 5));
+        assert_eq!(ctx.text, "type error: expected dict, got int");
+        assert_eq!(dict_get(&mut ctx, &int_box(1), &key), (err::TYPE, out));
+        assert_eq!(
+            dict_set(&mut ctx, &int_box(1), &key, &int_box(1)),
+            err::TYPE
+        );
+        assert_eq!(dict_has(&mut ctx, &key, &key), (err::TYPE, 5));
+        assert_eq!(ctx.text, "type error: expected dict, got str");
         assert_eq!(dict_has(&mut ctx, &zero_box(), &key), (err::INTERNAL, 5));
         assert_eq!(
             dict_set(&mut ctx, &dict_box(8), &key, &int_box(1)),
@@ -3035,6 +3044,16 @@ mod scenarios {
     /// then one key too many, with the dict unchanged and usable.
     fn the_dict_service_raises_the_error_13_at_the_limit() {
         let mut ctx = bound(512 * 1024 * 1024);
+        // F6 of the review VERIFY-53: the largest capacity of a dict is the
+        // smallest power of two that holds the limit; a creation above it is
+        // the error 13, as a count above the limit is.
+        assert_eq!(heap::MAX_DICT_CAPACITY, 1 << 20);
+        assert!(heap::new_dict(&mut ctx, heap::MAX_DICT_CAPACITY).is_ok());
+        let too_large = heap::new_dict(&mut ctx, heap::MAX_DICT_CAPACITY + 1);
+        let Err(error) = too_large else {
+            panic!("a capacity over the largest one is refused")
+        };
+        assert_eq!(error.code(), err::SIZE_LIMIT);
         let (status, dict) = dict_new(&mut ctx, &[], &[]);
         assert_eq!(status, err::OK);
         for key in 0..heap::COLLECTION_LIMIT as i64 {

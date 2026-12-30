@@ -916,15 +916,17 @@ fn call_types(
                     n + 1
                 ));
             }
-            // A parameter of type `dynamic` is annotated `list` by the
-            // source (AZ-0099, slice 4c): a scalar passed there is a type
+            // A parameter of type `dynamic` is annotated `list` or `dict`
+            // by the source (AZ-0099, slices 4c and 4d); the Typed IR keeps
+            // no trace of which, so the text names both (VERIFY-52, P10). A
+            // scalar passed there is a type
             // error. An owner or a reference is left to V12, which names the
             // boundary it does not cross. The lowering still boxes a scalar
             // handed to it alone (RTMEM-29), as its safety net.
             if param.ty == Type::Dynamic && !is_box(actual) && !actual.is_explicit() {
                 return Err(format!(
-                    "call passes {actual} for argument {} of {}, whose parameter is a box: expected list, \
-                     got {actual}",
+                    "call passes {actual} for argument {} of {}, whose parameter is a box of a collection (`list` or `dict` in the \
+                     source): expected list or dict, got {actual}",
                     n + 1,
                     target.name
                 ));

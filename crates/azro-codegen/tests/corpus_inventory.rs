@@ -216,6 +216,14 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0099, slice 4d): a dict returned by a function transfers its release to the caller (D-C10); the driver waits for a hand-built fixture",
     ),
     (
+        "dict_unhashable_key",
+        "accepted from source by the native entry (AZ-0099, the conditions of VERIFY-53): a key of a refused kind raises the error 8 of R31 with the recorded text; the driver waits for a hand-built fixture",
+    ),
+    (
+        "dict_key_type_error",
+        "accepted from source by the native entry (AZ-0099, the conditions of VERIFY-53): a `str` key on a box that is no dict raises the type error of R30 by name; the driver waits for a hand-built fixture",
+    ),
+    (
         "dict_return_owned",
         "accepted from source by the native entry (AZ-0099, slice 4d): a dict the caller owns and gets back keeps the release of the caller; the driver waits for a hand-built fixture",
     ),

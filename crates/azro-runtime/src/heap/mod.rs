@@ -163,8 +163,19 @@ pub const FIRST_LIST_CAPACITY: usize = 4;
 /// plan of the collections): a power of two, so the start of a probe is the
 /// low bits of the hash, and large enough that a short dict never grows. A
 /// dict grows when its live entries reach seven eighths of its capacity, by
-/// doubling. R28 asks for `max(2 × count rounded up to a power of two, 8)`.
+/// doubling, at most to [`MAX_DICT_CAPACITY`]. R28 asks for
+/// `max(2 × count rounded up to a power of two, 8)`, within that bound.
 pub const FIRST_DICT_CAPACITY: usize = 8;
+
+/// The largest capacity of the storage of a dict: the smallest power of two
+/// that holds [`COLLECTION_LIMIT`] entries (2^20), since the start of a
+/// probe is the low bits of the hash of a key, which needs a power of two
+/// (D-C4). The guardrail of a list in the shape a dict takes (F6 of the
+/// review VERIFY-53): a creation and a growth ask for nothing above it, so
+/// a dict never holds the 2^21 entries of a storage of about 119.5 MB. The
+/// limit of the count leaves more than 48,000 slots free at that capacity,
+/// so a probe always meets a free slot.
+pub const MAX_DICT_CAPACITY: usize = COLLECTION_LIMIT.next_power_of_two();
 
 /// The bits of a handle that name no slot: the payload of an absent box of
 /// kind `AZVK_STR`. The release of this handle does nothing.

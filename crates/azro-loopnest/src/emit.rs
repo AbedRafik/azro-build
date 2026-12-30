@@ -512,8 +512,9 @@ impl Builder {
 }
 
 /// Whether the row of an operation defines a value: every row but the store
-/// of a box, `print`, the release of a block of the explicit domain and the
-/// two list forms that change a list in place (R1 of the verifier).
+/// of a box, `print`, the release of a block of the explicit domain, the
+/// two list forms that change a list in place and `dict.set`, which changes
+/// a dict in place (R1 of the verifier).
 fn has_result(op: &Op) -> bool {
     !matches!(
         op,
@@ -522,6 +523,7 @@ fn has_result(op: &Op) -> bool {
             | Op::MemBlockRelease { .. }
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
+            | Op::DictSet { .. }
     )
 }
 
@@ -940,6 +942,11 @@ mod tests {
             },
             Op::ListAppend {
                 list: v("l"),
+                value: v("x"),
+            },
+            Op::DictSet {
+                dict: v("d"),
+                key: v("k"),
                 value: v("x"),
             },
         ] {

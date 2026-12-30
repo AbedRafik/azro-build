@@ -645,6 +645,11 @@ fn raises(op: &azro_ir::Op) -> bool {
             | Op::ListGet { .. }
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
+            | Op::DictNew { .. }
+            | Op::DictLen { .. }
+            | Op::DictGet { .. }
+            | Op::DictSet { .. }
+            | Op::DictHas { .. }
     )
 }
 
@@ -704,5 +709,38 @@ mod tests {
     fn the_element_is_eight_bytes_and_the_alignment_eight() {
         assert_eq!(ELEMENT_SIZE, 8);
         assert_eq!(BLOCK_ALIGN, 8);
+    }
+
+    /// The five dict forms raise (R28 to R32 refuse a box, a key or a
+    /// capacity, and R30 raises the error 18): the plan agrees with the
+    /// lowering on their edge to the `err` block, `dict.set` included, which
+    /// defines no value.
+    #[test]
+    fn the_dict_forms_raise() {
+        use azro_ir::Op;
+        let v = |name: &str| azro_ir::ValueId::from(name);
+        for op in [
+            Op::DictNew {
+                keys: vec![v("k")],
+                values: vec![v("x")],
+            },
+            Op::DictLen { dict: v("d") },
+            Op::DictGet {
+                dict: v("d"),
+                key: v("k"),
+            },
+            Op::DictSet {
+                dict: v("d"),
+                key: v("k"),
+                value: v("x"),
+            },
+            Op::DictHas {
+                dict: v("d"),
+                key: v("k"),
+            },
+        ] {
+            assert!(raises(&op), "{op:?} raises");
+        }
+        assert!(!raises(&Op::ConstInt(1)));
     }
 }
