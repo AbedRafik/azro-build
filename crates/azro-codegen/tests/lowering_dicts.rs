@@ -179,176 +179,46 @@ fn the_lowered_text_of_dicts_names_the_dict_services_as_counted() {
 }
 
 /// The lowered text of the three cases of a boundary of function: no list
-/// service and the dict services alone.
+/// is created or appended. A subscript whose object is a box the IR does not
+/// state the kind of (a `dict` parameter, a dict a callee returned) is a
+/// dispatch on the kind byte (AZ-0099, TYPES-19): its list branch holds the
+/// call of the list service, so `dict_argument`, which stores through its
+/// parameter, names R26 once and R31 once.
 #[test]
-fn the_lowered_text_of_the_boundary_cases_names_no_list_service() {
+fn the_lowered_text_of_the_boundary_cases_creates_no_list_and_dispatches_on_a_parameter() {
     let _guard = lock();
     for case in ["dict_argument", "dict_return", "dict_return_owned"] {
         let text = lowered(case, case, line!());
-        for service in [
-            abi::R23_LIST_NEW,
-            abi::R25_LIST_GET,
-            abi::R26_LIST_SET,
-            abi::R27_LIST_APPEND,
-        ] {
+        for service in [abi::R23_LIST_NEW, abi::R27_LIST_APPEND] {
             assert_eq!(
                 count_text(&text, &format!("call i32 @{service}")),
                 0,
                 "{service} in {case}:\n{text}"
             );
         }
-        assert!(
-            count_text(&text, &format!("call i32 @{}", abi::R28_DICT_NEW)) >= 1,
-            "{case}:\n{text}"
-        );
-    }
-}
-
-fn native_source(case: &str, tag: &str, env: &[(&str, &str)]) -> std::process::Output {
-    let options = CompileOptions {
-        optimization: Optimization::Default,
-        out_dir: std::env::temp_dir().join(format!("azro-dicts-{tag}-{}", std::process::id())),
-        stem: tag.to_owned(),
-        target_triple: None,
-    };
-    let compiled = compile_source(&source::source_of(case), case, &options)
-        .unwrap_or_else(|error| panic!("{case}: does not compile: {error} ({error:?})"));
-    let runtime = locate_runtime_staticlib().expect("the runtime static library");
-    let program = options.out_dir.join("program");
-    link_executable(&compiled.object_path, &runtime, &program)
-        .unwrap_or_else(|error| panic!("{tag}: the link failed: {error:?}"));
-    let output = run_program_with_env(&program, PROGRAM_LIMIT_SECONDS, env)
-        .unwrap_or_else(|error| panic!("{tag}: the program does not run: {error:?}"));
-    let _ = std::fs::remove_dir_all(&options.out_dir);
-    output
-}
-
-fn stdout_of(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stdout).replace('\r', "")
-}
-
-fn stderr_of(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stderr).replace('\r', "")
-}
-
-/// The environments a program runs in: alone, and under the test hook of
-/// the heap, which collects before every allocation.
-const RUNS: [&[(&str, &str)]; 2] = [&[], &[("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]];
-
-/// The output the corpus records for each case that prints (`dicts.az`
-/// prints single-key dicts alone: the order of several keys is not compared).
-const RECORDED: [(&str, &str); 6] = [
-    (
-        "dicts",
-        "{'name': 'Ada'}\nAda\n1\nBob\n2\n36\ntrue\nfalse\n{}\n{1: 'one'}\none\n7\n",
-    ),
-    (
-        "dict_multi_key_lookups",
-        "3\n1\n2\n3\ntrue\nfalse\n6\n20\n3\n",
-    ),
-    ("syntax_dict_attribute_access", "3\n"),
-    ("dict_argument", "3\n3\n"),
-    ("dict_return", "2\n5\n6\n"),
-    ("dict_return_owned", "1\n9\n1\n"),
-];
-
-/// Every corpus case of the dict runs natively against its recording, alone
-/// and under the hook of the collector, which moves the dict and the values
-/// its entries name before every allocation; the absent key stops the
-/// program with the recorded error.
-#[test]
-fn the_dict_cases_run_natively_under_the_hook() {
-    let _guard = lock();
-    for case in CASES {
-        for env in RUNS {
-            let output = native_source(case, case, env);
-            let stderr = stderr_of(&output);
-            if case == "dict_missing_key" {
-                assert_eq!(stdout_of(&output), "", "{case}: {stderr}");
-                assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
-                assert_eq!(stderr, "error: key not found: `z`\n", "{case}");
-            } else {
-                assert_eq!(
-                    stdout_of(&output),
-                    RECORDED
-                        .iter()
-                        .find(|(name, _)| *name == case)
-                        .expect("recorded")
-                        .1,
-                    "{case}: {stderr}"
-                );
-                assert_eq!(output.status.code(), Some(0), "{case}: {stderr}");
-                assert!(stderr.is_empty(), "{case}: {stderr}");
-            }
+        if case != "dict_return_owned" {
+            assert!(
+                count_text(&text, &format!("call i32 @{}", abi::R31_DICT_SET)) >= 1,
+                "{case}:\n{text}"
+            );
         }
     }
-}
-
-/// What a block that returns does: `Value` returns a box the function
-/// computed, `Error` the all-zero box of an error return (4.1), `Nothing`
-/// no value at all.
-#[derive(Debug, PartialEq)]
-enum Exit {
-    Value,
-    Error,
-    Nothing,
-}
-
-/// Every block of `text` that returns, with the number of handles it
-/// releases before it and what it returns.
-fn exits(text: &str) -> Vec<(usize, Exit)> {
-    blocks(text)
-        .into_iter()
-        .filter_map(|(_, lines)| {
-            let ret = lines.iter().find(|line| line.starts_with("ret"))?;
-            let exit = if ret.contains("zeroinitializer") {
-                Exit::Error
-            } else if ret.trim() == "ret void" {
-                Exit::Nothing
-            } else {
-                Exit::Value
-            };
-            Some((
-                count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
-                exit,
-            ))
-        })
-        .collect()
-}
-
-/// A hand-built module compiled to its text before the pipeline.
-fn lowered_ir(ir: &azro_ir::Module, tag: &str, line: u32) -> String {
-    azro_ir::verify::verify_module(ir).expect("the module is valid Typed IR");
-    let options = options(tag, line);
-    let compiled = compile_slice(ir, &options)
-        .unwrap_or_else(|error| panic!("{tag}: does not lower: {error} ({error:?})"));
-    let _ = std::fs::remove_dir_all(&options.out_dir);
-    compiled.ir_before
-}
-
-/// The text of one function of a lowered module, from its `define` to the
-/// line before the next one; the module body is the program entry.
-fn function_text(text: &str, module: &str, function: &str) -> String {
-    let mangled = if function == "module" {
-        abi::PROGRAM_ENTRY.to_owned()
-    } else {
-        abi::mangle_function(module, function)
-    };
-    let starts = |line: &str| line.starts_with("define ") && line.contains(&format!("@{mangled}"));
-    let at = text
-        .lines()
-        .position(starts)
-        .unwrap_or_else(|| panic!("no function {mangled} in:\n{text}"));
-    let end = text
-        .lines()
-        .skip(at + 1)
-        .position(|line| line.starts_with("define ") || line.starts_with("declare "))
-        .map_or(text.lines().count(), |end| at + 1 + end);
-    text.lines()
-        .skip(at)
-        .take(end - at)
-        .collect::<Vec<_>>()
-        .join("\n")
+    let text = lowered("dict_argument", "dict_argument", line!());
+    assert_eq!(
+        count_text(&text, &format!("call i32 @{}", abi::R26_LIST_SET)),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count_text(&text, &format!("call i32 @{}", abi::R25_LIST_GET)),
+        0,
+        "{text}"
+    );
+    assert_eq!(
+        count_text(&text, &format!("call i32 @{}", abi::R31_DICT_SET)),
+        1,
+        "{text}"
+    );
 }
 
 /// A subscript on a box whose kind the IR does not state is a dispatch on

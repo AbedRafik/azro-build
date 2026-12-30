@@ -2621,7 +2621,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// The index of a read or a store of a list, as an `i64`: an `int` as it
-    /// is; a box is checked through R16 first, which accepts `AZVK_INT`
+    /// is; a box branches on its kind byte: a `bool` is read as 0 or 1, any
+    /// other kind is checked through R16 first, which accepts `AZVK_INT`
     /// alone and records the code 8 with its text otherwise (the recorded
     /// `expected int, got float` of the corpus), then its payload is read as
     /// the index (3.3).
@@ -2641,10 +2642,42 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         }
         let boxed = self.boxed_operand(index, position)?;
         let slot = self.box_slot(boxed, "list.index.", position)?;
-        // An `int` or a `bool` is an index, as `as_int` of the retired
-        // interpreter reads it (AZ-0099, TYPES-19).
-        let kinds = u64::from(abi::KINDS_INT) | (1 << abi::kind_code(Kind::Bool));
-        let kinds = self.abi.i32.const_int(kinds, false);
+        // An `int` is an index; a `bool` is one too, read as 1 or 0 as
+        // `as_int` of the retired interpreter reads it (AZ-0099, TYPES-19).
+        // The `bool` skips R16, which names the kinds it accepts: with
+        // `AZVK_INT` alone the refusal keeps the recorded text
+        // `expected int, got float`.
+        let out = self.entry_alloca(self.abi.i64, "list.index.")?;
+        let bool_block = self.block("list.index.bool");
+        let int_block = self.block("list.index.int");
+        let join = self.block("list.index.join");
+        self.builder
+            .build_conditional_branch(
+                self.kind_is(boxed, Kind::Bool, position)?,
+                bool_block,
+                int_block,
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(bool_block);
+        let payload = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let truth = self
+            .builder
+            .build_int_compare(IntPredicate::NE, payload, self.abi.i64.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        let one_or_zero = self
+            .builder
+            .build_int_z_extend(truth, self.abi.i64, "")
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder
+            .build_store(out, one_or_zero)
+            .map_err(|error| self.llvm(position, error))?;
+        self.jump(join, position)?;
+        self.builder.position_at_end(int_block);
+        let kinds = self.abi.i32.const_int(u64::from(abi::KINDS_INT), false);
         let call = self
             .builder
             .build_call(
@@ -2660,19 +2693,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_extract_value(boxed, 1, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        // A `bool` is read as 1 or 0, as the interpreter reads it.
-        let is_bool = self.kind_is(boxed, Kind::Bool, position)?;
-        let truth = self
-            .builder
-            .build_int_compare(IntPredicate::NE, payload, self.abi.i64.const_zero(), "")
+        self.builder
+            .build_store(out, payload)
             .map_err(|error| self.llvm(position, error))?;
-        let one_or_zero = self
-            .builder
-            .build_int_z_extend(truth, self.abi.i64, "")
-            .map_err(|error| self.llvm(position, error))?;
+        self.jump(join, position)?;
+        self.builder.position_at_end(join);
         Ok(self
             .builder
-            .build_select(is_bool, one_or_zero, payload, "")
+            .build_load(self.abi.i64, out, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value())
     }
