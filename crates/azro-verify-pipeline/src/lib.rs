@@ -22,7 +22,7 @@ pub mod lines;
 pub mod translate;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use azro_analysis::paths::AtReturn;
@@ -912,6 +912,29 @@ fn translate_plain(
         }
         Err(Refusal::Ownership(_)) => unreachable!("the module body is never under the modifier"),
     }
+    // The call path of an explicit function does no work of the collector
+    // (AZ-0145; the decision (308) of the Director): a call, inside a `mem
+    // explicit` function, of a function that puts a managed object on the
+    // path of its caller is refused here, at the line of the call. The forms
+    // of the function's own frame are refused by name during its translation;
+    // the lowering refuses the call again on its side.
+    let managed = managed_call_path(&functions);
+    for (function, callee, loc) in managed_callee_calls(&functions, &explicit, &managed) {
+        let offset = lines.offset(loc.line as usize, loc.column as usize);
+        diagnostics.push(TranslationDiagnostic {
+            span: Span::new(offset, offset),
+            line: loc.line,
+            column: loc.column,
+            message: format!(
+                "a call of `{callee}` inside a `mem explicit` function: `{callee}` creates or reads a \
+                 managed object, directly or through its own callees, so it puts a managed object on \
+                 the call path of `{function}`, and the call path of a `mem explicit` function does no \
+                 work of the collector ({})",
+                translate::MEM_MANAGED
+            ),
+            function,
+        });
+    }
     if !diagnostics.is_empty() {
         return Err(TranslateError::Outside(diagnostics));
     }
@@ -923,6 +946,105 @@ fn translate_plain(
         },
         explicit,
     })
+}
+
+/// Whether `instruction` puts a managed object on the call path of its
+/// function: `dyn.binop` (the concatenation), the list and dict forms, whose
+/// lowering puts a service of the managed heap on the call path, and a `call`
+/// whose result is a box. The predicate of the lowering (`is_managed_instruction`
+/// of `azro-codegen`), kept identical so that the two refusals agree.
+fn is_managed_instruction(instruction: &azro_ir::Instruction) -> bool {
+    matches!(
+        instruction.op,
+        azro_ir::Op::DynBinop { .. }
+            | azro_ir::Op::ListNew { .. }
+            | azro_ir::Op::ListLen { .. }
+            | azro_ir::Op::ListGet { .. }
+            | azro_ir::Op::ListSet { .. }
+            | azro_ir::Op::ListAppend { .. }
+            | azro_ir::Op::DictNew { .. }
+            | azro_ir::Op::DictLen { .. }
+            | azro_ir::Op::DictGet { .. }
+            | azro_ir::Op::DictSet { .. }
+            | azro_ir::Op::DictHas { .. }
+    ) || matches!(
+        (&instruction.op, instruction.ty.as_ref()),
+        (
+            azro_ir::Op::Call { .. },
+            Some(Type::Dynamic | Type::Union(_))
+        )
+    )
+}
+
+/// The functions of `functions` that put a managed object on the call path of
+/// their caller: a function that holds a managed instruction, and a function
+/// that calls one of them, through as many calls as it takes (AZ-0145; the
+/// decision (308) of the Director). The set grows from the functions that hold
+/// one to their callers, each added once: a cycle of calls terminates, and a
+/// clean function a holder calls stays out of it. The closure of the lowering
+/// (`managed_functions` of `azro-codegen`), on the same Typed IR.
+pub fn managed_call_path(functions: &[Function]) -> BTreeSet<String> {
+    let mut managed: BTreeSet<String> = functions
+        .iter()
+        .filter(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instrs.iter())
+                .any(is_managed_instruction)
+        })
+        .map(|function| function.name.as_str().to_owned())
+        .collect();
+    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for function in functions {
+        for instruction in function.blocks.iter().flat_map(|block| block.instrs.iter()) {
+            if let azro_ir::Op::Call { callee, .. } = &instruction.op {
+                callers
+                    .entry(callee.as_str())
+                    .or_default()
+                    .push(function.name.as_str());
+            }
+        }
+    }
+    let mut pending: Vec<String> = managed.iter().cloned().collect();
+    while let Some(callee) = pending.pop() {
+        for caller in callers.get(callee.as_str()).into_iter().flatten() {
+            if managed.insert((*caller).to_owned()) {
+                pending.push((*caller).to_owned());
+            }
+        }
+    }
+    managed
+}
+
+/// For each function of `functions` that `explicit` publishes, the first
+/// `call` whose callee stands in `managed` ([`managed_call_path`]): the
+/// function, the callee and the position of the call.
+fn managed_callee_calls(
+    functions: &[Function],
+    explicit: &BTreeMap<String, ExplicitFunction>,
+    managed: &BTreeSet<String>,
+) -> Vec<(String, String, azro_ir::SourceLoc)> {
+    functions
+        .iter()
+        .filter(|function| explicit.contains_key(function.name.as_str()))
+        .filter_map(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instrs.iter())
+                .find_map(|instruction| match &instruction.op {
+                    azro_ir::Op::Call { callee, .. } if managed.contains(callee.as_str()) => {
+                        Some((
+                            function.name.as_str().to_owned(),
+                            callee.as_str().to_owned(),
+                            instruction.loc,
+                        ))
+                    }
+                    _ => None,
+                })
+        })
+        .collect()
 }
 
 /// The name of an operator of the AST, as the surface syntax writes it.
