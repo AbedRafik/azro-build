@@ -5447,10 +5447,15 @@ impl<'a> Builder<'a> {
     /// A call through the function value `callee`, the local `name` of the
     /// function (AZ-0066, slice 1): `dyn.call` with the callee box and the
     /// argument boxes, whose result is `dynamic`, since the callee is not
-    /// known here; R13 checks the arguments and runs the function (T22). The
-    /// value of a call is never an owner or a reference (V12). Inside a `mem
-    /// explicit` function the call is refused by name: the callee is not
-    /// known and may put a managed object on the call path.
+    /// known here; R13 checks the arguments and runs the function (T22). An
+    /// argument that is a box already (a list, a dict, a built string, a
+    /// function value: [`Builder::is_box`]) crosses as it is, as
+    /// [`Builder::store_module_binding`] stores one: the verifier admits `box`
+    /// of a scalar alone (R5), so a box of a box was refused (F-4 of the
+    /// review of BACKEND-77). The value of a call is never an owner or a
+    /// reference (V12). Inside a `mem explicit` function the call is refused
+    /// by name: the callee is not known and may put a managed object on the
+    /// call path.
     fn call_of_value(
         &mut self,
         callee: &ValueId,
@@ -5482,7 +5487,12 @@ impl<'a> Builder<'a> {
                     arg.span,
                 ));
             }
-            values.push(self.boxed(&value, arg.span));
+            let boxed = if self.is_box(&value) {
+                value
+            } else {
+                self.boxed(&value, arg.span)
+            };
+            values.push(boxed);
         }
         Ok(self.compute_typed(
             "t",
