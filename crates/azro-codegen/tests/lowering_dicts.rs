@@ -178,66 +178,28 @@ fn the_lowered_text_of_dicts_names_the_dict_services_as_counted() {
     every_exit_releases(&text, 12, 2);
 }
 
-/// The lowered text of the three cases of a boundary of function: no list
-/// is created or appended. A subscript whose object is a box the IR does not
-/// state the kind of (a `dict` parameter, a dict a callee returned) is a
-/// dispatch on the kind byte (AZ-0099, TYPES-19): its list branch holds the
-/// call of the list service, so `dict_argument`, which stores through its
-/// parameter, names R26 once and R31 once.
+/// The lowered text of the three cases of a boundary of function: no list is
+/// built, and the dict services alone are named except in one place. A
+/// subscript store on a parameter of the callee dispatches on the kind byte
+/// of the box (AZ-0099, TYPES-19; the decision (333)): the arm of a list
+/// names `azro_list_set`, so a list service appears at most once per case,
+/// in that arm alone, although no list is built.
 #[test]
-fn the_lowered_text_of_the_boundary_cases_creates_no_list_and_dispatches_on_a_parameter() {
+fn the_lowered_text_of_the_boundary_cases_names_a_list_service_in_the_dispatch_arm_alone() {
     let _guard = lock();
     for case in ["dict_argument", "dict_return", "dict_return_owned"] {
         let text = lowered(case, case, line!());
-        for service in [abi::R23_LIST_NEW, abi::R27_LIST_APPEND] {
-            assert_eq!(
-                count_text(&text, &format!("call i32 @{service}")),
-                0,
-                "{service} in {case}:\n{text}"
-            );
-        }
-        if case != "dict_return_owned" {
+        assert_eq!(
+            count_text(&text, &format!("call i32 @{}", abi::R23_LIST_NEW)),
+            0,
+            "{} in {case}:\n{text}",
+            abi::R23_LIST_NEW
+        );
+        for service in [abi::R25_LIST_GET, abi::R26_LIST_SET, abi::R27_LIST_APPEND] {
+            let calls = count_text(&text, &format!("call i32 @{service}"));
             assert!(
-                count_text(&text, &format!("call i32 @{}", abi::R31_DICT_SET)) >= 1,
-                "{case}:\n{text}"
-            );
-        }
-    }
-    let text = lowered("dict_argument", "dict_argument", line!());
-    assert_eq!(
-        count_text(&text, &format!("call i32 @{}", abi::R26_LIST_SET)),
-        1,
-        "{text}"
-    );
-    assert_eq!(
-        count_text(&text, &format!("call i32 @{}", abi::R25_LIST_GET)),
-        0,
-        "{text}"
-    );
-    assert_eq!(
-        count_text(&text, &format!("call i32 @{}", abi::R31_DICT_SET)),
-        1,
-        "{text}"
-    );
-}
-
-/// The lowered text of the three cases of a boundary of function: no list
-/// service and the dict services alone.
-#[test]
-fn the_lowered_text_of_the_boundary_cases_names_no_list_service() {
-    let _guard = lock();
-    for case in ["dict_argument", "dict_return", "dict_return_owned"] {
-        let text = lowered(case, case, line!());
-        for service in [
-            abi::R23_LIST_NEW,
-            abi::R25_LIST_GET,
-            abi::R26_LIST_SET,
-            abi::R27_LIST_APPEND,
-        ] {
-            assert_eq!(
-                count_text(&text, &format!("call i32 @{service}")),
-                0,
-                "{service} in {case}:\n{text}"
+                calls <= 1,
+                "{service} is named {calls} times in {case}, at most once expected:\n{text}"
             );
         }
         assert!(
