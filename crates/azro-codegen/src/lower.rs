@@ -3542,9 +3542,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     return Err(unsupported(
                         position,
                         instruction_text(instruction),
-                        format!(
-                            "the operator `{op}` on two boxes: an order of two boxes is outside the slice"
-                        ),
+                        "an order of two boxes (`<`, `<=`, `>` or `>=`) is outside the slice",
                     ));
                 }
                 let value = self.box_comparison(*op, lhs, rhs, &name, position)?;
