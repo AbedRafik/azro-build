@@ -210,8 +210,8 @@ mod under_llvm {
             Err(error) => error,
             Ok(lowered) => {
                 let text = lowered.print_to_string();
+                let text = text.to_string_lossy();
                 let services: Vec<&str> = text
-                    .to_string_lossy()
                     .lines()
                     .filter(|line| line.contains("call ") && line.contains("@azro_"))
                     .collect();
