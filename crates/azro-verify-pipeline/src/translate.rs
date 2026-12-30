@@ -433,11 +433,31 @@ fn type_text(ty: &TypeExpr) -> String {
 /// F3). The refusals of the list forms, which share the rule, are written by
 /// [`Builder::list_domain`].
 fn managed_refusal(form: &str, kind: &str) -> String {
+    managed_path_refusal(
+        form,
+        &format!("a {kind} is a managed object on the managed heap"),
+    )
+}
+
+/// The message of the refusal of a call whose result is a box of a kind the
+/// translation does not know (VERIFY-63, R4): whatever the callee builds — a
+/// list, or values its `return` statements do not agree on — it puts a
+/// managed object on the call path of its caller, and the refusal names that
+/// alone, not a kind.
+fn managed_boxed_call(form: &str) -> String {
+    managed_path_refusal(
+        form,
+        "the result is a box, a managed object the callee puts on the call path of its caller",
+    )
+}
+
+/// The refusal of `form` with `what` naming the managed object of the call
+/// path.
+fn managed_path_refusal(form: &str, what: &str) -> String {
     format!(
         "{form} inside a `mem explicit` function, which holds owners and references of the explicit \
-         memory domain alone: a {kind} is a managed object on the managed heap, and a `mem explicit` \
-         function creates no managed object, so that its call path does no work of the collector \
-         ({MEM_MANAGED})"
+         memory domain alone: {what}, and a `mem explicit` function creates no managed object, so \
+         that its call path does no work of the collector ({MEM_MANAGED})"
     )
 }
 
@@ -3407,8 +3427,17 @@ impl<'a> Builder<'a> {
         // end without a `return`.
         let all_dead = then_dead && else_dead && self.executable();
         if !all_dead {
-            self.close(then_tail, jump(then_args));
-            self.close(else_tail, jump(else_args));
+            // An arm that returns leaves a tail no edge reaches and that
+            // holds nothing: the block `terminate` opened after its `ret`, or
+            // the merge of a nested `if` whose every arm returns. It is left
+            // out, as `finish` leaves the last block of a function out
+            // (VERIFY-63, R1); a tail that holds instructions is closed.
+            if !then_dead || !then_tail.instrs.is_empty() {
+                self.close(then_tail, jump(then_args));
+            }
+            if !else_dead || !else_tail.instrs.is_empty() {
+                self.close(else_tail, jump(else_args));
+            }
         }
         self.start(merge);
         self.current.params = params;
@@ -4419,19 +4448,27 @@ impl<'a> Builder<'a> {
             && let Some(ty) = self.results.and_then(|results| results.get(name))
             && matches!(ty, Type::Dynamic | Type::Union(_))
         {
-            // The managed kind of the result: a callee annotated `-> dict`
-            // gives a dict, any other `dynamic` result is a list (VERIFY-53,
-            // F3).
+            // The managed object of the result (VERIFY-53, F3): a callee
+            // annotated `-> dict` gives a dict, and the refusal names it. A
+            // result of several possible types is the box of their union. Any
+            // other `dynamic` result is a box whose kind the translation does
+            // not know — a list from a callee annotated `-> list`, or values
+            // an unannotated callee returns that do not agree — so the
+            // refusal names what the callee does and no kind (VERIFY-63, R4).
             let dict = self.dict_callees.contains(name);
-            let (result, kind) = match ty {
-                Type::Dynamic if dict => ("a dict".to_owned(), "dict".to_owned()),
-                Type::Dynamic => ("a list".to_owned(), "list".to_owned()),
-                _ => (describe_type(ty), describe_type(ty)),
+            let message = match ty {
+                Type::Dynamic if dict => {
+                    managed_refusal(&format!("a call of `{name}` returning a dict"), "dict")
+                }
+                Type::Dynamic => {
+                    managed_boxed_call(&format!("a call of `{name}` returning a boxed value"))
+                }
+                _ => managed_refusal(
+                    &format!("a call of `{name}` returning {}", describe_type(ty)),
+                    &describe_type(ty),
+                ),
             };
-            return Err(Outside::new(
-                &managed_refusal(&format!("a call of `{name}` returning {result}"), &kind),
-                expr.span,
-            ));
+            return Err(Outside::new(&message, expr.span));
         }
         let call = Op::Call {
             callee: FnName::new(name.clone()),
