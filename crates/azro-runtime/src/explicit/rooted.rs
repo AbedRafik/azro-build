@@ -275,6 +275,22 @@ impl<T> Rooted<T> {
         }
     }
 
+    /// The wrapper that carries `handle` without registering a slot: a view
+    /// on a root another owner registered, which the caller never removes.
+    /// The managed heap uses it to read the object a box of generated code
+    /// names, the `payload` of a box of kind `AZVK_LIST` (M1): the slot stays
+    /// the caller's, and the handle is released by the frame that created it.
+    #[cfg(all(unix, feature = "managed-heap"))]
+    pub(crate) const fn from_handle(handle: RootHandle) -> Self {
+        Self {
+            box_: AzroValue {
+                meta: kind::REF as u64,
+                payload: handle.bits(),
+            },
+            _managed: PhantomData,
+        }
+    }
+
     /// Removes the slot the wrapper names: deterministic removal, exactly
     /// once. The wrapper is consumed, so the Rust API cannot remove it twice;
     /// a handle that no longer names a live slot is

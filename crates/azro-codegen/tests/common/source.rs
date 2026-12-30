@@ -62,6 +62,11 @@ pub const ACCEPTED_L1: &[&str] = &[
     "string_comparisons",
     "string_literals",
     "syntax_string_escapes",
+    "lists",
+    "list_append",
+    "list_index_out_of_range",
+    "list_index_type_error",
+    "syntax_multiline_brackets",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

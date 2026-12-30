@@ -695,6 +695,11 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
             Some(Sym::Tainted("mem.*".to_owned()))
         }
         Op::MemBlockRelease { .. } => None,
+        // The list forms (AZ-0099, slice 4b): opaque here, as `mem.*` is; the
+        // analysis decides nothing about a list of the managed heap.
+        Op::ListNew { .. } | Op::ListGet { .. } => Some(Sym::Tainted("list.*".to_owned())),
+        Op::ListLen { .. } => Some(Sym::Tainted("list.len".to_owned())),
+        Op::ListSet { .. } | Op::ListAppend { .. } => None,
     };
     put(path, instr, value);
 }

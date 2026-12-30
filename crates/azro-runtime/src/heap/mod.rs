@@ -11,8 +11,10 @@
 //! [`with_two_string_handles`] here: it never reads the bytes of a managed
 //! string itself (M7). The entries of a list ([`new_list`], [`list_len`],
 //! [`list_get`], [`list_set`] and [`list_append`]) are Rust entries of this
-//! module: the services R23 to R27 of the ABI call them from a later slice,
-//! and no generated code reaches the heap directly.
+//! module: the services R23 to R27 of the ABI call them through
+//! [`list_of_handle`], [`element_of_box`] and [`box_of_element`] (AZ-0099,
+//! slice 4b), R3 prints a list through [`with_list_reference`], and no
+//! generated code reaches the heap directly.
 //!
 //! The contracts:
 //!
@@ -66,15 +68,17 @@ mod state;
 pub use error::HeapError;
 #[cfg(not(all(unix, feature = "managed-heap")))]
 pub use fallback::{
-    bind, collect, concat, initialize, is_live, list_append, list_get, list_len, list_set,
-    load_slot, new_list, new_string, release, shutdown, unbind, with_string_bytes,
-    with_string_handle, with_two_string_handles,
+    bind, box_of_element, collect, concat, element_of_box, initialize, is_live, list_append,
+    list_get, list_len, list_of_handle, list_set, load_slot, new_list, new_string, release,
+    shutdown, unbind, with_list_reference, with_string_bytes, with_string_handle,
+    with_string_reference, with_two_string_handles,
 };
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use imp::{
-    bind, collect, concat, initialize, is_live, list_append, list_get, list_len, list_set,
-    load_slot, new_list, new_string, release, shutdown, unbind, with_string_bytes,
-    with_string_handle, with_two_string_handles,
+    bind, box_of_element, collect, concat, element_of_box, initialize, is_live, list_append,
+    list_get, list_len, list_of_handle, list_set, load_slot, new_list, new_string, release,
+    shutdown, unbind, with_list_reference, with_string_bytes, with_string_handle,
+    with_string_reference, with_two_string_handles,
 };
 pub use size::{HEAP_BYTES_ENV, HeapSizeError, parse_heap_bytes};
 
@@ -142,6 +146,12 @@ pub const STRING_CHAR_LIMIT: usize = 10_000_000;
 /// follows from a capacity the entries have bounded. A list that would pass
 /// it is the error 13, tested before anything is allocated.
 pub const COLLECTION_LIMIT: usize = 1_000_000;
+
+/// The capacity of the storage a list starts with, in elements (D-C4 of the
+/// plan of the collections): the smallest power of two that spares a growth
+/// to a short list, so the total cost of the growths stays proportional to
+/// the number of elements stored. R23 asks for `max(count, 4)`.
+pub const FIRST_LIST_CAPACITY: usize = 4;
 
 /// The bits of a handle that name no slot: the payload of an absent box of
 /// kind `AZVK_STR`. The release of this handle does nothing.

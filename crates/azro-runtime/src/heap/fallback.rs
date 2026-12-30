@@ -7,6 +7,7 @@
 
 use super::{Element, HeapError, ManagedList, ManagedString, NO_HANDLE, StringOperand};
 use crate::AzroThread;
+use crate::AzroValue;
 use crate::explicit::rooted::{ManagedRef, Rooted};
 
 /// Refuses: there is no collector on this target.
@@ -114,6 +115,42 @@ pub fn list_append(
     _list: &Rooted<ManagedList>,
     _element: Element,
 ) -> Result<Option<ManagedRef>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn list_of_handle(
+    ctx: &mut AzroThread,
+    _handle: u64,
+) -> Result<Rooted<ManagedList>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn element_of_box(ctx: &mut AzroThread, _value: &AzroValue) -> Result<Element, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn box_of_element(ctx: &mut AzroThread, _element: Element) -> Result<AzroValue, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn with_list_reference<R>(
+    ctx: &mut AzroThread,
+    _reference: ManagedRef,
+    _read: impl FnOnce(&mut AzroThread, &Rooted<ManagedList>) -> R,
+) -> Result<R, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
+pub fn with_string_reference<R>(
+    ctx: &mut AzroThread,
+    _reference: ManagedRef,
+    _read: impl FnOnce(&[u8]) -> R,
+) -> Result<R, HeapError> {
     Err(fail(ctx))
 }
 
