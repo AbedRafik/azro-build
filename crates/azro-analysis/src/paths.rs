@@ -712,6 +712,8 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         // The forms of a function value (AZ-0066) decide nothing: a function value and
         // the new list of a callback are tainted, as a value read from a collection is.
         Op::FnRef { .. } => Some(Sym::Tainted("fn.ref".to_owned())),
+        Op::FnClosure { .. } => Some(Sym::Tainted("fn.closure".to_owned())),
+        Op::ClosureGet { .. } => Some(Sym::Tainted("closure.get".to_owned())),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Sym::Tainted("list.*".to_owned())),
     };
     put(path, instr, value);

@@ -984,6 +984,10 @@ fn raises(op: &azro_ir::Op) -> bool {
             // lowering takes the error edge on a failure. `fn.ref` raises nothing.
             | Op::ListMap { .. }
             | Op::ListFilter { .. }
+            // The closure forms (AZ-0066, slice 2): R39 and R40 return a
+            // status and the lowering takes the error edge on a failure.
+            | Op::FnClosure { .. }
+            | Op::ClosureGet { .. }
     )
 }
 

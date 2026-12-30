@@ -347,7 +347,11 @@ fn raises(op: &Op) -> bool {
         | Op::DictHas { .. } => true,
         // R13 and R38 return a status (AZ-0066, slice 1): a call through a
         // value and the callback forms take the error edge on a failure.
-        Op::DynCall { .. } | Op::ListMap { .. } | Op::ListFilter { .. } => true,
+        Op::DynCall { .. }
+        | Op::ListMap { .. }
+        | Op::ListFilter { .. }
+        | Op::FnClosure { .. }
+        | Op::ClosureGet { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -1923,7 +1927,8 @@ fn value_type(op: &Op) -> Type {
             _ => Type::Int,
         },
         Op::Call { .. } => Type::Dynamic,
-        Op::FnRef { .. } => Type::Function,
+        Op::FnRef { .. } | Op::FnClosure { .. } => Type::Function,
+        Op::ClosureGet { .. } => Type::Dynamic,
         _ => Type::Dynamic,
     }
 }

@@ -508,6 +508,42 @@ pub enum Op {
     /// through R38 with the flag of a filter: a new list on the managed heap,
     /// released as `list.map` is. Raises.
     ListFilter { list: ValueId, callback: ValueId },
+    /// `fn.closure @f, [%a, ...] -> function`: the value of a lambda that
+    /// captures (AZ-0066, slice 2). The lambda is lifted into the function
+    /// `@f` of the module, whose first parameter is its environment; the
+    /// captured values are the boxes `%a`, ..., read where the lambda is
+    /// written and copied into an environment object on the managed heap
+    /// through R39, which the collector scans (the captured boxes are rooted
+    /// through it). The result is a box `AZVK_FUNCTION` whose `meta` carries
+    /// the flag of a closure and whose payload is a rooted handle to that
+    /// environment, a handle the function releases on every exit (the rule of
+    /// the handle), unless the value leaves with a returned box. A call
+    /// through the value is a `dyn.call`: R13 hands the environment to the
+    /// entry of `@f` as its first argument. The callee is not evaluated and
+    /// nothing runs. Raises: the error edge of a failed creation.
+    FnClosure {
+        callee: FnName,
+        captured: Vec<ValueId>,
+    },
+    /// `closure.get %c, i -> dynamic`: the captured value at `i` of the
+    /// environment of the closure `%c`, a `function` value, read through R40
+    /// inside the lifted function `@f` whose first parameter is `%c`. A value
+    /// that carries a reference comes back as a box with a new handle of the
+    /// reading frame, which releases it on every exit, as a `dict.get` does.
+    /// Raises: the error edge of a failed read.
+    ClosureGet { env: ValueId, index: u32 },
+}
+
+impl Op {
+    /// The function a `fn.ref` or a `fn.closure` names, when `self` is one
+    /// of the two forms.
+    #[must_use]
+    pub fn referenced_function(&self) -> Option<&FnName> {
+        match self {
+            Op::FnRef { callee } | Op::FnClosure { callee, .. } => Some(callee),
+            _ => None,
+        }
+    }
 }
 
 /// The opcodes with one operand.

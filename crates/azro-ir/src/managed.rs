@@ -24,12 +24,14 @@ use crate::{Function, Instruction, Op, Type};
 /// `list.map` and `list.filter` (R38, AZ-0066) and the dict forms (R28 to
 /// R32), whose lowering puts a service of the managed heap on the call
 /// path; `dyn.call`, whose callee is not known and may create or read a
-/// managed object (AZ-0066); and a `call` whose result is a box (VERIFY-49,
-/// F3): the callee creates the managed object on the call path of its
-/// caller. The other forms do no work of the collector by themselves: a
-/// `box` is built inline, a `fn.ref` is a constant of the executable, and a
-/// `call` whose result is a scalar is refused by its callee alone
-/// ([`calls_managed_function`]).
+/// managed object (AZ-0066); `fn.closure`, which creates the environment of
+/// a capturing lambda on the managed heap through R39, and `closure.get`,
+/// which reads a captured value through R40 (AZ-0066, slice 2); and a `call`
+/// whose result is a box (VERIFY-49, F3): the callee creates the managed
+/// object on the call path of its caller. The other forms do no work of the
+/// collector by themselves: a `box` is built inline, a `fn.ref` is a constant
+/// of the executable, and a `call` whose result is a scalar is refused by its
+/// callee alone ([`calls_managed_function`]).
 pub fn is_managed_instruction(instruction: &Instruction) -> bool {
     matches!(
         instruction.op,
@@ -42,6 +44,8 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
             | Op::ListMap { .. }
             | Op::ListFilter { .. }
             | Op::DynCall { .. }
+            | Op::FnClosure { .. }
+            | Op::ClosureGet { .. }
             | Op::DictNew { .. }
             | Op::DictLen { .. }
             | Op::DictGet { .. }

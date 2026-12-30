@@ -580,6 +580,10 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         // `recognize.rs` refuses the three forms as Unsupported before anything is emitted.
         FnRef { .. } => Vec::new(),
         ListMap { list, callback } | ListFilter { list, callback } => vec![list, callback],
+        // The closure forms (AZ-0066, slice 2): their true operands, refused
+        // as Unsupported by `recognize.rs` before anything is emitted.
+        FnClosure { captured, .. } => captured.iter().collect(),
+        ClosureGet { env, .. } => vec![env],
     }
 }
 

@@ -49,6 +49,16 @@ const V13: (&str, &str) = ("V13", "list forms");
 /// IR does not state (a parameter, a call result, a read) is admitted by every
 /// form: its kind is read at run time.
 const V14: (&str, &str) = ("V14", "managed kind of a box");
+/// V15 (AZ-0066, slice 2): the closure forms agree over the module. A
+/// `fn.closure` names a function of the module other than the module body
+/// whose first parameter is the environment (`function`) and whose other
+/// parameters are the lambda's; every `fn.closure` of one function captures
+/// as many values as that function has parameters beyond the first, and
+/// each captured value is a box. A `closure.get` stands in a function a
+/// `fn.closure` names, reads its first parameter and an index below that
+/// count. A function a `fn.closure` names is reached through its
+/// environment alone: `fn.ref` and `call` refuse it.
+const V15: (&str, &str) = ("V15", "closure forms");
 
 /// A failure of the verifier.
 ///
@@ -139,6 +149,9 @@ pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
     for facts in &facts {
         managed_kinds(facts)?;
     }
+    // The closure forms (AZ-0066, slice 2), over the whole module: the count
+    // each lifted function captures and the reads of its environment.
+    closure_forms(module, &facts)?;
     Ok(())
 }
 
@@ -268,6 +281,12 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::LoadGlobal { .. }
         | Op::LoadLocal { .. }
         | Op::FnRef { .. } => Vec::new(),
+        Op::FnClosure { captured, .. } => captured
+            .iter()
+            .enumerate()
+            .map(|(n, value)| Use::numbered(value, "captured value", n + 1))
+            .collect(),
+        Op::ClosureGet { env, .. } => vec![Use::new(env, "the closure")],
         Op::Box { operand }
         | Op::Unbox { operand }
         | Op::KindTest { operand, .. }
@@ -440,6 +459,8 @@ fn op_name(op: &Op) -> String {
         Op::DictSet { .. } => "dict.set",
         Op::DictHas { .. } => "dict.has",
         Op::FnRef { .. } => "fn.ref",
+        Op::FnClosure { .. } => "fn.closure",
+        Op::ClosureGet { .. } => "closure.get",
         Op::ListMap { .. } => "list.map",
         Op::ListFilter { .. } => "list.filter",
         Op::Unary { op, .. } => return op.to_string(),
@@ -562,7 +583,10 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::ListNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
         // A function value is a box of kind `AZVK_FUNCTION` (AZ-0066); the
         // new list of `list.map` and `list.filter` is a box, as `list.new`.
-        Op::FnRef { .. } => Some(Type::Function),
+        Op::FnRef { .. } | Op::FnClosure { .. } => Some(Type::Function),
+        // A captured value read from an environment is a box whose kind the
+        // frontend does not know (AZ-0066, slice 2).
+        Op::ClosureGet { .. } => Some(Type::Dynamic),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
@@ -912,6 +936,19 @@ fn operand_types(
                         return Err(failure(V2, position, message));
                     }
                 }
+                // The environment of a `closure.get` is a `function` value
+                // (AZ-0066, slice 2); the count and the function it names are
+                // checked by V15 over the whole module.
+                Op::ClosureGet { env, .. } => {
+                    if let Some(actual) = facts.type_of(env)
+                        && *actual != Type::Function
+                    {
+                        let message = format!(
+                            "closure.get takes a function value for the closure and got {actual}"
+                        );
+                        return Err(failure(V2, position, message));
+                    }
+                }
                 Op::StoreBox { slot, operand } => {
                     if let Some(actual) = facts.type_of(operand)
                         && !is_box(actual)
@@ -1238,6 +1275,9 @@ fn raises(op: &Op) -> bool {
         // R38 returns a status: a callback that is not callable, an error of
         // a call of the callback and a failed allocation take the error edge.
         Op::ListMap { .. } | Op::ListFilter { .. } => true,
+        // R39 allocates on the managed heap (R38's errors and the error 15)
+        // and R40 reads through a handle: both take the error edge.
+        Op::FnClosure { .. } | Op::ClosureGet { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -2478,6 +2518,148 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                         op_name(&produced.op)
                     ),
                 ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// V15: see the constant. `Err` carries the message of the first refusal.
+fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError> {
+    // The count of captured values each lifted function receives, over the
+    // whole module first: a `fn.ref` or a `call` that precedes a `fn.closure`
+    // in textual order is refused like one that follows it.
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for (function, instr) in module.functions.iter().flat_map(|function| {
+        function
+            .blocks
+            .iter()
+            .flat_map(move |block| block.instrs.iter().map(move |instr| (function, instr)))
+    }) {
+        if let Op::FnClosure { callee, captured } = &instr.op {
+            let count = captured.len();
+            if let Some(&known) = counts.get(callee.as_str())
+                && known != count
+            {
+                return Err(failure(
+                    V15,
+                    at_function(&function.name),
+                    format!(
+                        "fn.closure captures {count} value(s) and another fn.closure of {callee} captures {known}"
+                    ),
+                ));
+            }
+            counts.insert(callee.as_str(), count);
+        }
+    }
+    for (function, facts) in module.functions.iter().zip(facts) {
+        for block in &function.blocks {
+            for (index, instr) in block.instrs.iter().enumerate() {
+                let position = at(&function.name, block.label.as_str(), index);
+                let name = op_name(&instr.op);
+                match &instr.op {
+                    Op::FnClosure { callee, captured } => {
+                        let message = match module.functions.iter().find(|f| f.name == *callee) {
+                            None => Some(format!(
+                                "fn.closure names {callee}, which is not a function of the module"
+                            )),
+                            Some(_) if callee.as_str() == "module" => Some(
+                                "fn.closure names @module, the module body, which takes no environment"
+                                    .to_owned(),
+                            ),
+                            Some(target) => {
+                                let expected = target.params.len().saturating_sub(1);
+                                match target.params.first() {
+                                    None => Some(format!(
+                                        "fn.closure names {callee}, which has no parameter for its environment"
+                                    )),
+                                    Some(env) if env.ty != Type::Function => Some(format!(
+                                        "fn.closure names {callee}, whose first parameter {} is {} and not the environment of type function",
+                                        env.name, env.ty
+                                    )),
+                                    Some(_) if captured.len() != expected => Some(format!(
+                                        "fn.closure captures {} value(s) and {callee} takes {} beyond its environment",
+                                        captured.len(),
+                                        expected
+                                    )),
+                                    Some(_) => None,
+                                }
+                            }
+                        };
+                        if let Some(message) = message {
+                            return Err(failure(V15, position, message));
+                        }
+                        // Every captured value is a box (V13): a scalar is
+                        // refused here, before the service could read it.
+                        for (n, value) in captured.iter().enumerate() {
+                            if let Some(actual) = facts.type_of(value)
+                                && !is_box(actual)
+                            {
+                                return Err(failure(
+                                    V15,
+                                    position.clone(),
+                                    format!(
+                                        "{name} takes a box for captured value {} and got {actual}",
+                                        n + 1
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    // A function a `fn.closure` names is reached through its
+                    // environment alone.
+                    Op::FnRef { callee } | Op::Call { callee, .. }
+                        if counts.get(callee.as_str()).is_some() =>
+                    {
+                        return Err(failure(
+                            V15,
+                            position,
+                            format!(
+                                "{name} names {callee}, a function reached through the environment of a closure alone"
+                            ),
+                        ));
+                    }
+                    Op::ClosureGet { env, index } => {
+                        let count = match counts.get(function.name.as_str()) {
+                            Some(count) => *count,
+                            None => {
+                                return Err(failure(
+                                    V15,
+                                    position,
+                                    format!(
+                                        "closure.get stands in {}, which no fn.closure of the module names",
+                                        function.name
+                                    ),
+                                ));
+                            }
+                        };
+                        if function
+                            .params
+                            .first()
+                            .is_none_or(|param| param.name != *env)
+                        {
+                            return Err(failure(
+                                V15,
+                                position,
+                                format!(
+                                    "closure.get reads {env}, which is not the environment of {} (its first parameter)",
+                                    function.name
+                                ),
+                            ));
+                        }
+                        if *index as usize >= count {
+                            return Err(failure(
+                                V15,
+                                position,
+                                format!(
+                                    "closure.get reads the captured value {index} of {} and its environment holds {count}",
+                                    function.name
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
