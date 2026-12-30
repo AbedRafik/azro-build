@@ -257,7 +257,18 @@ fn a_clause_outside_the_fragment_fails_closed() {
 fn a_call_into_another_file_is_unknown() {
     let source = "@verify contracts\nimport helper\n\nfn twice(x: int) -> int:\n    ensures result == x + x\n    helper(x) + x\n";
     let report = pipe_report(source);
-    assert!(report.diagnostics.is_empty(), "{}", pipe_lines(&report));
+    // The import at the top level is a construct outside the verified
+    // fragment: the module body is verified like a function (AZ-0152), and
+    // the gate refuses the file with one diagnostic, on the module body
+    // (decision (228)).
+    assert_eq!(report.diagnostics.len(), 1, "{}", pipe_lines(&report));
+    assert_eq!(report.diagnostics[0].function, "module");
+    assert_eq!(report.diagnostics[0].line, 2);
+    assert!(
+        report.diagnostics[0].message.contains("import"),
+        "{}",
+        pipe_lines(&report)
+    );
     assert!(!report.artifact_permitted);
     assert!(
         report
@@ -268,12 +279,14 @@ fn a_call_into_another_file_is_unknown() {
         "{}",
         pipe_lines(&report)
     );
-    // No function of another file is translated or verified.
+    // No function of another file is translated or verified: the findings
+    // are those of `twice` and of the module body of the file, none of
+    // `helper`.
     assert!(
         report
             .findings()
             .iter()
-            .all(|finding| finding.function == "@twice"),
+            .all(|finding| finding.function == "@twice" || finding.function == "@module"),
         "{}",
         pipe_lines(&report)
     );

@@ -2,8 +2,9 @@
 //! decisions D0019, D0020 and D0024, the single Full edition).
 //!
 //! The pipeline takes the module of one source file, asks `azro-ast` whether
-//! the file is a verified file, translates the functions and the clauses of
-//! that file into the inputs of `azro-analysis`, and returns its verdict. It
+//! the file is a verified file, translates the functions, their clauses and
+//! the module body of that file into the inputs of `azro-analysis`, and
+//! returns its verdict. It
 //! writes nothing: an ordinary file has no obligation, and a verified file
 //! permits an artifact only when every required obligation is proved.
 //!
@@ -26,7 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use azro_analysis::paths::AtReturn;
 use azro_analysis::{
-    Edition, FileVerdict, Finding, FunctionInput, ParameterFacts, Profile, VerifiedFile,
+    Contract, Edition, FileVerdict, Finding, FunctionInput, ParameterFacts, Profile, VerifiedFile,
     verify_file,
 };
 use azro_ast::{BinOp, FnDef, Module, Span, Stmt, StmtKind, VerifyProfile};
@@ -385,9 +386,13 @@ pub fn profiles_of(profiles: &[VerifyProfile]) -> Vec<Profile> {
 /// spans of the AST are byte offsets in that text. An ordinary file receives
 /// no obligation, no finding and the permission to produce an artifact. A
 /// verified file receives the verdict of `azro-analysis` under its profiles
-/// and the edition; an artifact is permitted only when every required
-/// obligation is PROVEN and nothing stayed outside the fragment. The function
-/// takes shared references only and writes no file.
+/// and the edition, on every function of the file and on its module body: the
+/// statements of the top level are the body of `@module` ([`MODULE_BODY`]), a
+/// function without a parameter and without a clause, so that a call at the
+/// top level of the file is a call site like any other. An artifact is
+/// permitted only when every required obligation is PROVEN and nothing stayed
+/// outside the fragment, the top level included. The function takes shared
+/// references only and writes no file.
 pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileReport {
     GATE_RUNS.fetch_add(1, Ordering::Relaxed);
     let verification = module.verification();
@@ -460,6 +465,66 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
                     },
                 });
             }
+        }
+    }
+
+    // The module body is a function of the file (AZ-0152, the condition C6 of
+    // VERIFY-39; the decision (224)): the statements of the top level are the
+    // body of `@module`, without a parameter and without a clause, verified
+    // as the body of any function, so that every call at the top level of the
+    // file is a call site. The body comes after the functions: the callee of
+    // a call is the first function of the file that carries its name, and a
+    // function of the file named `module` must remain the callee of a call of
+    // `module`.
+    let (module_def, module_span) = module_body(module, source);
+    contracts.push(Contract {
+        requires: Vec::new(),
+        ensures: Vec::new(),
+    });
+    let signature = check_signature(&module_def, module_span);
+    let translated = match &signature {
+        Ok(params) => {
+            translate_function(&module_def, module_span, params.clone(), &callees, &lines)
+        }
+        Err(outside) => Err(outside.clone()),
+    };
+    match translated {
+        Ok(translated) => {
+            functions.push(translated.function);
+            bodies.push(translated.ownership);
+            has_body.push(true);
+            parameter_facts.push(ParameterFacts {
+                names: Vec::new(),
+                implicit: Vec::new(),
+                at_return: AtReturn {
+                    values: translated.at_return,
+                    outside: None,
+                },
+            });
+        }
+        Err(outside) => {
+            diagnostics.push(TranslationDiagnostic::new(
+                MODULE_BODY,
+                outside.clone(),
+                &lines,
+            ));
+            functions.push(stub(
+                &module_def,
+                signature.unwrap_or_default(),
+                &outside,
+                &lines,
+            ));
+            has_body.push(false);
+            // The body is a stub: the obligations that depend on it stay
+            // UNKNOWN, and the file fails closed.
+            parameter_facts.push(ParameterFacts {
+                names: Vec::new(),
+                implicit: Vec::new(),
+                at_return: AtReturn {
+                    values: BTreeMap::new(),
+                    outside: Some(outside.construct.clone()),
+                },
+            });
         }
     }
 
@@ -638,6 +703,33 @@ pub fn translate_admitted(
         .map(|translated| translated.module)
 }
 
+/// The module body of `module`: the function that holds the statements of the
+/// top level of the file, as the native entry ([`translate_plain`]) and the
+/// gate ([`verify_module`]) both translate it. It is `@module`
+/// ([`MODULE_BODY`]), without a parameter, without a declared result and
+/// without a clause; a function definition is a function of the file, not a
+/// statement of the body. The definition spans the whole file.
+fn module_body(module: &Module, source: &str) -> (FnDef, Span) {
+    let body: Vec<Stmt> = module
+        .stmts
+        .iter()
+        .filter(|stmt| !matches!(stmt.node, StmtKind::FnDef(_)))
+        .cloned()
+        .collect();
+    (
+        FnDef {
+            name: MODULE_BODY.to_owned(),
+            params: Vec::new(),
+            return_ty: None,
+            body,
+            mem_explicit: None,
+            is_async: false,
+            contracts: Vec::new(),
+        },
+        Span::new(0, source.len()),
+    )
+}
+
 /// The translation of a file that carries no proof evidence: an ordinary
 /// file, or a verified file an admitting report erased. Every function and
 /// the top level are translated as [`translate_module`] describes.
@@ -675,7 +767,6 @@ fn translate_plain(
     }
     let mut defs: Vec<&FnDef> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
-    let mut body: Vec<Stmt> = Vec::new();
     for stmt in &module.stmts {
         match &stmt.node {
             StmtKind::FnDef(def) => {
@@ -708,7 +799,6 @@ fn translate_plain(
                 if let Some(construct) = translate::describe_top_level(stmt) {
                     diagnostics.push(at_file(&construct, stmt.span));
                 }
-                body.push(stmt.clone());
             }
         }
     }
@@ -775,16 +865,7 @@ fn translate_plain(
         .iter()
         .map(|def| (def.name.clone(), def.params.len()))
         .collect();
-    let module_def = FnDef {
-        name: MODULE_BODY.to_owned(),
-        params: Vec::new(),
-        return_ty: None,
-        body,
-        mem_explicit: None,
-        is_async: false,
-        contracts: Vec::new(),
-    };
-    let module_span = Span::new(0, source.len());
+    let (module_def, module_span) = module_body(module, source);
     match translate_entry_with(
         &module_def,
         module_span,
