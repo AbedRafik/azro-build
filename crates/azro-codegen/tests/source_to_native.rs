@@ -332,6 +332,19 @@ case!(
     syntax_multiline_brackets_compiles_from_source,
     "syntax_multiline_brackets"
 );
+case!(dicts_compiles_from_source, "dicts");
+case!(dict_missing_key_compiles_from_source, "dict_missing_key");
+case!(
+    dict_multi_key_lookups_compiles_from_source,
+    "dict_multi_key_lookups"
+);
+case!(
+    syntax_dict_attribute_access_compiles_from_source,
+    "syntax_dict_attribute_access"
+);
+case!(dict_argument_compiles_from_source, "dict_argument");
+case!(dict_return_compiles_from_source, "dict_return");
+case!(dict_return_owned_compiles_from_source, "dict_return_owned");
 
 /// The list of [`ACCEPTED`] is the complement of the refused cases.
 #[test]

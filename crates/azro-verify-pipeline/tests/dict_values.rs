@@ -9,7 +9,7 @@
 //! `mem explicit` function is refused with E-MEM-MANAGED, as a list one.
 
 use azro_ir::printer::print_module;
-use azro_ir::{Op, Type};
+use azro_ir::{BinaryOp, Op, Type};
 use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
 
 /// The module `source` translates to, which must pass the verifier of the
@@ -231,6 +231,34 @@ fn a_callee_annotated_dict_gives_a_dict_the_translation_knows() {
     assert!(ops.contains(&"list.len".to_owned()), "{ops:?}");
 }
 
+/// Two values read from a dict add as ints: each is unboxed to `int` and the
+/// lowering checks its kind through R16 (the corpus case
+/// `dict_multi_key_lookups` sums three reads).
+#[test]
+fn two_values_read_from_a_dict_add_through_two_unboxes() {
+    let module = translated("d = {\"a\": 1, \"b\": 2}\n? d[\"a\"] + d[\"b\"]\n");
+    let unboxes = module.functions[0].blocks[0]
+        .instrs
+        .iter()
+        .filter(|instruction| matches!(instruction.op, Op::Unbox { .. }))
+        .count();
+    assert_eq!(unboxes, 2);
+    let adds = module.functions[0].blocks[0]
+        .instrs
+        .iter()
+        .filter(|instruction| {
+            matches!(
+                instruction.op,
+                Op::Binary {
+                    op: BinaryOp::IAdd,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(adds, 1);
+}
+
 #[test]
 fn the_constructs_outside_the_subset_are_refused_by_name() {
     for (source, construct) in [
@@ -254,6 +282,19 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
         ),
         ("x = 1\n? x.name\n", "a field access"),
         ("xs = [1]\n? xs.name\n", "a field access"),
+        // A comparison of two boxed values keeps its refusal (the slice 4e).
+        (
+            "xs = [1, 2]\n? xs == xs\n",
+            "the operator `==` on a boxed value",
+        ),
+        (
+            "d = {\"a\": 1}\n? d[\"a\"] == d[\"a\"]\n",
+            "the operator `==` on a boxed value",
+        ),
+        (
+            "d = {\"a\": 1}\n? d[\"a\"] < d[\"a\"]\n",
+            "the operator `<` on a boxed value",
+        ),
         ("xs = [1]\nxs.name = 2\n", "an assignment to a field"),
         ("x = 1\nx.name = 2\n", "an assignment to a field"),
         ("? 1 in [1, 2]\n", "`in`"),

@@ -3569,10 +3569,16 @@ impl<'a> Builder<'a> {
             // after this block.
             let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool);
             // AZ-0099, slice 4d: two boxed operands (two values read from a
-            // dict, `d["a"] + d["b"]`) unbox to `int` for an operator with an
-            // integer row; the lowering checks each kind through R16, so a
-            // value of another kind fails with the recorded type error.
-            if self.is_box(&lhs) && self.is_box(&rhs) && binary_op(op).is_some() {
+            // dict, `d["a"] + d["b"]`) unbox to `int` for an arithmetic
+            // operator; the lowering checks each kind through R16, so a value
+            // of another kind fails with the recorded type error. A comparison
+            // of two boxed values keeps its refusal: the equality of two
+            // collections waits for the slice 4e.
+            let arithmetic = matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
+            );
+            if arithmetic && self.is_box(&lhs) && self.is_box(&rhs) {
                 lhs = self.compute_typed(
                     "t",
                     Op::Unbox {

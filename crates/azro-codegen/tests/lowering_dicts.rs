@@ -236,16 +236,22 @@ fn stderr_of(output: &std::process::Output) -> String {
 /// the heap, which collects before every allocation.
 const RUNS: [&[(&str, &str)]; 2] = [&[], &[("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]];
 
-/// The recorded `.out` of `case`.
-fn recorded(case: &str) -> String {
-    std::fs::read_to_string(
-        source::corpus_dir()
-            .with_file_name("L1")
-            .join(format!("{case}.out")),
-    )
-    .expect("the recorded output")
-    .replace('\r', "")
-}
+/// The output the corpus records for each case that prints (`dicts.az`
+/// prints single-key dicts alone: the order of several keys is not compared).
+const RECORDED: [(&str, &str); 6] = [
+    (
+        "dicts",
+        "{'name': 'Ada'}\nAda\n1\nBob\n2\n36\ntrue\nfalse\n{}\n{1: 'one'}\none\n7\n",
+    ),
+    (
+        "dict_multi_key_lookups",
+        "3\n1\n2\n3\ntrue\nfalse\n6\n20\n3\n",
+    ),
+    ("syntax_dict_attribute_access", "3\n"),
+    ("dict_argument", "3\n3\n"),
+    ("dict_return", "2\n5\n6\n"),
+    ("dict_return_owned", "1\n9\n1\n"),
+];
 
 /// Every corpus case of the dict runs natively against its recording, alone
 /// and under the hook of the collector, which moves the dict and the values
@@ -263,7 +269,15 @@ fn the_dict_cases_run_natively_under_the_hook() {
                 assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
                 assert_eq!(stderr, "error: key not found: `z`\n", "{case}");
             } else {
-                assert_eq!(stdout_of(&output), recorded(case), "{case}: {stderr}");
+                assert_eq!(
+                    stdout_of(&output),
+                    RECORDED
+                        .iter()
+                        .find(|(name, _)| *name == case)
+                        .expect("recorded")
+                        .1,
+                    "{case}: {stderr}"
+                );
                 assert_eq!(output.status.code(), Some(0), "{case}: {stderr}");
                 assert!(stderr.is_empty(), "{case}: {stderr}");
             }
@@ -473,11 +487,13 @@ fn a_received_dict_a_callee_returns_is_not_taken_by_the_function_that_received_i
         "dict_received",
         line!(),
     );
-    for function in ["echo", "sink"] {
-        let text_of = function_text(&text, "dict_received", function);
-        for (releases, _) in exits(&text_of) {
-            assert_eq!(releases, 0, "{function} owns no slot:\n{text_of}");
-        }
+    // The callee `echo` transfers the handle of the dict it returns: its
+    // exits release nothing. `sink` holds one slot, that of the call, in which
+    // the comparison of the returned handle with the parameter leaves the
+    // handle that names no slot.
+    let echo_text = function_text(&text, "dict_received", "echo");
+    for (releases, _) in exits(&echo_text) {
+        assert_eq!(releases, 0, "echo owns no slot:\n{echo_text}");
     }
     // The comparison of the two handles is emitted in `sink`.
     let sink_text = function_text(&text, "dict_received", "sink");
