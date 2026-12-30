@@ -191,6 +191,34 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "syntax_multiline_brackets",
         "accepted from source by the native entry (AZ-0099, slice 4b): line breaks and a trailing comma inside a list literal; the driver waits for a hand-built fixture",
     ),
+    (
+        "dicts",
+        "accepted from source by the native entry (AZ-0099, slice 4d): the dict literal, the read by a key, the length, the store by a key, the membership of a key, integer keys and a nested lookup through R28 to R32; the driver waits for a hand-built fixture",
+    ),
+    (
+        "dict_missing_key",
+        "accepted from source by the native entry (AZ-0099, slice 4d): an absent key raises the error 18 of R30 with the recorded text; the driver waits for a hand-built fixture",
+    ),
+    (
+        "dict_multi_key_lookups",
+        "accepted from source by the native entry (AZ-0099, slice 4d): several keys read by name, the membership, the length, a replaced value and a sum of reads; the driver waits for a hand-built fixture",
+    ),
+    (
+        "syntax_dict_attribute_access",
+        "accepted from source by the native entry (AZ-0099, slice 4d): the attribute of a dict is the read of its key; the driver waits for a hand-built fixture",
+    ),
+    (
+        "dict_argument",
+        "accepted from source by the native entry (AZ-0099, slice 4d): a dict passed to a function keeps the handle of its caller (D-C10); the driver waits for a hand-built fixture",
+    ),
+    (
+        "dict_return",
+        "accepted from source by the native entry (AZ-0099, slice 4d): a dict returned by a function transfers its release to the caller (D-C10); the driver waits for a hand-built fixture",
+    ),
+    (
+        "dict_return_owned",
+        "accepted from source by the native entry (AZ-0099, slice 4d): a dict the caller owns and gets back keeps the release of the caller; the driver waits for a hand-built fixture",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -359,10 +387,6 @@ pub const LIST_EQUALITY: Reason = Reason::translated(
     "the equality of two lists (`[1, 2] == [1, 2]`): it waits for the slice 4e of AZ-0099 (membership, identity and the element-wise equality)",
     "the operator `==` on a boxed value",
 );
-pub const DICT: Reason = Reason::translated(
-    "a dict literal and the operations on dicts: they allocate at run time; they wait for the managed heap (AZ-0099)",
-    "a dict",
-);
 pub const TUPLE: Reason = Reason::translated(
     "a tuple literal and the operations on tuples: they allocate at run time; they wait for the managed heap (AZ-0099)",
     "a tuple",
@@ -470,9 +494,6 @@ const REFUSED_L0: &[Refused] = &[
 const REFUSED_L1: &[Refused] = &[
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
     refused("booleans", &EQ_ON_BOOL, 10, 3),
-    refused("dict_missing_key", &DICT, 2, 5),
-    refused("dict_multi_key_lookups", &DICT, 3, 10),
-    refused("dicts", &DICT, 4, 10),
     refused("for_dict", &FOR_COLLECTION, 5, 1),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
     refused("for_range", &FOR_RANGE, 2, 1),
@@ -518,7 +539,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("string_interpolation", &STRING_INTERPOLATION, 5, 3),
     refused("syntax_destructure_dict", &DESTRUCTURING, 2, 1),
     refused("syntax_destructure_list", &DESTRUCTURING, 2, 1),
-    refused("syntax_dict_attribute_access", &DICT, 2, 9),
     refused("syntax_list_append", &IMPORT, 2, 1),
     refused("syntax_multiline_string", &BUILT_IN, 6, 3),
     refused("syntax_raise_try_finally", &TRY, 6, 1),
@@ -870,7 +890,6 @@ reason! {
     a_slice_of_a_list_is_refused_with_its_construct_and_its_position => LIST, "list_slice", ["? [1, 2][0:1]\n", 1, 3];
     membership_in_a_list_is_refused => MEMBERSHIP, "membership", ["? 2 in [1, 2]\n", 1, 3];
     the_equality_of_two_lists_is_refused => LIST_EQUALITY, "list_equality", ["? [1, 2] == [1, 2]\n", 1, 3];
-    a_dict_is_refused => DICT, "dict", ["? {\"a\": 1}\n", 1, 3];
     a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [a, b] = [10, 20]\n", 1, 1, "let {name} = {\"name\": \"Ada\"}\n", 1, 1];
     a_for_loop_over_a_range_is_refused => FOR_RANGE, "for_over_range", ["for i in range(3)\n    ? i\n", 1, 1];

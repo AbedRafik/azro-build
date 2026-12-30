@@ -35,9 +35,7 @@ use azro_ir::{Function, Type, ValueId};
 use azro_ownership::Analysis;
 
 use lines::Lines;
-use translate::{
-    Refusal, check_signature, implicit_parameters, stub, translate_entry_with, translate_function,
-};
+use translate::{Refusal, check_signature, implicit_parameters, stub, translate_function};
 
 /// How many times the gate ([`verify_module`]) ran in this process. The tests
 /// of the single verification read it: a route that verified a file twice
@@ -819,6 +817,16 @@ fn translate_plain(
     // The result of a function is the type its `return` statements give, and
     // a call writes the result of its callee: the results are settled by
     // iteration, the last pass refusing a result that stayed open.
+    // The functions of the file whose return annotation is `dict` (AZ-0099,
+    // slice 4d): the result of a call of one of them is a dict the
+    // translation knows, as a parameter annotated `dict` is.
+    let dict_callees: std::collections::HashSet<String> = defs
+        .iter()
+        .filter(
+            |def| matches!(&def.return_ty, Some(azro_ast::TypeExpr::Name(name)) if name == "dict"),
+        )
+        .map(|def| def.name.clone())
+        .collect();
     let mut results: HashMap<String, Type> = HashMap::new();
     let mut functions: Vec<Function> = Vec::new();
     let mut explicit: BTreeMap<String, ExplicitFunction> = BTreeMap::new();
@@ -837,7 +845,7 @@ fn translate_plain(
             let translated = check_signature(def, spans[index])
                 .map_err(Refusal::Outside)
                 .and_then(|params| {
-                    translate_entry_with(
+                    translate::translate_entry_annotated(
                         def,
                         spans[index],
                         params,
@@ -846,6 +854,7 @@ fn translate_plain(
                         !settled,
                         lines,
                         def.mem_explicit.is_some(),
+                        &dict_callees,
                     )
                 });
             match translated {
@@ -880,7 +889,7 @@ fn translate_plain(
         .map(|def| (def.name.clone(), def.params.len()))
         .collect();
     let (module_def, module_span) = module_body(module, source);
-    match translate_entry_with(
+    match translate::translate_entry_annotated(
         &module_def,
         module_span,
         Vec::new(),
@@ -889,6 +898,7 @@ fn translate_plain(
         false,
         lines,
         false,
+        &dict_callees,
     ) {
         Ok(translated) if translated.function.result == Type::None => {
             functions.push(translated.function);

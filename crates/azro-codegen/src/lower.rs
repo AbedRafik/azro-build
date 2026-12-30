@@ -2852,9 +2852,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let array_ty = self.abi.value.array_type(keys.len() as u32);
         let mut key_array = array_ty.const_zero();
         let mut value_array = array_ty.const_zero();
-        let mut insert = |array: ArrayValue<'ctx>,
-                          operand: &ValueId,
-                          index: u32|
+        let insert = |array: ArrayValue<'ctx>,
+                      operand: &ValueId,
+                      index: u32|
          -> Result<ArrayValue<'ctx>, LoweringError> {
             let boxed = self.boxed_operand(operand, position)?;
             match self
