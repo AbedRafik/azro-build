@@ -1093,9 +1093,16 @@ fn describe_explicit_expr(expr: &Expr) -> &'static str {
     }
 }
 
+/// The refusal of the arms of a conditional expression that have no common
+/// type (AZ-0140; F3 of VERIFY-55): the arms are neither two scalars nor a
+/// string beside a value of another kind.
+const ARMS_WITHOUT_A_COMMON_TYPE: &str = "a conditional expression whose arms have no common type: one arm is a boxed value (`union` or `dynamic`) and the other is not a string, so the arms are neither two scalars nor a string beside a value of another kind";
+
 /// The union of the operand types of `and` or `or`, in the table order of
-/// R2. The operands are scalars of the slice; a box has no union.
-fn union_of(types: &[Type]) -> Result<Type, Outside> {
+/// R2, and of the arms of a conditional expression. The operands are scalars
+/// of the slice; a box has no union, and the refusal `boxed` names the
+/// construct.
+fn union_of(types: &[Type], boxed: &'static str) -> Result<Type, Outside> {
     let mut members = Vec::new();
     for candidate in [
         Type::Int,
@@ -1110,10 +1117,7 @@ fn union_of(types: &[Type]) -> Result<Type, Outside> {
         }
     }
     if members.len() != types.len() {
-        return Err(Outside::new(
-            "a logical operator on a boxed value",
-            Span::new(0, 0),
-        ));
+        return Err(Outside::new(boxed, Span::new(0, 0)));
     }
     Ok(Type::Union(members))
 }
@@ -2214,7 +2218,11 @@ impl<'a> Builder<'a> {
         } else if lhs_unknown || rhs_unknown {
             Type::Dynamic
         } else {
-            union_of(&[lhs_ty.clone(), rhs_ty.clone()]).map_err(|mut outside| {
+            union_of(
+                &[lhs_ty.clone(), rhs_ty.clone()],
+                "a logical operator on a boxed value",
+            )
+            .map_err(|mut outside| {
                 outside.span = span;
                 outside
             })?
@@ -3466,19 +3474,25 @@ impl<'a> Builder<'a> {
         } else if string || unknown {
             Type::Dynamic
         } else {
-            union_of(&[self.type_of(&then_value), self.type_of(&else_value)]).map_err(
-                |mut outside| {
-                    outside.span = span;
-                    outside
-                },
-            )?
+            union_of(
+                &[self.type_of(&then_value), self.type_of(&else_value)],
+                ARMS_WITHOUT_A_COMMON_TYPE,
+            )
+            .map_err(|mut outside| {
+                outside.span = span;
+                outside
+            })?
         };
         // A box is emitted into the block of its own arm, which is closed by
         // now: the then arm was taken before the else arm fixed the common
         // type. The open block is a pending one that `start(end)` drops
-        // (F3 of VERIFY-51).
+        // (F3 of VERIFY-51). An arm that is a box already (a `union`, the
+        // merge of a nested conditional expression or of `and` / `or`; or a
+        // `dynamic` that is not a string) crosses as it is, like a string:
+        // boxed again, the verifier refused the program (R5; F2 of
+        // VERIFY-55).
         let arm = |builder: &mut Self, block: &mut Pending, value: &ValueId, at: Span| {
-            if same || builder.is_string(value) {
+            if same || builder.is_string(value) || builder.is_box(value) {
                 value.clone()
             } else {
                 let (boxed, instruction) = builder.box_of(value, ty.clone(), at);
@@ -4469,6 +4483,11 @@ impl<'a> Builder<'a> {
             self.boxed(&value, arg.span)
         };
         self.emit(None, None, Op::Print { operand: boxed }, expr.span);
+        // Inside `mem explicit`, the print is a statement that may fail of
+        // the ownership body: the analysis builds its error edge.
+        if self.explicit {
+            script.print(self.lines.position(expr.span.start));
+        }
         Ok(())
     }
 
@@ -4718,9 +4737,22 @@ enum Event {
         name: String,
         at: Position,
     },
-    /// `own o = alloc T(v)` or `o = alloc T(v)`: the owner receives a block.
+    /// `own o = alloc T(v)` or `o = alloc T(v)`: the owner receives a block
+    /// through R20, which may fail: the analysis derives from the statement
+    /// an error edge to the block of error handling, where the ladder
+    /// releases every owner held across the allocation (AZ-0145, the error
+    /// edges of an allocation). On that edge the owner itself holds no
+    /// value: its old one is released before the service is called.
     Init {
         name: String,
+        at: Position,
+    },
+    /// A call of the print service (R3) inside a `mem explicit` function,
+    /// which may fail: like a call that may fail, it gives the analysis an
+    /// error edge to the block of error handling and the ladder that
+    /// releases there every owner held across the print (AZ-0145, the error
+    /// edges of a print). The service reads no local of the ownership body.
+    Print {
         at: Position,
     },
     /// `let r = &o` or `let s = r`: a reference local declared.
@@ -4819,6 +4851,10 @@ impl Script {
             name: name.to_owned(),
             at,
         });
+    }
+
+    fn print(&mut self, at: Position) {
+        self.events.push(Event::Print { at });
     }
 
     fn ref_local(&mut self, name: &str, at: Position) {
@@ -4929,9 +4965,16 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
                 let id = builder.local(name, LocalKind::Owner, *at);
                 locals.borrow_mut().insert(name.clone(), id);
             }
+            // The allocation through R20 may fail: its statement carries
+            // the error edge of the CFG to the block of error handling.
             Event::Init { name, at } => {
                 let id = local_id(locals, name);
-                builder.init(place(id), *at);
+                builder.raising_init(place(id), *at);
+            }
+            // The print service may fail (R3): the same error edge as a call
+            // that may fail, and no argument.
+            Event::Print { at } => {
+                builder.call("print", Vec::new(), true, *at);
             }
             Event::RefLocal { name, at } => {
                 let id = builder.local(name, LocalKind::SharedRef, *at);
@@ -4959,11 +5002,20 @@ fn replay(builder: &mut BodyBuilder, locals: &RefCell<HashMap<String, LocalId>>,
             } => {
                 let condition = local_id(locals, condition);
                 let saved = locals.borrow().clone();
+                // The else arm replays with the names the `if` started with
+                // (AZ-0140; F1 of VERIFY-55): a merge nested in it (an
+                // `elif`) otherwise found the local the then arm declared,
+                // wrote into it instead of declaring its own, and the move
+                // checker refused the program. The names the arms declare
+                // alone are declared again by the merge below.
                 builder.if_else(
                     condition,
                     *at,
                     |builder| replay(builder, locals, then),
-                    |builder| replay(builder, locals, otherwise),
+                    |builder| {
+                        *locals.borrow_mut() = saved.clone();
+                        replay(builder, locals, otherwise)
+                    },
                 );
                 *locals.borrow_mut() = saved;
                 for name in merged {

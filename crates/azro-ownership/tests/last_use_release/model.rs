@@ -501,7 +501,7 @@ impl Model<'_> {
         let position = block.statements[point.index].position.line;
         self.record(format!("line {position}"));
         match kind {
-            StatementKind::Init { target } => self.define(index, target, state),
+            StatementKind::Init { target, .. } => self.define(index, target, state),
             StatementKind::Move { target, source } => {
                 let moved = self.source_value(source, state);
                 self.use_place(source, true, state);

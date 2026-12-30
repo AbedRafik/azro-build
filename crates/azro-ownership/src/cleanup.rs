@@ -393,8 +393,18 @@ pub struct CleanupAnalysis {
     pub implicit_releases: Vec<ImplicitRelease>,
 }
 
+/// Marks every path at or below `path` uninitialized: its value left the
+/// place before the exit.
+fn moved_out(paths: &MovePaths, path: MovePathId, uninit_at: &mut BitSet, maybe_at: &mut BitSet) {
+    for below in paths.descendants_or_self(path) {
+        uninit_at.set(below.0);
+        maybe_at.clear(below.0);
+    }
+}
+
 /// The state of initialization at an exit, after the value of a return has
-/// left its place.
+/// left its place, and after the old value of the target of an allocation
+/// that may fail was released.
 fn edge_state(
     body: &Body,
     cfg: &Cfg,
@@ -406,18 +416,36 @@ fn edge_state(
     let from = cfg.index_of(edge.from);
     let mut uninit_at = uninit[from].clone();
     let mut maybe_at = maybe_init[from].clone();
+    let block = &body.blocks[edge.from.block.0];
     if edge.exit == Some(ExitKind::Return) {
-        let block = &body.blocks[edge.from.block.0];
-        if let TerminatorKind::Return(Operand::Place(place)) = &block.terminator.kind {
-            if moves_on_read(body, place) {
-                if let Some(path) = paths.get(place) {
-                    for below in paths.descendants_or_self(path) {
-                        uninit_at.set(below.0);
-                        maybe_at.clear(below.0);
-                    }
-                }
-            }
+        if let TerminatorKind::Return(Operand::Place(place)) = &block.terminator.kind
+            && moves_on_read(body, place)
+            && let Some(path) = paths.get(place)
+        {
+            moved_out(paths, path, &mut uninit_at, &mut maybe_at);
         }
+    }
+    // The error edge of an allocation that may fail (AZ-0145, the error edges
+    // of an allocation; F3 of the findings of BACKEND-66): the lowering
+    // releases the old value of the target before it calls the service, and
+    // the service writes the new address into the slot of the owner on
+    // success alone. So on that edge the target holds no value, although the
+    // tables at the point of the statement still say it does: its path is
+    // marked uninitialized here, as a move out of it. The ladder then never
+    // names the target for this edge, and releases it under its drop flag
+    // when another edge does: the flag is clear on this edge, since the
+    // release of the old value clears it ([`drop_flags`]). An unconditional
+    // rung would release the slot of the owner, which names a block released
+    // already, or no block.
+    if edge.exit == Some(ExitKind::ErrorBlock)
+        && let Some(statement) = block.statements.get(edge.from.index)
+        && let StatementKind::Init {
+            target,
+            can_fail: true,
+        } = &statement.kind
+        && let Some(path) = paths.get(target)
+    {
+        moved_out(paths, path, &mut uninit_at, &mut maybe_at);
     }
     (uninit_at, maybe_at)
 }
@@ -651,7 +679,15 @@ pub fn analyze_cleanup(
     }
     cleanups.sort_by_key(|cleanup| cleanup.position);
     result.cleanups = cleanups;
-    result.drop_flags = drop_flags(body, cfg, paths, &flags, sites, &released_at);
+    result.drop_flags = drop_flags(
+        body,
+        cfg,
+        paths,
+        &flags,
+        sites,
+        &released_at,
+        &result.implicit_releases,
+    );
     result.flags_on_entry = flags_on_entry(body, &result.drop_flags);
     result.diagnostics = ladder_flags_never_set(
         result
@@ -802,6 +838,7 @@ fn drop_flags(
     flags: &HashMap<MovePathId, usize>,
     sites: &[Site],
     released_at: &[(MovePathId, Position)],
+    assignments: &[ImplicitRelease],
 ) -> Vec<DropFlag> {
     let mut sorted: Vec<(MovePathId, usize)> =
         flags.iter().map(|(path, id)| (*path, *id)).collect();
@@ -862,6 +899,26 @@ fn drop_flags(
             // The positions in the order of the source: a scope exit lies
             // between the statements around it. The sort is stable: the
             // order of the points is kept for equal positions.
+            // An unconditional assignment release of the owner clears the
+            // flag too (AZ-0145, the error edges of an allocation): the
+            // lowering clears with a release the flags that guard it and
+            // those its tables list here, and an unconditional release reads
+            // none. The release of the old value of an owner runs before the
+            // service that may fail, and the ladder reads the flag on that
+            // error edge, where it must find it clear. A release under the
+            // flag clears it itself; a clear the tables already place at the
+            // line of the assignment is not repeated. The entries of the
+            // tables are kept as they are: two rules may clear one flag at
+            // the same position (a site and the move it reads), and the
+            // fixtures of TYPES-14 list both.
+            for release in assignments {
+                if paths.paths[leaf.0].place.base == release.local
+                    && release.mode == ReleaseMode::Always
+                    && !clear_at.iter().any(|at| at.line == release.position.line)
+                {
+                    clear_at.push(release.position);
+                }
+            }
             clear_at.sort();
             DropFlag {
                 id,

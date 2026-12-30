@@ -45,7 +45,7 @@ pub struct BodyBuilder {
     current: BlockId,
     scope: ScopeId,
     loops: Vec<LoopContext>,
-    raising_calls: usize,
+    raising_statements: usize,
 }
 
 impl BodyBuilder {
@@ -64,7 +64,7 @@ impl BodyBuilder {
             current: BlockId(0),
             scope: ScopeId(0),
             loops: Vec::new(),
-            raising_calls: 0,
+            raising_statements: 0,
         }
     }
 
@@ -134,9 +134,33 @@ impl BodyBuilder {
             .push(Statement::new(kind, position));
     }
 
-    /// `a = alloc ...`: `target` receives a fresh owned value.
+    /// `a = alloc ...`: `target` receives a fresh owned value. The
+    /// allocation cannot fail: the statement has no error edge.
     pub fn init(&mut self, target: Place, position: Position) {
-        self.push(StatementKind::Init { target }, position);
+        self.push(
+            StatementKind::Init {
+                target,
+                can_fail: false,
+            },
+            position,
+        );
+    }
+
+    /// `a = alloc ...` through a service that may fail: `target` receives a
+    /// fresh owned value when it succeeds, and the statement has an implicit
+    /// error edge from its point to the error block of the function. On that
+    /// edge the old value of `target` is released already (the assignment
+    /// releases it before the service is called) and the new one does not
+    /// exist (AZ-0145).
+    pub fn raising_init(&mut self, target: Place, position: Position) {
+        self.raising_statements += 1;
+        self.push(
+            StatementKind::Init {
+                target,
+                can_fail: true,
+            },
+            position,
+        );
     }
 
     /// `own b = a`: the value of `source` moves into `target`.
@@ -175,7 +199,8 @@ impl BodyBuilder {
     }
 
     /// A call. A call that may fail has an implicit error edge from its point
-    /// to the error block of the function.
+    /// to the error block of the function. A service without arguments (the
+    /// print service) is a call that reads nothing.
     pub fn call(
         &mut self,
         callee: &str,
@@ -184,7 +209,7 @@ impl BodyBuilder {
         position: Position,
     ) {
         if can_fail {
-            self.raising_calls += 1;
+            self.raising_statements += 1;
         }
         self.push(
             StatementKind::Call {
@@ -319,12 +344,12 @@ impl BodyBuilder {
     }
 
     /// Ends the body. A block still open ends with a return of no value at
-    /// `end`; a function with a call that may fail receives its error block,
-    /// which ends with a return of an error at `end`.
+    /// `end`; a function with a statement that may fail receives its error
+    /// block, which ends with a return of an error at `end`.
     pub fn finish(mut self, end: Position) -> Body {
         self.ensure_open();
         self.close(TerminatorKind::Return(Operand::None), end);
-        let error_block = if self.raising_calls == 0 {
+        let error_block = if self.raising_statements == 0 {
             None
         } else {
             let block = self.start_block(ScopeId(0));

@@ -307,7 +307,7 @@ impl<'a> Liveness<'a> {
 /// Whether the statement assigns a fresh value to its target.
 fn assigns(kind: &StatementKind) -> Option<Place> {
     match kind {
-        StatementKind::Init { target }
+        StatementKind::Init { target, .. }
         | StatementKind::Move { target, .. }
         | StatementKind::Copy { target, .. } => Some(target.clone()),
         StatementKind::SharedBorrow { result, .. }
