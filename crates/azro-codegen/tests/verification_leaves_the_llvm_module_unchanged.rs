@@ -1,0 +1,135 @@
+//! The property V of the card AZ-0152 on the LLVM module (`llvm23-1`): the
+//! module LLVM prints is the same for a verified file and for its ordinary
+//! twin, before the default pipeline and after it. The pairs are those of
+//! `crates/azro-verify-pipeline/tests/verification_leaves_the_typed_ir_unchanged.rs`:
+//! a file with contract clauses under the directive `@verify contracts`
+//! against the same file without its clauses, and a file that carries the
+//! directive without a clause against the same file without the directive.
+//! Each file goes through the native entry, [`compile_source`]: the gate, the
+//! erasure of the evidence, the translation, the lowering and the pipeline.
+//! A file whose `ensures` is false is refused before LLVM builds anything.
+
+#![cfg(feature = "llvm23-1")]
+
+use std::sync::{Mutex, MutexGuard};
+
+use azro_codegen::{CompileOptions, CompiledSlice, Optimization, SourceError, compile_source};
+
+/// LLVM's target initialisation is not a per-context service: the tests of
+/// this binary take this lock so that they do not initialise it concurrently.
+static LLVM: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    LLVM.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The directive of the verified files of these tests.
+const DIRECTIVE: &str = "@verify contracts\n";
+
+/// A file with a function that carries a `requires` and an `ensures`, one
+/// that carries an `ensures` alone and one that carries a `requires` alone.
+/// Every clause holds.
+const CLAUSES: &str = "fn clamp(x: int, lo: int, hi: int) -> int\n    requires lo <= hi\n    \
+                       ensures lo <= result and result <= hi\n    if x < lo:\n        \
+                       return lo\n    if x > hi:\n        return hi\n    x\n\n\
+                       fn identity(x: int) -> int\n    ensures result == x\n    x\n\n\
+                       fn small(x: int) -> int\n    requires x < 1000\n    x\n\n\
+                       ? clamp(150, 0, 100)\n? clamp(-5, 0, 100)\n? identity(7)\n? small(3)\n";
+
+/// [`CLAUSES`] with an `ensures` that does not hold: `identity` returns `x`.
+const FALSE_ENSURES: &str = "fn clamp(x: int, lo: int, hi: int) -> int\n    requires lo <= hi\n    \
+                             ensures lo <= result and result <= hi\n    if x < lo:\n        \
+                             return lo\n    if x > hi:\n        return hi\n    x\n\n\
+                             fn identity(x: int) -> int\n    ensures result == x + 1\n    x\n\n\
+                             fn small(x: int) -> int\n    requires x < 1000\n    x\n\n\
+                             ? clamp(150, 0, 100)\n? clamp(-5, 0, 100)\n? identity(7)\n\
+                             ? small(3)\n";
+
+/// A file that carries no clause.
+const NO_CLAUSE: &str = "fn add(a: int, b: int) -> int\n    a + b\n\n? add(1, 2)\n";
+
+/// The options of a compilation named `tag`: the default pipeline, a
+/// directory of its own.
+fn options(tag: &str) -> CompileOptions {
+    CompileOptions {
+        optimization: Optimization::Default,
+        out_dir: std::env::temp_dir().join(format!("azro-az0152-{tag}-{}", std::process::id())),
+        stem: "program".to_owned(),
+        target_triple: None,
+    }
+}
+
+/// `source` through the native entry, named `program`.
+fn compile(tag: &str, source: &str) -> CompiledSlice {
+    let options = options(tag);
+    let compiled = compile_source(source, "program", &options)
+        .unwrap_or_else(|error| panic!("{tag}: the file does not compile: {error}"));
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    compiled
+}
+
+/// The twin of `source` without the lines of its proof evidence: the
+/// directive and the clauses removed, every other line as written.
+fn without_evidence(source: &str) -> String {
+    source
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("@verify")
+                && !line.starts_with("requires ")
+                && !line.starts_with("ensures ")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// The two compilations give the same LLVM module, before and after the
+/// pipeline.
+fn assert_same_module(verified: &CompiledSlice, plain: &CompiledSlice) {
+    assert!(
+        verified.ir_before.contains("@azro_program_main("),
+        "the text is the module of the program:\n{}",
+        verified.ir_before
+    );
+    assert_eq!(
+        verified.ir_before, plain.ir_before,
+        "the module before the pipeline"
+    );
+    assert_eq!(
+        verified.ir_after, plain.ir_after,
+        "the module after the pipeline"
+    );
+}
+
+#[test]
+fn a_file_with_clauses_lowers_to_the_module_of_the_file_without_them() {
+    let _guard = lock();
+    let source = format!("{DIRECTIVE}{CLAUSES}");
+    // The gate admits the verified file: the native entry compiles it.
+    let verified = compile("clauses_verified", &source);
+    let plain = compile("clauses_plain", &without_evidence(&source));
+    assert_same_module(&verified, &plain);
+}
+
+#[test]
+fn a_file_with_the_directive_alone_lowers_to_the_module_of_the_file_without_it() {
+    let _guard = lock();
+    let source = format!("{DIRECTIVE}{NO_CLAUSE}");
+    let verified = compile("directive_verified", &source);
+    let plain = compile("directive_plain", NO_CLAUSE);
+    assert_same_module(&verified, &plain);
+}
+
+#[test]
+fn a_file_whose_ensures_is_false_is_refused_before_llvm() {
+    let _guard = lock();
+    let source = format!("{DIRECTIVE}{FALSE_ENSURES}");
+    let options = options("false_ensures");
+    let error =
+        compile_source(&source, "program", &options).expect_err("the gate refuses the file");
+    assert!(
+        matches!(error, SourceError::Translate(ref refusal) if refusal.len() == 1),
+        "{error}"
+    );
+    assert!(!options.out_dir.join("program.before.ll").exists());
+}
