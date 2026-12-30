@@ -246,3 +246,241 @@ fn a_verified_file_whose_top_level_is_empty_is_admitted_with_its_module_body() {
         lines(&report)
     );
 }
+
+/// A user function named `module` (the condition C1 of VERIFY-40): the
+/// module body comes after the functions of the file, so a call of
+/// `module(...)` at the top level has the user's function as its callee,
+/// and its `requires` is an obligation of the module body, as the `requires`
+/// of any callee is. A gate that pushed the body first would make the body
+/// its own callee, and the clause would be decided by a function that
+/// carries none.
+#[test]
+fn a_user_function_named_module_is_the_callee_of_a_call_at_the_top_level() {
+    let callee = "fn module(x: int) -> int:\n    requires x < 1000\n    x\n\n";
+
+    // A breaking argument: one violation on the module body, at the call,
+    // and nothing outside the fragment.
+    let source = format!("{DIRECTIVE}{callee}? module(2000)\n");
+    let report = report_of(&source);
+    let failed = report.failed();
+    assert_eq!(
+        failed.len(),
+        1,
+        "one refused obligation, the call of `module` at the top level: {}",
+        lines(&report)
+    );
+    assert_eq!(failed[0].function, module_body(), "{}", lines(&report));
+    assert_eq!(failed[0].property, Property::Contracts);
+    assert_eq!(line_of(&failed[0]), Some(7), "{}", lines(&report));
+    assert!(
+        matches!(failed[0].outcome, Outcome::Violation { .. }),
+        "{}",
+        lines(&report)
+    );
+    assert!(report.diagnostics.is_empty(), "{}", lines(&report));
+    assert!(!report.artifact_permitted, "{}", lines(&report));
+    // The native entry refuses the file with the single refusal of the gate.
+    let module = azro_parser::parse(&source).expect("the source parses");
+    let diagnostics =
+        translate_module(&module, "program", &source).expect_err("the gate refuses the file");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].function, MODULE_BODY);
+    assert_eq!((diagnostics[0].line, diagnostics[0].column), (1, 1));
+
+    // A satisfying argument: the gate admits the file, the obligation of the
+    // call is PROVEN on the module body, and no other is refused.
+    let source = format!("{DIRECTIVE}{callee}? module(3)\n");
+    let report = report_of(&source);
+    assert!(report.diagnostics.is_empty(), "{}", lines(&report));
+    assert!(report.failed().is_empty(), "{}", lines(&report));
+    assert!(report.artifact_permitted, "{}", lines(&report));
+    let call = contracts_at(&report, MODULE_BODY, 7);
+    assert_eq!(call.len(), 1, "{}", lines(&report));
+    assert!(
+        matches!(call[0].outcome, Outcome::Proven { .. }),
+        "{}",
+        lines(&report)
+    );
+
+    // The native entry refuses the file by the name of the function: the
+    // name `module` is that of the module body, before anything is
+    // translated; the artifact of the gate is not produced.
+    let module = azro_parser::parse(&source).expect("the source parses");
+    let diagnostics = translate_module(&module, "program", &source)
+        .expect_err("the native entry refuses the name");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].function, MODULE_BODY);
+    assert_eq!(
+        (diagnostics[0].line, diagnostics[0].column),
+        (3, 1),
+        "the definition of the function, the first statement of the file",
+    );
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("a function named `module`, which is the name of the module body"),
+        "{}",
+        diagnostics[0].message
+    );
+}
+
+/// A callee defined after the top-level call (the condition C2 of
+/// VERIFY-40): every function of the file is a callee wherever it is
+/// defined, so the call is checked against its `requires` at its line.
+#[test]
+fn a_callee_defined_after_the_top_level_call_is_checked_at_the_call() {
+    let source = format!("{DIRECTIVE}? small(2000)\n{SMALL}");
+    let report = report_of(&source);
+    let failed = report.failed();
+    assert_eq!(failed.len(), 1, "{}", lines(&report));
+    assert_eq!(failed[0].function, module_body(), "{}", lines(&report));
+    assert_eq!(failed[0].property, Property::Contracts);
+    assert_eq!(line_of(&failed[0]), Some(3), "{}", lines(&report));
+    assert!(
+        matches!(failed[0].outcome, Outcome::Violation { .. }),
+        "{}",
+        lines(&report)
+    );
+    assert!(report.diagnostics.is_empty(), "{}", lines(&report));
+    assert!(!report.artifact_permitted, "{}", lines(&report));
+
+    // The satisfying argument: admitted by the gate and translated.
+    let source = format!("{DIRECTIVE}? small(3)\n{SMALL}");
+    let report = report_of(&source);
+    assert!(report.diagnostics.is_empty(), "{}", lines(&report));
+    assert!(report.failed().is_empty(), "{}", lines(&report));
+    assert!(report.artifact_permitted, "{}", lines(&report));
+    let call = contracts_at(&report, MODULE_BODY, 3);
+    assert_eq!(call.len(), 1, "{}", lines(&report));
+    assert!(
+        matches!(call[0].outcome, Outcome::Proven { .. }),
+        "{}",
+        lines(&report)
+    );
+    let module = azro_parser::parse(&source).expect("the source parses");
+    assert!(
+        translate_module(&module, "program", &source).is_ok(),
+        "the native entry translates the admitted file"
+    );
+}
+
+/// A call in a branch of an `if` at the top level (the condition C2 of
+/// VERIFY-40): the branch of the module body is a branch of a function, and
+/// the call in it is a call site.
+#[test]
+fn a_call_in_a_branch_of_the_top_level_is_a_call_site() {
+    let top = "let c = 1\nif c != 0:\n    ? small({})\n";
+    for (argument, outcome) in [("2000", "violation"), ("3", "proven")] {
+        let source = format!("{DIRECTIVE}{SMALL}{}", top.replace("{}", argument));
+        let report = report_of(&source);
+        // Nothing is outside the fragment: the `if` and its assignment are
+        // translated.
+        assert!(
+            report.diagnostics.is_empty(),
+            "{outcome}: {}",
+            lines(&report)
+        );
+        let call = contracts_at(&report, MODULE_BODY, 9);
+        assert_eq!(call.len(), 1, "{outcome}: {}", lines(&report));
+        match outcome {
+            "violation" => {
+                assert!(
+                    matches!(call[0].outcome, Outcome::Violation { .. }),
+                    "{}",
+                    lines(&report)
+                );
+                assert_eq!(report.failed().len(), 1, "{}", lines(&report));
+                assert!(!report.artifact_permitted, "{}", lines(&report));
+            }
+            _ => {
+                assert!(
+                    matches!(call[0].outcome, Outcome::Proven { .. }),
+                    "{}",
+                    lines(&report)
+                );
+                assert!(report.failed().is_empty(), "{}", lines(&report));
+                assert!(report.artifact_permitted, "{}", lines(&report));
+            }
+        }
+    }
+}
+
+/// A non-empty top level under `@verify all` (the condition C2 of
+/// VERIFY-40): the module body is verified like a function on every
+/// property, and its call is checked against the `requires` of its callee.
+#[test]
+fn a_non_empty_top_level_under_all_is_verified_like_a_function() {
+    // A breaking argument: the contracts of the module body are violated at
+    // the call alone; its other properties hold.
+    let source = format!("@verify all\n\n{SMALL}? small(2000)\n");
+    let report = report_of(&source);
+    assert!(report.diagnostics.is_empty(), "{}", lines(&report));
+    assert!(!report.artifact_permitted, "{}", lines(&report));
+    let failed = report.failed();
+    assert_eq!(failed.len(), 1, "{}", lines(&report));
+    assert_eq!(failed[0].function, module_body(), "{}", lines(&report));
+    assert_eq!(failed[0].property, Property::Contracts);
+    assert_eq!(line_of(&failed[0]), Some(7), "{}", lines(&report));
+    assert!(
+        matches!(failed[0].outcome, Outcome::Violation { .. }),
+        "{}",
+        lines(&report)
+    );
+    for property in [
+        Property::Memory,
+        Property::Init,
+        Property::Bounds,
+        Property::Unsafe,
+    ] {
+        let findings: Vec<&Finding> = report
+            .findings()
+            .iter()
+            .filter(|finding| finding.function == module_body() && finding.property == property)
+            .collect();
+        assert!(!findings.is_empty(), "{property:?}: {}", lines(&report));
+        assert!(
+            findings.iter().all(|finding| matches!(
+                finding.outcome,
+                Outcome::Proven { .. } | Outcome::NotApplicable { .. }
+            )),
+            "{property:?}: {}",
+            lines(&report)
+        );
+    }
+
+    // A satisfying argument: the file is admitted under `all`, with the six
+    // properties of the module body proved or not applicable, and the
+    // native entry translates it.
+    let source = format!("@verify all\n\n{SMALL}? small(3)\n");
+    let report = report_of(&source);
+    assert!(report.diagnostics.is_empty(), "{}", lines(&report));
+    assert!(report.failed().is_empty(), "{}", lines(&report));
+    assert!(report.artifact_permitted, "{}", lines(&report));
+    for property in [
+        Property::Memory,
+        Property::Init,
+        Property::Bounds,
+        Property::Unsafe,
+        Property::Contracts,
+    ] {
+        let findings: Vec<&Finding> = report
+            .findings()
+            .iter()
+            .filter(|finding| finding.function == module_body() && finding.property == property)
+            .collect();
+        assert!(!findings.is_empty(), "{property:?}: {}", lines(&report));
+        assert!(
+            findings.iter().all(|finding| matches!(
+                finding.outcome,
+                Outcome::Proven { .. } | Outcome::NotApplicable { .. }
+            )),
+            "{property:?}: {}",
+            lines(&report)
+        );
+    }
+    let module = azro_parser::parse(&source).expect("the source parses");
+    assert!(
+        translate_module(&module, "program", &source).is_ok(),
+        "the native entry translates the admitted file"
+    );
+}

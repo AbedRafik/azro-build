@@ -57,8 +57,9 @@ const LAST_USE: &str = "fn f() mem explicit -> int:\n    own a = alloc int(1)\n 
                         own b = alloc int(2)\n    let t = *a + *b\n    return t\n";
 
 /// What the front end says of `source`: the error of the lexer or of the
-/// parser, the first diagnostic of the translation with its position, or the
-/// analysis the translation publishes for the function `f`.
+/// parser, the first diagnostic of the translation with its position and
+/// the number of diagnostics, or the analysis the translation publishes for
+/// the function `f`.
 fn verdict(source: &str) -> Result<ExplicitFunction, String> {
     let module = parse(source).map_err(|error| format!("{error}"))?;
     match translate_module_with_ownership(&module, "shape", source) {
@@ -66,10 +67,17 @@ fn verdict(source: &str) -> Result<ExplicitFunction, String> {
             .explicit
             .remove("f")
             .expect("a function `f` of the explicit domain")),
-        Err(TranslateError::Outside(diagnostics)) => Err(format!(
-            "{} at {}:{}",
-            diagnostics[0].message, diagnostics[0].line, diagnostics[0].column
-        )),
+        Err(TranslateError::Outside(diagnostics)) => {
+            let first = &diagnostics[0];
+            Err(format!(
+                "{} at {}:{} ({} diagnostic{})",
+                first.message,
+                first.line,
+                first.column,
+                diagnostics.len(),
+                if diagnostics.len() == 1 { "" } else { "s" }
+            ))
+        }
         Err(TranslateError::Ownership(refusal)) => {
             panic!("an ownership refusal: {:?}", refusal.describe())
         }
@@ -86,18 +94,22 @@ fn refused_before_the_analysis(source: &str, rule: &str) {
 fn the_shape_of_o2_is_refused_by_the_front_end_before_the_analysis() {
     // The call that may fail: `!` is no character of the lexer.
     refused_before_the_analysis(SHAPE, "lex error: 8:9: unexpected character `!`");
-    // The move out of a leaf: `move` names nothing. The translation reports
-    // the second move alone (6:13); a single move is reported at its own line.
+    // The move out of a leaf: `move` names nothing. The translation stops
+    // at the first construct outside the subset of a function, so the first
+    // move alone is reported, at 6:13 (the `move` of the sixth line); the
+    // second, on the seventh, is not reached (F-T17-4 of TYPES-17: one of
+    // two identical diagnostics, by design). A single move is reported at
+    // its own line.
     refused_before_the_analysis(
         MOVES,
-        "`move`, which is neither a parameter nor a local of the function at 6:13",
+        "`move`, which is neither a parameter nor a local of the function at 6:13 (1 diagnostic)",
     );
     refused_before_the_analysis(
         MOVE,
-        "`move`, which is neither a parameter nor a local of the function at 5:13",
+        "`move`, which is neither a parameter nor a local of the function at 5:13 (1 diagnostic)",
     );
     // The leaf itself: a field access is outside the subset.
-    refused_before_the_analysis(LEAVES, "a field access at 6:13");
+    refused_before_the_analysis(LEAVES, "a field access at 6:13 (1 diagnostic)");
     // An owner with leaves: an explicit block holds one value.
     refused_before_the_analysis(AGGREGATE, "parse error: 2:28");
     // An owner of a handle: no form declares one.
