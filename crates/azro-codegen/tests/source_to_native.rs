@@ -383,11 +383,3 @@ fn the_translated_while_cases_pass_the_verifier_of_the_typed_ir() {
 fn a_syntax_error_is_refused_by_the_parser_before_the_translation() {
     source::syntax_error_is_refused_by_the_parser();
 }
-
-/// Temporary, withdrawn before the final run: a case of the corpus that
-/// prints before it fails (`fn_arity_error` records a line before its
-/// error), given to `check` to show its refusal on a real case.
-#[test]
-fn temporary_the_refusal_on_a_case_that_prints_before_it_fails() {
-    check("fn_arity_error");
-}
