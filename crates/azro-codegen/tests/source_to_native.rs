@@ -1956,6 +1956,31 @@ fn a_signal_in_the_body_of_a_finally_is_refused_by_name() {
     }
 }
 
+/// AZ-0175: a `try` written in a `finally` is lifted into one function and
+/// called on both paths of the `try` of the `finally`. The loop runs the
+/// body of the `try` with `1`, then with `0`: the `finally` runs on the
+/// normal path, where the nested `try` raises and catches, and on the caught
+/// path, where the clause runs then the `finally`; the outputs come in the
+/// order of the paths and the program ends with the status 0. The text of
+/// the caught error is the text of the error, `type error: inner` as R44
+/// spells `raise "inner"`.
+#[test]
+fn a_try_in_a_finally_is_lifted_once_and_called_on_both_paths_natively() {
+    let output = native_source(
+        "? \"a\"\nfor k in [1, 0]\n    try\n        ? 1 // k\n    catch e\n        ? \
+         \"caught\"\n    finally\n        try\n            raise \"inner\"\n        catch e\n            ? \
+         e\n? \"end\"\n",
+        "try_in_finally",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "a\n1\ntype error: inner\ncaught\ntype error: inner\nend\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
 /// AZ-0160 (C5 of the review VERIFY-81): a store of a value without a handle
 /// into a module-level binding frees the value its slot rooted, seen on the
 /// smallest heap the collector serves. A branch on a constant keeps one value
