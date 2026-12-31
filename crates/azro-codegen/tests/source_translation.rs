@@ -528,13 +528,13 @@ fn the_concatenation_of_strings_with_an_augmented_assignment_translates() {
 }
 
 /// A string built at run time otherwise than by `+` is refused by name: the
-/// repetition with `*`, the interpolation, an index and a slice; the cases
-/// that build one are refused with the construct of the first one.
+/// repetition with `*`, an index and a slice (the interpolation translates
+/// since AZ-0161; `interpolation.rs` of `azro-verify-pipeline` binds it); the
+/// cases that build one are refused with the construct of the first one.
 #[test]
 fn a_string_built_at_run_time_otherwise_than_by_concatenation_is_refused_by_name() {
     for (source, construct) in [
         ("? \"ab\" * 3\n", "the operator `*` on a `str`"),
-        ("name = \"x\"\n? $\"a $name\"\n", "an interpolated string"),
         ("s = \"abc\"\n? s[0]\n", "an index"),
         ("s = \"abc\"\n? s[1:3]\n", "a slice"),
     ] {

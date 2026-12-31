@@ -45,7 +45,9 @@
 //! R3 and R44 spell a value through one function, [`value_text`]: the print
 //! writes its text and one line, and the `raise` of a value (R44) stores it
 //! after `type error: `, so a value of any kind is raised in the words the
-//! language prints it (AZ-0157).
+//! language prints it (AZ-0157). R51 builds the text of a value as a managed
+//! string box, on the same spelling: the part of an interpolated string the
+//! translation does not know to be a string (AZ-0161).
 //!
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
 //! Rust type crosses the boundary (7). R1 to R17 create no managed object;
@@ -1532,6 +1534,82 @@ pub unsafe extern "C" fn azro_err_raise_value(ctx: *mut AzroThread, v: *const Az
                     unspellable(value, &error)
                 )),
             ),
+        }
+    })
+}
+
+/// R51: `azro_status_t azro_value_text(azro_thread_t* ctx, const azro_value_t* v, azro_value_t* out)`.
+///
+/// The text of a value as the print spells it (AZ-0161): `*out` receives,
+/// on `AZ_OK` alone, the box `AZVK_STR` of a new managed string holding the
+/// text [`value_text`] spells for `v`, built as R18 builds its result. The
+/// text is completed in host memory first (nothing collects meanwhile, M3),
+/// its length in characters is tested against the limit of a string before
+/// anything is allocated (the error 13), then one allocation roots the
+/// string in a new handle the caller releases on every exit (R19). A null
+/// `v` and a box no arm spells are `AZ_ERR_INTERNAL`, named as R3 names
+/// them; an exhausted heap is the error 15 and a target without a managed
+/// heap the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `v` points to a box
+/// borrowed for the call; `out` is a caller-owned 16-byte slot, written only
+/// on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_value_text(
+    ctx: *mut AzroThread,
+    v: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_value_text", || {
+        // SAFETY: `v` points to a box borrowed for the call.
+        let Some(value) = (unsafe { v.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_value_text received no box")),
+            );
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let text = match value_text(unsafe { &mut *ctx }, value) {
+            Ok(text) => text,
+            Err(error) => {
+                return set_error(
+                    ctx,
+                    err::INTERNAL,
+                    internal(format_args!(
+                        "azro_value_text received {}",
+                        unspellable(value, &error)
+                    )),
+                );
+            }
+        };
+        // The limit is tested before any allocation: the characters of a
+        // UTF-8 text are its bytes that do not continue a sequence.
+        let characters = text.iter().filter(|byte| *byte & 0xC0 != 0x80).count();
+        if characters > heap::STRING_CHAR_LIMIT {
+            return set_error(
+                ctx,
+                err::SIZE_LIMIT,
+                HeapError::SizeLimit {
+                    limit: heap::STRING_CHAR_LIMIT,
+                }
+                .text(),
+            );
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        match heap::new_string(unsafe { &mut *ctx }, &text) {
+            Ok(string) => {
+                let box_ = AzroValue {
+                    meta: u64::from(kind::STR) | ((text.len() as u64) << 8),
+                    payload: string.handle().bits(),
+                };
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = box_ };
+                err::OK
+            }
+            Err(error) => error.code(),
         }
     })
 }

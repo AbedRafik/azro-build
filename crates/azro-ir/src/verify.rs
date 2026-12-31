@@ -313,6 +313,7 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::Unary { operand, .. }
         | Op::DynUnop { operand, .. }
         | Op::Print { operand }
+        | Op::ValueText { operand }
         | Op::MemBlockAlloc { value: operand, .. }
         | Op::MemBlockBorrow { owner: operand }
         | Op::MemBlockRead { pointer: operand }
@@ -509,6 +510,7 @@ fn op_name(op: &Op) -> String {
         Op::ClosureGet { .. } => "closure.get",
         Op::ErrTake => "err.take",
         Op::ErrCode => "err.code",
+        Op::ValueText { .. } => "value.text",
         Op::ListMap { .. } => "list.map",
         Op::ListFilter { .. } => "list.filter",
         Op::ClassNew { .. } => "class.new",
@@ -643,6 +645,8 @@ fn row_result(op: &Op) -> Option<Type> {
         // frontend does not know (AZ-0066, slice 2).
         Op::ClosureGet { .. } | Op::ErrTake => Some(Type::Dynamic),
         Op::ErrCode => Some(Type::Int),
+        // The text of a value is a box of kind `AZVK_STR` (AZ-0161).
+        Op::ValueText { .. } => Some(Type::Dynamic),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
@@ -1358,6 +1362,8 @@ fn raises(op: &Op) -> bool {
         | Op::LoadLocal { .. }
         | Op::DynTruthy { .. }
         | Op::ErrTake
+        // R51 returns a status (AZ-0161).
+        | Op::ValueText { .. }
         | Op::Call { catch: None, .. }
         | Op::DynCall { .. }
         | Op::Print { .. }
@@ -2092,6 +2098,7 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                 })?,
                 Op::KindTest { operand: value, .. }
                 | Op::Print { operand: value }
+                | Op::ValueText { operand: value }
                 | Op::DynUnop { operand: value, .. } => takes(operand(value, 1), A_BOX, is_box)?,
                 Op::DynBinop { lhs, rhs, .. } => {
                     takes(operand(lhs, 1), A_BOX, is_box)?;

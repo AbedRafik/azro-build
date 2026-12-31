@@ -139,6 +139,7 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         | Op::TupleNew { .. }
         | Op::ListLen { .. }
         | Op::ErrTake
+        | Op::ValueText { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. }

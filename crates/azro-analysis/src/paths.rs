@@ -614,6 +614,8 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::ConstStr(_) => Some(Sym::Tainted("const.str".to_owned())),
         // The two reads of the pending error (AZ-0157): pure reads of a value the analysis does not model.
         Op::ErrTake | Op::ErrCode => Some(Sym::Tainted("err".to_owned())),
+        // The text of a value (AZ-0161): a string box the analysis does not model.
+        Op::ValueText { .. } => Some(Sym::Tainted("value.text".to_owned())),
         Op::ConstNone => Some(Sym::Tainted("const.none".to_owned())),
         Op::Box { .. } => Some(Sym::Tainted("box".to_owned())),
         Op::Unbox { .. } => Some(Sym::Tainted("unbox".to_owned())),

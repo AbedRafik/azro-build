@@ -417,6 +417,16 @@ macro_rules! case {
 }
 
 case!(bindings_assign_compiles_from_source, "bindings_assign");
+/// AZ-0161: the interpolated string of the corpus, against its recording.
+case!(
+    string_interpolation_compiles_from_source,
+    "string_interpolation"
+);
+/// AZ-0161: the two inherited methods return an interpolated string.
+case!(
+    syntax_inheritance_compiles_from_source,
+    "syntax_inheritance"
+);
 case!(fn_define_call_compiles_from_source, "fn_define_call");
 case!(
     fn_recursion_depth_200_compiles_from_source,
@@ -925,8 +935,8 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// its instances).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 42);
-    assert_eq!(source::ACCEPTED_L1.len(), 68);
+    assert_eq!(ACCEPTED.len(), 43);
+    assert_eq!(source::ACCEPTED_L1.len(), 69);
 }
 
 macro_rules! refused {

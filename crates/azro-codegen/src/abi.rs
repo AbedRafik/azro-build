@@ -60,6 +60,15 @@ pub const R18_DECLARE: &str = "declare i32 @azro_str_concat(ptr, ptr, ptr, ptr)"
 /// cleared; with nothing pending the service raises `AZ_ERR_INTERNAL`.
 pub const R42_ERR_TAKE: &str = "azro_err_take";
 pub const R42_DECLARE: &str = "declare i32 @azro_err_take(ptr, ptr)";
+/// R51, the text of a value (AZ-0161): `azro_status_t azro_value_text(azro_thread_t*
+/// ctx, const azro_value_t* v, azro_value_t* out)`. The box `AZVK_STR` of a
+/// new managed string holding the text of `*v` as the print spells it is
+/// written to `out` on `AZ_OK`; the handle is the caller's, released through
+/// R19 on every exit. It may collect; it raises the error 7 for a box it
+/// cannot spell, the error 13 over the limit of a string, the error 15 on an
+/// exhausted heap and the error 14 on a target without a managed heap.
+pub const R51_VALUE_TEXT: &str = "azro_value_text";
+pub const R51_DECLARE: &str = "declare i32 @azro_value_text(ptr, ptr, ptr)";
 /// R43, the restore of an error (AZ-0157): `azro_status_t
 /// azro_err_restore(azro_thread_t* ctx, int32_t code, const azro_value_t* text)`.
 pub const R43_ERR_RESTORE: &str = "azro_err_restore";
@@ -336,6 +345,9 @@ pub const SLICE_SUBSET: &str = "int and bool constants and bindings, a float con
      the concatenation of two strings with + and += (each operand a static string or a managed \
      one; the result is a managed string behind a handle, it prints through print, is released \
      on every exit of the function and does not cross a function boundary), \
+     the interpolated string `$\"text$name\"` and `$\"${expr}\"` (a literal part, a part the \
+     translation knows to be a string as its own box, any other part spelled as the print \
+     spells it through R51, joined left to right as concatenations), \
      the list literal, the index of a list (a negative index counts from the \
      end), the assignment to an index, `append` and `len` of a list (the list \
      lives on the managed heap behind a handle, prints as the retired \
@@ -517,6 +529,7 @@ mod tests {
             "the conversion float(x) of an int or of a string literal",
             "int, bool and str comparisons (two str values by the lexicographic order of their UTF-8 bytes",
             "the concatenation of two strings with + and += (each operand a static string or a managed one",
+            "the interpolated string `$\"text$name\"` and `$\"${expr}\"`",
             "is released on every exit of the function and does not cross a function boundary",
             "the list literal, the index of a list (a negative index counts from the end)",
             "the dict literal, the index of a dict by a key, the assignment by a key, the attribute of a dict as a key",
@@ -547,6 +560,9 @@ mod tests {
         assert_eq!(R43_DECLARE, "declare i32 @azro_err_restore(ptr, i32, ptr)");
         assert_eq!(R44_ERR_RAISE_VALUE, "azro_err_raise_value");
         assert_eq!(R44_DECLARE, "declare i32 @azro_err_raise_value(ptr, ptr)");
+        // The text of a value (AZ-0161): R51, numbered after the class.
+        assert_eq!(R51_VALUE_TEXT, "azro_value_text");
+        assert_eq!(R51_DECLARE, "declare i32 @azro_value_text(ptr, ptr, ptr)");
         assert_eq!(R19_RELEASE_HANDLE, "azro_rt_release_handle");
         assert_eq!(
             R18_DECLARE,

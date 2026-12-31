@@ -42,6 +42,8 @@ pub const ACCEPTED: &[&str] = &[
     "syntax_bitwise_operators",
     // The class (AZ-0158).
     "syntax_class",
+    // Inheritance with an interpolated string in a method (AZ-0161).
+    "syntax_inheritance",
     "syntax_conditional_expression",
     "syntax_import",
     "syntax_power",
@@ -131,6 +133,8 @@ pub const ACCEPTED_L1: &[&str] = &[
     "syntax_raise_try_finally",
     "try_catch_runtime_error",
     "try_catch_uncaught_error",
+    // The interpolated string (AZ-0161).
+    "string_interpolation",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

@@ -5192,6 +5192,12 @@ mod scenarios {
         super::classes::survival_scenario();
     }
 
+    /// R51 spells an int and R18 joins it to a static string; the binding
+    /// alone roots the result across a pause (AZ-0161).
+    fn value_text_string() {
+        super::value_text::string_scenario();
+    }
+
     /// R44 raises a built string as the type error with the text of R3
     /// (AZ-0157).
     fn raised_string() {
@@ -5300,6 +5306,7 @@ mod scenarios {
         a_tuple_in_a_global_slot_survives_a_moving_collection => a_tuple_in_a_global_slot_survives_a_moving_collection_under_the_hook,
         a_map_whose_callback_answers_a_tuple_releases_its_handle => a_map_whose_callback_answers_a_tuple_releases_its_handle_under_the_hook,
         the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container => the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container_under_the_hook,
+        value_text_string => a_built_interpolation_rooted_by_a_global_slot_alone_survives_a_pause_under_the_hook,
         raised_string => a_raised_managed_string_is_the_type_error_with_the_text_of_the_print_under_the_hook,
         raised_list => a_raised_list_is_the_type_error_with_the_text_of_the_print_under_the_hook,
         raised_dict => a_raised_dict_is_the_type_error_with_the_text_of_the_print_under_the_hook,
@@ -5356,6 +5363,7 @@ mod scenarios {
         the_tuple_compares_by_its_elements_inside_a_list => the_tuple_compares_by_its_elements_inside_a_list_without_the_hook,
         a_tuple_in_a_global_slot_survives_a_moving_collection => a_tuple_in_a_global_slot_survives_a_moving_collection_without_the_hook,
         a_map_whose_callback_answers_a_tuple_releases_its_handle => a_map_whose_callback_answers_a_tuple_releases_its_handle_without_the_hook,
+        value_text_string => a_built_interpolation_rooted_by_a_global_slot_alone_survives_a_pause_without_the_hook,
         raised_string => a_raised_managed_string_is_the_type_error_with_the_text_of_the_print_without_the_hook,
         raised_list => a_raised_list_is_the_type_error_with_the_text_of_the_print_without_the_hook,
         raised_dict => a_raised_dict_is_the_type_error_with_the_text_of_the_print_without_the_hook,
@@ -7813,5 +7821,97 @@ mod raised_values {
         raises_as_it_prints("a closure", &closure, "<function <lambda 1:2>>", &mut ctx);
         release(&mut ctx, &closure);
         assert_eq!(ctx.roots().live_slots(), 0);
+    }
+}
+
+/// The text of a value (R51, AZ-0161): `$"n = ${n}"` with `n = 42` is the
+/// `value.text` of the box of `42`, joined by R18 to the literal part; a
+/// module-level binding roots the result by its global slot alone, and a
+/// forced pause that moves it is followed by a read back intact.
+#[cfg(all(unix, feature = "managed-heap"))]
+mod value_text {
+    use crate::err;
+    use crate::heap;
+    use crate::{
+        AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH, azro_rt_global_register,
+        azro_rt_release_handle, azro_str_concat, azro_value_text, kind,
+    };
+
+    /// A thread bound as the mutator of a heap of 8 MiB.
+    fn thread() -> Box<AzroThread> {
+        heap::initialize(8 * 1024 * 1024).expect("the heap starts");
+        let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+        heap::bind(&mut ctx).expect("the thread binds");
+        ctx
+    }
+
+    fn int_box(value: i64) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::INT),
+            payload: value as u64,
+        }
+    }
+
+    fn static_box(text: &[u8]) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::STR_STATIC) | ((text.len() as u64) << 8),
+            payload: text.as_ptr() as u64,
+        }
+    }
+
+    /// R51 on `value`, through the service of the ABI.
+    fn text_of(ctx: &mut AzroThread, value: &AzroValue) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live and
+        // `out` is the caller's slot.
+        let status = unsafe { azro_value_text(&mut *ctx, value, &mut out) };
+        (status, out)
+    }
+
+    pub(super) fn string_scenario() {
+        let mut ctx = thread();
+        let (status, text) = text_of(&mut ctx, &int_box(42));
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(text.kind(), kind::STR);
+        assert_eq!(ctx.roots().live_slots(), 1, "R51 roots its string once");
+        let literal = static_box(b"n = ");
+        let mut joined = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: as above; the literal is static and `joined` is the caller's slot.
+        let status = unsafe { azro_str_concat(&mut *ctx, &literal, &text, &mut joined) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(
+            unsafe { azro_rt_release_handle(&mut *ctx, text.payload) },
+            err::OK
+        );
+        // The frame ends: the global slot of a binding roots the string alone.
+        // SAFETY: `ctx` is live and bound; the handle names a live slot.
+        let mut handle = 0u64;
+        let status = unsafe { azro_rt_global_register(&mut *ctx, joined.payload, &mut handle) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(
+            unsafe { azro_rt_release_handle(&mut *ctx, joined.payload) },
+            err::OK
+        );
+        assert_eq!(ctx.roots().live_slots(), 0);
+        let before = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let after = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert_ne!(before, after, "the string is moved by the pause");
+        assert!(heap::is_live(after));
+        let binding = AzroValue {
+            meta: joined.meta,
+            payload: handle,
+        };
+        let read = heap::with_string_handle(&mut ctx, binding.payload, |bytes| bytes.to_vec())
+            .expect("the binding reads through its global handle");
+        assert_eq!(read, b"n = 42");
+        assert_eq!(ctx.pending_error, err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
     }
 }

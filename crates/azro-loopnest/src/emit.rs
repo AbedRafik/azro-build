@@ -547,6 +547,7 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         | Unary { operand, .. }
         | DynUnop { operand, .. }
         | Print { operand }
+        | ValueText { operand }
         // The explicit domain (AZ-0145, `EXPLICIT_DOMAIN_WIRING_PLAN.md`): one operand each.
         | MemBlockAlloc { value: operand, .. }
         | MemBlockBorrow { owner: operand }

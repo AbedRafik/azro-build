@@ -454,6 +454,10 @@ struct Abi<'ctx> {
     /// R42 to R44 (AZ-0157): the take of a pending error, its restore and
     /// the raise of a value; declared for every module.
     err_take: Option<FunctionValue<'ctx>>,
+    /// R51, the text of a value as a managed string (AZ-0161).
+    value_text: Option<FunctionValue<'ctx>>,
+    /// R51, the text of a value as a managed string (AZ-0161).
+    value_text: Option<FunctionValue<'ctx>>,
     err_restore: Option<FunctionValue<'ctx>>,
     err_raise_value: Option<FunctionValue<'ctx>>,
     /// R16, the annotation check (AZ-0099, slice 4b).
@@ -1001,6 +1005,8 @@ impl<'ctx> Abi<'ctx> {
             global_store: None,
             undefined_name: None,
             err_take: None,
+            value_text: None,
+            value_text: None,
             err_restore: None,
             err_raise_value: None,
             list_has,
@@ -1066,6 +1072,8 @@ fn raises(op: &Op) -> bool {
             }
             | Op::Call { .. }
             | Op::ErrTake
+            // R51 returns a status (AZ-0161).
+            | Op::ValueText { .. }
             | Op::DynCall { .. }
             | Op::Print { .. }
             | Op::DynBinop { .. }
@@ -1352,6 +1360,20 @@ pub fn lower_module_with_releases<'ctx>(
         Abi::fn_type(
             &abi.void,
             &[
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+            ],
+            Some(BasicTypeEnum::IntType(abi.i32)),
+        ),
+        None,
+    ));
+    // R51 (AZ-0161): the text of a value as a managed string.
+    abi.value_text = Some(module.add_function(
+        abi::R51_VALUE_TEXT,
+        Abi::fn_type(
+            &abi.void,
+            &[
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
                 BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
                 BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
             ],
@@ -2682,6 +2704,100 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(Val::Box(boxed))
     }
 
+    /// R51 on a `value.text` (AZ-0161): the box `AZVK_STR` of the text of the
+    /// operand box as the print spells it, its handle stored in the slot of
+    /// the result as the concatenation stores the handle of the string it
+    /// builds. The operand box is stored to a slot of the entry block so
+    /// that its address can be passed (4.3); the status is tested before the
+    /// result is read.
+    fn value_text(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        operand: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let boxed = self.boxed_operand(operand, position)?;
+        let source = self.box_slot(boxed, "value.text.in.", position)?;
+        let out = self.entry_alloca(self.abi.value, "value.text.out.")?;
+        let service = self
+            .abi
+            .value_text
+            .ok_or_else(|| self.internal(position, "R51 is not declared"))?;
+        let call = self
+            .builder
+            .build_call(service, &[self.ctx().into(), source.into(), out.into()], "")
+            .map_err(|error| self.llvm(position, error))?;
+        // R51 returns AZ_ERR_INTERNAL for a box it cannot spell, the error 13
+        // over the limit of the language, the error 15 on an exhausted heap
+        // and the error 14 on a target without a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let result = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(result, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let handle_slot = self.handle_slot(defined, position)?;
+        self.release_before_store(defined, handle_slot, position)?;
+        self.builder
+            .build_store(handle_slot, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(result))
+    }
+
+    /// R51 on a `value.text` (AZ-0161): the box `AZVK_STR` of the text of the
+    /// operand box as the print spells it, its handle stored in the slot of
+    /// the result as the concatenation stores the handle of the string it
+    /// builds. The operand box is stored to a slot of the entry block so
+    /// that its address can be passed (4.3); the status is tested before the
+    /// result is read.
+    fn value_text(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        operand: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let boxed = self.boxed_operand(operand, position)?;
+        let source = self.box_slot(boxed, "value.text.in.", position)?;
+        let out = self.entry_alloca(self.abi.value, "value.text.out.")?;
+        let service = self
+            .abi
+            .value_text
+            .ok_or_else(|| self.internal(position, "R51 is not declared"))?;
+        let call = self
+            .builder
+            .build_call(service, &[self.ctx().into(), source.into(), out.into()], "")
+            .map_err(|error| self.llvm(position, error))?;
+        // R51 returns AZ_ERR_INTERNAL for a box it cannot spell, the error 13
+        // over the limit of the language, the error 15 on an exhausted heap
+        // and the error 14 on a target without a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let result = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(result, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let handle_slot = self.handle_slot(defined, position)?;
+        self.release_before_store(defined, handle_slot, position)?;
+        self.builder
+            .build_store(handle_slot, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(result))
+    }
+
     fn branch_on_error(
         &mut self,
         status: IntValue<'ctx>,
@@ -2969,6 +3085,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     }
                     // The text of a pending error is a managed string whose handle the function releases (AZ-0157).
                     (Op::ErrTake, _) => true,
+                    // The text of a value is a managed string whose handle the function releases (AZ-0161).
+                    (Op::ValueText { .. }, _) => true,
+                    // The text of a value is a managed string whose handle the function releases (AZ-0161).
+                    (Op::ValueText { .. }, _) => true,
                     (Op::Call { .. }, Some(Type::Str)) => self.plan.built.contains(result.as_str()),
                     // The box a call through a value returns may carry a
                     // handle (AZ-0066).
@@ -6316,6 +6436,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             Op::ErrTake => {
                 let value = self.err_take(result, &name, position)?;
+                define(self, value);
+            }
+            // The text of a value (AZ-0161): the managed string R51 builds.
+            Op::ValueText { operand } => {
+                let value = self.value_text(result, operand, &name, position)?;
+                define(self, value);
+            }
+            // The text of a value (AZ-0161): the managed string R51 builds.
+            Op::ValueText { operand } => {
+                let value = self.value_text(result, operand, &name, position)?;
                 define(self, value);
             }
             // The list forms (AZ-0099, slice 4b): the calls of R23 to R27.

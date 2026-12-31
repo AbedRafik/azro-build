@@ -1279,6 +1279,7 @@ fn reads(op: &Op) -> Vec<&ValueId> {
         | Op::DynTruthy { operand }
         | Op::Unary { operand, .. }
         | Op::Print { operand }
+        | Op::ValueText { operand }
         | Op::DynUnop { operand, .. }
         | Op::MemBlockRead { pointer: operand }
         | Op::MemBlockAlloc { value: operand, .. }
@@ -1539,7 +1540,7 @@ impl<'a> Liveness<'a> {
 /// `take_returned_handle`); `Some(false)` for an instruction that registers
 /// a new handle at each of its executions (a concatenation, `list.new`,
 /// `list.get`, `list.map`, `list.filter`, `dict.new`, `dict.get`,
-/// `fn.closure`, `closure.get`); `None` for every other instruction.
+/// `fn.closure`, `closure.get`, `value.text`); `None` for every other instruction.
 fn handle_store(
     instruction: &azro_ir::Instruction,
     concatenations: &BTreeSet<&str>,
@@ -1551,6 +1552,8 @@ fn handle_store(
         (Op::Call { .. }, Some(Type::Str)) if built.contains(result) => Some(true),
         // The text of a pending error is a managed string whose handle the function releases (AZ-0157).
         (Op::ErrTake, _) => Some(true),
+        // The text of a value registers a new handle at each of its executions (AZ-0161).
+        (Op::ValueText { .. }, _) => Some(false),
         (Op::DynCall { .. }, _) => Some(true),
         (
             Op::ListNew { .. }
