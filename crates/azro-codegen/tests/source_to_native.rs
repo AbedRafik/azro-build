@@ -1815,3 +1815,37 @@ fn every_refusal_of_an_interpolated_string_names_its_construct() {
         1,
     );
 }
+
+/// AZ-0160 (C5 of the review VERIFY-81): a binding takes a scalar after a
+/// built string of 256 KiB, on a heap of 520k and under the hook: the store
+/// of the scalar empties the slot of the binding, the pause before the next
+/// allocation reclaims the string, and a string of 256 KiB doubles into
+/// another binding (384 KiB live at its last concatenation). A branch on a
+/// constant keeps the first string rooted in the slot: 640 KiB live at that
+/// concatenation, and the program ends with the error 15. A loop of stores
+/// with a handle takes the slot again and accumulates nothing: the leak of
+/// C5 is one value per binding, held while the binding has a value without
+/// a handle; the sized heap makes it visible.
+#[test]
+fn a_scalar_store_to_a_module_level_binding_frees_the_string_of_its_slot_for_the_next_one() {
+    let word = "azro";
+    let grow = |name: &str, counter: &str| {
+        format!(
+            "let {counter} = 0\nwhile {counter} < 16\n    {name} = {name} + {name}\n    {counter} = {counter} + 1\n"
+        )
+    };
+    let source = format!(
+        "s = \"{word}\"\n{}s = 0\nu = \"{word}\"\n{}fn f()\n    return s\n? f()\nfn g()\n    return u\n? g()\n",
+        grow("s", "j"),
+        grow("u", "k")
+    );
+    let expected = format!("0\n{}", word.repeat(1 << 16));
+    let env = vec![
+        ("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1"),
+        ("AZRO_HEAP_BYTES", "520k"),
+    ];
+    let output = native_source_with_env(&source, "binding_scalar_frees_the_slot", &env);
+    assert_eq!(stdout_of(&output), expected, "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
