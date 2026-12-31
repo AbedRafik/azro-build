@@ -7,7 +7,9 @@
 //! a function binds a local. The bindings a function may read are those of
 //! the module body translated as the native entry translates it, with the
 //! imports of the file; a binding that holds a function value is one of them,
-//! and a function calls it through its value.
+//! and a function calls it through its value. A `mem explicit` function
+//! reads a scalar binding and no managed one, and the ownership facts of
+//! its body name no binding of the module.
 
 use azro_ir::verify::verify_module;
 use azro_verify_pipeline::{MODULE_BODY, translate_module};
@@ -252,6 +254,136 @@ fn a_binding_of_two_kinds_tells_a_function_no_collection() {
         !function.iter().any(|line| line.contains("load.global")),
         "{function:?}"
     );
+}
+
+/// A `mem explicit` function reads a scalar module-level binding: the read is
+/// the box of `load.global` unboxed to the kind of the binding (R16), for
+/// each kind the rule admits, and the program translates. The binding is no
+/// local of the function: the ownership facts of its body record no use of
+/// it. Before, the `return` of the binding was recorded as the return of a
+/// local and the replay of the facts looked the name up among the locals of
+/// the function and panicked.
+#[test]
+fn a_mem_explicit_function_reads_a_scalar_module_level_binding() {
+    for (source, kind) in [
+        (
+            "x = 5\nfn f() mem explicit -> int\n    return x\n? f()\n",
+            "int",
+        ),
+        (
+            "x = 2.5\nfn f() mem explicit -> int\n    if x > 2.0\n        return 1\n    return 0\n? f()\n",
+            "float",
+        ),
+        (
+            "x = true\nfn f() mem explicit -> int\n    if x\n        return 1\n    return 0\n? f()\n",
+            "bool",
+        ),
+    ] {
+        let module = translated(source);
+        let function = lines(&module, "f");
+        assert!(
+            function
+                .iter()
+                .any(|line| line.contains("load.global $global.x")),
+            "{source}: {function:?}"
+        );
+        assert!(
+            function
+                .iter()
+                .any(|line| line.contains("unbox") && line.contains(&format!("-> {kind}"))),
+            "{source}: {function:?}"
+        );
+    }
+}
+
+/// The name of a module-level binding reaches the ownership facts of a `mem
+/// explicit` function wherever a name of the body is written in them: as the
+/// value of a `return`, as the source of the assignment of a local that
+/// exists, and as an argument of a call. The binding is no local of the
+/// function, so no fact names it: the `return` carries its value as the
+/// return of an expression does, the assignment writes its local, and the
+/// call reads the arguments that are locals alone. Before, each of the three
+/// looked the name up among the locals and panicked.
+#[test]
+fn a_module_level_binding_is_no_local_of_the_facts_of_a_mem_explicit_function() {
+    for source in [
+        "x = 5\nfn f() mem explicit -> int\n    return x\n? f()\n",
+        "x = 5\nfn f() mem explicit -> int\n    let y = x\n    return y + 1\n? f()\n",
+        "x = 5\nfn f() mem explicit -> int\n    let y = 0\n    y = x\n    return y\n? f()\n",
+        "x = 5\nfn g(a) -> int\n    return a + 1\nfn f() mem explicit -> int\n    return g(x)\n? \
+         f()\n",
+        "x = 5\nfn g(a, b) -> int\n    return a + b\nfn f() mem explicit -> int\n    return g(x, x)\n? \
+         f()\n",
+        "b = true\nfn f() mem explicit -> int\n    if b\n        return 1\n    return 0\n? f()\n",
+        "x = 5\nfn f() mem explicit -> int\n    own a = alloc int(1)\n    release(a)\n    return x\n? f()\n",
+        "x = 5\nfn f() mem explicit -> int\n    return 1 if x > 2 else 0\n? f()\n",
+    ] {
+        translated(source);
+    }
+}
+
+/// A read of a module-level binding beside an owner of the body: the
+/// ownership analysis accepts the body, the read being no use of the owner.
+#[test]
+fn a_module_level_read_beside_an_owner_of_the_body_keeps_the_analysis_accepting_it() {
+    translated(
+        "x = 5\nfn f() mem explicit -> int\n    own a = alloc int(1)\n    let t = *a + x\n    return t\n? \
+         f()\n",
+    );
+}
+
+/// A module-level binding that may hold a managed object stays refused by
+/// name inside a `mem explicit` function, before any fact of the body: a
+/// list, a dict, a static or a built string and a function value (C-3 of the
+/// review VERIFY-70, E-MEM-MANAGED). The rule admits `int`, `float`, `bool`
+/// and the null value alone.
+#[test]
+fn a_managed_module_level_binding_stays_refused_inside_a_mem_explicit_function() {
+    for (source, name) in [
+        (
+            "xs = [1]\nfn f() mem explicit -> int\n    return xs[0]\n",
+            "xs",
+        ),
+        (
+            "d = {\"a\": 1}\nfn f() mem explicit -> int\n    return d[\"a\"]\n",
+            "d",
+        ),
+        (
+            "s = \"a\"\nfn f() mem explicit -> int\n    return len(s)\n",
+            "s",
+        ),
+        (
+            "s = \"a\" + \"b\"\nfn f() mem explicit -> int\n    return len(s)\n",
+            "s",
+        ),
+        (
+            "fn double(x)\n    return x * 2\ng = double\nfn f() mem explicit -> int\n    let h = g\n    \
+             return 1\n",
+            "g",
+        ),
+    ] {
+        let module = azro_parser::parse(source).expect("the source parses");
+        let diagnostics = translate_module(&module, "m", source)
+            .err()
+            .unwrap_or_else(|| panic!("{source}: translated"));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(&format!(
+                    "a read of the module-level binding `{name}` inside a `mem explicit` function"
+                )) && diagnostic.message.contains("E-MEM-MANAGED")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+/// The program of the native test
+/// (`crates/azro-codegen/tests/source_to_native.rs`) of a `mem explicit`
+/// function that reads a scalar module-level binding, translated and
+/// verified: the native answer comes from the CI alone.
+#[test]
+fn the_native_program_of_a_mem_explicit_function_reading_a_binding_translates_and_verifies() {
+    translated("x = 5\nfn f() mem explicit -> int\n    return x\n? f()\n");
 }
 
 /// The programs of the native tests
