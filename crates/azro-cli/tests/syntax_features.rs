@@ -429,3 +429,79 @@ mod the_class {
         );
     }
 }
+
+/// AZ-0161: the interpolated string through `azroc run`: a program of the
+/// subset prints its strings, and each refusal by name names the construct
+/// and its position, with nothing on the standard output.
+#[cfg(feature = "llvm23-1")]
+mod interpolation {
+    use super::*;
+
+    #[test]
+    fn test_an_interpolated_string_runs_natively() {
+        let (_, out, err, ok) = run_src(
+            r#"
+            name = "world"
+            ? $"Hello, $name!"
+            ? $"1 + 2 = ${1 + 2}"
+            ? $"cost: $5"
+            "#,
+        );
+        assert!(ok, "{err}");
+        assert_eq!(out, "Hello, world!\n1 + 2 = 3\ncost: $5\n");
+    }
+
+    /// The program is refused: nothing runs, and the error names the
+    /// construct at its position.
+    fn refused_with(src: &str, construct: &str, line: u32, column: u32) {
+        let (file, out, err, ok) = run_src(src);
+        assert!(!ok, "{src}\n{err}");
+        assert!(out.is_empty(), "{src}\n{out}");
+        assert!(err.contains(construct), "{src}\n{err}");
+        assert!(
+            err.contains(&format!("{}:{line}:{column}", file.display())),
+            "{src}\n{err}"
+        );
+        assert!(err.ends_with(NEXT_STEP), "{src}\n{err}");
+    }
+
+    #[test]
+    fn test_an_interpolated_string_inside_mem_explicit_is_refused() {
+        refused_with(
+            "fn f() mem explicit\n    ? \"a $\"\nf()\n",
+            "an interpolated string",
+            2,
+            7,
+        );
+    }
+
+    #[test]
+    fn test_a_part_the_parser_refuses_is_refused_by_name() {
+        refused_with(
+            "? \"${1 +}\"\n",
+            "an interpolation expression the parser refuses: '1 +'",
+            1,
+            3,
+        );
+    }
+
+    #[test]
+    fn test_a_condition_that_is_an_interpolated_string_is_refused() {
+        refused_with("if \"a $\"\n    ? 1\n", "a condition", 1, 4);
+    }
+
+    #[test]
+    fn test_an_index_of_an_interpolated_string_is_refused() {
+        refused_with("?\"a $\"[0]\n", "an index", 1, 2);
+    }
+
+    #[test]
+    fn test_a_slice_of_an_interpolated_string_is_refused() {
+        refused_with("? \"a $\"[0:1]\n", "a slice", 1, 3);
+    }
+
+    #[test]
+    fn test_a_for_over_an_interpolated_string_is_refused() {
+        refused_with("for c in \"a $\"\n    ? c\n", "`for` loop", 1, 1);
+    }
+}

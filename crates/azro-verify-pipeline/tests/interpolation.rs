@@ -108,12 +108,14 @@ fn a_part_of_a_lambda_body_captures_like_a_name() {
 }
 
 /// The refusals by name: inside `mem explicit`, before any part is
-/// evaluated; a text the parser refuses, naming the text; a condition, an
-/// index, a slice and a `for` over the string, each on its line (the
-/// positions print with the test under `--nocapture`).
+/// evaluated; a text the parser refuses, naming the text; a part outside
+/// the subset, refused as that construct at the string; a condition, an
+/// index, a slice and a `for` over the string. A lambda that reaches a
+/// module-level binding through a part is no capture: it resolves the name
+/// through the global slot, as a bare name does.
 #[test]
 fn the_refusals_name_the_construct() {
-    for (source, construct, line, _column) in [
+    let source_list: [(&str, &str, u32, u32); 7] = [
         (
             "fn f() mem explicit\n    ? $\"a $\"\nf()\n",
             "an interpolated string",
@@ -127,17 +129,41 @@ fn the_refusals_name_the_construct() {
             3,
         ),
         ("if $\"a $\"\n    ? 1\n", "a condition", 1, 4),
-        ("?$\"a $\"[0]\n", "an index", 1, 3),
+        ("?$\"a $\"[0]\n", "an index", 1, 2),
         ("? $\"a $\"[0:1]\n", "a slice", 1, 3),
         ("for c in $\"a $\"\n    ? c\n", "`for` loop", 1, 1),
-    ] {
-        let diagnostics = translated(source).expect_err("refused");
+        // A part outside the subset is refused as that construct, at the string.
+        (
+            "? $\"${1 |> twice}\"\n",
+            "a pipeline whose right side is not a call",
+            1,
+            3,
+        ),
+    ];
+    let found: Vec<_> = source_list
+        .iter()
+        .map(|(source, _, _, _)| (*source, translated(source)))
+        .collect();
+    for (source, diagnostics) in &found {
+        let diagnostics = diagnostics.as_ref().expect_err("refused");
+        eprintln!(
+            "{source:?}: {}:{}: {}",
+            diagnostics[0].line, diagnostics[0].column, diagnostics[0].message
+        );
+    }
+    for ((source, construct, line, column), (_, diagnostics)) in source_list.iter().zip(&found) {
+        let diagnostics = diagnostics.as_ref().expect_err("refused");
         assert!(
             diagnostics[0].message.contains(construct),
             "{source:?}: {:?} does not name {construct:?}",
             diagnostics[0].message
         );
-        assert_eq!(diagnostics[0].line, line, "{source:?}");
+        assert_eq!(
+            (diagnostics[0].line, diagnostics[0].column),
+            (*line, *column),
+            "{source:?}: {}",
+            diagnostics[0].message
+        );
         eprintln!(
             "{source:?}: {}:{}: {}",
             diagnostics[0].line, diagnostics[0].column, diagnostics[0].message
