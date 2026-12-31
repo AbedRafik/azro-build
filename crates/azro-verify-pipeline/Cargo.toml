@@ -13,7 +13,7 @@ azro-ast = { path = "../azro-ast" }
 azro-ir = { path = "../azro-ir" }
 azro-ownership = { path = "../azro-ownership" }
 azro-analysis = { path = "../azro-analysis" }
+azro-parser = { path = "../azro-parser" }
 
 [dev-dependencies]
-azro-parser = { path = "../azro-parser" }
 azro-verify-kernel = { path = "../azro-verify-kernel" }

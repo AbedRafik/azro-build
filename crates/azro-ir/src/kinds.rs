@@ -33,6 +33,8 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
         Op::DictNew { .. } => Some(Kind::Dict),
         Op::ClassNew { .. } => Some(Kind::Class),
         Op::InstanceNew { .. } => Some(Kind::Instance),
+        // The text of a value is a managed string box (AZ-0161).
+        Op::ValueText { .. } => Some(Kind::Str),
         _ => None,
     }
 }

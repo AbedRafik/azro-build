@@ -189,85 +189,6 @@ mod outside_the_subset {
     }
 
     #[test]
-    fn test_list_destructuring_then_an_interpolated_string_is_refused() {
-        refused(
-            r#"
-            let [a, b, c] = [10, 20, 30]
-            ? $"$a $b $c"
-        "#,
-            "the top level of the file",
-            "an interpolated string",
-            2,
-            3,
-        );
-    }
-
-    #[test]
-    fn test_dict_destructuring_then_an_interpolated_string_is_refused() {
-        refused(
-            r#"
-            let {name, age} = {"name": "Alice", "age": 30}
-            ? $"$name is $age"
-        "#,
-            "the top level of the file",
-            "an interpolated string",
-            2,
-            3,
-        );
-    }
-
-    #[test]
-    fn test_string_interpolation() {
-        refused(
-            r#"
-            let name = "world"
-            let x = 42
-            ? $"Hello, $name! x = $x"
-        "#,
-            "the top level of the file",
-            "an interpolated string",
-            3,
-            3,
-        );
-    }
-
-    #[test]
-    fn test_expr_interpolation() {
-        refused(
-            r#"
-            let nums = [1, 2, 3]
-            ? $"sum: ${1 + 2 + 3}, len: ${len(nums)}"
-        "#,
-            "the top level of the file",
-            // The list and its `len` are admitted since AZ-0099 (slice 4b):
-            // the interpolated string is the first refusal (run 52617625646).
-            "an interpolated string",
-            2,
-            3,
-        );
-    }
-
-    /// The parameters of a function go between parentheses, also when there is
-    /// none (card AZ-0049): the spellings `fn greet name` and `fn greet` left the
-    /// language; their rejection is frozen by `removed_spellings.rs`. The
-    /// function body holds an interpolated string: the refusal names it, in
-    /// the function, at its position.
-    #[test]
-    fn test_parameters_between_parentheses() {
-        refused(
-            r#"
-            fn greet(name)
-                $"Hello, $name!"
-            ? greet("World")
-        "#,
-            "the function `greet`",
-            "an interpolated string",
-            2,
-            5,
-        );
-    }
-
-    #[test]
     fn test_match_statement() {
         refused(
             r#"
@@ -284,31 +205,6 @@ mod outside_the_subset {
             "a `match` statement",
             2,
             1,
-        );
-    }
-
-    /// The interpolated string of the `until` loop is the first construct the
-    /// native entry refuses (the `unless` before it translates).
-    #[test]
-    fn test_unless_until_repeat() {
-        refused(
-            r#"
-            let x = 5
-            unless x > 100
-                ? "small"
-
-            let i = 0
-            until i >= 3
-                ? $"i=$i"
-                i += 1
-
-            repeat 2
-                ? "rep"
-        "#,
-            "the top level of the file",
-            "an interpolated string",
-            7,
-            7,
         );
     }
 }
@@ -426,6 +322,176 @@ mod the_class {
             "a call with keyword arguments",
             3,
             9,
+        );
+    }
+}
+
+/// AZ-0161: the interpolated string through `azroc run`: a program of the
+/// subset prints its strings, and each refusal by name names the construct
+/// and its position, with nothing on the standard output.
+#[cfg(feature = "llvm23-1")]
+mod interpolation {
+    use super::*;
+
+    #[test]
+    fn test_an_interpolated_string_runs_natively() {
+        let (_, out, err, ok) = run_src(
+            r#"
+            name = "world"
+            ? $"Hello, $name!"
+            ? $"1 + 2 = ${1 + 2}"
+            ? $"cost: $5"
+            "#,
+        );
+        assert!(ok, "{err}");
+        assert_eq!(out, "Hello, world!\n1 + 2 = 3\ncost: $5\n");
+    }
+
+    /// The program is refused: nothing runs, and the error names the
+    /// construct at its position.
+    fn refused_with(src: &str, construct: &str, line: u32, column: u32) {
+        let (file, out, err, ok) = run_src(src);
+        assert!(!ok, "{src}\n{err}");
+        assert!(out.is_empty(), "{src}\n{out}");
+        assert!(err.contains(construct), "{src}\n{err}");
+        assert!(
+            err.contains(&format!("{}:{line}:{column}", file.display())),
+            "{src}\n{err}"
+        );
+        assert!(err.ends_with(NEXT_STEP), "{src}\n{err}");
+    }
+
+    #[test]
+    fn test_an_interpolated_string_inside_mem_explicit_is_refused() {
+        refused_with(
+            "fn f() mem explicit\n    ? $\"a $\"\nf()\n",
+            "an interpolated string",
+            2,
+            7,
+        );
+    }
+
+    #[test]
+    fn test_a_part_the_parser_refuses_is_refused_by_name() {
+        refused_with(
+            "? $\"${1 +}\"\n",
+            "an interpolation expression the parser refuses: '1 +'",
+            1,
+            3,
+        );
+    }
+
+    #[test]
+    fn test_a_condition_that_is_an_interpolated_string_is_refused() {
+        refused_with("if $\"a $\"\n    ? 1\n", "a condition", 1, 4);
+    }
+
+    #[test]
+    fn test_an_index_of_an_interpolated_string_is_refused() {
+        refused_with("?$\"a $\"[0]\n", "an index", 1, 2);
+    }
+
+    #[test]
+    fn test_a_slice_of_an_interpolated_string_is_refused() {
+        refused_with("? $\"a $\"[0:1]\n", "a slice", 1, 3);
+    }
+
+    #[test]
+    fn test_a_for_over_an_interpolated_string_is_refused() {
+        refused_with("for c in $\"a $\"\n    ? c\n", "`for` loop", 1, 1);
+    }
+}
+
+/// AZ-0161: programs with an interpolated string that the native entry
+/// refused for it now run: their output is the one the retired interpreter
+/// printed.
+#[cfg(feature = "llvm23-1")]
+mod interpolated_strings_run {
+    use super::*;
+
+    /// The program runs natively: its output, exit 0, no error.
+    fn runs(src: &str, expected: &str) {
+        let (_, out, err, ok) = run_src(src);
+        assert!(ok, "{src}\n{err}");
+        assert_eq!(out, expected, "{src}");
+    }
+
+    #[test]
+    fn test_a_list_destructuring_then_an_interpolated_string() {
+        runs(
+            r#"
+            let [a, b, c] = [10, 20, 30]
+            ? $"$a $b $c"
+        "#,
+            "10 20 30\n",
+        );
+    }
+
+    #[test]
+    fn test_a_dict_destructuring_then_an_interpolated_string() {
+        runs(
+            r#"
+            let {name, age} = {"name": "Alice", "age": 30}
+            ? $"$name is $age"
+        "#,
+            "Alice is 30\n",
+        );
+    }
+
+    #[test]
+    fn test_an_interpolated_string_with_a_name_and_an_int() {
+        runs(
+            r#"
+            let name = "world"
+            let x = 42
+            ? $"Hello, $name! x = $x"
+        "#,
+            "Hello, world! x = 42\n",
+        );
+    }
+
+    #[test]
+    fn test_an_interpolated_string_with_expressions() {
+        runs(
+            r#"
+            let nums = [1, 2, 3]
+            ? $"sum: ${1 + 2 + 3}, len: ${len(nums)}"
+        "#,
+            "sum: 6, len: 3\n",
+        );
+    }
+
+    /// The parameters of a function go between parentheses (card AZ-0049);
+    /// an interpolated string in its body runs with an `int` argument.
+    #[test]
+    fn test_an_interpolated_string_in_a_function_body() {
+        runs(
+            r#"
+            fn greet(n)
+                $"n = $n"
+            ? greet(7)
+        "#,
+            "n = 7\n",
+        );
+    }
+
+    /// The `unless` loop translates, the `until` loop spells its counter,
+    /// and `repeat` runs its body twice.
+    #[test]
+    fn test_an_interpolated_string_in_an_until_loop() {
+        runs(
+            r#"
+            let x = 5
+            unless x > 100
+                ? "small"
+            let i = 0
+            until i >= 3
+                ? $"i=$i"
+                i += 1
+            repeat 2
+                ? "rep"
+        "#,
+            "small\ni=0\ni=1\ni=2\nrep\nrep\n",
         );
     }
 }

@@ -50,6 +50,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0158): a class declared at the top level is a managed object over its static descriptor, its methods are functions of the module called through the instance, and an attribute of an instance is an element of the instance; the driver waits for its hand-built fixture",
     ),
     (
+        "syntax_inheritance",
+        "accepted from source by the native entry (AZ-0161): the two methods of the case return an interpolated string, whose part `self.name` is spelled through R51 and joined through R18; the driver waits for its hand-built fixture",
+    ),
+    (
         "syntax_conditional_expression",
         "accepted from source by the native entry (slice R1b): a str crosses a block edge as its box; the driver waits for a hand-built fixture",
     ),
@@ -386,6 +390,12 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "try_catch_uncaught_error",
         "accepted from source by the native entry (AZ-0157): a `try` without an error skips its `catch` block, and the error raised after the statement ends the program with its recorded text and status; the driver waits for its hand-built fixture",
     ),
+    // The interpolated string (AZ-0161): the reason `STRING_INTERPOLATION`
+    // left the inventory with its last two cases.
+    (
+        "string_interpolation",
+        "accepted from source by the native entry (AZ-0161): an interpolated string is built at run time, a literal part a `const.str`, a part the translation knows to be a string its own box, any other part spelled through R51, joined through R18; the driver waits for its hand-built fixture",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -558,10 +568,6 @@ pub const STRING_SLICE: Reason = Reason::translated(
     "a slice of a `str` value whose bounds are not both literals: it builds a string at run time; it waits for the managed heap (AZ-0099)",
     "a slice",
 );
-pub const STRING_INTERPOLATION: Reason = Reason::translated(
-    "an interpolated string: it builds a string at run time; it waits for the managed heap (AZ-0099)",
-    "an interpolated string",
-);
 pub const METHOD_CALL: Reason = Reason::translated(
     "a call of a method, a call whose callee is not a name: it waits for the dynamic call on a value and, for the methods of a `str`, the managed heap (AZ-0099); no slice lifts it",
     "a call whose callee is not a name",
@@ -614,9 +620,6 @@ const REFUSED_L0: &[Refused] = &[
         2,
         1,
     ),
-    // The two methods of the case return an interpolated string (AZ-0158,
-    // the decision (449)): the classes translate, the strings do not.
-    refused("syntax_inheritance", &STRING_INTERPOLATION, 6, 16),
     refused("syntax_lambda", &DEFAULT_ARGUMENT, 5, 5),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
@@ -656,7 +659,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("string_escape_short_digits", &STRING_ESCAPE, 3, 4),
     refused("string_escape_surrogate", &STRING_ESCAPE, 3, 4),
     refused("string_index", &STRING_INDEX, 3, 3),
-    refused("string_interpolation", &STRING_INTERPOLATION, 5, 3),
     refused("syntax_multiline_string", &BUILT_IN, 6, 3),
     refused("syntax_string_methods", &METHOD_CALL, 2, 3),
     refused("syntax_type_and_conversion", &BUILT_IN, 2, 3),
@@ -991,7 +993,6 @@ reason! {
     a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for c in \"abc\"\n    ? c\n", 1, 1];
     an_index_of_a_str_is_refused => STRING_INDEX, "string_index", ["s = \"abc\"\n? s[0]\n", 2, 3];
     a_slice_of_a_str_is_refused => STRING_SLICE, "string_slice", ["s = \"abc\"\n? s[1:3]\n", 2, 3];
-    an_interpolated_string_is_refused => STRING_INTERPOLATION, "interpolation", ["name = \"x\"\n? $\"a $name\"\n", 2, 3];
     a_call_of_a_method_is_refused => METHOD_CALL, "method_call", ["? \"abc\".upper()\n", 1, 3];
     a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? int(\"12\")\n", 1, 3, "? ord(\"a\")\n", 1, 3, "? len(\"abc\")\n", 1, 3];
 }

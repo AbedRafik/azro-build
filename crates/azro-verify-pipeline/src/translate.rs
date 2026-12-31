@@ -335,6 +335,8 @@ use azro_ownership::{Argument, Body, BodyBuilder, LocalId, LocalKind, Operand, P
 use crate::Outside;
 use crate::lines::Lines;
 
+mod interpolation;
+
 /// Why the translation of a function stops: a construct outside the subset,
 /// or, for a `mem explicit` function only, a diagnostic of the ownership
 /// analysis (AZ-0145, A3).
@@ -1108,6 +1110,19 @@ impl Classes {
         }];
         params
             .extend(check_signature(&reduced, span).map_err(|outside| (outside.construct, span))?);
+        // The constructor receives its arguments as boxes and stores them
+        // into fields, which hold boxes: a parameter of `__init__` without
+        // annotation is a box of any kind (TYPES-23), as a lambda's is. The
+        // arguments of `instance.new` reach it at run time, where no call
+        // site compares them to the signature, so `Point(1, 2)` and
+        // `Dog("Rex")` both store what they receive.
+        if def.name == "__init__" {
+            for (param, declared) in params.iter_mut().skip(1).zip(&reduced.params) {
+                if declared.ty.is_none() && param.ty == Type::Int {
+                    param.ty = Type::Dynamic;
+                }
+            }
+        }
         assigned_through_self(&def.body, shape);
         let function = FnName::new(format!("<class {}>.{}", class.name, def.name));
         methods.retain(|(name, _)| name != &def.name);
@@ -2688,10 +2703,14 @@ fn uses_of_expression_in(expr: &Expr, uses: &mut Uses) {
             uses_of_expression_in(then_expr, uses);
             uses_of_expression_in(else_expr, uses);
         }
+        // A part of an interpolated string is parsed as the expression it
+        // spells (AZ-0161): its names are the ones the lambda reads.
         ExprKind::InterpStr(parts) => {
             for part in parts {
-                if let azro_ast::InterpPart::Var(name) = part {
-                    uses.0.insert(name.clone());
+                if let azro_ast::InterpPart::Var(text) = part
+                    && let Ok(expr) = interpolation::part_expression(text, expr.span)
+                {
+                    uses_of_expression_in(&expr, uses);
                 }
             }
         }
@@ -9522,6 +9541,11 @@ impl<'a> Builder<'a> {
                 } else {
                     mem_exit(describe_explicit_expr(expr), span)
                 })
+            }
+            // An interpolated string (AZ-0161): built at run time from its
+            // parts, in `translate/interpolation.rs`.
+            ExprKind::InterpStr(parts) if self.executable() => {
+                self.interpolation(parts, span, script)
             }
             _ => Err(Outside::new(&describe_expr(expr), span)),
         }

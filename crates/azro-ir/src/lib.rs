@@ -611,6 +611,13 @@ pub enum Op {
     /// `err.code -> int`: the code of the pending error, a load at offset 0
     /// of the thread state. Raises nothing.
     ErrCode,
+    /// `value.text %v -> dynamic` (AZ-0161): the text of the box `%v` as the
+    /// print spells it, built on the managed heap through R51 as a managed
+    /// string box `AZVK_STR`, whose handle the function releases on every
+    /// exit, as a concatenation result does. The operand is any box. Raises:
+    /// the error edge of a box the runtime cannot spell, of a text over the
+    /// limit of a string, of an exhausted heap or of a target without a heap.
+    ValueText { operand: ValueId },
 }
 
 impl Op {

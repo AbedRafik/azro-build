@@ -316,6 +316,12 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                             changed |= plan.managed.insert(id);
                             changed |= plan.concatenations.insert(id);
                         }
+                        // Rule 8: the text of a value (AZ-0161) is a string
+                        // box that carries a handle.
+                        Op::ValueText { .. } => {
+                            changed |= plan.strings.insert(id);
+                            changed |= plan.managed.insert(id);
+                        }
                         // Rule 6: the callee returns a string box on every
                         // exit that returns one, and the result is a box.
                         Op::Call { callee, .. }

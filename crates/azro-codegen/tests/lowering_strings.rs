@@ -1992,3 +1992,38 @@ fn every_exit_of_the_body_that_takes_the_error_releases_the_handle_of_the_take()
         .join("\n");
     every_exit_releases(&lowered, 1, 3);
 }
+
+/// AZ-0161: an interpolated string from source lowers to one call of R51 per
+/// part the translation does not know to be a string and one call of R18 per
+/// join. `? $"1 + 2 = ${1 + 2}"` spells the int through R51 and joins the
+/// literal to its text; `? $"a $"` is a `const.str` and calls neither;
+/// `? $"($name)"` on a module-level binding spells the binding through R51
+/// and joins three pieces. The service is declared once.
+#[test]
+fn the_interpolated_string_calls_r51_once_per_spelled_part_and_r18_once_per_join() {
+    let _guard = lock();
+    let options = source::options("interp_text");
+    let compiled = compile_source(
+        "? $\"1 + 2 = ${1 + 2}\"\n? $\"a $\"\nname = \"world\"\n? $\"($name)\"\n",
+        "interp_text",
+        &options,
+    )
+    .expect("the source compiles");
+    let text = &compiled.ir_before;
+    assert_eq!(
+        count_text(text, &format!("call i32 @{}", abi::R51_VALUE_TEXT)),
+        2,
+        "one call of R51 per spelled part:\n{text}"
+    );
+    assert_eq!(
+        count_text(text, &format!("call i32 @{}", R18_STR_CONCAT)),
+        3,
+        "one call of R18 per join:\n{text}"
+    );
+    assert_eq!(
+        count_text(text, &format!("declare i32 @{}", abi::R51_VALUE_TEXT)),
+        1,
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}

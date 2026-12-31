@@ -249,6 +249,7 @@ fn op_text(op: &Op) -> String {
         ),
         Op::ErrTake => "err.take".to_owned(),
         Op::ErrCode => "err.code".to_owned(),
+        Op::ValueText { operand } => format!("value.text {operand}"),
     }
 }
 
