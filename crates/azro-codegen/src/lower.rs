@@ -2417,7 +2417,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     return false;
                 };
                 match (&instruction.op, &instruction.ty) {
-                    (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_))) => true,
+                    // A `function` result is a box too: a closure returned by a
+                    // direct call carries the handle of its environment.
+                    (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_) | Type::Function)) => {
+                        true
+                    }
                     (Op::Call { .. }, Some(Type::Str)) => self.plan.built.contains(result.as_str()),
                     // The box a call through a value returns may carry a
                     // handle (AZ-0066).
@@ -5273,8 +5277,15 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let value = self.load_module_binding(slot.as_str(), &name, position)?;
                 define(self, value);
             }
-            Op::KindTest { .. }
-            | Op::LoadLocal { .. }
+            // `kind.test`: the kind byte of the box against the stated kind
+            // (3.3); the sum of a list dispatches an element on it (AZ-0121,
+            // slice 2). Raises nothing.
+            Op::KindTest { operand, kind } => {
+                let boxed = self.boxed_operand(operand, position)?;
+                let answer = self.kind_is(boxed, *kind, position)?;
+                define(self, Val::Bool(answer));
+            }
+            Op::LoadLocal { .. }
             | Op::DynTruthy { .. }
             | Op::DynBinop { .. }
             | Op::DynUnop { .. } => {
@@ -5719,7 +5730,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 // D-C10 (AZ-0099, slice 4c): a returned box takes the release
                 // of the handle it carries over to this function. A result of
                 // several possible types arrives as a box too (VERIFY-49, F4).
-                let is_box = matches!(callee_result, Type::Dynamic | Type::Union(_));
+                let is_box = matches!(
+                    callee_result,
+                    Type::Dynamic | Type::Union(_) | Type::Function
+                );
                 // A result of type `str` that may be a built string (AZ-0140,
                 // rule 7) brings a handle back as a box does.
                 let built_str = callee_result == Type::Str
@@ -5747,7 +5761,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     }
                     // A `str` result arrives as its box (ABI 3.3).
                     (
-                        Type::Dynamic | Type::Union(_) | Type::Str | Type::Function,
+                        Type::Dynamic | Type::Union(_) | Type::Function | Type::Str,
                         ValueKind::Basic(BasicValueEnum::StructValue(struct_)),
                     ) => Some(Val::Box(struct_)),
                     _ => unreachable!("a call returns the type of its declaration"),

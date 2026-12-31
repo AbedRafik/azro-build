@@ -53,8 +53,7 @@ const V14: (&str, &str) = ("V14", "managed kind of a box");
 /// `fn.closure` names a function of the module other than the module body
 /// whose first parameter is the environment (`function`) and whose other
 /// parameters are the lambda's; every `fn.closure` of one function captures
-/// as many values as that function has parameters beyond the first, and
-/// each captured value is a box. A `closure.get` stands in a function a
+/// the same number of values, and each captured value is a box. A `closure.get` stands in a function a
 /// `fn.closure` names, reads its first parameter and an index below that
 /// count. A function a `fn.closure` names is reached through its
 /// environment alone: `fn.ref` and `call` refuse it.

@@ -241,6 +241,24 @@
 //! inside a function, or inside a block of the top level, stays refused. The
 //! verification binds nothing: an import statement of the module body is
 //! read as a statement without an effect.
+//!
+//! The module `list` (slice 2) binds `map`, `filter` and `sum` the same way:
+//! `list.map(xs, f)` and `map(xs, f)` are the forms `list.map` and
+//! `list.filter` of the method calls `xs.map(f)` and `xs.filter(f)`, with
+//! the same lowering, the same service R38 and the same refusals;
+//! `list.sum(xs)` is a loop over the list (the count through R24, each
+//! element through R25) on a list the translation knows to hold numbers
+//! alone: an `int` list gives an `int`, a list with a `float` element a
+//! `float`, an empty list `0`. A list with an element that is not a number,
+//! or whose elements the translation does not know, is refused by name.
+//!
+//! The pipeline `x |> f(args)` (slice 2) is one rule: the left operand
+//! becomes the first argument of the call, `xs |> list.map(f)` being
+//! `list.map(xs, f)`. The rule translates the call as it stands, after its
+//! left operand, so a call it refuses is refused as `f(x, args)` is. A
+//! pipeline whose right side is not a call (`x |> f`, `xs |> list.sum`) is
+//! refused by name: the native path gives no value to a function of a
+//! module, and the call of a bare name is written `f(x)`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -250,8 +268,8 @@ use azro_ast::{
     Stmt, StmtKind, TypeExpr, UnaryOp,
 };
 use azro_ir::{
-    BLOCK_ALIGN, BinaryOp, Block, Edge, FnName, Function, Instruction, Label, Op, OperatorCode,
-    Param, SlotId, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
+    BLOCK_ALIGN, BinaryOp, Block, Edge, FnName, Function, Instruction, Kind, Label, Op,
+    OperatorCode, Param, SlotId, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
 };
 use azro_ownership::{Argument, Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Position};
 
@@ -386,13 +404,25 @@ const LEN: &str = "len";
 const BUILTINS: &[&str] = &[PRINT, LEN, FLOAT_CONVERSION, RELEASE];
 
 /// The modules the native path knows and the names an import of them binds
-/// (AZ-0121, slice 1): `math` holds `pi` and `sqrt`. A module outside this
-/// table is refused by name, with the table.
-const KNOWN_MODULES: &[(&str, &[&str])] = &[("math", &["pi", "sqrt"])];
+/// (AZ-0121): `math` holds `pi` and `sqrt` (slice 1); `list` holds `filter`,
+/// `map` and `sum` (slice 2). A module outside this table is refused by name,
+/// with the table.
+const KNOWN_MODULES: &[(&str, &[&str])] = &[
+    ("math", &["pi", "sqrt"]),
+    ("list", &["filter", "map", "sum"]),
+];
 
-/// The two names of `math` the native path lowers: `sqrt` and `pi`.
+/// The module `math`: its two names the native path lowers, `sqrt` and `pi`.
+const MATH: &str = "math";
 const SQRT: &str = "sqrt";
 const PI: &str = "pi";
+
+/// The module `list` (AZ-0121, slice 2): its three names the native path
+/// lowers. `map` and `filter` take a list and a function; `sum` a list.
+const LIST: &str = "list";
+const MAP: &str = "map";
+const FILTER: &str = "filter";
+const SUM: &str = "sum";
 
 /// What an import statement of the top level of a file binds a name to
 /// (AZ-0121): a binding of the translation, never an instruction of the
@@ -1551,6 +1581,18 @@ enum Head<'e> {
     List { list: ValueId, name: String },
 }
 
+/// Whether the right side of the pipeline `expr` was written as a call
+/// (`x |> f(args)`), as the parser stores it (`parse_pipeline`): the callee
+/// of a call keeps its own span, which ends before its parentheses, while a
+/// bare right side (`x |> f`) is stored as the callee with the span of the
+/// whole right side, which ends where the pipeline ends.
+fn pipeline_called(expr: &Expr) -> bool {
+    match &expr.node {
+        ExprKind::Pipeline { callee, .. } => callee.span.end != expr.span.end,
+        _ => unreachable!("a pipeline"),
+    }
+}
+
 /// Names the construct of an expression outside the fragment.
 pub fn describe_expr(expr: &Expr) -> String {
     match &expr.node {
@@ -1592,7 +1634,13 @@ pub fn describe_expr(expr: &Expr) -> String {
         ExprKind::IfExpr { .. } => "a conditional expression",
         ExprKind::Await(_) => "an `await`",
         ExprKind::InterpStr(_) => "an interpolated string",
-        ExprKind::Pipeline { .. } => "a pipeline",
+        ExprKind::Pipeline { .. } => {
+            if pipeline_called(expr) {
+                "a pipeline"
+            } else {
+                "a pipeline whose right side is not a call"
+            }
+        }
         ExprKind::NullCoalesce { .. } => "a null-coalescing expression",
         ExprKind::Int(_) => "an integer literal",
         // The forms of the explicit domain (AZ-0145): the translation decides
@@ -1979,6 +2027,7 @@ fn uses_of_expression_in(expr: &Expr, uses: &mut Uses) {
             input,
             callee,
             extra_args,
+            ..
         } => {
             uses_of_expression_in(input, uses);
             uses_of_expression_in(callee, uses);
@@ -2107,6 +2156,13 @@ struct Builder<'a> {
     /// their type is `dynamic`: the results of a list literal (AZ-0099,
     /// slice 4b). A name bound to one of them is the same value.
     lists: HashSet<ValueId>,
+    /// The values of the elements of each list literal, in order, with the
+    /// values appended to it since (AZ-0121, slice 2): what `list.sum` reads
+    /// to know that every element is a number. A list the translation knows
+    /// without an entry here (a parameter annotated `list`, a list a callee
+    /// returned, the result of `map` or `filter`) has elements it does not
+    /// know.
+    list_elements: HashMap<ValueId, Vec<ValueId>>,
     /// The values the translation knows to be dicts at run time although
     /// their type is `dynamic` (AZ-0099, slice 4d; the decision (291)): the
     /// results of a dict literal, of a call of a function annotated `-> dict`
@@ -2241,6 +2297,7 @@ impl<'a> Builder<'a> {
             lists,
             dicts,
             dict_callees: dict_callees.clone(),
+            list_elements: HashMap::new(),
             dict_params: dict_params.clone(),
             imports,
             loops: Vec::new(),
@@ -4851,14 +4908,22 @@ impl<'a> Builder<'a> {
     /// The box of an element of a list: the null value is its box, a box is
     /// taken as it is, and a scalar is boxed (a `str` as `AZVK_STR_STATIC`).
     fn element_box(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
-        let value = match &expr.node {
-            ExprKind::None => self.compute("k", Op::ConstNone, expr.span),
-            _ => self.expr(expr, script)?,
-        };
+        let value = self.element(expr, script)?;
         if self.is_box(&value) {
             return Ok(value);
         }
         Ok(self.boxed(&value, expr.span))
+    }
+
+    /// The value of an element of a list before its box: the null value as
+    /// the constant, anything else as the expression gives it (a scalar or a
+    /// box). [`Self::list_literal`] and [`Self::list_append`] keep it, so
+    /// that `list.sum` knows the elements (AZ-0121, slice 2).
+    fn element(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        match &expr.node {
+            ExprKind::None => Ok(self.compute("k", Op::ConstNone, expr.span)),
+            _ => self.expr(expr, script),
+        }
     }
 
     /// The list an index or an append names: a value the translation knows
@@ -4893,7 +4958,8 @@ impl<'a> Builder<'a> {
     }
 
     /// `[a, b, ...]`: `list.new` of the boxes of the elements; the result is
-    /// a value the translation knows to be a list.
+    /// a value the translation knows to be a list. The values of the
+    /// elements are kept for `list.sum` (AZ-0121, slice 2).
     fn list_literal(
         &mut self,
         items: &[Expr],
@@ -4902,16 +4968,25 @@ impl<'a> Builder<'a> {
     ) -> Result<ValueId, Outside> {
         self.list_domain("a list literal", span)?;
         let mut elements = Vec::with_capacity(items.len());
+        let mut values = Vec::with_capacity(items.len());
         for item in items {
-            elements.push(self.element_box(item, script)?);
+            let value = self.element(item, script)?;
+            values.push(value.clone());
+            elements.push(if self.is_box(&value) {
+                value
+            } else {
+                self.boxed(&value, item.span)
+            });
         }
         let list = self.compute_typed("t", Op::ListNew { elements }, Type::Dynamic, span);
         self.lists.insert(list.clone());
+        self.list_elements.insert(list.clone(), values);
         Ok(list)
     }
 
     /// `xs.append(v)`: `list.append` on a list the translation knows; the
     /// value of the call is the null value, as the interpreter gives (PRN-1).
+    /// The value appended joins the elements the list is known to hold.
     fn list_append(
         &mut self,
         object: &Expr,
@@ -4927,7 +5002,15 @@ impl<'a> Builder<'a> {
                 object.span,
             ));
         }
-        let value = self.element_box(value, script)?;
+        let appended = self.element(value, script)?;
+        if let Some(elements) = self.list_elements.get_mut(&list) {
+            elements.push(appended.clone());
+        }
+        let value = if self.is_box(&appended) {
+            appended
+        } else {
+            self.boxed(&appended, value.span)
+        };
         self.emit(None, None, Op::ListAppend { list, value }, span);
         Ok(self.compute("k", Op::ConstNone, span))
     }
@@ -5303,6 +5386,18 @@ impl<'a> Builder<'a> {
         else {
             return Err(Outside::new(&describe_expr(expr), expr.span));
         };
+        // A call of a name of a module an import bound to it (AZ-0121):
+        // `math.sqrt(x)`, `m.pi()`, `list.map(xs, f)`, `list.sum(xs)`, unless
+        // a parameter or a local of the function carries the name of the
+        // module. Decided before the methods of a list, so that `list.map(xs, f)`
+        // is never read as the method `map` of a value `list`.
+        if let ExprKind::Attr { object, field } = &callee.node
+            && let ExprKind::Name(object) = &object.node
+            && !self.env.contains_key(object)
+            && let Some(Imported::Module(module)) = self.imports.get(object.as_str())
+        {
+            return self.module_call(module, field, args, kwargs.is_empty(), expr.span, script);
+        }
         // `xs.append(v)` (AZ-0099, slice 4b): the append service R27 on a
         // list the translation knows; `xs.map(f)` and `xs.filter(f)` (AZ-0066,
         // slice 1): the service R38 on a list the translation knows, once per
@@ -5325,15 +5420,6 @@ impl<'a> Builder<'a> {
                     expr.span,
                     script,
                 );
-            }
-            // `math.sqrt(x)`, `m.pi()` (AZ-0121): the attribute of a name an
-            // import bound to a module, unless a parameter or a local of the
-            // function carries the name.
-            if let ExprKind::Name(object) = &object.node
-                && !self.env.contains_key(object)
-                && let Some(Imported::Module(module)) = self.imports.get(object.as_str())
-            {
-                return self.module_call(module, field, args, kwargs.is_empty(), expr.span, script);
             }
             return Err(Outside::new("a call whose callee is not a name", expr.span));
         }
@@ -5793,12 +5879,15 @@ impl<'a> Builder<'a> {
         Ok(self.compute_typed("f", op, Type::Function, span))
     }
 
-    /// `xs.map(f)` and `xs.filter(f)` (AZ-0066, slice 1): `list.map` or
+    /// `xs.map(f)` and `xs.filter(f)` (AZ-0066, slice 1), `list.map(xs, f)`
+    /// and `list.filter(xs, f)` (AZ-0121, slice 2): `list.map` or
     /// `list.filter` on a list the translation knows, with a callback that
-    /// is a function value or a box (the runtime refuses a box that is no
-    /// function by the error 11); the result is a new list the translation
-    /// knows, built by R38 once per element from left to right. A scalar
-    /// callback is refused by name: it is never a function.
+    /// is a function value or a box; the result is a new list the translation
+    /// knows, built by R38 once per element from left to right. A callback
+    /// that is not a function value is boxed for the service, which refuses
+    /// it before any element is read by the error 11, `` `int` is not
+    /// callable ``: the text of the retired interpreter for `list.map([1],
+    /// 5)`, kept for the two spellings.
     fn list_transform(
         &mut self,
         object: &Expr,
@@ -5820,16 +5909,11 @@ impl<'a> Builder<'a> {
         }
         let callback_span = callback.span;
         let callback = self.expr(callback, script)?;
-        let ty = self.type_of(&callback);
-        if !matches!(ty, Type::Function | Type::Dynamic | Type::Union(_)) {
-            return Err(Outside::new(
-                &format!(
-                    "a call of `{form}` with a callback that is not a function: a value of type {}",
-                    describe_type(&ty)
-                ),
-                callback_span,
-            ));
-        }
+        let callback = if self.is_box(&callback) {
+            callback
+        } else {
+            self.boxed(&callback, callback_span)
+        };
         let op = if filter {
             Op::ListFilter { list, callback }
         } else {
@@ -5841,13 +5925,9 @@ impl<'a> Builder<'a> {
     }
 
     /// A call of the function `function` of the module `module` through a
-    /// name an import bound (AZ-0121): `math.sqrt(x)`, `m.sqrt(x)`, `sqrt(x)`
-    /// and `root(x)` are `fsqrt` on the `float` of `x`, an `int` converted
-    /// with `i2f` as the compiled `+` converts an operand; `math.pi()`,
-    /// `m.pi()` and `pi()` are the `const.float` of the constant. Another
-    /// name of the module, another number of arguments, a keyword argument
-    /// and an operand of another type are refused by name, so that nothing
-    /// is lowered wrongly.
+    /// name an import bound (AZ-0121): the names of `math` ([`Self::math_call`])
+    /// and those of `list` ([`Self::list_call`]). A keyword argument is
+    /// refused by name, so that nothing is lowered wrongly.
     fn module_call(
         &mut self,
         module: &'static str,
@@ -5860,6 +5940,41 @@ impl<'a> Builder<'a> {
         if !no_keyword {
             return Err(Outside::new("a call with keyword arguments", span));
         }
+        match module {
+            MATH => self.math_call(function, args, span, script),
+            LIST => self.list_call(function, args, span, script),
+            other => unreachable!("a module the native path knows: {other}"),
+        }
+    }
+
+    /// A call of a name the module `module` does not hold: refused by name,
+    /// with the names the module holds.
+    fn unknown_module_name(module: &'static str, function: &str, span: Span) -> Outside {
+        let names = names_of(module);
+        Outside::new(
+            &format!(
+                "a call of `{function}` of the module `{module}`: `{function}` is not a name of the \
+                 module; {} {}",
+                quoted_list(names),
+                verb_of(names.len())
+            ),
+            span,
+        )
+    }
+
+    /// `math.sqrt(x)`, `m.sqrt(x)`, `sqrt(x)` and `root(x)` (AZ-0121, slice 1)
+    /// are `fsqrt` on the `float` of `x`, an `int` converted with `i2f` as the
+    /// compiled `+` converts an operand; `math.pi()`, `m.pi()` and `pi()` are
+    /// the `const.float` of the constant. Another name of the module, another
+    /// number of arguments and an operand of another type are refused by name.
+    fn math_call(
+        &mut self,
+        function: &str,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let module = MATH;
         match function {
             SQRT => {
                 let [arg] = args else {
@@ -5917,16 +6032,303 @@ impl<'a> Builder<'a> {
                 }
                 Ok(self.compute("k", Op::ConstFloat(std::f64::consts::PI), span))
             }
-            other => Err(Outside::new(
+            other => Err(Self::unknown_module_name(module, other, span)),
+        }
+    }
+
+    /// A call of the function `function` of the module `list` through a name
+    /// an import bound (AZ-0121, slice 2): `list.map(xs, f)`,
+    /// `list.filter(xs, f)`, `map(xs, f)` and `filter(xs, f)` are the forms
+    /// of the method calls `xs.map(f)` and `xs.filter(f)`
+    /// ([`Self::list_transform`]); `list.sum(xs)` and `sum(xs)` are the loop
+    /// of [`Self::list_sum`]. Another number of arguments and another name of
+    /// the module are refused by name.
+    fn list_call(
+        &mut self,
+        function: &str,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if !self.executable() {
+            return Err(Outside::new(
                 &format!(
-                    "a call of `{other}` of the module `{module}`: `{other}` is not a name of the \
-                     module; {} {}",
-                    quoted_list(names_of(module)),
-                    verb_of(names_of(module).len())
+                    "a call of `{LIST}.{function}`: the functions of the module `list` are \
+                     translated by the native entry alone"
                 ),
                 span,
-            )),
+            ));
         }
+        let form = format!("{LIST}.{function}");
+        match function {
+            MAP | FILTER => {
+                let [list, callback] = args else {
+                    return Err(Outside::new(
+                        &format!(
+                            "a call of `{form}` with {} argument{}, where it takes two: the list, \
+                             then the function",
+                            args.len(),
+                            if args.len() == 1 { "" } else { "s" }
+                        ),
+                        span,
+                    ));
+                };
+                self.list_transform(list, callback, function == FILTER, &form, span, script)
+            }
+            SUM => {
+                let [list] = args else {
+                    return Err(Outside::new(
+                        &format!(
+                            "a call of `{form}` with {} argument{}, where it takes one: the list",
+                            args.len(),
+                            if args.len() == 1 { "" } else { "s" }
+                        ),
+                        span,
+                    ));
+                };
+                self.list_sum(list, span, script)
+            }
+            other => Err(Self::unknown_module_name(LIST, other, span)),
+        }
+    }
+
+    /// `list.sum(xs)` (AZ-0121, slice 2): the sum of the elements of a list
+    /// the translation knows to hold numbers alone, as the loop of
+    /// [`Self::sum_loop`]. An `int` list gives an `int` and a list with a
+    /// `float` element a `float`, as the retired interpreter computed it
+    /// from `0`; an empty list gives `0`. A list with an element that is not
+    /// a number is refused by name, and so is a list whose elements the
+    /// translation does not know: their sum waits for a service of the
+    /// runtime, which alone raises the text of the interpreter
+    /// (`list elements must be numbers`).
+    fn list_sum(
+        &mut self,
+        object: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.list_domain(&format!("`{LIST}.{SUM}` of a list"), span)?;
+        let list = self.expr(object, script)?;
+        if !self.is_list(&list) {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{LIST}.{SUM}` on a value the translation does not know to be a list"
+                ),
+                object.span,
+            ));
+        }
+        let Some(elements) = self.list_elements.get(&list).cloned() else {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{LIST}.{SUM}` on a list whose elements the translation does not \
+                     know: a parameter, a list a function returned or the result of `map`; the sum \
+                     of such a list waits for its service in the runtime"
+                ),
+                object.span,
+            ));
+        };
+        let mut float = false;
+        for element in &elements {
+            match self.type_of(element) {
+                Type::Int => {}
+                Type::Float => float = true,
+                ty => {
+                    return Err(Outside::new(
+                        &format!(
+                            "a call of `{LIST}.{SUM}` on a list whose element is {}, where the sum \
+                             takes numbers",
+                            describe_type(&ty)
+                        ),
+                        object.span,
+                    ));
+                }
+            }
+        }
+        Ok(self.sum_loop(&list, float, span))
+    }
+
+    /// The loop of `list.sum` over `list`, whose every element the
+    /// translation knows to be a number: the count is read once through R24,
+    /// the header receives the index and the accumulator and decides
+    /// `index < count`; the body reads the element through R25 and adds its
+    /// number to the accumulator; the exit receives the sum. Without a
+    /// `float` element the accumulator is an `int` and the addition the
+    /// wrapping `+` of the language; with one it is a `float`, an `int`
+    /// element being converted, the element dispatched on its kind byte
+    /// (`kind.test`, 4.2). The sum starts at `0`, so an empty list gives
+    /// `0`. Nothing of the loop is a name of the function.
+    fn sum_loop(&mut self, list: &ValueId, float: bool, span: Span) -> ValueId {
+        let ty = if float { Type::Float } else { Type::Int };
+        let loc = self.lines.loc(span.start);
+        let total = self.compute_typed("t", Op::ListLen { list: list.clone() }, Type::Int, span);
+        let zero = if float {
+            self.compute("k", Op::ConstFloat(0.0), span)
+        } else {
+            self.compute("k", Op::ConstInt(0), span)
+        };
+        let first = self.compute("k", Op::ConstInt(0), span);
+        let head = self.fresh_label();
+        let body = self.fresh_label();
+        let exit = self.fresh_label();
+        let index = self.fresh_value("k");
+        self.types.insert(index.clone(), Type::Int);
+        let accumulator = self.fresh_value("s");
+        self.types.insert(accumulator.clone(), ty.clone());
+        self.terminate(Terminator::Jump {
+            target: head.clone(),
+            args: vec![first, zero],
+            loc,
+        });
+        self.start(head.clone());
+        self.current.params = vec![
+            Param {
+                name: index.clone(),
+                ty: Type::Int,
+            },
+            Param {
+                name: accumulator.clone(),
+                ty: ty.clone(),
+            },
+        ];
+        let cond = self.compute_typed(
+            "t",
+            Op::Binary {
+                op: BinaryOp::ILt,
+                lhs: index.clone(),
+                rhs: total,
+            },
+            Type::Bool,
+            span,
+        );
+        self.terminate(Terminator::Br {
+            cond,
+            then_edge: Edge {
+                target: body.clone(),
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: exit.clone(),
+                args: vec![accumulator.clone()],
+            },
+            loc,
+        });
+        self.start(body.clone());
+        let element = self.compute_typed(
+            "t",
+            Op::ListGet {
+                list: list.clone(),
+                index: index.clone(),
+            },
+            Type::Dynamic,
+            span,
+        );
+        let number = if !float {
+            self.compute_typed("unbox.", Op::Unbox { operand: element }, Type::Int, span)
+        } else {
+            // An `int` element is converted; a `float` one is read as it
+            // is. The translation proved every element to be one of the two,
+            // and R16 raises `expected float, got <kind>` if a proof failed.
+            let is_int = self.compute_typed(
+                "t",
+                Op::KindTest {
+                    operand: element.clone(),
+                    kind: Kind::Int,
+                },
+                Type::Bool,
+                span,
+            );
+            let as_float = self.fresh_label();
+            let read = self.fresh_label();
+            let join = self.fresh_label();
+            self.terminate(Terminator::Br {
+                cond: is_int,
+                then_edge: Edge {
+                    target: as_float.clone(),
+                    args: Vec::new(),
+                },
+                else_edge: Edge {
+                    target: read.clone(),
+                    args: Vec::new(),
+                },
+                loc,
+            });
+            self.start(as_float.clone());
+            let int = self.compute_typed(
+                "unbox.",
+                Op::Unbox {
+                    operand: element.clone(),
+                },
+                Type::Int,
+                span,
+            );
+            let converted = self.compute_typed(
+                "t",
+                Op::Unary {
+                    op: IrUnaryOp::I2F,
+                    operand: int,
+                },
+                Type::Float,
+                span,
+            );
+            self.terminate(Terminator::Jump {
+                target: join.clone(),
+                args: vec![converted],
+                loc,
+            });
+            self.start(read.clone());
+            let float =
+                self.compute_typed("unbox.", Op::Unbox { operand: element }, Type::Float, span);
+            self.terminate(Terminator::Jump {
+                target: join.clone(),
+                args: vec![float],
+                loc,
+            });
+            self.start(join.clone());
+            let number = self.fresh_value("n");
+            self.types.insert(number.clone(), Type::Float);
+            self.current.params = vec![Param {
+                name: number.clone(),
+                ty: Type::Float,
+            }];
+            number
+        };
+        let added = self.compute_typed(
+            "t",
+            Op::Binary {
+                op: if float {
+                    BinaryOp::FAdd
+                } else {
+                    BinaryOp::IAdd
+                },
+                lhs: accumulator.clone(),
+                rhs: number,
+            },
+            ty.clone(),
+            span,
+        );
+        let one = self.compute("k", Op::ConstInt(1), span);
+        let next = self.compute(
+            "t",
+            Op::Binary {
+                op: BinaryOp::IAdd,
+                lhs: index,
+                rhs: one,
+            },
+            span,
+        );
+        self.terminate(Terminator::Jump {
+            target: head.clone(),
+            args: vec![next, added],
+            loc,
+        });
+        self.start(exit.clone());
+        let sum = self.fresh_value("s");
+        self.types.insert(sum.clone(), ty.clone());
+        self.current.params = vec![Param {
+            name: sum.clone(),
+            ty,
+        }];
+        sum
     }
 
     /// The arguments of `expr` when it is a call of the built-in `print`
@@ -6122,6 +6524,37 @@ impl<'a> Builder<'a> {
                 Ok(value)
             }
             ExprKind::Call { .. } => self.call(expr, script),
+            // `x |> f(args)` (AZ-0121, slice 2): the left operand becomes the
+            // first argument of the call, `xs |> list.map(f)` being
+            // `list.map(xs, f)`. The call is translated as it stands, after
+            // its left operand, so it is refused as `f(x, args)` is. A right
+            // side that is not a call is refused by name.
+            ExprKind::Pipeline {
+                input,
+                callee,
+                extra_args,
+            } if self.executable() => {
+                if !pipeline_called(expr) {
+                    return Err(Outside::new(
+                        "a pipeline whose right side is not a call: the native path translates \
+                         `x |> f(args)`, where the left operand becomes the first argument of the \
+                         call; the call of a bare name is written `f(x)`",
+                        span,
+                    ));
+                }
+                let mut args = Vec::with_capacity(extra_args.len() + 1);
+                args.push((**input).clone());
+                args.extend(extra_args.iter().cloned());
+                let call = Spanned::new(
+                    ExprKind::Call {
+                        callee: callee.clone(),
+                        args,
+                        kwargs: Vec::new(),
+                    },
+                    span,
+                );
+                self.expr(&call, script)
+            }
             // A lambda without captures (AZ-0066, slice 1): a function of the
             // module, named through `fn.ref`.
             ExprKind::Lambda { params, body } if self.executable() => {

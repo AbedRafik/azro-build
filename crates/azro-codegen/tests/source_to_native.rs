@@ -320,9 +320,9 @@ fn the_from_import_of_a_name_under_an_alias_compiles_from_source_and_runs_native
 #[test]
 fn an_import_of_a_module_the_native_path_does_not_know_is_refused_by_name() {
     source::refused_by_the_translation(
-        "import list\n? list.sum([1, 2])\n",
+        "import dict\n? dict.sum([1, 2])\n",
         "import_unknown_module",
-        "an import: the module `list` is not known to the native path; `math` is",
+        "an import: the module `dict` is not known to the native path; `math` and `list` are",
         1,
         1,
     );
@@ -587,7 +587,16 @@ case!(
     syntax_first_class_functions_compiles_from_source,
     "syntax_first_class_functions"
 );
-case!(list_method_map_compiles_from_source, "list_method_map");
+case!(list_map_compiles_from_source, "list_map");
+case!(
+    list_map_not_callable_compiles_from_source,
+    "list_map_not_callable"
+);
+case!(
+    syntax_list_append_compiles_from_source,
+    "syntax_list_append"
+);
+case!(list_method_map_compiles_from_source, "list_map");
 case!(syntax_closure_compiles_from_source, "syntax_closure");
 
 /// The closure tests of AZ-0066, slice 2: a program run natively, whose
@@ -690,6 +699,60 @@ case!(
     "list_method_filter"
 );
 
+/// AZ-0121, slice 2: `list.sum` of an `int` list gives an `int`, of a list
+/// with a `float` element a `float`, of an empty list `0`; `x |> f(args)` is
+/// `f(x, args)` for a function of the file, a name of `list` and a lambda.
+#[test]
+fn the_sum_of_a_list_and_the_pipeline_run_natively() {
+    let output = native_source(
+        "import list\n? list.sum([1, 2, 3])\n? list.sum([1, 2.5])\n? list.sum([])\n? list.sum([1.5, 2.5])\n",
+        "list_sum",
+    );
+    assert_eq!(stdout_of(&output), "6\n3.5\n0\n4.0\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+    let output = native_source(
+        "import list\nfn double(x)\n    x * 2\nfn add(a, b)\n    a + b\n? [1, 2] |> list.map(x => x * 3)\n? 5 |> double()\n? 5 |> add(2)\n? [1, 2] |> list.map(double)\n",
+        "pipeline_call",
+    );
+    assert_eq!(stdout_of(&output), "[3, 6]\n10\n7\n[2, 4]\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+    // The four forms bind the names of `list`.
+    let output = native_source(
+        "import list as l\nfrom list import sum\n? l.sum([2, 4])\n? sum([1, 2.5])\n",
+        "list_forms",
+    );
+    assert_eq!(stdout_of(&output), "6\n3.5\n", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0121, slice 2: an error of the function of `list.map` or of the
+/// predicate of `list.filter` ends the call, the output of the calls that
+/// ran being kept: the two corpus cases that print before they fail.
+#[test]
+fn an_error_of_the_callback_of_the_module_keeps_the_output_of_the_calls() {
+    for (case, source) in [
+        (
+            "list_map_callee_error",
+            "import list\nfn broken(x)\n    ? x\n    x // 0\n? list.map([1, 2], broken)\n",
+        ),
+        (
+            "list_filter_predicate_error",
+            "import list\nfn broken(x)\n    ? x\n    x // 0\n? list.filter([1, 2, 3], broken)\n",
+        ),
+    ] {
+        let output = native_source(source, case);
+        assert_eq!(stdout_of(&output), "1\n", "{case}: {output:?}");
+        assert_eq!(
+            stderr_of(&output),
+            "error: arithmetic error: division by zero\n",
+            "{case}"
+        );
+        assert_eq!(output.status.code(), Some(1), "{case}");
+    }
+}
+
 /// The list of [`ACCEPTED`] is the complement of the refused cases. The
 /// accepted cases of L0 include `syntax_first_class_functions` (AZ-0066,
 /// slice 1: a function value and a call through a value) and
@@ -705,7 +768,7 @@ case!(
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 41);
-    assert_eq!(source::ACCEPTED_L1.len(), 41);
+    assert_eq!(source::ACCEPTED_L1.len(), 47);
 }
 
 macro_rules! refused {
@@ -964,6 +1027,12 @@ fn a_function_mutates_a_list_or_a_dict_held_by_a_module_level_binding() {
             "binding_put_new",
             "2\n3\n",
         ),
+        // The attribute store on a module-level dict, as on a `dict` parameter.
+        (
+            "d = {\"a\": 1}\nfn f()\n    d.a = 2\nf()\n? d\n",
+            "binding_attribute_store",
+            "{'a': 2}\n",
+        ),
     ] {
         let output = native_source(source, tag);
         assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
@@ -980,7 +1049,7 @@ fn a_function_mutates_a_list_or_a_dict_held_by_a_module_level_binding() {
 /// binding holds carries every mutation.
 #[test]
 fn a_mutation_of_a_module_level_binding_survives_a_collection_during_it() {
-    let source = "xs = [1, 2]\nd = {\"a\": 1}\nfn build()\n    return \"a\" + \"b\"\nfn push(v)\n                      ys = xs\n    ? build()\n    ys.append(v)\n    ys[0] = 9\nfn put(k: str, v)\n                      ? build()\n    d[k] = v\npush(3)\npush(4)\nput(\"a\", 2)\nput(\"b\", 5)\n                  ? xs\n? d[\"a\"]\n? d[\"b\"]\n";
+    let source = "xs = [1, 2]\nd = {\"a\": 1}\nfn build()\n    return \"a\" + \"b\"\nfn push(v)\n    ys = xs\n    ? build()\n    ys.append(v)\n    ys[0] = 9\nfn put(k: str, v)\n    ? build()\n    d[k] = v\npush(3)\npush(4)\nput(\"a\", 2)\nput(\"b\", 5)\n? xs\n? d[\"a\"]\n? d[\"b\"]\n";
     let expected = "ab\nab\nab\nab\n[9, 2, 3, 4]\n2\n5\n";
     for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
         let tag = if env.is_empty() {
@@ -1007,4 +1076,33 @@ fn an_assignment_inside_a_function_binds_a_local_and_leaves_the_binding() {
     assert_eq!(stdout_of(&output), "1\n0\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn a_captured_list_is_read_after_the_allocation_of_its_environment_under_the_hook() {
+    // AZ-0066 slice 2, repair (V72-1): R39 resolves each captured box again
+    // right before its store, since the allocation of the environment may run
+    // a pause that moves the captured list.
+    let source = "fn make(xs: list)\n    return x => xs\nlet ys = [1, 2]\nlet f = make(ys)\nlet r = f(0)\n? r\n";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let output = native_source_with_env(source, "closure_captured_list", &env);
+        assert_eq!(stdout_of(&output), "[1, 2]\n", "{}", stderr_of(&output));
+    }
+}
+
+#[test]
+fn a_list_holding_a_closure_prints_and_two_closures_compare_not_equal() {
+    // AZ-0066 slice 2, repair (V72-3, V72-4): the print of a list holding a
+    // closure reads the descriptor of its environment; two closures of two
+    // environments are not equal and a closure equals itself.
+    let source = "fn make(n)\n    return x => x + n\nlet f = make(1)\nlet g = make(2)\nlet fs = [f]\n? fs\n? f == g\n? f == f\n? f in [g]\n";
+    let output = closure_output(source, "closure_print_and_equality");
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 4, "{output}");
+    assert!(
+        lines[0].starts_with("[<function") && lines[0].ends_with(">>]"),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(&lines[1..], &["false", "true", "false"]);
 }
