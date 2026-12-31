@@ -1679,7 +1679,8 @@ fn a_guarded_call_branches_to_its_catch_target_instead_of_the_error_block() {
     let labels: Vec<&str> = branch.split("label ").skip(1).map(str::trim).collect();
     assert_eq!(labels.len(), 2, "{branch}");
     // The error goes to the catch target `c`, never to the error block.
-    assert!(labels[0].starts_with("%c"), "{branch}");
+    // The lowering prefixes the label of a block with `b_`.
+    assert!(labels[0].starts_with("%b_c"), "{branch}");
     assert!(!branch.contains("err"), "{branch}");
 }
 
