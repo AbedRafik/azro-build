@@ -159,9 +159,14 @@ pub const DEFAULT_HEAP_BYTES: usize = 256 * 1024 * 1024;
 /// unit the heap is counted in. At this size a string is allocated and
 /// survives a collection, a loop of garbage is collected, large objects are
 /// served, and live data that fills the heap is refused with the error 15
-/// (the test `the_smallest_heap_allocates_and_collects`).
+/// (the test `the_smallest_heap_allocates_and_collects`). A large object asked
+/// while the heap keeps data the collection cannot reclaim is refused by the
+/// runtime before MMTk is asked (`imp::large_object_fits`, AZ-0173): asked of
+/// MMTk, the request never returns at the pinned revision, whatever the size
+/// of the heap.
 pub const MIN_HEAP_BYTES: usize = 312 * 1024;
 
+/// For the tests: the bytes MMTk accounts as free and as total, or `None`
 /// The longest string of the language, in characters (RUNTIME_ABI.md 3.2,
 /// the interpreter's LIM-1): a concatenation whose result would be longer is
 /// the error 13, tested before anything is allocated.
