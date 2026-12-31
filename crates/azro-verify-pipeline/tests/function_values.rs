@@ -283,7 +283,7 @@ fn a_lambda_with_a_default_value_or_an_annotation_is_refused_by_name() {
 fn a_callback_that_is_not_a_function_is_boxed_and_a_value_that_is_no_list_is_refused_by_name() {
     // A callback that is not a function value is boxed for R38, which
     // refuses it before any element is read with the error 11: the rule of
-    // the Director on F1, the same for `nums.map(5)` and `list.map(xs, 5)`,
+    // the decision on F1, the same for `nums.map(5)` and `list.map(xs, 5)`,
     // as the recordings show (AZ-0121, slice 2).
     let module = translated("nums = [1]\n? nums.map(5)\n");
     assert!(print_module(&module).contains("list.map"), "{module:?}");
