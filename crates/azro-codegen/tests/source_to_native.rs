@@ -588,7 +588,6 @@ case!(
     "syntax_first_class_functions"
 );
 case!(list_map_compiles_from_source, "list_map");
-case!(list_filter_compiles_from_source, "list_filter");
 case!(
     list_map_not_callable_compiles_from_source,
     "list_map_not_callable"

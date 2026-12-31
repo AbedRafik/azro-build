@@ -253,7 +253,7 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
     ),
     (
         "list_filter",
-        "accepted from source by the native entry (AZ-0121, slice 2): `list.filter(xs, f)` is the form `list.filter` of `xs.filter(f)` through R38; the driver waits for its hand-built fixture",
+        "accepted from source by the native entry (AZ-0121, slice 2): `list.filter(xs, f)` is the form `list.filter` of `xs.filter(f)` through R38; its first and third lines reproduce their recording; its second line (`[0, \"\", \"a\", null, 7] |> list.filter(x => x)`) stops with `error: type error: expected int, got str`, because the parameter of a lambda without annotation is typed `int` (D0025) where the recording answers `['a', 7]`: a recorded divergence, to be lifted by the typing of the parameter of a callback (AZ-0099); the driver waits for its hand-built fixture",
     ),
     (
         "list_map_not_callable",
