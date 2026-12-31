@@ -898,8 +898,8 @@ pub fn translate_entry_with(
 }
 
 /// [`translate_entry_with`] with the functions of the file whose return
-/// annotation is `dict` (AZ-0099, slice 4d; the decision (291) of the
-/// Director): the result of a call of one of them is a value the translation
+/// annotation is `dict` (AZ-0099, slice 4d; the decision (291)
+/// the result of a call of one of them is a value the translation
 /// knows to be a dict, as a parameter annotated `dict` is, without a new
 /// shape in the type model.
 ///
@@ -5626,8 +5626,8 @@ impl<'a> Builder<'a> {
     /// RUNTIME_ABI 4.4: `env` is zero). A parameter with a default value is
     /// refused by name too.
     ///
-    /// The type of a parameter (AZ-0066, TYPES-23; the decision (395) of the
-    /// Director): a parameter without annotation is `dynamic`, a box of any
+    /// The type of a parameter (AZ-0066, TYPES-23; the decision (395)
+    /// a parameter without annotation is `dynamic`, a box of any
     /// kind — the lifted function receives the box its call gives it, and the
     /// body translates each use of the parameter as it translates a value of
     /// unstated kind (an arithmetic operation unboxes it through R16, an

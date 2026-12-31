@@ -1,5 +1,5 @@
-//! The parameter of a lambda (AZ-0066, TYPES-23; the decision (395) of the
-//! Director): a parameter without annotation has the type `dynamic` — the
+//! The parameter of a lambda (AZ-0066, TYPES-23; the decision (395)
+//! a parameter without annotation has the type `dynamic` — the
 //! lifted function receives the box and the body translates each use of the
 //! parameter as it translates a value of unstated kind (an arithmetic
 //! operation unboxes it through R16, an index goes to the service by the kind
