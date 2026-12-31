@@ -692,7 +692,8 @@ case!(
 /// run time alone binds its names, a rest takes the rest, and a count that
 /// differs stops the program with the text of the retired interpreter and the
 /// status 1; a tuple returned between parentheses is destructured by the
-/// caller (the parser refuses `return a, b` itself).
+/// caller (since AZ-0174 the parser admits `return a, b` too: it builds the
+/// tuple the parentheses build).
 #[test]
 fn the_destructuring_of_a_run_time_length_and_a_returned_tuple_run_natively() {
     assert_eq!(
