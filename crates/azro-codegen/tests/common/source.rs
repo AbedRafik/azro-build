@@ -104,6 +104,14 @@ pub const ACCEPTED_L1: &[&str] = &[
     "list_map_callee_error",
     "list_filter_predicate_error",
     "syntax_list_append",
+    // The range and its loops (AZ-0066).
+    "range_literal",
+    "range_literal_empty",
+    "range_literal_max_int",
+    "range_literal_size_limit",
+    "range_literal_type_error",
+    "for_range",
+    "syntax_range_step",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -260,10 +268,11 @@ pub fn refused_by_the_parser(source: &str, tag: &str, construct: &str, line: u32
 /// A `for` loop, outside the file-level fragment, is refused with its
 /// construct and its position.
 /// A `for` loop over anything but a list the translation knows is refused
-/// by name: a range here (a loop over a list is translated, AZ-0099 slice 4c).
+/// by name: a string here (a loop over a list or over a range is translated,
+/// AZ-0099 slice 4c and AZ-0066) (a loop over a list is translated, AZ-0099 slice 4c).
 pub fn for_loop_is_refused() {
     refused_by_the_translation(
-        "i = 0\nfor x in range(2)\n    ? x\n",
+        "i = 0\nfor x in \"ab\"\n    ? x\n",
         "for_loop",
         "`for` loop",
         2,

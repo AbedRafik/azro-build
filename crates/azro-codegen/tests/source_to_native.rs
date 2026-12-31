@@ -22,7 +22,7 @@ use common::{PROGRAM_LIMIT_SECONDS, run_program, run_program_with_env};
 fn native(case: &str) -> std::process::Output {
     let options = source::options(case);
     let program = options.out_dir.join("program");
-    let compiled = compile_source(&source_of(case), case, &options)
+    let compiled = compile_source(&source::source_of(case), case, &options)
         .unwrap_or_else(|error| panic!("{case}: the source does not compile: {error}"));
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
     link_executable(&compiled.object_path, &runtime, &program)
@@ -365,7 +365,7 @@ fn an_import_inside_a_function_is_still_refused_by_name() {
 /// interpreter (the decision (266) of the Director), so nothing is compared
 /// by inclusion.
 fn check(case: &str) {
-    let dir = dir_of(case);
+    let dir = source::dir_of(case);
     let expected = std::fs::read_to_string(dir.join(format!("{case}.out")))
         .unwrap_or_else(|error| panic!("{case}: {error}"))
         .replace('\r', "");
@@ -416,32 +416,6 @@ fn check(case: &str) {
             panic!("{case}: the golden status is one line, `ok` or `error <text>`, got {status:?}")
         }
     }
-}
-
-/// The cases of the range (AZ-0066), held by L1.
-const RANGE_CASES: &[&str] = &[
-    "range_literal",
-    "range_literal_empty",
-    "range_literal_max_int",
-    "range_literal_size_limit",
-    "range_literal_type_error",
-    "for_range",
-    "syntax_range_step",
-];
-
-/// The directory of the corpus holding `case`: L1 when L0 does not hold it.
-fn dir_of(case: &str) -> std::path::PathBuf {
-    let l0 = source::dir_of(case);
-    if l0.join(format!("{case}.az")).exists() {
-        return l0;
-    }
-    l0.with_file_name("L1")
-}
-
-/// The source of `case`.
-fn source_of(case: &str) -> String {
-    std::fs::read_to_string(dir_of(case).join(format!("{case}.az")))
-        .unwrap_or_else(|error| panic!("{case}: {error}"))
 }
 
 macro_rules! case {
@@ -809,7 +783,9 @@ fn an_error_of_the_callback_of_the_module_keeps_the_output_of_the_calls() {
 /// `list_method_map_error`, which prints before it fails and runs through
 /// the native command tests alone), plus `lists_equality` (AZ-0099,
 /// slice 4e); `syntax_membership_and_identity` joined L0 (slice 4e);
-/// `syntax_import` joined L0 (AZ-0121, slice 1).
+/// `syntax_import` joined L0 (AZ-0121, slice 1); the seven cases of the range
+/// (AZ-0066: `range_literal` and its four variants, `for_range` and
+/// `syntax_range_step`) joined L1.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 41);
@@ -850,13 +826,7 @@ refused!(
 
 #[test]
 fn a_for_loop_outside_the_file_fragment_is_refused() {
-    source::refused_by_the_translation(
-        "for x in \"ab\"\n    ? x\n",
-        "for_loop",
-        "`for` loop",
-        1,
-        1,
-    );
+    source::for_loop_is_refused();
 }
 
 #[test]
