@@ -151,7 +151,7 @@ fn an_index_that_is_not_an_int_is_boxed() {
 
 /// The refusals by name: an index of a `str` or of a scalar, `append` on a
 /// value that is not a known list, a method other than `append`, `len` of
-/// another value, a slice of a list, and a list literal inside a `mem
+/// another value, a slice of a value that is not a known list, and a list literal inside a `mem
 /// explicit` function.
 #[test]
 fn the_constructs_outside_the_subset_are_refused_by_name() {
@@ -166,7 +166,7 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
         ("? \"abc\".upper()\n", "a call whose callee is not a name"),
         ("? len(\"abc\")\n", "which is not a function of the file"),
         ("? len([1, 2], 3)\n", "which is not a function of the file"),
-        ("xs = [1, 2]\n? xs[0:1]\n", "a slice"),
+        ("s = \"abc\"\n? s[0:1]\n", "a slice"),
         (
             "fn probe() mem explicit
     xs = [1]

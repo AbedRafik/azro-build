@@ -259,6 +259,19 @@
 //! pipeline whose right side is not a call (`x |> f`, `xs |> list.sum`) is
 //! refused by name: the native path gives no value to a function of a
 //! module, and the call of a bare name is written `f(x)`.
+//!
+//! The slice of a list (AZ-0066), `xs[a:b]` and `xs[a:b:step]`, is a new
+//! list, never a view, built at run time: `list.new` of no element, the
+//! bounds settled on the length of the list read through R24 (a negative
+//! bound counts from the end, an omitted bound is the start or the end, a
+//! bound out of range is clamped), then a walk that reads each element
+//! through R25 and appends it through R27. The step is a non-zero integer
+//! literal. A bound is an `int` value, 0 or 1 for a `bool`, and a value of
+//! another kind is unboxed through R16, which raises the recorded type
+//! error. A slice of a value the translation does not know to be a list, a
+//! step of zero and a step that is not an integer literal are refused by
+//! name. A slice of a `str` value other than the folded literal of the
+//! fragment stays refused.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -5274,6 +5287,380 @@ impl<'a> Builder<'a> {
         int
     }
 
+    /// The `int` chosen by a `bool`: `then_value` when `condition` holds and
+    /// `else_value` otherwise, through a branch into the block that receives
+    /// the chosen value (the lowering has no `select`). The two values are
+    /// computed before the branch: neither raises.
+    fn choose_int(
+        &mut self,
+        condition: ValueId,
+        then_value: ValueId,
+        else_value: ValueId,
+        span: Span,
+    ) -> ValueId {
+        let loc = self.lines.loc(span.start);
+        let yes = self.fresh_label();
+        let no = self.fresh_label();
+        let end = self.fresh_label();
+        let chosen = self.fresh_value("t");
+        self.types.insert(chosen.clone(), Type::Int);
+        self.terminate(Terminator::Br {
+            cond: condition,
+            then_edge: Edge {
+                target: yes.clone(),
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: no.clone(),
+                args: Vec::new(),
+            },
+            loc,
+        });
+        self.start(yes);
+        self.terminate(Terminator::Jump {
+            target: end.clone(),
+            args: vec![then_value],
+            loc,
+        });
+        self.start(no);
+        self.terminate(Terminator::Jump {
+            target: end.clone(),
+            args: vec![else_value],
+            loc,
+        });
+        self.start(end);
+        self.current.params = vec![Param {
+            name: chosen.clone(),
+            ty: Type::Int,
+        }];
+        chosen
+    }
+
+    /// `xs[a:b]` and `xs[a:b:step]` on a list the translation knows
+    /// (AZ-0066): a NEW list, never a view, that [`Self::slice_walk`] builds
+    /// at run time. The operand, then each written bound, is evaluated once,
+    /// in source order. The operand is a value the translation knows to be a
+    /// list: on anything else the slice is refused by name, since no service
+    /// of the runtime answers the slicing error of another kind of value. The
+    /// step is a non-zero integer literal, as the step of `range(a, b, step)`
+    /// is: its sign decides the walk. A step of zero is refused by name too:
+    /// it stops a program at run time with `value error: slice step cannot be
+    /// zero`, an error no entry of the runtime raises.
+    fn list_slice(
+        &mut self,
+        object: &Expr,
+        start: Option<&Expr>,
+        end: Option<&Expr>,
+        step: Option<&Expr>,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.list_domain("a slice of a list", span)?;
+        let list = self.expr(object, script)?;
+        if !self.is_list(&list) {
+            let construct = if self.is_dict(&list) {
+                "a slice of a dict".to_owned()
+            } else if self.is_string(&list) || self.type_of(&list) == Type::Str {
+                "a slice of a `str` value, which builds a string at run time".to_owned()
+            } else if self.is_box(&list) {
+                "a slice of a value the translation does not know to be a list".to_owned()
+            } else {
+                format!("a slice of {}", describe_type(&self.type_of(&list)))
+            };
+            return Err(Outside::new(&construct, object.span));
+        }
+        let step = match step {
+            None => 1,
+            Some(step) => match int_literal(step) {
+                Some(0) => {
+                    return Err(Outside::new(
+                        "a slice whose step is zero: a step of zero stops the program at run time \
+                         with `value error: slice step cannot be zero`, which the native path does \
+                         not raise",
+                        step.span,
+                    ));
+                }
+                Some(step) => step,
+                None => {
+                    return Err(Outside::new(
+                        "a slice whose step is not an integer literal: the native path decides the \
+                         walk from a constant step",
+                        step.span,
+                    ));
+                }
+            },
+        };
+        let start = match start {
+            Some(bound) => Some(self.slice_bound(bound, script)?),
+            None => None,
+        };
+        let end = match end {
+            Some(bound) => Some(self.slice_bound(bound, script)?),
+            None => None,
+        };
+        Ok(self.slice_walk(&list, start, end, step, span))
+    }
+
+    /// A written bound of a slice as an `int`: the rule of an operand of a
+    /// range ([`Self::int_operand`]), an `int` as it is, 0 or 1 for a `bool`
+    /// and any other value unboxed through R16, which raises the recorded
+    /// `type error: expected int, got <kind>`. A `str`, the null value and a
+    /// function are refused by name, as the rule of the subset asks.
+    fn slice_bound(&mut self, bound: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        let value = self.expr(bound, script)?;
+        let ty = self.type_of(&value);
+        if matches!(ty, Type::Str | Type::None | Type::Function) {
+            return Err(Outside::new(
+                &format!(
+                    "a slice whose bound is {}, where a bound is an `int`",
+                    describe_type(&ty)
+                ),
+                bound.span,
+            ));
+        }
+        self.int_operand(value, bound.span)
+    }
+
+    /// The walk of a slice of the list `list` (AZ-0066), from the written
+    /// bounds (already `int` values, `None` when omitted) and a non-zero
+    /// constant `step`. The bounds are settled on the length `n` of the list,
+    /// read once through R24, as the language computes them (`slice_bounds`):
+    /// a negative bound counts from the end, then is clamped to `0..=n` for a
+    /// positive step and to `-1..=n-1` for a negative one; an omitted start
+    /// is 0 or `n - 1`, an omitted end is `n` or `-1`. No bound raises. The
+    /// result is one `list.new` of no element; the body reads `list[i]`
+    /// through R25 and appends the box through R27, then steps. An index the
+    /// body reads is in `0..n`, so R25 raises nothing there. A step of more
+    /// than one ends the walk when its increment wraps, so a wrapped index is
+    /// never compared nor read.
+    fn slice_walk(
+        &mut self,
+        list: &ValueId,
+        start: Option<ValueId>,
+        end: Option<ValueId>,
+        step: i64,
+        span: Span,
+    ) -> ValueId {
+        let n = self.compute_typed("t", Op::ListLen { list: list.clone() }, Type::Int, span);
+        let ascending = step > 0;
+        // The clamp range of a written bound: `0..=n` for a positive step,
+        // `-1..=n-1` for a negative one.
+        let (low, high) = if ascending {
+            (0, n.clone())
+        } else {
+            let one = self.compute("k", Op::ConstInt(1), span);
+            let last = self.compute_typed(
+                "t",
+                Op::Binary {
+                    op: BinaryOp::ISub,
+                    lhs: n.clone(),
+                    rhs: one,
+                },
+                Type::Int,
+                span,
+            );
+            (-1, last)
+        };
+        // The inclusive first index and the exclusive stop: an omitted start
+        // is 0 or the last index, an omitted end is `n` or `-1`.
+        let first = match start {
+            Some(bound) => self.slice_clamp(bound, &n, low, high.clone(), span),
+            None if ascending => self.compute("k", Op::ConstInt(0), span),
+            None => high.clone(),
+        };
+        let stop = match end {
+            Some(bound) => self.slice_clamp(bound, &n, low, high, span),
+            None if ascending => n,
+            None => self.compute("k", Op::ConstInt(-1), span),
+        };
+        let result = self.compute_typed(
+            "t",
+            Op::ListNew {
+                elements: Vec::new(),
+            },
+            Type::Dynamic,
+            span,
+        );
+        self.lists.insert(result.clone());
+        let loc = self.lines.loc(span.start);
+        let head = self.fresh_label();
+        let body = self.fresh_label();
+        let last = self.fresh_label();
+        let step_value = self.compute("k", Op::ConstInt(step), span);
+        self.terminate(Terminator::Jump {
+            target: head.clone(),
+            args: vec![first],
+            loc,
+        });
+        self.start(head.clone());
+        let index = self.fresh_value("i");
+        self.types.insert(index.clone(), Type::Int);
+        self.current.params = vec![Param {
+            name: index.clone(),
+            ty: Type::Int,
+        }];
+        let inside = self.compute_typed(
+            "t",
+            Op::Binary {
+                op: if ascending {
+                    BinaryOp::ILt
+                } else {
+                    BinaryOp::IGt
+                },
+                lhs: index.clone(),
+                rhs: stop,
+            },
+            Type::Bool,
+            span,
+        );
+        self.terminate(Terminator::Br {
+            cond: inside,
+            then_edge: Edge {
+                target: body.clone(),
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: last.clone(),
+                args: Vec::new(),
+            },
+            loc,
+        });
+        self.start(body);
+        let element = self.compute_typed(
+            "t",
+            Op::ListGet {
+                list: list.clone(),
+                index: index.clone(),
+            },
+            Type::Dynamic,
+            span,
+        );
+        self.emit(
+            None,
+            None,
+            Op::ListAppend {
+                list: result.clone(),
+                value: element,
+            },
+            span,
+        );
+        let next = self.compute_typed(
+            "t",
+            Op::Binary {
+                op: BinaryOp::IAdd,
+                lhs: index.clone(),
+                rhs: step_value,
+            },
+            Type::Int,
+            span,
+        );
+        let out = Edge {
+            target: last.clone(),
+            args: Vec::new(),
+        };
+        let back = Edge {
+            target: head.clone(),
+            args: vec![next.clone()],
+        };
+        // An index of the body is in `0..n`, so a step of one or minus one
+        // cannot wrap there.
+        if step != 1 && step != -1 {
+            let wrapped = self.compute_typed(
+                "t",
+                Op::Binary {
+                    op: if ascending {
+                        BinaryOp::ILt
+                    } else {
+                        BinaryOp::IGt
+                    },
+                    lhs: next,
+                    rhs: index,
+                },
+                Type::Bool,
+                span,
+            );
+            self.terminate(Terminator::Br {
+                cond: wrapped,
+                then_edge: out,
+                else_edge: back,
+                loc,
+            });
+        } else {
+            self.terminate(Terminator::Jump {
+                target: head,
+                args: vec![next],
+                loc,
+            });
+        }
+        self.start(last);
+        result
+    }
+
+    /// A written bound of a slice on the length `n` of its list: a negative
+    /// bound counts from the end (`bound + n`, which cannot wrap since the
+    /// bound is negative and `n` a length; a bound that is a non-negative
+    /// constant is taken as it is), and the result is clamped to
+    /// `low..=high`. Each choice is a branch into the block that receives the
+    /// chosen `int`.
+    fn slice_clamp(
+        &mut self,
+        bound: ValueId,
+        n: &ValueId,
+        low: i64,
+        high: ValueId,
+        span: Span,
+    ) -> ValueId {
+        let from_end = if self.constants.get(&bound).is_some_and(|value| *value >= 0) {
+            bound
+        } else {
+            let zero = self.compute("k", Op::ConstInt(0), span);
+            let negative = self.compute_typed(
+                "t",
+                Op::Binary {
+                    op: BinaryOp::ILt,
+                    lhs: bound.clone(),
+                    rhs: zero,
+                },
+                Type::Bool,
+                span,
+            );
+            let shifted = self.compute_typed(
+                "t",
+                Op::Binary {
+                    op: BinaryOp::IAdd,
+                    lhs: bound.clone(),
+                    rhs: n.clone(),
+                },
+                Type::Int,
+                span,
+            );
+            self.choose_int(negative, shifted, bound, span)
+        };
+        let low_value = self.compute("k", Op::ConstInt(low), span);
+        let below = self.compute_typed(
+            "t",
+            Op::Binary {
+                op: BinaryOp::ILt,
+                lhs: from_end.clone(),
+                rhs: low_value.clone(),
+            },
+            Type::Bool,
+            span,
+        );
+        let raised = self.choose_int(below, low_value, from_end, span);
+        let above = self.compute_typed(
+            "t",
+            Op::Binary {
+                op: BinaryOp::IGt,
+                lhs: raised.clone(),
+                rhs: high.clone(),
+            },
+            Type::Bool,
+            span,
+        );
+        self.choose_int(above, high, raised, span)
+    }
+
     /// `[a, b, ...]`: `list.new` of the boxes of the elements; the result is
     /// a value the translation knows to be a list. The values of the
     /// elements are kept for `list.sum` (AZ-0121, slice 2).
@@ -6956,11 +7343,21 @@ impl<'a> Builder<'a> {
                 step,
             } => {
                 // A slice of a `str` literal with literal bounds cannot fail
-                // and costs one `const.str` (LANGUAGE_TRANSFORM, section 3);
-                // every other slice allocates and stays outside the fragment
-                // of slice 0, with the refusal of today.
+                // and costs one `const.str` (LANGUAGE_TRANSFORM, section 3).
+                // Every other slice of the native entry is the slice of a
+                // list (AZ-0066), a new list built at run time; the other
+                // slices and the slices of the verification stay outside the
+                // fragment, with the refusal of today.
                 match fold_str_slice(object, start.as_deref(), end.as_deref(), step.as_deref()) {
                     Some(text) => Ok(self.compute("k", Op::ConstStr(text), span)),
+                    None if self.executable() => self.list_slice(
+                        object,
+                        start.as_deref(),
+                        end.as_deref(),
+                        step.as_deref(),
+                        span,
+                        script,
+                    ),
                     None => Err(Outside::new(&describe_expr(expr), span)),
                 }
             }
