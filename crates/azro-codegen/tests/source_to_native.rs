@@ -1426,3 +1426,38 @@ fn a_closure_held_by_a_module_level_binding_keeps_its_environment_under_the_hook
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }
 }
+
+/// AZ-0154: a loop of a thousand iterations that builds a list, a closure
+/// and the result of a `map` again on each iteration releases the handle of
+/// the iteration before each store, so the live slots stay bounded; under
+/// the hook of the collector a pause precedes every allocation and reclaims
+/// the objects of the iterations before. The last values print.
+#[test]
+fn a_long_loop_holding_a_list_a_closure_and_a_map_result_runs_natively() {
+    let source = "fn run()
+    let i = 0
+    while i < 1000
+        let xs = [i, i]
+        let add = (x) => x + i
+        \
+                  let g = add(1)
+        let ys = xs.map(x => x + 1)
+        if i == 999
+            ? xs
+            \
+                  ? g
+            ? ys
+        i = i + 1
+run()
+";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let output = native_source_with_env(source, "loop_handles_bounded", &env);
+        assert_eq!(
+            stdout_of(&output),
+            "[999, 999]\n1000\n[1000, 1000]\n",
+            "{output:?}"
+        );
+        assert_eq!(stderr_of(&output), "", "{output:?}");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    }
+}

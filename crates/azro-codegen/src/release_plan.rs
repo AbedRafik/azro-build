@@ -1238,3 +1238,615 @@ mod global_handle_tests {
         assert_eq!(store_of_a_loaded_global(&function), Some("%r0".to_owned()));
     }
 }
+
+/// The values an instruction reads, in the order of its row.
+fn reads(op: &Op) -> Vec<&ValueId> {
+    match op {
+        Op::ConstInt(_)
+        | Op::ConstFloat(_)
+        | Op::ConstBool(_)
+        | Op::ConstStr(_)
+        | Op::ConstNone
+        | Op::LoadGlobal { .. }
+        | Op::LoadLocal { .. }
+        | Op::FnRef { .. } => Vec::new(),
+        Op::Box { operand }
+        | Op::Unbox { operand }
+        | Op::KindTest { operand, .. }
+        | Op::Truthy { operand }
+        | Op::DynTruthy { operand }
+        | Op::Unary { operand, .. }
+        | Op::Print { operand }
+        | Op::DynUnop { operand, .. }
+        | Op::MemBlockRead { pointer: operand }
+        | Op::MemBlockAlloc { value: operand, .. }
+        | Op::MemBlockBorrow { owner: operand }
+        | Op::MemBlockRelease { owner: operand }
+        | Op::ListLen { list: operand }
+        | Op::DictLen { dict: operand }
+        | Op::ClosureGet { env: operand, .. } => vec![operand],
+        Op::StoreBox { operand, .. } => vec![operand],
+        Op::Binary { lhs, rhs, .. }
+        | Op::DynBinop { lhs, rhs, .. }
+        | Op::ListGet {
+            list: lhs,
+            index: rhs,
+        }
+        | Op::DictGet {
+            dict: lhs,
+            key: rhs,
+        }
+        | Op::DictHas {
+            dict: lhs,
+            key: rhs,
+        }
+        | Op::ListAppend {
+            list: lhs,
+            value: rhs,
+        }
+        | Op::ListMap {
+            list: lhs,
+            callback: rhs,
+        }
+        | Op::ListFilter {
+            list: lhs,
+            callback: rhs,
+        } => vec![lhs, rhs],
+        Op::ListSet { list, index, value }
+        | Op::DictSet {
+            dict: list,
+            key: index,
+            value,
+        } => vec![list, index, value],
+        Op::Call { args, .. } => args.iter().collect(),
+        Op::DynCall {
+            callee,
+            args,
+            kwargs,
+        } => std::iter::once(callee)
+            .chain(args.iter())
+            .chain(kwargs.iter().map(|kwarg| &kwarg.value))
+            .collect(),
+        Op::ListNew { elements } => elements.iter().collect(),
+        Op::DictNew { keys, values } => keys.iter().chain(values).collect(),
+        Op::FnClosure { captured, .. } => captured.iter().collect(),
+    }
+}
+
+/// The labels the terminator of `block` enters and the arguments each of its
+/// edges passes there.
+fn edges(block: &azro_ir::Block) -> Vec<(&str, &[ValueId])> {
+    match &block.term {
+        azro_ir::Terminator::Jump { target, args, .. } => {
+            vec![(target.as_str(), args.as_slice())]
+        }
+        azro_ir::Terminator::Br {
+            then_edge,
+            else_edge,
+            ..
+        } => vec![
+            (then_edge.target.as_str(), then_edge.args.as_slice()),
+            (else_edge.target.as_str(), else_edge.args.as_slice()),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The values the terminator of a block reads besides the arguments of its
+/// edges: the condition of a `br`, the value a `ret` returns and the operands
+/// of a `raise.type`.
+fn terminator_reads(term: &azro_ir::Terminator) -> Vec<&ValueId> {
+    match term {
+        azro_ir::Terminator::Br { cond, .. } => vec![cond],
+        azro_ir::Terminator::Ret {
+            value: Some(value), ..
+        } => vec![value],
+        azro_ir::Terminator::RaiseType { lhs, rhs, .. } => {
+            std::iter::once(lhs).chain(rhs.iter()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The reachable blocks of a function, by label.
+fn blocks_of<'a>(
+    function: &'a Function,
+    reachable: &HashSet<&'a str>,
+) -> BTreeMap<&'a str, &'a azro_ir::Block> {
+    function
+        .blocks
+        .iter()
+        .filter(|block| reachable.contains(block.label.as_str()))
+        .map(|block| (block.label.as_str(), block))
+        .collect()
+}
+
+/// Which reachable blocks an edge of each reachable block enters.
+fn successors<'a>(
+    by_label: &BTreeMap<&'a str, &'a azro_ir::Block>,
+) -> BTreeMap<&'a str, Vec<&'a str>> {
+    by_label
+        .iter()
+        .map(|(label, block)| {
+            (
+                *label,
+                edges(block)
+                    .into_iter()
+                    .map(|(target, _)| target)
+                    .filter(|target| by_label.contains_key(*target))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The blocks each reachable block can reach through its edges, itself
+/// included when an edge leads back to it.
+fn reaches<'a>(
+    successors: &BTreeMap<&'a str, Vec<&'a str>>,
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    successors
+        .keys()
+        .map(|label| {
+            let mut seen = BTreeSet::new();
+            let mut pending: Vec<&str> = successors[*label].clone();
+            while let Some(current) = pending.pop() {
+                if seen.insert(current) {
+                    pending.extend(successors[current].iter().copied());
+                }
+            }
+            (*label, seen)
+        })
+        .collect()
+}
+
+/// The values live at the entry and at the exit of each reachable block of
+/// `function`: a value is live at a point when a use of it is reached from
+/// that point. The arguments of an edge are read by the terminator of their
+/// block and a block parameter is defined at the entry of its block.
+struct Liveness<'a> {
+    by_label: BTreeMap<&'a str, &'a azro_ir::Block>,
+    entry: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    exit: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl<'a> Liveness<'a> {
+    /// The liveness of the reachable blocks of `function`, by fixpoint.
+    fn of(function: &'a Function) -> Self {
+        let reachable = reachable(function);
+        let by_label = blocks_of(function, &reachable);
+        let labels: Vec<&'a str> = by_label.keys().copied().collect();
+        let mut liveness = Self {
+            by_label,
+            entry: labels
+                .iter()
+                .map(|label| (*label, BTreeSet::new()))
+                .collect(),
+            exit: labels
+                .iter()
+                .map(|label| (*label, BTreeSet::new()))
+                .collect(),
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for label in labels.iter().rev() {
+                let block = liveness.by_label[*label];
+                let mut exit: BTreeSet<&'a str> = terminator_reads(&block.term)
+                    .into_iter()
+                    .map(ValueId::as_str)
+                    .collect();
+                for (target, args) in edges(block) {
+                    let Some(target_block) = liveness.by_label.get(target) else {
+                        continue;
+                    };
+                    exit.extend(args.iter().map(ValueId::as_str));
+                    let defined: BTreeSet<&str> = target_block
+                        .params
+                        .iter()
+                        .map(|param| param.name.as_str())
+                        .collect();
+                    exit.extend(
+                        liveness.entry[target]
+                            .iter()
+                            .copied()
+                            .filter(|value| !defined.contains(*value)),
+                    );
+                }
+                changed |= exit != liveness.exit[*label];
+                liveness.exit.insert(*label, exit);
+                let mut live = liveness.exit[*label].clone();
+                for instruction in block.instrs.iter().rev() {
+                    if let Some(result) = &instruction.result {
+                        live.remove(result.as_str());
+                    }
+                    live.extend(reads(&instruction.op).into_iter().map(ValueId::as_str));
+                }
+                for param in &block.params {
+                    live.remove(param.name.as_str());
+                }
+                changed |= live != liveness.entry[*label];
+                liveness.entry.insert(*label, live);
+            }
+        }
+        liveness
+    }
+
+    /// The values live right after the instruction `index` of the block
+    /// `label`: what the rest of its block and its successors read.
+    fn after(&self, label: &str, index: usize) -> BTreeSet<&'a str> {
+        let block = self.by_label[label];
+        let mut live = self.exit[label].clone();
+        for instruction in block.instrs[index + 1..].iter().rev() {
+            if let Some(result) = &instruction.result {
+                live.remove(result.as_str());
+            }
+            live.extend(reads(&instruction.op).into_iter().map(ValueId::as_str));
+        }
+        live
+    }
+
+    /// The values live right before the instruction `index` of the block
+    /// `label`: what it reads and what is live after it.
+    fn before(&self, label: &str, index: usize) -> BTreeSet<&'a str> {
+        let instruction = &self.by_label[label].instrs[index];
+        let mut live = self.after(label, index);
+        if let Some(result) = &instruction.result {
+            live.remove(result.as_str());
+        }
+        live.extend(reads(&instruction.op).into_iter().map(ValueId::as_str));
+        live
+    }
+}
+
+/// Whether the lowering of `instruction` stores a handle into a slot of its
+/// frame: `Some(true)` for a `call` or a `dyn.call`, whose store takes over
+/// the handle the returned box carries (`lower.rs`,
+/// `take_returned_handle`); `Some(false)` for an instruction that registers
+/// a new handle at each of its executions (a concatenation, `list.new`,
+/// `list.get`, `list.map`, `list.filter`, `dict.new`, `dict.get`,
+/// `fn.closure`, `closure.get`); `None` for every other instruction.
+fn handle_store(
+    instruction: &azro_ir::Instruction,
+    concatenations: &BTreeSet<&str>,
+    built: &BTreeSet<&str>,
+) -> Option<bool> {
+    let result = instruction.result.as_ref().map(ValueId::as_str)?;
+    match (&instruction.op, instruction.ty.as_ref()) {
+        (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_) | Type::Function)) => Some(true),
+        (Op::Call { .. }, Some(Type::Str)) if built.contains(result) => Some(true),
+        (Op::DynCall { .. }, _) => Some(true),
+        (
+            Op::ListNew { .. }
+            | Op::ListGet { .. }
+            | Op::ListMap { .. }
+            | Op::ListFilter { .. }
+            | Op::DictNew { .. }
+            | Op::DictGet { .. }
+            | Op::FnClosure { .. }
+            | Op::ClosureGet { .. },
+            _,
+        ) => Some(false),
+        (Op::DynBinop { .. }, _) if concatenations.contains(result) => Some(false),
+        _ => None,
+    }
+}
+
+/// The blocks that dominate each reachable block, itself included: the entry
+/// block, and a block no edge of a reachable block enters, by themselves
+/// alone.
+fn dominators<'a>(
+    by_label: &BTreeMap<&'a str, &'a azro_ir::Block>,
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let universe: BTreeSet<&str> = by_label.keys().copied().collect();
+    let mut predecessors: BTreeMap<&str, Vec<&str>> =
+        by_label.keys().map(|label| (*label, Vec::new())).collect();
+    for (label, block) in by_label {
+        for (target, _) in edges(block) {
+            if let Some(list) = predecessors.get_mut(target)
+                && !list.contains(label)
+            {
+                list.push(label);
+            }
+        }
+    }
+    let mut dominators: BTreeMap<&str, BTreeSet<&str>> = by_label
+        .keys()
+        .map(|label| {
+            (
+                *label,
+                if predecessors[label].is_empty() {
+                    BTreeSet::from([*label])
+                } else {
+                    universe.clone()
+                },
+            )
+        })
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (label, list) in &predecessors {
+            if list.is_empty() {
+                continue;
+            }
+            let mut common = universe.clone();
+            for predecessor in list {
+                common.retain(|block| dominators[predecessor].contains(block));
+            }
+            common.insert(label);
+            if common != dominators[label] {
+                dominators.insert(label, common);
+                changed = true;
+            }
+        }
+    }
+    dominators
+}
+
+/// The values whose box may carry the handle the slot of `result` holds: a
+/// copy of `result` through a block parameter, the box of a call that
+/// received such a value and may give it back with its handle, and the box of
+/// a `box` or of an `unbox` to `str` of such a value, to a fixpoint. A value
+/// produced by an instruction that registers a new handle is not one: its
+/// box carries that handle alone.
+fn holders<'a>(
+    result: &'a str,
+    by_label: &BTreeMap<&'a str, &'a azro_ir::Block>,
+    concatenations: &BTreeSet<&str>,
+    built: &BTreeSet<&str>,
+) -> BTreeSet<&'a str> {
+    let mut holders = BTreeSet::from([result]);
+    let mut pending = vec![result];
+    while let Some(current) = pending.pop() {
+        let mut push = |value: &'a str| {
+            if holders.insert(value) {
+                pending.push(value);
+            }
+        };
+        for block in by_label.values() {
+            for (target, args) in edges(block) {
+                let Some(target_block) = by_label.get(target) else {
+                    continue;
+                };
+                for (position, argument) in args.iter().enumerate() {
+                    if argument.as_str() == current
+                        && let Some(param) = target_block.params.get(position)
+                    {
+                        push(param.name.as_str());
+                    }
+                }
+            }
+            for instruction in &block.instrs {
+                let Some(defined) = &instruction.result else {
+                    continue;
+                };
+                if !reads(&instruction.op)
+                    .iter()
+                    .any(|operand| operand.as_str() == current)
+                {
+                    continue;
+                }
+                let copied = handle_store(instruction, concatenations, built) == Some(true)
+                    || matches!(instruction.op, Op::Box { .. })
+                    || (matches!(instruction.op, Op::Unbox { .. })
+                        && instruction.ty.as_ref() == Some(&Type::Str));
+                if copied {
+                    push(defined.as_str());
+                }
+            }
+        }
+    }
+    holders
+}
+
+/// The instructions of `function` whose handle slot the lowering releases
+/// before their store, by the value they define (AZ-0154). A slot holds the
+/// handle of the last execution of its instruction; in a loop the store
+/// overwrote the handle of the execution before, which stayed a root of the
+/// thread until its end: one slot and one object per iteration. The handle is
+/// released through R19 right before the store when the instruction runs
+/// again and no value of the function still holds it:
+///
+/// - an instruction of a block no edge leads back to runs once per call of
+///   its function, and its slot then holds no handle: nothing is released;
+/// - a value of the function may hold the handle of the previous execution:
+///   the result itself carried around the loop by a block parameter, a copy
+///   of it, or the box of a call that received it and gave it back. Such a
+///   value, defined before the instruction and read after it (for a call,
+///   read by it too, since the callee may return the box it received), keeps
+///   the handle: the store overwrites it as before.
+///
+/// The release never names a global handle: a slot of a frame holds a handle
+/// of its thread alone, since the store of a call masks a global one.
+pub fn store_releases(function: &Function) -> BTreeSet<&str> {
+    let strings = crate::abi::string_plan(function);
+    let concatenations = &strings.concatenations;
+    let built = &strings.built;
+    let reachable = reachable(function);
+    let by_label = blocks_of(function, &reachable);
+    let sites: Vec<(&str, usize, &str, bool)> = by_label
+        .iter()
+        .flat_map(|(label, block)| {
+            block
+                .instrs
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, instruction)| {
+                    let takes_over = handle_store(instruction, concatenations, built)?;
+                    Some((
+                        *label,
+                        index,
+                        instruction.result.as_ref()?.as_str(),
+                        takes_over,
+                    ))
+                })
+        })
+        .collect();
+    if sites.is_empty() {
+        return BTreeSet::new();
+    }
+    let successors = successors(&by_label);
+    let reaches = reaches(&successors);
+    let liveness = Liveness::of(function);
+    let dominators = dominators(&by_label);
+    // Where each value is defined: its block, and the index of its
+    // instruction or `None` for a parameter of the block.
+    let defined_at: BTreeMap<&str, (&str, Option<usize>)> =
+        by_label
+            .iter()
+            .flat_map(|(label, block)| {
+                block
+                    .params
+                    .iter()
+                    .map(move |param| (param.name.as_str(), (*label, None)))
+                    .chain(block.instrs.iter().enumerate().filter_map(
+                        move |(index, instruction)| {
+                            instruction
+                                .result
+                                .as_ref()
+                                .map(|result| (result.as_str(), (*label, Some(index))))
+                        },
+                    ))
+            })
+            .collect();
+    let mut releases = BTreeSet::new();
+    for (label, index, result, takes_over) in sites {
+        if !reaches[label].contains(label) {
+            continue;
+        }
+        let live = if takes_over {
+            liveness.before(label, index)
+        } else {
+            liveness.after(label, index)
+        };
+        let held = holders(result, &by_label, concatenations, built)
+            .into_iter()
+            .filter(|value| *value != result)
+            .any(|value| {
+                live.contains(value)
+                    && defined_at.get(value).is_some_and(|(block, at)| {
+                        if *block == label {
+                            at.is_none_or(|at| at < index)
+                        } else {
+                            dominators[label].contains(*block)
+                        }
+                    })
+            });
+        if !held {
+            releases.insert(result);
+        }
+    }
+    releases
+}
+
+#[cfg(test)]
+mod store_release_tests {
+    use std::collections::BTreeMap;
+
+    use super::store_releases;
+
+    /// The functions of the program `source`, by name, after the translation
+    /// of the native entry.
+    fn functions(source: &str) -> BTreeMap<String, azro_ir::Function> {
+        let module = azro_parser::parse(source).expect("the source parses");
+        let translated =
+            azro_verify_pipeline::translate_module_with_ownership(&module, "program", source)
+                .expect("the source translates");
+        translated
+            .module
+            .functions
+            .into_iter()
+            .map(|function| (function.name.as_str().to_owned(), function))
+            .collect()
+    }
+
+    /// The rows of the instructions of `function` whose slot is released
+    /// before their store.
+    fn released_rows(source: &str, function: &str) -> Vec<String> {
+        let function = &functions(source)[function];
+        let released = store_releases(function);
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .filter(|instruction| {
+                instruction
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| released.contains(result.as_str()))
+            })
+            .map(|instruction| format!("{:?}", instruction.op))
+            .collect()
+    }
+
+    /// An instruction outside every loop runs once per call: its slot holds
+    /// no handle at its store and nothing is released.
+    #[test]
+    fn an_instruction_outside_every_loop_releases_nothing() {
+        assert_eq!(
+            released_rows("? [1, 2]\n? {'a': 1}\n", "module"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A list literal built again in a loop releases the handle of its
+    /// previous execution before its store.
+    #[test]
+    fn a_list_literal_of_a_loop_body_is_released_before_its_store() {
+        let rows = released_rows(
+            "let i = 0\nwhile i < 3\n    let xs = [i, i]\n    ? xs\n    i = i + 1\n",
+            "module",
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].starts_with("ListNew"), "{rows:?}");
+    }
+
+    /// A call overwritten in a loop: the result assigned again to a binding
+    /// read before the assignment releases; one read after the assignment
+    /// keeps the handle, since the binding of the iteration before is still
+    /// read.
+    #[test]
+    fn a_call_result_overwritten_in_a_loop_is_released_unless_still_read() {
+        let source = "fn make(n)\n    return [n]\nfn run()\n    let i = 0\n    while i < 3\n        let g = make(i)\n        \
+                      ? g\n        i = i + 1\nrun()\n";
+        let rows = released_rows(source, "run");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].starts_with("Call"), "{rows:?}");
+    }
+
+    /// A concatenation in the body of a `while` loop releases the handle of
+    /// the iteration before: the binding is read by the concatenation, before
+    /// the store, and by nothing after it.
+    #[test]
+    fn a_concatenation_of_a_while_body_is_released_before_its_store() {
+        let source = "s = \"a\"\nn = 0\nwhile n < 2:\n    s = s + \"b\"\n    n = n + 1\n\
+                      ? s == \"abb\"\n? s\n";
+        let rows = released_rows(source, "module");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].starts_with("DynBinop"), "{rows:?}");
+    }
+
+    /// A `for` body holding a list literal and a read of a dict by a key:
+    /// the two release; the dict built before the loop does not.
+    #[test]
+    fn a_for_body_holding_a_list_literal_and_a_dict_read_releases_before_each_store() {
+        let source = "fn run()\n    let d = {1: 10, 2: 20, 3: 30}\n    let total = 0\n    \
+                      for x in [1, 2, 3]\n        let xs = [x]\n        let v = d[x]\n        \
+                      total = total + v\n    return total\n? run()\n";
+        let rows = released_rows(source, "run");
+        assert_eq!(
+            rows.iter().filter(|row| row.starts_with("DictGet")).count(),
+            1,
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.starts_with("ListNew")),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.starts_with("DictNew")),
+            "{rows:?}"
+        );
+    }
+}

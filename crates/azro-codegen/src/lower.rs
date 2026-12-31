@@ -1430,6 +1430,7 @@ pub fn lower_module_with_releases<'ctx>(
             plan: string_plans.plan(function).clone(),
             handle_slots: Vec::new(),
             handle_of: HashMap::new(),
+            store_releases: None,
             release_plan: plans.remove(function.name.as_str()),
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
@@ -1472,6 +1473,7 @@ pub fn lower_module_with_releases<'ctx>(
             plan: string_plans.plan(function).clone(),
             handle_slots: Vec::new(),
             handle_of: HashMap::new(),
+            store_releases: None,
             release_plan: None,
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
@@ -1651,6 +1653,10 @@ struct FunctionLowerer<'f, 'ctx> {
     handle_slots: Vec<PointerValue<'ctx>>,
     /// The handle slot of each concatenation, by the value it defines.
     handle_of: HashMap<&'f str, PointerValue<'ctx>>,
+    /// The values whose slot is released before the store of their next
+    /// execution ([`crate::release_plan::store_releases`]; AZ-0154), built on
+    /// the first store that asks.
+    store_releases: Option<BTreeSet<&'f str>>,
     /// The plan of the releases of a `mem explicit` function (AZ-0145);
     /// `None` for every other function.
     release_plan: Option<ReleasePlan>,
@@ -3252,15 +3258,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_extract_value(boxed, 1, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        let handle_slot = *self
-            .handle_of
-            .get(defined.map_or("", ValueId::as_str))
-            .ok_or_else(|| {
-                self.internal(
-                    position,
-                    "a concatenation has no handle slot: the plan and the lowering differ",
-                )
-            })?;
+        let handle_slot = self.handle_slot(defined, position)?;
+        self.release_before_store(defined, handle_slot, position)?;
         self.builder
             .build_store(handle_slot, handle)
             .map_err(|error| self.llvm(position, error))?;
@@ -3493,6 +3492,51 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             })
     }
 
+    /// The handle `handle` of `defined` stored into the slot of its
+    /// instruction. An instruction that runs again in a loop overwrote the
+    /// handle of its previous execution, which stayed a root of the thread
+    /// until its end (AZ-0154): when no value of the function still holds
+    /// that handle ([`crate::release_plan::store_releases`]), it is released
+    /// through R19 right before the store. The slot then holds a handle of
+    /// the thread or none, which R19 accepts; the operands of the instruction
+    /// were read before, and an error edge leaves the previous handle in
+    /// place for the ladder of the exits.
+    fn store_handle(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        handle: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let slot = self.handle_slot(defined, position)?;
+        self.release_before_store(defined, slot, position)?;
+        self.builder
+            .build_store(slot, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
+    }
+
+    /// R19 on the handle `slot` holds before the store of the handle of
+    /// `defined`, when the plan names `defined`.
+    fn release_before_store(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        slot: PointerValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let Some(defined) = defined else {
+            return Ok(());
+        };
+        let ir = self.ir;
+        let releases = self
+            .store_releases
+            .get_or_insert_with(|| crate::release_plan::store_releases(ir));
+        let release = releases.contains(defined.as_str());
+        if release {
+            self.release_handle(slot, position)?;
+        }
+        Ok(())
+    }
+
     /// `list.new`: the element boxes into an array of the entry block, then
     /// R23 with the count and the address of the array; the status is tested
     /// before the result is read; the handle of the box `AZVK_LIST` goes to
@@ -3550,9 +3594,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_extract_value(boxed, 1, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(|error| self.llvm(position, error))?;
+        self.store_handle(defined, handle, position)?;
         Ok(Val::Box(boxed))
     }
 
@@ -3619,9 +3661,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
         let handle = self.carried_handle(boxed, position)?;
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(|error| self.llvm(position, error))?;
+        self.store_handle(defined, handle, position)?;
         Ok(Val::Box(boxed))
     }
 
@@ -3708,9 +3748,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_extract_value(boxed, 1, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(|error| self.llvm(position, error))?;
+        self.store_handle(defined, handle, position)?;
         Ok(Val::Box(boxed))
     }
 
@@ -3775,9 +3813,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
         let handle = self.carried_handle(boxed, position)?;
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(|error| self.llvm(position, error))?;
+        self.store_handle(defined, handle, position)?;
         Ok(Val::Box(boxed))
     }
 
@@ -4084,7 +4120,13 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 .map_err(build)?
                 .into_int_value();
         }
-        self.builder.build_store(own, handle).map_err(build)?;
+        // The handle the slot holds from the previous execution of the call,
+        // released before the store when nothing still holds it (AZ-0154):
+        // after the comparisons above, which read the other slots.
+        self.release_before_store(defined, own, position)?;
+        self.builder
+            .build_store(own, handle)
+            .map_err(|error| self.llvm(position, error))?;
         Ok(())
     }
 
@@ -4591,9 +4633,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_extract_value(boxed, 1, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(|error| self.llvm(position, error))?;
+        self.store_handle(defined, handle, position)?;
         Ok(Val::Box(boxed))
     }
 
@@ -4754,9 +4794,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_extract_value(boxed, 1, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(|error| self.llvm(position, error))?;
+        self.store_handle(defined, handle, position)?;
         Ok(Val::Box(boxed))
     }
 
@@ -4799,9 +4837,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
         let handle = self.carried_handle(boxed, position)?;
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(|error| self.llvm(position, error))?;
+        self.store_handle(defined, handle, position)?;
         Ok(Val::Box(boxed))
     }
 
@@ -5093,9 +5129,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
         let handle = self.carried_handle(boxed, position)?;
-        self.builder
-            .build_store(self.handle_slot(defined, position)?, handle)
-            .map_err(|error| self.llvm(position, error))?;
+        self.store_handle(defined, handle, position)?;
         Ok(Val::Box(boxed))
     }
 
@@ -6688,6 +6722,7 @@ mod owner_parameter_tests {
             plan: abi::string_plan(&ir),
             handle_slots: Vec::new(),
             handle_of: HashMap::new(),
+            store_releases: None,
             release_plan: Some(plan),
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
