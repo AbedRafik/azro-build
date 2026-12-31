@@ -1,0 +1,10 @@
+# Freezes `in` on a tuple and a tuple inside a list (AZ-0159): the membership
+# reads a tuple as a list, and compares a tuple of a list by its elements,
+# as the equality of two lists compares the tuples they hold.
+? 2 in (1, 2)
+? 3 in (1, 2)
+? 3 not in (1, 2)
+? (1, 2) in [(1, 2)]
+? (1, 2) in [(1, 3)]
+? [(1, 2)] == [(1, 2)]
+? [(1, 2)] == [(1, 3)]

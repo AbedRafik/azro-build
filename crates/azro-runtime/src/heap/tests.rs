@@ -2732,6 +2732,440 @@ mod scenarios {
         ))
     }
 
+    /// The reference of the storage the slot of the tuple `tuple` names.
+    fn storage_of_tuple(ctx: &mut AzroThread, tuple: &crate::AzroValue) -> ManagedRef {
+        heap::load_slot(reference_of(ctx, &rooted_of(tuple.payload)))
+            .expect("the slot reads")
+            .expect("the storage of the tuple")
+    }
+
+    /// AZ-0159 (the decision (472); D1 of the review VERIFY-78): a tuple met
+    /// inside the walk of the comparison compares by its elements. R33 answers
+    /// 1 for a tuple equal to an element of a list, whether the box is the
+    /// element itself or a twin of equal elements, and for an int in a tuple
+    /// (read as a list); 0 for a tuple of other elements, for a tuple looked
+    /// for in a list of ints and for an int looked for in a list of tuples. R35
+    /// answers 1 for two lists of equal tuples, 0 for lists of other tuples or
+    /// of other counts, and 0 for a list against a tuple whatever the
+    /// elements; two tuples as the OPERANDS of R35 stay refused before the
+    /// walk with the type error of the interpreter.
+    fn the_tuple_compares_by_its_elements_inside_a_list() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, t12) = tuple_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let (status, t13) = tuple_new(&mut ctx, &[int_box(1), int_box(3)]);
+        assert_eq!(status, err::OK);
+        let (status, twin) = tuple_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK);
+        let (status, holder) = list_new(&mut ctx, &[t12]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(ctx.roots().live_slots(), 4, "three tuples and the list");
+        // R33: the tuple itself, a twin of equal elements, a tuple of other
+        // elements.
+        assert_eq!(list_has(&mut ctx, &holder, &t12), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &holder, &twin), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &holder, &t13), (err::OK, 0));
+        // An int in a tuple: the tuple is the collection, read as a list.
+        assert_eq!(list_has(&mut ctx, &t12, &int_box(2)), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &t12, &int_box(9)), (err::OK, 0));
+        // A tuple looked for in a list of ints; an int looked for in a list
+        // of tuples: kinds differ, nothing compares.
+        let (status, ints) = list_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_has(&mut ctx, &ints, &t12), (err::OK, 0));
+        assert_eq!(list_has(&mut ctx, &holder, &int_box(1)), (err::OK, 0));
+        // R35: two lists of equal tuples; lists of other tuples or of other
+        // counts.
+        let (status, other) = list_new(&mut ctx, &[twin]);
+        assert_eq!(status, err::OK);
+        let (status, other13) = list_new(&mut ctx, &[t13]);
+        assert_eq!(status, err::OK);
+        let (status, longer) = list_new(&mut ctx, &[twin, t13]);
+        assert_eq!(status, err::OK);
+        assert_eq!(value_eq(&mut ctx, &holder, &other), (err::OK, 1));
+        assert_eq!(value_eq(&mut ctx, &other, &holder), (err::OK, 1));
+        assert_eq!(value_eq(&mut ctx, &holder, &other13), (err::OK, 0));
+        assert_eq!(value_eq(&mut ctx, &holder, &longer), (err::OK, 0));
+        // A list against a tuple: never equal, whatever the elements, and in
+        // the two orders of the walk.
+        let (status, one) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let (status, t1) = tuple_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let (status, list_one) = list_new(&mut ctx, &[one]);
+        assert_eq!(status, err::OK);
+        let (status, tuple_one) = list_new(&mut ctx, &[t1]);
+        assert_eq!(status, err::OK);
+        assert_eq!(value_eq(&mut ctx, &list_one, &tuple_one), (err::OK, 0));
+        assert_eq!(value_eq(&mut ctx, &tuple_one, &list_one), (err::OK, 0));
+        assert_eq!(list_has(&mut ctx, &tuple_one, &one), (err::OK, 0));
+        assert_eq!(list_has(&mut ctx, &list_one, &t1), (err::OK, 0));
+        // Nested: a tuple inside a tuple inside a list compares by its
+        // elements, and a string kept by reference compares by its bytes with
+        // a static one.
+        let text = b"a";
+        let managed = built_string(&mut ctx, b"", text);
+        let (status, inner) = tuple_new(&mut ctx, &[int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK);
+        let (status, deep) = tuple_new(&mut ctx, &[int_box(1), inner, managed]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let (status, inner_twin) = tuple_new(&mut ctx, &[int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK);
+        let (status, deep_twin) =
+            tuple_new(&mut ctx, &[int_box(1), inner_twin, static_box_of(text)]);
+        assert_eq!(status, err::OK);
+        let (status, deep_list) = list_new(&mut ctx, &[deep]);
+        assert_eq!(status, err::OK);
+        let (status, deep_twin_list) = list_new(&mut ctx, &[deep_twin]);
+        assert_eq!(status, err::OK);
+        assert_eq!(
+            value_eq(&mut ctx, &deep_list, &deep_twin_list),
+            (err::OK, 1)
+        );
+        assert_eq!(list_has(&mut ctx, &deep_list, &deep_twin), (err::OK, 1));
+        let (status, inner_other) = tuple_new(&mut ctx, &[int_box(2), int_box(4)]);
+        assert_eq!(status, err::OK);
+        let (status, deep_other) =
+            tuple_new(&mut ctx, &[int_box(1), inner_other, static_box_of(text)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_has(&mut ctx, &deep_list, &deep_other), (err::OK, 0));
+        // Two tuples as the OPERANDS of R35: refused before the walk, with
+        // the text of the interpreter (the decision (439)), distinct or not.
+        assert_eq!(value_eq(&mut ctx, &t12, &twin), (err::TYPE, 5));
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: tuple and tuple"
+        );
+        ctx.pending_error = 0;
+        assert_eq!(value_eq(&mut ctx, &t12, &t12), (err::TYPE, 5));
+        ctx.pending_error = 0;
+        assert_eq!(is_same(&mut ctx, &t12, &twin), (err::OK, 0));
+        assert_eq!(is_same(&mut ctx, &t12, &t12), (err::OK, 1));
+        for handle in [
+            t12.payload,
+            t13.payload,
+            twin.payload,
+            holder.payload,
+            ints.payload,
+            other.payload,
+            other13.payload,
+            longer.payload,
+            one.payload,
+            t1.payload,
+            list_one.payload,
+            tuple_one.payload,
+            managed.payload,
+            inner.payload,
+            deep.payload,
+            inner_twin.payload,
+            deep_twin.payload,
+            deep_list.payload,
+            deep_twin_list.payload,
+            inner_other.payload,
+            deep_other.payload,
+        ] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// AZ-0159 (the decision (473), C3 of VERIFY-78): the global-table arm. A
+    /// tuple a function stored into a module-level binding, whose frame has
+    /// ended, is rooted by the global slot alone: the table admits its handle
+    /// (a tuple is of a kind that carries one), a forced pause moves it, and
+    /// the services read it back intact through the global handle — R24, R25,
+    /// R33 with a tuple element compared by its elements, R3 — as they read a
+    /// list. The binding then takes a new tuple through [`heap::global_store`],
+    /// which checks the kind of its source alike, and the pause reclaims the
+    /// old one.
+    fn a_tuple_in_a_global_slot_survives_a_moving_collection() {
+        let mut ctx = bound(HEAP_BYTES);
+        let text = b"a";
+        let managed = built_string(&mut ctx, b"", text);
+        let (status, nested) = tuple_new(&mut ctx, &[int_box(5)]);
+        assert_eq!(status, err::OK);
+        let (status, tuple) = tuple_new(
+            &mut ctx,
+            &[int_box(1), managed, nested, static_box_of(text)],
+        );
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(release(&mut ctx, managed.payload), err::OK);
+        assert_eq!(release(&mut ctx, nested.payload), err::OK);
+        // The global table admits the handle of the tuple: the kind of its
+        // object is read from the header, as for a list or a dict.
+        let handle = stored_into_a_binding(&mut ctx, &tuple);
+        let binding = binding_box(&tuple, handle);
+        let before = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let after = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert_ne!(
+            before, after,
+            "the tuple rooted by a global slot alone is evacuated"
+        );
+        assert!(heap::is_live(after));
+        // The reads go through the global handle.
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 4));
+        assert_eq!(list_get(&mut ctx, &binding, 0).1, int_box(1));
+        let (status, read) = list_get(&mut ctx, &binding, 1);
+        assert_eq!(status, err::OK);
+        assert_eq!(string_bytes(&mut ctx, &read), b"a");
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        let (status, read) = list_get(&mut ctx, &binding, 2);
+        assert_eq!(status, err::OK);
+        assert_eq!(read.kind(), crate::kind::TUPLE);
+        assert_eq!(list_len(&mut ctx, &read), (err::OK, 1));
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        assert_eq!(list_get(&mut ctx, &binding, -1).1, static_box_of(text));
+        // A membership on the tuple of the binding: its own elements are
+        // found, the element of its nested tuple is not one of them.
+        assert_eq!(list_has(&mut ctx, &binding, &int_box(1)), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &binding, &int_box(5)), (err::OK, 0));
+        assert_eq!(
+            list_has(&mut ctx, &binding, &static_box_of(text)),
+            (err::OK, 1)
+        );
+        // A twin of the tuple, and the tuple of the binding itself, looked
+        // for in a list that holds it: the walks resolve the global handle
+        // of the box as a list or a string is resolved.
+        let (status, nested_twin) = tuple_new(&mut ctx, &[int_box(5)]);
+        assert_eq!(status, err::OK);
+        let (status, twin) = tuple_new(
+            &mut ctx,
+            &[
+                int_box(1),
+                static_box_of(text),
+                nested_twin,
+                static_box_of(text),
+            ],
+        );
+        assert_eq!(status, err::OK);
+        assert_eq!(release(&mut ctx, nested_twin.payload), err::OK);
+        let (status, holder) = list_new(&mut ctx, &[binding]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(list_has(&mut ctx, &holder, &twin), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &holder, &binding), (err::OK, 1));
+        assert_eq!(value_eq(&mut ctx, &holder, &holder), (err::OK, 1));
+        assert_eq!(release(&mut ctx, twin.payload), err::OK);
+        assert_eq!(release(&mut ctx, holder.payload), err::OK);
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "the binding roots the tuple alone"
+        );
+        assert_eq!(
+            crate::format_tuple_box(&mut ctx, &binding).expect("the tuple formats"),
+            b"(1, 'a', (5,), 'a')".to_vec()
+        );
+        assert!(heap::collect(&mut ctx).expect("a second collection runs"));
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 4));
+        assert_eq!(
+            crate::format_tuple_box(&mut ctx, &binding).expect("the tuple formats"),
+            b"(1, 'a', (5,), 'a')".to_vec()
+        );
+        // The binding is assigned a new tuple: the old one is rooted by the
+        // global slot no longer, and the pause that follows reclaims it.
+        let (status, new) = tuple_new(&mut ctx, &[int_box(7), int_box(8)]);
+        assert_eq!(status, err::OK);
+        // The address is read after the last pause that can move the old
+        // tuple (under the hook, the one before the allocation above).
+        let old = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::is_live(old));
+        heap::global_store(&mut ctx, handle, new.payload).expect("the store");
+        assert_eq!(release(&mut ctx, new.payload), err::OK);
+        assert_eq!(heap::global_live_slots(), 1, "the binding keeps its slot");
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        assert!(
+            !heap::is_live(old),
+            "the old tuple of the binding is reclaimed"
+        );
+        let binding = binding_box(&new, handle);
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 2));
+        assert_eq!(list_get(&mut ctx, &binding, 1).1, int_box(8));
+        assert_eq!(ctx.pending_error, err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+    }
+
+    /// AZ-0159 (the decision (473), C3 of VERIFY-78): the `carries_handle`
+    /// arm of `list.map`. A callback that answers a tuple puts a box whose
+    /// handle names a root slot of the thread on the path of the map, as
+    /// R45 built it; the map stores the tuple by its reference and ends that
+    /// handle, as it ends the handle of a list or of a string a callback
+    /// answers: after the call the live slots of the thread are those of
+    /// before, plus the one of the new list. Before the arm, each call left
+    /// one slot behind. The tuples stay alive by the reference of the new
+    /// list, survive a pause, and are reclaimed with it.
+    fn a_map_whose_callback_answers_a_tuple_releases_its_handle() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1), int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let before = ctx.roots().live_slots();
+        let list = rooted_of(list.payload);
+        // The live slots at the entry of each call, and while the call holds
+        // the tuple it built: the handle of the tuple of the call before has
+        // ended with its store, so the slots of a call are those of before,
+        // the new list and the tuple of the current call.
+        let mut at_entry = Vec::new();
+        let mut holding = Vec::new();
+        let built = heap::list_map(&mut ctx, &list, false, |ctx, element, result| {
+            at_entry.push(ctx.roots().live_slots());
+            let text = built_string(ctx, b"", b"x");
+            let (status, tuple) = tuple_new(
+                ctx,
+                &[
+                    int_box(element.payload as i64 * 10),
+                    text,
+                    static_box_of(b"x"),
+                ],
+            );
+            assert_eq!(status, err::OK, "{}", ctx.text);
+            assert_eq!(release(ctx, text.payload), err::OK);
+            holding.push(ctx.roots().live_slots());
+            *result = tuple;
+            Ok(())
+        })
+        .expect("the map builds the list");
+        assert_eq!(
+            holding,
+            [before + 2; 3],
+            "the new list and the tuple of the current call"
+        );
+        assert_eq!(
+            at_entry,
+            [before + 1; 3],
+            "the handle of the tuple of each call ended with its store"
+        );
+        // After the call: the slots of before and the one of the new list.
+        assert_eq!(
+            ctx.roots().live_slots(),
+            before + 1,
+            "the handle of every tuple ended with its store"
+        );
+        assert_eq!(ctx.pending_error, err::OK, "{}", ctx.text);
+        assert_eq!(heap::list_len(&mut ctx, &built), Ok(3));
+        let mut tuples = Vec::new();
+        for index in 0..3 {
+            let element = heap::list_get(&mut ctx, &built, index).expect("the element reads");
+            assert_eq!(element.meta, u64::from(crate::kind::TUPLE));
+            // The read of a tuple element takes a root, as the read of a
+            // list does.
+            tuples.push(heap::box_of_element(&mut ctx, element).expect("the box"));
+            assert_eq!(ctx.roots().live_slots(), before + 2 + index);
+        }
+        for (index, tuple) in tuples.iter().enumerate() {
+            assert_eq!(list_len(&mut ctx, tuple), (err::OK, 3));
+            assert_eq!(
+                list_get(&mut ctx, tuple, 0).1,
+                int_box((index as i64 + 1) * 10)
+            );
+            let (status, read) = list_get(&mut ctx, tuple, 1);
+            assert_eq!(status, err::OK);
+            assert_eq!(string_bytes(&mut ctx, &read), b"x");
+            assert_eq!(release(&mut ctx, read.payload), err::OK);
+            assert_eq!(
+                crate::format_tuple_box(&mut ctx, tuple).expect("the tuple formats"),
+                format!("({}, 'x', 'x')", (index + 1) * 10).into_bytes()
+            );
+            assert_eq!(release(&mut ctx, tuple.payload), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), before + 1);
+        // The tuples are kept by the new list alone: they survive a pause
+        // and read back, then go with the list.
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        let first = heap::list_get(&mut ctx, &built, 0)
+            .expect("the element reads")
+            .reference;
+        assert!(heap::is_live(first));
+        let element = heap::list_get(&mut ctx, &built, 2).expect("the element reads");
+        let tuple = heap::box_of_element(&mut ctx, element).expect("the box");
+        assert_eq!(
+            crate::format_tuple_box(&mut ctx, &tuple).expect("the tuple formats"),
+            b"(30, 'x', 'x')".to_vec()
+        );
+        assert_eq!(release(&mut ctx, tuple.payload), err::OK);
+        let last = heap::list_get(&mut ctx, &built, 2)
+            .expect("the element reads")
+            .reference;
+        assert_eq!(built.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), before);
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        assert!(!heap::is_live(first), "the first tuple went with the list");
+        assert!(!heap::is_live(last), "the last tuple went with the list");
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
+    /// AZ-0159 (the decision (473), C3 of VERIFY-78): the scan slot of a
+    /// tuple container. A tuple holding a string by reference is rooted by
+    /// its handle alone after a churn of tuples that nothing keeps; the pause
+    /// traces the container from its handle and its storage through the one
+    /// slot of its layout, which the scan reports as it reports the slot of a
+    /// list container: the storage is evacuated and the slot of the container
+    /// is rewritten to name the new copy, and the reads through the tuple
+    /// answer its elements. Without the slot, the container keeps the address
+    /// of the dead copy and the string is reclaimed with it. The churn goes
+    /// with the next pause. The scenario runs under the hook alone: a pause
+    /// may retain a nursery object in place, and the hook, which collects before
+    /// every allocation of the churn, makes the evacuation certain.
+    fn the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container() {
+        let mut ctx = bound(HEAP_BYTES);
+        let text = b"a";
+        let managed = built_string(&mut ctx, b"", text);
+        let (status, tuple) = tuple_new(&mut ctx, &[int_box(1), managed, int_box(3)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(release(&mut ctx, managed.payload), err::OK);
+        assert_eq!(
+            ctx.roots().live_slots(),
+            1,
+            "the handle of the container alone"
+        );
+        let storage_before = storage_of_tuple(&mut ctx, &tuple);
+        // A churn of tuples, each rooted by its handle until the next one:
+        // the pause sees garbage around the live tuple.
+        for index in 0..128 {
+            let (status, churn) = tuple_new(&mut ctx, &[int_box(index), static_box_of(text)]);
+            assert_eq!(status, err::OK, "{}", ctx.text);
+            assert_eq!(release(&mut ctx, churn.payload), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 1, "the churn roots nothing");
+        // The pause: the container is traced from its handle, its storage
+        // through the slot of its layout.
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        let storage_after = storage_of_tuple(&mut ctx, &tuple);
+        assert_ne!(
+            storage_before, storage_after,
+            "the storage of the tuple is evacuated through the slot of its container"
+        );
+        assert!(heap::is_live(storage_after));
+        // The reads go through the slot the pause rewrote.
+        assert_eq!(list_len(&mut ctx, &tuple), (err::OK, 3));
+        assert_eq!(list_get(&mut ctx, &tuple, 0).1, int_box(1));
+        let (status, read) = list_get(&mut ctx, &tuple, 1);
+        assert_eq!(status, err::OK);
+        assert_eq!(string_bytes(&mut ctx, &read), b"a");
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        assert_eq!(list_get(&mut ctx, &tuple, 2).1, int_box(3));
+        assert_eq!(
+            crate::format_tuple_box(&mut ctx, &tuple).expect("the tuple formats"),
+            b"(1, 'a', 3)".to_vec()
+        );
+        // A second pause, a second evacuation.
+        assert!(heap::collect(&mut ctx).expect("a second pause"));
+        let storage_again = storage_of_tuple(&mut ctx, &tuple);
+        assert_ne!(storage_after, storage_again, "evacuated again");
+        assert_eq!(list_len(&mut ctx, &tuple), (err::OK, 3));
+        assert_eq!(list_get(&mut ctx, &tuple, 2).1, int_box(3));
+        // Released, the tuple is reclaimed with its storage and its string.
+        let string_after = reference_at(&mut ctx, &rooted_of(tuple.payload), 1);
+        assert_eq!(release(&mut ctx, tuple.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        assert!(!heap::is_live(storage_again), "the storage is reclaimed");
+        assert!(!heap::is_live(string_after), "the string is reclaimed");
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
     // The services of a dict (slice 4d): R28 to R32 and R3 on a dict, each
     // in a process of its own with a heap.
 
@@ -4706,6 +5140,10 @@ mod scenarios {
         the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_under_the_hook,
         a_self_containing_list_is_equal_to_itself_alone => a_self_containing_list_is_equal_to_itself_alone_under_the_hook,
         the_tuple_services_build_read_and_print => the_tuple_services_build_read_and_print_under_the_hook,
+        the_tuple_compares_by_its_elements_inside_a_list => the_tuple_compares_by_its_elements_inside_a_list_under_the_hook,
+        a_tuple_in_a_global_slot_survives_a_moving_collection => a_tuple_in_a_global_slot_survives_a_moving_collection_under_the_hook,
+        a_map_whose_callback_answers_a_tuple_releases_its_handle => a_map_whose_callback_answers_a_tuple_releases_its_handle_under_the_hook,
+        the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container => the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container_under_the_hook,
     }
     without_the_hook! {
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_without_the_hook,
@@ -4751,6 +5189,9 @@ mod scenarios {
         the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_without_the_hook,
         a_self_containing_list_is_equal_to_itself_alone => a_self_containing_list_is_equal_to_itself_alone_without_the_hook,
         the_tuple_services_build_read_and_print => the_tuple_services_build_read_and_print_without_the_hook,
+        the_tuple_compares_by_its_elements_inside_a_list => the_tuple_compares_by_its_elements_inside_a_list_without_the_hook,
+        a_tuple_in_a_global_slot_survives_a_moving_collection => a_tuple_in_a_global_slot_survives_a_moving_collection_without_the_hook,
+        a_map_whose_callback_answers_a_tuple_releases_its_handle => a_map_whose_callback_answers_a_tuple_releases_its_handle_without_the_hook,
     }
 }
 

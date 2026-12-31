@@ -164,6 +164,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0159): a read past the end of a tuple raises the error 17 through R25 with the recorded text; the driver waits for a hand-built fixture",
     ),
     (
+        "tuple_membership",
+        "accepted from source by the native entry (AZ-0159, the decision (472)): `in` on a tuple goes through R33, which reads a tuple as a list, and a tuple inside a list compares by its elements through the walk of R33 and R35; the driver waits for a hand-built fixture",
+    ),
+    (
         "list_append",
         "accepted from source by the native entry (AZ-0099, slice 4b): `append` on a list literal through R27; the driver waits for a hand-built fixture",
     ),

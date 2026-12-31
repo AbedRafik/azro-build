@@ -6768,11 +6768,13 @@ impl<'a> Builder<'a> {
     /// `k in d`: `dict.has`. `k not in d` is its negation, `beq` of the
     /// answer and `false`, as `not` is.
     ///
-    /// `x in xs` on a list the translation knows and `part in text` on a
+    /// `x in xs` on a list the translation knows, `x in t` on a tuple it
+    /// knows (AZ-0159, the decision (472): R33 reads a tuple as a list, and
+    /// compares a tuple element by its elements) and `part in text` on a
     /// string it knows (AZ-0099, slice 4e): `dyn.binop` with the code
     /// `AZOP_IN` or `AZOP_NOTIN` on the two boxes, which the backend lowers
-    /// through R33 (a list) or R36 (a string); a `not in` is negated there.
-    /// Anything else keeps the refusal of the operator.
+    /// through R33 (a list or a tuple) or R36 (a string); a `not in` is
+    /// negated there. Anything else keeps the refusal of the operator.
     fn membership(
         &mut self,
         op: BinOp,
@@ -6783,10 +6785,15 @@ impl<'a> Builder<'a> {
     ) -> Result<ValueId, Outside> {
         let rhs = self.expr(right, script)?;
         if !self.is_dict(&rhs) {
-            // Not a dict the translation knows: a list or a string, or the
-            // refusal of the operator.
+            // Not a dict the translation knows: a list, a tuple or a string,
+            // or the refusal of the operator.
             let collection = if self.is_list(&rhs) {
                 self.list_domain("`in` on a list", span)?;
+                Some(rhs.clone())
+            } else if self.tuples.contains(&rhs) {
+                // A tuple takes the domain of a list (AZ-0159), as its
+                // literal does; the lowering calls R33 as for a list.
+                self.list_domain("`in` on a tuple", span)?;
                 Some(rhs.clone())
             } else if self.is_string(&rhs) {
                 if self.explicit {

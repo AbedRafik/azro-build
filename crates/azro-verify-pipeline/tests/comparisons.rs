@@ -47,6 +47,7 @@ fn ops(module: &azro_ir::Module) -> Vec<String> {
             Op::DynBinop { op, .. } => format!("dyn.binop {op}"),
             Op::DictHas { .. } => "dict.has".to_owned(),
             Op::ListNew { .. } => "list.new".to_owned(),
+            Op::TupleNew { .. } => "tuple.new".to_owned(),
             Op::Box { .. } => "box".to_owned(),
             Op::Print { .. } => "print".to_owned(),
             Op::ConstInt(value) => format!("const.int {value}"),
@@ -107,6 +108,54 @@ fn the_negated_membership_is_dyn_binop_notin() {
         "{names:?}"
     );
     assert_eq!(result_types(&module)[5], Some(Type::Bool));
+}
+
+/// AZ-0159, the decision (472): `in` on a tuple the translation knows is
+/// `dyn.binop AZOP_IN` (or `AZOP_NOTIN`) on the two boxes, as on a list — the
+/// backend lowers it through R33, which reads a tuple as a list. The tuple is
+/// a literal or a name bound to one. A tuple is also admitted as the element
+/// looked for in a list, where it compares by its elements.
+#[test]
+fn the_membership_in_a_tuple_is_dyn_binop_in_on_two_boxes() {
+    // The collection is built before the element, as for a list.
+    let module = translated("? 2 in (1, 2)\n");
+    assert_eq!(
+        ops(&module),
+        [
+            "const.int 1",
+            "box",
+            "const.int 2",
+            "box",
+            "tuple.new",
+            "const.int 2",
+            "box",
+            "dyn.binop AZOP_IN",
+            "box",
+            "print",
+        ]
+    );
+    assert_eq!(result_types(&module)[7], Some(Type::Bool));
+    // A name bound to a tuple, and the negated form.
+    let names = ops(&translated("t = (1, 2)\n? 3 not in t\n"));
+    assert!(
+        names.contains(&"dyn.binop AZOP_NOTIN".to_owned()),
+        "{names:?}"
+    );
+    // A tuple looked for in a list: two tuples are built, then the list.
+    let names = ops(&translated("? (1, 2) in [(1, 2)]\n"));
+    assert_eq!(
+        names.iter().filter(|name| *name == "tuple.new").count(),
+        2,
+        "{names:?}"
+    );
+    assert!(names.contains(&"list.new".to_owned()), "{names:?}");
+    let module = translated("? (1, 2) in [(1, 2)]\n");
+    let types = result_types(&module);
+    let at = names
+        .iter()
+        .position(|name| name == "dyn.binop AZOP_IN")
+        .expect("the membership");
+    assert_eq!(types[at], Some(Type::Bool), "{names:?} / {types:?}");
 }
 
 #[test]
