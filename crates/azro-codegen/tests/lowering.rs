@@ -902,6 +902,7 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
         loc: azro_ir::SourceLoc::new(1, 1),
     });
     let slotted = azro_ir::Module {
+        classes: Vec::new(),
         name: "m".to_owned(),
         slots: vec![SlotDecl {
             name: slot,

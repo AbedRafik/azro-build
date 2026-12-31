@@ -7416,6 +7416,7 @@ mod owner_parameter_tests {
         // The module lowered holds the function alone; it lowers no call, so
         // the signatures of the module are never read.
         let ir_module = IrModule {
+            classes: Vec::new(),
             name: "owner_parameter".to_owned(),
             slots: Vec::new(),
             functions: vec![ir.clone()],
