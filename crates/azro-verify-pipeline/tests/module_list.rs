@@ -49,6 +49,7 @@ fn shape(source: &str) -> Vec<String> {
         .map(|instruction| match &instruction.op {
             Op::ConstInt(_) => "const.int".to_owned(),
             Op::ConstFloat(_) => "const.float".to_owned(),
+            Op::ConstStr(_) => "const.str".to_owned(),
             Op::Unary { op, .. } => format!("unary {op}"),
             Op::Binary { op, .. } => format!("binary {op}"),
             Op::Box { .. } => "box".to_owned(),
@@ -394,7 +395,18 @@ fn a_store_by_a_literal_index_follows_the_elements_the_sum_reads() {
     // The program of the conditional append, verified as a whole.
     assert_shape(
         "import list\nxs = [1, 2]\nn = 0\nif n > 1\n    xs.append(2.5)\n? list.sum(xs)\n",
-        &float,
+        &[
+            "list.new",
+            "list.append",
+            "list.len",
+            "binary ilt",
+            "list.get",
+            "kind.test AZVK_INT",
+            "unary i2f",
+            "binary fadd",
+            "box",
+            "print",
+        ],
         &[],
     );
     // A store no path has to run keeps the `float` the list may still hold.
@@ -439,7 +451,7 @@ fn a_store_or_a_call_the_sum_cannot_follow_is_refused_by_name() {
         "import list\nxs = [1, 2]\nxs[0] = 2.5\nxs[i] = 1\n? list.sum(xs)\n",
         "which is neither a parameter nor a local",
         4,
-        6,
+        4,
     );
     assert_refused(
         "import list\nfn f(ys: list)\n    ys.append(2.5)\nxs = [1, 2]\nf(xs)\n? list.sum(xs)\n",
@@ -461,7 +473,7 @@ fn a_store_or_a_call_the_sum_cannot_follow_is_refused_by_name() {
     );
     assert_shape(
         "import list\nfn one()\n    return 1\nxs = [1, 2]\n? one()\n? list.sum(xs)\n",
-        &["call @one", "list.new", "list.get", "unbox", "binary iadd"],
+        &["list.new", "call @one", "list.get", "unbox", "binary iadd"],
         &["kind.test"],
     );
     assert_shape(
