@@ -541,6 +541,8 @@ case!(
 );
 // AZ-0165: the loop over a dict and the built-in conversions, against their recordings.
 case!(for_dict_compiles_from_source, "for_dict");
+// AZ-0178: the loop over a string at the top level of a file, against its recording.
+case!(for_string_compiles_from_source, "for_string");
 case!(
     syntax_type_and_conversion_compiles_from_source,
     "syntax_type_and_conversion"
@@ -674,6 +676,13 @@ case!(syntax_closure_compiles_from_source, "syntax_closure");
 case!(syntax_class_compiles_from_source, "syntax_class");
 // The bare right side of a pipeline (AZ-0166).
 case!(syntax_pipeline_compiles_from_source, "syntax_pipeline");
+// A function defined inside a function (AZ-0168): the nested function
+// reads the local of its enclosing function by value where it is defined —
+// `11` against the recording.
+case!(
+    syntax_nested_functions_compiles_from_source,
+    "syntax_nested_functions"
+);
 // The error text (AZ-0157): the three cases of the corpus.
 case!(
     syntax_raise_try_finally_compiles_from_source,
@@ -1001,13 +1010,14 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// fails and reproduces its recording, AZ-0155) joined L1, and the three cases of the destructuring assignment joined
 /// L1 (AZ-0156: `syntax_destructure_list`, `syntax_destructure_dict` and
 /// `syntax_rest_destructure`), `tuple_membership`, the `in` on a tuple and
-/// the tuple inside a list (AZ-0159); `syntax_class` joined L0 (AZ-0158: a
-/// class of the top level, its constructor, its methods and the attributes of
-/// its instances).
+/// the tuple inside a list (AZ-0159); `for_string` joined L1 (AZ-0178: the
+/// loop over a string at the top level of a file); `syntax_class` joined L0
+/// (AZ-0158: a class of the top level, its constructor, its methods and the
+/// attributes of its instances).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 44);
-    assert_eq!(source::ACCEPTED_L1.len(), 76);
+    assert_eq!(ACCEPTED.len(), 45);
+    assert_eq!(source::ACCEPTED_L1.len(), 77);
 }
 
 macro_rules! refused {
@@ -1035,11 +1045,6 @@ refused!(
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
 refused!(a_lambda_is_refused, "syntax_lambda", "");
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
-refused!(
-    a_nested_function_is_refused,
-    "syntax_nested_functions",
-    "a nested function definition"
-);
 
 #[test]
 fn a_for_loop_outside_the_file_fragment_is_refused() {
@@ -2084,6 +2089,69 @@ fn a_lambda_in_a_finally_is_lifted_once_and_closed_over_on_both_paths_natively()
         "a\n1\n[10]\n7\ncaught\n[5]\n2\nend\n",
         "{output:?}"
     );
+}
+
+/// AZ-0168 (the decision (529)): a nested function that captures is returned
+/// by its function; two calls give two function values of two environments,
+/// called after the frames that built them ended, through `fn.closure`,
+/// R39, R40 and R13 as a lambda's. `2`, `101` and `105` against the run of
+/// the dispatch 53022762195.
+#[test]
+fn two_closures_of_a_nested_function_returned_by_its_function_run_natively() {
+    let output = native_source(
+        "fn make_adder(n)\n    fn add(x)\n        return x + n\n    return add\n\
+         let a = make_adder(1)\nlet b = make_adder(100)\n? a(1)\n? b(1)\n? a(2) + b(2)\n",
+        "nested_returned_two_closures",
+    );
+    assert_eq!(stdout_of(&output), "2\n101\n105\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0168: the environment of a nested function lives on the managed heap
+/// as long as the function value does. A closure bound at the top level
+/// survives the collections the allocation of 200,000 lists runs, and the
+/// value it captured is the one of the definition: `7`, against the run of
+/// the dispatch 53022762195.
+#[test]
+fn the_environment_of_a_nested_function_survives_the_collections_of_a_heavy_allocation() {
+    let output = native_source(
+        "fn make(n)\n    fn get()\n        return n\n    return get\nlet g = make(7)\n\
+         i = 0\nwhile i < 200000\n    xs = [i, i + 1]\n    i += 1\n? g()\n",
+        "nested_environment_survives_collections",
+    );
+    assert_eq!(stdout_of(&output), "7\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0168: a nested function of a method captures `self`, the instance the
+/// method receives, as a lambda does, and reads a field of the instance
+/// through R49 inside the lifted function: `10`, against the run of the job
+/// `llvm-feature` of 53024643429.
+#[test]
+fn a_nested_function_of_a_method_captures_self_and_reads_a_field() {
+    let output = native_source(
+        "class Box\n    fn __init__(self)\n        self.n = 5\n    fn get(self)\n        fn twice()\n            return self.n * 2\n        return twice()\nlet b = Box()\n? b.get()\n",
+        "nested_captures_self_in_a_method",
+    );
+    assert_eq!(stdout_of(&output), "10\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0168: a nested function defined in the body of a loop captures where
+/// each iteration stands (three iterations print `13`, `12` and `11`), and
+/// a nested function defined in both arms of an `if` is one of two function
+/// values at the merge, the block parameter of the merge typed `function`
+/// (`1`, `2`); against the run of the dispatch 53022762195.
+#[test]
+fn a_nested_function_in_a_loop_and_in_the_two_arms_of_an_if_run_natively() {
+    let output = native_source(
+        "fn outer(n)\n    while n > 0\n        fn inner(x)\n            return x + n\n        ? inner(10)\n        n -= 1\nfn pick(c)\n    if c\n        fn inner()\n            return 1\n    else\n        fn inner()\n            return 2\n    return inner()\nouter(3)\n? pick(1)\n? pick(0)\n",
+        "nested_in_a_loop_and_in_two_arms",
+    );
+    assert_eq!(stdout_of(&output), "13\n12\n11\n1\n2\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }

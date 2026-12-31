@@ -353,6 +353,7 @@ mod destructure_count;
 mod interpolation;
 mod leaving;
 mod lifted;
+mod nested_function;
 mod pipeline;
 mod raise_text;
 mod slice_step;
@@ -1865,6 +1866,14 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
             // A dict: the loop over the snapshot of its keys, as the body
             // decides it (AZ-0165).
             ExprKind::Dict(_) => None,
+            // A string literal (AZ-0178, the decision (533)): as for a dict,
+            // the translation of the body decides, and decides as it does
+            // inside a function (AZ-0164): an index loop over `str.len` whose
+            // body reads its scalar value through `str.get`, never a list
+            // built from the characters. A string that is not a literal (a
+            // concatenation, an interpolated string) is refused here as any
+            // other iterable.
+            ExprKind::Str(_) => None,
             // A name: the translation of the body decides (a list, a tuple
             // or a dict it knows, AZ-0165 for the dict) and refuses it there
             // as ``a `for` loop``.
@@ -5018,6 +5027,13 @@ impl<'a> Builder<'a> {
                 script,
             ),
             StmtKind::Raise(expr) if self.executable() => self.raise_value(expr, script, span),
+            // A function defined inside a function (AZ-0168): the native
+            // entry alone; the verification, and the module body (a function
+            // is declared at the top level of the file alone), keep the
+            // refusal by name.
+            StmtKind::FnDef(def) if self.executable() && !self.module_body => {
+                self.nested_function(def, span, script)
+            }
             _ => Err(Outside::new(&describe_stmt(stmt), span)),
         }
     }
@@ -5044,7 +5060,9 @@ impl<'a> Builder<'a> {
     /// Refused by name: the statement inside a `mem explicit` function
     /// (E-MEM-MANAGED: the take builds a managed string on the managed
     /// heap); an assignment inside the body to a local of the enclosing
-    /// function; a `return`, `break` or `continue` that crosses the `try`,
+    /// function; a function definition inside the body or inside the
+    /// `finally` (AZ-0168, [`nested_function::definition_in`]); a `return`,
+    /// `break` or `continue` that crosses the `try`,
     /// from its body or from its `catch` clause, and a `raise`, `return`,
     /// `break` or `continue` written in the body of its `finally`, which
     /// runs on the two paths of the `try` ([`leaving::signal_leaving`]); a
@@ -5083,6 +5101,14 @@ impl<'a> Builder<'a> {
             if let Some(leaving) = leaving::signal_leaving(list, false, block) {
                 return Err(Outside::new(&leaving.refusal(), leaving.at));
             }
+        }
+        // A function definition in the lifted body or in the `finally` of the
+        // `try` (AZ-0168): refused by name where the definition stands.
+        if let Some(at) = nested_function::definition_in(body) {
+            return Err(Outside::new(nested_function::IN_TRY_BODY, at));
+        }
+        if let Some(at) = finally_body.and_then(nested_function::definition_in) {
+            return Err(Outside::new(nested_function::IN_FINALLY, at));
         }
         for (name, at) in bindings_of(body) {
             if self.env.contains_key(&name) {
