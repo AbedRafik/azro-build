@@ -4553,8 +4553,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let string = self.box_slot(self.string_box(string, position)?, "str.a.", position)?;
-        let needle = self.box_slot(self.string_box(needle, position)?, "str.b.", position)?;
+        let string = self.string_box(string, position)?;
+        let string = self.box_slot(string, "str.a.", position)?;
+        let needle = self.string_box(needle, position)?;
+        let needle = self.box_slot(needle, "str.b.", position)?;
         let out = self.entry_alloca(self.abi.i64, "str.find.")?;
         let call = self
             .builder
@@ -4587,8 +4589,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         separator: &ValueId,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let string = self.box_slot(self.string_box(string, position)?, "str.a.", position)?;
-        let separator = self.box_slot(self.string_box(separator, position)?, "str.b.", position)?;
+        let string = self.string_box(string, position)?;
+        let string = self.box_slot(string, "str.a.", position)?;
+        let separator = self.string_box(separator, position)?;
+        let separator = self.box_slot(separator, "str.b.", position)?;
         let out = self.entry_alloca(self.abi.value, "str.split.out.")?;
         let call = self
             .builder
