@@ -119,6 +119,51 @@ mod with_llvm {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A construct on a tuple the translation knows is refused by name at
+    /// compile time (AZ-0159): an item assignment, a slice, a method call and
+    /// a tuple as a key of a dict. Nothing runs, from either binary.
+    #[test]
+    fn a_construct_on_a_tuple_is_refused_by_name() {
+        for (name, source, expected) in [
+            (
+                "tuple_store",
+                "t = (1, 2)\nt[0] = 3\n",
+                "an item assignment to a tuple: a tuple is immutable",
+            ),
+            (
+                "tuple_slice",
+                "t = (1, 2)\n? t[0:1]\n",
+                "a slice of a tuple",
+            ),
+            (
+                "tuple_method",
+                "t = (1, 2)\nt.append(3)\n",
+                "a method call on a tuple",
+            ),
+            (
+                "tuple_key",
+                "d = {\"a\": 1}\nd[(1, 2)] = 3\n",
+                "a tuple as a key of a dict: a tuple is unhashable",
+            ),
+            (
+                "tuple_literal_key",
+                "d = {(1, 2): 3}\n",
+                "a tuple as a key of a dict: a tuple is unhashable",
+            ),
+        ] {
+            let dir = temp_dir(name);
+            let program = dir.join("main.az");
+            fs::write(&program, source).expect("the program is written");
+            for output in both_run(&program) {
+                assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+                assert!(output.stdout.is_empty(), "{name}: {output:?}");
+                let stderr = text(&output.stderr);
+                assert!(stderr.contains(expected), "{name}: {stderr}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A file outside the subset is refused with the construct and its
     /// position, from either binary: nothing runs.
     #[test]

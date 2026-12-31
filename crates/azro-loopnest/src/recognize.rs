@@ -671,6 +671,8 @@ impl<'a> Recognizer<'a> {
         }
         match op {
             Op::ConstInt(_) | Op::ConstFloat(_) => Ok(()),
+            // The two reads of the pending error (AZ-0157): not modelled here.
+            Op::ErrTake | Op::ErrCode => Err(at!(Unsupported)),
             Op::Unary {
                 op: UnaryOp::INeg, ..
             } => Ok(()),
@@ -715,6 +717,7 @@ impl<'a> Recognizer<'a> {
             | Op::MemBlockRead { .. }
             | Op::MemBlockRelease { .. }
             | Op::ListNew { .. }
+            | Op::TupleNew { .. }
             | Op::ListLen { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }

@@ -46,7 +46,9 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         | Op::ConstStr(_)
         | Op::ConstNone => "constants",
         Op::Box { .. } | Op::Unbox { .. } | Op::KindTest { .. } => "boxes",
-        Op::StoreBox { .. } | Op::LoadGlobal { .. } | Op::LoadLocal { .. } => "storage",
+        Op::StoreBox { .. } | Op::LoadGlobal { .. } | Op::LoadLocal { .. }
+        // The code of the pending error (AZ-0157): a pure read.
+        | Op::ErrCode => "storage",
         Op::Truthy { .. } | Op::DynTruthy { .. } => "truthiness",
         Op::Unary {
             op: UnaryOp::INeg | UnaryOp::BNot,
@@ -134,7 +136,9 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         // the services of the runtime answer, opaque to every transformation,
         // as the dynamic operations are.
         Op::ListNew { .. }
+        | Op::TupleNew { .. }
         | Op::ListLen { .. }
+        | Op::ErrTake
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. }
@@ -169,7 +173,10 @@ pub fn terminator_family(terminator: &Terminator) -> &'static str {
         | Terminator::RetErr => "control-flow",
         Terminator::Raise { .. }
         | Terminator::RaiseType { .. }
-        | Terminator::RaiseUndefined { .. } => "raising",
+        | Terminator::RaiseUndefined { .. }
+        // The two raising terminators of the error text (AZ-0157).
+        | Terminator::RaiseErr { .. }
+        | Terminator::RaiseValue { .. } => "raising",
     }
 }
 
@@ -470,6 +477,7 @@ mod tests {
                 Op::Call {
                     callee: FnName::new("f".to_owned()),
                     args: Vec::new(),
+                    catch: None,
                 },
                 None,
             ),

@@ -256,6 +256,7 @@ fn call_at_print_and_call_at_undefined_are_refused_as_unresolved() {
             Op::Call {
                 callee: FnName::from(callee),
                 args: vec![v("a")],
+                catch: None,
             },
         );
         let module = module_of(vec![ins(Some("a"), None, Op::ConstInt(1)), call], true);
@@ -306,6 +307,7 @@ fn a_call_of_a_function_named_print_is_checked_against_its_signature() {
                         Op::Call {
                             callee: FnName::from("print"),
                             args,
+                            catch: None,
                         },
                     ),
                 ],

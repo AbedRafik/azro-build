@@ -17,6 +17,7 @@
 //! |---|---|---|
 //! | `AZVK_STR` (17) | the header word, then the bytes, then zero padding to a word | none |
 //! | `AZVK_LIST` (6) | the header word (the count in its data bits), then one word naming the storage object | one, at offset 8 |
+//! | `AZVK_TUPLE` (8) | the layout of `AZVK_LIST`: the header word carries the count, then one word naming the storage object (AZ-0159) | one, at offset 8 |
 //! | `AZVK_DICT` (7) | the header word, then one word naming the storage object | one, at offset 8 |
 //! | 24, the storage of a list | the header word (the capacity in its data bits), then the arrays `meta`, `pay` and `ref` of `capacity` words each | `capacity`: `ref[0 .. capacity]`, the unused ones included (zero) |
 //! | 26, the environment of a closure (AZ-0066, slice 2) | the header word (the count of captured values in its data bits), one word naming the static descriptor, then the arrays `meta`, `pay` and `ref` of `count` words each | `count`: `ref[0 .. count]` |
@@ -240,6 +241,9 @@ pub const fn object_bytes(word: u64) -> Option<usize> {
     match header_kind(word) {
         kind::STR => Some(string_bytes(header_data(word) as usize)),
         kind::LIST => Some(LIST_BYTES),
+        // A tuple container (AZ-0159, decision (440)) has the layout of a list
+        // container: the header word carries its count, its slot its storage.
+        kind::TUPLE => Some(LIST_BYTES),
         kind::DICT => Some(DICT_BYTES),
         kind::LIST_STORAGE => Some(list_storage_bytes(header_data(word) as usize)),
         kind::DICT_STORAGE => Some(dict_storage_bytes(header_data(word) as usize)),
@@ -259,7 +263,7 @@ pub const fn object_bytes(word: u64) -> Option<usize> {
 #[must_use]
 pub const fn reference_slot_offsets(kind: u8) -> &'static [usize] {
     match kind {
-        kind::LIST => &[LIST_SLOT_OFFSET],
+        kind::LIST | kind::TUPLE => &[LIST_SLOT_OFFSET],
         kind::DICT => &[DICT_SLOT_OFFSET],
         // The word of a class object that names the base class alone: the
         // one that names the static descriptor is an immediate.
@@ -354,8 +358,9 @@ mod tests {
         assert_eq!(reference_slot_offsets(24), &[] as &[usize]);
         assert_eq!(reference_slot_offsets(25), &[] as &[usize]);
         assert_eq!(object_bytes(header_word(1, 0)), None);
-        assert_eq!(object_bytes(header_word(8, 0)), None);
-        assert_eq!(object_bytes(header_word(26, 0)), Some(environment_bytes(0)));
+        // A tuple container is laid out as a list container (AZ-0159).
+        assert_eq!(object_bytes(header_word(kind::TUPLE, 3)), Some(LIST_BYTES));
+        assert_eq!(reference_slot_offsets(kind::TUPLE), &[LIST_SLOT_OFFSET]);
         assert_eq!(object_bytes(header_word(27, 0)), None);
         assert_eq!(round_up_to_word(usize::MAX - 8), usize::MAX - 7);
     }

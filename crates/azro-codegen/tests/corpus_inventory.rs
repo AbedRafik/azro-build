@@ -152,12 +152,28 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0099, slice 4b): the list literal, the index from the start and the end, the length, the assignment to an index and a nested list through R23 to R27; the driver waits for a hand-built fixture",
     ),
     (
+        "tuples",
+        "accepted from source by the native entry (AZ-0159): the tuple literal builds its container through R45 and prints it through R3; a read by an index goes through R25 and `len` through R24; the driver waits for a hand-built fixture",
+    ),
+    (
+        "tuple_eq_type_error",
+        "accepted from source by the native entry (AZ-0159): the equality of two tuples is refused at run time by R35 with the recorded text; the driver waits for a hand-built fixture",
+    ),
+    (
+        "tuple_index_out_of_range",
+        "accepted from source by the native entry (AZ-0159): a read past the end of a tuple raises the error 17 through R25 with the recorded text; the driver waits for a hand-built fixture",
+    ),
+    (
         "list_append",
         "accepted from source by the native entry (AZ-0099, slice 4b): `append` on a list literal through R27; the driver waits for a hand-built fixture",
     ),
     (
         "for_list",
         "accepted from source by the native entry (AZ-0099, slice 4c): the loop over a list reads its count once through R24 and each element once through R25; the driver waits for a hand-built fixture",
+    ),
+    (
+        "for_tuple",
+        "accepted from source by the native entry (AZ-0159): the loop over a tuple literal reads its count once through R24 and each element once through R25, as the loop over a list does; the driver waits for a hand-built fixture",
     ),
     (
         "list_argument",
@@ -507,16 +523,12 @@ pub const SLICE_STEP_ZERO: Reason = Reason::translated(
     "a slice of a list whose step is zero: the recorded run stops the program at run time with `value error: slice step cannot be zero`, after the lines it printed before; no entry of the runtime raises a value error with a text (the raise of the Typed IR carries a code alone), so the native path refuses the step of zero by name; the case waits for an error service of the runtime (AZ-0066)",
     "a slice whose step is zero",
 );
-pub const TUPLE: Reason = Reason::translated(
-    "a tuple literal and the operations on tuples: they allocate at run time; they wait for the managed heap (AZ-0099)",
-    "a tuple",
-);
 pub const DESTRUCTURING: Reason = Reason::translated(
     "a destructuring `let` the native entry still refuses (AZ-0156 translates the forms on a list literal, a tuple literal and a dict): a list pattern on a list whose length is not known before run time or a count that differs, since the count check stops the program with `list destructuring expected N value(s), got M`, an error no entry of the runtime raises (the raise of the Typed IR carries a code alone); a pattern inside an arm of an `if`; a pattern of the other kind than its value; no slice lifts it until an error service of the runtime raises a text",
     "a destructuring `let`",
 );
 pub const FOR_COLLECTION: Reason = Reason::translated(
-    "a `for` loop over a list, a dict, a string or a tuple: refused today for the loop; it waits for the managed heap (AZ-0099) and for the loop over a collection",
+    "a `for` loop over a dict or a string: refused today for the loop; it waits for the managed heap (AZ-0099) and for the loop over a collection",
     "a `for` loop",
 );
 pub const STRING_INDEX: Reason = Reason::translated(
@@ -606,7 +618,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("for_dict", &FOR_COLLECTION, 5, 1),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
     refused("for_string", &FOR_COLLECTION, 2, 1),
-    refused("for_tuple", &FOR_COLLECTION, 2, 1),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
     refused("null_value", &NONE_VALUE, 3, 3),
     refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
@@ -637,9 +648,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("syntax_type_and_conversion", &BUILT_IN, 2, 3),
     refused("try_catch_runtime_error", &TRY, 3, 1),
     refused("try_catch_uncaught_error", &TRY, 3, 1),
-    refused("tuple_eq_type_error", &TUPLE, 2, 3),
-    refused("tuple_index_out_of_range", &TUPLE, 2, 5),
-    refused("tuples", &TUPLE, 3, 5),
 ];
 
 /// `crates/azro-cli/tests/compat/L1`, the next to the directory of L0.
@@ -967,9 +975,8 @@ reason! {
     a_nested_function_definition_is_refused => NESTED_FUNCTION, "nested_function", ["fn outer()\n    base = 10\n    fn inner()\n        return base\n    return inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
     a_slice_of_a_list_with_a_step_of_zero_is_refused_with_its_construct_and_its_position => SLICE_STEP_ZERO, "slice_step_zero", ["xs = [1, 2]\n? xs[::0]\n", 2, 8];
-    a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];
-    a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for c in \"abc\"\n    ? c\n", 1, 1, "for v in (10, 20)\n    ? v\n", 1, 1];
+    a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for c in \"abc\"\n    ? c\n", 1, 1];
     an_index_of_a_str_is_refused => STRING_INDEX, "string_index", ["s = \"abc\"\n? s[0]\n", 2, 3];
     a_slice_of_a_str_is_refused => STRING_SLICE, "string_slice", ["s = \"abc\"\n? s[1:3]\n", 2, 3];
     an_interpolated_string_is_refused => STRING_INTERPOLATION, "interpolation", ["name = \"x\"\n? $\"a $name\"\n", 2, 3];

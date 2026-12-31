@@ -329,7 +329,7 @@ pub fn list_reference(
     ctx: &mut AzroThread,
     list: &Rooted<ManagedList>,
 ) -> Result<ManagedRef, HeapError> {
-    list_container(ctx, list)
+    sequence_container(ctx, list)
 }
 
 /// The reference of the dict container the handle of `dict` names, through
@@ -353,7 +353,13 @@ fn handle_carrying_reference(ctx: &AzroThread, handle: u64) -> Result<ManagedRef
     let address = address_of(reference)?;
     if !matches!(
         object::header_kind(header_at(address)),
-        kind::STR | kind::LIST | kind::DICT | kind::ENVIRONMENT | kind::CLASS | kind::INSTANCE
+        kind::STR
+            | kind::LIST
+            | kind::TUPLE
+            | kind::DICT
+            | kind::ENVIRONMENT
+            | kind::CLASS
+            | kind::INSTANCE
     ) {
         return Err(HeapError::Runtime(
             "a value of a kind that carries no handle was given to the global root table"
@@ -553,7 +559,7 @@ pub fn new_list(ctx: &mut AzroThread, capacity: usize) -> Result<Rooted<ManagedL
 /// collects (M3). A handle that names no live slot, or the slot of an object
 /// of another kind, is an internal error of the runtime.
 pub fn list_len(ctx: &mut AzroThread, list: &Rooted<ManagedList>) -> Result<usize, HeapError> {
-    let container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    let container = sequence_container(ctx, list).map_err(|error| fail(ctx, error))?;
     count_of(container).map_err(|error| fail(ctx, error))
 }
 
@@ -568,7 +574,7 @@ pub fn list_get(
     list: &Rooted<ManagedList>,
     index: usize,
 ) -> Result<Element, HeapError> {
-    let container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    let container = sequence_container(ctx, list).map_err(|error| fail(ctx, error))?;
     let (storage, capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
     let count = count_of(container).map_err(|error| fail(ctx, error))?;
     if index >= count {
@@ -609,7 +615,7 @@ pub fn list_set(
     index: usize,
     element: Element,
 ) -> Result<(), HeapError> {
-    let container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    let container = sequence_container(ctx, list).map_err(|error| fail(ctx, error))?;
     let (storage, capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
     let count = count_of(container).map_err(|error| fail(ctx, error))?;
     if index >= count {
@@ -652,7 +658,7 @@ pub fn list_append(
     list: &Rooted<ManagedList>,
     mut element: Element,
 ) -> Result<Option<ManagedRef>, HeapError> {
-    let mut container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    let mut container = sequence_container(ctx, list).map_err(|error| fail(ctx, error))?;
     let count = count_of(container).map_err(|error| fail(ctx, error))?;
     let (mut storage, mut capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
     let mut replaced = None;
@@ -691,7 +697,7 @@ pub fn list_append(
         // and the root of the new storage end before the return (C4 of the
         // review VERIFY-32; the twin of F4 of VERIFY-53: before, both stayed
         // registered on this path).
-        let reread = list_container(ctx, list).and_then(|container| {
+        let reread = sequence_container(ctx, list).and_then(|container| {
             storage_of(container).map(|(old, old_capacity)| (container, old, old_capacity))
         });
         let (reread, old, old_capacity) = match reread {
@@ -919,7 +925,7 @@ pub fn list_map(
 /// (M3).
 pub fn list_of_handle(ctx: &mut AzroThread, handle: u64) -> Result<Rooted<ManagedList>, HeapError> {
     let list = Rooted::<ManagedList>::from_handle(RootHandle::from_bits(handle));
-    list_container(ctx, &list).map_err(|error| fail(ctx, error))?;
+    sequence_container(ctx, &list).map_err(|error| fail(ctx, error))?;
     Ok(list)
 }
 
@@ -943,7 +949,7 @@ pub fn element_of_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Element
 fn carries_handle(value: &AzroValue) -> bool {
     matches!(
         value.kind(),
-        kind::STR | kind::LIST | kind::DICT | kind::CLASS | kind::INSTANCE
+        kind::STR | kind::LIST | kind::TUPLE | kind::DICT | kind::CLASS | kind::INSTANCE
     ) || (value.kind() == kind::FUNCTION && value.meta & kind::FUNCTION_CLOSURE != 0)
 }
 
@@ -965,7 +971,13 @@ fn element_of_box_unrecorded(ctx: &AzroThread, value: &AzroValue) -> Result<Elem
         kind::FUNCTION if value.meta & kind::FUNCTION_CLOSURE == 0 => {
             Ok(Element::immediate(value.meta, value.payload))
         }
-        kind::STR | kind::LIST | kind::DICT | kind::CLASS | kind::INSTANCE | kind::FUNCTION => {
+        kind::STR
+        | kind::LIST
+        | kind::TUPLE
+        | kind::DICT
+        | kind::CLASS
+        | kind::INSTANCE
+        | kind::FUNCTION => {
             let reference = reference_of_handle(ctx, value.payload)?;
             let address = address_of(reference)?;
             let expected = if value.kind() == kind::FUNCTION {
@@ -1224,7 +1236,7 @@ pub fn list_has(
     list: &Rooted<ManagedList>,
     element: Element,
 ) -> Result<bool, HeapError> {
-    let container = list_container(ctx, list).map_err(|error| fail(ctx, error))?;
+    let container = sequence_container(ctx, list).map_err(|error| fail(ctx, error))?;
     let (storage, capacity) = storage_of(container).map_err(|error| fail(ctx, error))?;
     let count = count_of(container).map_err(|error| fail(ctx, error))?;
     let address = address_of(storage).map_err(|error| fail(ctx, error))?;
@@ -2076,7 +2088,7 @@ const HASH_OF_NONE: u64 = 0xC2B2_AE3D_27D4_EB4F;
 
 /// The reference of the list container the handle of `list` names, through
 /// its slot (M1). The kind is read from the object, not from the wrapper.
-fn list_container(
+fn sequence_container(
     ctx: &mut AzroThread,
     list: &Rooted<ManagedList>,
 ) -> Result<ManagedRef, HeapError> {
@@ -2084,12 +2096,97 @@ fn list_container(
     // read from a module-level binding.
     let reference = reference_of_handle(ctx, list.handle().bits())?;
     let address = address_of(reference)?;
-    if object::header_kind(header_at(address)) != kind::LIST {
+    // A tuple container (AZ-0159, decision (440)) has the layout of a list
+    // container: the same walk reads both, under the kind of the header.
+    if !matches!(
+        object::header_kind(header_at(address)),
+        kind::LIST | kind::TUPLE
+    ) {
         return Err(HeapError::Runtime(
             "a handle to a list names another kind".to_owned(),
         ));
     }
     Ok(reference)
+}
+
+/// Builds a tuple of the element boxes `boxes` on the managed heap (AZ-0159,
+/// decision (440)): a container of kind `AZVK_TUPLE` whose header carries the
+/// count and whose slot names a storage of exactly the count (decision (445)),
+/// rooted in a new handle slot of `ctx`. Every element is validated before the
+/// first allocation (A9); each is resolved again right before its store, since
+/// the allocations may run a pause (M1, M2). A tuple is never stored into
+/// after its creation. An exhausted heap is [`HeapError::OutOfMemory`] with
+/// nothing rooted (A4); a count over [`COLLECTION_LIMIT`] is the error 13.
+pub fn new_tuple(
+    ctx: &mut AzroThread,
+    boxes: &[AzroValue],
+) -> Result<Rooted<ManagedList>, HeapError> {
+    let count = boxes.len();
+    if count > COLLECTION_LIMIT {
+        return Err(fail(
+            ctx,
+            HeapError::SizeLimit {
+                limit: COLLECTION_LIMIT,
+            },
+        ));
+    }
+    for value in boxes {
+        element_of_box_unrecorded(ctx, value).map_err(|error| fail(ctx, error))?;
+    }
+    let container = alloc_object(
+        ctx,
+        kind::TUPLE,
+        count as u64,
+        object::LIST_BYTES,
+        |address| {
+            // SAFETY: the allocation covers the header word and the slot.
+            unsafe { (address + LIST_SLOT_OFFSET).store(0u64) };
+        },
+    )?;
+    let container = root_new_object::<ManagedList>(ctx, container);
+    let storage = match alloc_storage(ctx, count) {
+        Ok(address) => address,
+        Err(error) => {
+            // A4: nothing stays rooted for a tuple that was not built.
+            let _ = container.remove(ctx);
+            return Err(fail(ctx, error));
+        }
+    };
+    let rooted_storage = root_new_object::<ManagedList>(ctx, storage);
+    let storage = ManagedRef::from_bits(storage.as_usize() as u64);
+    let named = container
+        .load(ctx)
+        .map_err(unknown_handle)
+        .and_then(|container| store_storage(ctx, container, storage));
+    // The slot of the container names the storage from here on: the
+    // temporary handle ends, and no pause can have fallen in between.
+    let _ = rooted_storage.remove(ctx);
+    if let Err(error) = named {
+        let _ = container.remove(ctx);
+        return Err(fail(ctx, error));
+    }
+    let address = address_of(storage)?;
+    for (index, value) in boxes.iter().enumerate() {
+        // The allocations above may have run a pause that moved the objects
+        // the handles name: each element is resolved again right before its
+        // store (M1, M2).
+        let stored = element_of_box(ctx, value).and_then(|element| {
+            store_element_words(
+                ctx,
+                address,
+                count,
+                index,
+                element.meta,
+                element.payload,
+                element.reference.bits(),
+            )
+        });
+        if let Err(error) = stored {
+            let _ = container.remove(ctx);
+            return Err(error);
+        }
+    }
+    Ok(container)
 }
 
 /// The count of the list container `container`: the data bits of its header

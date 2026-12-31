@@ -540,6 +540,17 @@ case!(
     "syntax_string_escapes"
 );
 case!(lists_compiles_from_source, "lists");
+// The tuple as a value (AZ-0159): the four cases of the corpus.
+case!(tuples_compiles_from_source, "tuples");
+case!(
+    tuple_eq_type_error_compiles_from_source,
+    "tuple_eq_type_error"
+);
+case!(
+    tuple_index_out_of_range_compiles_from_source,
+    "tuple_index_out_of_range"
+);
+case!(for_tuple_compiles_from_source, "for_tuple");
 case!(lists_equality_compiles_from_source, "lists_equality");
 case!(list_append_compiles_from_source, "list_append");
 case!(
@@ -842,7 +853,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 42);
-    assert_eq!(source::ACCEPTED_L1.len(), 60);
+    assert_eq!(source::ACCEPTED_L1.len(), 64);
 }
 
 macro_rules! refused {

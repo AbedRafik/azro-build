@@ -29,6 +29,7 @@ use crate::{Kind, Op};
 pub fn produced_kind(op: &Op) -> Option<Kind> {
     match op {
         Op::ListNew { .. } | Op::ListMap { .. } | Op::ListFilter { .. } => Some(Kind::List),
+        Op::TupleNew { .. } => Some(Kind::Tuple),
         Op::DictNew { .. } => Some(Kind::Dict),
         Op::ClassNew { .. } => Some(Kind::Class),
         Op::InstanceNew { .. } => Some(Kind::Instance),
@@ -36,14 +37,14 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
     }
 }
 
-/// Whether `kind` is one of the two managed kinds a collection form names.
+/// Whether `kind` is one of the managed kinds a collection form names.
 #[must_use]
 pub fn is_managed(kind: Kind) -> bool {
-    matches!(kind, Kind::List | Kind::Dict)
+    matches!(kind, Kind::List | Kind::Dict | Kind::Tuple)
 }
 
-/// The name of a managed kind in a message: `list`, `dict`, `class` or
-/// `instance`.
+/// The name of a managed kind in a message: `list`, `dict`, `class`,
+/// `instance` or `tuple`.
 #[must_use]
 pub fn kind_name(kind: Kind) -> &'static str {
     match kind {
@@ -51,6 +52,7 @@ pub fn kind_name(kind: Kind) -> &'static str {
         Kind::Dict => "dict",
         Kind::Class => "class",
         Kind::Instance => "instance",
+        Kind::Tuple => "tuple",
         _ => "a value of another kind",
     }
 }

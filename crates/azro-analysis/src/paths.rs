@@ -454,7 +454,9 @@ pub fn summarize_with(
             Terminator::RetErr
             | Terminator::Raise { .. }
             | Terminator::RaiseType { .. }
-            | Terminator::RaiseUndefined { .. } => {}
+            | Terminator::RaiseUndefined { .. }
+            | Terminator::RaiseErr { .. }
+            | Terminator::RaiseValue { .. } => {}
         }
     }
     summary
@@ -610,6 +612,8 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::ConstBool(b) => Some(Sym::Bool(BoolSym::Lit(*b))),
         Op::ConstFloat(_) => Some(Sym::Tainted("const.float".to_owned())),
         Op::ConstStr(_) => Some(Sym::Tainted("const.str".to_owned())),
+        // The two reads of the pending error (AZ-0157): pure reads of a value the analysis does not model.
+        Op::ErrTake | Op::ErrCode => Some(Sym::Tainted("err".to_owned())),
         Op::ConstNone => Some(Sym::Tainted("const.none".to_owned())),
         Op::Box { .. } => Some(Sym::Tainted("box".to_owned())),
         Op::Unbox { .. } => Some(Sym::Tainted("unbox".to_owned())),
@@ -678,7 +682,7 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
                 _ => Some(Sym::Tainted(op.to_string())),
             }
         }
-        Op::Call { callee, args } => {
+        Op::Call { callee, args, .. } => {
             calls.push(CallSite {
                 callee: callee.clone(),
                 args: args.iter().map(|a| path.sym(a)).collect(),
@@ -700,6 +704,9 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         // The list forms (AZ-0099, slice 4b): opaque here, as `mem.*` is; the
         // analysis decides nothing about a list of the managed heap.
         Op::ListNew { .. } | Op::ListGet { .. } => Some(Sym::Tainted("list.*".to_owned())),
+        // A tuple (AZ-0159) is opaque here, as a list is: a value the services
+        // of the runtime answer, which may raise and may collect.
+        Op::TupleNew { .. } => Some(Sym::Tainted("tuple.*".to_owned())),
         Op::ListLen { .. } => Some(Sym::Tainted("list.len".to_owned())),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
         // The dict forms (AZ-0099, slice 4d) decide nothing more: a read

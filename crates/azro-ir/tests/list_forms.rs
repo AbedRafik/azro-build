@@ -458,6 +458,7 @@ fn call_module(callee: &str, param: Type, argument: Instruction) -> Module {
                 Op::Call {
                     callee: FnName::from(callee),
                     args: vec![v("arg")],
+                    catch: None,
                 },
             ),
         ],

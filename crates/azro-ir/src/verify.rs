@@ -300,6 +300,7 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
             .map(|(n, value)| Use::numbered(value, "captured value", n + 1))
             .collect(),
         Op::ClosureGet { env, .. } => vec![Use::new(env, "the closure")],
+        Op::ErrTake | Op::ErrCode => Vec::new(),
         Op::Box { operand }
         | Op::Unbox { operand }
         | Op::KindTest { operand, .. }
@@ -315,7 +316,7 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::MemBlockRelease { owner: operand } => {
             vec![Use::numbered(operand, "operand", 1)]
         }
-        Op::ListNew { elements } => elements
+        Op::ListNew { elements } | Op::TupleNew { elements } => elements
             .iter()
             .enumerate()
             .map(|(n, value)| Use::numbered(value, "element", n + 1))
@@ -457,6 +458,10 @@ fn term_uses(term: &Terminator) -> Vec<Use<'_>> {
         | Terminator::RetErr
         | Terminator::Raise { .. }
         | Terminator::RaiseUndefined { .. } => Vec::new(),
+        Terminator::RaiseErr { code, text, .. } => {
+            vec![Use::new(code, "the code"), Use::new(text, "the text")]
+        }
+        Terminator::RaiseValue { value, .. } => vec![Use::new(value, "the raised value")],
     }
 }
 
@@ -486,6 +491,7 @@ fn op_name(op: &Op) -> String {
         Op::MemBlockRead { .. } => "mem.block.read",
         Op::MemBlockRelease { .. } => "mem.block.release",
         Op::ListNew { .. } => "list.new",
+        Op::TupleNew { .. } => "tuple.new",
         Op::ListLen { .. } => "list.len",
         Op::ListGet { .. } => "list.get",
         Op::ListSet { .. } => "list.set",
@@ -498,6 +504,8 @@ fn op_name(op: &Op) -> String {
         Op::FnRef { .. } => "fn.ref",
         Op::FnClosure { .. } => "fn.closure",
         Op::ClosureGet { .. } => "closure.get",
+        Op::ErrTake => "err.take",
+        Op::ErrCode => "err.code",
         Op::ListMap { .. } => "list.map",
         Op::ListFilter { .. } => "list.filter",
         Op::ClassNew { .. } => "class.new",
@@ -521,6 +529,8 @@ fn term_name(term: &Terminator) -> &'static str {
         Terminator::Raise { .. } => "raise",
         Terminator::RaiseType { .. } => "raise.type",
         Terminator::RaiseUndefined { .. } => "raise.undefined",
+        Terminator::RaiseErr { .. } => "raise.err",
+        Terminator::RaiseValue { .. } => "raise.value",
     }
 }
 
@@ -622,13 +632,14 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. } => None,
         // The list forms (V13): a new list and a read element are boxes, the
         // length is an `int`, a store and an append define nothing.
-        Op::ListNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
+        Op::ListNew { .. } | Op::TupleNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
         // A function value is a box of kind `AZVK_FUNCTION` (AZ-0066); the
         // new list of `list.map` and `list.filter` is a box, as `list.new`.
         Op::FnRef { .. } | Op::FnClosure { .. } => Some(Type::Function),
         // A captured value read from an environment is a box whose kind the
         // frontend does not know (AZ-0066, slice 2).
-        Op::ClosureGet { .. } => Some(Type::Dynamic),
+        Op::ClosureGet { .. } | Op::ErrTake => Some(Type::Dynamic),
+        Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
@@ -975,7 +986,7 @@ fn operand_types(
                         want(Use::numbered(rhs, "operand", 2), &expected)?;
                     }
                 }
-                Op::Call { callee, args } => {
+                Op::Call { callee, args, .. } => {
                     let message = call_types(module, facts, callee, args, &instr.ty, plan);
                     if let Err(message) = message {
                         return Err(failure(V2, position, message));
@@ -1242,6 +1253,39 @@ fn valid_control_flow(facts: &FnFacts) -> Result<(), VerifierError> {
             }
             _ => {}
         }
+        // The catch target of a call (AZ-0157): a block of the same function
+        // other than `entry` and `err`, without parameters.
+        for (i, instr) in block.instrs.iter().enumerate() {
+            if let Op::Call {
+                catch: Some(target),
+                ..
+            } = &instr.op
+            {
+                let position = at(&facts.function.name, block.label.as_str(), i);
+                let Some(&t) = facts.labels.get(target.as_str()) else {
+                    let message = format!(
+                        "the catch target {target} of the call is not a block of {}",
+                        facts.function.name
+                    );
+                    return Err(failure(V5, position, message));
+                };
+                if t == 0 || target.as_str() == "err" {
+                    let which = if t == 0 { "entry" } else { "err" };
+                    let message = format!(
+                        "the catch target {target} of the call is the {which} block of {}",
+                        facts.function.name
+                    );
+                    return Err(failure(V5, position, message));
+                }
+                let params = facts.function.blocks[t].params.len();
+                if params != 0 {
+                    let message = format!(
+                        "the catch target {target} of the call takes {params} parameter(s) and must take none"
+                    );
+                    return Err(failure(V5, position, message));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1310,15 +1354,18 @@ fn raises(op: &Op) -> bool {
         | Op::LoadGlobal { .. }
         | Op::LoadLocal { .. }
         | Op::DynTruthy { .. }
-        | Op::Call { .. }
+        | Op::ErrTake
+        | Op::Call { catch: None, .. }
         | Op::DynCall { .. }
         | Op::Print { .. }
         | Op::DynBinop { .. }
         | Op::DynUnop { .. } => true,
         // R20 returns a status: a failed allocation takes the error edge.
         Op::MemBlockAlloc { .. } => true,
-        // The list services return a status (R23 to R27) and may fail.
+        // The list services return a status (R23 to R27) and may fail; R45
+        // returns one for a tuple (AZ-0159).
         Op::ListNew { .. }
+        | Op::TupleNew { .. }
         | Op::ListLen { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
@@ -1362,7 +1409,11 @@ fn raises(op: &Op) -> bool {
 fn is_raise(term: &Terminator) -> bool {
     matches!(
         term,
-        Terminator::Raise { .. } | Terminator::RaiseType { .. } | Terminator::RaiseUndefined { .. }
+        Terminator::Raise { .. }
+            | Terminator::RaiseType { .. }
+            | Terminator::RaiseUndefined { .. }
+            | Terminator::RaiseErr { .. }
+            | Terminator::RaiseValue { .. }
     )
 }
 
@@ -1391,6 +1442,37 @@ fn error_block_is_bare(err: &Block) -> bool {
     err.params.is_empty() && err.instrs.is_empty() && err.term == Terminator::RetErr
 }
 
+/// V6, the target of a guarded call (AZ-0157): the block a `call` names as
+/// its catch target starts with `err.take`, optionally preceded by `err.code`
+/// — the error stays pending there until one of the two reads it. A target
+/// that is no block of the function is reported by V5.
+fn catch_targets_start_with_a_take(function: &Function) -> Result<(), VerifierError> {
+    for block in &function.blocks {
+        for (i, instr) in block.instrs.iter().enumerate() {
+            if let Op::Call {
+                catch: Some(target),
+                ..
+            } = &instr.op
+                && let Some(dest) = function.blocks.iter().find(|b| b.label == *target)
+            {
+                let op_at = |n: usize| dest.instrs.get(n).map(|instr| &instr.op);
+                let starts = matches!(op_at(0), Some(Op::ErrTake))
+                    || (matches!(op_at(0), Some(Op::ErrCode))
+                        && matches!(op_at(1), Some(Op::ErrTake)));
+                if !starts {
+                    let position = at(&function.name, block.label.as_str(), i);
+                    let message = format!(
+                        "the catch target {target} of the call in {} must start with err.take, optionally preceded by err.code",
+                        function.name
+                    );
+                    return Err(failure(V6, position, message));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// V6: a function has at most one block named `err` (V4 reports two, since
 /// labels are unique); a function with a raising instruction or a `raise`
 /// terminator has one; the `err` block has no parameters and holds only
@@ -1405,11 +1487,12 @@ fn error_block(function: &Function) -> Result<(), VerifierError> {
             let message = format!("{} has {what} and no err block", function.name);
             return Err(failure(V6, position, message));
         }
-        return Ok(());
+        return catch_targets_start_with_a_take(function);
     };
     if error_block_is_bare(err) {
-        return Ok(());
+        return catch_targets_start_with_a_take(function);
     }
+    catch_targets_start_with_a_take(function)?;
     let message = if !err.params.is_empty() {
         format!(
             "the err block of {} declares {} parameter(s) and must hold only ret_err",
@@ -1841,7 +1924,9 @@ fn source_locations(module: &Module) -> Result<(), VerifierError> {
                 | Terminator::Ret { loc, .. }
                 | Terminator::Raise { loc, .. }
                 | Terminator::RaiseType { loc, .. }
-                | Terminator::RaiseUndefined { loc, .. } => check_location(loc, position)?,
+                | Terminator::RaiseUndefined { loc, .. }
+                | Terminator::RaiseErr { loc, .. }
+                | Terminator::RaiseValue { loc, .. } => check_location(loc, position)?,
                 Terminator::RetErr => {}
             }
         }
@@ -2066,6 +2151,18 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                     boxed(rhs, "operand 2")?;
                 }
             }
+            // `raise.err %c, %e`: the code is an `int`, the text a box.
+            Terminator::RaiseErr { code, text, .. } => {
+                if let Some(actual) = facts.type_of(code)
+                    && !matches!(actual, Type::Int)
+                {
+                    let message = format!("raise.err takes int for the code and got {actual}");
+                    return Err(failure(R5, position, message));
+                }
+                boxed(text, "the text")?;
+            }
+            // `raise.value %v`: the raised value is a box.
+            Terminator::RaiseValue { value, .. } => boxed(value, "the value")?,
             _ => {}
         }
     }
@@ -2434,7 +2531,7 @@ fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
             let position = at(&facts.function.name, block.label.as_str(), index);
             let name = op_name(&instr.op);
             match &instr.op {
-                Op::ListNew { elements } => {
+                Op::ListNew { elements } | Op::TupleNew { elements } => {
                     for (n, element) in elements.iter().enumerate() {
                         takes_box(
                             facts,
@@ -2547,24 +2644,27 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
             let position = at(&facts.function.name, block.label.as_str(), index);
             let name = op_name(&instr.op);
             let (object, wants) = match &instr.op {
-                Op::ListNew { .. } | Op::DictNew { .. } => continue,
-                Op::ListLen { list }
-                | Op::ListGet { list, .. }
-                | Op::ListAppend { list, .. }
-                | Op::ListMap { list, .. }
-                | Op::ListFilter { list, .. } => (list, Kind::List),
-                Op::ListSet { list, .. } => (list, Kind::List),
-                Op::DictLen { dict } | Op::DictGet { dict, .. } | Op::DictHas { dict, .. } => {
-                    (dict, Kind::Dict)
+                Op::ListNew { .. } | Op::TupleNew { .. } | Op::DictNew { .. } => continue,
+                // A tuple box is read as a list is (AZ-0159): `list.len` and
+                // `list.get` admit it; the forms that change a list refuse it.
+                Op::ListLen { list } | Op::ListGet { list, .. } => {
+                    (list, &[Kind::List, Kind::Tuple][..])
                 }
-                Op::DictSet { dict, .. } => (dict, Kind::Dict),
-                // The class forms (V16 e): the object must be a class for a
-                // creation and an instance for the other three; a box of
+                Op::ListAppend { list, .. }
+                | Op::ListMap { list, .. }
+                | Op::ListFilter { list, .. } => (list, &[Kind::List][..]),
+                Op::ListSet { list, .. } => (list, &[Kind::List][..]),
+                Op::DictLen { dict } | Op::DictGet { dict, .. } | Op::DictHas { dict, .. } => {
+                    (dict, &[Kind::Dict][..])
+                }
+                Op::DictSet { dict, .. } => (dict, &[Kind::Dict][..]),
+                // The class forms (V16 e, AZ-0158): the object must be a class
+                // for a creation and an instance for the other three; a box of
                 // another stated managed kind is refused.
-                Op::InstanceNew { class, .. } => (class, Kind::Class),
+                Op::InstanceNew { class, .. } => (class, &[Kind::Class][..]),
                 Op::InstanceGet { instance, .. }
                 | Op::InstanceSet { instance, .. }
-                | Op::InstanceCall { instance, .. } => (instance, Kind::Instance),
+                | Op::InstanceCall { instance, .. } => (instance, &[Kind::Instance][..]),
                 _ => continue,
             };
             let Some(definition) = facts.defs.get(object.as_str()) else {
@@ -2579,25 +2679,26 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
             let Some(kind) = crate::kinds::produced_kind(&produced.op) else {
                 continue;
             };
-            // A stated kind is admitted by a form of that kind alone: a
+            // A stated kind is admitted by a form of that kind alone (a list
+            // form admits a tuple box where the tuple slice says so): a
             // collection form takes no class or instance box, and an instance
             // form takes no box of another stated managed kind.
-            if kind != wants {
-                let role = match wants {
+            if !wants.contains(&kind) {
+                let role = match wants[0] {
                     Kind::List => "the list",
                     Kind::Dict => "the dict",
                     Kind::Class => "the class",
                     _ => "the instance",
                 };
-                let article = if kind == Kind::Instance { "an" } else { "a" };
-                let wanted = if wants == Kind::Instance { "an" } else { "a" };
+                let article = |of: Kind| if of == Kind::Instance { "an" } else { "a" };
                 return Err(failure(
                     V14,
                     position,
                     format!(
-                        "{name} takes {wanted} {} for {} and got {article} {} box: {object} is defined by {}",
-                        crate::kinds::kind_name(wants),
-                        role,
+                        "{name} takes {} {} for {role} and got {} {} box: {object} is defined by {}",
+                        article(wants[0]),
+                        crate::kinds::kind_name(wants[0]),
+                        article(kind),
                         crate::kinds::kind_name(kind),
                         op_name(&produced.op)
                     ),

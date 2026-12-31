@@ -290,6 +290,27 @@ impl FnBuilder {
         });
     }
 
+    /// `%r = call @callee(%a, ...) -> T catch c`: a call whose error goes
+    /// to the block `c` and stays pending there (AZ-0157).
+    pub fn call_catch(
+        &mut self,
+        callee: &str,
+        args: &[&ValueId],
+        ty: Type,
+        catch: &str,
+    ) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::Call {
+                callee: FnName::new(callee.to_owned()),
+                args: args.iter().map(|arg| (*arg).clone()).collect(),
+                catch: Some(Label::from(catch)),
+            },
+            None,
+            Some(ty),
+        )
+    }
+
     /// `%r = call @callee(%a, ...) -> T`.
     pub fn call(&mut self, callee: &str, args: &[&ValueId], ty: Type) -> ValueId {
         self.raising = true;
@@ -297,6 +318,7 @@ impl FnBuilder {
             Op::Call {
                 callee: FnName::new(callee.to_owned()),
                 args: args.iter().map(|arg| (*arg).clone()).collect(),
+                catch: None,
             },
             None,
             Some(ty),
@@ -372,6 +394,20 @@ impl FnBuilder {
         self.raising = true;
         self.instruction(
             Op::ListNew {
+                elements: elements.iter().map(|element| (*element).clone()).collect(),
+            },
+            None,
+            Some(Type::Dynamic),
+        )
+    }
+
+    /// `%t = tuple.new [%a, ...] -> dynamic` (AZ-0159): the function raises
+    /// (V6). The result is the box `AZVK_TUPLE` of a handle the function
+    /// releases on every exit.
+    pub fn tuple_new(&mut self, elements: &[&ValueId]) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::TupleNew {
                 elements: elements.iter().map(|element| (*element).clone()).collect(),
             },
             None,

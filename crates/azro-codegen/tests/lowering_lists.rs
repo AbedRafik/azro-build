@@ -225,6 +225,31 @@ fn list_append_calls_r27_once() {
     every_exit_releases(&text, 1, 2);
 }
 
+/// The lowered text of `tuples` (AZ-0159): R45 once per tuple literal of the
+/// case (seven: the module body holds one and the two lines of a nested tuple
+/// hold two each), R24 once for `len`, R25 for each read by an index, and the
+/// declaration of R45 in the module.
+#[test]
+fn the_lowered_text_of_tuples_names_r45_and_the_list_services() {
+    let _guard = lock();
+    let text = lowered("tuples", "tuples", line!());
+    assert!(text.contains(abi::R45_DECLARE), "{text}");
+    assert_eq!(
+        count_text(&text, &format!("call i32 @{}", abi::R45_TUPLE_NEW)),
+        7,
+        "{text}"
+    );
+    assert_eq!(
+        count_text(&text, &format!("call i32 @{}", abi::R24_LIST_LEN)),
+        1,
+        "{text}"
+    );
+    assert!(
+        count_text(&text, &format!("call i32 @{}", abi::R25_LIST_GET)) >= 4,
+        "{text}"
+    );
+}
+
 /// The lowered text of `for_list` (AZ-0099, slice 4c): R24 once, before the
 /// header of the loop, R25 once, at the start of its body, and R16 once, for
 /// the element unboxed to an `int` by the addition; the two handles of the
@@ -394,12 +419,14 @@ fn a_received_list_a_callee_returns_is_not_taken_by_the_function_that_received_i
         4,
         "two kinds and two payloads:\n{sink}"
     );
-    // Nine since AZ-0066, slice 2: a function box flagged as a closure
-    // carries a handle too (two more kind tests).
+    // Fifteen since AZ-0158: a tuple box carries a handle too (AZ-0159), as
+    // a class box and an instance box do (AZ-0158) and a function box flagged
+    // as a closure does (AZ-0066, slice 2): six kinds per box and the
+    // comparison of the two handles.
     assert_eq!(
         count_text(&sink, "icmp eq i64"),
-        9,
-        "three kinds per box and the comparison of the two handles:\n{sink}"
+        15,
+        "six kinds per box and the comparison of the two handles:\n{sink}"
     );
     // The fourth `select` masks a global handle (AZ-0149): a returned box
     // carries one when a module-level binding holds its value, and the

@@ -38,7 +38,9 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
     matches!(
         instruction.op,
         Op::DynBinop { .. }
+            | Op::ErrTake
             | Op::ListNew { .. }
+            | Op::TupleNew { .. }
             | Op::ListLen { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
@@ -147,6 +149,7 @@ mod tests {
             Op::Call {
                 callee: FnName::from(callee),
                 args: Vec::new(),
+                catch: None,
             },
         )
     }

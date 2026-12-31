@@ -54,6 +54,20 @@ pub const R18_STR_CONCAT: &str = "azro_str_concat";
 pub const R19_RELEASE_HANDLE: &str = "azro_rt_release_handle";
 /// The LLVM declaration of R18, as the lowering emits it (6.2).
 pub const R18_DECLARE: &str = "declare i32 @azro_str_concat(ptr, ptr, ptr, ptr)";
+/// R42, the take of a pending error (AZ-0157): `azro_status_t
+/// azro_err_take(azro_thread_t* ctx, azro_value_t* out)`. The box `AZVK_STR`
+/// of the text of the error is written to `out` on `AZ_OK` and the slot is
+/// cleared; with nothing pending the service raises `AZ_ERR_INTERNAL`.
+pub const R42_ERR_TAKE: &str = "azro_err_take";
+pub const R42_DECLARE: &str = "declare i32 @azro_err_take(ptr, ptr)";
+/// R43, the restore of an error (AZ-0157): `azro_status_t
+/// azro_err_restore(azro_thread_t* ctx, int32_t code, const azro_value_t* text)`.
+pub const R43_ERR_RESTORE: &str = "azro_err_restore";
+pub const R43_DECLARE: &str = "declare i32 @azro_err_restore(ptr, i32, ptr)";
+/// R44, the raise of a value (AZ-0157): `azro_status_t
+/// azro_err_raise_value(azro_thread_t* ctx, const azro_value_t* v)`.
+pub const R44_ERR_RAISE_VALUE: &str = "azro_err_raise_value";
+pub const R44_DECLARE: &str = "declare i32 @azro_err_raise_value(ptr, ptr)";
 /// The LLVM declaration of R19, as the lowering emits it (6.2).
 pub const R19_DECLARE: &str = "declare i32 @azro_rt_release_handle(ptr, i64)";
 /// R22, the comparison of two string boxes (AZ-0140): `int64_t
@@ -118,6 +132,14 @@ pub const R26_DECLARE: &str = "declare i32 @azro_list_set(ptr, ptr, i64, ptr)";
 pub const R27_LIST_APPEND: &str = "azro_list_append";
 /// The LLVM declaration of R27, as the lowering emits it (6.2).
 pub const R27_DECLARE: &str = "declare i32 @azro_list_append(ptr, ptr, ptr)";
+/// R45, the creation of a tuple (AZ-0159):
+/// `azro_status_t azro_tuple_new(azro_thread_t* ctx, uint64_t count, const
+/// azro_value_t* elements, azro_value_t* out)`. The contract of R23 for a
+/// tuple: the box `AZVK_TUPLE` is written to `out` on `AZ_OK`; the errors 13,
+/// 15, 7 and 14 as R23 raises them.
+pub const R45_TUPLE_NEW: &str = "azro_tuple_new";
+/// The LLVM declaration of R45, as the lowering emits it (6.2).
+pub const R45_DECLARE: &str = "declare i32 @azro_tuple_new(ptr, i64, ptr, ptr)";
 /// R28, the creation of a dict (AZ-0099, slice 4d):
 /// `azro_status_t azro_dict_new(azro_thread_t* ctx, uint64_t count, const
 /// azro_value_t* keys, const azro_value_t* values, azro_value_t* out)`.
@@ -519,6 +541,12 @@ mod tests {
         assert_eq!(R7_RAISE, "azro_err_raise");
         assert_eq!(R17_STR_CMP_STATIC, "azro_str_cmp_static");
         assert_eq!(R18_STR_CONCAT, "azro_str_concat");
+        assert_eq!(R42_ERR_TAKE, "azro_err_take");
+        assert_eq!(R42_DECLARE, "declare i32 @azro_err_take(ptr, ptr)");
+        assert_eq!(R43_ERR_RESTORE, "azro_err_restore");
+        assert_eq!(R43_DECLARE, "declare i32 @azro_err_restore(ptr, i32, ptr)");
+        assert_eq!(R44_ERR_RAISE_VALUE, "azro_err_raise_value");
+        assert_eq!(R44_DECLARE, "declare i32 @azro_err_raise_value(ptr, ptr)");
         assert_eq!(R19_RELEASE_HANDLE, "azro_rt_release_handle");
         assert_eq!(
             R18_DECLARE,
@@ -555,6 +583,12 @@ mod tests {
         );
         assert_eq!(R27_LIST_APPEND, "azro_list_append");
         assert_eq!(R27_DECLARE, "declare i32 @azro_list_append(ptr, ptr, ptr)");
+        // The tuple (AZ-0159): R45, numbered after the entries of AZ-0157.
+        assert_eq!(R45_TUPLE_NEW, "azro_tuple_new");
+        assert_eq!(
+            R45_DECLARE,
+            "declare i32 @azro_tuple_new(ptr, i64, ptr, ptr)"
+        );
         // The dict (AZ-0099, slice 4d): R28 to R32.
         assert_eq!(R28_DICT_NEW, "azro_dict_new");
         assert_eq!(

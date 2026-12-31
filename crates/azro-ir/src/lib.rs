@@ -410,8 +410,18 @@ pub enum Op {
         lhs: ValueId,
         rhs: ValueId,
     },
-    /// `call @f(%a, ...) -> T`, with `T` in [`Instruction::ty`] (4.10).
-    Call { callee: FnName, args: Vec<ValueId> },
+    /// `call @f(%a, ...) -> T`, with `T` in [`Instruction::ty`] (4.10). With a
+    /// catch target, `call @f(%a, ...) -> T catch c` (AZ-0157): the error of
+    /// the call goes to the block `c` of the same function and stays pending
+    /// there, where `err.code` reads its code or `err.take` takes its text;
+    /// the lowering branches to `c` instead of `err`. Such a call is no
+    /// raising instruction for the error block (V6); a call without a target
+    /// raises.
+    Call {
+        callee: FnName,
+        args: Vec<ValueId>,
+        catch: Option<Label>,
+    },
     /// `dyn.call %f, [%a, ...], [k = %v, ...] -> dynamic` (4.10).
     DynCall {
         callee: ValueId,
@@ -451,6 +461,13 @@ pub enum Op {
     /// the result is the box `AZVK_LIST` of a handle the function releases
     /// on every exit. Raises: the error edge of a failed creation.
     ListNew { elements: Vec<ValueId> },
+    /// `tuple.new [%a, ...] -> dynamic`: builds a tuple whose elements are the
+    /// boxes `%a`, ... on the managed heap through R45 (AZ-0159); the result is
+    /// the box `AZVK_TUPLE` of a handle the function releases on every exit.
+    /// A tuple is never stored into: the list forms that change a list refuse
+    /// its box, and `list.len` and `list.get` read it as they read a list.
+    /// Raises: the error edge of a failed creation.
+    TupleNew { elements: Vec<ValueId> },
     /// `list.len %l -> int`: the number of elements of the list `%l`, a box,
     /// through R24. Raises.
     ListLen { list: ValueId },
@@ -585,6 +602,15 @@ pub enum Op {
         name: String,
         args: Vec<ValueId>,
     },
+    /// `err.take -> dynamic`: the text of the pending error, the error a
+    /// guarded call left pending, as a managed string box `AZVK_STR` built
+    /// through R42, which clears the slot; the handle is released on every
+    /// exit of the function, as the result of a concatenation is. Raises: the
+    /// error edge when no error is pending or the string cannot be built.
+    ErrTake,
+    /// `err.code -> int`: the code of the pending error, a load at offset 0
+    /// of the thread state. Raises nothing.
+    ErrCode,
 }
 
 impl Op {
@@ -831,6 +857,25 @@ pub enum Terminator {
     RaiseUndefined {
         /// The undefined name.
         name: String,
+        /// The source location.
+        loc: SourceLoc,
+    },
+    /// `raise.err %c, %e => err()`: restores the error of the code `%c`, an
+    /// `int`, and of the text `%e`, a string box, through R43, then takes the
+    /// error edge: the re-raise of an error `err.take` took.
+    RaiseErr {
+        /// The code of the error, an `int`.
+        code: ValueId,
+        /// The text of the error, a string box.
+        text: ValueId,
+        /// The source location.
+        loc: SourceLoc,
+    },
+    /// `raise.value %v => err()`: the `raise` of the box `%v` through R44,
+    /// which stores the code 8 and `type error: <v>`, then the error edge.
+    RaiseValue {
+        /// The raised value, a box.
+        value: ValueId,
         /// The source location.
         loc: SourceLoc,
     },

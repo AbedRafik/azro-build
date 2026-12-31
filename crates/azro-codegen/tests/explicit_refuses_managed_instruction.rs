@@ -234,6 +234,7 @@ fn holding(name: &str, form: Form) -> Function {
                 Op::Call {
                     callee: FnName::new(CALLEE.to_owned()),
                     args: vec![list],
+                    catch: None,
                 },
                 Type::Dynamic,
             );

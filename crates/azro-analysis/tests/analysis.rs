@@ -858,6 +858,7 @@ fn requires_are_obligations_at_call_sites() {
                     Op::Call {
                         callee: FnName::new("inc".to_string()),
                         args: vec![v("x")],
+                        catch: None,
                     },
                     1,
                 )],
@@ -1389,6 +1390,7 @@ fn implicit_argument_file() -> VerifiedFile<'static> {
                     Op::Call {
                         callee: FnName::new("callee".to_owned()),
                         args: vec![v("x")],
+                        catch: None,
                     },
                     10,
                 ),
@@ -1398,6 +1400,7 @@ fn implicit_argument_file() -> VerifiedFile<'static> {
                     Op::Call {
                         callee: FnName::new("callee".to_owned()),
                         args: vec![v("f")],
+                        catch: None,
                     },
                     12,
                 ),
@@ -1406,6 +1409,7 @@ fn implicit_argument_file() -> VerifiedFile<'static> {
                     Op::Call {
                         callee: FnName::new("callee".to_owned()),
                         args: vec![v("r1")],
+                        catch: None,
                     },
                     13,
                 ),
@@ -1552,6 +1556,7 @@ fn a_violation_at_a_call_of_a_caller_without_a_parameter_names_no_parameter() {
                     Op::Call {
                         callee: FnName::new("inc".to_string()),
                         args: vec![v("big")],
+                        catch: None,
                     },
                     2,
                 ),
@@ -1694,6 +1699,7 @@ fn caller_calling(params: &[&str], args: Vec<&str>) -> Function {
                     Op::Call {
                         callee: FnName::new("callee".to_string()),
                         args,
+                        catch: None,
                     },
                     3,
                 ),
@@ -1767,6 +1773,7 @@ fn the_witness_at_a_call_is_searched_in_the_range_of_the_parameters_of_the_calle
                         Op::Call {
                             callee: FnName::new("callee".to_string()),
                             args: vec![v("big"), v("zero"), v("zero")],
+                            catch: None,
                         },
                         6,
                     ),

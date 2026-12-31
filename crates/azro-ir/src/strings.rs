@@ -223,7 +223,9 @@ fn edges(term: &Terminator) -> Vec<(&Label, &[ValueId])> {
         | Terminator::RetErr
         | Terminator::Raise { .. }
         | Terminator::RaiseType { .. }
-        | Terminator::RaiseUndefined { .. } => Vec::new(),
+        | Terminator::RaiseUndefined { .. }
+        | Terminator::RaiseErr { .. }
+        | Terminator::RaiseValue { .. } => Vec::new(),
     }
 }
 
@@ -332,6 +334,7 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                         // that created the lambda, unless the function value
                         // leaves with a returned box.
                         Op::ListNew { .. }
+                        | Op::TupleNew { .. }
                         | Op::ListGet { .. }
                         | Op::ListMap { .. }
                         | Op::ListFilter { .. }
@@ -1063,6 +1066,7 @@ mod tests {
             op: Op::Call {
                 callee: crate::FnName::new(callee.to_owned()),
                 args: args.iter().map(|arg| value(arg)).collect(),
+                catch: None,
             },
             loc: SourceLoc::new(1, 1),
         }

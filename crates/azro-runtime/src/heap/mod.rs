@@ -88,9 +88,9 @@ pub use fallback::{
     global_store, hash_of_key, initialize, instance_class, instance_field_count, instance_get,
     instance_of_handle, instance_set, is_live, key_text, list_append, list_get, list_has, list_len,
     list_map, list_of_handle, list_reference, list_set, load_slot, new_class, new_dict,
-    new_environment, new_instance, new_list, new_string, release, same_object, shutdown, unbind,
-    values_equal, with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
-    with_string_reference, with_two_string_handles,
+    new_environment, new_instance, new_list, new_string, new_tuple, release, same_object, shutdown,
+    unbind, values_equal, with_dict_reference, with_list_reference, with_string_bytes,
+    with_string_handle, with_string_reference, with_two_string_handles,
 };
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use globals::GlobalHandle;
@@ -103,9 +103,9 @@ pub use imp::{
     global_store, hash_of_key, initialize, instance_class, instance_field_count, instance_get,
     instance_of_handle, instance_set, is_live, key_text, list_append, list_get, list_has, list_len,
     list_map, list_of_handle, list_reference, list_set, load_slot, new_class, new_dict,
-    new_environment, new_instance, new_list, new_string, release, same_object, shutdown, unbind,
-    values_equal, with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
-    with_string_reference, with_two_string_handles,
+    new_environment, new_instance, new_list, new_string, new_tuple, release, same_object, shutdown,
+    unbind, values_equal, with_dict_reference, with_list_reference, with_string_bytes,
+    with_string_handle, with_string_reference, with_two_string_handles,
 };
 pub use size::{HEAP_BYTES_ENV, HeapSizeError, parse_heap_bytes};
 
