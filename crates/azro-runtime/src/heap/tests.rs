@@ -4211,6 +4211,115 @@ mod scenarios {
         assert_eq!(heap::global_live_slots(), 0);
     }
 
+    /// AZ-0160: a module-level binding assigned again and again keeps the one
+    /// slot its first store registered. Each later store goes through the C
+    /// entry `azro_rt_global_store`: the new value takes the slot, the frame
+    /// that built it releases its own handle, the slot roots the previous
+    /// value no longer, and the pause between two stores reclaims it. The
+    /// count of the live slots stays one from the registration to the release
+    /// of the binding, where a registration per store would have counted one
+    /// per iteration (F81-3). A value that carries no handle empties the slot,
+    /// which stays a slot of the table and scans as no object; the next value
+    /// that carries one takes it again. A handle of a thread is refused and
+    /// the slot keeps its value.
+    fn a_binding_assigned_again_keeps_one_slot_and_reclaims_the_old_values() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, first) = list_new(&mut ctx, &[int_box(0)]);
+        assert_eq!(status, err::OK);
+        let handle = stored_into_a_binding(&mut ctx, &first);
+        heap::collect(&mut ctx).expect("the pause");
+        for round in 1..=64i64 {
+            let (status, next) = list_new(&mut ctx, &[int_box(round)]);
+            assert_eq!(status, err::OK, "{}", ctx.text);
+            // The address of the value of the binding after the last pause
+            // that can move it: the one before the allocation above, under
+            // the hook; the explicit pause of the round before, without it.
+            let old = heap::global_load(&mut ctx, handle).expect("the reference");
+            assert!(
+                heap::is_live(old),
+                "round {round}: the previous value is live"
+            );
+            // SAFETY: `ctx` is live and owned by the scenario; the handle is
+            // the one the registration returned and the payload the one of a
+            // live slot of this thread.
+            assert_eq!(
+                unsafe { crate::azro_rt_global_store(&mut *ctx, handle, next.payload) },
+                err::OK,
+                "{}",
+                ctx.text
+            );
+            assert_eq!(release(&mut ctx, next.payload), err::OK);
+            assert_eq!(
+                heap::global_live_slots(),
+                1,
+                "round {round}: the binding keeps its one slot"
+            );
+            assert_eq!(
+                ctx.roots().live_slots(),
+                0,
+                "round {round}: no frame holds a value"
+            );
+            // The pause between this store and the next.
+            heap::collect(&mut ctx).expect("the pause");
+            assert!(
+                !heap::is_live(old),
+                "round {round}: the old value of the binding is reclaimed"
+            );
+            let binding = binding_box(&next, handle);
+            assert_eq!(list_len(&mut ctx, &binding), (err::OK, 1));
+            assert_eq!(list_get(&mut ctx, &binding, 0).1.payload, round as u64);
+        }
+        // The binding takes a value that carries no handle: the slot empties
+        // and stays; a pause scans the empty slot; the next value takes it.
+        // SAFETY: `ctx` is live and owned by the scenario; the handle is the
+        // one the registration returned.
+        assert_eq!(
+            unsafe { crate::azro_rt_global_store(&mut *ctx, handle, heap::NO_HANDLE) },
+            err::OK
+        );
+        assert_eq!(heap::global_live_slots(), 1, "an emptied slot stays a slot");
+        assert_eq!(
+            heap::global_load(&mut ctx, handle).expect("the reference"),
+            ManagedRef::from_bits(0)
+        );
+        heap::collect(&mut ctx).expect("the pause scans the empty slot");
+        assert_eq!(heap::global_live_slots(), 1);
+        let (status, last) = list_new(&mut ctx, &[int_box(99)]);
+        assert_eq!(status, err::OK);
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { crate::azro_rt_global_store(&mut *ctx, handle, last.payload) },
+            err::OK
+        );
+        assert_eq!(release(&mut ctx, last.payload), err::OK);
+        assert_eq!(
+            list_get(&mut ctx, &binding_box(&last, handle), 0).1.payload,
+            99
+        );
+        // The handle of a thread names no slot of the table: refused, and the
+        // slot keeps its value.
+        let (status, other) = list_new(&mut ctx, &[int_box(7)]);
+        assert_eq!(status, err::OK);
+        let held = heap::global_load(&mut ctx, handle).expect("the reference");
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { crate::azro_rt_global_store(&mut *ctx, other.payload, other.payload) },
+            err::INTERNAL
+        );
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        ctx.pending_error = 0;
+        assert_eq!(
+            heap::global_load(&mut ctx, handle).expect("the reference"),
+            held,
+            "the refused store changed nothing"
+        );
+        assert_eq!(heap::global_live_slots(), 1);
+        assert_eq!(release(&mut ctx, other.payload), err::OK);
+        assert_eq!(ctx.pending_error, err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+    }
+
     /// The binding releases its slot: the pause that follows reclaims the
     /// list. The handle of the released slot names no live slot, the entries
     /// refuse it with the error 7, a second release is refused, and the index
@@ -5045,6 +5154,13 @@ mod scenarios {
         super::closures::global_handle_scenario();
     }
 
+    /// AZ-0160: a binding assigned a closure again and again keeps its one
+    /// global slot, and each pause reclaims the environment of the closure
+    /// before.
+    fn closure_global_store() {
+        super::closures::global_store_scenario();
+    }
+
     /// The services of a class (AZ-0158) build, read, write and call.
     fn class_services() {
         super::classes::services_scenario();
@@ -5088,6 +5204,7 @@ mod scenarios {
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_without_the_hook,
         closure_equality_probe => probe_two_closures_are_not_equal,
         closure_global_handle => the_environment_of_a_registered_closure_resolves_through_its_global_handle,
+        closure_global_store => a_binding_assigned_a_closure_again_keeps_one_global_slot,
     }
 
     under_the_hook! {
@@ -5101,6 +5218,8 @@ mod scenarios {
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_under_the_hook,
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_under_the_hook,
         an_overwritten_global_slot_reclaims_its_old_value => an_overwritten_global_slot_reclaims_its_old_value_under_the_hook,
+        a_binding_assigned_again_keeps_one_slot_and_reclaims_the_old_values => a_binding_assigned_again_keeps_one_slot_under_the_hook,
+        closure_global_store => a_binding_assigned_a_closure_again_keeps_one_global_slot_under_the_hook,
         a_string_in_a_global_slot_reads_back_after_a_collection => a_string_in_a_global_slot_reads_back_under_the_hook,
         a_dict_in_a_global_slot_reads_back_after_a_collection => a_dict_in_a_global_slot_reads_back_under_the_hook,
         the_print_service_prints_a_list_and_a_dict_held_by_a_global_handle => the_print_service_prints_a_global_list_and_dict_under_the_hook,
@@ -5148,6 +5267,7 @@ mod scenarios {
     without_the_hook! {
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_without_the_hook,
         an_overwritten_global_slot_reclaims_its_old_value => an_overwritten_global_slot_reclaims_its_old_value_without_the_hook,
+        a_binding_assigned_again_keeps_one_slot_and_reclaims_the_old_values => a_binding_assigned_again_keeps_one_slot_without_the_hook,
         a_released_global_slot_reclaims_its_value => a_released_global_slot_reclaims_its_value_without_the_hook,
         a_global_handle_and_a_thread_handle_never_alias => a_global_handle_and_a_thread_handle_never_alias_without_the_hook,
         a_string_in_a_global_slot_reads_back_after_a_collection => a_string_in_a_global_slot_reads_back_without_the_hook,
@@ -6351,6 +6471,78 @@ mod closures {
             "internal error: azro_dy_call received a function box whose descriptor or entry is null"
         );
         ctx.pending_error = 0;
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+    }
+
+    /// AZ-0160: a module-level binding assigned a closure again and again, as
+    /// a loop of its body does. The environment of each closure takes the slot
+    /// of the binding through `azro_rt_global_store`, the frame that built it
+    /// releases the handle R39 registered, the table counts one slot from the
+    /// first registration to the release, and the pause after each store
+    /// reclaims the environment of the closure before. The binding calls the
+    /// closure it holds through the global handle once that frame is gone,
+    /// and R40 reads the value the closure captured.
+    pub(super) fn global_store_scenario() {
+        let mut ctx = thread();
+        let first = closure(&mut ctx, &[int_box(7)]);
+        let handle = heap::global_register(&mut ctx, first.payload).expect("the global slot");
+        // SAFETY: `ctx` is live and owned by the scenario; the handle is the
+        // one R39 registered.
+        assert_eq!(
+            unsafe { azro_rt_release_handle(&mut *ctx, first.payload) },
+            0
+        );
+        assert_eq!(heap::global_live_slots(), 1);
+        heap::collect(&mut ctx).expect("the pause");
+        for round in 0..64i64 {
+            let next = closure(&mut ctx, &[int_box(round)]);
+            let old = heap::global_load(&mut ctx, handle).expect("the reference");
+            assert!(
+                heap::is_live(old),
+                "round {round}: the environment of the closure before is live"
+            );
+            // SAFETY: `ctx` is live and owned by the scenario; the handle is
+            // the one the registration returned and the payload the one of a
+            // live slot of this thread.
+            assert_eq!(
+                unsafe { crate::azro_rt_global_store(&mut *ctx, handle, next.payload) },
+                0,
+                "{}",
+                ctx.text
+            );
+            // SAFETY: as above; the handle is the one R39 registered.
+            assert_eq!(
+                unsafe { azro_rt_release_handle(&mut *ctx, next.payload) },
+                0
+            );
+            assert_eq!(
+                heap::global_live_slots(),
+                1,
+                "round {round}: the binding keeps its one slot"
+            );
+            assert_eq!(
+                ctx.roots().live_slots(),
+                0,
+                "round {round}: no frame holds an environment"
+            );
+            heap::collect(&mut ctx).expect("the pause");
+            assert!(
+                !heap::is_live(old),
+                "round {round}: the environment of the closure before is reclaimed"
+            );
+            let binding = AzroValue {
+                meta: next.meta,
+                payload: handle,
+            };
+            let (status, result) = call(&mut ctx, &binding, &[int_box(100)]);
+            assert_eq!(status, 0, "{}", ctx.text);
+            assert_eq!(result.payload, (100 + round) as u64);
+            let (status, read) = captured(&mut ctx, &binding, 0);
+            assert_eq!(status, 0, "{}", ctx.text);
+            assert_eq!(read.payload, round as u64);
+        }
+        assert_eq!(ctx.pending_error, 0, "{}", ctx.text);
         heap::global_release(&mut ctx, handle).expect("the release");
         assert_eq!(heap::global_live_slots(), 0);
     }

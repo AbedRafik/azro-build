@@ -770,13 +770,21 @@ fn the_concatenation_runs_natively() {
 /// The text of the function `name` of a lowered module, from its `define` to
 /// its closing brace.
 fn function_text<'t>(text: &'t str, name: &str) -> &'t str {
-    // The `define` line of the function, not a call of it in an earlier one;
-    // the backend mangles the name (`@azro_fn_<n>_<module>_<n>_<name>`), so
-    // the line is the one whose name ends in `_<name>(`.
-    let suffix = format!("_{name}(");
+    // The `define` line of the function, not a call of it in an earlier one.
+    // The backend mangles the name (`@azro_fn_<n>_<module>_<n>_<name>`), so
+    // the line is the one whose name ends in `_<name>(`. The module body is
+    // the one exception: it lowers to the program entry `azro_program_main`
+    // (`abi::PROGRAM_ENTRY`), the only export of the object, whatever the
+    // name of its module; its line names `@azro_program_main(`, with no
+    // mangling and no separator before the name.
+    let needle = if name == "module" {
+        format!("@{}(", abi::PROGRAM_ENTRY)
+    } else {
+        format!("_{name}(")
+    };
     let start = text
         .lines()
-        .position(|line| line.starts_with("define ") && line.contains(&suffix))
+        .position(|line| line.starts_with("define ") && line.contains(&needle))
         .unwrap_or_else(|| panic!("no function `{name}` in the module: {text}"));
     let offset: usize = text.lines().take(start).map(|line| line.len() + 1).sum();
     let end = offset + text[offset..].find("\n}").expect("the end of the function") + 2;
@@ -1506,47 +1514,228 @@ fn a_for_body_holding_a_list_literal_and_a_dict_read_releases_before_each_store(
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
-/// AZ-0149: a closure held by a module-level binding is registered in the
-/// global root table as a list is, and a lambda that captures nothing is
-/// not. The store of a closure names one call of `azro_rt_global_register`
-/// and a binding assigned again names two; the store of a lambda without a
-/// capture names none, since its function value is built by `fn.ref` and
-/// carries no handle by construction (a call whose result is no closure
-/// keeps the call site and its flag test leaves it unreached). Each program
-/// has a function that reads the binding: a name no function reads is a
-/// local of the module body, which stores no slot.
+/// The calls of `service` in the blocks of `text` whose label starts with
+/// `prefix` (AZ-0160): the IR counts them per block, since a store site
+/// names one call of the store with the payload of the value and one with
+/// no handle.
+fn calls_in_blocks(text: &str, prefix: &str, service: &str) -> usize {
+    blocks(text)
+        .into_iter()
+        .filter(|(label, _)| label.starts_with(prefix))
+        .map(|(_, lines)| count(&lines, &format!("call i32 @{service}(")))
+        .sum()
+}
+
+/// AZ-0149 and AZ-0160: the store of a module-level binding in the lowered
+/// text. A value that carries a handle of the heap (a closure, a list, a
+/// dict, a built string) is registered in the global root table by the FIRST
+/// store of its binding: one call of `azro_rt_global_register`, which keeps
+/// the handle in the private word `azro.global.handle.<slot>` of the binding.
+/// Every later store of the binding is one call of `azro_rt_global_store` into
+/// that slot, in the block `global.store` of its site; a box that carries no
+/// handle (a scalar, a static string, a function value built by `fn.ref`)
+/// empties the slot of a binding that owns one, in the block `global.empty`
+/// of its site, and is stored as it is otherwise. Each site names both calls,
+/// since the kind of the box decides at run time; a site whose operand is
+/// built by `fn.ref` names the registration and the store never. Before
+/// AZ-0160 every store registered a slot of its own and nothing released the
+/// first.
+///
+/// The shapes are those of C1 of the review VERIFY-77: a `let` of a call
+/// result a function reads, a binding of each arm of an `if`, a
+/// destructuring (one site per name), a binding of a file that imports a
+/// module, a store in a loop (one site, executed per iteration) and a
+/// rebinding. Each program has a function that reads the binding: a name no
+/// function reads is a local of the module body, which stores no slot.
 #[test]
-fn a_closure_held_by_a_module_level_binding_is_registered_and_a_lambda_without_a_capture_is_not() {
+fn a_module_level_binding_registers_once_and_stores_into_its_slot_afterwards() {
     let _guard = lock();
-    for (tag, source, registrations) in [
+    let make = "fn make(n)\n    return x => x + n\n";
+    let reader = "fn f()\n    return g(1)\n? f()\n";
+    // (tag, source, registrations, stores into the slot, stores that empty
+    // the slot, words of a global handle declared)
+    for (tag, source, registrations, stores, empties, words) in [
         (
             "binding_closure_registered",
-            "fn make(n)\n    return x => x + n\ng = make(2)\nfn f()\n    return g(1)\n? f()\n",
+            format!("{make}g = make(2)\n{reader}"),
+            1,
+            1,
+            1,
             1,
         ),
         (
             "binding_closure_reassigned",
-            "fn make(n)\n    return x => x + n\ng = make(2)\ng = make(3)\nfn f()\n    return g(1)\n? g(1)\n? f()\n",
+            format!("{make}g = make(2)\ng = make(3)\n{reader}"),
+            2,
+            2,
+            2,
+            1,
+        ),
+        // At run time one registration and three stores for three
+        // reassignments: the second, the third and the fourth store take the
+        // slot the first registered.
+        (
+            "binding_closure_reassigned_three_times",
+            format!("{make}g = make(2)\ng = make(3)\ng = make(4)\ng = make(5)\n{reader}"),
+            4,
+            4,
+            4,
+            1,
+        ),
+        (
+            "binding_let_call_result",
+            format!("{make}let g = make(2)\n{reader}"),
+            1,
+            1,
+            1,
+            1,
+        ),
+        (
+            "binding_conditional",
+            format!("{make}if true\n    g = make(2)\nelse\n    g = make(3)\n{reader}"),
+            2,
+            2,
+            2,
+            1,
+        ),
+        (
+            "binding_destructuring",
+            format!(
+                "{make}let [g, h] = [make(2), make(3)]\nfn f()\n    return g(1) + h(1)\n? f()\n"
+            ),
+            2,
+            2,
+            2,
             2,
         ),
         (
+            "binding_import",
+            format!(
+                "import math\n{make}g = make(2)\nfn f()\n    return g(1)\n? math.sqrt(16)\n? f()\n"
+            ),
+            1,
+            1,
+            1,
+            1,
+        ),
+        (
+            "binding_store_in_a_loop",
+            "s = \"a\" + \"b\"\nlet i = 0\nwhile i < 3\n    s = \"c\" + \"d\"\n    i = i + 1\n\
+             fn f()\n    return len(s)\n? f()\n"
+                .to_owned(),
+            2,
+            2,
+            2,
+            1,
+        ),
+        // The store inside `f` binds a local: the module body alone stores,
+        // once; `h` reads the binding.
+        (
+            "binding_store_inside_a_function",
+            format!(
+                "{make}g = make(2)\nfn f()\n    g = make(3)\n    return g(1)\nfn h()\n    \
+                 return g(1)\n? f()\n? h()\n"
+            ),
+            1,
+            1,
+            1,
+            1,
+        ),
+        // A lambda that captures nothing is a function value built by
+        // `fn.ref`, which carries no handle by construction: no registration
+        // and no kind test; the site still names the store that empties a
+        // slot, for a binding that owned one before.
+        (
             "binding_lambda_not_registered",
-            "h = x => x * 2\nfn f()\n    return h(1)\n? f()\n",
+            "h = x => x * 2\nfn f()\n    return h(1)\n? f()\n".to_owned(),
             0,
+            0,
+            1,
+            1,
+        ),
+        // A binding that takes a value without a handle after one with a
+        // handle: the second site empties the slot at run time.
+        (
+            "binding_list_then_scalar",
+            "xs = [1, 2]\nxs = 5\nfn f()\n    ? xs\nf()\n? xs\n".to_owned(),
+            2,
+            2,
+            2,
+            1,
         ),
     ] {
         let options = source::options(tag);
-        let compiled = compile_source(source, tag, &options).expect("the source compiles");
-        // A call of the service assigns its status: the line names the call
+        let compiled = compile_source(&source, tag, &options).expect("the source compiles");
+        let text = &compiled.ir_before;
+        let body = function_text(text, "module");
+        // A call of a service assigns its status: the line names the call
         // after its result; the declaration of the module names no call.
-        let calls = compiled
-            .ir_before
+        assert_eq!(
+            body.matches("call i32 @azro_rt_global_register(").count(),
+            registrations,
+            "{tag}: the registrations of the module body\n{body}"
+        );
+        assert_eq!(
+            body.matches("call i32 @azro_rt_global_store(").count(),
+            stores + empties,
+            "{tag}: the stores of the module body\n{body}"
+        );
+        assert_eq!(
+            calls_in_blocks(body, "global.store", "azro_rt_global_store"),
+            stores,
+            "{tag}: the stores into the slot of the binding\n{body}"
+        );
+        assert_eq!(
+            calls_in_blocks(body, "global.empty", "azro_rt_global_store"),
+            empties,
+            "{tag}: the stores that empty the slot\n{body}"
+        );
+        // The word of the global handle of each binding of the program: one
+        // private global per binding, written by the registration of a site
+        // alone.
+        let declared = text
             .lines()
-            .filter(|line| line.contains("call i32 @azro_rt_global_register("))
+            .filter(|line| line.starts_with("@azro.global.handle.") && line.contains(" = "))
             .count();
-        assert_eq!(calls, registrations, "{tag}:\n{}", compiled.ir_before);
+        assert_eq!(declared, words, "{tag}:\n{text}");
+        let written = body
+            .lines()
+            .filter(|line| {
+                line.trim_start().starts_with("store i64 ") && line.contains("@azro.global.handle.")
+            })
+            .count();
+        assert_eq!(
+            written, registrations,
+            "{tag}: the registration alone writes the word\n{body}"
+        );
+        // No function other than the module body names either service: a
+        // function reads the binding through its LLVM global alone. The
+        // module body is the program entry; every other function is mangled.
+        for function in text.split("define ").skip(1) {
+            let name = function
+                .split('@')
+                .nth(1)
+                .and_then(|rest| rest.split('(').next())
+                .unwrap_or("");
+            if name == abi::PROGRAM_ENTRY {
+                continue;
+            }
+            assert!(
+                !function.contains("azro_rt_global"),
+                "{tag}: @{name} names a service of the global root table\n{function}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&options.out_dir);
     }
+    // A module without a module-level slot declares neither service and no
+    // word of a global handle: its LLVM module is unchanged.
+    let options = source::options("binding_none");
+    let compiled =
+        compile_source("let x = 1\n? x\n", "binding_none", &options).expect("the source compiles");
+    let text = &compiled.ir_before;
+    assert!(!text.contains("azro_rt_global"), "{text}");
+    assert!(!text.contains("azro.global.handle."), "{text}");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
 // The forms of the error text (AZ-0157): the lowered text of a guarded call
