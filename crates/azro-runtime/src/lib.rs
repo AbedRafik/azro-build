@@ -61,6 +61,8 @@
 
 pub mod explicit;
 pub mod heap;
+mod strings;
+pub use strings::{azro_str_get, azro_str_len, azro_str_repeat, azro_str_slice};
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -73,9 +75,10 @@ use heap::HeapError;
 /// Major number of the ABI (`azro_abi_version_1 >> 16`), section 7.
 pub const ABI_MAJOR_VERSION: i32 = 1;
 /// Minor number of the ABI (`azro_abi_version_1 & 0xffff`), section 7. The
-/// services R46 to R50 and the code 19 of the class (AZ-0158) are additions:
-/// the marker takes a minor version (the decision (456)).
-pub const ABI_MINOR_VERSION: i32 = 1;
+/// services R46 to R50 and the code 19 of the class (AZ-0158), and again for
+/// the services R52 to R55 of a string (AZ-0164; the decision (495)): each
+/// addition of services takes a minor version.
+pub const ABI_MINOR_VERSION: i32 = 2;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;

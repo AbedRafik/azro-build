@@ -20,8 +20,9 @@ pub const PROGRAM_ENTRY: &str = "azro_program_main";
 pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
 /// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.1
 /// since the services R46 to R50 and the code 19 of the class (AZ-0158), an
-/// addition the marker takes a minor version for.
-pub const ABI_VERSION_1: i32 = 65537;
+/// addition the marker takes a minor version for; 1.2 since the services of a
+/// string, R52 to R55 (AZ-0164; the decision (495)).
+pub const ABI_VERSION_1: i32 = 65538;
 
 /// R3, `print` of one value; also the print of a managed string, whose box
 /// of kind `AZVK_STR` the service reads through its handle (rule M7).
@@ -69,6 +70,19 @@ pub const R42_DECLARE: &str = "declare i32 @azro_err_take(ptr, ptr)";
 /// exhausted heap and the error 14 on a target without a managed heap.
 pub const R51_VALUE_TEXT: &str = "azro_value_text";
 pub const R51_DECLARE: &str = "declare i32 @azro_value_text(ptr, ptr, ptr)";
+/// R52 to R55, the services of a string (AZ-0164; the decisions (489) and
+/// (490)): the index, the slice, the length and the repetition, in Unicode
+/// scalar values. Each operand is a string box, static or managed; a result
+/// is a new managed string box rooted in a handle of the calling frame; R54
+/// writes the int box of the count of scalar values.
+pub const R52_STR_GET: &str = "azro_str_get";
+pub const R52_DECLARE: &str = "declare i32 @azro_str_get(ptr, ptr, i64, ptr)";
+pub const R53_STR_SLICE: &str = "azro_str_slice";
+pub const R53_DECLARE: &str = "declare i32 @azro_str_slice(ptr, ptr, i64, i64, i64, ptr)";
+pub const R54_STR_LEN: &str = "azro_str_len";
+pub const R54_DECLARE: &str = "declare i32 @azro_str_len(ptr, ptr, ptr)";
+pub const R55_STR_REPEAT: &str = "azro_str_repeat";
+pub const R55_DECLARE: &str = "declare i32 @azro_str_repeat(ptr, ptr, i64, ptr)";
 /// R43, the restore of an error (AZ-0157): `azro_status_t
 /// azro_err_restore(azro_thread_t* ctx, int32_t code, const azro_value_t* text)`.
 pub const R43_ERR_RESTORE: &str = "azro_err_restore";
@@ -563,6 +577,22 @@ mod tests {
         // The text of a value (AZ-0161): R51, numbered after the class.
         assert_eq!(R51_VALUE_TEXT, "azro_value_text");
         assert_eq!(R51_DECLARE, "declare i32 @azro_value_text(ptr, ptr, ptr)");
+        // The services of a string (AZ-0164): R52 to R55, the next free numbers.
+        assert_eq!(R52_STR_GET, "azro_str_get");
+        assert_eq!(R52_DECLARE, "declare i32 @azro_str_get(ptr, ptr, i64, ptr)");
+        assert_eq!(R53_STR_SLICE, "azro_str_slice");
+        assert_eq!(
+            R53_DECLARE,
+            "declare i32 @azro_str_slice(ptr, ptr, i64, i64, i64, ptr)"
+        );
+        assert_eq!(R54_STR_LEN, "azro_str_len");
+        assert_eq!(R54_DECLARE, "declare i32 @azro_str_len(ptr, ptr, ptr)");
+        assert_eq!(R55_STR_REPEAT, "azro_str_repeat");
+        assert_eq!(
+            R55_DECLARE,
+            "declare i32 @azro_str_repeat(ptr, ptr, i64, ptr)"
+        );
+        assert_eq!(ABI_VERSION_1, 65538);
         assert_eq!(R19_RELEASE_HANDLE, "azro_rt_release_handle");
         assert_eq!(
             R18_DECLARE,
