@@ -1605,18 +1605,12 @@ fn a_loop_that_assigns_a_module_level_binding_again_keeps_its_slot_on_the_smalle
         (
             "binding",
             format!("s = {text}\n{looped}fn f()\n    return len(s)\n? f()\n"),
-            format!(
-                "{word}{word}
-"
-            ),
+            "8192\n".to_owned(),
         ),
         (
             "local",
             format!("let s = {text}\n{looped}? s\n"),
-            format!(
-                "{word}{word}
-"
-            ),
+            format!("{word}{word}\n"),
         ),
     ] {
         for env in [
