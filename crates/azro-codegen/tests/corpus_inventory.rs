@@ -827,6 +827,63 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
     );
 }
 
+/// The case `syntax_fn_default_and_named_arguments` (AZ-0194, the decision
+/// (543)): D0025 types a parameter without annotation as an integer, so its
+/// refusal at the call was right; its two parameters annotated `str`, the
+/// case is a case of L1 the native entry compiles from source, accepted once
+/// and refused by no list, and its recording stays the run of the same
+/// program by the retired interpreter. [`STR_FOR_AN_UNANNOTATED_PARAMETER`]
+/// stays bound by the written programs of its test alone.
+#[test]
+fn the_case_of_a_default_and_named_arguments_is_a_case_of_l1_accepted_once() {
+    let case = "syntax_fn_default_and_named_arguments";
+    assert!(!cases(&corpus_dir()).contains(case), "{case} left L0");
+    let l1 = l1_dir();
+    assert!(cases(&l1).contains(case), "{case} is a case of L1");
+    assert!(
+        source::ACCEPTED_L1.contains(&case),
+        "{case} is in `ACCEPTED_L1`"
+    );
+    assert_eq!(
+        SOURCE_ONLY_L1
+            .iter()
+            .filter(|(name, _)| *name == case)
+            .count(),
+        1,
+        "{case} is accepted from source once"
+    );
+    for refused in [REFUSED_L0, REFUSED_L1] {
+        assert!(
+            !refused.iter().any(|entry| entry.name == case),
+            "{case} is refused by no list"
+        );
+    }
+    for (list, name) in [
+        (SOURCE_ONLY_L0, "SOURCE_ONLY_L0"),
+        (ADMITTED_L0, "ADMITTED_L0"),
+    ] {
+        assert!(
+            !list.iter().any(|(entry, _)| *entry == case),
+            "{case} is in no list of L0: {name}"
+        );
+    }
+    let read = |extension: &str| {
+        std::fs::read_to_string(l1.join(format!("{case}{extension}")))
+            .unwrap_or_else(|error| panic!("{case}{extension}: {error}"))
+            .replace('\r', "")
+    };
+    // The recording stays: `? greet("Bob")`, `? greet(name = "Ann",
+    // greeting = "Hi")` and `? greet("Cy", greeting = "Hey")`.
+    assert_eq!(read(".out"), "Hello, Bob\nHi, Ann\nHey, Cy\n");
+    assert_eq!(read(".status"), "ok\n");
+    // The decision: the two parameters annotated `str`.
+    let source = read(".az");
+    assert!(
+        source.contains("fn greet(name: str, greeting: str = \"Hello\")\n"),
+        "{source}"
+    );
+}
+
 /// The reasons of the inventory, with the cases they cover: the summary the
 /// handoff of AZ-0107 gives to AZ-0066.
 #[test]
