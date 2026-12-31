@@ -772,7 +772,15 @@ fn the_concatenation_runs_natively() {
 fn function_text<'t>(text: &'t str, name: &str) -> &'t str {
     // The `define` line of the function, not a call of it in an earlier one;
     // the backend mangles the name (`@azro_fn_<n>_<module>_<n>_<name>`), so
-    // the line is the one whose name ends in `_<name>(`.
+    // the line is the one whose name ends in `_<name>(`. The module body is
+    // the one exception: it lowers to the program entry `azro_program_main`
+    // (`abi::PROGRAM_ENTRY`), the only export of the object, whatever the
+    // name of its module.
+    let name = if name == "module" {
+        abi::PROGRAM_ENTRY
+    } else {
+        name
+    };
     let suffix = format!("_{name}(");
     let start = text
         .lines()
@@ -1701,14 +1709,15 @@ fn a_module_level_binding_registers_once_and_stores_into_its_slot_afterwards() {
             "{tag}: the registration alone writes the word\n{body}"
         );
         // No function other than the module body names either service: a
-        // function reads the binding through its LLVM global alone.
+        // function reads the binding through its LLVM global alone. The
+        // module body is the program entry; every other function is mangled.
         for function in text.split("define ").skip(1) {
             let name = function
                 .split('@')
                 .nth(1)
                 .and_then(|rest| rest.split('(').next())
                 .unwrap_or("");
-            if name.ends_with("_7_module") {
+            if name == abi::PROGRAM_ENTRY {
                 continue;
             }
             assert!(
