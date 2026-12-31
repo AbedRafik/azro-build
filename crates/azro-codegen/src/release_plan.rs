@@ -1814,4 +1814,39 @@ mod store_release_tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(rows[0].starts_with("Call"), "{rows:?}");
     }
+
+    /// A concatenation in the body of a `while` loop releases the handle of
+    /// the iteration before: the binding is read by the concatenation, before
+    /// the store, and by nothing after it.
+    #[test]
+    fn a_concatenation_of_a_while_body_is_released_before_its_store() {
+        let source = "s = \"a\"\nn = 0\nwhile n < 2:\n    s = s + \"b\"\n    n = n + 1\n\
+                      ? s == \"abb\"\n? s\n";
+        let rows = released_rows(source, "module");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].starts_with("DynBinop"), "{rows:?}");
+    }
+
+    /// A `for` body holding a list literal and a read of a dict by a key:
+    /// the two release; the dict built before the loop does not.
+    #[test]
+    fn a_for_body_holding_a_list_literal_and_a_dict_read_releases_before_each_store() {
+        let source = "fn run()\n    let d = {1: 10, 2: 20, 3: 30}\n    let total = 0\n    \
+                      for x in [1, 2, 3]\n        let xs = [x]\n        let v = d[x]\n        \
+                      total = total + v\n    return total\n? run()\n";
+        let rows = released_rows(source, "run");
+        assert_eq!(
+            rows.iter().filter(|row| row.starts_with("DictGet")).count(),
+            1,
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.starts_with("ListNew")),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.starts_with("DictNew")),
+            "{rows:?}"
+        );
+    }
 }

@@ -101,9 +101,19 @@ fn every_exit_releases(text: &str, handles: usize, exits: usize) {
         let releases = count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE));
         let returns = lines.iter().filter(|line| line.starts_with("ret")).count();
         if returns == 0 {
+            // A block that does not exit releases a handle only right before
+            // it stores one into the slot of an instruction that runs again in
+            // a loop (AZ-0154): each release is followed by its store.
+            let before_stores = lines
+                .windows(2)
+                .filter(|pair| {
+                    pair[0].contains(&format!("@{}", abi::R19_RELEASE_HANDLE))
+                        && pair[1].starts_with("store i64 ")
+                })
+                .count();
             assert_eq!(
-                releases, 0,
-                "{label}: a block that does not exit releases nothing"
+                releases, before_stores,
+                "{label}: a block that does not exit releases only before a store"
             );
             continue;
         }
