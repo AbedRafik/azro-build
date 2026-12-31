@@ -63,6 +63,7 @@ fn call(result: &str, ty: Type, callee: &str, args: &[&str]) -> Instruction {
         Op::Call {
             callee: FnName::new(callee.to_owned()),
             args: args.iter().map(|arg| v(arg)).collect(),
+            catch: None,
         },
     )
 }
@@ -151,6 +152,7 @@ fn sink() -> Function {
 
 fn module_of(functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: "m".to_owned(),
         slots: Vec::new(),
         functions,

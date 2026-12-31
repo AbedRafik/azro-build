@@ -290,6 +290,27 @@ impl FnBuilder {
         });
     }
 
+    /// `%r = call @callee(%a, ...) -> T catch c`: a call whose error goes
+    /// to the block `c` and stays pending there (AZ-0157).
+    pub fn call_catch(
+        &mut self,
+        callee: &str,
+        args: &[&ValueId],
+        ty: Type,
+        catch: &str,
+    ) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::Call {
+                callee: FnName::new(callee.to_owned()),
+                args: args.iter().map(|arg| (*arg).clone()).collect(),
+                catch: Some(Label::from(catch)),
+            },
+            None,
+            Some(ty),
+        )
+    }
+
     /// `%r = call @callee(%a, ...) -> T`.
     pub fn call(&mut self, callee: &str, args: &[&ValueId], ty: Type) -> ValueId {
         self.raising = true;
@@ -297,6 +318,7 @@ impl FnBuilder {
             Op::Call {
                 callee: FnName::new(callee.to_owned()),
                 args: args.iter().map(|arg| (*arg).clone()).collect(),
+                catch: None,
             },
             None,
             Some(ty),
@@ -498,6 +520,7 @@ pub const LARGEST_INT: i64 = 9_223_372_036_854_775_807;
 /// A module of the fixtures: no slots, its functions.
 pub fn module(name: &str, functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: name.to_owned(),
         slots: Vec::<SlotDecl>::new(),
         functions,

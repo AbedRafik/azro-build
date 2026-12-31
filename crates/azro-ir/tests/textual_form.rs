@@ -6,18 +6,19 @@ use azro_ir::printer::{
     print_block, print_function, print_instruction, print_module, print_terminator,
 };
 use azro_ir::{
-    BinaryOp, Block, Edge, ErrorCode, FnName, Function, Instruction, Kind, KwArg, Label, Module,
-    Op, OperatorCode, Param, SlotDecl, SlotId, SourceLoc, Terminator, Type, UnaryOp, ValueId,
+    BinaryOp, Block, ClassName, Edge, ErrorCode, FnName, Function, Instruction, Kind, KwArg, Label,
+    Module, Op, OperatorCode, Param, SlotDecl, SlotId, SourceLoc, Terminator, Type, UnaryOp,
+    ValueId,
 };
 
 /// The location printed after every row of the tables.
 const AT: SourceLoc = SourceLoc::new(1, 1);
 
 /// The number of instruction cases built by `instruction_cases`.
-const INSTRUCTION_CASES: usize = 71;
+const INSTRUCTION_CASES: usize = 80;
 
 /// The number of terminator cases built by `terminator_cases`.
-const TERMINATOR_CASES: usize = 10;
+const TERMINATOR_CASES: usize = 12;
 
 fn v(name: &str) -> ValueId {
     ValueId::from(name)
@@ -87,6 +88,18 @@ fn performs(op: Op, expected: &str) -> (Instruction, String) {
 
 fn instruction_cases() -> Vec<(Instruction, String)> {
     let mut cases = vec![
+        // The forms of the error text (AZ-0157)
+        defines(Op::ErrTake, "  %r = err.take @1:1"),
+        defines(Op::ErrCode, "  %r = err.code @1:1"),
+        defines_typed(
+            Type::None,
+            Op::Call {
+                callee: FnName::from("f"),
+                args: vec![],
+                catch: Some(Label::from("c")),
+            },
+            "  %r = call @f() -> none catch c @1:1",
+        ),
         // 4.1 Constants
         defines(Op::ConstInt(2), "  %r = const.int 2 @1:1"),
         defines(
@@ -205,6 +218,7 @@ fn instruction_cases() -> Vec<(Instruction, String)> {
             Op::Call {
                 callee: FnName::from("f"),
                 args: vec![v("a"), v("b")],
+                catch: None,
             },
             "  %r = call @f(%a, %b) -> int @1:1",
         ),
@@ -213,6 +227,7 @@ fn instruction_cases() -> Vec<(Instruction, String)> {
             Op::Call {
                 callee: FnName::from("f"),
                 args: vec![],
+                catch: None,
             },
             "  %r = call @f() -> none @1:1",
         ),
@@ -309,6 +324,57 @@ fn instruction_cases() -> Vec<(Instruction, String)> {
     for (op, name) in opcodes {
         cases.push(defines(binary(op), &format!("  %r = {name} %a, %b @1:1")));
     }
+    // 4.16 The class forms (AZ-0158): a class object with and without a base,
+    // an instance, a read attribute, a stored attribute and a method call.
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::ClassNew {
+            class: ClassName::from("Point"),
+            base: None,
+        },
+        "  %r = class.new @Point -> dynamic @1:1",
+    ));
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::ClassNew {
+            class: ClassName::from("Dog"),
+            base: Some(v("b")),
+        },
+        "  %r = class.new @Dog, [%b] -> dynamic @1:1",
+    ));
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::InstanceNew {
+            class: v("c"),
+            args: vec![v("a"), v("b")],
+        },
+        "  %r = instance.new %c, [%a, %b] -> dynamic @1:1",
+    ));
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::InstanceGet {
+            instance: v("p"),
+            name: "x".to_owned(),
+        },
+        "  %r = instance.get %p, \"x\" -> dynamic @1:1",
+    ));
+    cases.push(performs(
+        Op::InstanceSet {
+            instance: v("p"),
+            name: "x".to_owned(),
+            value: v("v"),
+        },
+        "  instance.set %p, \"x\", %v @1:1",
+    ));
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::InstanceCall {
+            instance: v("p"),
+            name: "sum".to_owned(),
+            args: vec![v("a")],
+        },
+        "  %r = instance.call %p, \"sum\", [%a] -> dynamic @1:1",
+    ));
     cases
 }
 
@@ -387,6 +453,21 @@ fn terminator_cases() -> Vec<(Terminator, String)> {
                 loc: AT,
             },
             "  raise.undefined \"x\" => err() @1:1".to_owned(),
+        ),
+        (
+            Terminator::RaiseErr {
+                code: v("c"),
+                text: v("e"),
+                loc: AT,
+            },
+            "  raise.err %c, %e => err() @1:1".to_owned(),
+        ),
+        (
+            Terminator::RaiseValue {
+                value: v("v"),
+                loc: AT,
+            },
+            "  raise.value %v => err() @1:1".to_owned(),
         ),
     ]
 }
@@ -540,6 +621,7 @@ fn listing_6_2_module() -> Module {
         ],
     };
     Module {
+        classes: Vec::new(),
         name: "example".to_owned(),
         slots: vec![SlotDecl {
             name: s("twice"),
@@ -740,6 +822,7 @@ fn block_with_parameters() {
 #[test]
 fn module_slot() {
     let module = Module {
+        classes: Vec::new(),
         name: "m".to_owned(),
         slots: vec![SlotDecl {
             name: s("x"),

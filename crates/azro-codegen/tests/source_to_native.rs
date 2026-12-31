@@ -550,6 +550,9 @@ case!(
     tuple_index_out_of_range_compiles_from_source,
     "tuple_index_out_of_range"
 );
+// `in` on a tuple and a tuple inside a list compare by elements (AZ-0159,
+// the decision (472)): R33 reads a tuple as a list.
+case!(tuple_membership_compiles_from_source, "tuple_membership");
 case!(for_tuple_compiles_from_source, "for_tuple");
 case!(lists_equality_compiles_from_source, "lists_equality");
 case!(list_append_compiles_from_source, "list_append");
@@ -647,6 +650,10 @@ case!(
     "syntax_rest_destructure"
 );
 case!(syntax_closure_compiles_from_source, "syntax_closure");
+// The class (AZ-0158): the declaration, the constructor, a read of a field,
+// a method call, a store of a field made outside the class and the call that
+// sees it — `1`, `3`, `12` against the recording.
+case!(syntax_class_compiles_from_source, "syntax_class");
 
 /// The closure tests of AZ-0066, slice 2: a program run natively, whose
 /// stdout is returned when it ends with status 0.
@@ -843,11 +850,14 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// is refused by name, since no entry of the runtime raises its error)
 /// joined L1, and the three cases of the destructuring assignment joined
 /// L1 (AZ-0156: `syntax_destructure_list`, `syntax_destructure_dict` and
-/// `syntax_rest_destructure`).
+/// `syntax_rest_destructure`), `tuple_membership`, the `in` on a tuple and
+/// the tuple inside a list (AZ-0159); `syntax_class` joined L0 (AZ-0158: a
+/// class of the top level, its constructor, its methods and the attributes of
+/// its instances).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 41);
-    assert_eq!(source::ACCEPTED_L1.len(), 64);
+    assert_eq!(ACCEPTED.len(), 42);
+    assert_eq!(source::ACCEPTED_L1.len(), 65);
 }
 
 macro_rules! refused {
@@ -873,7 +883,6 @@ refused!(
     "which is neither a parameter nor a local"
 );
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
-refused!(a_class_is_refused, "syntax_class", "a class");
 refused!(a_lambda_is_refused, "syntax_lambda", "");
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 refused!(

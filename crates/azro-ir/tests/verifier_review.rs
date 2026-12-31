@@ -264,6 +264,7 @@ fn call(result: &str, callee: &str, args: &[&str], ty: Type) -> Instruction {
         Op::Call {
             callee: FnName::from(callee),
             args: args.iter().map(|arg| v(arg)).collect(),
+            catch: None,
         },
     )
 }
@@ -493,6 +494,7 @@ fn module_of(functions: Vec<Function>) -> Module {
 
 fn with_slots(slots: Vec<SlotDecl>, functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: "review".to_owned(),
         slots,
         functions,
@@ -2805,7 +2807,8 @@ fn r1_written_result_type() {
                             None,
                             Op::Call {
                                 callee: FnName::from("g"),
-                                args: vec![v("a")]
+                                args: vec![v("a")],
+                                catch: None,
                             }
                         )
                     ],

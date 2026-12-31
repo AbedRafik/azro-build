@@ -26,6 +26,7 @@ fn translated(source: &str) -> Result<Function, Outside> {
         .map(|translated| translated.function);
     if let Ok(function) = &translated {
         let module = Module {
+            classes: Vec::new(),
             name: "fold_str_slice".to_owned(),
             slots: Vec::new(),
             functions: vec![function.clone()],

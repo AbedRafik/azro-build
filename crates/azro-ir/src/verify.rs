@@ -58,13 +58,24 @@ const V14: (&str, &str) = ("V14", "managed kind of a box");
 /// count. A function a `fn.closure` names is reached through its
 /// environment alone: `fn.ref` and `call` refuse it.
 const V15: (&str, &str) = ("V15", "closure forms");
+/// V16 (AZ-0158): the class forms agree over the module. A class name is
+/// unique, its base is another class of the module declared before it and no
+/// class is its own ancestor; every method names a function of the module
+/// other than the module body whose first parameter is `dynamic`, and a
+/// field name is unique in a class. A `class.new` names a class of the
+/// module and takes a box or nothing for its base; the four instance forms
+/// take a box for the object, for every argument and for the stored value,
+/// and a name that is not empty. With V14: the instance forms take no box
+/// the IR states to be of another managed kind, and the collection forms
+/// take no stated class or instance box.
+const V16: (&str, &str) = ("V16", "class forms");
 
 /// A failure of the verifier.
 ///
 /// Its `Display` writes `typed-ir error <id> (<name>) at <position>: <message>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierError {
-    /// `V1` to `V12`, or `R1` to `R6`.
+    /// `V1` to `V16`, or `R1` to `R6`.
     pub id: &'static str,
     /// The name of the invariant of section 7, or of the additional rule.
     pub name: &'static str,
@@ -151,6 +162,9 @@ pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
     // The closure forms (AZ-0066, slice 2), over the whole module: the count
     // each lifted function captures and the reads of its environment.
     closure_forms(module, &facts)?;
+    // The class forms (AZ-0158), over the whole module: the classes, their
+    // methods and the forms that name them.
+    class_forms(module, &facts)?;
     Ok(())
 }
 
@@ -286,6 +300,7 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
             .map(|(n, value)| Use::numbered(value, "captured value", n + 1))
             .collect(),
         Op::ClosureGet { env, .. } => vec![Use::new(env, "the closure")],
+        Op::ErrTake | Op::ErrCode => Vec::new(),
         Op::Box { operand }
         | Op::Unbox { operand }
         | Op::KindTest { operand, .. }
@@ -344,6 +359,30 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
             Use::numbered(key, "key", 1),
             Use::numbered(value, "operand", 2),
         ],
+        Op::ClassNew { base, .. } => base.iter().map(|base| Use::new(base, "the base")).collect(),
+        Op::InstanceNew { class, args } => std::iter::once(Use::new(class, "the class"))
+            .chain(
+                args.iter()
+                    .enumerate()
+                    .map(|(n, value)| Use::numbered(value, "argument", n + 1)),
+            )
+            .collect(),
+        Op::InstanceGet { instance, .. } => vec![Use::new(instance, "the instance")],
+        Op::InstanceSet {
+            instance, value, ..
+        } => vec![
+            Use::new(instance, "the instance"),
+            Use::numbered(value, "operand", 2),
+        ],
+        Op::InstanceCall { instance, args, .. } => {
+            std::iter::once(Use::new(instance, "the instance"))
+                .chain(
+                    args.iter()
+                        .enumerate()
+                        .map(|(n, value)| Use::numbered(value, "argument", n + 1)),
+                )
+                .collect()
+        }
         Op::Binary { lhs, rhs, .. } | Op::DynBinop { lhs, rhs, .. } => {
             vec![
                 Use::numbered(lhs, "operand", 1),
@@ -419,6 +458,10 @@ fn term_uses(term: &Terminator) -> Vec<Use<'_>> {
         | Terminator::RetErr
         | Terminator::Raise { .. }
         | Terminator::RaiseUndefined { .. } => Vec::new(),
+        Terminator::RaiseErr { code, text, .. } => {
+            vec![Use::new(code, "the code"), Use::new(text, "the text")]
+        }
+        Terminator::RaiseValue { value, .. } => vec![Use::new(value, "the raised value")],
     }
 }
 
@@ -461,8 +504,15 @@ fn op_name(op: &Op) -> String {
         Op::FnRef { .. } => "fn.ref",
         Op::FnClosure { .. } => "fn.closure",
         Op::ClosureGet { .. } => "closure.get",
+        Op::ErrTake => "err.take",
+        Op::ErrCode => "err.code",
         Op::ListMap { .. } => "list.map",
         Op::ListFilter { .. } => "list.filter",
+        Op::ClassNew { .. } => "class.new",
+        Op::InstanceNew { .. } => "instance.new",
+        Op::InstanceGet { .. } => "instance.get",
+        Op::InstanceSet { .. } => "instance.set",
+        Op::InstanceCall { .. } => "instance.call",
         Op::Unary { op, .. } => return op.to_string(),
         Op::Binary { op, .. } => return op.to_string(),
     };
@@ -479,6 +529,8 @@ fn term_name(term: &Terminator) -> &'static str {
         Terminator::Raise { .. } => "raise",
         Terminator::RaiseType { .. } => "raise.type",
         Terminator::RaiseUndefined { .. } => "raise.undefined",
+        Terminator::RaiseErr { .. } => "raise.err",
+        Terminator::RaiseValue { .. } => "raise.value",
     }
 }
 
@@ -586,7 +638,8 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::FnRef { .. } | Op::FnClosure { .. } => Some(Type::Function),
         // A captured value read from an environment is a box whose kind the
         // frontend does not know (AZ-0066, slice 2).
-        Op::ClosureGet { .. } => Some(Type::Dynamic),
+        Op::ClosureGet { .. } | Op::ErrTake => Some(Type::Dynamic),
+        Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
@@ -597,6 +650,14 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::DictLen { .. } => Some(Type::Int),
         Op::DictHas { .. } => Some(Type::Bool),
         Op::DictSet { .. } => None,
+        // The class forms (AZ-0158, V16 f): a class object, an instance, a
+        // read attribute and the result of a method are boxes; a store
+        // defines nothing.
+        Op::ClassNew { .. }
+        | Op::InstanceNew { .. }
+        | Op::InstanceGet { .. }
+        | Op::InstanceCall { .. } => Some(Type::Dynamic),
+        Op::InstanceSet { .. } => None,
     }
 }
 
@@ -925,7 +986,7 @@ fn operand_types(
                         want(Use::numbered(rhs, "operand", 2), &expected)?;
                     }
                 }
-                Op::Call { callee, args } => {
+                Op::Call { callee, args, .. } => {
                     let message = call_types(module, facts, callee, args, &instr.ty, plan);
                     if let Err(message) = message {
                         return Err(failure(V2, position, message));
@@ -1192,6 +1253,39 @@ fn valid_control_flow(facts: &FnFacts) -> Result<(), VerifierError> {
             }
             _ => {}
         }
+        // The catch target of a call (AZ-0157): a block of the same function
+        // other than `entry` and `err`, without parameters.
+        for (i, instr) in block.instrs.iter().enumerate() {
+            if let Op::Call {
+                catch: Some(target),
+                ..
+            } = &instr.op
+            {
+                let position = at(&facts.function.name, block.label.as_str(), i);
+                let Some(&t) = facts.labels.get(target.as_str()) else {
+                    let message = format!(
+                        "the catch target {target} of the call is not a block of {}",
+                        facts.function.name
+                    );
+                    return Err(failure(V5, position, message));
+                };
+                if t == 0 || target.as_str() == "err" {
+                    let which = if t == 0 { "entry" } else { "err" };
+                    let message = format!(
+                        "the catch target {target} of the call is the {which} block of {}",
+                        facts.function.name
+                    );
+                    return Err(failure(V5, position, message));
+                }
+                let params = facts.function.blocks[t].params.len();
+                if params != 0 {
+                    let message = format!(
+                        "the catch target {target} of the call takes {params} parameter(s) and must take none"
+                    );
+                    return Err(failure(V5, position, message));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1260,7 +1354,8 @@ fn raises(op: &Op) -> bool {
         | Op::LoadGlobal { .. }
         | Op::LoadLocal { .. }
         | Op::DynTruthy { .. }
-        | Op::Call { .. }
+        | Op::ErrTake
+        | Op::Call { catch: None, .. }
         | Op::DynCall { .. }
         | Op::Print { .. }
         | Op::DynBinop { .. }
@@ -1287,6 +1382,14 @@ fn raises(op: &Op) -> bool {
         // R39 allocates on the managed heap (R38's errors and the error 15)
         // and R40 reads through a handle: both take the error edge.
         Op::FnClosure { .. } | Op::ClosureGet { .. } => true,
+        // R46 to R50 return a status (AZ-0158): a failed creation, the code
+        // 19 of a missing attribute and the errors of a constructor or of a
+        // method take the error edge.
+        Op::ClassNew { .. }
+        | Op::InstanceNew { .. }
+        | Op::InstanceGet { .. }
+        | Op::InstanceSet { .. }
+        | Op::InstanceCall { .. } => true,
         Op::Binary { op, .. } => matches!(
             op,
             BinaryOp::IShl
@@ -1306,7 +1409,11 @@ fn raises(op: &Op) -> bool {
 fn is_raise(term: &Terminator) -> bool {
     matches!(
         term,
-        Terminator::Raise { .. } | Terminator::RaiseType { .. } | Terminator::RaiseUndefined { .. }
+        Terminator::Raise { .. }
+            | Terminator::RaiseType { .. }
+            | Terminator::RaiseUndefined { .. }
+            | Terminator::RaiseErr { .. }
+            | Terminator::RaiseValue { .. }
     )
 }
 
@@ -1335,6 +1442,37 @@ fn error_block_is_bare(err: &Block) -> bool {
     err.params.is_empty() && err.instrs.is_empty() && err.term == Terminator::RetErr
 }
 
+/// V6, the target of a guarded call (AZ-0157): the block a `call` names as
+/// its catch target starts with `err.take`, optionally preceded by `err.code`
+/// — the error stays pending there until one of the two reads it. A target
+/// that is no block of the function is reported by V5.
+fn catch_targets_start_with_a_take(function: &Function) -> Result<(), VerifierError> {
+    for block in &function.blocks {
+        for (i, instr) in block.instrs.iter().enumerate() {
+            if let Op::Call {
+                catch: Some(target),
+                ..
+            } = &instr.op
+                && let Some(dest) = function.blocks.iter().find(|b| b.label == *target)
+            {
+                let op_at = |n: usize| dest.instrs.get(n).map(|instr| &instr.op);
+                let starts = matches!(op_at(0), Some(Op::ErrTake))
+                    || (matches!(op_at(0), Some(Op::ErrCode))
+                        && matches!(op_at(1), Some(Op::ErrTake)));
+                if !starts {
+                    let position = at(&function.name, block.label.as_str(), i);
+                    let message = format!(
+                        "the catch target {target} of the call in {} must start with err.take, optionally preceded by err.code",
+                        function.name
+                    );
+                    return Err(failure(V6, position, message));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// V6: a function has at most one block named `err` (V4 reports two, since
 /// labels are unique); a function with a raising instruction or a `raise`
 /// terminator has one; the `err` block has no parameters and holds only
@@ -1349,11 +1487,12 @@ fn error_block(function: &Function) -> Result<(), VerifierError> {
             let message = format!("{} has {what} and no err block", function.name);
             return Err(failure(V6, position, message));
         }
-        return Ok(());
+        return catch_targets_start_with_a_take(function);
     };
     if error_block_is_bare(err) {
-        return Ok(());
+        return catch_targets_start_with_a_take(function);
     }
+    catch_targets_start_with_a_take(function)?;
     let message = if !err.params.is_empty() {
         format!(
             "the err block of {} declares {} parameter(s) and must hold only ret_err",
@@ -1582,6 +1721,7 @@ fn written_result_types(facts: &[FnFacts]) -> Result<(), VerifierError> {
                         | Op::ListSet { .. }
                         | Op::ListAppend { .. }
                         | Op::DictSet { .. }
+                        | Op::InstanceSet { .. }
                 );
                 if instr.result.is_none() && !no_result {
                     let message = format!("{name} defines no value and its row has one");
@@ -1593,7 +1733,8 @@ fn written_result_types(facts: &[FnFacts]) -> Result<(), VerifierError> {
                     | Op::MemBlockRelease { .. }
                     | Op::ListSet { .. }
                     | Op::ListAppend { .. }
-                    | Op::DictSet { .. } => match (&instr.ty, &instr.result) {
+                    | Op::DictSet { .. }
+                    | Op::InstanceSet { .. } => match (&instr.ty, &instr.result) {
                         (Some(written), _) => Some(format!(
                             "{name} writes the result type {written} and its row has no result"
                         )),
@@ -1783,7 +1924,9 @@ fn source_locations(module: &Module) -> Result<(), VerifierError> {
                 | Terminator::Ret { loc, .. }
                 | Terminator::Raise { loc, .. }
                 | Terminator::RaiseType { loc, .. }
-                | Terminator::RaiseUndefined { loc, .. } => check_location(loc, position)?,
+                | Terminator::RaiseUndefined { loc, .. }
+                | Terminator::RaiseErr { loc, .. }
+                | Terminator::RaiseValue { loc, .. } => check_location(loc, position)?,
                 Terminator::RetErr => {}
             }
         }
@@ -2008,6 +2151,18 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                     boxed(rhs, "operand 2")?;
                 }
             }
+            // `raise.err %c, %e`: the code is an `int`, the text a box.
+            Terminator::RaiseErr { code, text, .. } => {
+                if let Some(actual) = facts.type_of(code)
+                    && !matches!(actual, Type::Int)
+                {
+                    let message = format!("raise.err takes int for the code and got {actual}");
+                    return Err(failure(R5, position, message));
+                }
+                boxed(text, "the text")?;
+            }
+            // `raise.value %v`: the raised value is a box.
+            Terminator::RaiseValue { value, .. } => boxed(value, "the value")?,
             _ => {}
         }
     }
@@ -2475,11 +2630,14 @@ fn takes_index(
     }
 }
 
-/// V14: the object of a collection form is a box whose kind the instruction
-/// that defines it may state (`kinds::produced_kind`). A list form refuses a
-/// `dict.new` result and a dict form refuses a `list.new` result; a value
-/// defined by any other instruction, or a parameter, states no kind and is
-/// admitted.
+/// V14: the object of a collection form or of an instance form is a box
+/// whose kind the instruction that defines it may state
+/// (`kinds::produced_kind`). A list form refuses a `dict.new` result and a
+/// dict form refuses a `list.new` result; no collection form takes a stated
+/// class or instance box (AZ-0158); an instance form takes no stated list or
+/// dict box, `instance.new` takes no instance and the other three take no
+/// class (V16 e). A value defined by any other instruction, or a parameter,
+/// states no kind and is admitted.
 fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
     for block in &facts.function.blocks {
         for (index, instr) in block.instrs.iter().enumerate() {
@@ -2500,6 +2658,13 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                     (dict, &[Kind::Dict][..])
                 }
                 Op::DictSet { dict, .. } => (dict, &[Kind::Dict][..]),
+                // The class forms (V16 e, AZ-0158): the object must be a class
+                // for a creation and an instance for the other three; a box of
+                // another stated managed kind is refused.
+                Op::InstanceNew { class, .. } => (class, &[Kind::Class][..]),
+                Op::InstanceGet { instance, .. }
+                | Op::InstanceSet { instance, .. }
+                | Op::InstanceCall { instance, .. } => (instance, &[Kind::Instance][..]),
                 _ => continue,
             };
             let Some(definition) = facts.defs.get(object.as_str()) else {
@@ -2514,22 +2679,217 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
             let Some(kind) = crate::kinds::produced_kind(&produced.op) else {
                 continue;
             };
+            // A stated kind is admitted by a form of that kind alone (a list
+            // form admits a tuple box where the tuple slice says so): a
+            // collection form takes no class or instance box, and an instance
+            // form takes no box of another stated managed kind.
             if !wants.contains(&kind) {
+                let role = match wants[0] {
+                    Kind::List => "the list",
+                    Kind::Dict => "the dict",
+                    Kind::Class => "the class",
+                    _ => "the instance",
+                };
+                let article = |of: Kind| if of == Kind::Instance { "an" } else { "a" };
                 return Err(failure(
                     V14,
                     position,
                     format!(
-                        "{name} takes a {} for {} and got a {} box: {object} is defined by {}",
+                        "{name} takes {} {} for {role} and got {} {} box: {object} is defined by {}",
+                        article(wants[0]),
                         crate::kinds::kind_name(wants[0]),
-                        if wants[0] == Kind::List {
-                            "the list"
-                        } else {
-                            "the dict"
-                        },
+                        article(kind),
                         crate::kinds::kind_name(kind),
                         op_name(&produced.op)
                     ),
                 ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// V16: see the constant. `Err` carries the message of the first refusal.
+fn class_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError> {
+    // (a) The classes of the module: a unique name, a base that is another
+    // class declared before it, and no class its own ancestor. A base
+    // declared after the class it bases would read a shape not yet known.
+    for (index, class) in module.classes.iter().enumerate() {
+        if module.classes[..index]
+            .iter()
+            .any(|other| other.name == class.name)
+        {
+            return Err(failure(
+                V16,
+                format!("@{}", class.name.as_str()),
+                format!("the class {} is declared twice in the module", class.name),
+            ));
+        }
+        match &class.base {
+            None => {}
+            Some(base) if *base == class.name => {
+                return Err(failure(
+                    V16,
+                    format!("@{}", class.name.as_str()),
+                    format!("the class {} names itself as its base", class.name),
+                ));
+            }
+            Some(base) => {
+                let declared_before = module.classes[..index]
+                    .iter()
+                    .any(|other| other.name == *base);
+                if !declared_before {
+                    return Err(failure(
+                        V16,
+                        format!("@{}", class.name.as_str()),
+                        format!(
+                            "the base {} of the class {} is not a class of the module declared before it",
+                            base, class.name
+                        ),
+                    ));
+                }
+            }
+        }
+        // (b) The fields: a unique name in the class.
+        for (n, field) in class.fields.iter().enumerate() {
+            if class.fields[..n].iter().any(|other| other == field) {
+                return Err(failure(
+                    V16,
+                    format!("@{}", class.name.as_str()),
+                    format!(
+                        "the field {field} of the class {} is declared twice",
+                        class.name
+                    ),
+                ));
+            }
+        }
+        // (b) The methods: a function of the module other than the module
+        // body, whose first parameter is `dynamic` (the instance), and a
+        // method name unique in the class.
+        for (n, (method, function)) in class.methods.iter().enumerate() {
+            if class.methods[..n].iter().any(|(other, _)| other == method) {
+                return Err(failure(
+                    V16,
+                    format!("@{}", class.name.as_str()),
+                    format!(
+                        "the method {method} of the class {} is declared twice",
+                        class.name
+                    ),
+                ));
+            }
+            let target = module.functions.iter().find(|f| f.name == *function);
+            let message = match target {
+                None => Some(format!(
+                    "the method {method} of the class {} names {function}, which is not a function of the module",
+                    class.name
+                )),
+                Some(_) if function.as_str() == "module" => Some(format!(
+                    "the method {method} of the class {} names @module, the module body",
+                    class.name
+                )),
+                Some(target) => match target.params.first() {
+                    None => Some(format!(
+                        "the method {method} of the class {} names {function}, which has no parameter for its instance",
+                        class.name
+                    )),
+                    Some(instance) if instance.ty != Type::Dynamic => Some(format!(
+                        "the method {method} of the class {} names {function}, whose first parameter {} is {} and not the instance of type dynamic",
+                        class.name, instance.name, instance.ty
+                    )),
+                    Some(_) => None,
+                },
+            };
+            if let Some(message) = message {
+                return Err(failure(V16, format!("@{}", class.name.as_str()), message));
+            }
+        }
+    }
+    for (function, facts) in module.functions.iter().zip(facts) {
+        for block in &function.blocks {
+            for (index, instr) in block.instrs.iter().enumerate() {
+                let position = at(&function.name, block.label.as_str(), index);
+                let name = op_name(&instr.op);
+                // (d) Every operand of an instance form is a box; a base is
+                // a box or nothing.
+                let takes_box = |u: Use<'_>, what: &str| -> Result<(), VerifierError> {
+                    match facts.type_of(u.value) {
+                        Some(actual) if !is_box(actual) => Err(failure(
+                            V16,
+                            position.clone(),
+                            format!("{what} takes a box for {} and got {actual}", u.named()),
+                        )),
+                        _ => Ok(()),
+                    }
+                };
+                match &instr.op {
+                    // (c) A `class.new` names a class of the module.
+                    Op::ClassNew { class, base } => {
+                        if module.class(class).is_none() {
+                            return Err(failure(
+                                V16,
+                                position,
+                                format!(
+                                    "class.new names {class}, which is not a class of the module"
+                                ),
+                            ));
+                        }
+                        if let Some(base) = base {
+                            takes_box(Use::new(base, "the base"), &name)?;
+                        }
+                    }
+                    Op::InstanceNew { class, args } => {
+                        takes_box(Use::new(class, "the class"), &name)?;
+                        for (n, arg) in args.iter().enumerate() {
+                            takes_box(Use::numbered(arg, "argument", n + 1), &name)?;
+                        }
+                    }
+                    Op::InstanceGet {
+                        instance,
+                        name: attribute,
+                    } => {
+                        takes_box(Use::new(instance, "the instance"), &name)?;
+                        if attribute.is_empty() {
+                            return Err(failure(
+                                V16,
+                                position,
+                                format!("{name} takes a name that is not empty"),
+                            ));
+                        }
+                    }
+                    Op::InstanceSet {
+                        instance,
+                        name: attribute,
+                        value,
+                    } => {
+                        takes_box(Use::new(instance, "the instance"), &name)?;
+                        takes_box(Use::numbered(value, "operand", 2), &name)?;
+                        if attribute.is_empty() {
+                            return Err(failure(
+                                V16,
+                                position,
+                                format!("{name} takes a name that is not empty"),
+                            ));
+                        }
+                    }
+                    Op::InstanceCall {
+                        instance,
+                        name: method,
+                        args,
+                    } => {
+                        takes_box(Use::new(instance, "the instance"), &name)?;
+                        for (n, arg) in args.iter().enumerate() {
+                            takes_box(Use::numbered(arg, "argument", n + 1), &name)?;
+                        }
+                        if method.is_empty() {
+                            return Err(failure(
+                                V16,
+                                position,
+                                format!("{name} takes a name that is not empty"),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }

@@ -167,6 +167,75 @@ mod scenarios {
         heap::with_string_bytes(ctx, string, |bytes| bytes.to_vec()).expect("the string reads")
     }
 
+    /// A static string box of `text`, as generated code holds a literal.
+    fn static_str(text: &'static str) -> crate::AzroValue {
+        crate::AzroValue {
+            meta: u64::from(crate::kind::STR_STATIC) | ((text.len() as u64) << 8),
+            payload: text.as_ptr() as u64,
+        }
+    }
+
+    /// R42 hands the text of a pending error back as a built string and
+    /// clears the slot; R43 then brings the error back with its code.
+    fn take_scenario() {
+        let mut ctx = bound(HEAP_BYTES);
+        let value = static_str("negative");
+        // SAFETY: `ctx` is a live thread state bound to the heap; `value` is
+        // borrowed for the call.
+        assert_eq!(
+            unsafe { crate::azro_err_raise_value(&mut *ctx, &value) },
+            err::TYPE
+        );
+        let mut out = crate::AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `out` is a 16-byte slot of the caller.
+        assert_eq!(
+            unsafe { crate::azro_err_take(&mut *ctx, &mut out) },
+            err::OK,
+            "{}",
+            ctx.text
+        );
+        assert_eq!(ctx.pending_error, err::OK);
+        assert_eq!(ctx.text, "");
+        assert_eq!(out.kind(), crate::kind::STR);
+        let read = heap::with_string_handle(&mut ctx, out.payload, <[u8]>::to_vec)
+            .expect("the taken string is live");
+        assert_eq!(read, b"type error: negative");
+        // SAFETY: `out` is the string box R42 built.
+        assert_eq!(
+            unsafe { crate::azro_err_restore(&mut *ctx, err::TYPE, &out) },
+            err::TYPE
+        );
+        assert_eq!(ctx.pending_error, err::TYPE);
+        assert_eq!(ctx.text, "type error: negative");
+        // SAFETY: the payload of `out` is the slot R42 rooted.
+        assert_eq!(
+            unsafe { crate::azro_rt_release_handle(&mut *ctx, out.payload) },
+            err::OK
+        );
+    }
+
+    #[test]
+    fn the_take_hands_the_text_back_as_a_managed_string_and_clears_the_slot() {
+        in_child_process(
+            "the_take_hands_the_text_back_as_a_managed_string_and_clears_the_slot",
+            take_scenario,
+        );
+    }
+
+    /// The same take under the hook that collects before every allocation:
+    /// the entry holds no managed object across the allocation of its result.
+    #[test]
+    fn the_take_allocates_its_string_under_a_collection_before_every_allocation() {
+        in_child_process_with(
+            "the_take_allocates_its_string_under_a_collection_before_every_allocation",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            take_scenario,
+        );
+    }
+
     #[test]
     fn string_allocated_rooted_and_read_back() {
         in_child_process("string_allocated_rooted_and_read_back", || {
@@ -2663,6 +2732,440 @@ mod scenarios {
         ))
     }
 
+    /// The reference of the storage the slot of the tuple `tuple` names.
+    fn storage_of_tuple(ctx: &mut AzroThread, tuple: &crate::AzroValue) -> ManagedRef {
+        heap::load_slot(reference_of(ctx, &rooted_of(tuple.payload)))
+            .expect("the slot reads")
+            .expect("the storage of the tuple")
+    }
+
+    /// AZ-0159 (the decision (472); D1 of the review VERIFY-78): a tuple met
+    /// inside the walk of the comparison compares by its elements. R33 answers
+    /// 1 for a tuple equal to an element of a list, whether the box is the
+    /// element itself or a twin of equal elements, and for an int in a tuple
+    /// (read as a list); 0 for a tuple of other elements, for a tuple looked
+    /// for in a list of ints and for an int looked for in a list of tuples. R35
+    /// answers 1 for two lists of equal tuples, 0 for lists of other tuples or
+    /// of other counts, and 0 for a list against a tuple whatever the
+    /// elements; two tuples as the OPERANDS of R35 stay refused before the
+    /// walk with the type error of the interpreter.
+    fn the_tuple_compares_by_its_elements_inside_a_list() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, t12) = tuple_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let (status, t13) = tuple_new(&mut ctx, &[int_box(1), int_box(3)]);
+        assert_eq!(status, err::OK);
+        let (status, twin) = tuple_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK);
+        let (status, holder) = list_new(&mut ctx, &[t12]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(ctx.roots().live_slots(), 4, "three tuples and the list");
+        // R33: the tuple itself, a twin of equal elements, a tuple of other
+        // elements.
+        assert_eq!(list_has(&mut ctx, &holder, &t12), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &holder, &twin), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &holder, &t13), (err::OK, 0));
+        // An int in a tuple: the tuple is the collection, read as a list.
+        assert_eq!(list_has(&mut ctx, &t12, &int_box(2)), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &t12, &int_box(9)), (err::OK, 0));
+        // A tuple looked for in a list of ints; an int looked for in a list
+        // of tuples: kinds differ, nothing compares.
+        let (status, ints) = list_new(&mut ctx, &[int_box(1), int_box(2)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_has(&mut ctx, &ints, &t12), (err::OK, 0));
+        assert_eq!(list_has(&mut ctx, &holder, &int_box(1)), (err::OK, 0));
+        // R35: two lists of equal tuples; lists of other tuples or of other
+        // counts.
+        let (status, other) = list_new(&mut ctx, &[twin]);
+        assert_eq!(status, err::OK);
+        let (status, other13) = list_new(&mut ctx, &[t13]);
+        assert_eq!(status, err::OK);
+        let (status, longer) = list_new(&mut ctx, &[twin, t13]);
+        assert_eq!(status, err::OK);
+        assert_eq!(value_eq(&mut ctx, &holder, &other), (err::OK, 1));
+        assert_eq!(value_eq(&mut ctx, &other, &holder), (err::OK, 1));
+        assert_eq!(value_eq(&mut ctx, &holder, &other13), (err::OK, 0));
+        assert_eq!(value_eq(&mut ctx, &holder, &longer), (err::OK, 0));
+        // A list against a tuple: never equal, whatever the elements, and in
+        // the two orders of the walk.
+        let (status, one) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let (status, t1) = tuple_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK);
+        let (status, list_one) = list_new(&mut ctx, &[one]);
+        assert_eq!(status, err::OK);
+        let (status, tuple_one) = list_new(&mut ctx, &[t1]);
+        assert_eq!(status, err::OK);
+        assert_eq!(value_eq(&mut ctx, &list_one, &tuple_one), (err::OK, 0));
+        assert_eq!(value_eq(&mut ctx, &tuple_one, &list_one), (err::OK, 0));
+        assert_eq!(list_has(&mut ctx, &tuple_one, &one), (err::OK, 0));
+        assert_eq!(list_has(&mut ctx, &list_one, &t1), (err::OK, 0));
+        // Nested: a tuple inside a tuple inside a list compares by its
+        // elements, and a string kept by reference compares by its bytes with
+        // a static one.
+        let text = b"a";
+        let managed = built_string(&mut ctx, b"", text);
+        let (status, inner) = tuple_new(&mut ctx, &[int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK);
+        let (status, deep) = tuple_new(&mut ctx, &[int_box(1), inner, managed]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let (status, inner_twin) = tuple_new(&mut ctx, &[int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK);
+        let (status, deep_twin) =
+            tuple_new(&mut ctx, &[int_box(1), inner_twin, static_box_of(text)]);
+        assert_eq!(status, err::OK);
+        let (status, deep_list) = list_new(&mut ctx, &[deep]);
+        assert_eq!(status, err::OK);
+        let (status, deep_twin_list) = list_new(&mut ctx, &[deep_twin]);
+        assert_eq!(status, err::OK);
+        assert_eq!(
+            value_eq(&mut ctx, &deep_list, &deep_twin_list),
+            (err::OK, 1)
+        );
+        assert_eq!(list_has(&mut ctx, &deep_list, &deep_twin), (err::OK, 1));
+        let (status, inner_other) = tuple_new(&mut ctx, &[int_box(2), int_box(4)]);
+        assert_eq!(status, err::OK);
+        let (status, deep_other) =
+            tuple_new(&mut ctx, &[int_box(1), inner_other, static_box_of(text)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(list_has(&mut ctx, &deep_list, &deep_other), (err::OK, 0));
+        // Two tuples as the OPERANDS of R35: refused before the walk, with
+        // the text of the interpreter (the decision (439)), distinct or not.
+        assert_eq!(value_eq(&mut ctx, &t12, &twin), (err::TYPE, 5));
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: tuple and tuple"
+        );
+        ctx.pending_error = 0;
+        assert_eq!(value_eq(&mut ctx, &t12, &t12), (err::TYPE, 5));
+        ctx.pending_error = 0;
+        assert_eq!(is_same(&mut ctx, &t12, &twin), (err::OK, 0));
+        assert_eq!(is_same(&mut ctx, &t12, &t12), (err::OK, 1));
+        for handle in [
+            t12.payload,
+            t13.payload,
+            twin.payload,
+            holder.payload,
+            ints.payload,
+            other.payload,
+            other13.payload,
+            longer.payload,
+            one.payload,
+            t1.payload,
+            list_one.payload,
+            tuple_one.payload,
+            managed.payload,
+            inner.payload,
+            deep.payload,
+            inner_twin.payload,
+            deep_twin.payload,
+            deep_list.payload,
+            deep_twin_list.payload,
+            inner_other.payload,
+            deep_other.payload,
+        ] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// AZ-0159 (the decision (473), C3 of VERIFY-78): the global-table arm. A
+    /// tuple a function stored into a module-level binding, whose frame has
+    /// ended, is rooted by the global slot alone: the table admits its handle
+    /// (a tuple is of a kind that carries one), a forced pause moves it, and
+    /// the services read it back intact through the global handle — R24, R25,
+    /// R33 with a tuple element compared by its elements, R3 — as they read a
+    /// list. The binding then takes a new tuple through [`heap::global_store`],
+    /// which checks the kind of its source alike, and the pause reclaims the
+    /// old one.
+    fn a_tuple_in_a_global_slot_survives_a_moving_collection() {
+        let mut ctx = bound(HEAP_BYTES);
+        let text = b"a";
+        let managed = built_string(&mut ctx, b"", text);
+        let (status, nested) = tuple_new(&mut ctx, &[int_box(5)]);
+        assert_eq!(status, err::OK);
+        let (status, tuple) = tuple_new(
+            &mut ctx,
+            &[int_box(1), managed, nested, static_box_of(text)],
+        );
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(release(&mut ctx, managed.payload), err::OK);
+        assert_eq!(release(&mut ctx, nested.payload), err::OK);
+        // The global table admits the handle of the tuple: the kind of its
+        // object is read from the header, as for a list or a dict.
+        let handle = stored_into_a_binding(&mut ctx, &tuple);
+        let binding = binding_box(&tuple, handle);
+        let before = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let after = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert_ne!(
+            before, after,
+            "the tuple rooted by a global slot alone is evacuated"
+        );
+        assert!(heap::is_live(after));
+        // The reads go through the global handle.
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 4));
+        assert_eq!(list_get(&mut ctx, &binding, 0).1, int_box(1));
+        let (status, read) = list_get(&mut ctx, &binding, 1);
+        assert_eq!(status, err::OK);
+        assert_eq!(string_bytes(&mut ctx, &read), b"a");
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        let (status, read) = list_get(&mut ctx, &binding, 2);
+        assert_eq!(status, err::OK);
+        assert_eq!(read.kind(), crate::kind::TUPLE);
+        assert_eq!(list_len(&mut ctx, &read), (err::OK, 1));
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        assert_eq!(list_get(&mut ctx, &binding, -1).1, static_box_of(text));
+        // A membership on the tuple of the binding: its own elements are
+        // found, the element of its nested tuple is not one of them.
+        assert_eq!(list_has(&mut ctx, &binding, &int_box(1)), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &binding, &int_box(5)), (err::OK, 0));
+        assert_eq!(
+            list_has(&mut ctx, &binding, &static_box_of(text)),
+            (err::OK, 1)
+        );
+        // A twin of the tuple, and the tuple of the binding itself, looked
+        // for in a list that holds it: the walks resolve the global handle
+        // of the box as a list or a string is resolved.
+        let (status, nested_twin) = tuple_new(&mut ctx, &[int_box(5)]);
+        assert_eq!(status, err::OK);
+        let (status, twin) = tuple_new(
+            &mut ctx,
+            &[
+                int_box(1),
+                static_box_of(text),
+                nested_twin,
+                static_box_of(text),
+            ],
+        );
+        assert_eq!(status, err::OK);
+        assert_eq!(release(&mut ctx, nested_twin.payload), err::OK);
+        let (status, holder) = list_new(&mut ctx, &[binding]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(list_has(&mut ctx, &holder, &twin), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &holder, &binding), (err::OK, 1));
+        assert_eq!(value_eq(&mut ctx, &holder, &holder), (err::OK, 1));
+        assert_eq!(release(&mut ctx, twin.payload), err::OK);
+        assert_eq!(release(&mut ctx, holder.payload), err::OK);
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "the binding roots the tuple alone"
+        );
+        assert_eq!(
+            crate::format_tuple_box(&mut ctx, &binding).expect("the tuple formats"),
+            b"(1, 'a', (5,), 'a')".to_vec()
+        );
+        assert!(heap::collect(&mut ctx).expect("a second collection runs"));
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 4));
+        assert_eq!(
+            crate::format_tuple_box(&mut ctx, &binding).expect("the tuple formats"),
+            b"(1, 'a', (5,), 'a')".to_vec()
+        );
+        // The binding is assigned a new tuple: the old one is rooted by the
+        // global slot no longer, and the pause that follows reclaims it.
+        let (status, new) = tuple_new(&mut ctx, &[int_box(7), int_box(8)]);
+        assert_eq!(status, err::OK);
+        // The address is read after the last pause that can move the old
+        // tuple (under the hook, the one before the allocation above).
+        let old = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::is_live(old));
+        heap::global_store(&mut ctx, handle, new.payload).expect("the store");
+        assert_eq!(release(&mut ctx, new.payload), err::OK);
+        assert_eq!(heap::global_live_slots(), 1, "the binding keeps its slot");
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        assert!(
+            !heap::is_live(old),
+            "the old tuple of the binding is reclaimed"
+        );
+        let binding = binding_box(&new, handle);
+        assert_eq!(list_len(&mut ctx, &binding), (err::OK, 2));
+        assert_eq!(list_get(&mut ctx, &binding, 1).1, int_box(8));
+        assert_eq!(ctx.pending_error, err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+    }
+
+    /// AZ-0159 (the decision (473), C3 of VERIFY-78): the `carries_handle`
+    /// arm of `list.map`. A callback that answers a tuple puts a box whose
+    /// handle names a root slot of the thread on the path of the map, as
+    /// R45 built it; the map stores the tuple by its reference and ends that
+    /// handle, as it ends the handle of a list or of a string a callback
+    /// answers: after the call the live slots of the thread are those of
+    /// before, plus the one of the new list. Before the arm, each call left
+    /// one slot behind. The tuples stay alive by the reference of the new
+    /// list, survive a pause, and are reclaimed with it.
+    fn a_map_whose_callback_answers_a_tuple_releases_its_handle() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, list) = list_new(&mut ctx, &[int_box(1), int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let before = ctx.roots().live_slots();
+        let list = rooted_of(list.payload);
+        // The live slots at the entry of each call, and while the call holds
+        // the tuple it built: the handle of the tuple of the call before has
+        // ended with its store, so the slots of a call are those of before,
+        // the new list and the tuple of the current call.
+        let mut at_entry = Vec::new();
+        let mut holding = Vec::new();
+        let built = heap::list_map(&mut ctx, &list, false, |ctx, element, result| {
+            at_entry.push(ctx.roots().live_slots());
+            let text = built_string(ctx, b"", b"x");
+            let (status, tuple) = tuple_new(
+                ctx,
+                &[
+                    int_box(element.payload as i64 * 10),
+                    text,
+                    static_box_of(b"x"),
+                ],
+            );
+            assert_eq!(status, err::OK, "{}", ctx.text);
+            assert_eq!(release(ctx, text.payload), err::OK);
+            holding.push(ctx.roots().live_slots());
+            *result = tuple;
+            Ok(())
+        })
+        .expect("the map builds the list");
+        assert_eq!(
+            holding,
+            [before + 2; 3],
+            "the new list and the tuple of the current call"
+        );
+        assert_eq!(
+            at_entry,
+            [before + 1; 3],
+            "the handle of the tuple of each call ended with its store"
+        );
+        // After the call: the slots of before and the one of the new list.
+        assert_eq!(
+            ctx.roots().live_slots(),
+            before + 1,
+            "the handle of every tuple ended with its store"
+        );
+        assert_eq!(ctx.pending_error, err::OK, "{}", ctx.text);
+        assert_eq!(heap::list_len(&mut ctx, &built), Ok(3));
+        let mut tuples = Vec::new();
+        for index in 0..3 {
+            let element = heap::list_get(&mut ctx, &built, index).expect("the element reads");
+            assert_eq!(element.meta, u64::from(crate::kind::TUPLE));
+            // The read of a tuple element takes a root, as the read of a
+            // list does.
+            tuples.push(heap::box_of_element(&mut ctx, element).expect("the box"));
+            assert_eq!(ctx.roots().live_slots(), before + 2 + index);
+        }
+        for (index, tuple) in tuples.iter().enumerate() {
+            assert_eq!(list_len(&mut ctx, tuple), (err::OK, 3));
+            assert_eq!(
+                list_get(&mut ctx, tuple, 0).1,
+                int_box((index as i64 + 1) * 10)
+            );
+            let (status, read) = list_get(&mut ctx, tuple, 1);
+            assert_eq!(status, err::OK);
+            assert_eq!(string_bytes(&mut ctx, &read), b"x");
+            assert_eq!(release(&mut ctx, read.payload), err::OK);
+            assert_eq!(
+                crate::format_tuple_box(&mut ctx, tuple).expect("the tuple formats"),
+                format!("({}, 'x', 'x')", (index + 1) * 10).into_bytes()
+            );
+            assert_eq!(release(&mut ctx, tuple.payload), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), before + 1);
+        // The tuples are kept by the new list alone: they survive a pause
+        // and read back, then go with the list.
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        let first = heap::list_get(&mut ctx, &built, 0)
+            .expect("the element reads")
+            .reference;
+        assert!(heap::is_live(first));
+        let element = heap::list_get(&mut ctx, &built, 2).expect("the element reads");
+        let tuple = heap::box_of_element(&mut ctx, element).expect("the box");
+        assert_eq!(
+            crate::format_tuple_box(&mut ctx, &tuple).expect("the tuple formats"),
+            b"(30, 'x', 'x')".to_vec()
+        );
+        assert_eq!(release(&mut ctx, tuple.payload), err::OK);
+        let last = heap::list_get(&mut ctx, &built, 2)
+            .expect("the element reads")
+            .reference;
+        assert_eq!(built.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), before);
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        assert!(!heap::is_live(first), "the first tuple went with the list");
+        assert!(!heap::is_live(last), "the last tuple went with the list");
+        assert_eq!(list.remove(&mut ctx), Status::Ok);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
+    /// AZ-0159 (the decision (473), C3 of VERIFY-78): the scan slot of a
+    /// tuple container. A tuple holding a string by reference is rooted by
+    /// its handle alone after a churn of tuples that nothing keeps; the pause
+    /// traces the container from its handle and its storage through the one
+    /// slot of its layout, which the scan reports as it reports the slot of a
+    /// list container: the storage is evacuated and the slot of the container
+    /// is rewritten to name the new copy, and the reads through the tuple
+    /// answer its elements. Without the slot, the container keeps the address
+    /// of the dead copy and the string is reclaimed with it. The churn goes
+    /// with the next pause. The scenario runs under the hook alone: a pause
+    /// may retain a nursery object in place, and the hook, which collects before
+    /// every allocation of the churn, makes the evacuation certain.
+    fn the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container() {
+        let mut ctx = bound(HEAP_BYTES);
+        let text = b"a";
+        let managed = built_string(&mut ctx, b"", text);
+        let (status, tuple) = tuple_new(&mut ctx, &[int_box(1), managed, int_box(3)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(release(&mut ctx, managed.payload), err::OK);
+        assert_eq!(
+            ctx.roots().live_slots(),
+            1,
+            "the handle of the container alone"
+        );
+        let storage_before = storage_of_tuple(&mut ctx, &tuple);
+        // A churn of tuples, each rooted by its handle until the next one:
+        // the pause sees garbage around the live tuple.
+        for index in 0..128 {
+            let (status, churn) = tuple_new(&mut ctx, &[int_box(index), static_box_of(text)]);
+            assert_eq!(status, err::OK, "{}", ctx.text);
+            assert_eq!(release(&mut ctx, churn.payload), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 1, "the churn roots nothing");
+        // The pause: the container is traced from its handle, its storage
+        // through the slot of its layout.
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        let storage_after = storage_of_tuple(&mut ctx, &tuple);
+        assert_ne!(
+            storage_before, storage_after,
+            "the storage of the tuple is evacuated through the slot of its container"
+        );
+        assert!(heap::is_live(storage_after));
+        // The reads go through the slot the pause rewrote.
+        assert_eq!(list_len(&mut ctx, &tuple), (err::OK, 3));
+        assert_eq!(list_get(&mut ctx, &tuple, 0).1, int_box(1));
+        let (status, read) = list_get(&mut ctx, &tuple, 1);
+        assert_eq!(status, err::OK);
+        assert_eq!(string_bytes(&mut ctx, &read), b"a");
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        assert_eq!(list_get(&mut ctx, &tuple, 2).1, int_box(3));
+        assert_eq!(
+            crate::format_tuple_box(&mut ctx, &tuple).expect("the tuple formats"),
+            b"(1, 'a', 3)".to_vec()
+        );
+        // A second pause, a second evacuation.
+        assert!(heap::collect(&mut ctx).expect("a second pause"));
+        let storage_again = storage_of_tuple(&mut ctx, &tuple);
+        assert_ne!(storage_after, storage_again, "evacuated again");
+        assert_eq!(list_len(&mut ctx, &tuple), (err::OK, 3));
+        assert_eq!(list_get(&mut ctx, &tuple, 2).1, int_box(3));
+        // Released, the tuple is reclaimed with its storage and its string.
+        let string_after = reference_at(&mut ctx, &rooted_of(tuple.payload), 1);
+        assert_eq!(release(&mut ctx, tuple.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert!(heap::collect(&mut ctx).expect("the pause"));
+        assert!(!heap::is_live(storage_again), "the storage is reclaimed");
+        assert!(!heap::is_live(string_after), "the string is reclaimed");
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
     // The services of a dict (slice 4d): R28 to R32 and R3 on a dict, each
     // in a process of its own with a heap.
 
@@ -4658,7 +5161,44 @@ mod scenarios {
         super::closures::global_store_scenario();
     }
 
+    /// The services of a class (AZ-0158) build, read, write and call.
+    fn class_services() {
+        super::classes::services_scenario();
+    }
+
+    /// The refusals of the services of a class (AZ-0158).
+    fn class_refusals() {
+        super::classes::refusals_scenario();
+    }
+
+    /// `==` on an instance is refused (AZ-0158, the decision (454)).
+    fn class_equality() {
+        super::classes::equality_scenario();
+    }
+
+    /// R3 prints an instance and a class (AZ-0158, the decision (453)).
+    fn class_print() {
+        super::classes::print_scenario();
+    }
+
+    /// A class with a base (AZ-0158).
+    fn class_inheritance() {
+        super::classes::inheritance_scenario();
+    }
+
+    /// An instance, a field that holds a list and the class object survive a
+    /// pause (AZ-0158).
+    fn class_survival() {
+        super::classes::survival_scenario();
+    }
+
     without_the_hook! {
+        class_services => the_class_services_build_read_write_and_call,
+        class_refusals => the_class_services_refuse_with_their_codes_and_texts,
+        class_equality => the_equality_service_refuses_an_instance_operand_before_any_walk,
+        class_print => the_print_service_prints_an_instance_and_a_class,
+        class_inheritance => a_class_with_a_base_names_it_and_inherits_its_shape,
+        class_survival => an_instance_a_field_and_its_class_survive_a_collection,
         closure_references => the_references_of_a_closure_survive_a_collection,
         closure_stale_probe => probe_the_environment_names_the_live_capture_without_the_hook,
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_without_the_hook,
@@ -4668,6 +5208,12 @@ mod scenarios {
     }
 
     under_the_hook! {
+        class_services => the_class_services_build_read_write_and_call_under_the_hook,
+        class_refusals => the_class_services_refuse_with_their_codes_and_texts_under_the_hook,
+        class_equality => the_equality_service_refuses_an_instance_operand_under_the_hook,
+        class_print => the_print_service_prints_an_instance_and_a_class_under_the_hook,
+        class_inheritance => a_class_with_a_base_names_it_and_inherits_its_shape_under_the_hook,
+        class_survival => an_instance_a_field_and_its_class_survive_a_collection_under_the_hook,
         closure_stale_probe => probe_the_environment_names_the_live_capture_under_the_hook,
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_under_the_hook,
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_under_the_hook,
@@ -4713,6 +5259,10 @@ mod scenarios {
         the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_under_the_hook,
         a_self_containing_list_is_equal_to_itself_alone => a_self_containing_list_is_equal_to_itself_alone_under_the_hook,
         the_tuple_services_build_read_and_print => the_tuple_services_build_read_and_print_under_the_hook,
+        the_tuple_compares_by_its_elements_inside_a_list => the_tuple_compares_by_its_elements_inside_a_list_under_the_hook,
+        a_tuple_in_a_global_slot_survives_a_moving_collection => a_tuple_in_a_global_slot_survives_a_moving_collection_under_the_hook,
+        a_map_whose_callback_answers_a_tuple_releases_its_handle => a_map_whose_callback_answers_a_tuple_releases_its_handle_under_the_hook,
+        the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container => the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container_under_the_hook,
     }
     without_the_hook! {
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_without_the_hook,
@@ -4759,6 +5309,9 @@ mod scenarios {
         the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_without_the_hook,
         a_self_containing_list_is_equal_to_itself_alone => a_self_containing_list_is_equal_to_itself_alone_without_the_hook,
         the_tuple_services_build_read_and_print => the_tuple_services_build_read_and_print_without_the_hook,
+        the_tuple_compares_by_its_elements_inside_a_list => the_tuple_compares_by_its_elements_inside_a_list_without_the_hook,
+        a_tuple_in_a_global_slot_survives_a_moving_collection => a_tuple_in_a_global_slot_survives_a_moving_collection_without_the_hook,
+        a_map_whose_callback_answers_a_tuple_releases_its_handle => a_map_whose_callback_answers_a_tuple_releases_its_handle_without_the_hook,
     }
 }
 
@@ -5997,4 +6550,945 @@ mod closures {
     // The scenario forces a collection, which needs every mutator of the
     // process parked: it runs in a child process of its own, through the
     // `scenarios` module, with and without the hook of the heap.
+}
+
+/// The class of AZ-0158 (the decisions (448) to (457)): R46 creates a class
+/// object over a static class descriptor, R47 an instance whose constructor
+/// runs through the body of R13 with the instance first, R48 reads a field or
+/// the function value of a method, R49 stores a field through the barrier and
+/// R50 calls a method. The scenarios bind the texts of the code 19 and of the
+/// other refusals, the print of an instance and of a class, the refusal of
+/// `==` on an instance, and the survival of an instance, of a field that
+/// holds a list and of the class object its instances name across a pause.
+#[cfg(all(unix, feature = "managed-heap"))]
+mod classes {
+    use std::ffi::{CString, c_void};
+    use std::sync::OnceLock;
+
+    use crate::err;
+    use crate::heap;
+    use crate::{
+        AzroClassDesc, AzroClassField, AzroClassMethod, AzroEntry, AzroFnDesc, AzroKwarg,
+        AzroParam, AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH, azro_class_new, azro_dy_call,
+        azro_instance_call, azro_instance_get, azro_instance_new, azro_instance_set,
+        azro_io_print_value, azro_is_same, azro_list_len, azro_list_new, azro_rt_release_handle,
+        azro_value_eq, kind,
+    };
+
+    const HEAP_BYTES: usize = 8 * 1024 * 1024;
+
+    fn heap_started() -> bool {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        *STARTED.get_or_init(|| heap::initialize(HEAP_BYTES).is_ok())
+    }
+
+    fn thread() -> Box<AzroThread> {
+        assert!(heap_started(), "the heap starts");
+        let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+        heap::bind(&mut ctx).expect("the thread binds");
+        ctx
+    }
+
+    fn int_box(value: i64) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::INT),
+            payload: value as u64,
+        }
+    }
+
+    fn none_box() -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::NONE),
+            payload: 0,
+        }
+    }
+
+    fn static_box(text: &'static [u8]) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::STR_STATIC) | ((text.len() as u64) << 8),
+            payload: text.as_ptr() as u64,
+        }
+    }
+
+    /// R49 through the service, as the body of a method stores a field.
+    fn set(
+        ctx: &mut AzroThread,
+        instance: &AzroValue,
+        name: &'static [u8],
+        value: &AzroValue,
+    ) -> i32 {
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are
+        // live; the name is static.
+        unsafe { azro_instance_set(ctx, instance, name.as_ptr(), name.len() as u64, value) }
+    }
+
+    /// R48 through the service, as the body of a method reads a field.
+    fn get(ctx: &mut AzroThread, instance: &AzroValue, name: &'static [u8]) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live;
+        // the name is static.
+        let status =
+            unsafe { azro_instance_get(ctx, instance, name.as_ptr(), name.len() as u64, &mut out) };
+        (status, out)
+    }
+
+    /// The entry of `__init__(self, x, y)`: stores the two arguments into the
+    /// fields `x` and `y` of `self` through R49, and returns the null value.
+    unsafe extern "C" fn init_point(
+        ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(
+            argc, 3,
+            "R47 hands the instance and two arguments to __init__"
+        );
+        // SAFETY: R47 hands three positional arguments to the entry.
+        let (instance, x, y) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
+        assert_eq!(
+            instance.kind(),
+            kind::INSTANCE,
+            "the first argument is the instance"
+        );
+        // SAFETY: `ctx` is a live thread state handed by R13; the boxes and
+        // the names are live.
+        unsafe {
+            assert_eq!(set(&mut *ctx, &instance, b"x", &x), 0);
+            assert_eq!(set(&mut *ctx, &instance, b"y", &y), 0);
+        }
+        none_box()
+    }
+
+    /// The entry of `sum(self)`: reads the two fields through R48 and
+    /// returns their sum.
+    unsafe extern "C" fn sum(
+        ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(argc, 1, "R50 hands the instance alone to sum");
+        // SAFETY: R50 hands one positional argument to the entry.
+        let instance = unsafe { *argv };
+        // SAFETY: `ctx` is a live thread state handed by R13.
+        unsafe {
+            let (status, x) = get(&mut *ctx, &instance, b"x");
+            assert_eq!(status, 0);
+            let (status, y) = get(&mut *ctx, &instance, b"y");
+            assert_eq!(status, 0);
+            int_box(x.payload as i64 + y.payload as i64)
+        }
+    }
+
+    /// The entry of a method that returns the instance it received: `self`.
+    unsafe extern "C" fn identity(
+        _ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(argc, 1);
+        // SAFETY: R13 hands one positional argument to the entry.
+        unsafe { *argv }
+    }
+
+    fn function(
+        name: &'static [u8],
+        params: &[&'static [u8]],
+        entry: AzroEntry,
+    ) -> &'static AzroFnDesc {
+        let params: Vec<AzroParam> = params
+            .iter()
+            .map(|name| AzroParam {
+                name: name.as_ptr(),
+                name_len: name.len() as u64,
+                has_default: 0,
+                reserved: [0; 7],
+            })
+            .collect();
+        let leaked: &'static [AzroParam] = Box::leak(params.into_boxed_slice());
+        Box::leak(Box::new(AzroFnDesc {
+            name: name.as_ptr(),
+            name_len: name.len() as u64,
+            param_count: leaked.len() as u64,
+            params: leaked.as_ptr(),
+            entry: Some(entry),
+            env: std::ptr::null_mut::<c_void>(),
+        }))
+    }
+
+    /// The static descriptor of `Point`: the fields `x` and `y` in shape
+    /// order, and the methods `__init__` and `sum`.
+    fn point() -> &'static AzroClassDesc {
+        Box::leak(Box::new({
+            let fields: &'static [AzroClassField] = Box::leak(
+                [b"x".as_slice(), b"y"]
+                    .into_iter()
+                    .map(|name| AzroClassField {
+                        name: name.as_ptr(),
+                        name_len: name.len() as u64,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let methods: &'static [AzroClassMethod] = Box::leak(
+                [
+                    (
+                        "__init__",
+                        function(
+                            b"<class Point>.__init__",
+                            &[b"self", b"x", b"y"],
+                            init_point,
+                        ),
+                    ),
+                    ("sum", function(b"<class Point>.sum", &[b"self"], sum)),
+                    (
+                        "self",
+                        function(b"<class Point>.self", &[b"self"], identity),
+                    ),
+                ]
+                .into_iter()
+                .map(|(name, descriptor)| AzroClassMethod {
+                    name: name.as_ptr(),
+                    name_len: name.len() as u64,
+                    descriptor,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            );
+            AzroClassDesc {
+                name: b"Point".as_ptr(),
+                name_len: 5,
+                field_count: fields.len() as u64,
+                fields: fields.as_ptr(),
+                method_count: methods.len() as u64,
+                methods: methods.as_ptr(),
+            }
+        }))
+    }
+
+    /// The static descriptor of `Empty`: no field, no method.
+    fn empty() -> &'static AzroClassDesc {
+        Box::leak(Box::new(AzroClassDesc {
+            name: b"Empty".as_ptr(),
+            name_len: 5,
+            field_count: 0,
+            fields: std::ptr::null(),
+            method_count: 0,
+            methods: std::ptr::null(),
+        }))
+    }
+
+    /// The static descriptor of `Animal`, the base of `Dog` (AZ-0158): one
+    /// field `name`, the constructor that stores it, and `speak`.
+    fn animal() -> &'static AzroClassDesc {
+        Box::leak(Box::new({
+            let fields: &'static [AzroClassField] = Box::leak(Box::new([AzroClassField {
+                name: b"name".as_ptr(),
+                name_len: 4,
+            }]));
+            let methods: &'static [AzroClassMethod] = Box::leak(Box::new([AzroClassMethod {
+                name: b"__init__".as_ptr(),
+                name_len: 8,
+                descriptor: function(b"<class Animal>.__init__", &[b"self", b"name"], init_animal),
+            }]));
+            AzroClassDesc {
+                name: b"Animal".as_ptr(),
+                name_len: 6,
+                field_count: 1,
+                fields: fields.as_ptr(),
+                method_count: 1,
+                methods: methods.as_ptr(),
+            }
+        }))
+    }
+
+    /// The entry of `Animal.__init__(self, name)`.
+    unsafe extern "C" fn init_animal(
+        ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(argc, 2);
+        // SAFETY: R47 hands two positional arguments to the entry.
+        let (instance, name) = unsafe { (*argv, *argv.add(1)) };
+        // SAFETY: `ctx` is a live thread state handed by R13.
+        unsafe {
+            assert_eq!(set(&mut *ctx, &instance, b"name", &name), 0);
+        }
+        none_box()
+    }
+
+    /// The static descriptor of `Dog`, whose base is `Animal`: the shape of
+    /// its base, and the table of its base with its own method `speak` added.
+    fn dog() -> &'static AzroClassDesc {
+        Box::leak(Box::new({
+            let methods: &'static [AzroClassMethod] = Box::leak(Box::new([
+                AzroClassMethod {
+                    name: b"__init__".as_ptr(),
+                    name_len: 8,
+                    descriptor: function(
+                        b"<class Animal>.__init__",
+                        &[b"self", b"name"],
+                        init_animal,
+                    ),
+                },
+                AzroClassMethod {
+                    name: b"speak".as_ptr(),
+                    name_len: 5,
+                    descriptor: function(b"<class Dog>.speak", &[b"self"], speak),
+                },
+            ]));
+            AzroClassDesc {
+                name: b"Dog".as_ptr(),
+                name_len: 3,
+                field_count: animal().field_count,
+                fields: animal().fields,
+                method_count: methods.len() as u64,
+                methods: methods.as_ptr(),
+            }
+        }))
+    }
+
+    /// The entry of `Dog.speak(self)`: the field `name` of the base shape.
+    unsafe extern "C" fn speak(
+        ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(argc, 1);
+        // SAFETY: R50 hands one positional argument to the entry.
+        let instance = unsafe { *argv };
+        // SAFETY: `ctx` is a live thread state handed by R13.
+        unsafe {
+            let (status, name) = get(&mut *ctx, &instance, b"name");
+            assert_eq!(status, 0);
+            let _ = name;
+        }
+        static_box(b"woof")
+    }
+
+    /// R46 through the service, with an optional base.
+    fn class(
+        ctx: &mut AzroThread,
+        descriptor: &'static AzroClassDesc,
+        base: Option<&AzroValue>,
+    ) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the descriptor is
+        // static; the base, if any, is live.
+        let status = unsafe {
+            azro_class_new(
+                ctx,
+                descriptor,
+                base.map_or(std::ptr::null(), |base| base as *const AzroValue),
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+
+    /// R47 through the service.
+    fn instance(
+        ctx: &mut AzroThread,
+        class: &AzroValue,
+        arguments: &[AzroValue],
+    ) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe {
+            azro_instance_new(
+                ctx,
+                class,
+                arguments.len() as u64,
+                arguments.as_ptr(),
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+
+    /// R50 through the service, without arguments.
+    fn call(ctx: &mut AzroThread, instance: &AzroValue, name: &'static [u8]) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live;
+        // the name is static.
+        let status = unsafe {
+            azro_instance_call(
+                ctx,
+                instance,
+                name.as_ptr(),
+                name.len() as u64,
+                0,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+
+    fn list(ctx: &mut AzroThread, values: &[AzroValue]) -> AzroValue {
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; `values` is live.
+        let status = unsafe { azro_list_new(ctx, values.len() as u64, values.as_ptr(), &mut out) };
+        assert_eq!(status, 0);
+        out
+    }
+
+    /// What `read` prints on the standard output, captured through a
+    /// temporary file on descriptor 1.
+    fn printed(read: impl FnOnce()) -> String {
+        let path =
+            std::env::temp_dir().join(format!("azro-class-print-{}.txt", std::process::id()));
+        let path = CString::new(path.as_os_str().to_string_lossy().as_bytes()).expect("a path");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        // SAFETY: the descriptor is duplicated and restored around the read;
+        // the file is created for the call alone.
+        unsafe {
+            let saved = libc::dup(1);
+            assert!(saved >= 0);
+            let file = libc::open(
+                path.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o600,
+            );
+            assert!(file >= 0);
+            libc::dup2(file, 1);
+            read();
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            libc::dup2(saved, 1);
+            libc::close(saved);
+            libc::close(file);
+        }
+        std::fs::read_to_string(path.to_str().expect("a path")).expect("the captured text")
+    }
+
+    /// The services build a class and an instance, read and write a field,
+    /// call a method, and refuse as their contracts say: a class is not
+    /// callable (R13), a value that is no class is not callable (R47), the
+    /// arity of the constructor is that of R13, and a class without a
+    /// constructor takes no argument.
+    pub(super) fn services_scenario() {
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(point.kind(), kind::CLASS);
+        assert_eq!(
+            point.meta,
+            u64::from(kind::CLASS),
+            "nothing above the kind byte"
+        );
+        // R13 on a class box: not callable (the decision (452)).
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe {
+            azro_dy_call(
+                &mut *ctx,
+                &point,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        assert_eq!(status, err::NOT_CALLABLE);
+        assert_eq!(ctx.text, "`class` is not callable");
+        ctx.pending_error = 0;
+        // R47 on a box that is no class.
+        let (status, _) = instance(&mut ctx, &int_box(1), &[]);
+        assert_eq!(status, err::NOT_CALLABLE);
+        assert_eq!(ctx.text, "`int` is not callable");
+        let (status, _) = instance(&mut ctx, &none_box(), &[]);
+        assert_eq!(status, err::NOT_CALLABLE);
+        assert_eq!(ctx.text, "`none` is not callable");
+        ctx.pending_error = 0;
+        // The constructor runs with the instance first.
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(p.kind(), kind::INSTANCE);
+        assert_eq!(p.meta, u64::from(kind::INSTANCE));
+        assert_eq!(ctx.call_depth, 0, "the bracket of R13 is closed");
+        assert_eq!(get(&mut ctx, &p, b"x"), (0, int_box(1)));
+        assert_eq!(get(&mut ctx, &p, b"y"), (0, int_box(2)));
+        let (status, sum) = call(&mut ctx, &p, b"sum");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(sum, int_box(3));
+        assert_eq!(set(&mut ctx, &p, b"x", &int_box(10)), 0);
+        let (status, sum) = call(&mut ctx, &p, b"sum");
+        assert_eq!((status, sum), (0, int_box(12)));
+        // The arity of the constructor: three parameters, the instance
+        // counted, as R13 checks it.
+        let (status, _) = instance(&mut ctx, &point, &[int_box(1)]);
+        assert_eq!(status, err::WRONG_ARG_COUNT);
+        assert_eq!(ctx.text, "wrong number of arguments: expected 3, got 2");
+        let (status, _) = instance(&mut ctx, &point, &[int_box(1), int_box(2), int_box(3)]);
+        assert_eq!(status, err::WRONG_ARG_COUNT);
+        assert_eq!(ctx.text, "wrong number of arguments: expected 3, got 4");
+        // The arity of a method call: one parameter, the instance counted.
+        let one = int_box(1);
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status =
+            unsafe { azro_instance_call(&mut *ctx, &p, b"sum".as_ptr(), 3, 1, &one, &mut out) };
+        assert_eq!(status, err::WRONG_ARG_COUNT);
+        assert_eq!(ctx.text, "wrong number of arguments: expected 1, got 2");
+        ctx.pending_error = 0;
+        // A method that returns the instance it received answers the box of
+        // the caller: the callee borrows the handle and never releases it.
+        let (status, same) = call(&mut ctx, &p, b"self");
+        assert_eq!((status, same), (0, p));
+        // A class without a constructor takes no argument.
+        let (status, empty) = class(&mut ctx, empty(), None);
+        assert_eq!(status, 0);
+        let (status, e) = instance(&mut ctx, &empty, &[]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(e.kind(), kind::INSTANCE);
+        let (status, _) = instance(&mut ctx, &empty, &[int_box(1)]);
+        assert_eq!(status, err::WRONG_ARG_COUNT);
+        assert_eq!(ctx.text, "wrong number of arguments: expected 0, got 1");
+        ctx.pending_error = 0;
+        // A failed creation roots nothing (A4), and a method that answers
+        // the instance it received roots nothing: the live slots are those
+        // of the two classes and of the two instances.
+        assert_eq!(same.payload, p.payload);
+        assert_eq!(ctx.roots().live_slots(), 4);
+        for handle in [point.payload, p.payload, empty.payload, e.payload] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
+    /// The refusals of the class services: the code 19 and its texts on an
+    /// instance, on a field not yet assigned, on another kind, and on a
+    /// method call; the error 8 of a store into another kind; the error 7 of
+    /// the all-zero box and of a dead handle.
+    pub(super) fn refusals_scenario() {
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0);
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0);
+        // A name that is no field and no method.
+        let (status, _) = get(&mut ctx, &p, b"z");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `z` not found on `Point`");
+        // A store of a name outside the shape.
+        assert_eq!(set(&mut ctx, &p, b"z", &int_box(1)), err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `z` not found on `Point`");
+        // A method call of a name that is no method.
+        let (status, _) = call(&mut ctx, &p, b"z");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `z` not found on `Point`");
+        // The method `sum` read as a value: a function box naming its
+        // descriptor.
+        let (status, method) = get(&mut ctx, &p, b"sum");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(method.kind(), kind::FUNCTION);
+        assert_eq!(
+            method.meta,
+            u64::from(kind::FUNCTION),
+            "a plain function, not a closure"
+        );
+        assert_ne!(method.payload, 0);
+        // A field not yet assigned is a missing attribute.
+        let (status, empty) = class(&mut ctx, empty(), None);
+        assert_eq!(status, 0);
+        let (status, e) = instance(&mut ctx, &empty, &[]);
+        assert_eq!(status, 0);
+        let (status, _) = get(&mut ctx, &e, b"x");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `x` not found on `Empty`");
+        let (status, _) = call(&mut ctx, &e, b"sum");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `sum` not found on `Empty`");
+        // On a box of another kind the text names the kind.
+        let five = int_box(5);
+        let (status, _) = get(&mut ctx, &five, b"x");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `x` not found on `int`");
+        let (status, _) = call(&mut ctx, &five, b"sum");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `sum` not found on `int`");
+        let text = static_box(b"hello");
+        let (status, _) = get(&mut ctx, &text, b"upper");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `upper` not found on `str`");
+        // A store into a box of another kind: the text of the interpreter.
+        assert_eq!(set(&mut ctx, &five, b"x", &int_box(1)), err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: int does not support attribute assignment"
+        );
+        assert_eq!(set(&mut ctx, &text, b"x", &int_box(1)), err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: str does not support attribute assignment"
+        );
+        // A class box holds no instance attribute either.
+        let (status, _) = get(&mut ctx, &point, b"x");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `x` not found on `class`");
+        // The all-zero box and a dead handle are internal errors.
+        let zero = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        let (status, _) = get(&mut ctx, &zero, b"x");
+        assert_eq!(status, err::INTERNAL);
+        assert_eq!(set(&mut ctx, &zero, b"x", &int_box(1)), err::INTERNAL);
+        let (status, _) = call(&mut ctx, &zero, b"sum");
+        assert_eq!(status, err::INTERNAL);
+        let (status, _) = instance(&mut ctx, &zero, &[]);
+        assert_eq!(status, err::INTERNAL);
+        ctx.pending_error = 0;
+        // SAFETY: `ctx` is live and owned by the scenario.
+        assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, p.payload) }, 0);
+        let (status, _) = get(&mut ctx, &p, b"x");
+        assert_eq!(status, err::INTERNAL);
+        let (status, _) = call(&mut ctx, &p, b"sum");
+        assert_eq!(status, err::INTERNAL);
+        ctx.pending_error = 0;
+        // The errors stay recorded until the next service answers.
+        assert_eq!(set(&mut ctx, &e, b"z", &int_box(1)), err::ATTRIBUTE);
+        assert_eq!(ctx.pending_error, err::ATTRIBUTE);
+        ctx.pending_error = 0;
+        for handle in [point.payload, empty.payload, e.payload] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// `==` on an instance is refused before any walk with the interpreter's
+    /// text, naming the kinds (the decision (454)); `is` compares two handles
+    /// to one instance as R34 compares two handles to one object.
+    pub(super) fn equality_scenario() {
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0);
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0);
+        let (status, q) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0);
+        let mut equal = 9u8;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &p, &q, &mut equal) };
+        assert_eq!(
+            (status, equal),
+            (err::TYPE, 9),
+            "nothing is written on a refusal"
+        );
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: instance and instance"
+        );
+        let five = int_box(5);
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &p, &five, &mut equal) };
+        assert_eq!(status, err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: instance and int"
+        );
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &five, &q, &mut equal) };
+        assert_eq!(status, err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: int and instance"
+        );
+        ctx.pending_error = 0;
+        // Two classes compare by their kinds' fallback, as two lists of
+        // different objects do: the decision names the instance alone.
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &point, &point, &mut equal) };
+        assert_eq!((status, equal), (0, 1), "a class is equal to itself");
+        // The identity: the same instance through two boxes.
+        let mut same = 9u8;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_is_same(&mut *ctx, &p, &p, &mut same) };
+        assert_eq!((status, same), (0, 1));
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_is_same(&mut *ctx, &p, &q, &mut same) };
+        assert_eq!((status, same), (0, 0));
+        // A list of instances compares by the identity of its elements, and
+        // two distinct instances inside are refused, never silently unequal.
+        let one = list(&mut ctx, &[p]);
+        let other = list(&mut ctx, &[q]);
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &one, &other, &mut equal) };
+        assert_eq!(status, err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: instance and instance"
+        );
+        // The retired interpreter refused the same instance under `==` too
+        // (`apply_binop` has no instance arm), so two lists holding one
+        // instance are refused, never silently equal or unequal.
+        let again = list(&mut ctx, &[p]);
+        equal = 9;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &one, &again, &mut equal) };
+        assert_eq!(
+            (status, equal),
+            (err::TYPE, 9),
+            "the same instance in two lists"
+        );
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: instance and instance"
+        );
+        ctx.pending_error = 0;
+        for handle in [
+            point.payload,
+            p.payload,
+            q.payload,
+            one.payload,
+            other.payload,
+            again.payload,
+        ] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// R3 prints an instance as `<K instance>` and a class as `<class K>`
+    /// (the decision (453)), and an instance inside a list the same way.
+    pub(super) fn print_scenario() {
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0);
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0);
+        let holder = list(&mut ctx, &[p]);
+        let text = printed(|| {
+            // SAFETY: `ctx` is live and owned by the scenario; the boxes are
+            // live.
+            unsafe {
+                assert_eq!(azro_io_print_value(&mut *ctx, &p), 0, "{}", ctx.text);
+                assert_eq!(azro_io_print_value(&mut *ctx, &point), 0, "{}", ctx.text);
+                assert_eq!(azro_io_print_value(&mut *ctx, &holder), 0, "{}", ctx.text);
+            }
+        });
+        assert_eq!(
+            text,
+            "<Point instance>\n<class Point>\n[<Point instance>]\n"
+        );
+        for handle in [point.payload, p.payload, holder.payload] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// A class with a base (AZ-0158): the base slot of the subclass names
+    /// the base class object, the shape of the subclass is that of its base,
+    /// the constructor of the base runs for an instance of the subclass, the
+    /// method of the subclass reads the field the base constructor stored,
+    /// and the print names the subclass.
+    pub(super) fn inheritance_scenario() {
+        let mut ctx = thread();
+        let (status, animal) = class(&mut ctx, animal(), None);
+        assert_eq!(status, 0);
+        let (status, dog) = class(&mut ctx, dog(), Some(&animal));
+        assert_eq!(status, 0, "{}", ctx.text);
+        let base = heap::class_of_handle(&mut ctx, animal.payload).expect("the base class");
+        let base_reference = base.load(&mut ctx).expect("the base is live");
+        let derived = heap::class_of_handle(&mut ctx, dog.payload).expect("the derived class");
+        assert_eq!(
+            heap::class_base(&mut ctx, &derived).expect("the base slot"),
+            Some(base_reference),
+            "the base slot names the base class object"
+        );
+        assert_eq!(
+            heap::class_base(&mut ctx, &base).expect("the base slot"),
+            None,
+            "a class without a base holds zero in its slot"
+        );
+        assert_ne!(
+            heap::class_descriptor(&mut ctx, &base).expect("the descriptor"),
+            heap::class_descriptor(&mut ctx, &derived).expect("the descriptor")
+        );
+        // The inherited constructor stores the field of the base shape.
+        let (status, rex) = instance(&mut ctx, &dog, &[static_box(b"Rex")]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        let (status, name) = get(&mut ctx, &rex, b"name");
+        assert_eq!((status, name), (0, static_box(b"Rex")));
+        let (status, spoken) = call(&mut ctx, &rex, b"speak");
+        assert_eq!((status, spoken), (0, static_box(b"woof")));
+        // A store into the base shape through an instance of the subclass.
+        assert_eq!(set(&mut ctx, &rex, b"name", &static_box(b"King")), 0);
+        assert_eq!(get(&mut ctx, &rex, b"name"), (0, static_box(b"King")));
+        // The method read as a value is the function of the base.
+        let (status, init) = get(&mut ctx, &rex, b"__init__");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(init.kind(), kind::FUNCTION);
+        let text = printed(|| {
+            // SAFETY: `ctx` is live and owned by the scenario; the boxes are
+            // live.
+            unsafe {
+                assert_eq!(azro_io_print_value(&mut *ctx, &rex), 0, "{}", ctx.text);
+                assert_eq!(azro_io_print_value(&mut *ctx, &dog), 0, "{}", ctx.text);
+            }
+        });
+        assert_eq!(text, "<Dog instance>\n<class Dog>\n");
+        for handle in [animal.payload, dog.payload, rex.payload] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// An instance held by a module-level binding alone survives a moving
+    /// pause with its fields; a field that holds a list keeps the list alive
+    /// after the handle of the frame that built it is released; the class
+    /// object lives through its instances after the handle of the frame that
+    /// created it is released, so a method call and the print still read its
+    /// descriptor; a store into a field goes through the barrier: the
+    /// reference the field holds is the live address of the list after the
+    /// pause, and a value a field no longer names is reclaimed.
+    pub(super) fn survival_scenario() {
+        use crate::explicit::rooted::{RootHandle, Rooted};
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0);
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        let (status, sum) = call(&mut ctx, &p, b"sum");
+        assert_eq!((status, sum), (0, int_box(3)));
+        // The frame stores a list into the field `y`, then lets its handles
+        // go: the class is named by the instance, the list by the field.
+        let items = list(&mut ctx, &[int_box(7), int_box(8)]);
+        assert_eq!(set(&mut ctx, &p, b"y", &items), 0);
+        // SAFETY: `ctx` is live and owned by the scenario.
+        unsafe {
+            assert_eq!(azro_rt_release_handle(&mut *ctx, point.payload), 0);
+            assert_eq!(azro_rt_release_handle(&mut *ctx, items.payload), 0);
+        }
+        assert_eq!(
+            ctx.roots().live_slots(),
+            1,
+            "the frame holds the instance alone"
+        );
+        // The module body stores the instance into a binding, then the frame
+        // ends: the global slot roots the instance alone.
+        let handle = heap::global_register(&mut ctx, p.payload).expect("the global slot");
+        // SAFETY: `ctx` is live and owned by the scenario.
+        unsafe {
+            assert_eq!(azro_rt_release_handle(&mut *ctx, p.payload), 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0, "no frame holds the instance");
+        let binding = AzroValue {
+            meta: p.meta,
+            payload: handle,
+        };
+        let before = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let after = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert_ne!(
+            before, after,
+            "the instance rooted by the global slot alone is evacuated"
+        );
+        assert!(heap::is_live(after));
+        // The fields survived, the list through the reference word of the
+        // field alone.
+        assert_eq!(get(&mut ctx, &binding, b"x"), (0, int_box(1)));
+        let (status, items_again) = get(&mut ctx, &binding, b"y");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_ne!(
+            items_again.payload, items.payload,
+            "a new handle for the read"
+        );
+        assert_eq!(items_again.kind(), kind::LIST);
+        let mut len = 0;
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live.
+        assert_eq!(
+            unsafe { azro_list_len(&mut *ctx, &items_again, &mut len) },
+            0
+        );
+        assert_eq!(len, 2, "the list the field names is intact");
+        // The store went through the barrier: the reference the field holds
+        // is the live address of the list, the one the pause left in the
+        // slot of the new handle.
+        let instance = heap::instance_of_handle(&mut ctx, binding.payload).expect("the instance");
+        let field = heap::instance_get(&mut ctx, &instance, 1).expect("the field y");
+        assert_eq!(field.meta as u8, kind::LIST);
+        assert!(heap::is_live(field.reference));
+        let rooted =
+            Rooted::<heap::ManagedList>::from_handle(RootHandle::from_bits(items_again.payload));
+        assert_eq!(
+            field.reference,
+            heap::list_reference(&mut ctx, &rooted).expect("the list"),
+            "the field names the live list"
+        );
+        // The class object lives through the instance: the call and the
+        // print read its descriptor after the handle of the frame ended.
+        let (status, method) = get(&mut ctx, &binding, b"sum");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(method.kind(), kind::FUNCTION);
+        let text = printed(|| {
+            // SAFETY: `ctx` is live and owned by the scenario; the box is live.
+            unsafe {
+                assert_eq!(azro_io_print_value(&mut *ctx, &binding), 0, "{}", ctx.text);
+            }
+        });
+        assert_eq!(text, "<Point instance>\n");
+        // A store through the global handle, then a pause, then a read: the
+        // method sees the change.
+        let list_address = heap::list_reference(&mut ctx, &rooted).expect("the list");
+        assert_eq!(set(&mut ctx, &binding, b"y", &int_box(5)), 0);
+        // SAFETY: `ctx` is live and owned by the scenario.
+        unsafe {
+            assert_eq!(azro_rt_release_handle(&mut *ctx, items_again.payload), 0);
+        }
+        heap::collect(&mut ctx).expect("a second collection runs");
+        assert_eq!(get(&mut ctx, &binding, b"y"), (0, int_box(5)));
+        let (status, sum) = call(&mut ctx, &binding, b"sum");
+        assert_eq!((status, sum), (0, int_box(6)));
+        assert!(
+            !heap::is_live(list_address),
+            "the list the field no longer names is reclaimed"
+        );
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "the reads left no handle behind"
+        );
+        assert_eq!(ctx.pending_error, err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+    }
 }

@@ -39,7 +39,11 @@
 //!    `raise`) is an exit.
 //! 5. The result of a `list.new` or of a `list.get` is a list or the element
 //!    of one read through its handle (AZ-0099, slice 4b): it may carry a
-//!    handle, and is never a string box.
+//!    handle, and is never a string box. So may the result of a `dict.new`
+//!    and of a `dict.get` (slice 4d), of `fn.closure` and of `closure.get`
+//!    (AZ-0066, slice 2), and of `class.new`, `instance.new`, `instance.get`
+//!    and `instance.call` (AZ-0158): a class object, an instance, a field
+//!    that carries a reference and the result of a method.
 //!
 //! Rule 3 is applied optimistically, since a loop header receives its own
 //! parameter back through its back edge: every parameter of a block at least
@@ -219,7 +223,9 @@ fn edges(term: &Terminator) -> Vec<(&Label, &[ValueId])> {
         | Terminator::RetErr
         | Terminator::Raise { .. }
         | Terminator::RaiseType { .. }
-        | Terminator::RaiseUndefined { .. } => Vec::new(),
+        | Terminator::RaiseUndefined { .. }
+        | Terminator::RaiseErr { .. }
+        | Terminator::RaiseValue { .. } => Vec::new(),
     }
 }
 
@@ -335,7 +341,14 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                         | Op::DictNew { .. }
                         | Op::DictGet { .. }
                         | Op::FnClosure { .. }
-                        | Op::ClosureGet { .. } => {
+                        | Op::ClosureGet { .. }
+                        // The class forms (AZ-0158): a class object, an
+                        // instance, a read field and the result of a method
+                        // call may carry a handle (V16 g).
+                        | Op::ClassNew { .. }
+                        | Op::InstanceNew { .. }
+                        | Op::InstanceGet { .. }
+                        | Op::InstanceCall { .. } => {
                             changed |= plan.managed.insert(id);
                         }
                         _ => {}
@@ -1038,6 +1051,7 @@ mod tests {
     /// A module of its functions, in order.
     fn module_of(functions: Vec<Function>) -> Module {
         Module {
+            classes: Vec::new(),
             name: "m".to_owned(),
             slots: Vec::new(),
             functions,
@@ -1052,6 +1066,7 @@ mod tests {
             op: Op::Call {
                 callee: crate::FnName::new(callee.to_owned()),
                 args: args.iter().map(|arg| value(arg)).collect(),
+                catch: None,
             },
             loc: SourceLoc::new(1, 1),
         }

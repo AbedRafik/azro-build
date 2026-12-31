@@ -524,6 +524,7 @@ fn has_result(op: &Op) -> bool {
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
             | Op::DictSet { .. }
+            | Op::InstanceSet { .. }
     )
 }
 
@@ -531,6 +532,7 @@ fn has_result(op: &Op) -> bool {
 fn operands(op: &Op) -> Vec<&ValueId> {
     use Op::*;
     match op {
+        ErrTake | ErrCode => Vec::new(),
         ConstInt(_)
         | ConstFloat(_)
         | ConstBool(_)
@@ -584,6 +586,13 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         // as Unsupported by `recognize.rs` before anything is emitted.
         FnClosure { captured, .. } => captured.iter().collect(),
         ClosureGet { env, .. } => vec![env],
+        // The class forms (AZ-0158): their true operands, refused as
+        // Unsupported by `recognize.rs` before anything is emitted.
+        ClassNew { base, .. } => base.iter().collect(),
+        InstanceNew { class, args } => std::iter::once(class).chain(args.iter()).collect(),
+        InstanceGet { instance, .. } => vec![instance],
+        InstanceSet { instance, value, .. } => vec![instance, value],
+        InstanceCall { instance, args, .. } => std::iter::once(instance).chain(args.iter()).collect(),
     }
 }
 
@@ -955,6 +964,11 @@ mod tests {
             Op::DictSet {
                 dict: v("d"),
                 key: v("k"),
+                value: v("x"),
+            },
+            Op::InstanceSet {
+                instance: v("p"),
+                name: "x".to_owned(),
                 value: v("x"),
             },
         ] {

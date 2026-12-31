@@ -267,7 +267,9 @@ fn locations(module: &Module) -> (BTreeSet<(u32, u32)>, usize) {
                 | Terminator::Ret { loc, .. }
                 | Terminator::Raise { loc, .. }
                 | Terminator::RaiseType { loc, .. }
-                | Terminator::RaiseUndefined { loc, .. } => add(Some(*loc)),
+                | Terminator::RaiseUndefined { loc, .. }
+                | Terminator::RaiseErr { loc, .. }
+                | Terminator::RaiseValue { loc, .. } => add(Some(*loc)),
                 Terminator::RetErr => {}
             }
         }

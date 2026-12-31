@@ -69,6 +69,7 @@ fn module_of(instrs: Vec<Instruction>, with_err: bool) -> Module {
         blocks.push(err_block());
     }
     Module {
+        classes: Vec::new(),
         name: "explicit".to_owned(),
         slots: Vec::new(),
         functions: vec![Function {
@@ -277,6 +278,7 @@ fn an_owner_crosses_no_function_boundary() {
                 Op::Call {
                     callee: FnName::from("g"),
                     args: vec![v("o")],
+                    catch: None,
                 },
             ),
         ],

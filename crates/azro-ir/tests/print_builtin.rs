@@ -74,6 +74,7 @@ fn function_of(
 /// A module of one function `@f() -> none` which holds `instrs`.
 fn module_of(instrs: Vec<Instruction>, with_err: bool) -> Module {
     Module {
+        classes: Vec::new(),
         name: "print".to_owned(),
         slots: Vec::new(),
         functions: vec![function_of(
@@ -255,6 +256,7 @@ fn call_at_print_and_call_at_undefined_are_refused_as_unresolved() {
             Op::Call {
                 callee: FnName::from(callee),
                 args: vec![v("a")],
+                catch: None,
             },
         );
         let module = module_of(vec![ins(Some("a"), None, Op::ConstInt(1)), call], true);
@@ -288,6 +290,7 @@ fn a_call_of_a_function_named_print_is_checked_against_its_signature() {
         false,
     );
     let calls = |arg: Instruction, args: Vec<ValueId>, written: Type| Module {
+        classes: Vec::new(),
         name: "print".to_owned(),
         slots: Vec::new(),
         functions: vec![
@@ -304,6 +307,7 @@ fn a_call_of_a_function_named_print_is_checked_against_its_signature() {
                         Op::Call {
                             callee: FnName::from("print"),
                             args,
+                            catch: None,
                         },
                     ),
                 ],

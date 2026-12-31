@@ -28,6 +28,20 @@
 //! handle for the frame that called (the rule of the handle). R3 prints a
 //! list as the retired interpreter did.
 //!
+//! R46 to R50 are the services of the class (AZ-0158; the decisions (448)
+//! to (457)): a class is a managed object over a static class descriptor
+//! ([`AzroClassDesc`]), created by R46 and held by a box of kind `AZVK_CLASS`
+//! (11); an instance is a managed object laid out as the environment of a
+//! closure over the reference of its class object and one element slot per
+//! field, created by R47, which runs the constructor `__init__` through the
+//! body of R13 with the instance as its first argument. R48 reads a field or
+//! the function value of a method, R49 stores a field through the barrier,
+//! and R50 calls a method through the body of R13. A missing attribute is
+//! the new code 19 `AZ_ERR_ATTRIBUTE`, with the text of the retired
+//! interpreter. R3 prints an instance as `<K instance>` and a class as
+//! `<class K>`; R35 refuses an instance operand under `==` with the
+//! interpreter's type error; R13 refuses a class box as not callable.
+//!
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
 //! Rust type crosses the boundary (7). R1 to R17 create no managed object;
 //! the managed heap lives in [`heap`], which R1 starts, R2 stops, R18 is
@@ -46,12 +60,14 @@ use std::io::Write;
 use std::ptr::NonNull;
 
 use azro_diagnostics::RuntimeError;
-use explicit::rooted::{RootStructure, Rooted};
+use explicit::rooted::{ManagedRef, RootStructure, Rooted};
 
 /// Major number of the ABI (`azro_abi_version_1 >> 16`), section 7.
 pub const ABI_MAJOR_VERSION: i32 = 1;
-/// Minor number of the ABI (`azro_abi_version_1 & 0xffff`), section 7.
-pub const ABI_MINOR_VERSION: i32 = 0;
+/// Minor number of the ABI (`azro_abi_version_1 & 0xffff`), section 7. The
+/// services R46 to R50 and the code 19 of the class (AZ-0158) are additions:
+/// the marker takes a minor version (the decision (456)).
+pub const ABI_MINOR_VERSION: i32 = 1;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -130,6 +146,22 @@ pub mod kind {
     /// the function that built it; the string itself is an object of the
     /// managed heap ([`heap`]).
     pub const STR: u8 = 17;
+    /// `AZVK_CLASS` (3.3): a rooted handle to a class object of the managed
+    /// heap (AZ-0158; the decision (448)), in `payload`, with bits 8 to 63 of
+    /// `meta` zero. R46 produces it, R47 reads the class it names to build an
+    /// instance, and a module-level binding holds it through a global handle
+    /// as it holds a list (AZ-0149). R13 refuses it as `` `class` is not
+    /// callable ``. The number is also the kind of the class object, which
+    /// names a static class descriptor ([`AzroClassDesc`]).
+    pub const CLASS: u8 = 11;
+    /// `AZVK_INSTANCE` (3.3): a rooted handle to an instance of the managed
+    /// heap (AZ-0158), in `payload`, with bits 8 to 63 of `meta` zero. R47
+    /// produces it, R48, R49 and R50 read and change it through the handle,
+    /// R3 prints it as `<K instance>`, and R19 releases the handle of a frame
+    /// on every exit. The number is also the kind of the instance object,
+    /// whose layout is that of the environment of a closure over the
+    /// reference of its class object and one element slot per field.
+    pub const INSTANCE: u8 = 12;
 }
 
 /// Error codes of 6.1.
@@ -200,8 +232,16 @@ pub mod err {
     pub const NOT_CALLABLE: i32 = 11;
     /// 12: `wrong number of arguments: expected <p>, got <n>` (6.1): R13
     /// when the arguments of a call through a value do not match the
-    /// parameters of the function (AZ-0066, slice 1).
+    /// parameters of the function (AZ-0066, slice 1), and R47 when a class
+    /// without `__init__` receives an argument.
     pub const WRONG_ARG_COUNT: i32 = 12;
+    /// 19: ``attribute `<name>` not found on `<class or kind>` `` (6.1; the
+    /// decision (450), AZ-0158): raised by R48 for a name that is neither an
+    /// assigned field nor a method of the class of the instance, by R49 for
+    /// a name outside the shape of the class and by R50 for a name that is no
+    /// method; on a box of another kind the text names the kind. The text is
+    /// that of the retired interpreter.
+    pub const ATTRIBUTE: i32 = 19;
 }
 
 /// The default `max_call_depth` (5.2): 1000 nested calls.
@@ -279,6 +319,51 @@ pub struct AzroFnDesc {
     pub entry: Option<AzroEntry>,
     /// Zero in version 1.
     pub env: *mut c_void,
+}
+
+/// `azro_class_field_t`: the name of one field of a class, in static storage.
+#[repr(C)]
+pub struct AzroClassField {
+    /// The name of the field, in static storage.
+    pub name: *const u8,
+    /// Its byte length.
+    pub name_len: u64,
+}
+
+/// `azro_class_method_t`: one method of a class, by name and by the static
+/// descriptor of its function.
+#[repr(C)]
+pub struct AzroClassMethod {
+    /// The name of the method, in static storage.
+    pub name: *const u8,
+    /// Its byte length.
+    pub name_len: u64,
+    /// The static descriptor of the function of the method (4.4): its first
+    /// parameter receives the instance.
+    pub descriptor: *const AzroFnDesc,
+}
+
+/// `azro_class_desc_t`: a static class descriptor, emitted by the lowering
+/// into the executable for each class of the module (AZ-0158). A class object
+/// of the managed heap names one ([`kind::CLASS`]), and the services R47 to
+/// R50 read the fields and the methods of a class here. The fields are in
+/// shape order: the slot of a field keeps its index in every subclass. The
+/// method table is flat: the methods of the class replace those of its base
+/// of the same name, and the others follow, so no service walks a chain.
+#[repr(C)]
+pub struct AzroClassDesc {
+    /// The name of the class, in static storage.
+    pub name: *const u8,
+    /// Its byte length.
+    pub name_len: u64,
+    /// The number of fields of the class.
+    pub field_count: u64,
+    /// The fields, in shape order; null when there are none.
+    pub fields: *const AzroClassField,
+    /// The number of methods of the class, those of its base included.
+    pub method_count: u64,
+    /// The methods; null when there are none.
+    pub methods: *const AzroClassMethod,
 }
 
 /// The thread state of 5.2, layout fixed for major version 1: the three
@@ -704,6 +789,15 @@ pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const
         if box_.kind() == kind::FUNCTION && box_.meta & kind::FUNCTION_CLOSURE != 0 {
             return print_closure(ctx, box_);
         }
+        // An instance and a class are read through their handles too
+        // (AZ-0158, the decision (453)): the name of the class comes from the
+        // static descriptor the class object names.
+        if box_.kind() == kind::INSTANCE {
+            return print_instance(ctx, box_);
+        }
+        if box_.kind() == kind::CLASS {
+            return print_class(ctx, box_);
+        }
         let Some(mut text) = format_box(box_).ok() else {
             return set_error(
                 ctx,
@@ -848,6 +942,124 @@ fn format_dict_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, S
     let mut text = Vec::new();
     format_dict(ctx, &dict, &mut Vec::new(), 0, &mut text)?;
     Ok(text)
+}
+
+/// R3 on a box of kind `AZVK_INSTANCE` (AZ-0158, the decision (453)): the
+/// text `<K instance>`, where `K` is the name of the class the instance
+/// names from its class word, then the line. A handle that names no live
+/// instance, or a class object that names no descriptor, is an internal
+/// error: the compiler released a handle it still prints, or the box was
+/// never built by R47.
+fn print_instance(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
+    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
+    // R3).
+    let text = heap::instance_of_handle(unsafe { &mut *ctx }, value.payload)
+        .map_err(|error| error.text())
+        .and_then(|instance| format_instance(unsafe { &mut *ctx }, &instance));
+    match text {
+        Ok(mut text) => {
+            // PRN-3: the value and a line.
+            text.push(b'\n');
+            write_stdout(ctx, &text)
+        }
+        Err(error) => set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "azro_io_print_value received a box of kind {} it cannot read: {}",
+                kind::INSTANCE,
+                error
+            )),
+        ),
+    }
+}
+
+/// The text of the instance `instance`, without the line: `<K instance>`.
+/// Nothing here collects, so the class reference read from the instance
+/// stays valid for the call (M3).
+fn format_instance(
+    ctx: &mut AzroThread,
+    instance: &Rooted<heap::ManagedInstance>,
+) -> Result<Vec<u8>, String> {
+    let class = heap::instance_class(ctx, instance).map_err(|error| error.text())?;
+    let descriptor = heap::class_descriptor_of(ctx, class).map_err(|error| error.text())?;
+    // SAFETY: a class object names a static class descriptor of the
+    // executable, as the lowering emits one per class.
+    let name = unsafe { class_name(descriptor) }?;
+    Ok(format!("<{name} instance>").into_bytes())
+}
+
+/// R3 on a box of kind `AZVK_CLASS` (AZ-0158, the decision (453)): the text
+/// `<class K>`, where `K` is the name in the static descriptor the class
+/// object names, then the line. A handle that names no live class object is
+/// an internal error.
+fn print_class(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
+    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
+    // R3).
+    let text = format_class_box(unsafe { &mut *ctx }, value);
+    match text {
+        Ok(mut text) => {
+            // PRN-3: the value and a line.
+            text.push(b'\n');
+            write_stdout(ctx, &text)
+        }
+        Err(error) => set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "azro_io_print_value received a box of kind {} it cannot read: {}",
+                kind::CLASS,
+                error
+            )),
+        ),
+    }
+}
+
+/// The text of the class the handle of `value` names, without the line:
+/// `<class K>`.
+fn format_class_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, String> {
+    let class = heap::class_of_handle(ctx, value.payload).map_err(|error| error.text())?;
+    let descriptor = heap::class_descriptor(ctx, &class).map_err(|error| error.text())?;
+    // SAFETY: a class object names a static class descriptor.
+    let name = unsafe { class_name(descriptor) }?;
+    Ok(format!("<class {name}>").into_bytes())
+}
+
+/// The name of the class the static class descriptor at `address` names, or
+/// the reason it cannot be read.
+///
+/// # Safety
+///
+/// `address` is the address of a static class descriptor of the executable,
+/// which lives for the whole process, or zero.
+unsafe fn class_name(address: u64) -> Result<String, String> {
+    if address == 0 {
+        return Err("the class object names no descriptor".to_owned());
+    }
+    // SAFETY: `address` names a static class descriptor, per the contract.
+    let descriptor = unsafe { &*(address as *const AzroClassDesc) };
+    if descriptor.name.is_null() {
+        return Err("the class descriptor has no name".to_owned());
+    }
+    // SAFETY: the name lives in static storage for the whole process.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(descriptor.name, descriptor.name_len as usize) };
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Reads the instance `reference` names, for the print of an instance inside
+/// a container: `read` runs with a view on a temporary root of the instance,
+/// which ends before the return. R3 collects nothing, so the reference stays
+/// valid for the call (M2).
+fn with_instance_reference<R>(
+    ctx: &mut AzroThread,
+    reference: ManagedRef,
+    read: impl FnOnce(&mut AzroThread, &Rooted<heap::ManagedInstance>) -> R,
+) -> Result<R, heap::HeapError> {
+    let instance = Rooted::<heap::ManagedInstance>::register(ctx, reference);
+    let read = read(ctx, &instance);
+    let _ = instance.remove(ctx);
+    Ok(read)
 }
 
 /// Writes the dict `dict` as the retired interpreter formatted it: `{` and
@@ -1063,6 +1275,21 @@ fn format_element(
                     out.extend_from_slice(&formatted);
                     Ok(())
                 }),
+            // A class or an instance (AZ-0158): the name of the class comes
+            // from the static descriptor the class object names.
+            kind::CLASS => heap::class_descriptor_of(ctx, element.reference)
+                .map_err(|error| error.text())
+                .and_then(|descriptor| {
+                    // SAFETY: a class object names a static class descriptor.
+                    let name = unsafe { class_name(descriptor) }?;
+                    out.extend_from_slice(format!("<class {name}>").as_bytes());
+                    Ok(())
+                }),
+            kind::INSTANCE => with_instance_reference(ctx, element.reference, |ctx, instance| {
+                format_instance(ctx, instance).map(|text| out.extend_from_slice(&text))
+            })
+            .map_err(|error| error.text())
+            .and_then(|formatted| formatted),
             other => Err(format!("an element of kind {other} carries a handle")),
         };
     }
@@ -1243,6 +1470,148 @@ pub unsafe extern "C" fn azro_err_undefined_name(
             err::UNDEFINED_NAME,
             RuntimeError::UndefinedName { name }.to_string(),
         )
+    })
+}
+
+/// R42: `azro_status_t azro_err_take(azro_thread_t* ctx, azro_value_t* out)`.
+///
+/// Hands the pending error to generated code and clears the slot: `*out`
+/// receives the box `AZVK_STR` of a managed string holding the text of the
+/// error, rooted in a new handle slot of the thread (built as R18 builds its
+/// result, so R3 prints it, R18 concatenates it and R19 releases its handle).
+/// The text is host memory that the entry copies into the new object, so the
+/// collection the allocation may run moves nothing the entry holds. With no
+/// error pending the service records `AZ_ERR_INTERNAL` and returns it; a
+/// failed allocation records its own code (13, 14 or 15) in the slot already
+/// cleared. On a target without a managed heap the service raises the error
+/// 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `out` is a caller-owned
+/// 16-byte slot, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_take(ctx: *mut AzroThread, out: *mut AzroValue) -> i32 {
+    guarded(ctx, "azro_err_take", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let state = unsafe { &mut *ctx };
+        if state.pending_error == err::OK {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_take called without a pending error")),
+            );
+        }
+        let text = std::mem::take(&mut state.text);
+        state.pending_error = err::OK;
+        match heap::new_string(state, text.as_bytes()) {
+            Ok(string) => {
+                // The byte length above the kind byte, as R18 writes it.
+                let box_ = AzroValue {
+                    meta: u64::from(kind::STR) | ((text.len() as u64) << 8),
+                    payload: string.handle().bits(),
+                };
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = box_ };
+                err::OK
+            }
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R43: `azro_status_t azro_err_restore(azro_thread_t* ctx, int32_t code, const azro_value_t* text)`.
+///
+/// Stores `code` and the bytes of the string box `*text` (a static or a
+/// managed string, read through its handle when it is managed) as the pending
+/// error, and returns the code: the re-raise of an error R42 took. The text
+/// copied into host memory is the restored error's; nothing is allocated on
+/// the managed heap and nothing collects (M3). The code 0, a null `text` and
+/// a box of another kind are `AZ_ERR_INTERNAL`.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `text` points to a box
+/// borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_restore(
+    ctx: *mut AzroThread,
+    code: i32,
+    text: *const AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_err_restore", || {
+        if code == err::OK {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_restore received the code 0")),
+            );
+        }
+        // SAFETY: `text` points to a box borrowed for the call.
+        let operand = unsafe { string_operand(text) };
+        let Some(operand) = operand else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_err_restore received a box that is not a string"
+                )),
+            );
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let read = match operand {
+            heap::StringOperand::Static(bytes) => Ok(bytes.to_vec()),
+            heap::StringOperand::Handle(handle) => {
+                heap::with_string_handle(unsafe { &mut *ctx }, handle, <[u8]>::to_vec)
+            }
+        };
+        match read {
+            Ok(bytes) => set_error(ctx, code, String::from_utf8_lossy(&bytes).into_owned()),
+            Err(_) => set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_err_restore received a string it cannot read"
+                )),
+            ),
+        }
+    })
+}
+
+/// R44: `azro_status_t azro_err_raise_value(azro_thread_t* ctx, const azro_value_t* v)`.
+///
+/// The `raise` of a value: stores the code 8 and `type error: <v>`, where
+/// `<v>` is the value as R3 prints it (`format_box`), and returns the code.
+/// The text is built in host memory: nothing is allocated on the managed heap
+/// and nothing collects (M3). A null `v` or a box `format_box` does not
+/// spell is `AZ_ERR_INTERNAL`.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `v` points to a box borrowed
+/// for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_raise_value(ctx: *mut AzroThread, v: *const AzroValue) -> i32 {
+    guarded(ctx, "azro_err_raise_value", || {
+        // SAFETY: `v` points to a box borrowed for the call.
+        let Some(value) = (unsafe { v.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_raise_value received no box")),
+            );
+        };
+        match format_box(value) {
+            Ok(bytes) => {
+                let msg = String::from_utf8_lossy(&bytes).into_owned();
+                set_error(ctx, err::TYPE, RuntimeError::TypeError { msg }.to_string())
+            }
+            Err(detail) => set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_raise_value received {detail}")),
+            ),
+        }
     })
 }
 
@@ -2589,12 +2958,16 @@ pub unsafe extern "C" fn azro_dict_has(
 ///
 /// Writes 1 to `*out` when an element of the list equals `*element` and 0
 /// otherwise, on `AZ_OK`: the `in` of the language on a list, which raises
-/// nothing for an absent element. The equality of an element is that of R35.
-/// A box of another kind than a list is the error 8 (`expected list, got
-/// <kind>`); the all-zero box, a reserved kind, a handle that names no live
-/// slot and a null `out` are the error 7. The service allocates nothing and
-/// never collects (M3); no store, no barrier. On a target without a managed
-/// heap the service raises the error 14.
+/// nothing for an absent element. The equality of an element is that of R35,
+/// inside its walk: a tuple element of the list compares by its elements
+/// with a tuple `*element` (AZ-0159, the decision (472)), as the retired
+/// interpreter answers for `(1, 2) in [(1, 2)]`. A box of kind `AZVK_TUPLE`
+/// is admitted as the collection, read as a list is (`2 in (1, 2)`); a box of
+/// any other kind than a list is the error 8 (`expected list, got <kind>`);
+/// the all-zero box, a reserved kind, a handle that names no live slot and a
+/// null `out` are the error 7. The service allocates nothing and never
+/// collects (M3); no store, no barrier. On a target without a managed heap
+/// the service raises the error 14.
 ///
 /// # Safety
 ///
@@ -2709,12 +3082,18 @@ pub unsafe extern "C" fn azro_is_same(
 /// on `AZ_OK`: the `==` of the language on two boxes. Two numbers compare as
 /// `double`s (the decision (161)); two strings by their bytes; two lists when
 /// their elements are equal in order; two dicts when every key of one is a
-/// key of the other with an equal value; a function is equal to itself alone;
-/// values of different kinds are never equal. Two references to one object
-/// are equal without a walk; a path of distinct containers nested deeper than
-/// the limit of the heap is the error 9 (`value error: comparison nested
-/// deeper than 512`). The all-zero box, a reserved kind and a handle that
-/// names no live slot are the error 7; a null `out` is the error 7. The
+/// key of the other with an equal value; two tuples met INSIDE that walk, as
+/// elements of the lists compared, when their elements are equal in order
+/// (AZ-0159, the decision (472): `[(1, 2)] == [(1, 2)]` is true), while a
+/// list and a tuple are never equal; a function is equal to itself alone;
+/// values of different kinds are never equal. Two boxes of kind `AZVK_TUPLE`
+/// as the OPERANDS of the service are refused before any walk with the error
+/// 3 (`type error: unsupported operand types for Eq: tuple and tuple`), the
+/// text of the retired interpreter (the decision (439)). Two references to
+/// one object are equal without a walk; a path of distinct containers nested
+/// deeper than the limit of the heap is the error 9 (`value error: comparison
+/// nested deeper than 512`). The all-zero box, a reserved kind and a handle
+/// that names no live slot are the error 7; a null `out` is the error 7. The
 /// service allocates nothing and never collects (M3); no store, no barrier.
 /// On a target without a managed heap the service raises the error 14.
 ///
@@ -3540,6 +3919,808 @@ pub unsafe extern "C" fn azro_closure_get(
     })
 }
 
+/// The box of a class (kind `AZVK_CLASS`) whose handle is `handle`.
+fn class_box(handle: u64) -> AzroValue {
+    AzroValue {
+        meta: u64::from(kind::CLASS),
+        payload: handle,
+    }
+}
+
+/// The box of an instance (kind `AZVK_INSTANCE`) whose handle is `handle`.
+fn instance_box(handle: u64) -> AzroValue {
+    AzroValue {
+        meta: u64::from(kind::INSTANCE),
+        payload: handle,
+    }
+}
+
+/// The function value of a method: a plain function box naming the static
+/// descriptor of the method, as `fn.ref` builds one.
+fn method_box(descriptor: &AzroFnDesc) -> AzroValue {
+    AzroValue {
+        meta: u64::from(kind::FUNCTION),
+        payload: descriptor as *const AzroFnDesc as u64,
+    }
+}
+
+/// Whether the box `value` carries a handle in its payload: a managed string,
+/// a list, a dict, a class, an instance, or a closure.
+fn carries_a_handle(value: &AzroValue) -> bool {
+    matches!(
+        value.kind(),
+        kind::STR | kind::LIST | kind::DICT | kind::CLASS | kind::INSTANCE
+    ) || (value.kind() == kind::FUNCTION && value.meta & kind::FUNCTION_CLOSURE != 0)
+}
+
+/// Whether the handle `handle` names a slot of the global root table, which a
+/// module-level binding owns and a frame never releases (AZ-0149). On a
+/// target without a managed heap no global slot exists.
+fn owned_by_a_binding(handle: u64) -> bool {
+    #[cfg(all(unix, feature = "managed-heap"))]
+    {
+        heap::GlobalHandle::is_global(handle)
+    }
+    #[cfg(not(all(unix, feature = "managed-heap")))]
+    {
+        let _ = handle;
+        false
+    }
+}
+
+/// The index of the field `name` in the shape of the class `descriptor`, or
+/// `None` when the class holds no field of that name.
+fn field_index(descriptor: &AzroClassDesc, name: &[u8]) -> Option<usize> {
+    let fields = descriptor_fields(descriptor);
+    fields
+        .iter()
+        .position(|field| unsafe { static_bytes(field.name, field.name_len) } == Some(name))
+}
+
+/// The static descriptor of the method `name` in the table of the class
+/// `descriptor`, or `None` when the class holds no method of that name. The
+/// table is flat (the methods of the base included), so no chain is walked.
+fn method_descriptor(descriptor: &AzroClassDesc, name: &[u8]) -> Option<&'static AzroFnDesc> {
+    let count = descriptor.method_count as usize;
+    if count == 0 || descriptor.methods.is_null() {
+        return None;
+    }
+    // SAFETY: a descriptor with methods addresses `method_count` of them in
+    // static storage.
+    let methods = unsafe { std::slice::from_raw_parts(descriptor.methods, count) };
+    methods
+        .iter()
+        .find(|method| unsafe { static_bytes(method.name, method.name_len) } == Some(name))
+        .map(|method| method.descriptor)
+        .filter(|descriptor| !descriptor.is_null())
+        // SAFETY: a method of a class names a static function descriptor of
+        // the executable, or null (tested above).
+        .map(|descriptor| unsafe { &*descriptor })
+}
+
+/// The fields of the class `descriptor`, an empty slice when there are none.
+fn descriptor_fields(descriptor: &AzroClassDesc) -> &'static [AzroClassField] {
+    let count = descriptor.field_count as usize;
+    if count == 0 || descriptor.fields.is_null() {
+        return &[];
+    }
+    // SAFETY: a descriptor with fields addresses `field_count` of them in
+    // static storage.
+    unsafe { std::slice::from_raw_parts(descriptor.fields, count) }
+}
+
+/// The bytes at `pointer` when it addresses `len` bytes of static storage;
+/// `None` for a null pointer.
+///
+/// # Safety
+///
+/// `pointer` is null or addresses `len` bytes that live for the whole
+/// process.
+unsafe fn static_bytes(pointer: *const u8, len: u64) -> Option<&'static [u8]> {
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: the bytes live in static storage, per the contract.
+    Some(unsafe { std::slice::from_raw_parts(pointer, len as usize) })
+}
+
+/// The name of the class `descriptor`, as the error 19 prints it.
+///
+/// # Safety
+///
+/// `descriptor` is a static class descriptor of the executable.
+unsafe fn class_name_of(descriptor: &AzroClassDesc) -> String {
+    // SAFETY: the name of a static descriptor lives in static storage.
+    unsafe { static_bytes(descriptor.name, descriptor.name_len) }
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .unwrap_or_default()
+}
+
+/// Records the error 19 for the attribute `name` on `ty` and returns the code
+/// (the decision (450)): the text of the retired interpreter.
+fn attribute_not_found(ctx: *mut AzroThread, name: &[u8], ty: &str) -> i32 {
+    set_error(
+        ctx,
+        err::ATTRIBUTE,
+        RuntimeError::AttributeNotFound {
+            attr: String::from_utf8_lossy(name).into_owned(),
+            ty: ty.to_owned(),
+        }
+        .to_string(),
+    )
+}
+
+/// The static class descriptor of the instance `instance`, read through its
+/// class word: the fields and the methods of the class of the instance. The
+/// class object names the descriptor, an immediate that never moves; nothing
+/// here collects (M3).
+fn instance_descriptor(
+    ctx: *mut AzroThread,
+    instance: &Rooted<heap::ManagedInstance>,
+) -> Result<&'static AzroClassDesc, i32> {
+    // SAFETY: `ctx` is a live thread state of this runtime.
+    let thread = unsafe { &mut *ctx };
+    let read = heap::instance_class(thread, instance)
+        .and_then(|class| heap::class_descriptor_of(thread, class))
+        .map_err(|error| error.code());
+    match read {
+        Ok(address) if address != 0 => {
+            // SAFETY: a class object names a static class descriptor of the
+            // executable, as the lowering emits one per class.
+            Ok(unsafe { &*(address as *const AzroClassDesc) })
+        }
+        Ok(_) => Err(set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "the class object of an instance names no descriptor"
+            )),
+        )),
+        Err(code) => Err(code),
+    }
+}
+
+/// R46: `azro_status_t azro_class_new(azro_thread_t* ctx, const azro_class_desc_t* desc, const azro_value_t* base, azro_value_t* out)`.
+///
+/// Creates the class object of the static class descriptor `desc` (AZ-0158;
+/// the decision (448)) on the managed heap and roots it in a new handle slot
+/// of the calling thread; on `AZ_OK` it writes to `*out` the box of kind
+/// `AZVK_CLASS` (11) whose `payload` is that handle, with nothing above the
+/// kind byte. The object holds the address of the descriptor and, in its one
+/// reference slot, the class object `*base` names, stored through the barrier
+/// of the collector; `base` is null for a class without a base. A null `desc`
+/// or `out`, a descriptor without a name, a base box that is not a class box
+/// or that names no live class object are `AZ_ERR_INTERNAL` (7). The frame
+/// that called owns the handle and releases it through R19 on every exit,
+/// unless a module-level binding registers it (the rule of the handle). The
+/// service allocates on the managed heap and may collect (M3); an exhausted
+/// heap is `AZ_ERR_OUT_OF_MEMORY` (15) and a target without a managed heap
+/// the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `desc` is null or addresses
+/// a static class descriptor of the executable; `base` is null or points to a
+/// box borrowed for the call; `out` is a caller-owned 16-byte slot, written
+/// only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_class_new(
+    ctx: *mut AzroThread,
+    desc: *const AzroClassDesc,
+    base: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_class_new", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_class_new received a null out pointer")),
+            );
+        }
+        if desc.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_class_new received a null class descriptor"
+                )),
+            );
+        }
+        // SAFETY: `desc` addresses a static class descriptor, per the
+        // contract; the null case is tested above.
+        if unsafe { (*desc).name.is_null() } {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_class_new received a class descriptor without a name"
+                )),
+            );
+        }
+        // The base: nothing for a class without one, else a class box.
+        let base = if base.is_null() {
+            None
+        } else {
+            // SAFETY: `base` points to a box borrowed for the call.
+            let Some(value) = (unsafe { base.as_ref() }) else {
+                return set_error(
+                    ctx,
+                    err::INTERNAL,
+                    internal(format_args!("azro_class_new received no base box")),
+                );
+            };
+            if value.kind() != kind::CLASS {
+                return set_error(
+                    ctx,
+                    err::INTERNAL,
+                    internal(format_args!(
+                        "azro_class_new received a base box of kind {} that is not a class",
+                        value.kind()
+                    )),
+                );
+            }
+            Some(value)
+        };
+        // A9: the base is validated before the allocation, which the heap
+        // resolves again right before the store into the base slot.
+        if let Some(base) = base
+            && let Err(error) = heap::element_of_box(thread, base)
+        {
+            return error.code();
+        }
+        match heap::new_class(thread, desc as u64, base) {
+            Ok(class) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = class_box(class.handle().bits()) };
+                err::OK
+            }
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R47: `azro_status_t azro_instance_new(azro_thread_t* ctx, const azro_value_t* class, uint64_t argc, const azro_value_t* argv, azro_value_t* out)`.
+///
+/// Creates an instance of the class the box `*class` names (AZ-0158) on the
+/// managed heap, with one slot per field of the class, every field unassigned
+/// and the reference of the class object in its class word, and roots it in a
+/// new handle slot of the calling thread. Then the constructor runs: the
+/// method `__init__` of the class, from its flat table, is called through the
+/// body of R13 with `[instance, argv ...]` and `argc + 1` arguments, so the
+/// depth bracket and the arity checks are those of R13 (``wrong number of
+/// arguments: expected <the parameters of __init__>, got <argc + 1>``); its
+/// result is discarded. A class without `__init__` that receives an argument
+/// is the error 12 with `expected 0`. On `AZ_OK` the box written to `*out` is
+/// of kind `AZVK_INSTANCE` (12), with the handle in `payload`. A box of
+/// another kind than a class is the error 11 with the type name of the value
+/// (`` `<type>` is not callable ``), as R13 refuses it; the all-zero box, a
+/// reserved kind, a null array with arguments, a handle that names no live
+/// class object and a null `out` are `AZ_ERR_INTERNAL` (7). Every argument is
+/// validated before anything is allocated (A9). An error of the constructor
+/// ends the service: nothing is written to `out`, no handle of the instance
+/// stays registered (A4), and the code of the error is returned; the effects
+/// of the constructor on other objects are kept. The frame that called owns
+/// the handle and releases it through R19 on every exit, unless the instance
+/// leaves with a returned box or a module-level binding registers it (the
+/// rule of the handle). The service allocates on the managed heap and may
+/// collect (M3); an exhausted heap is `AZ_ERR_OUT_OF_MEMORY` (15) and a
+/// target without a managed heap the error 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `class` points to a box
+/// borrowed for the call; `argv` points to `argc` boxes borrowed for the
+/// call; `out` is a caller-owned 16-byte slot, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_instance_new(
+    ctx: *mut AzroThread,
+    class: *const AzroValue,
+    argc: u64,
+    argv: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_instance_new", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_new received a null out pointer"
+                )),
+            );
+        }
+        // SAFETY: `class` points to a box borrowed for the call.
+        let Some(value) = (unsafe { class.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_instance_new received no class box")),
+            );
+        };
+        let kind = value.kind();
+        if kind == kind::INVALID || kind >= kind::LIST_STORAGE {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_new received an invalid box of kind {kind}"
+                )),
+            );
+        }
+        if kind != kind::CLASS {
+            return set_error(
+                ctx,
+                err::NOT_CALLABLE,
+                RuntimeError::NotCallable {
+                    name: kind_name(kind).to_owned(),
+                }
+                .to_string(),
+            );
+        }
+        if argc > 0 && argv.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_new received a null argument array"
+                )),
+            );
+        }
+        // SAFETY: `argv` points to `argc` boxes borrowed for the call; a null
+        // pointer with no argument is the empty slice.
+        let arguments = unsafe {
+            if argc == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(argv, argc as usize)
+            }
+        };
+        // The class box names a class object, which names the static
+        // descriptor: the shape and the table are read there before anything
+        // is allocated.
+        let class = match heap::class_of_handle(thread, value.payload) {
+            Ok(class) => class,
+            Err(error) => return error.code(),
+        };
+        let address = match heap::class_descriptor(thread, &class) {
+            Ok(address) => address,
+            Err(error) => return error.code(),
+        };
+        if address == 0 {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("the class object names no descriptor")),
+            );
+        }
+        // SAFETY: a class object names a static class descriptor of the
+        // executable, as the lowering emits one per class.
+        let descriptor = unsafe { &*(address as *const AzroClassDesc) };
+        // A9: every argument is validated before the first allocation.
+        for argument in arguments {
+            if let Err(error) = heap::element_of_box(thread, argument) {
+                return error.code();
+            }
+        }
+        // A class without a constructor takes no argument, as R13 would
+        // refuse it for a function without parameters.
+        let init = method_descriptor(descriptor, b"__init__");
+        if init.is_none() && argc > 0 {
+            return set_error(
+                ctx,
+                err::WRONG_ARG_COUNT,
+                RuntimeError::WrongArgCount {
+                    expected: 0,
+                    got: argc as usize,
+                }
+                .to_string(),
+            );
+        }
+        let instance = match heap::new_instance(thread, value, descriptor.field_count as usize) {
+            Ok(instance) => instance,
+            Err(error) => return error.code(),
+        };
+        let instance_value = instance_box(instance.handle().bits());
+        // The constructor receives the instance first, as R13 hands a closure
+        // its environment; its result is discarded.
+        let mut discarded = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        let status = match init {
+            Some(init) => {
+                let callee = method_box(init);
+                let mut effective: Vec<AzroValue> = Vec::with_capacity(arguments.len() + 1);
+                effective.push(instance_value);
+                effective.extend_from_slice(arguments);
+                dy_call(
+                    ctx,
+                    &callee,
+                    effective.len() as u64,
+                    effective.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    &mut discarded,
+                )
+            }
+            None => err::OK,
+        };
+        if status != err::OK {
+            // A4: an instance whose constructor failed roots nothing; the
+            // effects of the constructor on other objects are kept.
+            let _ = instance.remove(thread);
+            return status;
+        }
+        // The frame that called releases the handle of a result it does not
+        // keep (the rule of the handle), unless a module-level binding owns
+        // the handle.
+        if carries_a_handle(&discarded) && !owned_by_a_binding(discarded.payload) {
+            let _ = heap::release(thread, discarded.payload);
+        }
+        // SAFETY: `out` is the caller's 16-byte slot.
+        unsafe { *out = instance_value };
+        err::OK
+    })
+}
+
+/// R48: `azro_status_t azro_instance_get(azro_thread_t* ctx, const azro_value_t* instance, const uint8_t* name, uint64_t name_len, azro_value_t* out)`.
+///
+/// Reads the attribute `name` of the instance box `*instance` (AZ-0158) and
+/// writes its box to `*out` on `AZ_OK`: the field of that name, when the class
+/// of the instance holds one and it is assigned — a value that carries a
+/// reference comes back as a box with a **new** handle of the calling thread
+/// (the rule of the handle), which the frame releases through R19 on every
+/// exit, as a `list.get` does — or else the method of that name, as the plain
+/// function value of its static descriptor. A name that is neither, a field
+/// not yet assigned, and a name asked of a box of another kind are the error
+/// 19 `AZ_ERR_ATTRIBUTE` with the text of the retired interpreter,
+/// ``attribute `<name>` not found on `<class>` ``, where `<class>` is the
+/// name of the class of the instance or the kind of the box (the decision
+/// (450)). A null `name` with a length, a null `out`, the all-zero box, a
+/// reserved kind, a handle that names no live instance and a method whose
+/// descriptor has no entry are `AZ_ERR_INTERNAL` (7). The service allocates
+/// nothing on the managed heap and never collects (M3).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `instance` points to a box
+/// borrowed for the call; `name` addresses `name_len` bytes that outlive the
+/// call; `out` is a caller-owned 16-byte slot, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_instance_get(
+    ctx: *mut AzroThread,
+    instance: *const AzroValue,
+    name: *const u8,
+    name_len: u64,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_instance_get", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_get received a null out pointer"
+                )),
+            );
+        }
+        // SAFETY: `instance` points to a box borrowed for the call.
+        let Some(value) = (unsafe { instance.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_instance_get received no instance box")),
+            );
+        };
+        // SAFETY: `name` addresses `name_len` bytes of static storage, or is
+        // null with no length.
+        let name = unsafe { static_bytes(name, name_len) };
+        let Some(name) = name else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_instance_get received no attribute name")),
+            );
+        };
+        let kind = value.kind();
+        if kind == kind::INVALID || kind >= kind::LIST_STORAGE {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_get received an invalid box of kind {kind}"
+                )),
+            );
+        }
+        if kind != kind::INSTANCE {
+            // On a value of another kind the text names the kind, as the
+            // retired interpreter did.
+            return attribute_not_found(ctx, name, kind_name(kind));
+        }
+        let instance = match heap::instance_of_handle(thread, value.payload) {
+            Ok(instance) => instance,
+            Err(error) => return error.code(),
+        };
+        let descriptor = match instance_descriptor(ctx, &instance) {
+            Ok(descriptor) => descriptor,
+            Err(code) => return code,
+        };
+        // SAFETY: the descriptor is a static class descriptor of the
+        // executable, as the instance names it.
+        let class = unsafe { class_name_of(descriptor) };
+        if let Some(index) = field_index(descriptor, name) {
+            return match heap::instance_get(thread, &instance, index) {
+                Ok(element) if element.meta as u8 != kind::INVALID => {
+                    match heap::box_of_element(thread, element) {
+                        Ok(boxed) => {
+                            // SAFETY: `out` is the caller's 16-byte slot.
+                            unsafe { *out = boxed };
+                            err::OK
+                        }
+                        Err(error) => error.code(),
+                    }
+                }
+                // A field not yet assigned reads as the zero fill: the
+                // attribute is not there yet.
+                Ok(_) => attribute_not_found(ctx, name, &class),
+                Err(error) => error.code(),
+            };
+        }
+        match method_descriptor(descriptor, name) {
+            Some(method) if method.entry.is_some() => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = method_box(method) };
+                err::OK
+            }
+            Some(_) => set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_get found a method whose descriptor has no entry"
+                )),
+            ),
+            None => attribute_not_found(ctx, name, &class),
+        }
+    })
+}
+
+/// R49: `azro_status_t azro_instance_set(azro_thread_t* ctx, const azro_value_t* instance, const uint8_t* name, uint64_t name_len, const azro_value_t* value)`.
+///
+/// Stores the value `*value` into the field `name` of the instance box
+/// `*instance` (AZ-0158), through the write barrier of the collector: a box
+/// that carries a handle is stored by the reference its handle names, as a
+/// list stores an element. A name that is no field of the class of the
+/// instance is the error 19 `AZ_ERR_ATTRIBUTE` with the text of the retired
+/// interpreter, ``attribute `<name>` not found on `<class>` `` (the shape of
+/// a class is fixed at its declaration: the decision (451)); a box of another
+/// kind is the error 8 with `type error: <type> does not support attribute
+/// assignment`, the interpreter's text. A null `name` with a length, a null
+/// `value`, the all-zero box, a reserved kind, a handle that names no live
+/// instance and a value that is no element are `AZ_ERR_INTERNAL` (7). The
+/// service allocates nothing on the managed heap and never collects (M3).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `instance` and `value`
+/// point to boxes borrowed for the call; `name` addresses `name_len` bytes
+/// that outlive the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_instance_set(
+    ctx: *mut AzroThread,
+    instance: *const AzroValue,
+    name: *const u8,
+    name_len: u64,
+    value: *const AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_instance_set", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        // SAFETY: `instance` and `value` point to boxes borrowed for the
+        // call.
+        let (Some(value_box), Some(stored)) =
+            (unsafe { instance.as_ref() }, unsafe { value.as_ref() })
+        else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_instance_set received no box")),
+            );
+        };
+        // SAFETY: `name` addresses `name_len` bytes of static storage, or is
+        // null with no length.
+        let name = unsafe { static_bytes(name, name_len) };
+        let Some(name) = name else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_instance_set received no attribute name")),
+            );
+        };
+        let kind = value_box.kind();
+        if kind == kind::INVALID || kind >= kind::LIST_STORAGE {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_set received an invalid box of kind {kind}"
+                )),
+            );
+        }
+        if kind != kind::INSTANCE {
+            return record(
+                ctx,
+                heap::HeapError::AttributeStore {
+                    ty: kind_name(kind).to_owned(),
+                },
+            );
+        }
+        let instance = match heap::instance_of_handle(thread, value_box.payload) {
+            Ok(instance) => instance,
+            Err(error) => return error.code(),
+        };
+        let descriptor = match instance_descriptor(ctx, &instance) {
+            Ok(descriptor) => descriptor,
+            Err(code) => return code,
+        };
+        // SAFETY: the descriptor is a static class descriptor of the
+        // executable, as the instance names it.
+        let class = unsafe { class_name_of(descriptor) };
+        let Some(index) = field_index(descriptor, name) else {
+            return attribute_not_found(ctx, name, &class);
+        };
+        // The value is resolved through the heap: a box that carries a
+        // handle becomes the reference its slot names.
+        let element = match heap::element_of_box(thread, stored) {
+            Ok(element) => element,
+            Err(error) => return error.code(),
+        };
+        match heap::instance_set(thread, &instance, index, element) {
+            Ok(()) => err::OK,
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R50: `azro_status_t azro_instance_call(azro_thread_t* ctx, const azro_value_t* instance, const uint8_t* name, uint64_t name_len, uint64_t argc, const azro_value_t* argv, azro_value_t* out)`.
+///
+/// Calls the method `name` of the instance box `*instance` (AZ-0158) through
+/// the body of R13, with the arguments `[instance, argv ...]` and `argc + 1`
+/// of them: the method is looked up in the flat table of the class of the
+/// instance, and its static descriptor is the callee, so the depth bracket
+/// and the arity checks are those of R13; the box the method returns is
+/// written to `*out` when no error is pending, and a result that carries a
+/// reference comes with a handle of the frame that called (the rule of the
+/// handle). A name that is no method is the error 19 `AZ_ERR_ATTRIBUTE` with
+/// the text of the retired interpreter, ``attribute `<name>` not found on
+/// `<class>` ``: a callable stored in a field is not called (the decision
+/// (455)); a name asked of a box of another kind gives the same text with the
+/// kind. A null `name` with a length, a null `out`, a null array with
+/// arguments, the all-zero box, a reserved kind, a handle that names no live
+/// instance and a method whose descriptor has no entry are
+/// `AZ_ERR_INTERNAL` (7). The errors of the method are those of R13 and of
+/// the code it runs. The service allocates nothing itself and collects only
+/// through the code it calls (M3).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `instance` points to a box
+/// borrowed for the call; `name` addresses `name_len` bytes that outlive the
+/// call; `argv` points to `argc` boxes borrowed for the call; `out` is a
+/// caller-owned 16-byte slot, written only when no error is pending.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_instance_call(
+    ctx: *mut AzroThread,
+    instance: *const AzroValue,
+    name: *const u8,
+    name_len: u64,
+    argc: u64,
+    argv: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_instance_call", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_call received a null out pointer"
+                )),
+            );
+        }
+        // SAFETY: `instance` points to a box borrowed for the call.
+        let Some(value) = (unsafe { instance.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_instance_call received no instance box")),
+            );
+        };
+        // SAFETY: `name` addresses `name_len` bytes of static storage, or is
+        // null with no length.
+        let name = unsafe { static_bytes(name, name_len) };
+        let Some(name) = name else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_instance_call received no method name")),
+            );
+        };
+        let kind = value.kind();
+        if kind == kind::INVALID || kind >= kind::LIST_STORAGE {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_call received an invalid box of kind {kind}"
+                )),
+            );
+        }
+        if kind != kind::INSTANCE {
+            return attribute_not_found(ctx, name, kind_name(kind));
+        }
+        if argc > 0 && argv.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_call received a null argument array"
+                )),
+            );
+        }
+        let instance = match heap::instance_of_handle(thread, value.payload) {
+            Ok(instance) => instance,
+            Err(error) => return error.code(),
+        };
+        let descriptor = match instance_descriptor(ctx, &instance) {
+            Ok(descriptor) => descriptor,
+            Err(code) => return code,
+        };
+        // SAFETY: the descriptor is a static class descriptor of the
+        // executable, as the instance names it.
+        let class = unsafe { class_name_of(descriptor) };
+        let Some(method) = method_descriptor(descriptor, name) else {
+            return attribute_not_found(ctx, name, &class);
+        };
+        if method.entry.is_none() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_instance_call found a method whose descriptor has no entry"
+                )),
+            );
+        }
+        // The method receives the instance first, as R13 hands a closure its
+        // environment: the box as the caller holds it, whose handle the
+        // callee borrows and never releases.
+        let callee = method_box(method);
+        let mut effective: Vec<AzroValue> = Vec::with_capacity(argc as usize + 1);
+        effective.push(*value);
+        if argc > 0 {
+            // SAFETY: `argv` points to `argc` boxes borrowed for the call.
+            effective.extend_from_slice(unsafe { std::slice::from_raw_parts(argv, argc as usize) });
+        }
+        dy_call(
+            ctx,
+            &callee,
+            effective.len() as u64,
+            effective.as_ptr(),
+            0,
+            std::ptr::null(),
+            out,
+        )
+    })
+}
+
 /// R20: `azro_status_t azro_mem_block_alloc(azro_thread_t* ctx, void** out,
 /// int64_t size, int64_t align, int32_t allocator)`.
 ///
@@ -3873,6 +5054,118 @@ pub extern "C" fn main(
     std::process::exit(status)
 }
 
+/// The unit tests of R42 to R44. The take needs the managed heap, so its
+/// test runs on a target that carries it.
+#[cfg(test)]
+mod error_entries {
+    use super::*;
+
+    fn static_str(text: &str) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::STR_STATIC) | ((text.len() as u64) << 8),
+            payload: text.as_ptr() as u64,
+        }
+    }
+
+    fn context() -> Box<AzroThread> {
+        Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH))
+    }
+
+    #[test]
+    fn the_restore_stores_the_code_and_the_text_of_a_string_box() {
+        let mut ctx = context();
+        let text = static_str("arithmetic error: division by zero");
+        // SAFETY: `ctx` is a live thread state; `text` is borrowed for the call.
+        let status = unsafe { azro_err_restore(&mut *ctx, 1, &text) };
+        assert_eq!(status, 1);
+        assert_eq!(ctx.pending_error, 1);
+        assert_eq!(ctx.text, "arithmetic error: division by zero");
+    }
+
+    #[test]
+    fn the_restore_refuses_the_code_zero_and_a_box_that_is_no_string() {
+        let mut ctx = context();
+        let text = static_str("x");
+        let other = AzroValue {
+            meta: u64::from(kind::INT),
+            payload: 7,
+        };
+        // SAFETY: `ctx` is a live thread state; the boxes are borrowed.
+        unsafe {
+            assert_eq!(azro_err_restore(&mut *ctx, 0, &text), err::INTERNAL);
+            assert_eq!(azro_err_restore(&mut *ctx, 1, &other), err::INTERNAL);
+            assert_eq!(
+                azro_err_restore(&mut *ctx, 1, std::ptr::null()),
+                err::INTERNAL
+            );
+        }
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+    }
+
+    #[test]
+    fn a_raised_value_is_the_type_error_with_the_text_of_the_print() {
+        let cases: [(AzroValue, &str); 5] = [
+            (
+                AzroValue {
+                    meta: u64::from(kind::INT),
+                    payload: 3,
+                },
+                "3",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::FLOAT),
+                    payload: 2.5f64.to_bits(),
+                },
+                "2.5",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::BOOL),
+                    payload: 1,
+                },
+                "true",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::NONE),
+                    payload: 0,
+                },
+                "null",
+            ),
+            (static_str("negative"), "negative"),
+        ];
+        for (value, printed) in cases {
+            let mut ctx = context();
+            // SAFETY: `ctx` is a live thread state; `value` is borrowed.
+            let status = unsafe { azro_err_raise_value(&mut *ctx, &value) };
+            assert_eq!(status, err::TYPE, "{printed}");
+            assert_eq!(ctx.pending_error, err::TYPE, "{printed}");
+            assert_eq!(ctx.text, format!("type error: {printed}"));
+        }
+    }
+
+    #[test]
+    fn the_take_without_a_pending_error_is_an_internal_error() {
+        let mut ctx = context();
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is a live thread state; `out` is a 16-byte slot.
+        let status = unsafe { azro_err_take(&mut *ctx, &mut out) };
+        assert_eq!(status, err::INTERNAL);
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        assert_eq!(
+            out,
+            AzroValue {
+                meta: 0,
+                payload: 0
+            }
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3928,11 +5221,67 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_1_0() {
-        assert_eq!(ABI_VERSION_1, 65536);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 0));
-        assert_eq!(azro_abi_version_1, 65536);
+    fn abi_version_is_1_1() {
+        // The services R46 to R50 and the code 19 are additions (AZ-0158):
+        // the marker takes a minor version (the decision (456)).
+        assert_eq!(ABI_VERSION_1, 65537);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 1));
+        assert_eq!(azro_abi_version_1, 65537);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
+    }
+
+    #[test]
+    fn the_class_descriptor_is_laid_out_as_the_abi_states() {
+        assert_eq!(
+            (
+                std::mem::size_of::<AzroClassField>(),
+                std::mem::align_of::<AzroClassField>()
+            ),
+            (16, 8)
+        );
+        assert_eq!(
+            (
+                std::mem::size_of::<AzroClassMethod>(),
+                std::mem::align_of::<AzroClassMethod>()
+            ),
+            (24, 8)
+        );
+        assert_eq!(
+            (
+                std::mem::size_of::<AzroClassDesc>(),
+                std::mem::align_of::<AzroClassDesc>()
+            ),
+            (48, 8)
+        );
+        assert_eq!(std::mem::offset_of!(AzroClassDesc, name), 0);
+        assert_eq!(std::mem::offset_of!(AzroClassDesc, name_len), 8);
+        assert_eq!(std::mem::offset_of!(AzroClassMethod, descriptor), 16);
+        assert_eq!(std::mem::offset_of!(AzroClassDesc, field_count), 16);
+        assert_eq!(std::mem::offset_of!(AzroClassDesc, fields), 24);
+        assert_eq!(std::mem::offset_of!(AzroClassDesc, method_count), 32);
+        assert_eq!(std::mem::offset_of!(AzroClassDesc, methods), 40);
+        assert_eq!(kind::CLASS, 11);
+        assert_eq!(kind::INSTANCE, 12);
+        assert_eq!(err::ATTRIBUTE, 19);
+        assert_eq!(kind_name(kind::CLASS), "class");
+        assert_eq!(kind_name(kind::INSTANCE), "instance");
+        // The kinds 11 and 12 are no longer refused by the print of the kinds
+        // that carry a handle: a class and an instance are printed by R3
+        // through their own arms, never by `format_box`.
+        assert!(
+            format_box(&AzroValue {
+                meta: u64::from(kind::CLASS),
+                payload: 0
+            })
+            .is_err()
+        );
+        assert!(
+            format_box(&AzroValue {
+                meta: u64::from(kind::INSTANCE),
+                payload: 0
+            })
+            .is_err()
+        );
     }
 
     #[test]

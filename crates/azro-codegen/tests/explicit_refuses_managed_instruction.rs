@@ -234,6 +234,7 @@ fn holding(name: &str, form: Form) -> Function {
                 Op::Call {
                     callee: FnName::new(CALLEE.to_owned()),
                     args: vec![list],
+                    catch: None,
                 },
                 Type::Dynamic,
             );
@@ -279,6 +280,7 @@ fn module_holding(name: &str, form: Form) -> (Function, IrModule) {
 /// A module of `functions`, without slots.
 fn module(functions: Vec<Function>) -> IrModule {
     IrModule {
+        classes: Vec::new(),
         name: "hand".to_owned(),
         slots: Vec::new(),
         functions,

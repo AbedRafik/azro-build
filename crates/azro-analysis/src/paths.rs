@@ -454,7 +454,9 @@ pub fn summarize_with(
             Terminator::RetErr
             | Terminator::Raise { .. }
             | Terminator::RaiseType { .. }
-            | Terminator::RaiseUndefined { .. } => {}
+            | Terminator::RaiseUndefined { .. }
+            | Terminator::RaiseErr { .. }
+            | Terminator::RaiseValue { .. } => {}
         }
     }
     summary
@@ -610,6 +612,8 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::ConstBool(b) => Some(Sym::Bool(BoolSym::Lit(*b))),
         Op::ConstFloat(_) => Some(Sym::Tainted("const.float".to_owned())),
         Op::ConstStr(_) => Some(Sym::Tainted("const.str".to_owned())),
+        // The two reads of the pending error (AZ-0157): pure reads of a value the analysis does not model.
+        Op::ErrTake | Op::ErrCode => Some(Sym::Tainted("err".to_owned())),
         Op::ConstNone => Some(Sym::Tainted("const.none".to_owned())),
         Op::Box { .. } => Some(Sym::Tainted("box".to_owned())),
         Op::Unbox { .. } => Some(Sym::Tainted("unbox".to_owned())),
@@ -678,7 +682,7 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
                 _ => Some(Sym::Tainted(op.to_string())),
             }
         }
-        Op::Call { callee, args } => {
+        Op::Call { callee, args, .. } => {
             calls.push(CallSite {
                 callee: callee.clone(),
                 args: args.iter().map(|a| path.sym(a)).collect(),
@@ -718,6 +722,14 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::FnClosure { .. } => Some(Sym::Tainted("fn.closure".to_owned())),
         Op::ClosureGet { .. } => Some(Sym::Tainted("closure.get".to_owned())),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Sym::Tainted("list.*".to_owned())),
+        // The class forms (AZ-0158) decide nothing: a class object, an
+        // instance, a read attribute and the result of a method are tainted,
+        // as a value read from a collection is; a store defines nothing.
+        Op::ClassNew { .. }
+        | Op::InstanceNew { .. }
+        | Op::InstanceGet { .. }
+        | Op::InstanceCall { .. } => Some(Sym::Tainted("class.*".to_owned())),
+        Op::InstanceSet { .. } => None,
     };
     put(path, instr, value);
 }

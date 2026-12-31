@@ -671,6 +671,8 @@ impl<'a> Recognizer<'a> {
         }
         match op {
             Op::ConstInt(_) | Op::ConstFloat(_) => Ok(()),
+            // The two reads of the pending error (AZ-0157): not modelled here.
+            Op::ErrTake | Op::ErrCode => Err(at!(Unsupported)),
             Op::Unary {
                 op: UnaryOp::INeg, ..
             } => Ok(()),
@@ -731,7 +733,14 @@ impl<'a> Recognizer<'a> {
             | Op::ListFilter { .. }
             | Op::FnClosure { .. }
             | Op::ClosureGet { .. }
-            | Op::FnRef { .. } => Err(at!(Unsupported)),
+            | Op::FnRef { .. }
+            // The class forms (AZ-0158): refused as Unsupported, as every form
+            // outside the subset the loop nest models is.
+            | Op::ClassNew { .. }
+            | Op::InstanceNew { .. }
+            | Op::InstanceGet { .. }
+            | Op::InstanceSet { .. }
+            | Op::InstanceCall { .. } => Err(at!(Unsupported)),
         }
     }
 

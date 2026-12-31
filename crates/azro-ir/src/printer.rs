@@ -6,7 +6,8 @@
 //! it is deterministic: equal structures print the same text.
 
 use crate::{
-    Block, Function, Instruction, Label, Module, Op, Param, SlotDecl, Terminator, ValueId,
+    Block, ClassDesc, Function, Instruction, Label, Module, Op, Param, SlotDecl, Terminator,
+    ValueId,
 };
 
 /// The column (from 0) at which the comment of a slot declaration starts, as
@@ -14,18 +15,44 @@ use crate::{
 const COMMENT_COLUMN: usize = 48;
 
 /// Prints a module: the header comment with its name, its slot declarations
-/// on the lines that follow, then its functions, each preceded by an empty
-/// line.
+/// on the lines that follow, its classes (AZ-0158), then its functions, each
+/// preceded by an empty line.
 pub fn print_module(module: &Module) -> String {
     let mut text = format!("; Azro Typed IR, slice 0, module {}\n", module.name);
     for slot in &module.slots {
         text.push_str(&slot_decl(slot, "mod "));
         text.push('\n');
     }
+    for class in &module.classes {
+        text.push_str(&print_class(class));
+        text.push('\n');
+    }
     for function in &module.functions {
         text.push('\n');
         text.push_str(&print_function(function));
     }
+    text
+}
+
+/// Prints a class (AZ-0158): `class @K(@Base): fields [f, ...], methods
+/// [m = @f, ...]`, the base in parentheses when the class has one. A class
+/// without a field or without a method writes the empty list.
+pub fn print_class(class: &ClassDesc) -> String {
+    let mut text = format!("class {}", class.name);
+    if let Some(base) = &class.base {
+        text.push_str(&format!("({base})"));
+    }
+    text.push_str(": fields [");
+    text.push_str(&class.fields.join(", "));
+    text.push_str("], methods [");
+    let methods = class
+        .methods
+        .iter()
+        .map(|(name, function)| format!("{name} = {function}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    text.push_str(&methods);
+    text.push(']');
     text
 }
 
@@ -112,6 +139,13 @@ fn instruction_line(instruction: &Instruction) -> String {
     if let Some(ty) = &instruction.ty {
         line.push_str(&format!(" -> {ty}"));
     }
+    // The catch target of a call follows its result type (AZ-0157).
+    if let Op::Call {
+        catch: Some(catch), ..
+    } = &instruction.op
+    {
+        line.push_str(&format!(" catch {catch}"));
+    }
     line.push_str(&format!(" {}\n", instruction.loc));
     line
 }
@@ -143,7 +177,7 @@ fn op_text(op: &Op) -> String {
         Op::DynTruthy { operand } => format!("dyn.truthy {operand}"),
         Op::Unary { op, operand } => format!("{op} {operand}"),
         Op::Binary { op, lhs, rhs } => format!("{op} {lhs}, {rhs}"),
-        Op::Call { callee, args } => format!("call {callee}({})", values(args)),
+        Op::Call { callee, args, .. } => format!("call {callee}({})", values(args)),
         Op::DynCall {
             callee,
             args,
@@ -189,6 +223,32 @@ fn op_text(op: &Op) -> String {
             format!("fn.closure {callee}, [{}]", values(captured))
         }
         Op::ClosureGet { env, index } => format!("closure.get {env}, {index}"),
+        Op::ClassNew { class, base } => match base {
+            Some(base) => format!("class.new {class}, [{base}]"),
+            None => format!("class.new {class}"),
+        },
+        Op::InstanceNew { class, args } => format!("instance.new {class}, [{}]", values(args)),
+        Op::InstanceGet { instance, name } => {
+            format!("instance.get {instance}, {}", string_literal(name))
+        }
+        Op::InstanceSet {
+            instance,
+            name,
+            value,
+        } => {
+            format!("instance.set {instance}, {}, {value}", string_literal(name))
+        }
+        Op::InstanceCall {
+            instance,
+            name,
+            args,
+        } => format!(
+            "instance.call {instance}, {}, [{}]",
+            string_literal(name),
+            values(args)
+        ),
+        Op::ErrTake => "err.take".to_owned(),
+        Op::ErrCode => "err.code".to_owned(),
     }
 }
 
@@ -236,6 +296,14 @@ fn terminator_line(terminator: &Terminator) -> String {
                 "raise.undefined {} => err()",
                 string_literal(name)
             ));
+            loc
+        }
+        Terminator::RaiseErr { code, text, loc } => {
+            line.push_str(&format!("raise.err {code}, {text} => err()"));
+            loc
+        }
+        Terminator::RaiseValue { value, loc } => {
+            line.push_str(&format!("raise.value {value} => err()"));
             loc
         }
         Terminator::RetErr => {

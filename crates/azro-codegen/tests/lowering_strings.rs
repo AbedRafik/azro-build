@@ -1737,3 +1737,171 @@ fn a_module_level_binding_registers_once_and_stores_into_its_slot_afterwards() {
     assert!(!text.contains("azro.global.handle."), "{text}");
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
+
+// The forms of the error text (AZ-0157): the lowered text of a guarded call
+// and of the three services the forms call. The module is hand-built: the
+// translation of the statements is not part of this slice.
+
+/// A module with a guarded call whose catch block reads the code, takes the
+/// text and re-raises the error, and a function that raises a value.
+fn errors_module() -> Module {
+    let at = azro_ir::SourceLoc::new(1, 1);
+    let ins = |result: Option<&str>, ty: Option<Type>, op: azro_ir::Op| azro_ir::Instruction {
+        result: result.map(ValueId::from),
+        ty,
+        op,
+        loc: at,
+    };
+    let block = |label: &str, instrs: Vec<azro_ir::Instruction>, term: azro_ir::Terminator| {
+        azro_ir::Block {
+            label: azro_ir::Label::from(label),
+            params: vec![],
+            instrs,
+            term,
+        }
+    };
+    let ret = || azro_ir::Terminator::Ret {
+        value: None,
+        loc: at,
+    };
+    let function = |name: &str, blocks: Vec<azro_ir::Block>| azro_ir::Function {
+        name: azro_ir::FnName::from(name),
+        params: vec![],
+        result: Type::None,
+        loc: Some(at),
+        slots: vec![],
+        blocks,
+    };
+    Module {
+        classes: vec![],
+        name: "errors".to_owned(),
+        slots: vec![],
+        functions: vec![
+            function("g", vec![block("entry", vec![], ret())]),
+            function(
+                "f",
+                vec![
+                    block(
+                        "entry",
+                        vec![ins(
+                            Some("r"),
+                            Some(Type::None),
+                            azro_ir::Op::Call {
+                                callee: azro_ir::FnName::from("g"),
+                                args: vec![],
+                                catch: Some(azro_ir::Label::from("c")),
+                            },
+                        )],
+                        ret(),
+                    ),
+                    block(
+                        "c",
+                        vec![
+                            ins(Some("k"), None, azro_ir::Op::ErrCode),
+                            ins(Some("e"), None, azro_ir::Op::ErrTake),
+                        ],
+                        azro_ir::Terminator::RaiseErr {
+                            code: ValueId::from("k"),
+                            text: ValueId::from("e"),
+                            loc: at,
+                        },
+                    ),
+                    block("err", vec![], azro_ir::Terminator::RetErr),
+                ],
+            ),
+            function(
+                "h",
+                vec![
+                    block(
+                        "entry",
+                        vec![
+                            azro_ir::Instruction {
+                                result: Some(ValueId::from("a")),
+                                ty: None,
+                                op: azro_ir::Op::ConstInt(3),
+                                loc: at,
+                            },
+                            ins(
+                                Some("ab"),
+                                Some(Type::Dynamic),
+                                azro_ir::Op::Box {
+                                    operand: ValueId::from("a"),
+                                },
+                            ),
+                        ],
+                        azro_ir::Terminator::RaiseValue {
+                            value: ValueId::from("ab"),
+                            loc: at,
+                        },
+                    ),
+                    block("err", vec![], azro_ir::Terminator::RetErr),
+                ],
+            ),
+        ],
+    }
+}
+
+fn lowered_errors_text() -> String {
+    let _guard = lock();
+    let ir = errors_module();
+    let options = options("errors_forms", Optimization::Default);
+    let compiled = compile_slice(&ir, &options).expect("the module lowers");
+    assert!(
+        compiled.ir_before.contains("_g(ptr %0)"),
+        "{}",
+        compiled.ir_before
+    );
+    compiled.ir_before
+}
+
+#[test]
+fn a_guarded_call_branches_to_its_catch_target_instead_of_the_error_block() {
+    let text = lowered_errors_text();
+    let lines: Vec<&str> = text.lines().map(str::trim_start).collect();
+    let call = lines
+        .iter()
+        .position(|line| line.starts_with("call void @azro_fn_") && line.contains("_g("))
+        .expect("the call of @g");
+    let branch = lines[call..]
+        .iter()
+        .find(|line| line.starts_with("br i1 "))
+        .expect("the conditional branch after the call");
+    let labels: Vec<&str> = branch.split("label ").skip(1).map(str::trim).collect();
+    assert_eq!(labels.len(), 2, "{branch}");
+    // The error goes to the catch target `c`, never to the error block.
+    // The lowering prefixes the label of a block with `b_`.
+    assert!(labels[0].starts_with("%b_c"), "{branch}");
+    assert!(!branch.contains("err"), "{branch}");
+}
+
+#[test]
+fn the_forms_of_the_error_text_call_their_services_with_the_right_arguments() {
+    let text = lowered_errors_text();
+    assert!(text.contains(abi::R42_DECLARE), "{text}");
+    assert!(text.contains(abi::R43_DECLARE), "{text}");
+    assert!(text.contains(abi::R44_DECLARE), "{text}");
+    assert_eq!(
+        count_text(&text, "call i32 @azro_err_take(ptr"),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count_text(&text, "call i32 @azro_err_restore(ptr"),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count_text(&text, "call i32 @azro_err_raise_value(ptr"),
+        1,
+        "{text}"
+    );
+    // The restore hands the code as an i32 after the context; the raise of a
+    // value hands the box alone.
+    let restore = text
+        .lines()
+        .find(|line| line.contains("call i32 @azro_err_restore("))
+        .expect("the call of R43");
+    assert!(restore.contains(", i32 "), "{restore}");
+    // `err.code` is a load at offset 0 of the thread state, widened to an int.
+    assert!(text.contains("sext i32 "), "{text}");
+}

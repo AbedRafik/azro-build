@@ -130,6 +130,7 @@ fn function(name: &str, params: Vec<Param>, result: Type, blocks: Vec<Block>) ->
 
 fn module(function: Function) -> Module {
     Module {
+        classes: Vec::new(),
         name: "loopnest".to_owned(),
         slots: Vec::new(),
         functions: vec![function],
@@ -653,6 +654,7 @@ fn recognize_refuses_what_the_subset_does_not_admit() {
         Op::Call {
             callee: FnName::from("f"),
             args: vec![v("i1")],
+            catch: None,
         },
         6,
     ));

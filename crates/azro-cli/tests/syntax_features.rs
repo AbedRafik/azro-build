@@ -91,6 +91,29 @@ mod in_the_subset {
         assert_eq!(out, expected);
     }
 
+    /// A class of the top level (AZ-0158): its constructor, a read of a
+    /// field, a method call, a store made outside the class and the call that
+    /// sees it.
+    #[test]
+    fn test_class() {
+        runs(
+            r#"
+            class Point
+                fn __init__(self, x, y)
+                    self.x = x
+                    self.y = y
+                fn sum(self)
+                    return self.x + self.y
+            let p = Point(1, 2)
+            ? p.x
+            ? p.sum()
+            p.x = 10
+            ? p.sum()
+        "#,
+            "1\n3\n12\n",
+        );
+    }
+
     #[test]
     fn test_print_shorthand() {
         runs("? \"hello\"", "hello\n");
@@ -286,6 +309,123 @@ mod outside_the_subset {
             "an interpolated string",
             7,
             7,
+        );
+    }
+}
+
+/// The constructs of a class outside the slice (AZ-0158): a class declared
+/// at the top level of the file translates; every refusal of the design is
+/// named where it stands, through the command as through the translation.
+mod the_class {
+    use super::*;
+
+    #[test]
+    fn test_base_class_outside_the_file() {
+        refused(
+            "class Dog(Animal)\n    pass\n",
+            "the top level of the file",
+            "a base class `Animal`, which is not a class of the file",
+            1,
+            1,
+        );
+    }
+
+    #[test]
+    fn test_base_class_declared_later() {
+        refused(
+            "class Dog(Animal)\n    pass\nclass Animal\n    pass\n",
+            "the top level of the file",
+            "a base class `Animal`, which is not a class of the file",
+            1,
+            1,
+        );
+    }
+
+    #[test]
+    fn test_class_attribute() {
+        refused(
+            "class Point\n    x = 1\n",
+            "the top level of the file",
+            "a statement of the body of a class other than a method definition or `pass`: a class \
+             attribute waits for a later slice",
+            2,
+            5,
+        );
+    }
+
+    #[test]
+    fn test_static_method() {
+        refused(
+            "class Point\n    fn make(x)\n        return x\n",
+            "the top level of the file",
+            "the method `make` of the class `Point`, whose first parameter is not `self`: a static \
+             method waits for a later slice",
+            2,
+            5,
+        );
+    }
+
+    #[test]
+    fn test_class_inside_a_block_of_the_top_level() {
+        refused(
+            "let c = 1\nif c != 0:\n    class Point:\n        pass\n",
+            "the top level of the file",
+            "a class definition inside a block of the top level: a class is declared at the top \
+             level of the file alone",
+            3,
+            5,
+        );
+    }
+
+    #[test]
+    fn test_class_inside_a_function() {
+        refused(
+            "fn f()\n    class Point:\n        pass\n",
+            "the function `f`",
+            "a class definition inside a function",
+            2,
+            5,
+        );
+    }
+
+    #[test]
+    fn test_store_outside_the_shape() {
+        refused(
+            "class Point\n    fn __init__(self)\n        pass\nlet p = Point()\np.x = 1\n",
+            "the top level of the file",
+            "a store of an attribute into a value whose class is not known: an instance holds the \
+             attributes its methods assign through `self`",
+            5,
+            1,
+        );
+    }
+
+    #[test]
+    fn test_attribute_of_a_value_of_another_kind() {
+        refused(
+            "let x = 1\n? x.y\n",
+            "the top level of the file",
+            "a field access",
+            2,
+            3,
+        );
+        refused(
+            "? \"abc\".upper()\n",
+            "the top level of the file",
+            "a call whose callee is not a name",
+            1,
+            3,
+        );
+    }
+
+    #[test]
+    fn test_keyword_argument_of_a_constructor() {
+        refused(
+            "class Point\n    pass\nlet p = Point(x = 1)\n",
+            "the top level of the file",
+            "a call with keyword arguments",
+            3,
+            9,
         );
     }
 }

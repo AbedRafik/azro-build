@@ -83,12 +83,62 @@ pub enum HeapError {
         /// The depth the comparison passed.
         max: usize,
     },
+    /// An attribute absent from an instance of a class, raised by R48, R49
+    /// and R50 (AZ-0158; the decision (450)), or asked of a box of another
+    /// kind. Code 19, `AZ_ERR_ATTRIBUTE`; `text` is the text of the retired
+    /// interpreter, ``attribute `<name>` not found on `<class or kind>` ``.
+    /// The text is composed once here and carried as one string, so the
+    /// error is no larger than the others: the walk of R35 recurses to its
+    /// depth limit with a `HeapError` in every frame.
+    Attribute {
+        /// The text of the error.
+        text: String,
+    },
+    /// An attribute store into a value of a kind that holds no attribute
+    /// (R49 on a box that is no instance): the type of the value, as the
+    /// retired interpreter named it. Code 8, `AZ_ERR_TYPE`, with the text
+    /// `type error: <type> does not support attribute assignment`.
+    AttributeStore {
+        /// The type of the value, in lower case.
+        ty: String,
+    },
+    /// A comparison (R35) of two values one of which is an instance (the
+    /// decision (454)): the kinds of the two operands, left first and joined
+    /// by `and`. Code 8, `AZ_ERR_TYPE`, with the text of the retired
+    /// interpreter for an operator it does not define, `unsupported operand
+    /// types for Eq: <left> and <right>`.
+    UnsupportedOperands {
+        /// The kinds of the two operands, as `left and right`.
+        operands: String,
+    },
     /// The collector failed in a way the runtime cannot recover from; the
     /// string says how. Code 7, `AZ_ERR_INTERNAL`.
     Runtime(String),
 }
 
 impl HeapError {
+    /// The error 19 for the attribute `name` asked of `ty`, a class or a
+    /// kind (AZ-0158): its text is that of the retired interpreter.
+    #[must_use]
+    pub fn missing_attribute(name: &str, ty: &str) -> Self {
+        Self::Attribute {
+            text: RuntimeError::AttributeNotFound {
+                attr: name.to_owned(),
+                ty: ty.to_owned(),
+            }
+            .to_string(),
+        }
+    }
+
+    /// The refusal of `==` on two operands one of which is an instance (the
+    /// decision (454)): `left` and `right` are the kinds of the operands.
+    #[must_use]
+    pub fn instance_operands(left: &str, right: &str) -> Self {
+        Self::UnsupportedOperands {
+            operands: format!("{left} and {right}"),
+        }
+    }
+
     /// The `AZ_ERR_*` code of the error, which the entry stores in the thread
     /// state before it returns.
     #[must_use]
@@ -103,6 +153,8 @@ impl HeapError {
             Self::Key { .. } => err::KEY,
             Self::Unhashable { .. } => err::TYPE,
             Self::ComparisonTooDeep { .. } => err::VALUE,
+            Self::Attribute { .. } => err::ATTRIBUTE,
+            Self::AttributeStore { .. } | Self::UnsupportedOperands { .. } => err::TYPE,
         }
     }
 
@@ -137,6 +189,15 @@ impl HeapError {
                 msg: format!("comparison nested deeper than {max}"),
             }
             .to_string(),
+            Self::Attribute { text } => text.clone(),
+            Self::AttributeStore { ty } => RuntimeError::TypeError {
+                msg: format!("{ty} does not support attribute assignment"),
+            }
+            .to_string(),
+            Self::UnsupportedOperands { operands } => RuntimeError::TypeError {
+                msg: format!("unsupported operand types for Eq: {operands}"),
+            }
+            .to_string(),
             Self::Runtime(detail) => format!("internal error: the managed heap failed: {detail}"),
         }
     }
@@ -166,6 +227,36 @@ mod tests {
         assert_eq!(err::INDEX, 17);
         assert_eq!(err::KEY, 18);
         assert_eq!(err::VALUE, 9);
+        assert_eq!(
+            err::ATTRIBUTE,
+            19,
+            "the code of a missing attribute (the decision (450))"
+        );
+        let attribute = HeapError::missing_attribute("z", "Point");
+        assert_eq!(attribute.code(), err::ATTRIBUTE);
+        assert_eq!(attribute.text(), "attribute `z` not found on `Point`");
+        let on_a_kind = HeapError::missing_attribute("x", "int");
+        assert_eq!(on_a_kind.text(), "attribute `x` not found on `int`");
+        // The three errors of the class are no larger than the others: the
+        // walk of R35 carries a `HeapError` in every frame of its recursion.
+        assert_eq!(
+            std::mem::size_of::<HeapError>(),
+            std::mem::size_of::<String>() + 8
+        );
+        let store = HeapError::AttributeStore {
+            ty: "int".to_owned(),
+        };
+        assert_eq!(store.code(), err::TYPE);
+        assert_eq!(
+            store.text(),
+            "type error: int does not support attribute assignment"
+        );
+        let operands = HeapError::instance_operands("instance", "int");
+        assert_eq!(operands.code(), err::TYPE);
+        assert_eq!(
+            operands.text(),
+            "type error: unsupported operand types for Eq: instance and int"
+        );
         assert_eq!(HeapError::ComparisonTooDeep { max: 512 }.code(), err::VALUE);
         assert_eq!(
             HeapError::ComparisonTooDeep { max: 512 }.text(),

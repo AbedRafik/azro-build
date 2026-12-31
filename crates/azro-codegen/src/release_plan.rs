@@ -974,6 +974,16 @@ pub(crate) fn reachable(function: &Function) -> HashSet<&str> {
             .instrs
             .iter()
             .any(|instruction| raises(&instruction.op));
+        // The catch target of a call is an edge of its block (AZ-0157).
+        for instruction in &block.instrs {
+            if let azro_ir::Op::Call {
+                catch: Some(target),
+                ..
+            } = &instruction.op
+            {
+                pending.push(target.as_str());
+            }
+        }
         match &block.term {
             azro_ir::Terminator::Jump { target, .. } => pending.push(target.as_str()),
             azro_ir::Terminator::Br {
@@ -987,7 +997,9 @@ pub(crate) fn reachable(function: &Function) -> HashSet<&str> {
             azro_ir::Terminator::Ret { .. } | azro_ir::Terminator::RetErr => {}
             azro_ir::Terminator::Raise { .. }
             | azro_ir::Terminator::RaiseType { .. }
-            | azro_ir::Terminator::RaiseUndefined { .. } => raising = true,
+            | azro_ir::Terminator::RaiseUndefined { .. }
+            | azro_ir::Terminator::RaiseErr { .. }
+            | azro_ir::Terminator::RaiseValue { .. } => raising = true,
         }
     }
     if raising && by_label.contains_key(ERROR_BLOCK) {
@@ -1045,6 +1057,13 @@ fn raises(op: &azro_ir::Op) -> bool {
             // status and the lowering takes the error edge on a failure.
             | Op::FnClosure { .. }
             | Op::ClosureGet { .. }
+            // The class forms (AZ-0158): R46 to R50 return a status and the
+            // lowering takes the error edge on a failure.
+            | Op::ClassNew { .. }
+            | Op::InstanceNew { .. }
+            | Op::InstanceGet { .. }
+            | Op::InstanceSet { .. }
+            | Op::InstanceCall { .. }
     )
 }
 
@@ -1251,6 +1270,8 @@ fn reads(op: &Op) -> Vec<&ValueId> {
         | Op::LoadGlobal { .. }
         | Op::LoadLocal { .. }
         | Op::FnRef { .. } => Vec::new(),
+        // The two reads of the pending error read no value (AZ-0157).
+        Op::ErrTake | Op::ErrCode => Vec::new(),
         Op::Box { operand }
         | Op::Unbox { operand }
         | Op::KindTest { operand, .. }
@@ -1311,6 +1332,18 @@ fn reads(op: &Op) -> Vec<&ValueId> {
         Op::ListNew { elements } | Op::TupleNew { elements } => elements.iter().collect(),
         Op::DictNew { keys, values } => keys.iter().chain(values).collect(),
         Op::FnClosure { captured, .. } => captured.iter().collect(),
+        // The class forms (AZ-0158): the base of a class, the class and the
+        // arguments of a creation, an instance, the value of a store, and the
+        // instance and the arguments of a method call.
+        Op::ClassNew { base, .. } => base.iter().collect(),
+        Op::InstanceNew { class, args } => std::iter::once(class).chain(args.iter()).collect(),
+        Op::InstanceGet { instance, .. } => vec![instance],
+        Op::InstanceSet {
+            instance, value, ..
+        } => vec![instance, value],
+        Op::InstanceCall { instance, args, .. } => {
+            std::iter::once(instance).chain(args.iter()).collect()
+        }
     }
 }
 
@@ -1516,6 +1549,8 @@ fn handle_store(
     match (&instruction.op, instruction.ty.as_ref()) {
         (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_) | Type::Function)) => Some(true),
         (Op::Call { .. }, Some(Type::Str)) if built.contains(result) => Some(true),
+        // The text of a pending error is a managed string whose handle the function releases (AZ-0157).
+        (Op::ErrTake, _) => Some(true),
         (Op::DynCall { .. }, _) => Some(true),
         (
             Op::ListNew { .. }
