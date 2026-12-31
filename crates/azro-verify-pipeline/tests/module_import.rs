@@ -389,12 +389,24 @@ fn a_bound_name_as_a_value_is_refused_by_name() {
         (
             "import math\n? math\n",
             "`math`, which an import binds to the module `math`: the native path calls its \
-             functions (`math.sqrt(x)`) and gives no value to a module",
+             functions (`math.pi()` and `math.sqrt(x)`) and gives no value to a module",
+        ),
+        (
+            "import list\n? list\n",
+            "`list`, which an import binds to the module `list`: the native path calls its \
+             functions (`list.filter(xs, f)`, `list.map(xs, f)` and `list.sum(xs)`) and gives no \
+             value to a module",
         ),
         (
             "import math\n? math.sqrt\n",
             "`math.sqrt`, an attribute of the module `math`: the native path calls its names \
-             (`math.sqrt(x)`, `math.pi()`) and gives no value to a module or to its functions",
+             (`math.pi()` and `math.sqrt(x)`) and gives no value to a module or to its functions",
+        ),
+        (
+            "import list\n? list.sqrt\n",
+            "`list.sqrt`, an attribute of the module `list`: the native path calls its names \
+             (`list.filter(xs, f)`, `list.map(xs, f)` and `list.sum(xs)`) and gives no value to a \
+             module or to its functions",
         ),
         (
             "from math import sqrt\n? sqrt\n",
