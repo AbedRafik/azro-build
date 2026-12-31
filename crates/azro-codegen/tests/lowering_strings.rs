@@ -770,21 +770,21 @@ fn the_concatenation_runs_natively() {
 /// The text of the function `name` of a lowered module, from its `define` to
 /// its closing brace.
 fn function_text<'t>(text: &'t str, name: &str) -> &'t str {
-    // The `define` line of the function, not a call of it in an earlier one;
-    // the backend mangles the name (`@azro_fn_<n>_<module>_<n>_<name>`), so
+    // The `define` line of the function, not a call of it in an earlier one.
+    // The backend mangles the name (`@azro_fn_<n>_<module>_<n>_<name>`), so
     // the line is the one whose name ends in `_<name>(`. The module body is
     // the one exception: it lowers to the program entry `azro_program_main`
     // (`abi::PROGRAM_ENTRY`), the only export of the object, whatever the
-    // name of its module.
-    let name = if name == "module" {
-        abi::PROGRAM_ENTRY
+    // name of its module; its line names `@azro_program_main(`, with no
+    // mangling and no separator before the name.
+    let needle = if name == "module" {
+        format!("@{}(", abi::PROGRAM_ENTRY)
     } else {
-        name
+        format!("_{name}(")
     };
-    let suffix = format!("_{name}(");
     let start = text
         .lines()
-        .position(|line| line.starts_with("define ") && line.contains(&suffix))
+        .position(|line| line.starts_with("define ") && line.contains(&needle))
         .unwrap_or_else(|| panic!("no function `{name}` in the module: {text}"));
     let offset: usize = text.lines().take(start).map(|line| line.len() + 1).sum();
     let end = offset + text[offset..].find("\n}").expect("the end of the function") + 2;
