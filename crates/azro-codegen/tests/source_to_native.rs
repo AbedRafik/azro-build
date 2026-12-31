@@ -617,6 +617,12 @@ case!(
 );
 case!(for_range_compiles_from_source, "for_range");
 case!(syntax_range_step_compiles_from_source, "syntax_range_step");
+case!(slice_list_compiles_from_source, "slice_list");
+case!(slice_empty_compiles_from_source, "slice_empty");
+case!(
+    slice_bound_type_error_compiles_from_source,
+    "slice_bound_type_error"
+);
 case!(syntax_closure_compiles_from_source, "syntax_closure");
 
 /// The closure tests of AZ-0066, slice 2: a program run natively, whose
@@ -773,6 +779,28 @@ fn an_error_of_the_callback_of_the_module_keeps_the_output_of_the_calls() {
     }
 }
 
+/// AZ-0066: a slice taken inside a function on a list the function received
+/// as a parameter builds a copy, never a view: the append to the original
+/// after the call leaves the copy unchanged, the original keeps its append,
+/// and the two are not the same object. The values follow the recorded rules
+/// of `slice_list` (a slice is a new list; an append to the original leaves
+/// the copy) and of `list_append`.
+#[test]
+fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
+    let output = native_source(
+        "fn tail(xs: list)\n    ys = xs[2:]\n    return ys\n\nxs = [0, 1, 2, 3, 4, 5]\nys = tail(xs)\nxs.append(6)\n? ys\n? xs\n? ys is xs\n",
+        "list_slice_parameter",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "[2, 3, 4, 5]\n[0, 1, 2, 3, 4, 5, 6]\nfalse\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
 /// The list of [`ACCEPTED`] is the complement of the refused cases. The
 /// accepted cases of L0 include `syntax_first_class_functions` (AZ-0066,
 /// slice 1: a function value and a call through a value) and
@@ -786,11 +814,15 @@ fn an_error_of_the_callback_of_the_module_keeps_the_output_of_the_calls() {
 /// slice 4e); `syntax_membership_and_identity` joined L0 (slice 4e);
 /// `syntax_import` joined L0 (AZ-0121, slice 1); the seven cases of the range
 /// (AZ-0066: `range_literal` and its four variants, `for_range` and
-/// `syntax_range_step`) joined L1.
+/// `syntax_range_step`) and the three cases of the slice of a list that
+/// translate (AZ-0066: `slice_list`, `slice_empty` and
+/// `slice_bound_type_error`; `slice_step_zero` prints before it fails and
+/// is refused by name, since no entry of the runtime raises its error)
+/// joined L1.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 41);
-    assert_eq!(source::ACCEPTED_L1.len(), 54);
+    assert_eq!(source::ACCEPTED_L1.len(), 57);
 }
 
 macro_rules! refused {

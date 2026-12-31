@@ -112,6 +112,10 @@ pub const ACCEPTED_L1: &[&str] = &[
     "range_literal_type_error",
     "for_range",
     "syntax_range_step",
+    // The slice of a list (AZ-0066).
+    "slice_list",
+    "slice_empty",
+    "slice_bound_type_error",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
