@@ -674,21 +674,29 @@ impl Parser {
         let _ = self.eat(&TokenKind::Colon);
     }
 
+    /// True at the end of the line, of the file or of the block (the
+    /// decisions (525) and (535)): the lexer emits a `Dedent` before `Eof`
+    /// when a file ends inside a block, so a line that ends a file without
+    /// its final newline is closed by a `Dedent`, not by a line ending.
+    fn at_end_of_line(&self) -> bool {
+        matches!(
+            self.peek(),
+            TokenKind::Newline | TokenKind::Eof | TokenKind::Dedent
+        )
+    }
+
     /// `return`, bare or with its values: `return a, b` is `return (a, b)`
     /// (the decision (519)); the value is read by [`Parser::returned_value`].
     /// A bare `return` ends where its list ends, at the end of the line, of
-    /// the file or of the block (the decision (525)): the lexer emits a
-    /// `Dedent` before `Eof` when a file ends inside a block.
+    /// the file or of the block (the decision (525),
+    /// [`Parser::at_end_of_line`]).
     fn parse_return(&mut self) -> Result<Stmt, ParseError> {
         if self.fn_depth == 0 {
             return Err(ParseError::ReturnOutsideFunction { loc: self.loc() });
         }
         let start = self.span();
         self.advance();
-        let val = if matches!(
-            self.peek(),
-            TokenKind::Newline | TokenKind::Eof | TokenKind::Dedent
-        ) {
+        let val = if self.at_end_of_line() {
             None
         } else {
             Some(self.returned_value()?)
@@ -729,10 +737,7 @@ impl Parser {
         let mut items = vec![first];
         // The end of the line, of the file or of the block ends the list: the
         // last comma eaten is then a trailing one.
-        while !matches!(
-            self.peek(),
-            TokenKind::Newline | TokenKind::Eof | TokenKind::Dedent
-        ) {
+        while !self.at_end_of_line() {
             if matches!(self.peek(), TokenKind::Comma) {
                 return Err(comma_without_value(self, NO_VALUE_BETWEEN));
             }
@@ -1123,7 +1128,10 @@ impl Parser {
         }
     }
 
-    /// One contract clause, up to the end of its line.
+    /// One contract clause, up to the end of its line; that end may be the
+    /// one of the file or of the block (the decision (535)): one clause is
+    /// written on one line, and a token that follows it on that line is
+    /// refused.
     fn parse_contract_clause(&mut self, kind: ContractKind) -> Result<ContractClause, ParseError> {
         let start = self.span();
         let expr = match kind {
@@ -1152,7 +1160,7 @@ impl Parser {
             }
         };
         let end = expr.span;
-        if !matches!(self.peek(), TokenKind::Newline | TokenKind::Eof) {
+        if !self.at_end_of_line() {
             return Err(ParseError::Expected {
                 loc: self.loc(),
                 expected: "the end of the clause: one clause is written on one line".to_string(),
