@@ -122,8 +122,8 @@ fn a_str_parameter_a_concatenation_and_a_slice_chain_the_forms() {
 }
 
 /// Inside a function, `for c in "abc"` is an index loop over `str.len` with
-/// `str.get`, never a list built from the characters (at the top level the
-/// loop over a string stays refused, a recorded limit of AZ-0164).
+/// `str.get`, never a list built from the characters; at the top level of a
+/// file the same loop translates since AZ-0178 (`top_level_string_loop.rs`).
 #[test]
 fn a_for_over_a_string_inside_a_function_is_an_index_loop() {
     let ops = ops(&accepted(
