@@ -2404,6 +2404,7 @@ fn the_limits_of_upper_and_split_stop_the_program_with_the_size_limit() {
         "{output:?}"
     );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
 /// AZ-0184 (the decision (539)): a module body that prints four lists of
 /// 4,000 zeros one after the other runs on the smallest heap the collector
 /// serves (`AZRO_HEAP_BYTES=312k`). Each list is a temporary, a value no name
