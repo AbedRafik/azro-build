@@ -627,12 +627,13 @@ pub enum Op {
     /// the errors of R18.
     StrGet { string: ValueId, index: ValueId },
     /// `str.slice %s, %a, %b, %c -> dynamic` (AZ-0164): the scalar values of
-    /// the string box `%s` from the index `%a` included to `%b`, excluded for
-    /// a positive step `%c` and included for a negative one, as the
-    /// translation settles them for a list (`slice_bounds`), as a new managed
-    /// string box `AZVK_STR` built through R53. A slice never raises the error
-    /// 17. Raises: the error edge of a box of another kind and of the errors
-    /// of R18.
+    /// the string box `%s` from the index `%a` included to the stop `%b`
+    /// excluded in the direction of the step `%c`, as the reference walks a
+    /// slice, with the bounds settled as the translation settles them for a
+    /// list (`slice_bounds`: an omitted stop is `n` for a positive step and
+    /// `-1` for a negative one), as a new managed string box `AZVK_STR`
+    /// built through R53. A slice never raises the error 17. Raises: the
+    /// error edge of a box of another kind and of the errors of R18.
     StrSlice {
         string: ValueId,
         start: ValueId,
