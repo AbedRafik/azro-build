@@ -12,8 +12,8 @@
 //! The Typed IR is hand-built with [`common::FnBuilder`], in the shape the
 //! typed frontend builds `+` on two `str` values: each operand boxed to
 //! `dynamic`, then `dyn.binop AZOP_ADD` on the two boxes (4.11).
-#![cfg(feature = "llvm23-1")]
 
+#![cfg(feature = "llvm23-1")]
 mod common;
 
 use std::path::PathBuf;
@@ -217,13 +217,9 @@ fn the_concatenation_calls_r18_prints_through_r3_and_every_exit_releases_through
             if text.as_str() == before.as_str() {
                 every_exit_releases(text, 0, 2);
             } else {
-                // The pipeline may promote a slot and dissolve the store of
-                // no handle: it keeps each release.
-                assert_eq!(
-                    count_text(text, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
-                    count_text(&before, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
-                    "the pipeline keeps each release:\n{text}"
-                );
+                // The pipeline merges the releases at the end of a statement
+                // into the release of the return that follows them.
+                every_exit_releases(text, 1, 0);
             }
         }
         let _ = std::fs::remove_dir_all(&options.out_dir);
@@ -270,16 +266,9 @@ fn a_managed_string_concatenates_again_and_every_exit_releases_both_handles() {
         if text.as_str() == compiled.ir_before.as_str() {
             every_exit_releases(text, 0, 2);
         } else {
-            // The pipeline may promote a slot and dissolve the store of
-            // no handle: it keeps each release.
-            assert_eq!(
-                count_text(text, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
-                count_text(
-                    &compiled.ir_before,
-                    &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)
-                ),
-                "the pipeline keeps each release:\n{text}"
-            );
+            // The pipeline merges the releases at the end of a statement
+            // into the release of the return that follows them.
+            every_exit_releases(text, 3, 0);
         }
     }
     let _ = std::fs::remove_dir_all(&options.out_dir);
@@ -1977,11 +1966,12 @@ fn the_forms_of_the_error_text_call_their_services_with_the_right_arguments() {
 }
 
 /// The text the take builds is a managed string: its handle is registered
-/// for the whole function, so every exit of a body whose catch block takes
-/// the error and returns releases exactly one handle through R19 (rule M5),
-/// the error edge included. The body is the module body, which has no
-/// call-depth bracket: its exits are the normal return, the catch block and
-/// the error edge.
+/// for the whole function, so the error edge of a body releases it through
+/// R19 (rule M5). The catch block takes the error and returns at once: the
+/// text is a temporary of its statement, released at its end (AZ-0184), and
+/// the returns release nothing of it. The body is the module body, which has
+/// no call-depth bracket: its exits are the normal return, the catch block
+/// and the error edge.
 #[test]
 fn every_exit_of_the_body_that_takes_the_error_releases_the_handle_of_the_take() {
     let _guard = lock();
@@ -2022,7 +2012,7 @@ fn every_exit_of_the_body_that_takes_the_error_releases_the_handle_of_the_take()
         .skip(start)
         .collect::<Vec<_>>()
         .join("\n");
-    every_exit_releases(&lowered, 1, 3);
+    every_exit_releases(&lowered, 0, 3);
 }
 
 /// AZ-0161: an interpolated string from source lowers to one call of R51 per

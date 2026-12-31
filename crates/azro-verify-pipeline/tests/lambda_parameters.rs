@@ -8,8 +8,8 @@
 //! the translation admits (`int`, `float`, `bool`, `str`, `list`, `dict`,
 //! `function`), and one that the body calls is `function`. A box given to a
 //! scalar parameter of a function of the file at a direct call is admitted.
-//! A parameter with a default value stays refused, as does an annotation of
-//! another type. A parameter without annotation of a named
+//! A parameter with a default value is admitted (AZ-0167;
+//! `default_arguments.rs`), as an annotation of another type is refused. A parameter without annotation of a named
 //! function stays `int` (D0025): the asymmetry is recorded, not lifted here.
 
 use azro_ir::Type;
@@ -185,18 +185,21 @@ fn an_annotated_parameter_has_the_type_of_its_annotation() {
     assert!(printed.contains(" = dyn.call %g.p, ["), "{printed}");
 }
 
-/// A default value stays refused, and an annotation that names no kind the
+/// A default value is admitted (AZ-0167), its parameter keeping the type
+/// `dynamic` of a lambda's, and an annotation that names no kind the
 /// translation admits is refused by name, with the parameter.
 #[test]
-fn a_default_value_or_another_annotation_is_refused_by_name() {
-    let diagnostic = refused("let f = (a, b = 10) => a + b\n");
+fn a_default_value_is_admitted_and_another_annotation_is_refused_by_name() {
+    let lifted = lambdas("let f = (a, b = 10) => a + b\n? f(1)\n");
+    assert_eq!(lifted.len(), 1);
+    let (lambda, _) = &lifted[0];
+    assert_eq!(lambda.params.len(), 2);
+    assert_eq!(lambda.params[1].ty, Type::Dynamic);
     assert!(
-        diagnostic
-            .message
-            .contains("a lambda whose parameter `b` has a default value"),
-        "{diagnostic:?}"
+        print_module(&translated("let f = (a, b = 10) => a + b\n? f(1)\n"))
+            .contains(" = call @<default of b in <lambda 1:9>>() -> int"),
+        "the call that omits the argument evaluates the default"
     );
-    assert_eq!((diagnostic.line, diagnostic.column), (1, 9));
     // A name that is no kind the translation admits.
     let source = "let f = (a: foo) => a\n";
     let diagnostic = refused(source);

@@ -1406,6 +1406,8 @@ fn terminator_reads(term: &azro_ir::Terminator) -> Vec<&ValueId> {
         azro_ir::Terminator::RaiseType { lhs, rhs, .. } => {
             std::iter::once(lhs).chain(rhs.iter()).collect()
         }
+        azro_ir::Terminator::RaiseErr { code, text, .. } => vec![code, text],
+        azro_ir::Terminator::RaiseValue { value, .. } => vec![value],
         _ => Vec::new(),
     }
 }
@@ -1657,6 +1659,24 @@ fn dominators<'a>(
     dominators
 }
 
+/// Whether the lowering of `instruction` opens a handle slot for its result
+/// whatever its callees are, as [`handle_store`] tells it, with one exception:
+/// the slot of a call whose result is a `str` exists only when its callee
+/// builds the string it returns, which the function alone does not tell
+/// ([`crate::abi::string_plan`] takes the result of such a call for a possible
+/// built string), so the plan leaves that result to the exits. The
+/// concatenations of a function are known from its own rows.
+fn frame_slot(
+    instruction: &azro_ir::Instruction,
+    concatenations: &BTreeSet<&str>,
+    built: &BTreeSet<&str>,
+) -> Option<bool> {
+    if matches!(instruction.op, Op::Call { .. }) && instruction.ty.as_ref() == Some(&Type::Str) {
+        return None;
+    }
+    handle_store(instruction, concatenations, built)
+}
+
 /// The values whose box may carry the handle the slot of `result` holds: a
 /// copy of `result` through a block parameter, the box of a call that
 /// received such a value and may give it back with its handle, and the box of
@@ -1862,7 +1882,7 @@ pub fn binding_releases(function: &Function) -> BTreeMap<String, Vec<&str>> {
     let makers: Vec<&str> = by_label
         .values()
         .flat_map(|block| block.instrs.iter())
-        .filter(|instruction| handle_store(instruction, concatenations, built).is_some())
+        .filter(|instruction| frame_slot(instruction, concatenations, built).is_some())
         .filter_map(|instruction| instruction.result.as_ref().map(ValueId::as_str))
         .collect();
     // The stores into a module-level slot, with their block and index.
@@ -1959,9 +1979,13 @@ impl<'a> TemporaryReleases<'a> {
 ///   is not touched twice: the binding roots its value from the store on;
 /// - a maker of a loop is left to the loop rule ([`store_releases`]): its
 ///   slot runs again, and a value of one iteration may still be read by the
-///   next.
+///   next;
+/// - a call whose result is a `str` is no maker here ([`frame_slot`]): its
+///   slot depends on its callee, which the function alone does not tell.
 ///
-/// The statement of a maker is read from the location of its row: the rows
+/// A value a raising terminator reads, the text of a `raise.err` or the box
+/// of a `raise.value`, is live up to that terminator. The statement of a
+/// maker is read from the location of its row: the rows
 /// of its line in its block. A statement whose value crosses the boundary of
 /// a block, a conditional expression, holds it live. The module body alone
 /// is served: the locals of a function release nothing here.
@@ -1990,7 +2014,7 @@ pub fn temporary_releases(function: &Function) -> TemporaryReleases<'_> {
             continue;
         }
         for instruction in &block.instrs {
-            if handle_store(instruction, concatenations, built).is_none() {
+            if frame_slot(instruction, concatenations, built).is_none() {
                 continue;
             }
             let Some(maker) = instruction.result.as_ref().map(ValueId::as_str) else {
@@ -2520,6 +2544,47 @@ mod temporary_release_tests {
         let source = "let i = 0\nwhile i < 3\n    ? [i]\n    i = i + 1\n";
         assert!(released(source).is_empty());
         assert_eq!(super::store_releases(&functions(source)["module"]).len(), 1);
+    }
+
+    /// A call whose result is a `str` is no maker for this rule: its slot
+    /// exists only when its callee builds the string it returns, which the
+    /// function alone does not tell, and the lowering opens none for a
+    /// callee that returns a static string. The call of a callee that
+    /// builds its string is a temporary.
+    #[test]
+    fn a_call_whose_result_is_a_str_is_no_maker() {
+        let translated = functions(
+            "fn pick(n)\n    if n\n        return \"zed\"\n    return \"abc\"\n? pick(0)\n",
+        );
+        assert!(
+            temporary_releases(&translated["module"])
+                .makers()
+                .is_empty()
+        );
+        // A callee that builds the string it returns: the call is a
+        // temporary, printed at once, and its slot exists.
+        let source = "fn g()\n    return \"a\" + \"b\"\n? g()\n";
+        assert_eq!(
+            released(source),
+            [("@3:1".to_owned(), vec!["Call".to_owned()])]
+        );
+        let translated = functions(source);
+        assert!(binding_releases(&translated["module"]).is_empty());
+    }
+
+    /// A value a raising terminator reads is live up to the terminator: the
+    /// text a `finally` takes from the pending error hands to `raise.err`
+    /// is no temporary, although its row is the last of its line in its block.
+    #[test]
+    fn a_value_a_raising_terminator_reads_keeps_its_slot() {
+        let source = "? \"start\"\ntry\n    ? 1 // 0\nfinally\n    ? \"done\"\n? \"after\"\n";
+        let functions = functions(source);
+        let temporaries = temporary_releases(&functions["module"]);
+        assert!(
+            temporaries.makers().is_empty(),
+            "{:?}",
+            temporaries.makers()
+        );
     }
 
     /// The locals of a function release nothing here: a temporary of a

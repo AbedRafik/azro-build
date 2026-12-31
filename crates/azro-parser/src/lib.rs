@@ -2164,10 +2164,11 @@ impl Parser {
                 "the parentheses of a function are required, also for a function without parameter: write `fn {name}()`"
             );
         }
-        if !matches!(
-            self.peek(),
-            TokenKind::Newline | TokenKind::Eof | TokenKind::Arrow
-        ) {
+        // The names are followed by the end of the line, of the file or of
+        // the block, or by the arrow of a return type: the kept form is
+        // exact (AZ-0189); anything else — a type, a default — makes it
+        // general.
+        if !(matches!(self.peek(), TokenKind::Arrow) || self.at_end_of_line()) {
             return format!("the parameters of `fn {name}` are written between parentheses");
         }
         let list = names.join(", ");
