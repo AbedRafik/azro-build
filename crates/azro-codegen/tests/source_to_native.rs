@@ -1960,40 +1960,41 @@ fn a_signal_in_the_body_of_a_finally_is_refused_by_name() {
     }
 }
 
-/// AZ-0160 (C5 of the review VERIFY-81): sixteen bindings each take a list
-/// of 4,000 elements and then a scalar, on the smallest heap the collector
-/// serves and under the hook; a function reads them all. The store of the
-/// scalar empties the slot of its binding, the list is reclaimed by the pause
-/// before the next allocation, and one value of a binding is live at a time.
-/// A branch on a constant keeps every list rooted in the slot of its binding
-/// (a store with a handle takes the slot again and accumulates nothing: the
-/// leak of C5 is one value per binding, held while the binding has a value
-/// without a handle): more than 500 KiB stay live on a heap of 312k and the
-/// program ends with the error 15. A built string in place of a list is not
-/// the shape: a string of 128 KiB on the smallest heap does not end under the
-/// hook (the dispatch 52993604270), which AZ-0173 records.
+/// AZ-0160 (C5 of the review VERIFY-81): a store of a value without a handle
+/// into a module-level binding frees the value its slot rooted, seen on the
+/// smallest heap the collector serves. A branch on a constant keeps one value
+/// per binding rooted, the one before the store without a handle, until the
+/// next store with a handle. A value built by the module body stays rooted by
+/// the slot of its maker until the module body ends, so the kept value shows
+/// only where that slot is released before: an instruction that runs again in
+/// a loop releases the handle of its round before (AZ-0154). The loop has two
+/// rounds: in the first a built string of 96,000 bytes goes from `t` into `s`
+/// through the arm `then`; in the second the string is built again (the slot
+/// of the maker lets the first round go) and the arm `else` stores a static
+/// string into `s`, which empties the slot of `s`. A built string of 128,000
+/// bytes is then asked for: with the string of the first round gone, 96,000
+/// bytes are live and it fits on the heap of 312k; still rooted, 192,000 bytes
+/// are live and the allocation is refused, the error 15. The hook of the heap
+/// stays off: near a full heap a small allocation does not end under it,
+/// while an allocation that cannot fit is refused at once (the dispatch
+/// 53003029787). A list in place of a string is refused: a loop may not
+/// assign a binding that holds a boxed value (RTMEM-37).
 #[test]
-fn a_scalar_store_to_a_module_level_binding_frees_the_list_of_its_slot() {
-    let elements = (0..4000)
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let list = format!("[{elements}]");
-    let mut source = String::new();
-    for k in 0..16 {
-        source += &format!("xs{k} = {list}\nxs{k} = 0\n");
-    }
-    let names = (0..16)
-        .map(|k| format!("xs{k}"))
-        .collect::<Vec<_>>()
-        .join(" + ");
-    source += &format!("fn f()\n    return {names}\n? f()\n");
-    let env = vec![
-        ("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1"),
-        ("AZRO_HEAP_BYTES", "312k"),
-    ];
-    let output = native_source_with_env(&source, "binding_scalar_frees_the_slot", &env);
-    assert_eq!(stdout_of(&output), "0\n", "{output:?}");
+fn a_scalar_store_to_a_module_level_binding_frees_the_string_of_its_slot() {
+    let text = |byte: char, len: usize| std::iter::repeat_n(byte, len).collect::<String>();
+    let (c, d) = (text('c', 48_000), text('d', 48_000));
+    let (e, f) = (text('e', 64_000), text('f', 64_000));
+    let source = format!(
+        "s = \"x\"\nlet i = 0\nwhile i < 2\n    t = \"{c}\" + \"{d}\"\n    if i == 0\n        \
+         s = t\n    else\n        s = \"y\"\n    i = i + 1\nu = \"{e}\" + \"{f}\"\nfn f()\n    \
+         ? s\n    return len(u)\n? f()\n"
+    );
+    let output = native_source_with_env(
+        &source,
+        "binding_scalar_frees_the_slot",
+        &[("AZRO_HEAP_BYTES", "312k")],
+    );
+    assert_eq!(stdout_of(&output), "y\n128000\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
