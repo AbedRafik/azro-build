@@ -125,20 +125,29 @@ mod outside_the_subset {
 
     #[test]
     fn test_pipeline_operator() {
-        refused(
-            r#"
+        // A bare right side of the pipeline stays outside the subset; the
+        // form `x |> f(args)` is translated (AZ-0121).
+        let src = r#"
             fn double(x)
                 x * 2
             fn add_one(x)
                 x + 1
             let result = 5 |> double |> add_one
             ? result
-        "#,
-            "a pipeline whose right side is not a call",
-            "a pipeline",
-            5,
-            14,
-        );
+        "#;
+        let (_file, out, err, ok) = run_src(src);
+        assert!(!ok, "{src}\n{err}");
+        assert!(out.is_empty(), "{src}\n{out}");
+        if NATIVE {
+            assert!(
+                err.starts_with("error: a pipeline whose right side is not a call"),
+                "{src}\n{err}"
+            );
+        } else {
+            assert!(err.starts_with(common::llvm()), "{src}\n{err}");
+        }
+        assert!(err.ends_with(NEXT_STEP), "{src}\n{err}");
+        assert_eq!(err.matches('→').count(), 1, "{src}\n{err}");
     }
 
     #[test]
