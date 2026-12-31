@@ -855,6 +855,29 @@ fn translate_plain(
             }
         }
     }
+    // The classes of the file (AZ-0158): declared at the top level alone,
+    // read by the pre-scan before anything translates. Each method is lifted
+    // as a function of the module, `self` a box of `dynamic` type first; a
+    // class the scan refuses is no class of the file, and its refusal is a
+    // diagnostic of the file here.
+    let (classes, class_refusals) = translate::Classes::scan(module);
+    for (construct, span) in class_refusals {
+        diagnostics.push(at_file(&construct, span));
+    }
+    // The functions of the passes: those of the top level, then the methods
+    // of the classes in source order. A method takes the parameters the
+    // scan built for it, its signature being checked there.
+    let entries: Vec<(&FnDef, Span, Option<&translate::LiftedMethod>)> = defs
+        .iter()
+        .zip(&spans)
+        .map(|(def, span)| (*def, *span, None))
+        .chain(
+            classes
+                .methods
+                .iter()
+                .map(|method| (&method.def, method.span, Some(method))),
+        )
+        .collect();
     // The result of a function is the type its `return` statements give, and
     // a call writes the result of its callee: the results are settled by
     // iteration, the last pass refusing a result that stayed open.
@@ -906,32 +929,35 @@ fn translate_plain(
         let mut next = HashMap::new();
         functions.clear();
         explicit.clear();
-        bindings = module_binding_types(module, source, lines, &imports, &results);
-        for (index, def) in defs.iter().enumerate() {
+        bindings = module_binding_types(module, source, lines, &imports, &results, &classes);
+        for (def, span, method) in &entries {
             // Every function of the file is a callee: a function calls itself
             // and the functions defined after it (mutual recursion).
             let callees: Vec<(String, usize)> = defs
                 .iter()
                 .map(|defined| (defined.name.clone(), defined.params.len()))
                 .collect();
-            let translated = check_signature(def, spans[index])
-                .map_err(Refusal::Outside)
-                .and_then(|params| {
-                    translate::translate_entry_annotated(
-                        def,
-                        spans[index],
-                        params,
-                        &callees,
-                        &results,
-                        !settled,
-                        lines,
-                        def.mem_explicit.is_some(),
-                        &dict_callees,
-                        &dict_params,
-                        &imports,
-                        &bindings,
-                    )
-                });
+            let translated = match method {
+                Some(method) => Ok(method.params.clone()),
+                None => check_signature(def, *span).map_err(Refusal::Outside),
+            }
+            .and_then(|params| {
+                translate::translate_entry_annotated(
+                    def,
+                    *span,
+                    params,
+                    &callees,
+                    &results,
+                    !settled,
+                    lines,
+                    def.mem_explicit.is_some(),
+                    &dict_callees,
+                    &dict_params,
+                    &imports,
+                    &bindings,
+                    Some(&classes),
+                )
+            });
             match translated {
                 Ok(translated) => {
                     if !translated.result_open {
@@ -1006,6 +1032,7 @@ fn translate_plain(
         &dict_params,
         &imports,
         &read,
+        Some(&classes),
     ) {
         Ok(translated) if translated.function.result == Type::None => {
             functions.push(translated.function);
@@ -1053,7 +1080,7 @@ fn translate_plain(
     }
     Ok(TranslatedModule {
         module: azro_ir::Module {
-            classes: Vec::new(),
+            classes: classes.descriptors,
             name: name.to_owned(),
             slots,
             functions,
@@ -1084,6 +1111,7 @@ fn module_binding_types(
     lines: &Lines,
     imports: &Imports,
     results: &HashMap<String, Type>,
+    classes: &translate::Classes,
 ) -> HashMap<String, ModuleBinding> {
     let (mut module_def, module_span) = module_body(module, source);
     // The import statements are not statements of the body (LANG-25).
@@ -1119,6 +1147,7 @@ fn module_binding_types(
         &HashMap::new(),
         imports,
         &HashMap::new(),
+        Some(classes),
     ) else {
         return HashMap::new();
     };
@@ -1144,7 +1173,17 @@ fn module_binding_types(
             let collection = (ty == Type::Dynamic)
                 .then(|| translated.collections.get(&name).copied())
                 .flatten();
-            (name, ModuleBinding { ty, collection })
+            // The class of a binding that holds a class box or an instance
+            // (AZ-0158).
+            let class = translated.classes_of.get(&name).cloned();
+            (
+                name,
+                ModuleBinding {
+                    ty,
+                    collection,
+                    class,
+                },
+            )
         })
         .collect()
 }

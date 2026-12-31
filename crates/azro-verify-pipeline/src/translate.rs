@@ -295,12 +295,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use azro_ast::{
-    AssignTarget, BinOp, ContractKind, DestructPattern, Expr, ExprKind, FnDef, Param as AstParam,
-    Span, Spanned, Stmt, StmtKind, TypeExpr, UnaryOp,
+    AssignTarget, BinOp, ClassDef, ContractKind, DestructPattern, Expr, ExprKind, FnDef,
+    Param as AstParam, Span, Spanned, Stmt, StmtKind, TypeExpr, UnaryOp,
 };
 use azro_ir::{
-    BLOCK_ALIGN, BinaryOp, Block, Edge, FnName, Function, Instruction, Kind, Label, Op,
-    OperatorCode, Param, SlotId, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
+    BLOCK_ALIGN, BinaryOp, Block, ClassDesc, ClassName, Edge, FnName, Function, Instruction, Kind,
+    Label, Op, OperatorCode, Param, SlotId, Terminator, Type, UnaryOp as IrUnaryOp, ValueId,
 };
 use azro_ownership::{Argument, Body, BodyBuilder, LocalId, LocalKind, Operand, Place, Position};
 
@@ -397,6 +397,13 @@ fn raises(op: &Op) -> bool {
         | Op::DictGet { .. }
         | Op::DictSet { .. }
         | Op::DictHas { .. } => true,
+        // R46 to R50 return a status (AZ-0158): the class forms take the
+        // error edge on a failure, as the collection forms do.
+        Op::ClassNew { .. }
+        | Op::InstanceNew { .. }
+        | Op::InstanceGet { .. }
+        | Op::InstanceSet { .. }
+        | Op::InstanceCall { .. } => true,
         // R13 and R38 return a status (AZ-0066, slice 1): a call through a
         // value and the callback forms take the error edge on a failure.
         Op::DynCall { .. }
@@ -432,6 +439,12 @@ const LEN: &str = "len";
 /// `range(a, b, step)` build the list of their integers at run time, as the
 /// literal `a..b` does.
 const RANGE: &str = "range";
+
+/// The refusal of a class declared inside a block of the top level of a file
+/// (AZ-0158): a class is declared at the top level alone, where the pre-scan
+/// of the file reads it before anything translates.
+const CLASS_IN_A_BLOCK: &str = "a class definition inside a block of the top level: a class is \
+                                declared at the top level of the file alone";
 
 /// The built-ins the translation recognises by the name of a call: an import
 /// never binds one of their names (AZ-0121; one name, one binding), since the
@@ -571,10 +584,15 @@ fn print_literal(expr: &Expr) -> Option<Op> {
 /// then knows the collection it indexes, stores into or appends to, as the
 /// body knows its own value. A name the body binds to values of two kinds,
 /// or to a value that is no collection, is no collection for a function.
+/// A class box or an instance a binding holds is published the same way
+/// (AZ-0158): a function then constructs through the class, and reads,
+/// stores or calls on the instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Collection {
     List,
     Dict,
+    Class,
+    Instance,
 }
 
 /// A module-level binding a function may read (AZ-0149).
@@ -585,6 +603,10 @@ pub struct ModuleBinding {
     /// The collection its value is, for a `dynamic` binding the module body
     /// knows one for ([`Collection`]); `None` for every other binding.
     pub collection: Option<Collection>,
+    /// The class a [`Collection::Class`] binding holds, or the class an
+    /// [`Collection::Instance`] binding instantiates (AZ-0158); `None` for
+    /// every other binding.
+    pub class: Option<String>,
 }
 
 /// A function of the fragment: its Typed IR and its ownership facts.
@@ -603,6 +625,11 @@ pub struct Translated {
     /// ever to dicts. The module body publishes the collection of each
     /// module-level binding here, so that a function knows what it mutates.
     pub collections: BTreeMap<String, Collection>,
+    /// The class of each local the module body binds to a class box or to an
+    /// instance alone, by name (AZ-0158): the module body publishes the class
+    /// of a binding here, so that a function knows the shape of an instance
+    /// it stores an attribute into.
+    pub classes_of: BTreeMap<String, String>,
     /// Whether the result of the function is still open: a `return` gives a
     /// call of a function whose own result is not settled (the native entry
     /// [`translate_entry`]). The result is then provisional.
@@ -827,6 +854,303 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
         .collect()
 }
 
+/// A method of a class of the file, lifted as a function of the module
+/// (AZ-0158): `self` stays the first parameter of the definition and is the
+/// first parameter of the function as a box of `dynamic` type, the rule the
+/// lambdas received in AZ-0066.
+#[derive(Debug, Clone)]
+pub struct LiftedMethod {
+    /// The class the method belongs to.
+    pub class: String,
+    /// The name of the method.
+    pub method: String,
+    /// The parameters of the function, `self.p` first.
+    pub params: Vec<Param>,
+    /// The definition, named as its function `@<class K>.m`.
+    pub def: FnDef,
+    /// The span of the definition in the file.
+    pub span: Span,
+}
+
+/// The classes of a file (AZ-0158): the pre-scan of the native entry
+/// ([`crate::translate_module_with_ownership`]) builds it from the
+/// declarations of the top level before anything translates. A class the
+/// scan refuses is absent here and its refusal is a diagnostic of the file; a
+/// class declared inside a function or inside a block of the top level is no
+/// class of the file, and the translation of the body refuses it by name.
+#[derive(Debug, Default)]
+pub struct Classes {
+    /// The descriptor of each class, in source order: its shape, and its
+    /// table of methods, which is the table of its base with the methods of
+    /// the class replacing those of the same name.
+    pub descriptors: Vec<ClassDesc>,
+    /// The methods of the classes, in source order.
+    pub methods: Vec<LiftedMethod>,
+    /// The span of every declaration of the top level, admitted or refused.
+    pub declared: Vec<Span>,
+}
+
+impl Classes {
+    /// The classes of the declarations of the top level of `module`, and the
+    /// refusal of each class the scan does not admit with its span: a base
+    /// that is no class of the file declared before it, a statement of the
+    /// body that is neither a method nor `pass`, a method whose first
+    /// parameter is not `self`, a method under `mem explicit`, and what
+    /// [`check_signature`] refuses in the parameters of a method.
+    pub fn scan(module: &azro_ast::Module) -> (Self, Vec<(String, Span)>) {
+        let mut classes = Classes::default();
+        let mut refusals = Vec::new();
+        for stmt in &module.stmts {
+            let StmtKind::ClassDef(class) = &stmt.node else {
+                continue;
+            };
+            classes.declared.push(stmt.span);
+            if let Err(refusal) = classes.admit(class, stmt.span) {
+                refusals.push(refusal);
+            }
+        }
+        (classes, refusals)
+    }
+
+    /// The descriptor of the class `name`, when the scan admitted it.
+    pub fn class(&self, name: &str) -> Option<&ClassDesc> {
+        self.descriptors
+            .iter()
+            .find(|class| class.name.as_str() == name)
+    }
+
+    /// The function of the method `name` of the class `class` or of one of
+    /// its bases: the flat table of the class names it.
+    pub fn method(&self, class: &str, name: &str) -> Option<&FnName> {
+        self.class(class)?
+            .methods
+            .iter()
+            .find(|(method, _)| method == name)
+            .map(|(_, function)| function)
+    }
+
+    /// Whether `field` is in the shape of the class `class`: a method of the
+    /// class or of one of its bases assigns it through `self`.
+    pub fn holds(&self, class: &str, field: &str) -> bool {
+        self.class(class)
+            .is_some_and(|class| class.fields.iter().any(|f| f == field))
+    }
+
+    /// The class whose method is lifted as the function `function`.
+    fn method_class(&self, function: &str) -> Option<&ClassDesc> {
+        self.methods
+            .iter()
+            .find(|method| method.def.name == function)
+            .and_then(|method| self.class(&method.class))
+    }
+
+    /// Whether a class is declared at `span` of the top level of the file.
+    pub fn declares_at(&self, span: Span) -> bool {
+        self.declared.contains(&span)
+    }
+
+    /// Admits the class declared at `span`: its base is a class admitted
+    /// before it, its body holds methods and `pass` alone, and each method
+    /// has `self` first. The table of its methods starts as the one of its
+    /// base, and the method of the class replaces that of the base of the
+    /// same name; its shape starts as the shape of its base.
+    fn admit(&mut self, class: &ClassDef, span: Span) -> Result<(), (String, Span)> {
+        if self.class(&class.name).is_some() {
+            return Err((
+                format!("a class `{}`, declared twice in the file", class.name),
+                span,
+            ));
+        }
+        let mut methods: Vec<(String, FnName)> = Vec::new();
+        let mut shape: Vec<String> = Vec::new();
+        if let Some(base) = &class.base {
+            let Some(base) = self.class(base) else {
+                return Err((
+                    format!("a base class `{base}`, which is not a class of the file"),
+                    span,
+                ));
+            };
+            methods = base.methods.clone();
+            shape = base.fields.clone();
+        }
+        let mut own: BTreeSet<String> = BTreeSet::new();
+        for stmt in &class.body {
+            match &stmt.node {
+                StmtKind::Pass => {}
+                StmtKind::FnDef(def) => {
+                    self.admit_method(class, def, stmt.span, &mut own, &mut methods, &mut shape)?;
+                }
+                _ => {
+                    return Err((
+                        "a statement of the body of a class other than a method definition or \
+                         `pass`: a class attribute waits for a later slice"
+                            .to_owned(),
+                        stmt.span,
+                    ));
+                }
+            }
+        }
+        self.descriptors.push(ClassDesc {
+            name: ClassName::from(class.name.as_str()),
+            base: class.base.as_deref().map(ClassName::from),
+            fields: shape,
+            methods,
+        });
+        Ok(())
+    }
+
+    /// Admits the method `def` of `class`: its first parameter is `self`, and
+    /// its other parameters and its result are those [`check_signature`]
+    /// admits. The names it assigns through `self` join the shape.
+    fn admit_method(
+        &mut self,
+        class: &ClassDef,
+        def: &FnDef,
+        span: Span,
+        own: &mut BTreeSet<String>,
+        methods: &mut Vec<(String, FnName)>,
+        shape: &mut Vec<String>,
+    ) -> Result<(), (String, Span)> {
+        let Some(first) = def.params.first() else {
+            return Err((
+                format!(
+                    "the method `{}` of the class `{}`, which has no parameter: its first \
+                     parameter is `self`",
+                    def.name, class.name
+                ),
+                span,
+            ));
+        };
+        if first.name != "self" {
+            return Err((
+                format!(
+                    "the method `{}` of the class `{}`, whose first parameter is not `self`: a \
+                     static method waits for a later slice",
+                    def.name, class.name
+                ),
+                span,
+            ));
+        }
+        if def.is_async {
+            return Err(("an `async` function".to_owned(), span));
+        }
+        if def.mem_explicit.is_some() {
+            return Err((
+                format!(
+                    "the method `{}` of a class under `mem explicit`: the method receives an \
+                     instance as `self`, a managed object on the managed heap, and a `mem \
+                     explicit` function creates no managed object, so that its call path does \
+                     no work of the collector ({MEM_MANAGED})",
+                    def.name
+                ),
+                span,
+            ));
+        }
+        if !def.contracts.is_empty() {
+            return Err((
+                "a contract clause without the directive `@verify` (the error E-VFY-DIRECTIVE)"
+                    .to_owned(),
+                span,
+            ));
+        }
+        if !own.insert(def.name.clone()) {
+            return Err((
+                format!(
+                    "the method `{}` of the class `{}`, declared twice",
+                    def.name, class.name
+                ),
+                span,
+            ));
+        }
+        // The parameters after `self` are those of a function of the file.
+        let mut reduced = def.clone();
+        reduced.params.remove(0);
+        let mut params = vec![Param {
+            name: ValueId::new("self.p".to_owned()),
+            ty: Type::Dynamic,
+        }];
+        params
+            .extend(check_signature(&reduced, span).map_err(|outside| (outside.construct, span))?);
+        assigned_through_self(&def.body, shape);
+        let function = FnName::new(format!("<class {}>.{}", class.name, def.name));
+        methods.retain(|(name, _)| name != &def.name);
+        methods.push((def.name.clone(), function.clone()));
+        let method = def.name.clone();
+        let def = FnDef {
+            name: function.as_str().to_owned(),
+            ..def.clone()
+        };
+        self.methods.push(LiftedMethod {
+            class: class.name.clone(),
+            method,
+            params,
+            def,
+            span,
+        });
+        Ok(())
+    }
+}
+
+/// The names assigned through `self.f = ...` in `stmts`, in source order,
+/// each once: what the methods of a class assign through `self` is the shape
+/// of the class (AZ-0158). The bodies of the conditionals and of the loops
+/// are walked; a nested function definition is refused by its own
+/// translation.
+fn assigned_through_self(stmts: &[Stmt], shape: &mut Vec<String>) {
+    for stmt in stmts {
+        match &stmt.node {
+            StmtKind::Assign {
+                target: AssignTarget::Attr { object, field },
+                ..
+            } if matches!(&object.node, ExprKind::Name(name) if name == "self") => {
+                if !shape.contains(field) {
+                    shape.push(field.clone());
+                }
+            }
+            StmtKind::If {
+                then_body,
+                elif_clauses,
+                else_body,
+                ..
+            } => {
+                assigned_through_self(then_body, shape);
+                for (_, body) in elif_clauses {
+                    assigned_through_self(body, shape);
+                }
+                if let Some(body) = else_body {
+                    assigned_through_self(body, shape);
+                }
+            }
+            StmtKind::Unless {
+                body, else_body, ..
+            } => {
+                assigned_through_self(body, shape);
+                if let Some(body) = else_body {
+                    assigned_through_self(body, shape);
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Until { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::Repeat { body, .. } => assigned_through_self(body, shape),
+            StmtKind::Try {
+                body,
+                catch_clause,
+                finally_body,
+            } => {
+                assigned_through_self(body, shape);
+                if let Some(catch) = catch_clause {
+                    assigned_through_self(&catch.body, shape);
+                }
+                if let Some(body) = finally_body {
+                    assigned_through_self(body, shape);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The type of a parameter of a lambda annotated `ty` (AZ-0066, TYPES-23):
 /// the type of the kind the annotation names, when the translation admits
 /// that kind; `None` for any other annotation, which [`Builder::lambda`]
@@ -919,6 +1243,7 @@ pub fn translate_function(
         &Imports::new(),
         None,
         None,
+        None,
     )
     .map_err(|refusal| match refusal {
         Refusal::Outside(outside) => outside,
@@ -987,6 +1312,7 @@ pub fn translate_entry_with(
         &Imports::new(),
         None,
         None,
+        None,
     )
 }
 
@@ -998,6 +1324,8 @@ pub fn translate_entry_with(
 ///
 /// `imports` is the table of the names the import statements of the top
 /// level of the file bind (AZ-0121): the native entry alone builds it.
+/// `classes` is the pre-scan of the classes of the file (AZ-0158): the
+/// native entry alone builds it; a function translated alone knows no class.
 #[allow(clippy::too_many_arguments)]
 pub fn translate_entry_annotated(
     def: &FnDef,
@@ -1012,6 +1340,7 @@ pub fn translate_entry_annotated(
     dict_params: &HashMap<String, Vec<bool>>,
     imports: &Imports,
     module_bindings: &HashMap<String, ModuleBinding>,
+    classes: Option<&Classes>,
 ) -> Result<Translated, Refusal> {
     translate_in(
         def,
@@ -1027,6 +1356,7 @@ pub fn translate_entry_annotated(
         imports,
         Some(module_bindings),
         None,
+        classes,
     )
 }
 
@@ -1045,6 +1375,7 @@ fn translate_in(
     imports: &Imports,
     module_bindings: Option<&HashMap<String, ModuleBinding>>,
     environment: Option<(Param, Vec<(String, Type)>)>,
+    classes: Option<&Classes>,
 ) -> Result<Translated, Refusal> {
     if explicit && results.is_none() {
         return Err(Refusal::Outside(Outside::new(
@@ -1082,6 +1413,7 @@ fn translate_in(
         dict_params,
         imports,
         module_bindings,
+        classes,
     );
     if let Some((env, names)) = &environment {
         builder.bind_captures(env, names, span);
@@ -1137,6 +1469,13 @@ fn translate_in(
         .iter()
         .filter_map(|(name, collection)| collection.map(|collection| (name.clone(), collection)))
         .collect();
+    // The class of each binding that holds a class box or an instance alone
+    // (AZ-0158).
+    let classes_of: BTreeMap<String, String> = builder
+        .classes_of
+        .iter()
+        .filter_map(|(name, class)| class.clone().map(|class| (name.clone(), class)))
+        .collect();
     // What an explicit function publishes is taken before the builder ends
     // (A1 and A2).
     let mut statements = std::mem::take(&mut builder.statements);
@@ -1189,6 +1528,7 @@ fn translate_in(
         at_return,
         locals,
         collections,
+        classes_of,
         result_open: returned.is_empty() && returned_unknown && !returned_none,
         explicit: published,
         lambdas,
@@ -1439,7 +1779,10 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
         StmtKind::Export { .. } => {
             Some("an export: the native path compiles one file alone".to_owned())
         }
-        StmtKind::ClassDef(_) => Some("a class definition".to_owned()),
+        // A class declared at the top level of the file (AZ-0158): the
+        // pre-scan of the file decides it, and the translation of the body
+        // declares it; the verification refuses it there by name.
+        StmtKind::ClassDef(_) => None,
         // An owner at the top level of the file: outside a `mem explicit`
         // function, as in any ordinary function (E-MEM-EXIT).
         StmtKind::OwnAlloc { .. } | StmtKind::OwnDecl { .. } => Some(format!(
@@ -2352,6 +2695,28 @@ struct Builder<'a> {
     /// collection, `None` once one holds another or none. The module body
     /// alone fills it; [`Builder::note_binding`] does.
     collections: HashMap<String, Option<Collection>>,
+    /// The class of every local the module body binds to a class box or to
+    /// an instance alone, by name (AZ-0158): `Some(name)` while every value
+    /// bound to the name is of the same class, `None` once one is of another
+    /// class or of neither kind. [`Builder::note_binding`] fills it, as it
+    /// fills `collections`.
+    classes_of: HashMap<String, Option<String>>,
+    /// The classes of the file (AZ-0158): `None` for a function translated
+    /// alone and for the verification.
+    classes: Option<&'a Classes>,
+    /// The class whose method the function is (AZ-0158): `self` is then an
+    /// instance of that class or of a subclass, whose attributes the method
+    /// assigns without a check of the shape.
+    method_of: Option<&'a ClassDesc>,
+    /// The values the translation knows to be class boxes, with the name of
+    /// the class (AZ-0158): the results of `class.new` and the reads of a
+    /// module-level binding that holds a class.
+    class_boxes: HashMap<ValueId, String>,
+    /// The values the translation knows to be instances, with the name of
+    /// their class (AZ-0158): the results of `instance.new`, `self` in a
+    /// lifted method, and the reads of a module-level binding that holds an
+    /// instance.
+    instances: HashMap<ValueId, String>,
     /// Whether the function is the module body, which stores the bindings.
     module_body: bool,
     /// The module-level slots this function reads or writes.
@@ -2377,6 +2742,7 @@ impl<'a> Builder<'a> {
         dict_params: &HashMap<String, Vec<bool>>,
         imports: &'a Imports,
         module_bindings: Option<&'a HashMap<String, ModuleBinding>>,
+        classes: Option<&'a Classes>,
     ) -> Self {
         let mut env = HashMap::new();
         let mut types = HashMap::new();
@@ -2397,6 +2763,13 @@ impl<'a> Builder<'a> {
                 lists.insert(param.name.clone());
             }
             script.parameter(&source.name, at);
+        }
+        // A lifted method receives an instance of its class as `self`
+        // (AZ-0158): its attributes are read, assigned and called on the box.
+        let method_of = classes.and_then(|classes| classes.method_class(&def.name));
+        let mut instances = HashMap::new();
+        if let (Some(class), Some(first)) = (method_of, params.first()) {
+            instances.insert(first.name.clone(), class.name.as_str().to_owned());
         }
         Self {
             lines,
@@ -2454,17 +2827,26 @@ impl<'a> Builder<'a> {
             module_body: def.name == crate::MODULE_BODY,
             module_slots: BTreeSet::new(),
             collections: HashMap::new(),
+            classes_of: HashMap::new(),
+            classes,
+            method_of,
+            class_boxes: HashMap::new(),
+            instances,
             arms: 0,
         }
     }
 
-    /// The collection `value` is, when the builder knows it to be a list or a
-    /// dict; `None` for any other value.
+    /// The collection `value` is, when the builder knows it to be a list, a
+    /// dict, a class box or an instance; `None` for any other value.
     fn collection_of(&self, value: &ValueId) -> Option<Collection> {
         if self.lists.contains(value) {
             Some(Collection::List)
         } else if self.dicts.contains(value) {
             Some(Collection::Dict)
+        } else if self.class_boxes.contains_key(value) {
+            Some(Collection::Class)
+        } else if self.instances.contains_key(value) {
+            Some(Collection::Instance)
         } else {
             None
         }
@@ -2474,12 +2856,26 @@ impl<'a> Builder<'a> {
     /// the binding stays the one of the values bound to it so far while they
     /// agree, and becomes none as soon as one differs. A function that reads
     /// the binding is told a collection only when every value the body gives
-    /// the name is that collection, whatever the path the body takes.
+    /// the name is that collection, whatever the path the body takes. The
+    /// class of a binding that holds a class box or an instance follows the
+    /// same rule (AZ-0158).
     fn note_binding(&mut self, name: &str, value: &ValueId) {
         let holds = self.collection_of(value);
         let collection = self.collections.entry(name.to_owned()).or_insert(holds);
         if *collection != holds {
             *collection = None;
+        }
+        let class = self
+            .class_boxes
+            .get(value)
+            .or_else(|| self.instances.get(value))
+            .cloned();
+        let recorded = self
+            .classes_of
+            .entry(name.to_owned())
+            .or_insert(class.clone());
+        if *recorded != class {
+            *recorded = None;
         }
     }
 
@@ -3490,10 +3886,26 @@ impl<'a> Builder<'a> {
             _ => {}
         }
         match binding.collection {
-            Some(Collection::List) => self.lists.insert(loaded.clone()),
-            Some(Collection::Dict) => self.dicts.insert(loaded.clone()),
-            None => false,
-        };
+            Some(Collection::List) => {
+                self.lists.insert(loaded.clone());
+            }
+            Some(Collection::Dict) => {
+                self.dicts.insert(loaded.clone());
+            }
+            // A class box or an instance the body binds (AZ-0158): the
+            // function knows the class of the value it reads.
+            Some(Collection::Class) => {
+                if let Some(class) = &binding.class {
+                    self.class_boxes.insert(loaded.clone(), class.clone());
+                }
+            }
+            Some(Collection::Instance) => {
+                if let Some(class) = &binding.class {
+                    self.instances.insert(loaded.clone(), class.clone());
+                }
+            }
+            None => {}
+        }
         loaded
     }
 
@@ -3515,7 +3927,10 @@ impl<'a> Builder<'a> {
         }
         let managed = self.lists.contains(value)
             || self.dicts.contains(value)
-            || self.built_strings.contains(value);
+            || self.built_strings.contains(value)
+            // A class box or an instance (AZ-0158) is registered as a list is.
+            || self.class_boxes.contains_key(value)
+            || self.instances.contains_key(value);
         let boxed = if self.is_box(value) {
             value.clone()
         } else {
@@ -3994,11 +4409,12 @@ impl<'a> Builder<'a> {
                     // (slice 4d): `dict.set`.
                     let AssignTarget::Index { object, index } = target else {
                         // `d.name = v` on a dict the translation knows (AZ-0099,
-                        // slice 4d): `d["name"] = v` through `dict.set`.
+                        // slice 4d): `d["name"] = v` through `dict.set`;
+                        // `p.x = v` on an instance (AZ-0158) through R49.
                         let AssignTarget::Attr { object, field } = target else {
                             return Err(Outside::new("an assignment to a field", span));
                         };
-                        return self.dict_attribute_assign(object, field, value, span, script);
+                        return self.attribute_assign(object, field, value, span, script);
                     };
                     return self.collection_index_assign(object, index, value, span, script);
                 };
@@ -4239,6 +4655,26 @@ impl<'a> Builder<'a> {
             // A destructuring assignment (AZ-0156), with `let` or without.
             StmtKind::LetDestruct { pattern, value } if self.executable() => {
                 self.destructure(pattern, value, span, script)
+            }
+            // A class declared at the top level of the file (AZ-0158): the
+            // module body declares it. The verification refuses it by name,
+            // as the body of a function refuses a class declared inside it.
+            StmtKind::ClassDef(class) => {
+                if !self.module_body {
+                    return Err(Outside::new("a class definition inside a function", span));
+                }
+                // The verification refuses a class of the top level by the
+                // name the gate gives it.
+                if !self.executable() {
+                    return Err(Outside::new("a class definition", span));
+                }
+                if !self
+                    .classes
+                    .is_some_and(|classes| classes.declares_at(span))
+                {
+                    return Err(Outside::new(CLASS_IN_A_BLOCK, span));
+                }
+                self.class_declaration(class, span, script)
             }
             _ => Err(Outside::new(&describe_stmt(stmt), span)),
         }
@@ -6193,7 +6629,14 @@ impl<'a> Builder<'a> {
     /// `d.name = v`: the attribute as a key, `d["name"] = v` through
     /// `dict.set`, on a dict the translation knows; any other assignment to a
     /// field stays outside the subset.
-    fn dict_attribute_assign(
+    /// `obj.f = v`: on a dict the translation knows, `obj["f"] = v` through
+    /// `dict.set` (AZ-0099, slice 4d); on `self` in a lifted method, and on
+    /// an instance whose class the translation knows when `f` is in the
+    /// shape of that class, `instance.set` (AZ-0158). The shape of a class is
+    /// fixed at its declaration, so anything else is refused by name: an
+    /// attribute the methods of the class do not assign through `self` is no
+    /// field of its instances.
+    fn attribute_assign(
         &mut self,
         object: &Expr,
         field: &str,
@@ -6201,15 +6644,60 @@ impl<'a> Builder<'a> {
         span: Span,
         script: &mut Script,
     ) -> Result<(), Outside> {
-        let (dict, known) = self.indexed(object, script)?;
-        if !known {
-            return Err(Outside::new("an assignment to a field", span));
+        let (target, dict) = self.indexed(object, script)?;
+        if dict {
+            self.dict_domain("a store to an entry of a dict by an attribute", span)?;
+            let key = self.compute("k", Op::ConstStr(field.to_owned()), object.span);
+            let key = self.boxed(&key, object.span);
+            let value = self.element_box(value, script)?;
+            self.emit(
+                None,
+                None,
+                Op::DictSet {
+                    dict: target,
+                    key,
+                    value,
+                },
+                span,
+            );
+            return Ok(());
         }
-        self.dict_domain("a store to an entry of a dict by an attribute", span)?;
-        let key = self.compute("k", Op::ConstStr(field.to_owned()), object.span);
-        let key = self.boxed(&key, object.span);
+        let unknown = || {
+            Outside::new(
+                "a store of an attribute into a value whose class is not known: an instance \
+                 holds the attributes its methods assign through `self`",
+                span,
+            )
+        };
+        let Some(class) = self.instances.get(&target).cloned() else {
+            return Err(unknown());
+        };
+        let through_self = self.method_of.is_some()
+            && matches!(&object.node, ExprKind::Name(name) if name == "self");
+        if !through_self
+            && !self
+                .classes
+                .is_some_and(|classes| classes.holds(&class, field))
+        {
+            return Err(unknown());
+        }
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_refusal("a store of an attribute into an instance", "instance"),
+                span,
+            ));
+        }
         let value = self.element_box(value, script)?;
-        self.emit(None, None, Op::DictSet { dict, key, value }, span);
+        self.emit(
+            None,
+            None,
+            Op::InstanceSet {
+                instance: target,
+                name: field.to_owned(),
+                value,
+            },
+            span,
+        );
         Ok(())
     }
 
@@ -6290,24 +6778,77 @@ impl<'a> Builder<'a> {
         ))
     }
 
-    /// `d.name`: the attribute as a key, `d["name"]` through `dict.get`, on
-    /// a dict the translation knows; any other field access stays outside
+    /// `obj.f`: on a dict the translation knows, the attribute as a key,
+    /// `obj["f"]` through `dict.get` (AZ-0099, slice 4d); on an instance the
+    /// translation knows, and on a box whose kind the IR does not state, the
+    /// field or the method through `instance.get` (AZ-0158), which raises the
+    /// error 19 for a name the class does not hold. A value the translation
+    /// knows to hold neither an instance nor a dict — an `int`, a `str`, a
+    /// list, a function value, a class box — keeps the field access outside
     /// the subset.
-    fn dict_attribute(
+    fn attribute(
         &mut self,
         object: &Expr,
         field: &str,
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
-        let (dict, known) = self.indexed(object, script)?;
-        if !known {
-            return Err(Outside::new("a field access", span));
+        let (value, dict) = self.indexed(object, script)?;
+        if dict {
+            self.dict_domain("an attribute of a dict as a key", span)?;
+            let key = self.compute("k", Op::ConstStr(field.to_owned()), object.span);
+            let key = self.boxed(&key, object.span);
+            return Ok(self.compute_typed(
+                "t",
+                Op::DictGet { dict: value, key },
+                Type::Dynamic,
+                span,
+            ));
         }
-        self.dict_domain("an attribute of a dict as a key", span)?;
-        let key = self.compute("k", Op::ConstStr(field.to_owned()), object.span);
-        let key = self.boxed(&key, object.span);
-        Ok(self.compute_typed("t", Op::DictGet { dict, key }, Type::Dynamic, span))
+        if self.instances.contains_key(&value) || self.unstated_box(&value) {
+            return self.instance_get(&value, field, span);
+        }
+        Err(Outside::new("a field access", span))
+    }
+
+    /// Whether `value` is a box whose kind the translation does not state: a
+    /// box that is neither a list, a dict, a string nor a function value the
+    /// translation knows, nor a class box. The lowering of a class form on
+    /// such a box dispatches on the kind byte, as it does for a subscript
+    /// (AZ-0099, TYPES-19).
+    fn unstated_box(&self, value: &ValueId) -> bool {
+        self.is_box(value)
+            && !self.is_list(value)
+            && !self.is_dict(value)
+            && !self.is_string(value)
+            && self.type_of(value) != Type::Function
+            && !self.class_boxes.contains_key(value)
+    }
+
+    /// `%v = instance.get %p, "f"` (AZ-0158): R48, which gives the field or
+    /// the method of that name, or raises the error 19. The result may carry
+    /// a handle.
+    fn instance_get(
+        &mut self,
+        instance: &ValueId,
+        field: &str,
+        span: Span,
+    ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_refusal("an attribute of an instance", "instance"),
+                span,
+            ));
+        }
+        Ok(self.compute_typed(
+            "t",
+            Op::InstanceGet {
+                instance: instance.clone(),
+                name: field.to_owned(),
+            },
+            Type::Dynamic,
+            span,
+        ))
     }
 
     /// A destructuring assignment (AZ-0156): `let [a, b] = xs`, `[a, b] = xs`
@@ -6703,6 +7244,17 @@ impl<'a> Builder<'a> {
                     script,
                 );
             }
+            // `K.m(args)`, the method of a class of the file applied to its
+            // arguments (AZ-0158), and `p.m(args)` or `self.m(args)`, a method
+            // call on an instance.
+            if self.executable() && kwargs.is_empty() {
+                if let Some(called) =
+                    self.class_method_call(object, field, args, expr.span, script)?
+                {
+                    return Ok(called);
+                }
+                return self.instance_call(object, field, args, expr.span, script);
+            }
             return Err(Outside::new("a call whose callee is not a name", expr.span));
         }
         // A call of a value that is not a name: a lambda called where it is
@@ -6722,6 +7274,11 @@ impl<'a> Builder<'a> {
             return Err(Outside::new("a call with keyword arguments", expr.span));
         }
         if let Some(function) = self.env.get(name).cloned() {
+            // `Point(1, 2)`, a class of the file the body declared (AZ-0158):
+            // `instance.new` on the class box, then the constructor.
+            if self.class_boxes.contains_key(&function) {
+                return self.instance_new(&function, name, args, expr.span, script);
+            }
             // A call through a function value (AZ-0066, slice 1): `dyn.call`,
             // which the runtime checks; a local that holds no function stays
             // outside the subset, as before.
@@ -6743,10 +7300,17 @@ impl<'a> Builder<'a> {
         // body knows to hold no function is refused by name, as a local that
         // holds no function is.
         if let Some(binding) = self.module_binding(name) {
+            // A class the module body binds (AZ-0158): `instance.new` on the
+            // class box read from the slot of the binding.
+            if binding.collection == Some(Collection::Class) {
+                let class = self.module_load(name, &binding, expr.span);
+                return self.instance_new(&class, name, args, expr.span, script);
+            }
             let held = match (&binding.ty, binding.collection) {
                 (Type::Function, _) | (Type::Dynamic, None) => None,
                 (_, Some(Collection::List)) => Some("a list".to_owned()),
                 (_, Some(Collection::Dict)) => Some("a dict".to_owned()),
+                (_, Some(Collection::Instance)) => Some("an instance".to_owned()),
                 (ty, _) => Some(describe_type(ty)),
             };
             match held {
@@ -7034,6 +7598,207 @@ impl<'a> Builder<'a> {
         ))
     }
 
+    /// The boxes of the arguments of a form of the class (AZ-0158): a box as
+    /// it is, a scalar boxed, the null value its box; a value of the explicit
+    /// domain crosses no boundary. `what` names the form in the refusal.
+    fn class_arguments(
+        &mut self,
+        args: &[Expr],
+        what: &str,
+        script: &mut Script,
+    ) -> Result<Vec<ValueId>, Outside> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = self.element(arg, script)?;
+            let ty = self.type_of(&value);
+            if ty.is_explicit() {
+                return Err(Outside::new(
+                    &format!(
+                        "{}, as an argument of {what}: a value of the explicit memory domain does \
+                         not cross a function boundary",
+                        describe_type(&ty)
+                    ),
+                    arg.span,
+                ));
+            }
+            values.push(if self.is_box(&value) {
+                value
+            } else {
+                self.boxed(&value, arg.span)
+            });
+        }
+        Ok(values)
+    }
+
+    /// `K(args)`, a class of the file (AZ-0158): `instance.new` on the class
+    /// box `class` with the boxes of the arguments; the constructor of the
+    /// class runs through the body of R13, the instance first. The result is
+    /// an instance the translation knows, of the class the box holds.
+    fn instance_new(
+        &mut self,
+        class: &ValueId,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_refusal(
+                    &format!("`{name}(...)`, the construction of an instance"),
+                    "instance",
+                ),
+                span,
+            ));
+        }
+        let args = self.class_arguments(
+            args,
+            &format!("the construction of an instance of `{name}`"),
+            script,
+        )?;
+        let instance = self.compute_typed(
+            "t",
+            Op::InstanceNew {
+                class: class.clone(),
+                args,
+            },
+            Type::Dynamic,
+            span,
+        );
+        if let Some(class) = self.class_boxes.get(class) {
+            self.instances.insert(instance.clone(), class.clone());
+        }
+        Ok(instance)
+    }
+
+    /// `K.m(args)` (AZ-0158): the object is a class of the file and `m` a
+    /// method of the class or of one of its bases, so the method applies to
+    /// the arguments as written, `self` first among them. The call is a call
+    /// through the function value of the method, `dyn.call`: the existing
+    /// forms, no new entry. `Ok(None)` when the object is no class the
+    /// translation knows.
+    fn class_method_call(
+        &mut self,
+        object: &Expr,
+        field: &str,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<Option<ValueId>, Outside> {
+        let ExprKind::Name(name) = &object.node else {
+            return Ok(None);
+        };
+        // A parameter or a local of the function that is no class box
+        // shadows the class of the same name.
+        let class = match self.env.get(name) {
+            Some(value) => self.class_boxes.get(value).cloned(),
+            None => self
+                .module_binding(name)
+                .filter(|binding| binding.collection == Some(Collection::Class))
+                .and_then(|binding| binding.class),
+        };
+        let Some(class) = class else {
+            return Ok(None);
+        };
+        let Some(function) = self
+            .classes
+            .and_then(|classes| classes.method(&class, field))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let callee = self.compute_typed("f", Op::FnRef { callee: function }, Type::Function, span);
+        let called = self.call_of_value(
+            &callee,
+            &format!("the method `{name}.{field}`"),
+            args,
+            span,
+            script,
+        )?;
+        Ok(Some(called))
+    }
+
+    /// `p.m(args)` and `self.m(args)` (AZ-0158): `instance.call` on an
+    /// instance the translation knows, and on a box whose kind the IR does
+    /// not state — R50 raises the error 19 for a kind that holds no such
+    /// method. The class of `self` is unknown at compile time, an instance of
+    /// the class or of a subclass, so no method call is resolved statically.
+    /// A receiver the translation knows to hold no instance keeps the refusal
+    /// of a call whose callee is not a name.
+    fn instance_call(
+        &mut self,
+        object: &Expr,
+        field: &str,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let instance = self.expr(object, script)?;
+        if !self.instances.contains_key(&instance) && !self.unstated_box(&instance) {
+            return Err(Outside::new("a call whose callee is not a name", span));
+        }
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_refusal(
+                    &format!("a call of the method `{field}` on an instance"),
+                    "instance",
+                ),
+                span,
+            ));
+        }
+        let args =
+            self.class_arguments(args, &format!("the call of the method `{field}`"), script)?;
+        Ok(self.compute_typed(
+            "t",
+            Op::InstanceCall {
+                instance,
+                name: field.to_owned(),
+                args,
+            },
+            Type::Dynamic,
+            span,
+        ))
+    }
+
+    /// A class declared at the top level of the file (AZ-0158):
+    /// `%c = class.new @K, [%b]`, the base read as the local of the body,
+    /// then the binding of the name of the class to its box;
+    /// [`Self::store_module_binding`] gives the box to the module-level slot,
+    /// which the lowering registers in the global table. A declaration the
+    /// pre-scan refused is silent here: its refusal is a diagnostic of the
+    /// file.
+    fn class_declaration(
+        &mut self,
+        class: &ClassDef,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let Some(classes) = self.classes else {
+            return Err(Outside::new(CLASS_IN_A_BLOCK, span));
+        };
+        if classes.class(&class.name).is_none() {
+            return Ok(());
+        }
+        let base = match &class.base {
+            Some(base) => Some(self.name(base, span, script)?),
+            None => None,
+        };
+        let value = self.compute_typed(
+            "c",
+            Op::ClassNew {
+                class: ClassName::from(class.name.as_str()),
+                base,
+            },
+            Type::Dynamic,
+            span,
+        );
+        self.class_boxes.insert(value.clone(), class.name.clone());
+        self.store_module_binding(&class.name, &value, span);
+        self.env.insert(class.name.clone(), value);
+        script.local(&class.name, self.lines.position(span.start));
+        Ok(())
+    }
+
     /// A lambda (AZ-0066, slice 1), lifted into a function of the module
     /// named by the position of its arrow: its parameters are those of the
     /// lambda, and its body is the return of the expression. The value of the
@@ -7219,9 +7984,10 @@ impl<'a> Builder<'a> {
             &HashMap::new(),
             self.imports,
             // A lifted lambda reads the module-level bindings its enclosing
-            // function reads (AZ-0149).
+            // function reads (AZ-0149), and knows the classes of its file.
             self.module_bindings,
             environment,
+            self.classes,
         )
         .map_err(|refusal| match refusal {
             Refusal::Outside(outside) => outside,
@@ -7978,8 +8744,9 @@ impl<'a> Builder<'a> {
                 self.collection_index(object, index, span, script)
             }
             // The attribute of a dict as a key, `d.name` (AZ-0099, slice 4d):
-            // `d["name"]` through `dict.get`; on anything else the field
-            // access stays outside the subset.
+            // `d["name"]` through `dict.get`; the attribute of an instance,
+            // `p.name` (AZ-0158), through `instance.get`; on anything else
+            // the field access stays outside the subset.
             ExprKind::Attr { object, field } if self.executable() => {
                 // `math.sqrt` or `math.pi` as a value (AZ-0121): the native
                 // path calls the names of a module and binds no value to
@@ -7998,7 +8765,7 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
-                self.dict_attribute(object, field, span, script)
+                self.attribute(object, field, span, script)
             }
             ExprKind::Slice {
                 object,

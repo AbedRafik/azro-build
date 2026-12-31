@@ -291,8 +291,16 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
             "d = {\"a\": 1}\n? d[\"a\"] < d[\"a\"]\n",
             "the operator `<` on a boxed value",
         ),
-        ("xs = [1]\nxs.name = 2\n", "an assignment to a field"),
-        ("x = 1\nx.name = 2\n", "an assignment to a field"),
+        // A store of an attribute into a value that is neither `self` nor
+        // an instance of a known class (AZ-0158): named as the class is.
+        (
+            "xs = [1]\nxs.name = 2\n",
+            "a store of an attribute into a value whose class is not known",
+        ),
+        (
+            "x = 1\nx.name = 2\n",
+            "a store of an attribute into a value whose class is not known",
+        ),
         ("? 1 in 2\n", "`in`"),
         ("d = {}\n? d.append(1)\n", "a call of `append`"),
         ("d = {}\n? d[0:1]\n", "a slice"),

@@ -46,6 +46,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "accepted from source by the native entry (slice R1b): a str crosses a block edge or a function boundary as its box; the driver waits for a hand-built fixture",
     ),
     (
+        "syntax_class",
+        "accepted from source by the native entry (AZ-0158): a class declared at the top level is a managed object over its static descriptor, its methods are functions of the module called through the instance, and an attribute of an instance is an element of the instance; the driver waits for its hand-built fixture",
+    ),
+    (
         "syntax_conditional_expression",
         "accepted from source by the native entry (slice R1b): a str crosses a block edge as its box; the driver waits for a hand-built fixture",
     ),
@@ -468,7 +472,7 @@ pub const STRING_REPETITION: Reason = Reason::translated(
     "the operator `*` on a `str`",
 );
 pub const CLASS: Reason = Reason::translated(
-    "a class definition, its constructor, its instances and its methods: the translation has no rule for them; no slice lifts it",
+    "a class definition inside a block of the top level of the file: a class is declared at the top level alone, where the native entry translates it (AZ-0158: the declaration, the constructor, the methods and the attributes of the instances); no slice lifts a class inside a block",
     "a class definition",
 );
 pub const DEFAULT_ARGUMENT: Reason = Reason::translated(
@@ -577,14 +581,15 @@ const REFUSED_L0: &[Refused] = &[
         4,
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
-    refused("syntax_class", &CLASS, 2, 1),
     refused(
         "syntax_fn_default_and_named_arguments",
         &DEFAULT_ARGUMENT,
         2,
         1,
     ),
-    refused("syntax_inheritance", &CLASS, 2, 1),
+    // The two methods of the case return an interpolated string (AZ-0158,
+    // the decision (449)): the classes translate, the strings do not.
+    refused("syntax_inheritance", &STRING_INTERPOLATION, 6, 16),
     refused("syntax_lambda", &DEFAULT_ARGUMENT, 5, 5),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
@@ -825,10 +830,13 @@ fn every_reason_of_the_inventory_is_bound_by_a_test() {
         .collect();
     // Bound by its written programs alone: no case of the corpus imports a
     // module the native path does not know since `list` joined `math`
-    // (AZ-0121, slice 2), and no case destructures with a count that differs
-    // or on a value the native entry refuses since AZ-0156.
+    // (AZ-0121, slice 2), no case destructures with a count that differs or
+    // on a value the native entry refuses since AZ-0156, and no case declares
+    // a class inside a block since AZ-0158 translates the class of the top
+    // level.
     used.insert(IMPORT.text);
     used.insert(DESTRUCTURING.text);
+    used.insert(CLASS.text);
     let bound: BTreeSet<&str> = BOUND.iter().map(|reason| reason.text).collect();
     assert_eq!(
         used, bound,
@@ -881,11 +889,14 @@ fn every_case_of_the_class_is_refused_as_recorded(reason: &Reason) {
             }
         }
     }
-    // The import of a module the native path does not know is refused by its
-    // written programs alone: since `list` joined `math` (AZ-0121, slice 2),
-    // no case of the corpus imports such a module.
+    // The import of a module the native path does not know and the
+    // destructuring the native entry refuses are refused by their written
+    // programs alone: since `list` joined `math` (AZ-0121, slice 2), no case
+    // of the corpus imports such a module, and since AZ-0156 none
+    // destructures as the entry refuses; since AZ-0158 no case declares a
+    // class inside a block of the top level.
     assert!(
-        count > 0 || *reason == IMPORT || *reason == DESTRUCTURING,
+        count > 0 || *reason == IMPORT || *reason == DESTRUCTURING || *reason == CLASS,
         "no case of the inventory carries this reason: {}",
         reason.text
     );
@@ -947,7 +958,7 @@ reason! {
     a_declaration_of_a_type_is_refused_by_the_parser => PARSE_TYPE_DECLARATION, "type_declaration", ["type Pair = 3\n", 1, 6];
     an_async_function_is_refused => ASYNC_AWAIT, "async_await", ["async fn answer()\n    return 42\n", 1, 1];
     the_repetition_of_a_string_is_refused => STRING_REPETITION, "string_repetition", ["? \"ab\" * 3\n", 1, 3, "s = \"ab\"\n? s * 2\n", 2, 3];
-    a_class_definition_is_refused => CLASS, "class", ["class Point\n    fn sum(self)\n        return 1\n", 1, 1];
+    a_class_inside_a_block_of_the_top_level_is_refused => CLASS, "class", ["let c = 1\nif c != 0:\n    class Point:\n        pass\n", 3, 5];
     a_parameter_with_a_default_value_is_refused => DEFAULT_ARGUMENT, "default_argument", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n", 1, 1];
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     a_pipeline_whose_right_side_is_not_a_call_is_refused => PIPELINE, "pipeline_not_called", ["? 5 |> double\n", 1, 3];
@@ -991,6 +1002,64 @@ fn the_other_constructs_of_a_case_are_refused_with_their_position() {
         "a call with keyword arguments",
         3,
         3,
+    );
+
+    // The class (AZ-0158): the refusals of the design, each where it stands.
+    source::refused_by_the_translation(
+        "class Dog(Animal)\n    pass\n",
+        "class_base_unknown",
+        "a base class `Animal`, which is not a class of the file",
+        1,
+        1,
+    );
+    source::refused_by_the_translation(
+        "class Dog(Animal)\n    pass\nclass Animal\n    pass\n",
+        "class_base_declared_later",
+        "a base class `Animal`, which is not a class of the file",
+        1,
+        1,
+    );
+    source::refused_by_the_translation(
+        "class Point\n    x = 1\n",
+        "class_attribute",
+        "a statement of the body of a class other than a method definition or `pass`",
+        2,
+        5,
+    );
+    source::refused_by_the_translation(
+        "class Point\n    fn make(x)\n        return x\n",
+        "class_static_method",
+        "the method `make` of the class `Point`, whose first parameter is not `self`",
+        2,
+        5,
+    );
+    source::refused_by_the_translation(
+        "fn f()\n    class Point:\n        pass\n",
+        "class_in_a_function",
+        "a class definition inside a function",
+        2,
+        5,
+    );
+    source::refused_by_the_translation(
+        "class Point\n    fn get(self) mem explicit\n        return 1\n",
+        "class_method_under_mem_explicit",
+        "the method `get` of a class under `mem explicit`",
+        2,
+        5,
+    );
+    source::refused_by_the_translation(
+        "class Point\n    fn __init__(self)\n        pass\nlet p = Point()\np.x = 1\n",
+        "class_store_outside_the_shape",
+        "a store of an attribute into a value whose class is not known",
+        5,
+        1,
+    );
+    source::refused_by_the_translation(
+        "class Point\n    pass\nlet p = Point(x = 1)\n",
+        "class_constructor_keyword_argument",
+        "a call with keyword arguments",
+        3,
+        9,
     );
 }
 

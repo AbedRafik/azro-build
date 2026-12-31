@@ -295,12 +295,12 @@ fn module() -> Module {
             method(
                 "<class Point>.__init__",
                 vec![
-                    ("self", Type::Dynamic),
+                    ("self.p", Type::Dynamic),
                     ("x", Type::Dynamic),
                     ("y", Type::Dynamic),
                 ],
             ),
-            method("<class Point>.sum", vec![("self", Type::Dynamic)]),
+            method("<class Point>.sum", vec![("self.p", Type::Dynamic)]),
             caller,
             body(instrs),
         ],
@@ -318,7 +318,7 @@ fn lowered(ir: &Module, tag: &str) -> String {
 
 /// The text of the function `name` of the module: from its `define` to the
 /// line before the next one. The module body is the program entry.
-fn function_text<'a>(text: &'a str, name: &str) -> String {
+fn function_text(text: &str, name: &str) -> String {
     let mangled = if name == "module" {
         abi::PROGRAM_ENTRY.to_owned()
     } else {

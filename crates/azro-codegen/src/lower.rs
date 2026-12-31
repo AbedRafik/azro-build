@@ -5394,6 +5394,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// tested before the result is read; the handle a value that carries a
     /// reference brings back goes to the slot of the read, which every exit
     /// releases through R19 (the rule of the handle).
+    ///
+    /// An object of a kind the IR does not state (AZ-0158; the pattern of a
+    /// subscript, AZ-0099, TYPES-19): the lowering dispatches on the kind
+    /// byte of the box. A dict is read by its key through R30, as `d.f` is on
+    /// a dict the translation knows; every other kind takes R48, which raises
+    /// the error 19 with the name of the kind.
     fn instance_get(
         &mut self,
         defined: Option<&'f ValueId>,
@@ -5402,11 +5408,53 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let instance = self.box_slot(
-            self.boxed_operand(instance, position)?,
-            "instance.a.",
-            position,
-        )?;
+        if self.stated_kind(instance).is_none() {
+            let boxed = self.boxed_operand(instance, position)?;
+            let merge = self.entry_alloca(self.abi.value, "attr.out.")?;
+            let dict_block = self.block("attr.dict");
+            let instance_block = self.block("attr.instance");
+            let join = self.block("attr.join");
+            self.builder
+                .build_conditional_branch(
+                    self.kind_is(boxed, Kind::Dict, position)?,
+                    dict_block,
+                    instance_block,
+                )
+                .map_err(|error| self.llvm(position, error))?;
+            // The dict branch: the name as the key.
+            self.builder.position_at_end(dict_block);
+            let key = self.box_value(self.string_constant(attribute), position)?;
+            let read = self.dict_read(defined, boxed, key, name, position)?;
+            self.store_box(merge, read, position)?;
+            self.jump(join, position)?;
+            // Every other kind: the service of the instances.
+            self.builder.position_at_end(instance_block);
+            let read = self.instance_read(defined, boxed, attribute, name, position)?;
+            self.store_box(merge, read, position)?;
+            self.jump(join, position)?;
+            self.builder.position_at_end(join);
+            return Ok(Val::Box(
+                self.builder
+                    .build_load(self.abi.value, merge, name)
+                    .map_err(|error| self.llvm(position, error))?
+                    .into_struct_value(),
+            ));
+        }
+        let boxed = self.boxed_operand(instance, position)?;
+        self.instance_read(defined, boxed, attribute, name, position)
+    }
+
+    /// R48 on an instance box given as a value: the read of the field or of
+    /// the method, with its handle in the slot of the result.
+    fn instance_read(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        instance: StructValue<'ctx>,
+        attribute: &str,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let instance = self.box_slot(instance, "instance.a.", position)?;
         let (pointer, len) = self.name_bytes(attribute, position)?;
         let out = self.entry_alloca(self.abi.value, "instance.read.")?;
         let call = self
