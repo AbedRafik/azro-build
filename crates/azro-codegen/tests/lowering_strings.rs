@@ -221,7 +221,7 @@ fn the_concatenation_calls_r18_prints_through_r3_and_every_exit_releases_through
                 // no handle: it keeps each release.
                 assert_eq!(
                     count_text(text, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
-                    count_text(before, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
+                    count_text(&before, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)),
                     "the pipeline keeps each release:\n{text}"
                 );
             }

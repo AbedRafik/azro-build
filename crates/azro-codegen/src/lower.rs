@@ -4385,7 +4385,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let temporaries = self
             .temporary_releases
             .get_or_insert_with(|| crate::release_plan::temporary_releases(ir));
-        let makers: Vec<&'f str> = temporaries.at(position).iter().copied().collect();
+        let makers: Vec<&'f str> = temporaries.at(position).to_vec();
         self.slots_of(
             &makers,
             position,
@@ -4401,7 +4401,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let temporaries = self
             .temporary_releases
             .get_or_insert_with(|| crate::release_plan::temporary_releases(ir));
-        let makers: Vec<&'f str> = temporaries.makers().iter().copied().collect();
+        let makers: Vec<&'f str> = temporaries.makers().to_vec();
         let position = format!("@{}", ir.name.as_str());
         self.slots_of(
             &makers,
