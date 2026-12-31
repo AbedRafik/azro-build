@@ -8,7 +8,6 @@
 //! (the line of the retired interpreter; the decision (266) of the Director).
 //! A refused case is refused by the translation, with the construct and its
 //! position, and nothing is compiled.
-
 #![cfg(feature = "llvm23-1")]
 
 mod common;
@@ -2154,4 +2153,35 @@ fn a_nested_function_in_a_loop_and_in_the_two_arms_of_an_if_run_natively() {
     assert_eq!(stdout_of(&output), "13\n12\n11\n1\n2\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0184 (the decision (539)): a module body that prints four lists of
+/// 4,000 zeros one after the other runs on the smallest heap the collector
+/// serves (`AZRO_HEAP_BYTES=312k`). Each list is a temporary, a value no name
+/// holds: its handle is released at the end of the statement that printed it,
+/// so one list at a time fills the heap. Before, every slot of a maker kept
+/// its handle to the exit of the module body: three lists filled the heap and
+/// the runtime refused the fourth with the error 15 (AZ-0173). Under the
+/// hook of the collector, and on the smallest heap under it.
+#[test]
+fn the_temporaries_of_a_module_body_run_on_the_smallest_heap() {
+    let zeros = std::iter::repeat_n("0, ", 3_999)
+        .chain(std::iter::once("0"))
+        .collect::<String>();
+    let source = format!("? [{zeros}]\n").repeat(4);
+    let expected = format!("[{zeros}]\n").repeat(4);
+    for env in [
+        vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")],
+        vec![
+            ("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1"),
+            ("AZRO_HEAP_BYTES", "312k"),
+        ],
+    ] {
+        let smallest = if env.len() == 2 { "_smallest" } else { "" };
+        let tag = format!("temporary_release_print{smallest}");
+        let output = native_source_with_env(&source, &tag, &env);
+        assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
 }

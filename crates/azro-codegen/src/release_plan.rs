@@ -86,6 +86,11 @@ use azro_verify_pipeline::{ExplicitFunction, IrPoint, StatementPoint};
 /// raising instruction has an error edge to (`TYPED_IR.md`, section 5; V6).
 const ERROR_BLOCK: &str = "err";
 
+/// The name of the module body in the Typed IR: the function whose body the
+/// program entry lowers. The temporaries of the module body alone are
+/// released at the end of their statement ([`temporary_releases`]).
+const MODULE_BODY: &str = "module";
+
 /// The size in bytes of one element of a block of the first slice: `int` and
 /// `float` are 8 bytes (ABI 3.1: an `int` is an `i64`, a `float` an `f64`).
 /// The constant of the ABI ([`crate::abi::ELEMENT_SIZE`]), which the lowering
@@ -1906,6 +1911,116 @@ pub fn binding_releases(function: &Function) -> BTreeMap<String, Vec<&str>> {
     releases
 }
 
+/// The temporaries of the module body released at the end of their statement
+/// (AZ-0184), as the lowering reads them.
+pub struct TemporaryReleases<'a> {
+    /// The makers released right after the instruction that ends their
+    /// statement, by the position of that instruction as the lowering writes
+    /// it (`@<function>/<block>/<index>`); the values are the makers, by the
+    /// value they define.
+    at: BTreeMap<String, Vec<&'a str>>,
+    /// Every maker of `at`, in the order of the blocks and of their rows.
+    makers: Vec<&'a str>,
+}
+
+impl<'a> TemporaryReleases<'a> {
+    /// The makers released right after the instruction at `position`, if the
+    /// plan names any.
+    pub fn at(&self, position: &str) -> &[&'a str] {
+        self.at.get(position).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every maker released at the end of its statement: a normal exit of the
+    /// module body releases none of their slots, which hold no handle there.
+    pub fn makers(&self) -> &[&'a str] {
+        &self.makers
+    }
+}
+
+/// The temporaries of the module body released at the end of their statement
+/// (AZ-0184). A value no name ever holds — a list literal printed at once,
+/// the result of a `map`, a concatenation read by no binding — kept the
+/// handle in the slot of its maker to the exit of the module body, a root of
+/// a value nothing read any more. The handle is released through R19 right
+/// after the last instruction of the statement that made it, once the
+/// services of the statement succeeded, and the slot takes the handle that
+/// names none; a normal exit then releases the handles still live, a
+/// temporary released at its statement nowhere else. An error exit releases
+/// every slot: it may stop a statement before its temporary is released.
+///
+/// - a temporary is a maker of the module body — an instruction whose
+///   lowering stores a handle into a slot of the frame — whose value is dead
+///   at the end of its statement: no value that may carry the handle of its
+///   slot ([`holders`]) is read after the last instruction of the line of
+///   its maker in its block. A value a name holds and reads again — a
+///   binding of the module body handed to a later statement — is live there
+///   and keeps its slot to the exit, as before;
+/// - a maker a store into a binding already releases ([`binding_releases`])
+///   is not touched twice: the binding roots its value from the store on;
+/// - a maker of a loop is left to the loop rule ([`store_releases`]): its
+///   slot runs again, and a value of one iteration may still be read by the
+///   next.
+///
+/// The statement of a maker is read from the location of its row: the rows
+/// of its line in its block. A statement whose value crosses the boundary of
+/// a block, a conditional expression, holds it live. The module body alone
+/// is served: the locals of a function release nothing here.
+pub fn temporary_releases(function: &Function) -> TemporaryReleases<'_> {
+    let mut plan = TemporaryReleases {
+        at: BTreeMap::new(),
+        makers: Vec::new(),
+    };
+    if function.name.as_str() != MODULE_BODY {
+        return plan;
+    }
+    let strings = crate::abi::string_plan(function);
+    let concatenations = &strings.concatenations;
+    let built = &strings.built;
+    let reachable = reachable(function);
+    let by_label = blocks_of(function, &reachable);
+    // The makers a store into a binding releases.
+    let bound: BTreeSet<&str> = binding_releases(function).into_values().flatten().collect();
+    let reaches = reaches(&successors(&by_label));
+    let liveness = Liveness::of(function);
+    // The values whose box may carry the handle of each maker's slot, built
+    // once per maker.
+    let mut carriers_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (label, block) in &by_label {
+        if reaches[label].contains(label) {
+            continue;
+        }
+        for instruction in &block.instrs {
+            if handle_store(instruction, concatenations, built).is_none() {
+                continue;
+            }
+            let Some(maker) = instruction.result.as_ref().map(ValueId::as_str) else {
+                continue;
+            };
+            if bound.contains(maker) {
+                continue;
+            }
+            let end = block
+                .instrs
+                .iter()
+                .rposition(|other| other.loc.line == instruction.loc.line)
+                .unwrap_or_else(|| unreachable!("a maker is a row of its own line"));
+            let live = liveness.after(label, end);
+            let carriers = carriers_of
+                .entry(maker)
+                .or_insert_with(|| holders(maker, &by_label, concatenations, built));
+            if carriers.iter().any(|value| live.contains(*value)) {
+                continue;
+            }
+            plan.makers.push(maker);
+            plan.at
+                .entry(format!("@{}/{label}/{end}", function.name.as_str()))
+                .or_default()
+                .push(maker);
+        }
+    }
+    plan
+}
+
 #[cfg(test)]
 mod store_release_tests {
     use std::collections::BTreeMap;
@@ -2194,5 +2309,234 @@ mod binding_release_tests {
         let functions = functions(source);
         assert!(binding_releases(&functions["run"]).is_empty());
         assert!(binding_releases(&functions["module"]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod temporary_release_tests {
+    use super::binding_releases;
+    use super::store_release_tests::functions;
+    use super::temporary_releases;
+
+    /// The temporaries of the module body of `source` released at the end of
+    /// their statement, as `(the location of the instruction that ends the
+    /// statement, the instructions whose slot it releases)`: the position of
+    /// the end is that of a row of the Typed IR, which the entry of the plan
+    /// must name, and the statement must be the one of each maker.
+    fn released(source: &str) -> Vec<(String, Vec<String>)> {
+        let function = &functions(source)["module"];
+        let instruction_at = |block: &str, index: usize| {
+            function
+                .blocks
+                .iter()
+                .find(|candidate| candidate.label.as_str() == block)
+                .unwrap_or_else(|| panic!("no block {block}"))
+                .instrs
+                .get(index)
+                .unwrap_or_else(|| panic!("no instruction {index} in {block}"))
+        };
+        let defined = |value: &str| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instrs.iter())
+                .find(|instruction| {
+                    instruction
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result.as_str() == value)
+                })
+                .unwrap_or_else(|| panic!("{value} names no instruction"))
+        };
+        let mut releases: Vec<(usize, usize, String, Vec<String>)> = temporary_releases(function)
+            .at
+            .iter()
+            .map(|(position, makers)| {
+                // The position is `@<function>/<block>/<index>`: the
+                // instruction that ends the statement stands there.
+                let mut parts = position.trim_start_matches('@').split('/');
+                let name = parts.next().unwrap_or_default();
+                let block = parts.next().unwrap_or_default();
+                let index: usize = parts
+                    .next()
+                    .unwrap_or_default()
+                    .parse()
+                    .unwrap_or_else(|error| panic!("{position}: {error}"));
+                assert_eq!(name, function.name.as_str(), "{position}");
+                let order = function
+                    .blocks
+                    .iter()
+                    .position(|candidate| candidate.label.as_str() == block)
+                    .unwrap_or_else(|| panic!("no block {block}"));
+                let end = instruction_at(block, index);
+                for maker in makers {
+                    assert_eq!(
+                        defined(maker).loc.line,
+                        end.loc.line,
+                        "{position}: {maker} is made on the line of the statement it ends"
+                    );
+                }
+                let rows = makers
+                    .iter()
+                    .map(|maker| {
+                        let text = format!("{:?}", defined(maker).op);
+                        text.split([' ', '(']).next().unwrap_or_default().to_owned()
+                    })
+                    .collect();
+                (order, index, end.loc.to_string(), rows)
+            })
+            .collect();
+        releases.sort();
+        releases
+            .into_iter()
+            .map(|(_, _, loc, rows)| (loc, rows))
+            .collect()
+    }
+
+    /// The slots a normal exit of the module body of `source` does not
+    /// release: one per temporary released at the end of its statement.
+    fn emptied(source: &str) -> usize {
+        temporary_releases(&functions(source)["module"])
+            .makers()
+            .len()
+    }
+
+    /// Two lists printed at once are each released at the end of the
+    /// statement that printed them: the last instruction of each line.
+    #[test]
+    fn a_list_printed_at_once_is_released_at_the_end_of_its_statement() {
+        assert_eq!(
+            released("? [1, 2]\n? [3, 4]\n"),
+            [
+                ("@1:1".to_owned(), vec!["ListNew".to_owned()]),
+                ("@2:1".to_owned(), vec!["ListNew".to_owned()]),
+            ]
+        );
+        assert_eq!(emptied("? [1, 2]\n? [3, 4]\n"), 2);
+    }
+
+    /// The result of a `map` printed at once is a temporary; the list it
+    /// maps is read by a later statement and keeps its slot.
+    #[test]
+    fn the_result_of_a_map_printed_at_once_is_a_temporary() {
+        assert_eq!(
+            released("xs = [1, 2]\n? xs.map(x => x + 1)\n"),
+            [("@2:1".to_owned(), vec!["ListMap".to_owned()])]
+        );
+    }
+
+    /// A value a name reads again is no temporary: the binding of the module
+    /// body hands its list to two later statements, which keep its slot to the
+    /// exit as before.
+    #[test]
+    fn a_value_a_name_reads_again_keeps_its_slot() {
+        assert!(released("xs = [1]\n? xs\n? xs\n").is_empty());
+        assert_eq!(emptied("xs = [1]\n? xs\n? xs\n"), 0);
+    }
+
+    /// A temporary consumed by a statement is released at its end: a list
+    /// read by `len`, a read of a dict and a concatenation printed at once,
+    /// a dict printed and never read again.
+    #[test]
+    fn a_temporary_consumed_by_its_statement_is_released_at_its_end() {
+        assert_eq!(
+            released("? len([1, 2]) + 1\n"),
+            [("@1:1".to_owned(), vec!["ListNew".to_owned()])]
+        );
+        assert_eq!(
+            released("d = {\"a\": 1}\n? d[\"a\"]\n? d\n"),
+            [("@2:1".to_owned(), vec!["DictGet".to_owned()])]
+        );
+        assert_eq!(
+            released("xs = [1]\n? xs[0]\n? xs\n"),
+            [("@2:1".to_owned(), vec!["ListGet".to_owned()])]
+        );
+        assert_eq!(
+            released("? \"a\" + \"b\"\n"),
+            [("@1:1".to_owned(), vec!["DynBinop".to_owned()])]
+        );
+        assert_eq!(
+            released("? {\"a\": 1}\n"),
+            [("@1:1".to_owned(), vec!["DictNew".to_owned()])]
+        );
+    }
+
+    /// Every maker of a statement is released at its end: the two lists of a
+    /// list and the list itself, through one release point.
+    #[test]
+    fn every_maker_of_a_statement_is_released_at_its_end() {
+        assert_eq!(
+            released("? [[1], [2]]\n"),
+            [(
+                "@1:1".to_owned(),
+                vec![
+                    "ListNew".to_owned(),
+                    "ListNew".to_owned(),
+                    "ListNew".to_owned()
+                ],
+            )]
+        );
+        assert_eq!(emptied("? [[1], [2]]\n"), 3);
+    }
+
+    /// A call whose result nothing reads releases the handle it brought back
+    /// at the end of its statement, printed or discarded alike.
+    #[test]
+    fn the_result_of_a_call_nothing_reads_is_released_at_the_end_of_its_statement() {
+        assert_eq!(
+            released("fn make(n)\n    return [n]\nmake(1)\n? make(2)\n"),
+            [
+                ("@3:1".to_owned(), vec!["Call".to_owned()]),
+                ("@4:1".to_owned(), vec!["Call".to_owned()]),
+            ]
+        );
+    }
+
+    /// A statement whose value crosses the boundary of a block holds it live:
+    /// each arm of a conditional expression hands its list to the merge.
+    #[test]
+    fn a_value_that_crosses_a_block_boundary_keeps_its_slot() {
+        assert!(released("n = 0\n? [1] if n else [2]\n").is_empty());
+    }
+
+    /// A maker a store into a binding already releases is not touched twice.
+    #[test]
+    fn a_maker_a_store_into_a_binding_releases_is_left_to_it() {
+        let source = "xs = [1, 2]\nxs = 5\nfn f()\n    ? xs\nf()\n? xs\n";
+        assert_eq!(
+            binding_releases(&functions(source)["module"])
+                .values()
+                .flatten()
+                .count(),
+            1
+        );
+        assert!(released(source).is_empty());
+    }
+
+    /// A maker of a loop is left to the loop rule, which frees its slot
+    /// before its next store.
+    #[test]
+    fn a_maker_of_a_loop_is_left_to_the_loop_rule() {
+        let source = "let i = 0\nwhile i < 3\n    ? [i]\n    i = i + 1\n";
+        assert!(released(source).is_empty());
+        assert_eq!(super::store_releases(&functions(source)["module"]).len(), 1);
+    }
+
+    /// The locals of a function release nothing here: a temporary of a
+    /// function keeps its slot to the exit of the function, as before.
+    #[test]
+    fn a_temporary_of_a_function_releases_nothing() {
+        let source = "fn run()\n    ? [1, 2]\nrun()\n";
+        let functions = functions(source);
+        assert!(
+            super::temporary_releases(&functions["run"])
+                .makers()
+                .is_empty()
+        );
+        assert!(
+            super::temporary_releases(&functions["module"])
+                .makers()
+                .is_empty()
+        );
     }
 }
