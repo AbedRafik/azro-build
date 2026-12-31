@@ -1,0 +1,1 @@
+error the function `g` is defined after a binding of `g` at the top level of the file: the binding shadows the function from the binding on; declare the function under another name, or bind the name after its definition

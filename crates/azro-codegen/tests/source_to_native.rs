@@ -1180,6 +1180,11 @@ refused!(
     "which is neither a parameter nor a local"
 );
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
+refused!(
+    a_function_defined_after_a_binding_of_its_name_is_refused,
+    "fn_defined_after_binding",
+    "is defined after a binding of"
+);
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 
 #[test]

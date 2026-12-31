@@ -1,0 +1,6 @@
+# Freezes that a function defined after a binding of its name at the top
+# level of the file is refused by name: the binding shadows the function.
+let g = 5
+fn g(a)
+    return a
+? g(1)
