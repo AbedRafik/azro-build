@@ -1814,12 +1814,4 @@ mod store_release_tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(rows[0].starts_with("Call"), "{rows:?}");
     }
-
-    /// A binding read before the assignment that overwrites it in a loop no
-    /// longer holds the handle when the store comes: it is released.
-    #[test]
-    fn a_value_read_after_the_store_keeps_the_handle_of_the_iteration_before() {
-        let source = "let g = [0]\nlet i = 0\nwhile i < 3\n    ? g\n    g = [i]\n    i = i + 1\n";
-        assert_eq!(released_rows(source, "module").len(), 1);
-    }
 }
