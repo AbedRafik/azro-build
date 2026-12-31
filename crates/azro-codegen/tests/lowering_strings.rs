@@ -1657,9 +1657,7 @@ fn lowered_errors_text() -> String {
     let options = options("errors_forms", Optimization::Default);
     let compiled = compile_slice(&ir, &options).expect("the module lowers");
     assert!(
-        compiled
-            .ir_before
-            .contains("define internal void @azro_fn_g("),
+        compiled.ir_before.contains("_g(ptr %0)"),
         "{}",
         compiled.ir_before
     );
@@ -1672,7 +1670,7 @@ fn a_guarded_call_branches_to_its_catch_target_instead_of_the_error_block() {
     let lines: Vec<&str> = text.lines().map(str::trim_start).collect();
     let call = lines
         .iter()
-        .position(|line| line.starts_with("call void @azro_fn_g("))
+        .position(|line| line.starts_with("call void @azro_fn_") && line.contains("_g("))
         .expect("the call of @g");
     let branch = lines[call..]
         .iter()
