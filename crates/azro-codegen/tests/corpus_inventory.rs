@@ -323,6 +323,18 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "syntax_range_step",
         "accepted from source by the native entry (AZ-0066): a range is a list of integers built at run time by `list.new` and a walk of `list.append`, and the loop over it reads that list; the driver waits for its hand-built fixture",
     ),
+    (
+        "slice_bound_type_error",
+        "accepted from source by the native entry (AZ-0066): a slice of a list is a new list built at run time by `list.new`, the bounds settled through `list.len`, and a walk of `list.get` and `list.append`; a bound of another kind than `int` reaches R16 at run time and stops the program with the recorded type error; the driver waits for its hand-built fixture",
+    ),
+    (
+        "slice_empty",
+        "accepted from source by the native entry (AZ-0066): a slice of a list is a new list built at run time by `list.new`, the bounds settled through `list.len`, and a walk of `list.get` and `list.append`; a bound out of range is clamped; the driver waits for its hand-built fixture",
+    ),
+    (
+        "slice_list",
+        "accepted from source by the native entry (AZ-0066): a slice of a list is a new list built at run time by `list.new`, the bounds settled through `list.len`, and a walk of `list.get` and `list.append`, with a negative bound counting from the end and a step that may be negative; the driver waits for its hand-built fixture",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -475,9 +487,9 @@ pub const ANNOTATION: Reason = Reason::translated(
     "a type annotation other than `int` (`string`, `int?`): the translation admits `int` only; it waits for the annotated types, a `str` value and a nullable type; no slice lifts it",
     "a type annotation other than `int`",
 );
-pub const LIST: Reason = Reason::translated(
-    "a slice of a list (`xs[a:b]`): it builds a list at run time; the literal, the index, the assignment to an index, `append` and `len` are served since AZ-0099 (slice 4b), and the slice waits for a later slice of that card",
-    "a slice",
+pub const SLICE_STEP_ZERO: Reason = Reason::translated(
+    "a slice of a list whose step is zero: the recorded run stops the program at run time with `value error: slice step cannot be zero`, after the lines it printed before; no entry of the runtime raises a value error with a text (the raise of the Typed IR carries a code alone), so the native path refuses the step of zero by name; the case waits for an error service of the runtime (AZ-0066)",
+    "a slice whose step is zero",
 );
 pub const TUPLE: Reason = Reason::translated(
     "a tuple literal and the operations on tuples: they allocate at run time; they wait for the managed heap (AZ-0099)",
@@ -516,7 +528,7 @@ pub const TRY: Reason = Reason::translated(
     "a `try` statement",
 );
 pub const EQ_ON_BOOL: Reason = Reason::translated(
-    "the operator `==` (and `!=`) on two `bool` values: the translation lowers the comparison operators on two `int` values only; no slice lifts it (the case then meets a list, `LIST`)",
+    "the operator `==` (and `!=`) on two `bool` values: the translation lowers the comparison operators on two `int` values only; no slice lifts it (the case then prints a list, which the native path builds)",
     "the operator `==` on a `bool`",
 );
 
@@ -590,11 +602,8 @@ const REFUSED_L1: &[Refused] = &[
     refused("removed_none_capitalised", &REMOVED_KEYWORD, 1, 7),
     refused("removed_params_without_parens", &REMOVED_PARAMETERS, 1, 8),
     refused("removed_true", &REMOVED_KEYWORD, 1, 7),
-    refused("slice_bound_type_error", &LIST, 4, 3),
-    refused("slice_empty", &LIST, 5, 3),
-    refused("slice_list", &LIST, 5, 3),
     refused("slice_operand_type_error", &SLICE_OF_INT, 3, 3),
-    refused("slice_step_zero", &LIST, 4, 3),
+    refused("slice_step_zero", &SLICE_STEP_ZERO, 5, 10),
     refused("slice_string", &STRING_SLICE, 4, 3),
     refused("string_add_type_error", &PLUS_ON_STR, 2, 3),
     refused("string_concat_repeat", &STRING_REPETITION, 4, 3),
@@ -935,7 +944,7 @@ reason! {
     a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
     a_nested_function_definition_is_refused => NESTED_FUNCTION, "nested_function", ["fn outer()\n    base = 10\n    fn inner()\n        return base\n    return inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
-    a_slice_of_a_list_is_refused_with_its_construct_and_its_position => LIST, "list_slice", ["? [1, 2][0:1]\n", 1, 3];
+    a_slice_of_a_list_with_a_step_of_zero_is_refused_with_its_construct_and_its_position => SLICE_STEP_ZERO, "slice_step_zero", ["xs = [1, 2]\n? xs[::0]\n", 2, 8];
     a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [a, b] = [10, 20]\n", 1, 1, "let {name} = {\"name\": \"Ada\"}\n", 1, 1];
     a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for c in \"abc\"\n    ? c\n", 1, 1, "for v in (10, 20)\n    ? v\n", 1, 1];
