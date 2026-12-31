@@ -1982,3 +1982,48 @@ fn a_try_in_a_finally_is_lifted_once_and_called_on_both_paths_natively() {
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
+
+/// AZ-0160 (C5 of the review VERIFY-81): a store of a value without a handle
+/// into a module-level binding frees the value its slot rooted, seen on the
+/// smallest heap the collector serves. A branch on a constant keeps one value
+/// per binding rooted, the one before the store without a handle, until the
+/// next store with a handle. A value built by the module body stays rooted by
+/// the slot of its maker until the module body ends, so the kept value shows
+/// only where that slot is released before: an instruction that runs again in
+/// a loop releases the handle of its round before (AZ-0154). The loop has two
+/// rounds: in the first a built string of 96,000 bytes goes from `t` into `s`
+/// through the arm `then`; in the second the string is built again (the slot
+/// of the maker lets the first round go) and the arm `else` stores a static
+/// string into `s`, which empties the slot of `s`. A built string of 128,000
+/// bytes is then asked for: with the string of the first round gone, 96,000
+/// bytes are live and the heap of 312k holds it. With the branch on a constant
+/// the string of the first round stays rooted in the slot: 192,000 bytes are
+/// live, the heap cannot hold the string asked for, and the runtime refuses it
+/// with the error 15 after one collection (AZ-0173). Before that refusal of
+/// the runtime the program did not end within the limit of the harness: the
+/// collector did not end its pause over a string asked for among large
+/// strings alone (the dispatch 53006075245). A list asked for in its place is
+/// refused at once under the mutation even before AZ-0173 where a small list
+/// is kept live, but then the program without the mutation does not end
+/// either (the dispatch 53008031157). A list in place of the string of the
+/// loop is refused: a loop may not assign a binding that holds a boxed value
+/// (RTMEM-37).
+#[test]
+fn a_scalar_store_to_a_module_level_binding_frees_the_string_of_its_slot() {
+    let text = |byte: char, len: usize| std::iter::repeat_n(byte, len).collect::<String>();
+    let (c, d) = (text('c', 48_000), text('d', 48_000));
+    let (e, f) = (text('e', 64_000), text('f', 64_000));
+    let source = format!(
+        "s = \"x\"\nlet i = 0\nwhile i < 2\n    t = \"{c}\" + \"{d}\"\n    if i == 0\n        \
+         s = t\n    else\n        s = \"y\"\n    i = i + 1\nu = \"{e}\" + \"{f}\"\nfn f()\n    \
+         ? s\nf()\n"
+    );
+    let output = native_source_with_env(
+        &source,
+        "binding_scalar_frees_the_slot",
+        &[("AZRO_HEAP_BYTES", "312k")],
+    );
+    assert_eq!(stdout_of(&output), "y\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
