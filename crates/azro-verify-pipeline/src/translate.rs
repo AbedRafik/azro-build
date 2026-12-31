@@ -397,11 +397,16 @@ const FLOAT_CONVERSION: &str = "float";
 /// of a built-in function, which no service answers.
 const LEN: &str = "len";
 
+/// The built-in `range` (AZ-0066): `range(n)`, `range(a, b)` and
+/// `range(a, b, step)` build the list of their integers at run time, as the
+/// literal `a..b` does.
+const RANGE: &str = "range";
+
 /// The built-ins the translation recognises by the name of a call: an import
 /// never binds one of their names (AZ-0121; one name, one binding), since the
 /// statement `print(1)` and the expression `print(1)` would otherwise resolve
 /// two ways, the built-in and the import.
-const BUILTINS: &[&str] = &[PRINT, LEN, FLOAT_CONVERSION, RELEASE];
+const BUILTINS: &[&str] = &[PRINT, LEN, FLOAT_CONVERSION, RELEASE, RANGE];
 
 /// The modules the native path knows and the names an import of them binds
 /// (AZ-0121): `math` holds `pi` and `sqrt` (slice 1); `list` holds `filter`,
@@ -1278,6 +1283,12 @@ pub fn describe_stmt(stmt: &Stmt) -> String {
     .to_owned()
 }
 
+/// Whether a call of the name `name`, with `arity` arguments and no keyword
+/// argument, has the shape of the built-in `range` (AZ-0066).
+fn is_range(name: &str, arity: usize, no_keyword: bool) -> bool {
+    name == RANGE && no_keyword && (1..=3).contains(&arity)
+}
+
 /// Names the construct of a statement of the top level of a file that the
 /// native entry refuses before translating anything. `None` for a statement
 /// the translation of the module body decides (`while` included) and for a
@@ -1299,7 +1310,13 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
         // refused here, before the body translates, so that the refusal names
         // the loop where it stands.
         StmtKind::For { iter, .. } => match &iter.node {
-            ExprKind::List(_) => None,
+            ExprKind::List(_) | ExprKind::Range { .. } => None,
+            // A loop over `range(..)` (AZ-0066): the translation of the body
+            // decides, as for the literal.
+            ExprKind::Call { callee, args, kwargs } => match &callee.node {
+                ExprKind::Name(name) if is_range(name, args.len(), kwargs.is_empty()) => None,
+                _ => Some(describe_stmt(stmt)),
+            },
             // The iteration of a dict stays outside the slice (AZ-0099, 4d).
             ExprKind::Dict(_) => Some(
                 "a `for` loop over a dict: the iteration of a dict is outside the slice, since the \
@@ -2823,7 +2840,17 @@ impl<'a> Builder<'a> {
             ));
         }
         let known = match &iter.node {
-            ExprKind::List(_) => true,
+            ExprKind::List(_) | ExprKind::Range { .. } => true,
+            ExprKind::Call {
+                callee,
+                args,
+                kwargs,
+            } => match &callee.node {
+                ExprKind::Name(name) => {
+                    is_range(name, args.len(), kwargs.is_empty()) && !self.is_function_of_file(name)
+                }
+                _ => false,
+            },
             // A name bound to a box of another kind than a string: a list
             // the callee returned, which the service refuses at run time if
             // it is no list.
@@ -4901,6 +4928,271 @@ impl<'a> Builder<'a> {
         Ok(self.boxed(&value, index.span))
     }
 
+    /// A call of the built-in `range` (AZ-0066): `range(n)` is the list of
+    /// `0` to `n - 1`, `range(a, b)` stops before `b`, and `range(a, b, step)`
+    /// walks by a non-zero constant step, downward when it is negative.
+    /// Another number of arguments and a step that is not a non-zero integer
+    /// literal are refused by name: no recording decides them.
+    fn range_call(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let (start, end, step) = match args {
+            [end] => (None, end, 1),
+            [start, end] => (Some(start), end, 1),
+            [start, end, step] => match int_literal(step) {
+                Some(0) => {
+                    return Err(Outside::new(
+                        "a call of `range` with a step of zero",
+                        step.span,
+                    ));
+                }
+                Some(step) => (Some(start), end, step),
+                None => {
+                    return Err(Outside::new(
+                        "a call of `range` whose step is not an integer literal: the native path \
+                         decides the walk from a constant step",
+                        step.span,
+                    ));
+                }
+            },
+            _ => {
+                return Err(Outside::new(
+                    &format!(
+                        "a call of `range` with {} arguments, where the built-in takes one, two \
+                         or three",
+                        args.len()
+                    ),
+                    span,
+                ));
+            }
+        };
+        let first = match start {
+            Some(start) => self.expr(start, script)?,
+            None => self.compute("k", Op::ConstInt(0), span),
+        };
+        let last = self.expr(end, script)?;
+        self.walk(first, last, step, false, span)
+    }
+
+    /// The list of a range, built at run time (AZ-0066): `list.new` of no
+    /// element, then a walk from `start` that appends each integer while it
+    /// has not passed `end`, which is included when `inclusive`. Each
+    /// operand is read as an `int` first, the left one first: as it is, as
+    /// 0 or 1 for a `bool`, and as a box unboxed through R16 for anything
+    /// else, which raises the recorded type error. The walk ends when its
+    /// increment wraps, so the last integer of the type is reached without
+    /// forming the one after it.
+    fn walk(
+        &mut self,
+        start: ValueId,
+        end: ValueId,
+        step: i64,
+        inclusive: bool,
+        span: Span,
+    ) -> Result<ValueId, Outside> {
+        self.list_domain("a range", span)?;
+        let start = self.int_operand(start, span)?;
+        let end = self.int_operand(end, span)?;
+        let list = self.compute_typed(
+            "t",
+            Op::ListNew {
+                elements: Vec::new(),
+            },
+            Type::Dynamic,
+            span,
+        );
+        self.lists.insert(list.clone());
+        let ascending = step > 0;
+        let compare = match (ascending, inclusive) {
+            (true, true) => BinaryOp::ILe,
+            (true, false) => BinaryOp::ILt,
+            (false, true) => BinaryOp::IGe,
+            (false, false) => BinaryOp::IGt,
+        };
+        // A step of one cannot wrap unless the end is included.
+        let guarded = inclusive || (step != 1 && step != -1);
+        let loc = self.lines.loc(span.start);
+        let head = self.fresh_label();
+        let body = self.fresh_label();
+        let last = self.fresh_label();
+        let step_value = self.compute("k", Op::ConstInt(step), span);
+        self.terminate(Terminator::Jump {
+            target: head.clone(),
+            args: vec![start],
+            loc,
+        });
+        self.start(head.clone());
+        let counter = self.fresh_value("i");
+        self.types.insert(counter.clone(), Type::Int);
+        self.current.params = vec![Param {
+            name: counter.clone(),
+            ty: Type::Int,
+        }];
+        let inside = self.compute_typed(
+            "t",
+            Op::Binary {
+                op: compare,
+                lhs: counter.clone(),
+                rhs: end,
+            },
+            Type::Bool,
+            span,
+        );
+        self.terminate(Terminator::Br {
+            cond: inside,
+            then_edge: Edge {
+                target: body.clone(),
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: last.clone(),
+                args: Vec::new(),
+            },
+            loc,
+        });
+        self.start(body);
+        let element = self.boxed(&counter, span);
+        self.emit(
+            None,
+            None,
+            Op::ListAppend {
+                list: list.clone(),
+                value: element,
+            },
+            span,
+        );
+        let next = self.compute_typed(
+            "t",
+            Op::Binary {
+                op: BinaryOp::IAdd,
+                lhs: counter.clone(),
+                rhs: step_value,
+            },
+            Type::Int,
+            span,
+        );
+        let back = Edge {
+            target: head.clone(),
+            args: vec![next.clone()],
+        };
+        let out = Edge {
+            target: last.clone(),
+            args: Vec::new(),
+        };
+        if guarded {
+            let wrapped = self.compute_typed(
+                "t",
+                Op::Binary {
+                    op: if ascending {
+                        BinaryOp::ILt
+                    } else {
+                        BinaryOp::IGt
+                    },
+                    lhs: next,
+                    rhs: counter,
+                },
+                Type::Bool,
+                span,
+            );
+            self.terminate(Terminator::Br {
+                cond: wrapped,
+                then_edge: out,
+                else_edge: back,
+                loc,
+            });
+        } else {
+            self.terminate(Terminator::Jump {
+                target: head,
+                args: vec![next],
+                loc,
+            });
+        }
+        self.start(last);
+        Ok(list)
+    }
+
+    /// An operand of a range as an `int`: as it is, 0 or 1 for a `bool`, and
+    /// any other value as a box unboxed through R16, which raises the
+    /// recorded `type error: expected int, got <kind>`.
+    fn int_operand(&mut self, value: ValueId, span: Span) -> Result<ValueId, Outside> {
+        match self.type_of(&value) {
+            Type::Int => Ok(value),
+            Type::Bool => Ok(self.int_of_bool(value, span)),
+            Type::Dynamic if self.unknown.contains(&value) => Ok(value),
+            // No recording decides a `str`, the null value or a function as
+            // an operand: refused by name, as the rule of the subset asks.
+            Type::Str | Type::None | Type::Function => Err(Outside::new(
+                &format!(
+                    "a range whose operand is {}, where an operand is an `int`",
+                    describe_type(&self.type_of(&value))
+                ),
+                span,
+            )),
+            _ => {
+                let boxed = if self.is_box(&value) {
+                    value
+                } else {
+                    self.boxed(&value, span)
+                };
+                let int = self.fresh_value("t");
+                self.types.insert(int.clone(), Type::Int);
+                self.emit(
+                    Some(int.clone()),
+                    Some(Type::Int),
+                    Op::Unbox { operand: boxed },
+                    span,
+                );
+                Ok(int)
+            }
+        }
+    }
+
+    /// The `int` of a `bool`: 1 or 0, chosen by a branch into the block that
+    /// receives it (the lowering has no `b2i`).
+    fn int_of_bool(&mut self, value: ValueId, span: Span) -> ValueId {
+        let loc = self.lines.loc(span.start);
+        let yes = self.fresh_label();
+        let no = self.fresh_label();
+        let end = self.fresh_label();
+        let int = self.fresh_value("t");
+        self.types.insert(int.clone(), Type::Int);
+        self.terminate(Terminator::Br {
+            cond: value,
+            then_edge: Edge {
+                target: yes.clone(),
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: no.clone(),
+                args: Vec::new(),
+            },
+            loc,
+        });
+        self.start(yes);
+        let one = self.compute("k", Op::ConstInt(1), span);
+        self.terminate(Terminator::Jump {
+            target: end.clone(),
+            args: vec![one],
+            loc,
+        });
+        self.start(no);
+        let zero = self.compute("k", Op::ConstInt(0), span);
+        self.terminate(Terminator::Jump {
+            target: end.clone(),
+            args: vec![zero],
+            loc,
+        });
+        self.start(end);
+        self.current.params = vec![Param {
+            name: int.clone(),
+            ty: Type::Int,
+        }];
+        int
+    }
+
     /// `[a, b, ...]`: `list.new` of the boxes of the elements; the result is
     /// a value the translation knows to be a list. The values of the
     /// elements are kept for `list.sum` (AZ-0121, slice 2).
@@ -5396,6 +5688,11 @@ impl<'a> Builder<'a> {
                 "the value of `release(...)`, which is `none`: the release is a statement",
                 expr.span,
             ));
+        }
+        // `range(n)`, `range(a, b)` and `range(a, b, step)` (AZ-0066): the
+        // built-in builds its list of integers at run time.
+        if self.executable() && name == RANGE && !self.is_function_of_file(name) {
+            return self.range_call(args, expr.span, script);
         }
         // `len(xs)` of a list the translation knows is the service R24
         // (AZ-0099, slice 4b); `len` of any other value stays below, a call of
@@ -6463,6 +6760,13 @@ impl<'a> Builder<'a> {
                 let value = self.binary(*op, lhs, rhs, span)?;
                 self.division_edge(*op, self.lines.position(span.start), script);
                 Ok(value)
+            }
+            // `a..b` (AZ-0066): the integers from `a` to `b` included, a list
+            // built at run time; both operands are evaluated before the walk.
+            ExprKind::Range { start, end } if self.executable() => {
+                let first = self.expr(start, script)?;
+                let last = self.expr(end, script)?;
+                self.walk(first, last, 1, true, span)
             }
             ExprKind::Call { .. } => self.call(expr, script),
             // `x |> f(args)` (AZ-0121, slice 2): the left operand becomes the

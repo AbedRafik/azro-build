@@ -598,6 +598,25 @@ case!(
     "syntax_list_append"
 );
 case!(list_method_map_compiles_from_source, "list_map");
+case!(range_literal_compiles_from_source, "range_literal");
+case!(
+    range_literal_empty_compiles_from_source,
+    "range_literal_empty"
+);
+case!(
+    range_literal_max_int_compiles_from_source,
+    "range_literal_max_int"
+);
+case!(
+    range_literal_size_limit_compiles_from_source,
+    "range_literal_size_limit"
+);
+case!(
+    range_literal_type_error_compiles_from_source,
+    "range_literal_type_error"
+);
+case!(for_range_compiles_from_source, "for_range");
+case!(syntax_range_step_compiles_from_source, "syntax_range_step");
 case!(syntax_closure_compiles_from_source, "syntax_closure");
 
 /// The closure tests of AZ-0066, slice 2: a program run natively, whose
@@ -765,11 +784,13 @@ fn an_error_of_the_callback_of_the_module_keeps_the_output_of_the_calls() {
 /// `list_method_map_error`, which prints before it fails and runs through
 /// the native command tests alone), plus `lists_equality` (AZ-0099,
 /// slice 4e); `syntax_membership_and_identity` joined L0 (slice 4e);
-/// `syntax_import` joined L0 (AZ-0121, slice 1).
+/// `syntax_import` joined L0 (AZ-0121, slice 1); the seven cases of the range
+/// (AZ-0066: `range_literal` and its four variants, `for_range` and
+/// `syntax_range_step`) joined L1.
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 41);
-    assert_eq!(source::ACCEPTED_L1.len(), 47);
+    assert_eq!(source::ACCEPTED_L1.len(), 54);
 }
 
 macro_rules! refused {
