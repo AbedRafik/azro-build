@@ -674,6 +674,13 @@ case!(syntax_closure_compiles_from_source, "syntax_closure");
 case!(syntax_class_compiles_from_source, "syntax_class");
 // The bare right side of a pipeline (AZ-0166).
 case!(syntax_pipeline_compiles_from_source, "syntax_pipeline");
+// A function defined inside a function (AZ-0168): the nested function
+// reads the local of its enclosing function by value where it is defined —
+// `11` against the recording.
+case!(
+    syntax_nested_functions_compiles_from_source,
+    "syntax_nested_functions"
+);
 // The error text (AZ-0157): the three cases of the corpus.
 case!(
     syntax_raise_try_finally_compiles_from_source,
@@ -1006,7 +1013,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// its instances).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 44);
+    assert_eq!(ACCEPTED.len(), 45);
     assert_eq!(source::ACCEPTED_L1.len(), 76);
 }
 
@@ -1035,11 +1042,6 @@ refused!(
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
 refused!(a_lambda_is_refused, "syntax_lambda", "");
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
-refused!(
-    a_nested_function_is_refused,
-    "syntax_nested_functions",
-    "a nested function definition"
-);
 
 #[test]
 fn a_for_loop_outside_the_file_fragment_is_refused() {
