@@ -401,13 +401,19 @@ fn the_lowered_text_names_the_five_services_and_the_class_descriptor() {
         .lines()
         .position(|line| line.starts_with("@azro.class_desc.Point ="))
         .expect("the descriptor");
-    let initializer: String = text
-        .lines()
-        .skip(descriptor)
-        .take_while(|line| !line.ends_with('}'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let initializer = format!("{}}}", initializer);
+    // The initialiser, from the line of the global to the line that closes
+    // its braces, on one line or on several.
+    let mut lines = Vec::new();
+    let mut depth = 0usize;
+    for line in text.lines().skip(descriptor) {
+        lines.push(line);
+        depth += line.matches('{').count();
+        depth -= line.matches('}').count();
+        if depth == 0 {
+            break;
+        }
+    }
+    let initializer = lines.join("\n");
     // The name, the fields and the methods name their private constants.
     for needle in [
         "@azro.class_desc.Point.name",

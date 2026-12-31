@@ -1692,7 +1692,7 @@ fn initialise_class_descriptor<'ctx>(
     // Each name is a private constant named after what it holds, under the
     // name of the descriptor: the lowered text reads the class.
     let escaped = abi::escape_name(class.name.as_str());
-    let mut bytes_of = |text: &str, what: &str| -> (PointerValue<'ctx>, IntValue<'ctx>) {
+    let bytes_of = |text: &str, what: &str| -> (PointerValue<'ctx>, IntValue<'ctx>) {
         let global = module.add_global(
             abi.i8.array_type(text.len() as u32),
             None,
