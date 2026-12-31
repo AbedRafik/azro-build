@@ -70,6 +70,7 @@ pub const ACCEPTED_L1: &[&str] = &[
     "tuples",
     "tuple_eq_type_error",
     "tuple_index_out_of_range",
+    "tuple_membership",
     "for_tuple",
     "lists_equality",
     "list_append",

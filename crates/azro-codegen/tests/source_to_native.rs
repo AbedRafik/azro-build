@@ -550,6 +550,9 @@ case!(
     tuple_index_out_of_range_compiles_from_source,
     "tuple_index_out_of_range"
 );
+// `in` on a tuple and a tuple inside a list compare by elements (AZ-0159,
+// the decision (472)): R33 reads a tuple as a list.
+case!(tuple_membership_compiles_from_source, "tuple_membership");
 case!(for_tuple_compiles_from_source, "for_tuple");
 case!(lists_equality_compiles_from_source, "lists_equality");
 case!(list_append_compiles_from_source, "list_append");

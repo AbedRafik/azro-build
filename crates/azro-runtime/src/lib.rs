@@ -2697,12 +2697,16 @@ pub unsafe extern "C" fn azro_dict_has(
 ///
 /// Writes 1 to `*out` when an element of the list equals `*element` and 0
 /// otherwise, on `AZ_OK`: the `in` of the language on a list, which raises
-/// nothing for an absent element. The equality of an element is that of R35.
-/// A box of another kind than a list is the error 8 (`expected list, got
-/// <kind>`); the all-zero box, a reserved kind, a handle that names no live
-/// slot and a null `out` are the error 7. The service allocates nothing and
-/// never collects (M3); no store, no barrier. On a target without a managed
-/// heap the service raises the error 14.
+/// nothing for an absent element. The equality of an element is that of R35,
+/// inside its walk: a tuple element of the list compares by its elements
+/// with a tuple `*element` (AZ-0159, the decision (472)), as the retired
+/// interpreter answers for `(1, 2) in [(1, 2)]`. A box of kind `AZVK_TUPLE`
+/// is admitted as the collection, read as a list is (`2 in (1, 2)`); a box of
+/// any other kind than a list is the error 8 (`expected list, got <kind>`);
+/// the all-zero box, a reserved kind, a handle that names no live slot and a
+/// null `out` are the error 7. The service allocates nothing and never
+/// collects (M3); no store, no barrier. On a target without a managed heap
+/// the service raises the error 14.
 ///
 /// # Safety
 ///
@@ -2817,12 +2821,18 @@ pub unsafe extern "C" fn azro_is_same(
 /// on `AZ_OK`: the `==` of the language on two boxes. Two numbers compare as
 /// `double`s (the decision (161)); two strings by their bytes; two lists when
 /// their elements are equal in order; two dicts when every key of one is a
-/// key of the other with an equal value; a function is equal to itself alone;
-/// values of different kinds are never equal. Two references to one object
-/// are equal without a walk; a path of distinct containers nested deeper than
-/// the limit of the heap is the error 9 (`value error: comparison nested
-/// deeper than 512`). The all-zero box, a reserved kind and a handle that
-/// names no live slot are the error 7; a null `out` is the error 7. The
+/// key of the other with an equal value; two tuples met INSIDE that walk, as
+/// elements of the lists compared, when their elements are equal in order
+/// (AZ-0159, the decision (472): `[(1, 2)] == [(1, 2)]` is true), while a
+/// list and a tuple are never equal; a function is equal to itself alone;
+/// values of different kinds are never equal. Two boxes of kind `AZVK_TUPLE`
+/// as the OPERANDS of the service are refused before any walk with the error
+/// 3 (`type error: unsupported operand types for Eq: tuple and tuple`), the
+/// text of the retired interpreter (the decision (439)). Two references to
+/// one object are equal without a walk; a path of distinct containers nested
+/// deeper than the limit of the heap is the error 9 (`value error: comparison
+/// nested deeper than 512`). The all-zero box, a reserved kind and a handle
+/// that names no live slot are the error 7; a null `out` is the error 7. The
 /// service allocates nothing and never collects (M3); no store, no barrier.
 /// On a target without a managed heap the service raises the error 14.
 ///

@@ -1259,14 +1259,19 @@ pub fn same_object(a: &Element, b: &Element) -> Result<bool, HeapError> {
 /// numbers compare as `double`s, as the table of the keys of a dict does (A11,
 /// the decision (161)); two strings compare by their bytes, static or managed
 /// alike; two lists are equal when their elements are equal in order; two
-/// dicts when every key of one is a key of the other with an equal value; a
+/// dicts when every key of one is a key of the other with an equal value; two
+/// tuples met inside the walk (elements of a list or of a tuple) when their
+/// elements are equal in order, as the retired interpreter answers for
+/// `[(1, 2)] == [(1, 2)]` and `(1, 2) in [(1, 2)]` (AZ-0159, the decision
+/// (472)); a list and a tuple are never equal, whatever their elements; a
 /// function is equal to itself alone; values of different families are never
-/// equal. Two references to one object are equal without a walk, which ends
-/// the comparison of a container that contains itself; a path of distinct
-/// containers nested deeper than [`MAX_COMPARISON_DEPTH`] is
-/// [`HeapError::ComparisonTooDeep`]. Reads the heap through the references
-/// the elements carry, valid for the call (M2): allocates nothing, never
-/// collects (M3), no store, no barrier.
+/// equal. Two tuples as OPERANDS of R35 are refused by the service before
+/// this walk, with the type error the interpreter raised. Two references to
+/// one object are equal without a walk, which ends the comparison of a
+/// container that contains itself; a path of distinct containers nested
+/// deeper than [`MAX_COMPARISON_DEPTH`] is [`HeapError::ComparisonTooDeep`].
+/// Reads the heap through the references the elements carry, valid for the
+/// call (M2): allocates nothing, never collects (M3), no store, no barrier.
 pub fn values_equal(ctx: &AzroThread, a: &Element, b: &Element) -> Result<bool, HeapError> {
     equal_within(ctx, a, b, MAX_COMPARISON_DEPTH)
 }
@@ -1302,7 +1307,10 @@ fn equal_within(
             let b_bytes = key_bytes(ctx, b.meta, b.payload, b.reference)?;
             a_bytes == b_bytes
         }
-        (kind::LIST, kind::LIST) => {
+        // Two lists, or two tuples met inside the walk (AZ-0159, the decision
+        // (472)): the walk of the elements decides. A list beside a tuple
+        // falls to the last arm and is never equal.
+        (kind::LIST, kind::LIST) | (kind::TUPLE, kind::TUPLE) => {
             if a.reference.bits() == b.reference.bits() {
                 true
             } else {
@@ -1323,17 +1331,20 @@ fn equal_within(
     })
 }
 
-/// Whether the lists whose containers are the references `a` and `b` hold
-/// equal elements in the same order: the counts first, then each pair
-/// through [`equal_within`].
+/// Whether the lists, or the tuples, whose containers are the references `a`
+/// and `b` hold equal elements in the same order: the counts first, then each
+/// pair through [`equal_within`]. The two containers are of one kind, a list
+/// or a tuple, since a list beside a tuple was answered `false` before the
+/// walk; the kind of each is read from its header, admitting 6 and 8 alike
+/// (the layouts are the same, AZ-0159).
 fn lists_equal(
     ctx: &AzroThread,
     a: ManagedRef,
     b: ManagedRef,
     depth: usize,
 ) -> Result<bool, HeapError> {
-    let a = container_of_kind(a, kind::LIST, "an element of kind list")?;
-    let b = container_of_kind(b, kind::LIST, "an element of kind list")?;
+    let a = sequence_of_kind(a, "an element of kind list or tuple")?;
+    let b = sequence_of_kind(b, "an element of kind list or tuple")?;
     let count = count_of(a)?;
     if count != count_of(b)? {
         return Ok(false);
@@ -1414,6 +1425,20 @@ fn container_of_kind(
 ) -> Result<ManagedRef, HeapError> {
     let address = address_of(reference)?;
     if object::header_kind(header_at(address)) != expected {
+        return Err(HeapError::Runtime(format!("{what} names another kind")));
+    }
+    Ok(reference)
+}
+
+/// The container `reference` names when its header carries the kind of a list
+/// (6) or of a tuple (8), the two kinds the walk of [`lists_equal`] reads
+/// alike; otherwise an internal error of the runtime naming `what`.
+fn sequence_of_kind(reference: ManagedRef, what: &str) -> Result<ManagedRef, HeapError> {
+    let address = address_of(reference)?;
+    if !matches!(
+        object::header_kind(header_at(address)),
+        kind::LIST | kind::TUPLE
+    ) {
         return Err(HeapError::Runtime(format!("{what} names another kind")));
     }
     Ok(reference)
