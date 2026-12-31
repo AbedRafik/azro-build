@@ -115,7 +115,7 @@ fn a_part_of_a_lambda_body_captures_like_a_name() {
 /// through the global slot, as a bare name does.
 #[test]
 fn the_refusals_name_the_construct() {
-    let source_list: [(&str, &str, u32, u32); 7] = [
+    let source_list: [(&str, &str, u32, u32); 5] = [
         (
             "fn f() mem explicit\n    ? $\"a $\"\nf()\n",
             "an interpolated string",
@@ -129,8 +129,6 @@ fn the_refusals_name_the_construct() {
             3,
         ),
         ("if $\"a $\"\n    ? 1\n", "a condition", 1, 4),
-        ("?$\"a $\"[0]\n", "an index", 1, 2),
-        ("? $\"a $\"[0:1]\n", "a slice", 1, 3),
         ("for c in $\"a $\"\n    ? c\n", "`for` loop", 1, 1),
         // A part outside the subset is refused as that construct, at the string.
         (

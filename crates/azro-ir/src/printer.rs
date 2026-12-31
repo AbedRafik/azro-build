@@ -250,6 +250,17 @@ fn op_text(op: &Op) -> String {
         Op::ErrTake => "err.take".to_owned(),
         Op::ErrCode => "err.code".to_owned(),
         Op::ValueText { operand } => format!("value.text {operand}"),
+        Op::StrGet { string, index } => format!("str.get {string}, {index}"),
+        Op::StrSlice {
+            string,
+            start,
+            stop,
+            step,
+        } => {
+            format!("str.slice {string}, {start}, {stop}, {step}")
+        }
+        Op::StrLen { string } => format!("str.len {string}"),
+        Op::StrRepeat { string, count } => format!("str.repeat {string}, {count}"),
         Op::DictKeys { dict } => format!("dict.keys {dict}"),
         Op::TypeName { operand } => format!("type.name {operand}"),
         Op::StrParseInt { operand } => format!("str.parse_int {operand}"),

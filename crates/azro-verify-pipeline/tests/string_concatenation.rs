@@ -92,9 +92,9 @@ fn a_chain_and_the_augmented_assignment_concatenate_again() {
 }
 
 #[test]
-fn a_repetition_or_a_mixed_addition_stays_refused() {
+fn a_mixed_addition_stays_refused() {
+    // The repetition with `*` translates since AZ-0164 (`string_services.rs`).
     for (source, construct) in [
-        ("? \"ab\" * 3\n", "the operator `*` on a `str`"),
         ("? \"a\" + 1\n", "the operator `+` on a `str`"),
         ("? 1 + \"a\"\n", "the operator `+` on a `str`"),
     ] {

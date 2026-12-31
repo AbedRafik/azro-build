@@ -24,6 +24,8 @@ use super::HeapError;
 
 const SCENARIO: &str = "AZRO_HEAP_SCENARIO";
 
+mod strings;
+
 /// Runs `scenario` in a child process, or runs it here when this is the child
 /// started for `name`.
 fn in_child_process(name: &str, scenario: fn()) {
@@ -5404,6 +5406,12 @@ mod scenarios {
         super::raised_values::closure_scenario();
     }
 
+    /// R52 to R55 on `"héllo"`; a slice and a repetition rooted by a global
+    /// slot alone survive a pause (AZ-0164).
+    fn string_services() {
+        super::strings::services_scenario();
+    }
+
     /// R56: a dict answers a new list of its keys, fixed at the call (AZ-0165).
     fn dict_keys_snapshot() {
         super::dict_keys::snapshot_scenario();
@@ -5514,6 +5522,7 @@ mod scenarios {
         raised_instance => a_raised_instance_is_the_type_error_with_the_text_of_the_print_under_the_hook,
         raised_class => a_raised_class_is_the_type_error_with_the_text_of_the_print_under_the_hook,
         raised_closure => a_raised_closure_is_the_type_error_with_the_text_of_the_print_under_the_hook,
+        string_services => the_string_services_answer_and_a_slice_and_a_repetition_survive_a_pause_under_the_hook,
     }
     without_the_hook! {
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_without_the_hook,
@@ -5571,6 +5580,7 @@ mod scenarios {
         raised_instance => a_raised_instance_is_the_type_error_with_the_text_of_the_print_without_the_hook,
         raised_class => a_raised_class_is_the_type_error_with_the_text_of_the_print_without_the_hook,
         raised_closure => a_raised_closure_is_the_type_error_with_the_text_of_the_print_without_the_hook,
+        string_services => the_string_services_answer_and_a_slice_and_a_repetition_survive_a_pause_without_the_hook,
     }
 }
 

@@ -63,6 +63,8 @@ mod conversions;
 mod dict_keys;
 pub mod explicit;
 pub mod heap;
+mod strings;
+pub use strings::{azro_str_get, azro_str_len, azro_str_repeat, azro_str_slice};
 
 pub use conversions::{azro_str_parse_float, azro_str_parse_int, azro_type_name};
 pub use dict_keys::azro_dict_keys;
@@ -80,8 +82,10 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// Minor number of the ABI (`azro_abi_version_1 & 0xffff`), section 7. The
 /// services R46 to R50 and the code 19 of the class (AZ-0158) are additions:
 /// the marker takes a minor version (the decision (456)). The services R56
-/// to R59 (AZ-0165) are additions too: the marker takes a second one.
-pub const ABI_MINOR_VERSION: i32 = 2;
+/// to R59 (AZ-0165) are additions too: the marker takes a second one, and
+/// the services R52 to R55 of a string (AZ-0164; the decisions (495) and
+/// (521)) a third.
+pub const ABI_MINOR_VERSION: i32 = 3;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -5460,12 +5464,15 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_1_1() {
+    fn abi_version_is_1_3() {
         // The services R46 to R50 and the code 19 are additions (AZ-0158):
-        // the marker takes a minor version (the decision (456)).
-        assert_eq!(ABI_VERSION_1, 65538);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 2));
-        assert_eq!(azro_abi_version_1, 65538);
+        // the marker takes a minor version (the decision (456)). The services
+        // R52 to R55 of a string are additions (AZ-0164; the decisions (495)
+        // and (521)): the marker takes the minor version 3, after 2 for R56
+        // to R59 (AZ-0165): the order of the merges decided the number.
+        assert_eq!(ABI_VERSION_1, 65539);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 3));
+        assert_eq!(azro_abi_version_1, 65539);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 

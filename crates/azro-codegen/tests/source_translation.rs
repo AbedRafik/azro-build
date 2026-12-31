@@ -328,9 +328,9 @@ fn the_edges_of_a_while_loop_pass_the_values_of_the_current_iteration() {
 
 #[test]
 fn a_function_outside_the_subset_is_a_diagnostic_not_a_stub() {
-    // A loop over a string: outside the subset (a loop over a list or over a
-    // range is translated, AZ-0099 slice 4c and AZ-0066).
-    let source = "fn f(n)\n    for x in \"ab\"\n        ? x\n\n? f(1)\n";
+    // A call of a method: outside the subset (a loop over a list or over
+    // a range is translated, AZ-0099 slice 4c and AZ-0066).
+    let source = "fn f(n)\n    ? \"ab\".upper()\n\n? f(1)\n";
     let module = azro_parser::parse(source).expect("parses");
     let diagnostics =
         azro_verify_pipeline::translate_module(&module, "stub", source).expect_err("refused");
@@ -339,7 +339,10 @@ fn a_function_outside_the_subset_is_a_diagnostic_not_a_stub() {
         .find(|diagnostic| diagnostic.function == "f")
         .expect("the diagnostic of `f`");
     assert_eq!(first.line, 2);
-    assert!(first.message.contains("`for` loop"), "{first:?}");
+    assert!(
+        first.message.contains("a call whose callee is not a name"),
+        "{first:?}"
+    );
 }
 
 #[test]
@@ -527,22 +530,24 @@ fn the_concatenation_of_strings_with_an_augmented_assignment_translates() {
     );
 }
 
-/// A string built at run time otherwise than by `+` is refused by name: the
-/// repetition with `*`, an index and a slice (the interpolation translates
-/// since AZ-0161; `interpolation.rs` of `azro-verify-pipeline` binds it); the
-/// cases that build one are refused with the construct of the first one.
+/// A string built at run time otherwise than by `+` translates since
+/// AZ-0164: the repetition with `*`, an index and a slice (the interpolation
+/// translates since AZ-0161; `interpolation.rs` of `azro-verify-pipeline`
+/// binds it); each module passes the verifier.
 #[test]
-fn a_string_built_at_run_time_otherwise_than_by_concatenation_is_refused_by_name() {
-    for (source, construct) in [
-        ("? \"ab\" * 3\n", "the operator `*` on a `str`"),
-        ("s = \"abc\"\n? s[0]\n", "an index"),
-        ("s = \"abc\"\n? s[1:3]\n", "a slice"),
+fn a_string_built_at_run_time_by_a_repetition_an_index_or_a_slice_translates() {
+    for source in [
+        "? \"ab\" * 3\n",
+        "s = \"abc\"\n? s[0]\n",
+        "s = \"abc\"\n? s[1:3]\n",
     ] {
-        let diagnostics = program(source).expect_err("refused");
+        let module = program(source).unwrap_or_else(|diagnostics| {
+            panic!("{source:?} is refused: {diagnostics:?}");
+        });
         assert!(
-            diagnostics[0].message.contains(construct),
-            "{source:?}: {:?} does not name {construct:?}",
-            diagnostics[0].message
+            azro_ir::verify::verify_module(&module).is_ok(),
+            "{source:?}: {:?}",
+            azro_ir::verify::verify_module(&module)
         );
     }
 }

@@ -456,6 +456,11 @@ struct Abi<'ctx> {
     err_take: Option<FunctionValue<'ctx>>,
     /// R51, the text of a value as a managed string (AZ-0161).
     value_text: Option<FunctionValue<'ctx>>,
+    /// R52 to R55, the services of a string (AZ-0164).
+    str_get: FunctionValue<'ctx>,
+    str_slice: FunctionValue<'ctx>,
+    str_len: FunctionValue<'ctx>,
+    str_repeat: FunctionValue<'ctx>,
     /// R56 to R59 (AZ-0165): the keys of a dict, the name of a kind, the
     /// conversions to an `int` and to a `float`.
     dict_keys: Option<FunctionValue<'ctx>>,
@@ -683,6 +688,50 @@ impl<'ctx> Abi<'ctx> {
                 &void,
                 &[ptr.into(), ptr.into(), ptr.into()],
                 Some(i64.into()),
+            ),
+            None,
+        );
+        // R52 to R55: the services of a string (AZ-0164).
+        let str_get = module.add_function(
+            abi::R52_STR_GET,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let str_slice = module.add_function(
+            abi::R53_STR_SLICE,
+            Self::fn_type(
+                &void,
+                &[
+                    ptr.into(),
+                    ptr.into(),
+                    i64.into(),
+                    i64.into(),
+                    i64.into(),
+                    ptr.into(),
+                ],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let str_len = module.add_function(
+            abi::R54_STR_LEN,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let str_repeat = module.add_function(
+            abi::R55_STR_REPEAT,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), ptr.into()],
+                Some(i32.into()),
             ),
             None,
         );
@@ -1010,6 +1059,10 @@ impl<'ctx> Abi<'ctx> {
             undefined_name: None,
             err_take: None,
             value_text: None,
+            str_get,
+            str_slice,
+            str_len,
+            str_repeat,
             dict_keys: None,
             type_name: None,
             str_parse_int: None,
@@ -1081,6 +1134,11 @@ fn raises(op: &Op) -> bool {
             | Op::ErrTake
             // R51 returns a status (AZ-0161); R56 to R59 return one too (AZ-0165).
             | Op::ValueText { .. }
+            // R52 to R55 return a status (AZ-0164).
+            | Op::StrGet { .. }
+            | Op::StrSlice { .. }
+            | Op::StrLen { .. }
+            | Op::StrRepeat { .. }
             | Op::DictKeys { .. }
             | Op::TypeName { .. }
             | Op::StrParseInt { .. }
@@ -3149,6 +3207,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     (Op::ErrTake, _) => true,
                     // The text of a value is a managed string whose handle the function releases (AZ-0161).
                     (Op::ValueText { .. }, _) => true,
+                    // A scalar value, a slice and a repetition of a string are
+                    // managed strings whose handle the function releases (AZ-0164).
+                    (Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. }, _) => true,
                     // The keys of a dict and the name of a kind carry a handle the function releases (AZ-0165).
                     (Op::DictKeys { .. }, _) => true,
                     (Op::TypeName { .. }, _) => true,
@@ -4350,6 +4411,90 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
         Ok(Val::Int(length))
+    }
+
+    /// `str.len` (AZ-0164): R54 with the string box in a slot; the status,
+    /// then the payload of the int box of the count of scalar values.
+    fn str_len(
+        &mut self,
+        string: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let boxed = self.string_box(string, position)?;
+        let slot = self.box_slot(boxed, "str.a.", position)?;
+        let out = self.entry_alloca(self.abi.value, "str.len.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.str_len,
+                &[self.ctx().into(), slot.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R54 returns the error 8 for a box that is no string, the text of
+        // `len` of another kind, and the error 14 on a target without a heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let count = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        Ok(Val::Int(count))
+    }
+
+    /// R52, R53 or R55 on the string box `string` with the `int` operands
+    /// `rest` (R16 first for a box): the string box goes to a slot of the
+    /// entry block, the status is tested before the box is read, and the
+    /// handle of the new managed string goes to the slot of the result, as
+    /// the concatenation stores the handle of the string it builds.
+    fn string_service(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        service: FunctionValue<'ctx>,
+        string: &ValueId,
+        rest: &[ValueId],
+        tag: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let boxed = self.string_box(string, position)?;
+        let slot = self.box_slot(boxed, "str.a.", position)?;
+        let mut operands: Vec<IntValue<'ctx>> = Vec::with_capacity(rest.len());
+        for operand in rest {
+            operands.push(self.list_index(operand, position)?);
+        }
+        let out = self.entry_alloca(self.abi.value, tag)?;
+        let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+            vec![self.ctx().into(), slot.into()];
+        arguments.extend(
+            operands
+                .into_iter()
+                .map(|value: IntValue<'ctx>| inkwell::values::BasicMetadataValueEnum::from(value)),
+        );
+        arguments.push(out.into());
+        let call = self
+            .builder
+            .build_call(service, &arguments, "")
+            .map_err(|error| self.llvm(position, error))?;
+        // R52 returns the error 17 for an index out of range; the three
+        // return the error 8 for a box that is no string, the errors 13 and
+        // 15 of a string and the error 14 on a target without a heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, tag)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self.carried_handle(boxed, position)?;
+        self.store_handle(defined, handle, position)?;
+        Ok(Val::Box(boxed))
     }
 
     /// `list.get`: the index (R16 first for a box), R25 with the list box in
@@ -6504,6 +6649,49 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             // The text of a value (AZ-0161): the managed string R51 builds.
             Op::ValueText { operand } => {
                 let value = self.value_text(result, operand, &name, position)?;
+                define(self, value);
+            }
+            // The services of a string (AZ-0164): R52 to R55.
+            Op::StrGet { string, index } => {
+                let value = self.string_service(
+                    result,
+                    self.abi.str_get,
+                    string,
+                    std::slice::from_ref(index),
+                    "str.get.out.",
+                    position,
+                )?;
+                define(self, value);
+            }
+            Op::StrSlice {
+                string,
+                start,
+                stop,
+                step,
+            } => {
+                let value = self.string_service(
+                    result,
+                    self.abi.str_slice,
+                    string,
+                    &[start.clone(), stop.clone(), step.clone()],
+                    "str.slice.out.",
+                    position,
+                )?;
+                define(self, value);
+            }
+            Op::StrLen { string } => {
+                let value = self.str_len(string, &name, position)?;
+                define(self, value);
+            }
+            Op::StrRepeat { string, count } => {
+                let value = self.string_service(
+                    result,
+                    self.abi.str_repeat,
+                    string,
+                    std::slice::from_ref(count),
+                    "str.repeat.out.",
+                    position,
+                )?;
                 define(self, value);
             }
             // The conversions of the built-ins (AZ-0165): R56 to R59.

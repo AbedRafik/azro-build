@@ -323,6 +323,26 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::MemBlockRelease { owner: operand } => {
             vec![Use::numbered(operand, "operand", 1)]
         }
+        Op::StrGet { string, index } => vec![
+            Use::new(string, "the string"),
+            Use::numbered(index, "operand", 1),
+        ],
+        Op::StrSlice {
+            string,
+            start,
+            stop,
+            step,
+        } => vec![
+            Use::new(string, "the string"),
+            Use::numbered(start, "operand", 1),
+            Use::numbered(stop, "operand", 2),
+            Use::numbered(step, "operand", 3),
+        ],
+        Op::StrLen { string } => vec![Use::new(string, "the string")],
+        Op::StrRepeat { string, count } => vec![
+            Use::new(string, "the string"),
+            Use::numbered(count, "operand", 1),
+        ],
         Op::ListNew { elements } | Op::TupleNew { elements } => elements
             .iter()
             .enumerate()
@@ -514,6 +534,10 @@ fn op_name(op: &Op) -> String {
         Op::ErrTake => "err.take",
         Op::ErrCode => "err.code",
         Op::ValueText { .. } => "value.text",
+        Op::StrGet { .. } => "str.get",
+        Op::StrSlice { .. } => "str.slice",
+        Op::StrLen { .. } => "str.len",
+        Op::StrRepeat { .. } => "str.repeat",
         Op::DictKeys { .. } => "dict.keys",
         Op::TypeName { .. } => "type.name",
         Op::StrParseInt { .. } => "str.parse_int",
@@ -654,6 +678,10 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::ErrCode => Some(Type::Int),
         // The text of a value is a box of kind `AZVK_STR` (AZ-0161).
         Op::ValueText { .. } => Some(Type::Dynamic),
+        // The services of a string (AZ-0164): a scalar value, a slice and a
+        // repetition are string boxes; the length is an `int`.
+        Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. } => Some(Type::Dynamic),
+        Op::StrLen { .. } => Some(Type::Int),
         // The conversions of the built-ins (AZ-0165): the keys of a dict, the
         // name of a kind, an `int` box and a `float` box are boxes.
         Op::DictKeys { .. }
@@ -1377,6 +1405,12 @@ fn raises(op: &Op) -> bool {
         | Op::ErrTake
         // R51 returns a status (AZ-0161); R56 to R59 return one too (AZ-0165).
         | Op::ValueText { .. }
+        // R52 to R55 return a status (AZ-0164): the refusal of another kind
+        // and the errors of R18 take the error edge.
+        | Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrLen { .. }
+        | Op::StrRepeat { .. }
         | Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
@@ -2121,6 +2155,14 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                 | Op::StrParseInt { operand: value }
                 | Op::StrParseFloat { operand: value }
                 | Op::DynUnop { operand: value, .. } => takes(operand(value, 1), A_BOX, is_box)?,
+                // The services of a string (AZ-0164) take a box for the
+                // string; a stated kind of another managed kind is V14.
+                Op::StrGet { string, .. }
+                | Op::StrSlice { string, .. }
+                | Op::StrLen { string }
+                | Op::StrRepeat { string, .. } => {
+                    takes(Use::new(string, "the string"), A_BOX, is_box)?;
+                }
                 Op::DynBinop { lhs, rhs, .. } => {
                     takes(operand(lhs, 1), A_BOX, is_box)?;
                     takes(operand(rhs, 2), A_BOX, is_box)?;
@@ -2588,6 +2630,32 @@ fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
                     takes_box(facts, Use::new(list, "the list"), &name, &position)?;
                     takes_box(facts, Use::numbered(value, "operand", 1), &name, &position)?;
                 }
+                // The services of a string (AZ-0164): a box for the string, an
+                // `int` or a box for the index, the bounds, the step and the
+                // count, each checked through R16 by the lowering unless it is
+                // an `int`.
+                Op::StrGet { string, index } => {
+                    takes_box(facts, Use::new(string, "the string"), &name, &position)?;
+                    takes_index(facts, index, &name, &position)?;
+                }
+                Op::StrLen { string } => {
+                    takes_box(facts, Use::new(string, "the string"), &name, &position)?;
+                }
+                Op::StrRepeat { string, count } => {
+                    takes_box(facts, Use::new(string, "the string"), &name, &position)?;
+                    takes_index(facts, count, &name, &position)?;
+                }
+                Op::StrSlice {
+                    string,
+                    start,
+                    stop,
+                    step,
+                } => {
+                    takes_box(facts, Use::new(string, "the string"), &name, &position)?;
+                    for bound in [start, stop, step] {
+                        takes_index(facts, bound, &name, &position)?;
+                    }
+                }
                 // AZ-0066: the callback of `list.map` and `list.filter` is a
                 // box (a `function` value is one); a scalar is refused here,
                 // before the service could refuse it at run time.
@@ -2681,6 +2749,13 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                 Op::ListLen { list } | Op::ListGet { list, .. } => {
                     (list, &[Kind::List, Kind::Tuple][..])
                 }
+                // The services of a string (AZ-0164) take no list, dict,
+                // class or instance box the IR states; an operand of unstated
+                // kind is admitted, as the list forms admit it.
+                Op::StrGet { string, .. }
+                | Op::StrSlice { string, .. }
+                | Op::StrLen { string }
+                | Op::StrRepeat { string, .. } => (string, &[Kind::Str][..]),
                 Op::ListAppend { list, .. }
                 | Op::ListMap { list, .. }
                 | Op::ListFilter { list, .. } => (list, &[Kind::List][..]),
@@ -2716,6 +2791,7 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
             // form takes no box of another stated managed kind.
             if !wants.contains(&kind) {
                 let role = match wants[0] {
+                    Kind::Str => "the string",
                     Kind::List => "the list",
                     Kind::Dict => "the dict",
                     Kind::Class => "the class",
