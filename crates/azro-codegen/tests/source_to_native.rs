@@ -2025,3 +2025,27 @@ fn a_scalar_store_to_a_module_level_binding_frees_the_string_of_its_slot() {
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
+
+/// AZ-0182: a lambda written in a `finally` is lifted into one function, and
+/// each path of the `try` of the `finally` builds its own closure of that
+/// function from the local it binds. The loop calls `step` with `1` (the
+/// normal path, where `x` is 7), then with `0` (the caught path, where the
+/// clause gives `x` the value 2): the mapped list shows the capture of each
+/// path, the outputs come in the order of the paths and the program ends
+/// with the status 0.
+#[test]
+fn a_lambda_in_a_finally_is_lifted_once_and_closed_over_on_both_paths_natively() {
+    let output = native_source(
+        "fn step(k)\n    if k == 1\n        let x = 7\n    else\n        let x = 1\n    try\n        ? 1 \
+         // k\n    catch e\n        ? \"caught\"\n        x = 2\n    finally\n        ? [3].map(m => m + \
+         x)\n    ? x\n? \"a\"\nfor k in [1, 0]\n    step(k)\n? \"end\"\n",
+        "lambda_in_finally",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "a\n1\n[10]\n7\ncaught\n[5]\n2\nend\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
