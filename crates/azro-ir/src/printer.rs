@@ -250,6 +250,10 @@ fn op_text(op: &Op) -> String {
         Op::ErrTake => "err.take".to_owned(),
         Op::ErrCode => "err.code".to_owned(),
         Op::ValueText { operand } => format!("value.text {operand}"),
+        Op::DictKeys { dict } => format!("dict.keys {dict}"),
+        Op::TypeName { operand } => format!("type.name {operand}"),
+        Op::StrParseInt { operand } => format!("str.parse_int {operand}"),
+        Op::StrParseFloat { operand } => format!("str.parse_float {operand}"),
     }
 }
 
