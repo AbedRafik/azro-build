@@ -3765,6 +3765,90 @@ mod scenarios {
         heap::global_release(&mut ctx, handle).expect("the release");
     }
 
+    /// AZ-0149: a function mutates a list and a dict held by module-level
+    /// bindings under the hook that collects before every allocation. Each
+    /// growth allocates after the service resolved the container: the pause
+    /// moves the container, and the service reads it again through the
+    /// global handle before its store. A list held by another binding is
+    /// appended as an element and stored as a value: its reference is rooted
+    /// across the pause and read again before the store.
+    #[test]
+    fn a_mutation_of_a_held_list_or_dict_survives_the_hook() {
+        in_child_process_with(
+            "a_mutation_of_a_held_list_or_dict_survives_the_hook",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                assert!(heap::collect_before_alloc());
+                let (status, list) = list_new(&mut ctx, &[int_box(1), int_box(2)]);
+                assert_eq!(status, err::OK, "{}", ctx.text);
+                let list_handle = stored_into_a_binding(&mut ctx, &list);
+                let xs = binding_box(&list, list_handle);
+                let (status, dict) = dict_new(&mut ctx, &[int_box(1)], &[int_box(10)]);
+                assert_eq!(status, err::OK, "{}", ctx.text);
+                let dict_handle = heap::global_register(&mut ctx, dict.payload).expect("the slot");
+                assert_eq!(release(&mut ctx, dict.payload), err::OK);
+                assert_eq!(heap::global_live_slots(), 2);
+                let d = binding_box(&dict, dict_handle);
+                assert_eq!(ctx.roots().live_slots(), 0, "no frame holds the containers");
+                let before = heap::global_load(&mut ctx, list_handle).expect("the reference");
+                for value in 3..=5 {
+                    assert_eq!(list_append(&mut ctx, &xs, &int_box(value)), err::OK);
+                }
+                // The growths ran a pause each; the binding names the moved list.
+                let after = heap::global_load(&mut ctx, list_handle).expect("the reference");
+                assert_ne!(before, after, "the list of the binding is evacuated");
+                assert!(heap::is_live(after));
+                assert_eq!(list_set(&mut ctx, &xs, 0, &int_box(7)), err::OK);
+                // A dict held by a binding is the value of an entry: a reference
+                // value across the growth of the dict.
+                for value in 2..=8 {
+                    assert_eq!(
+                        dict_set(&mut ctx, &d, &int_box(value), &xs),
+                        err::OK,
+                        "{}",
+                        ctx.text
+                    );
+                }
+                assert_eq!(dict_len(&mut ctx, &d), (err::OK, 8));
+                let (status, entry) = dict_get(&mut ctx, &d, &int_box(8));
+                assert_eq!(status, err::OK);
+                assert_eq!(entry.kind(), crate::kind::LIST);
+                assert_eq!(list_len(&mut ctx, &entry), (err::OK, 5));
+                assert_eq!(list_get(&mut ctx, &entry, 0).1.payload, 7);
+                assert_eq!(release(&mut ctx, entry.payload), err::OK);
+                assert!(heap::collect(&mut ctx).expect("a collection runs"));
+                assert_eq!(list_len(&mut ctx, &xs), (err::OK, 5));
+                assert_eq!(list_get(&mut ctx, &xs, 0).1.payload, 7);
+                assert_eq!(list_get(&mut ctx, &xs, 4).1.payload, 5);
+                assert_eq!(dict_get(&mut ctx, &d, &int_box(1)).1.payload, 10);
+                assert_eq!(dict_len(&mut ctx, &d), (err::OK, 8));
+                assert_eq!(
+                    ctx.roots().live_slots(),
+                    0,
+                    "the frames released what they read"
+                );
+                assert_eq!(ctx.pending_error, err::OK);
+                heap::global_release(&mut ctx, list_handle).expect("the release");
+                heap::global_release(&mut ctx, dict_handle).expect("the release");
+            },
+        );
+    }
+
+    /// The recording of a dict with a string key, the spelling a native
+    /// test of a module-level dict asserts.
+    #[test]
+    fn a_dict_with_a_string_key_prints_its_recording() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, dict) = dict_new(&mut ctx, &[static_box_of(b"a")], &[int_box(2)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(
+            crate::format_dict_box(&mut ctx, &dict).expect("formats"),
+            b"{'a': 2}".to_vec()
+        );
+        assert_eq!(release(&mut ctx, dict.payload), err::OK);
+    }
+
     /// The condition V-1 of the review VERIFY-66, closed: R3 on a list and a
     /// dict held by a global handle prints them once the handles of the frame
     /// are released and a pause has moved them. V-2: a store from a slot that

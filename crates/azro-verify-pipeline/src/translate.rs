@@ -469,6 +469,28 @@ fn print_literal(expr: &Expr) -> Option<Op> {
     }
 }
 
+/// The collection a `dynamic` module-level binding holds, as the translation
+/// of the module body knows it (AZ-0149): every value the body binds to the
+/// name is a list, or every one is a dict. A function that reads the binding
+/// then knows the collection it indexes, stores into or appends to, as the
+/// body knows its own value. A name the body binds to values of two kinds,
+/// or to a value that is no collection, is no collection for a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Collection {
+    List,
+    Dict,
+}
+
+/// A module-level binding a function may read (AZ-0149).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleBinding {
+    /// The type of its value.
+    pub ty: Type,
+    /// The collection its value is, for a `dynamic` binding the module body
+    /// knows one for ([`Collection`]); `None` for every other binding.
+    pub collection: Option<Collection>,
+}
+
 /// A function of the fragment: its Typed IR and its ownership facts.
 pub struct Translated {
     pub function: Function,
@@ -480,6 +502,11 @@ pub struct Translated {
     /// The type of every parameter and every local of the function, by
     /// name: the type of the value the name holds where the body ends.
     pub locals: BTreeMap<String, Type>,
+    /// The locals every value bound to which is the same collection (AZ-0149),
+    /// by name: a `dynamic` local the body only ever bound to lists, or only
+    /// ever to dicts. The module body publishes the collection of each
+    /// module-level binding here, so that a function knows what it mutates.
+    pub collections: BTreeMap<String, Collection>,
     /// Whether the result of the function is still open: a `return` gives a
     /// call of a function whose own result is not settled (the native entry
     /// [`translate_entry`]). The result is then provisional.
@@ -866,7 +893,7 @@ pub fn translate_entry_annotated(
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
     imports: &Imports,
-    module_bindings: &HashMap<String, Type>,
+    module_bindings: &HashMap<String, ModuleBinding>,
 ) -> Result<Translated, Refusal> {
     translate_in(
         def,
@@ -898,7 +925,7 @@ fn translate_in(
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
     imports: &Imports,
-    module_bindings: Option<&HashMap<String, Type>>,
+    module_bindings: Option<&HashMap<String, ModuleBinding>>,
     environment: Option<(Param, Vec<(String, Type)>)>,
 ) -> Result<Translated, Refusal> {
     if explicit && results.is_none() {
@@ -985,6 +1012,13 @@ fn translate_in(
     let returned_unknown = builder.returned_unknown;
     let at_return = std::mem::take(&mut builder.at_return);
     let locals = builder.locals();
+    // The collection of each module-level binding (AZ-0149): the names whose
+    // every value is the same collection.
+    let collections: BTreeMap<String, Collection> = builder
+        .collections
+        .iter()
+        .filter_map(|(name, collection)| collection.map(|collection| (name.clone(), collection)))
+        .collect();
     // What an explicit function publishes is taken before the builder ends
     // (A1 and A2).
     let mut statements = std::mem::take(&mut builder.statements);
@@ -1036,6 +1070,7 @@ fn translate_in(
         ownership,
         at_return,
         locals,
+        collections,
         result_open: returned.is_empty() && returned_unknown && !returned_none,
         explicit: published,
         lambdas,
@@ -2127,9 +2162,15 @@ struct Builder<'a> {
     list_returned: bool,
     /// The functions lifted from the lambdas of the body (AZ-0066, slice 1).
     lambdas: Vec<Function>,
-    /// The module-level bindings a function may read, with the type of their
-    /// value (AZ-0149); `None` for the verification, where nothing is read.
-    module_bindings: Option<&'a HashMap<String, Type>>,
+    /// The module-level bindings a function may read, with the type and the
+    /// collection of their value (AZ-0149); `None` for the verification, where
+    /// nothing is read.
+    module_bindings: Option<&'a HashMap<String, ModuleBinding>>,
+    /// The collection of every local the module body binds, by name (AZ-0149):
+    /// `Some(kind)` while every value bound to the name holds the same
+    /// collection, `None` once one holds another or none. The module body
+    /// alone fills it; [`Builder::note_binding`] does.
+    collections: HashMap<String, Option<Collection>>,
     /// Whether the function is the module body, which stores the bindings.
     module_body: bool,
     /// The module-level slots this function reads or writes.
@@ -2151,7 +2192,7 @@ impl<'a> Builder<'a> {
         dict_callees: &HashSet<String>,
         dict_params: &HashMap<String, Vec<bool>>,
         imports: &'a Imports,
-        module_bindings: Option<&'a HashMap<String, Type>>,
+        module_bindings: Option<&'a HashMap<String, ModuleBinding>>,
     ) -> Self {
         let mut env = HashMap::new();
         let mut types = HashMap::new();
@@ -2223,6 +2264,32 @@ impl<'a> Builder<'a> {
             module_bindings,
             module_body: def.name == crate::MODULE_BODY,
             module_slots: BTreeSet::new(),
+            collections: HashMap::new(),
+        }
+    }
+
+    /// The collection `value` is, when the builder knows it to be a list or a
+    /// dict; `None` for any other value.
+    fn collection_of(&self, value: &ValueId) -> Option<Collection> {
+        if self.lists.contains(value) {
+            Some(Collection::List)
+        } else if self.dicts.contains(value) {
+            Some(Collection::Dict)
+        } else {
+            None
+        }
+    }
+
+    /// The module body binds `name` to `value` (AZ-0149): the collection of
+    /// the binding stays the one of the values bound to it so far while they
+    /// agree, and becomes none as soon as one differs. A function that reads
+    /// the binding is told a collection only when every value the body gives
+    /// the name is that collection, whatever the path the body takes.
+    fn note_binding(&mut self, name: &str, value: &ValueId) {
+        let holds = self.collection_of(value);
+        let collection = self.collections.entry(name.to_owned()).or_insert(holds);
+        if *collection != holds {
+            *collection = None;
         }
     }
 
@@ -3148,13 +3215,19 @@ impl<'a> Builder<'a> {
                 // managed object, a list, a dict or a built string, whose box
                 // carries a global handle.
                 match self.module_binding(name) {
-                    Some(ty) => {
+                    Some(binding) => {
                         if self.explicit
-                            && !matches!(ty, Type::Int | Type::Float | Type::Bool | Type::None)
+                            && !matches!(
+                                binding.ty,
+                                Type::Int | Type::Float | Type::Bool | Type::None
+                            )
                         {
-                            return Err(Outside::new(&managed_binding_refusal(name, &ty), span));
+                            return Err(Outside::new(
+                                &managed_binding_refusal(name, &binding.ty),
+                                span,
+                            ));
                         }
-                        return Ok(self.module_load(name, ty, span));
+                        return Ok(self.module_load(name, &binding, span));
                     }
                     None => return Err(Outside::new(&self.unbound(name), span)),
                 }
@@ -3164,26 +3237,39 @@ impl<'a> Builder<'a> {
         Ok(value)
     }
 
-    /// The type of the value of the module-level binding `name`, when a
-    /// function may read it.
-    fn module_binding(&self, name: &str) -> Option<Type> {
+    /// The module-level binding `name`, when a function may read it.
+    fn module_binding(&self, name: &str) -> Option<ModuleBinding> {
         self.module_bindings.as_ref()?.get(name).cloned()
     }
 
     /// A read of the module-level binding `name` inside a function (AZ-0149):
     /// `load.global` of its slot gives a box; a scalar binding is unboxed to
     /// its kind through R16, and a static string or a managed value stays the
-    /// box, which carries a global handle when the value is managed.
-    fn module_load(&mut self, name: &str, ty: Type, span: Span) -> ValueId {
+    /// box, which carries a global handle when the value is managed. The box
+    /// of a binding the module body knows to be a list or a dict is a list or
+    /// a dict the function knows too: the index, the store, the append, `len`
+    /// and `in` recognise it, and the services resolve its global handle.
+    fn module_load(&mut self, name: &str, binding: &ModuleBinding, span: Span) -> ValueId {
         let slot = module_slot(name);
         self.module_slots.insert(slot.as_str().to_owned());
         let loaded = self.compute_typed("global.", Op::LoadGlobal { slot }, Type::Dynamic, span);
-        match ty {
+        match &binding.ty {
             Type::Int | Type::Float | Type::Bool => {
-                self.compute_typed("unbox.", Op::Unbox { operand: loaded }, ty, span)
+                return self.compute_typed(
+                    "unbox.",
+                    Op::Unbox { operand: loaded },
+                    binding.ty.clone(),
+                    span,
+                );
             }
-            _ => loaded,
+            _ => {}
         }
+        match binding.collection {
+            Some(Collection::List) => self.lists.insert(loaded.clone()),
+            Some(Collection::Dict) => self.dicts.insert(loaded.clone()),
+            None => false,
+        };
+        loaded
     }
 
     /// A write of the module-level binding `name` by the module body
@@ -3193,7 +3279,13 @@ impl<'a> Builder<'a> {
     /// lowering registers the value in the global root table, a call whose
     /// status takes the error edge.
     fn store_module_binding(&mut self, name: &str, value: &ValueId, span: Span) {
-        if !self.module_body || self.module_binding(name).is_none() {
+        if !self.module_body {
+            return;
+        }
+        // Every binding of the module body counts, including those of the
+        // pass that settles the kinds before the functions are translated.
+        self.note_binding(name, value);
+        if self.module_binding(name).is_none() {
             return;
         }
         let managed = self.lists.contains(value)
