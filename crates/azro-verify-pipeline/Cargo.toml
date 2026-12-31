@@ -15,5 +15,6 @@ azro-ownership = { path = "../azro-ownership" }
 azro-analysis = { path = "../azro-analysis" }
 
 [dev-dependencies]
+azro-lexer = { path = "../azro-lexer" }
 azro-parser = { path = "../azro-parser" }
 azro-verify-kernel = { path = "../azro-verify-kernel" }

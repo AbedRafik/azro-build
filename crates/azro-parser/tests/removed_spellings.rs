@@ -171,3 +171,30 @@ fn every_rejection_is_a_parse_error() {
         assert!(!text.contains("type error"), "{source:?} gives {text}");
     }
 }
+
+/// A `Removed` token of a spelling the lexer never emits, which a caller of
+/// `Parser::new` may build, is a parse error and never a panic: the reduced
+/// case of the token soup of the fuzz target of the front end (AZ-0163).
+#[test]
+fn a_removed_spelling_the_lexer_never_emits_is_a_parse_error() {
+    use azro_diagnostics::{Location, ParseError};
+    use azro_lexer::{Token, TokenKind};
+    use azro_parser::Parser;
+
+    for spelling in ["", "x", "true", "NULL"] {
+        let tokens = vec![Token::new(TokenKind::Removed(spelling), 0, 0)];
+        let mut parser = Parser::new(tokens, "");
+        match parser.parse_module() {
+            Err(ParseError::Expected { loc, expected, got }) => {
+                assert_eq!(loc, Location { line: 1, column: 1 }, "{spelling:?}");
+                assert_eq!(
+                    expected,
+                    format!("a spelling of the language (`{spelling}` is not one)"),
+                    "{spelling:?}"
+                );
+                assert_eq!(got, format!("`{spelling}`"), "{spelling:?}");
+            }
+            other => panic!("{spelling:?} gives {other:?}"),
+        }
+    }
+}

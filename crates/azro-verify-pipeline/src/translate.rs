@@ -3739,6 +3739,21 @@ impl<'a> Builder<'a> {
         let mark = script.mark();
         self.start(right_label);
         let rhs = self.expr(right, script)?;
+        // A function value is no operand of a logical operator either: the
+        // left one is refused by `condition_of`, and the right one by name
+        // here, as beside a binary operator, and not by the verifier of the
+        // Typed IR once the side is boxed (AZ-0163: `x or f`, the reduced
+        // case of the fuzz target of the front end).
+        if self.type_of(&rhs) == Type::Function {
+            return Err(Outside::new(
+                &format!(
+                    "the operator `{}` on {}",
+                    crate::op_name(op),
+                    describe_type(&Type::Function)
+                ),
+                span,
+            ));
+        }
         let lhs_unknown = self.unknown.contains(&lhs);
         let rhs_unknown = self.unknown.contains(&rhs);
         let lhs_ty = self.type_of(&lhs);
@@ -9312,21 +9327,20 @@ impl<'a> Builder<'a> {
                     return Ok(self.compute("k", literal, span));
                 }
                 let operand = self.expr(operand, script)?;
-                // A function value is no operand of the unary `-`: refused
-                // by name, as it is beside a binary operator, and not by the
-                // verifier of the Typed IR once the instruction is built on
-                // the box of the function.
-                if self.type_of(&operand) == Type::Function {
+                // A value of a type the unary `-` takes no instruction for
+                // (a function value, a bool, a str, none) is refused by name,
+                // as `~` above refuses its own, and not by the verifier of
+                // the Typed IR once the instruction is built (AZ-0163: the
+                // reduced case `-true` of the fuzz target of the front end).
+                let ty = self.type_of(&operand);
+                if !matches!(ty, Type::Int | Type::Float) && !self.unknown.contains(&operand) {
                     return Err(Outside::new(
-                        &format!(
-                            "the unary operator `-` on {}",
-                            describe_type(&Type::Function)
-                        ),
+                        &format!("the unary operator `-` on {}", describe_type(&ty)),
                         span,
                     ));
                 }
                 // The unary `-` of a float value is `fneg` (slice R1d).
-                let op = if self.executable() && self.type_of(&operand) == Type::Float {
+                let op = if self.executable() && ty == Type::Float {
                     IrUnaryOp::FNeg
                 } else {
                     IrUnaryOp::INeg
