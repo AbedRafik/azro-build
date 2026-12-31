@@ -1943,3 +1943,47 @@ fn the_forms_of_the_error_text_call_their_services_with_the_right_arguments() {
     // `err.code` is a load at offset 0 of the thread state, widened to an int.
     assert!(text.contains("sext i32 "), "{text}");
 }
+
+/// The text the take builds is a managed string: its handle is registered
+/// for the whole function, so every exit of a catch block that returns
+/// releases exactly one handle through R19 (rule M5), the error block
+/// included.
+#[test]
+fn every_exit_of_a_function_that_takes_the_error_releases_the_handle_of_the_take() {
+    let _guard = lock();
+    let ir = errors_module();
+    let mut f = ir.functions[1].clone();
+    let catch = f
+        .blocks
+        .iter_mut()
+        .find(|block| block.label.as_str() == "c")
+        .expect("the catch block");
+    let loc = catch.instrs[0].loc;
+    catch.term = azro_ir::Terminator::Ret { value: None, loc };
+    let returned = Module {
+        functions: vec![ir.functions[0].clone(), f],
+        ..ir
+    };
+    let options = options("take_release", Optimization::Default);
+    let compiled = compile_slice(&returned, &options).expect("the module lowers");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    let text = &compiled.ir_before;
+    assert_eq!(count_text(text, "call i32 @azro_err_take(ptr"), 1, "{text}");
+    // The lines of `@f` alone: from its `define` to the next one.
+    let start = text
+        .lines()
+        .position(|line| line.starts_with("define ") && line.contains("_f("))
+        .expect("the define of @f");
+    let end = text
+        .lines()
+        .skip(start + 1)
+        .position(|line| line.starts_with("define "))
+        .map_or(text.lines().count(), |end| start + 1 + end);
+    let lowered = text
+        .lines()
+        .take(end)
+        .skip(start)
+        .collect::<Vec<_>>()
+        .join("\n");
+    every_exit_releases(&lowered, 1, 3);
+}
