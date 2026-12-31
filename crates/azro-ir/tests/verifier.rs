@@ -115,7 +115,6 @@ fn guarded(catch: &str) -> Instruction {
             callee: FnName::from("g"),
             args: vec![],
             catch: Some(Label::from(catch)),
-            catch: None,
         },
     )
 }
@@ -2071,30 +2070,44 @@ fn positions_are_function_block_index() {
 }
 
 /// A guarded call is no raising instruction for the error block (V6,
-/// AZ-0157): with the two reads alone in its target, the function needs no
-/// `err` block, and the verifier admits it.
+/// AZ-0157); the take in its target is one, since the entry R42 can refuse:
+/// the function carries an `err` block for the take alone, and the verifier
+/// admits it.
 #[test]
-fn a_function_whose_only_raising_instruction_is_a_guarded_call_needs_no_err_block() {
-    let module = module_of(vec![
-        callee(),
-        Function {
-            blocks: vec![
-                block("entry", vec![], vec![guarded("c")], ret(None)),
-                block(
-                    "c",
-                    vec![],
-                    vec![
-                        ins(Some("k"), None, Op::ErrCode),
-                        ins(Some("e"), None, Op::ErrTake),
-                    ],
-                    ret(None),
-                ),
-            ],
-            ..plain("f", Type::None, vec![], ret(None))
-        },
+fn a_function_whose_only_raising_instruction_is_a_guarded_call_needs_an_err_block_for_its_take_alone()
+ {
+    let with_err = |blocks: Vec<Block>| {
+        module_of(vec![
+            callee(),
+            Function {
+                blocks,
+                ..plain("f", Type::None, vec![], ret(None))
+            },
+        ])
+    };
+    let target = block(
+        "c",
+        vec![],
+        vec![
+            ins(Some("k"), None, Op::ErrCode),
+            ins(Some("e"), None, Op::ErrTake),
+        ],
+        ret(None),
+    );
+    let entry = block("entry", vec![], vec![guarded("c")], ret(None));
+    let admitted = with_err(vec![
+        entry.clone(),
+        target.clone(),
+        block("err", vec![], vec![], Terminator::RetErr),
     ]);
     assert!(
-        azro_ir::verify::verify_module(&module).is_ok(),
-        "{module:?}"
+        azro_ir::verify::verify_module(&admitted).is_ok(),
+        "{admitted:?}"
+    );
+    // Without the error block the take has no edge: the verifier refuses it.
+    let refused = with_err(vec![entry, target]);
+    assert!(
+        azro_ir::verify::verify_module(&refused).is_err(),
+        "{refused:?}"
     );
 }

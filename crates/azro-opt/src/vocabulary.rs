@@ -47,8 +47,7 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         | Op::ConstNone => "constants",
         Op::Box { .. } | Op::Unbox { .. } | Op::KindTest { .. } => "boxes",
         Op::StoreBox { .. } | Op::LoadGlobal { .. } | Op::LoadLocal { .. }
-        // The two reads of the pending error (AZ-0157): pure reads.
-        | Op::ErrTake
+        // The code of the pending error (AZ-0157): a pure read.
         | Op::ErrCode => "storage",
         Op::Truthy { .. } | Op::DynTruthy { .. } => "truthiness",
         Op::Unary {
@@ -138,6 +137,7 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         // as the dynamic operations are.
         Op::ListNew { .. }
         | Op::ListLen { .. }
+        | Op::ErrTake
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. }
