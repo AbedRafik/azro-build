@@ -2368,10 +2368,6 @@ fn the_temporaries_of_a_module_body_run_on_the_smallest_heap() {
     }
 }
 
-/// AZ-0191: a function annotated `-> str` translates, verifies and runs, and
-/// its callers read its result as a `str`: the interpolation it returns
-/// prints, and the length of its result is read in Unicode scalar values
-/// (R54).
 /// A function annotated `-> str` returns the `str` its `return` gives, and
 /// its callers read its result as a `str`: the literal prints, then crosses
 /// into the `str` parameter of another.
