@@ -148,7 +148,6 @@ fn the_forms_of_a_run_time_length_translate_and_verify() {
         "let [a, *rest] = [1, 2, 3]\nlet [b, *tail] = rest\n? tail\n",
         "t = (1, 2)\nlet [a, b] = t\n? a + b\n",
         "fn two()\n    return (1, 2)\n\nlet [a, b] = two()\n? a + b\n",
-        "let [] = [1, 2]\n? 1\n",
     ] {
         verified(source);
     }

@@ -3,9 +3,10 @@
 //! IR already holds: one `list.new` of no element, the bounds settled on the
 //! length of the list through `list.len`, then a walk of `list.get` and
 //! `list.append`. Every program translates and its Typed IR passes the
-//! verifier. A step of zero, a step that is not an integer literal, an
-//! operand the translation does not know to be a list and a bound of another
-//! kind than `int` are refused by name.
+//! verifier. A step that is not an integer literal, an operand the translation
+//! does not know to be a list and a bound of another kind than `int` are
+//! refused by name; a step of zero raises at run time (AZ-0155,
+//! `run_time_errors.rs`).
 
 use azro_ir::Module;
 use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
@@ -212,11 +213,12 @@ fn a_loop_over_a_slice_written_as_the_iterated_expression_is_refused_by_name() {
     verified("fn f(xs: list)\n    ys = xs[::-1]\n    for x in ys\n        ? x\n\nf([1, 2])\n");
 }
 
-/// The refusal names its position: the step for a step refused, the operand
+/// The refusal names its position: the step for a step refused (one that is
+/// not an integer literal; a step of zero raises at run time), the operand
 /// for an operand refused.
 #[test]
 fn a_refusal_names_its_position() {
-    let diagnostic = refusal("xs = [1, 2]\n? xs[1:2:0]\n");
+    let diagnostic = refusal("xs = [1, 2]\n? xs[1:2:s]\n");
     assert_eq!(
         (diagnostic.line, diagnostic.column),
         (2, 10),
