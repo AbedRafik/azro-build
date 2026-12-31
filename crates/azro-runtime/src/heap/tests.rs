@@ -26,6 +26,9 @@ const SCENARIO: &str = "AZRO_HEAP_SCENARIO";
 
 mod strings;
 
+#[cfg(all(unix, feature = "managed-heap"))]
+mod lifecycle;
+
 /// Runs `scenario` in a child process, or runs it here when this is the child
 /// started for `name`.
 fn in_child_process(name: &str, scenario: fn()) {

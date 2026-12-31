@@ -159,6 +159,10 @@ pub const ACCEPTED_L1: &[&str] = &[
     "slice_string_step_zero",
     // The five methods of a string value (AZ-0171).
     "syntax_string_methods",
+    // A default value and keyword arguments on parameters annotated `str`
+    // (AZ-0167; AZ-0194: a parameter without annotation is typed `int` by
+    // D0025, which refused the case).
+    "syntax_fn_default_and_named_arguments",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -172,12 +176,6 @@ pub const REFUSED: &[(&str, &str)] = &[
         "which is neither a parameter nor a local",
     ),
     ("syntax_async_await", "`async`"),
-    // The default and the keyword arguments translate (AZ-0167); the case
-    // gives a `str` to a parameter without annotation (D0025).
-    (
-        "syntax_fn_default_and_named_arguments",
-        "a str for a parameter of type int",
-    ),
     ("syntax_match_literal", "`match`"),
     (
         "syntax_type_annotations",

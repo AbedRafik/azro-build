@@ -1,0 +1,395 @@
+//! The tests of the start of the managed heap of a process (AZ-0179).
+//!
+//! The heap of a process starts once: a start while it lives is idempotent
+//! (the heap and its size stay as they are), and a start after its shutdown
+//! is refused at once, by name, before any lock, join or collection. A start
+//! that does not return would hang its process for ever, so every scenario
+//! here runs in a child process under a watchdog the test controls: the child
+//! prints each step it enters and the time the step took, a watchdog of the
+//! child ends the process with a line that names the step that did not
+//! return and the threads of the process at that moment, and the test polls
+//! the child under a limit of its own and kills it if the watchdog itself
+//! fails. Nothing here waits on a bare blocking call.
+
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use super::{SCENARIO, child_command};
+use crate::err;
+use crate::explicit::rooted::Rooted;
+use crate::explicit::status::Status;
+use crate::heap::{self, HeapError, ManagedString, state};
+use crate::{ABI_VERSION_1, AzroThread, DEFAULT_MAX_CALL_DEPTH, azro_rt_init, azro_rt_shutdown};
+
+/// The refusal of a start after the shutdown, as `HeapError::Runtime`
+/// carries it.
+const REFUSAL: &str = "the heap of the process was shut down and starts once";
+
+/// What a start that returns at once may take: the workers of a heap that
+/// stops are joined in milliseconds, under a watchdog of 10 s of their own.
+const AT_ONCE: Duration = Duration::from_secs(1);
+
+/// What the watchdog of the child gives its scenario: far more than a start
+/// or a shutdown that ends at once, and half the watchdog of the shutdown.
+const WATCHDOG: Duration = Duration::from_secs(5);
+
+/// What the test gives its child before it kills it: the watchdog of the
+/// child fires first, and the test never waits without an end.
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// The status the watchdog of the child exits with.
+const WATCHDOG_STATUS: i32 = 99;
+
+/// The step the scenario entered last and when: the watchdog names it.
+static STEP: Mutex<(&'static str, Option<Instant>)> = Mutex::new(("", None));
+
+/// The step the scenario is in: prints the time the previous step took and
+/// records this one, so that the watchdog names it if it does not return.
+fn step(name: &'static str) {
+    let now = Instant::now();
+    let mut step = STEP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let (previous, Some(began)) = *step {
+        eprintln!("the step {previous:?} returned in {:?}", now - began);
+    }
+    eprintln!(
+        "the step {name:?} begins on the thread {:?}",
+        std::thread::current().name()
+    );
+    *step = (name, Some(now));
+}
+
+/// The threads of the process and what each waits on in the kernel, for the
+/// reading of a step that did not return.
+#[cfg(target_os = "linux")]
+fn print_threads() {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return;
+    };
+    for task in tasks.flatten() {
+        let base = task.path();
+        let read = |file: &str| {
+            std::fs::read_to_string(base.join(file))
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        eprintln!(
+            "    thread {:>7} {:>16}: {}",
+            task.file_name().to_string_lossy(),
+            read("comm"),
+            read("wchan")
+        );
+    }
+}
+
+/// Ends the process with a line naming the step that did not return, when
+/// the scenario is still running once [`WATCHDOG`] has passed; `done` says
+/// that the scenario ended.
+fn watch(name: &'static str, done: Arc<AtomicBool>) {
+    std::thread::Builder::new()
+        .name("watchdog".to_owned())
+        .spawn(move || {
+            let began = Instant::now();
+            while began.elapsed() < WATCHDOG {
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let (step, since) = *STEP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            eprintln!(
+                "watchdog: the scenario {name} did not end within {WATCHDOG:?}: the step \
+                 {step:?} began {:?} ago and did not return; the threads of the process:",
+                since.map_or(Duration::ZERO, |began| began.elapsed())
+            );
+            #[cfg(target_os = "linux")]
+            print_threads();
+            std::process::exit(WATCHDOG_STATUS);
+        })
+        .expect("the watchdog thread starts");
+}
+
+/// Runs `scenario` in a child process under a watchdog, or runs it here
+/// when this is the child started for `name`. The scenario ends well with
+/// the status 0 and the marker `scenario <name> ran` on its output; anything
+/// else is reported with all the child wrote.
+fn in_child_under_watchdog(name: &'static str, scenario: fn()) {
+    if std::env::var(SCENARIO).ok().as_deref() == Some(name) {
+        let done = Arc::new(AtomicBool::new(false));
+        watch(name, Arc::clone(&done));
+        scenario();
+        done.store(true, Ordering::SeqCst);
+        println!("scenario {name} ran");
+        std::process::exit(0);
+    }
+    let mut command = child_command(name, &format!("heap::tests::lifecycle::{name}"), &[]);
+    let output = run_under_limit(&mut command);
+    assert!(
+        output.status.success() && stdout(&output).contains(&format!("scenario {name} ran")),
+        "the scenario {name} failed in its process\n{}",
+        report(&output)
+    );
+}
+
+/// Runs `command` to its end under [`LIMIT`], reading its pipes while it
+/// runs. The child is polled, never waited for; one still running at the
+/// limit is killed, and polled until it has ended.
+fn run_under_limit(command: &mut Command) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let began = Instant::now();
+    let mut child = command.spawn().expect("the child process starts");
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .expect("the output of the child is piped"),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .expect("the error output of the child is piped"),
+    );
+    let mut killed = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child is polled") {
+            break status;
+        }
+        if !killed && began.elapsed() >= LIMIT {
+            killed = true;
+            eprintln!("the child did not end within {LIMIT:?} and is killed");
+            // The child may have ended between the poll and this call.
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap_or_default().into_bytes(),
+        stderr: stderr.join().unwrap_or_default().into_bytes(),
+    }
+}
+
+/// Reads a pipe of the child on a thread of its own until the pipe closes.
+fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = pipe.read_to_string(&mut text);
+        text
+    })
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// What the child ended with and what it wrote.
+fn report(output: &Output) -> String {
+    format!(
+        "status: {}\n--- the child wrote on its output ---\n{}\n--- and on its error output ---\n{}",
+        output.status,
+        stdout(output),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// A thread bound as the mutator of a heap of `heap_bytes`, after the start
+/// of the heap.
+fn bound(heap_bytes: usize) -> Box<AzroThread> {
+    heap::initialize(heap_bytes).expect("the heap starts");
+    let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+    heap::bind(&mut ctx).expect("the thread binds");
+    ctx
+}
+
+/// The first life of the heap on the smallest heap: the heap starts, a
+/// thread binds and roots a string.
+fn first_life() -> (Box<AzroThread>, Rooted<ManagedString>) {
+    step("the first start and the binding of a thread");
+    let mut ctx = bound(heap::MIN_HEAP_BYTES);
+    step("the first allocation");
+    let string = heap::new_string(&mut ctx, b"the first life").expect("the string");
+    (ctx, string)
+}
+
+/// Ends the life of the heap: the thread unbinds and the heap shuts down.
+fn end_life(ctx: &mut AzroThread, string: Rooted<ManagedString>) {
+    step("the release of the root and the unbinding of the thread");
+    assert_eq!(string.remove(ctx), Status::Ok);
+    heap::unbind(ctx);
+    step("the shutdown");
+    heap::shutdown().expect("the workers stop");
+}
+
+/// AZ-0179: the heap of a process starts once. A start after the shutdown
+/// is refused at once by name (`HeapError::Runtime`, the code 7), whatever
+/// the size asked, and it starts nothing: no worker is requested again and
+/// no thread binds.
+#[test]
+fn a_start_after_the_shutdown_is_refused_at_once_by_name() {
+    in_child_under_watchdog(
+        "a_start_after_the_shutdown_is_refused_at_once_by_name",
+        || {
+            let (mut ctx, string) = first_life();
+            let workers = state::workers_requested();
+            end_life(&mut ctx, string);
+            drop(ctx);
+            step("the second start");
+            let began = Instant::now();
+            let second = heap::initialize(heap::MIN_HEAP_BYTES);
+            let took = began.elapsed();
+            step("a start of another size");
+            let other_size = heap::initialize(2 * heap::MIN_HEAP_BYTES);
+            step("the binding of a new thread");
+            let mut late = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+            let bound = heap::bind(&mut late);
+            step("the checks");
+            eprintln!("the second start answered {second:?} in {took:?}");
+            eprintln!("a start of another size answered {other_size:?}");
+            eprintln!("the binding of a new thread answered {bound:?}");
+            let refused = || Err(HeapError::Runtime(REFUSAL.to_owned()));
+            assert_eq!(second, refused(), "the second start is refused by name");
+            assert!(
+                took < AT_ONCE,
+                "the refusal returns at once, not in {took:?}"
+            );
+            assert_eq!(
+                other_size,
+                refused(),
+                "the refusal is not a matter of the size"
+            );
+            assert_eq!(
+                state::workers_requested(),
+                workers,
+                "no worker was requested again"
+            );
+            assert_eq!(bound, Err(HeapError::Unavailable), "nothing binds to it");
+            assert_eq!(late.pending_error, err::INTERNAL);
+            assert_eq!(
+                late.text,
+                "internal error: the managed heap is not available on this thread"
+            );
+            assert_eq!(heap::number_of_mutators(), 0);
+        },
+    );
+}
+
+/// AZ-0179: a start while the heap lives is idempotent: `Ok` at once, and
+/// the heap and its size are left alone: the same collector at the same
+/// address, started with the first size, and no worker requested again.
+/// The heap then serves its thread as before. The test binds one thread
+/// state: two states of one thread can never both park, so the next pause
+/// would not end, whichever start answered.
+#[test]
+fn a_second_start_while_the_heap_lives_is_the_same_heap() {
+    in_child_under_watchdog(
+        "a_second_start_while_the_heap_lives_is_the_same_heap",
+        || {
+            let (mut ctx, string) = first_life();
+            let started = state::first_start().expect("the heap started");
+            let workers = state::workers_requested();
+            step("the second start while the heap lives");
+            let began = Instant::now();
+            let second = heap::initialize(2 * heap::MIN_HEAP_BYTES);
+            let took = began.elapsed();
+            step("the checks of the collector");
+            eprintln!("the second start answered {second:?} in {took:?}");
+            assert_eq!(second, Ok(()), "a start while the heap lives is idempotent");
+            assert!(
+                took < AT_ONCE,
+                "the idempotent start returns at once, not in {took:?}"
+            );
+            assert_eq!(
+                state::first_start(),
+                Some(started),
+                "the same collector at the same address, with the size of the first start"
+            );
+            assert_eq!(
+                state::workers_requested(),
+                workers,
+                "no worker was requested again"
+            );
+            step("an allocation and a collection after the second start");
+            let other = heap::new_string(&mut ctx, b"after the second start").expect("the string");
+            assert!(heap::collect(&mut ctx).expect("the collection runs"));
+            let kept =
+                heap::with_string_bytes(&mut ctx, &string, <[u8]>::to_vec).expect("it reads");
+            step("the end of the heap");
+            assert_eq!(kept, b"the first life");
+            assert_eq!(other.remove(&mut ctx), Status::Ok);
+            end_life(&mut ctx, string);
+        },
+    );
+}
+
+/// AZ-0179: the edge of R1. A second R1 after R2 in one process reaches the
+/// refusal and ends the process as R1 ends a start that fails: one line on
+/// stderr naming the shutdown, and the status 1.
+#[test]
+fn r1_after_r2_is_refused_by_name_through_the_exit_of_r1() {
+    let name = "r1_after_r2_is_refused_by_name_through_the_exit_of_r1";
+    if std::env::var(SCENARIO).ok().as_deref() == Some(name) {
+        // SAFETY: R1 and R2 are called as a program calls them, once each on
+        // this thread before the second R1, which ends the process here.
+        unsafe {
+            let ctx = azro_rt_init(ABI_VERSION_1);
+            azro_rt_shutdown(ctx);
+            azro_rt_init(ABI_VERSION_1);
+        }
+        panic!("the second R1 returned a state");
+    }
+    let mut command = child_command(name, &format!("heap::tests::lifecycle::{name}"), &[]);
+    let output = run_under_limit(&mut command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the second R1 ends the process with the status 1\n{}",
+        report(&output)
+    );
+    let line = format!(
+        "error: azro runtime: cannot start the managed heap: internal error: the managed heap \
+         failed: {REFUSAL}\n"
+    );
+    assert_eq!(
+        stderr,
+        line,
+        "one line naming the shutdown\n{}",
+        report(&output)
+    );
+    // The child is the test binary: its output carries the header of the
+    // harness and not the marker of a scenario that ended.
+    assert!(!stdout(&output).contains("scenario"), "{}", report(&output));
+}
+
+/// AZ-0179: the edge of R1 answers the refusal through the thread state,
+/// as every failing entry of the heap does: the start that R1 makes on a
+/// state is refused by name after the shutdown, and the state carries the
+/// code 7 and the text of the refusal.
+#[test]
+fn the_r1_edge_answers_the_refusal_through_the_thread_state() {
+    in_child_under_watchdog(
+        "the_r1_edge_answers_the_refusal_through_the_thread_state",
+        || {
+            let (mut ctx, string) = first_life();
+            end_life(&mut ctx, string);
+            drop(ctx);
+            step("the start of R1 on a new state");
+            let mut late = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+            let refused = crate::start_heap(&mut late, heap::MIN_HEAP_BYTES);
+            step("the checks");
+            eprintln!("the start of R1 answered {refused:?}");
+            assert_eq!(refused, Err(HeapError::Runtime(REFUSAL.to_owned())));
+            assert_eq!(late.pending_error, err::INTERNAL);
+            assert_eq!(
+                late.text,
+                format!("internal error: the managed heap failed: {REFUSAL}")
+            );
+            assert_eq!(heap::number_of_mutators(), 0, "the state was not bound");
+        },
+    );
+}

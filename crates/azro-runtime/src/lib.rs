@@ -690,6 +690,11 @@ fn panicked(ctx: *mut AzroThread, service: &str) -> i32 {
 /// <detail>` and the status 16, which is the code (no thread state exists
 /// to carry it).
 ///
+/// The managed heap of a process starts once (AZ-0179): a start after the
+/// shutdown of the heap is refused at once by name, the refusal is recorded
+/// in the thread state by [`start_heap`], and R1 ends the process with its
+/// line naming it and the status 1.
+///
 /// # Safety
 ///
 /// Called once per host thread before any other service; the returned pointer
@@ -737,7 +742,7 @@ pub unsafe extern "C" fn azro_rt_init(abi_version: i32) -> *mut AzroThread {
     // On a target that has no collector the heap fails closed and the program
     // runs without it: the entries that need a heap refuse, the lifecycle
     // does not fail the start.
-    if let Err(error) = heap::initialize(heap_bytes).and_then(|()| heap::bind(&mut ctx))
+    if let Err(error) = start_heap(&mut ctx, heap_bytes)
         && error != heap::HeapError::UnsupportedTarget
     {
         runtime_fatal(format_args!(
@@ -746,6 +751,23 @@ pub unsafe extern "C" fn azro_rt_init(abi_version: i32) -> *mut AzroThread {
         ));
     }
     Box::into_raw(ctx)
+}
+
+/// Starts the managed heap of `heap_bytes` and binds the thread of `ctx` to
+/// it, as R1 does. A refusal is recorded in the thread state, as every failing
+/// entry of the heap records its code and text (6.1): a start after the
+/// shutdown is refused at once by name, and the thread state carries that
+/// error, not the generic answer of the binding that used to follow a start
+/// answered `Ok` (AZ-0179). A target without a collector is not a refusal of
+/// the start: its error is returned and recorded nowhere.
+pub(crate) fn start_heap(ctx: &mut AzroThread, heap_bytes: usize) -> Result<(), heap::HeapError> {
+    let outcome = heap::initialize(heap_bytes).and_then(|()| heap::bind(ctx));
+    if let Err(error) = &outcome
+        && !matches!(error, heap::HeapError::UnsupportedTarget)
+    {
+        set_error(ctx, error.code(), error.text());
+    }
+    outcome
 }
 
 /// R2: `void azro_rt_shutdown(azro_thread_t* ctx)`.

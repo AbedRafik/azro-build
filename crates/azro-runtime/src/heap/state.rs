@@ -4,7 +4,10 @@
 //! One process holds one MMTk instance: MMTk keeps process-wide state of its
 //! own (the map of its spaces), so the instance is created once, by the first
 //! R1, and lives until the process ends. [`shutdown`] stops the GC workers and
-//! joins them under a watchdog; after it, every entry refuses.
+//! joins them under a watchdog; from then on every entry refuses, and a start
+//! is refused at once by name: the heap of a process starts once, for MMTk
+//! cannot start its worker group a second time (`WorkerGroup::initial_spawn`
+//! panics on a group that has already spawned).
 //!
 //! A mutator thread is known to MMTk by an opaque thread pointer, which for
 //! Azro is the address of the thread state: the mutator context hangs off the
@@ -28,6 +31,9 @@ use crate::AzroThread;
 
 /// How long shutdown waits for the GC workers to stop before it fails.
 pub(crate) const SHUTDOWN_WATCHDOG: Duration = Duration::from_secs(10);
+
+/// The text of the refusal of a start after the shutdown (AZ-0179).
+const SHUT_DOWN_REFUSAL: &str = "the heap of the process was shut down and starts once";
 
 /// The bound mutator threads and whether each is parked in a pause.
 struct Mutators {
@@ -57,8 +63,10 @@ struct HeapState {
     /// The message of a GC worker that could not start or was requested too
     /// early; `initialize` reports it.
     failure: Mutex<Option<String>>,
-    /// Set by `shutdown` once the workers have joined.
-    shut_down: Mutex<bool>,
+    /// Set by `shutdown` when it tells the collector to stop. Lock-free, so
+    /// that a start after the shutdown is refused before any lock, join or
+    /// collection (AZ-0179).
+    shut_down: AtomicBool,
 }
 
 static STATE: HeapState = HeapState {
@@ -72,7 +80,7 @@ static STATE: HeapState = HeapState {
     exited: Condvar::new(),
     worker_ids: AtomicUsize::new(1),
     failure: Mutex::new(None),
-    shut_down: Mutex::new(false),
+    shut_down: AtomicBool::new(false),
 };
 
 /// The environment variable of the test hook of the heap: when it is set to
@@ -123,23 +131,33 @@ thread_local! {
 /// The collector of the process, or the error of an entry that cannot be
 /// served: the heap was never initialised, or it is shut down.
 pub(crate) fn mmtk() -> Result<&'static MMTK<AzroVM>, HeapError> {
-    if *lock(&STATE.shut_down) {
+    if STATE.shut_down.load(Ordering::Acquire) {
         return Err(HeapError::Unavailable);
     }
     STATE.mmtk.get().copied().ok_or(HeapError::Unavailable)
 }
 
 /// Creates the MMTk instance of the process with the plan LXR and a heap of
-/// `heap_bytes`, and starts its GC workers. The first call creates it; a later
-/// call finds it. The heap size is fixed deliberately: MMTk triggers a
-/// collection when the reserved pages reach it, and an allocation the heap
-/// cannot hold is the error 15, never a request for more memory.
+/// `heap_bytes`, and starts its GC workers. The first call creates it; a call
+/// while the heap lives is idempotent: it finds the outcome of the first
+/// start and leaves the heap and its size alone. The heap size is fixed
+/// deliberately: MMTk triggers a collection when the reserved pages reach it,
+/// and an allocation the heap cannot hold is the error 15, never a request for
+/// more memory.
+///
+/// The heap of a process starts once (AZ-0179): a start after the shutdown
+/// is refused at once, by name, before any lock, join or collection. Before,
+/// such a start answered `Ok`, as if the heap were alive, and only the
+/// binding that followed refused, blaming the thread.
 ///
 /// A size below [`super::MIN_HEAP_BYTES`] is refused before anything is
 /// created, and the refusal leaves the heap uninitialised: the plan at the
 /// pinned revision never ends a pause on such a heap for some workloads,
 /// which no caller could recover from (RTMEM-17, finding F3; RTMEM-18, F1).
 pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
+    if STATE.shut_down.load(Ordering::Acquire) {
+        return Err(HeapError::Runtime(SHUT_DOWN_REFUSAL.to_owned()));
+    }
     if heap_bytes < super::MIN_HEAP_BYTES {
         return Err(HeapError::HeapTooSmall {
             requested: heap_bytes,
@@ -163,7 +181,9 @@ pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
             .set(mmtk)
             .map_err(|_| "the collector was initialised twice".to_owned())?;
         // The workers start through `spawn_gc_thread`, which records a
-        // thread it could not start.
+        // thread it could not start. The collection is initialised once:
+        // a second `initialize_collection` would panic in MMTk, and this
+        // closure never runs again.
         memory_manager::initialize_collection(mmtk, VMThread::UNINITIALIZED);
         match lock(&STATE.failure).clone() {
             Some(message) => Err(message),
@@ -195,13 +215,16 @@ pub(crate) fn unbind(ctx: &mut AzroThread) {
     }
 }
 
-/// Stops the GC workers and joins them, under [`SHUTDOWN_WATCHDOG`]. After a
-/// failure the heap is left as it is: a worker that did not stop may still
-/// reach the mutators, so nothing is freed.
+/// Stops the GC workers and joins them, under [`SHUTDOWN_WATCHDOG`]. The
+/// heap is shut down from the call, whatever the join answers: every entry
+/// refuses from it and a start is refused at once. After a failure the heap is
+/// left as it is: a worker that did not stop may still reach the mutators, so
+/// nothing is freed.
 pub(crate) fn shutdown() -> Result<(), HeapError> {
     let Some(mmtk) = STATE.mmtk.get().copied() else {
         return Ok(());
     };
+    STATE.shut_down.store(true, Ordering::Release);
     memory_manager::mmtk_shutdown(mmtk);
     let deadline = Instant::now() + SHUTDOWN_WATCHDOG;
     let mut workers = lock(&STATE.workers);
@@ -221,8 +244,25 @@ pub(crate) fn shutdown() -> Result<(), HeapError> {
     }
     drop(workers);
     lock(&STATE.mutators).threads.clear();
-    *lock(&STATE.shut_down) = true;
     Ok(())
+}
+
+/// For the tests: the collector of the first start and the size it fixed, or
+/// `None` before a start succeeded. A start that answers `Ok` leaves both as
+/// they are.
+#[cfg(test)]
+pub(crate) fn first_start() -> Option<(usize, usize)> {
+    let size = STATE.initialised.get()?.clone().ok()?;
+    let mmtk = STATE.mmtk.get().copied()?;
+    Some((mmtk as *const MMTK<AzroVM> as usize, size))
+}
+
+/// For the tests: how many GC worker threads were requested in the process.
+/// A start that created a collector requests more; the idempotent start
+/// requests none.
+#[cfg(test)]
+pub(crate) fn workers_requested() -> usize {
+    STATE.worker_ids.load(Ordering::Relaxed) - 1
 }
 
 /// The largest object the Immix allocator of the plan serves; a larger one

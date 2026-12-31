@@ -14,7 +14,6 @@
 //! `dynamic`, then `dyn.binop AZOP_ADD` on the two boxes (4.11).
 
 #![cfg(feature = "llvm23-1")]
-
 mod common;
 
 use std::path::PathBuf;
@@ -100,48 +99,71 @@ fn count(lines: &[&str], needle: &str) -> usize {
     lines.iter().filter(|line| line.contains(needle)).count()
 }
 
-/// Every block of `text` that returns releases exactly `handles` handles
-/// before its `ret`, and no other block releases any; at least `exits` blocks
+/// The handle slots of the frame in `text`: an `alloca i64` of the entry
+/// block followed by the store of no handle into it. An error return
+/// releases each of them (rule M5).
+fn slot_count(text: &str) -> usize {
+    text.lines()
+        .zip(text.lines().skip(1))
+        .filter(|(alloca, stored)| {
+            alloca.contains("alloca i64") && stored.trim_start().starts_with("store i64 0, ptr %")
+        })
+        .count()
+}
+
+/// The releases among `lines` that empty a slot: each is followed by the
+/// store into the slot it frees, the loop rule (AZ-0154), the store into a
+/// binding (AZ-0177) or the end of the statement of a temporary (AZ-0184).
+fn emptied_pairs(lines: &[&str]) -> usize {
+    lines
+        .windows(2)
+        .filter(|pair| {
+            pair[0].contains(&format!("@{}", abi::R19_RELEASE_HANDLE))
+                && pair[1].starts_with("store i64 ")
+        })
+        .count()
+}
+
+/// Every block of `text` that returns releases exactly the handles still
+/// live at its exit, and no other block releases any; at least `exits` blocks
 /// return (the pipeline may merge blocks, so the count is asserted on the IR
-/// before it alone).
+/// before it alone). `handles` is that number at a return. The error return
+/// (`b_err`, the block of error handling) releases every slot of the frame,
+/// [`slot_count`] of them: an error edge may stop a statement before its
+/// temporary is released (A10). A release that empties a slot
+/// ([`emptied_pairs`]) counts for no exit: a temporary released at the end
+/// of its statement is released there and nowhere else (AZ-0184).
 fn every_exit_releases(text: &str, handles: usize, exits: usize) {
+    let slots = slot_count(text);
     let mut exits_seen = 0;
     for (label, lines) in blocks(text) {
         let releases = count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE));
+        let emptied = emptied_pairs(&lines);
         let returns = lines.iter().filter(|line| line.starts_with("ret")).count();
         if returns == 0 {
-            // A block that does not exit releases a handle only right before
-            // it stores one into the slot of an instruction that runs again in
-            // a loop (AZ-0154): each release is followed by its store.
-            let before_stores = lines
-                .windows(2)
-                .filter(|pair| {
-                    pair[0].contains(&format!("@{}", abi::R19_RELEASE_HANDLE))
-                        && pair[1].starts_with("store i64 ")
-                })
-                .count();
             assert_eq!(
-                releases, before_stores,
+                releases, emptied,
                 "{label}: a block that does not exit releases only before a store"
             );
             continue;
         }
         exits_seen += 1;
         assert_eq!(returns, 1, "{label}: one return per exit block");
+        let live = if label == "b_err:" { slots } else { handles };
         assert_eq!(
-            releases, handles,
-            "{label}: every exit releases every handle"
+            releases - emptied,
+            live,
+            "{label}: every exit releases the handles still live at the exit ({slots} slots)"
         );
         let last_release = lines
             .iter()
-            .rposition(|line| line.contains(&format!("@{}", abi::R19_RELEASE_HANDLE)))
-            .expect("a release");
+            .rposition(|line| line.contains(&format!("@{}", abi::R19_RELEASE_HANDLE)));
         let ret_at = lines
             .iter()
             .position(|line| line.starts_with("ret"))
             .expect("the ret");
         assert!(
-            last_release < ret_at,
+            last_release.is_none_or(|at| at < ret_at),
             "{label}: the releases precede the return"
         );
     }
@@ -199,15 +221,13 @@ fn the_concatenation_calls_r18_prints_through_r3_and_every_exit_releases_through
                 1,
                 "{text}"
             );
-            every_exit_releases(
-                text,
-                1,
-                if text.as_str() == before.as_str() {
-                    2
-                } else {
-                    0
-                },
-            );
+            if text.as_str() == before.as_str() {
+                every_exit_releases(text, 0, 2);
+            } else {
+                // The pipeline merges the releases at the end of a statement
+                // into the release of the return that follows them.
+                every_exit_releases(text, 1, 0);
+            }
         }
         let _ = std::fs::remove_dir_all(&options.out_dir);
     }
@@ -217,8 +237,10 @@ fn count_text(text: &str, needle: &str) -> usize {
     text.lines().filter(|line| line.contains(needle)).count()
 }
 
-/// A result that concatenates again, in both operand positions: two
-/// concatenations, two handles, two prints, and two releases on every exit.
+/// A result that concatenates again, in both operand positions: three
+/// concatenations, three temporaries released together at the end of the
+/// last statement that reads them (AZ-0184), three prints, the error return
+/// releasing the three slots and the return nothing.
 #[test]
 fn a_managed_string_concatenates_again_and_every_exit_releases_both_handles() {
     let _guard = lock();
@@ -248,15 +270,13 @@ fn a_managed_string_concatenates_again_and_every_exit_releases_both_handles() {
             3,
             "{text}"
         );
-        every_exit_releases(
-            text,
-            3,
-            if text.as_str() == compiled.ir_before.as_str() {
-                2
-            } else {
-                0
-            },
-        );
+        if text.as_str() == compiled.ir_before.as_str() {
+            every_exit_releases(text, 0, 2);
+        } else {
+            // The pipeline merges the releases at the end of a statement
+            // into the release of the return that follows them.
+            every_exit_releases(text, 3, 0);
+        }
     }
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
@@ -897,9 +917,9 @@ fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
     // The module body of the second and third programs (VERIFY-51, condition
     // 3): one slot per concatenation, and every exit of the module body
     // releases each of them once before it returns.
-    for (tag, source, slots) in [
-        ("concat_conditional_text", CONDITIONAL, 2),
-        ("concat_loop_text", LOOP, 1),
+    for (tag, source, slots, live) in [
+        ("concat_conditional_text", CONDITIONAL, 2, 1),
+        ("concat_loop_text", LOOP, 1, 1),
     ] {
         let options = source::options(tag);
         let compiled = compile_source(source, tag, &options).expect("the source compiles");
@@ -910,7 +930,11 @@ fn a_function_builds_a_string_and_releases_its_handle_at_each_exit() {
             "{tag}: one slot per concatenation: {text}"
         );
         assert!(
-            releasing_exits(text, slots) >= 1,
+            // The conditional expression prints a concatenation built and
+            // dropped on the spot: its slot is released at the end of that
+            // statement (AZ-0184), and the return releases the first string
+            // alone, which a name reads again. The loop follows the loop rule.
+            releasing_exits(text, live) >= 1,
             "{tag}: the exit of the module body releases: {text}"
         );
         let _ = std::fs::remove_dir_all(&options.out_dir);
@@ -931,27 +955,22 @@ fn handle_slots(text: &str) -> Vec<&str> {
 }
 
 /// The exits of `text` that release: every block that returns releases
-/// exactly `handles` handles before its `ret`, except the exit of the depth
-/// check of the prologue, which precedes the slots and releases nothing; no
-/// other block releases. The count of the exits that release.
+/// exactly the handles still live at its exit, `handles` of them, or every
+/// slot of the frame ([`slot_count`]) at the error return of `b_err` (A10),
+/// except the exit of the depth check of the prologue, which precedes the
+/// slots and releases nothing; no other block releases. A release that empties
+/// a slot ([`emptied_pairs`]) counts for no exit. The count of the exits that
+/// release.
 fn releasing_exits(text: &str, handles: usize) -> usize {
+    let slots = slot_count(text);
     let mut releasing = 0;
     for (label, lines) in blocks(text) {
         let releases = count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE));
+        let emptied = emptied_pairs(&lines);
         let returns = lines.iter().filter(|line| line.starts_with("ret")).count();
         if returns == 0 {
-            // A block that does not exit releases a handle only right before
-            // it stores one into the slot of an instruction that runs again in
-            // a loop (AZ-0154): each release is followed by its store.
-            let before_stores = lines
-                .windows(2)
-                .filter(|pair| {
-                    pair[0].contains(&format!("@{}", abi::R19_RELEASE_HANDLE))
-                        && pair[1].starts_with("store i64 ")
-                })
-                .count();
             assert_eq!(
-                releases, before_stores,
+                releases, emptied,
                 "{label}: a block that does not exit releases only before a store"
             );
             continue;
@@ -963,9 +982,11 @@ fn releasing_exits(text: &str, handles: usize) -> usize {
             );
             continue;
         }
+        let live = if label == "b_err:" { slots } else { handles };
         assert_eq!(
-            releases, handles,
-            "{label}: the exit releases each handle exactly once: {text}"
+            releases - emptied,
+            live,
+            "{label}: the exit releases the handles still live ({slots} slots): {text}"
         );
         releasing += 1;
     }
@@ -1952,11 +1973,12 @@ fn the_forms_of_the_error_text_call_their_services_with_the_right_arguments() {
 }
 
 /// The text the take builds is a managed string: its handle is registered
-/// for the whole function, so every exit of a body whose catch block takes
-/// the error and returns releases exactly one handle through R19 (rule M5),
-/// the error edge included. The body is the module body, which has no
-/// call-depth bracket: its exits are the normal return, the catch block and
-/// the error edge.
+/// for the whole function, so the error edge of a body releases it through
+/// R19 (rule M5). The catch block takes the error and returns at once: the
+/// text is a temporary of its statement, released at its end (AZ-0184), and
+/// the returns release nothing of it. The body is the module body, which has
+/// no call-depth bracket: its exits are the normal return, the catch block
+/// and the error edge.
 #[test]
 fn every_exit_of_the_body_that_takes_the_error_releases_the_handle_of_the_take() {
     let _guard = lock();
@@ -1997,7 +2019,7 @@ fn every_exit_of_the_body_that_takes_the_error_releases_the_handle_of_the_take()
         .skip(start)
         .collect::<Vec<_>>()
         .join("\n");
-    every_exit_releases(&lowered, 1, 3);
+    every_exit_releases(&lowered, 0, 3);
 }
 
 /// AZ-0161: an interpolated string from source lowers to one call of R51 per

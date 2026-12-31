@@ -790,6 +790,12 @@ case!(
     slice_string_step_zero_compiles_from_source,
     "slice_string_step_zero"
 );
+// A default value and keyword arguments on parameters annotated `str`, the
+// run of the same program the retired interpreter recorded (AZ-0167, AZ-0194).
+case!(
+    syntax_fn_default_and_named_arguments_compiles_from_source,
+    "syntax_fn_default_and_named_arguments"
+);
 case!(
     syntax_destructure_list_compiles_from_source,
     "syntax_destructure_list"
@@ -1150,10 +1156,13 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// attributes of its instances); `syntax_string_methods` joined L1 (AZ-0171:
 /// the five methods of a string value, and its reason `METHOD_CALL` left the
 /// inventory).
+/// attributes of its instances); `syntax_fn_default_and_named_arguments`
+/// moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
+/// refused no longer).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 79);
+    assert_eq!(source::ACCEPTED_L1.len(), 80);
 }
 
 macro_rules! refused {
@@ -1179,11 +1188,6 @@ refused!(
     "which is neither a parameter nor a local"
 );
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
-refused!(
-    a_str_for_a_parameter_without_annotation_is_refused,
-    "syntax_fn_default_and_named_arguments",
-    "a str for a parameter of type int"
-);
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 
 #[test]
@@ -2400,4 +2404,33 @@ fn the_limits_of_upper_and_split_stop_the_program_with_the_size_limit() {
         "{output:?}"
     );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+/// AZ-0184 (the decision (539)): a module body that prints four lists of
+/// 4,000 zeros one after the other runs on the smallest heap the collector
+/// serves (`AZRO_HEAP_BYTES=312k`). Each list is a temporary, a value no name
+/// holds: its handle is released at the end of the statement that printed it,
+/// so one list at a time fills the heap. Before, every slot of a maker kept
+/// its handle to the exit of the module body: three lists filled the heap and
+/// the runtime refused the fourth with the error 15 (AZ-0173). Under the
+/// hook of the collector, and on the smallest heap under it.
+#[test]
+fn the_temporaries_of_a_module_body_run_on_the_smallest_heap() {
+    let zeros = std::iter::repeat_n("0, ", 3_999)
+        .chain(std::iter::once("0"))
+        .collect::<String>();
+    let source = format!("? [{zeros}]\n").repeat(4);
+    let expected = format!("[{zeros}]\n").repeat(4);
+    for env in [
+        vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")],
+        vec![
+            ("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1"),
+            ("AZRO_HEAP_BYTES", "312k"),
+        ],
+    ] {
+        let smallest = if env.len() == 2 { "_smallest" } else { "" };
+        let tag = format!("temporary_release_print{smallest}");
+        let output = native_source_with_env(&source, &tag, &env);
+        assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
 }

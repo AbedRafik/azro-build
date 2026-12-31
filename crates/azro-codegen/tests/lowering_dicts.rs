@@ -10,7 +10,6 @@
 //! is not taken by the function that received it, and the corpus cases of
 //! the dict run natively against the runtime, with and without the
 //! collections of the test hook.
-
 #![cfg(feature = "llvm23-1")]
 
 mod common;
@@ -88,37 +87,71 @@ fn count(lines: &[&str], needle: &str) -> usize {
     lines.iter().filter(|line| line.contains(needle)).count()
 }
 
-/// Every block of `text` that returns releases exactly `handles` handles
-/// before its `ret`, and no other block releases any; at least `exits` blocks
-/// return.
+/// The handle slots of the frame in `text`: an `alloca i64` of the entry
+/// block followed by the store of no handle into it. An error return
+/// releases each of them (rule M5).
+fn slot_count(text: &str) -> usize {
+    text.lines()
+        .zip(text.lines().skip(1))
+        .filter(|(alloca, stored)| {
+            alloca.contains("alloca i64") && stored.trim_start().starts_with("store i64 0, ptr %")
+        })
+        .count()
+}
+
+/// The releases among `lines` that empty a slot: each is followed by the
+/// store into the slot it frees, the loop rule (AZ-0154), the store into a
+/// binding (AZ-0177) or the end of the statement of a temporary (AZ-0184).
+fn emptied_pairs(lines: &[&str]) -> usize {
+    lines
+        .windows(2)
+        .filter(|pair| {
+            pair[0].contains(&format!("@{}", abi::R19_RELEASE_HANDLE))
+                && pair[1].starts_with("store i64 ")
+        })
+        .count()
+}
+
+/// Every block of `text` that returns releases exactly the handles still
+/// live at its exit, and no other block releases any; at least `exits` blocks
+/// return (the pipeline may merge blocks, so the count is asserted on the IR
+/// before it alone). `handles` is that number at a return. The error return
+/// (`b_err`, the block of error handling) releases every slot of the frame,
+/// [`slot_count`] of them: an error edge may stop a statement before its
+/// temporary is released (A10). A release that empties a slot
+/// ([`emptied_pairs`]) counts for no exit: a temporary released at the end
+/// of its statement is released there and nowhere else (AZ-0184).
 fn every_exit_releases(text: &str, handles: usize, exits: usize) {
+    let slots = slot_count(text);
     let mut exits_seen = 0;
     for (label, lines) in blocks(text) {
         let releases = count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE));
+        let emptied = emptied_pairs(&lines);
         let returns = lines.iter().filter(|line| line.starts_with("ret")).count();
         if returns == 0 {
             assert_eq!(
-                releases, 0,
-                "{label}: a block that does not exit releases nothing"
+                releases, emptied,
+                "{label}: a block that does not exit releases only before a store"
             );
             continue;
         }
         exits_seen += 1;
         assert_eq!(returns, 1, "{label}: one return per exit block");
+        let live = if label == "b_err:" { slots } else { handles };
         assert_eq!(
-            releases, handles,
-            "{label}: every exit releases every handle"
+            releases - emptied,
+            live,
+            "{label}: every exit releases the handles still live at the exit ({slots} slots)"
         );
         let last_release = lines
             .iter()
-            .rposition(|line| line.contains(&format!("@{}", abi::R19_RELEASE_HANDLE)))
-            .expect("a release");
+            .rposition(|line| line.contains(&format!("@{}", abi::R19_RELEASE_HANDLE)));
         let ret_at = lines
             .iter()
             .position(|line| line.starts_with("ret"))
             .expect("the ret");
         assert!(
-            last_release < ret_at,
+            last_release.is_none_or(|at| at < ret_at),
             "{label}: the releases precede the return"
         );
     }
@@ -173,9 +206,11 @@ fn the_lowered_text_of_dicts_names_the_dict_services_as_counted() {
     ] {
         assert!(text.contains(declaration), "{declaration} in:\n{text}");
     }
-    // Six dicts and six reads: twelve handle slots, each released by the
-    // normal return and by the error return before their `ret`.
-    every_exit_releases(&text, 12, 2);
+    // Six dicts and six reads: twelve handle slots. Ten of them are
+    // temporaries, released at the end of their statement (AZ-0184); the two
+    // dicts a name reads again, `person` and the nested one, are released by
+    // the normal return, and every slot by the error return, before its `ret`.
+    every_exit_releases(&text, 2, 2);
 }
 
 /// The lowered text of the three cases of a boundary of function: no list is
