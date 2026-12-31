@@ -7,9 +7,7 @@
 //! module-level binding stores (the kinds 11 and 12 join the dispatch), and
 //! refuses by name a `class.new` that names a class the module does not
 //! describe (a check the verifier makes before LLVM).
-
 #![cfg(feature = "llvm23-1")]
-
 use std::sync::Mutex;
 
 use azro_codegen::abi;
@@ -360,37 +358,80 @@ fn initializer_of(text: &str, global: &str) -> String {
     lines.join("\n")
 }
 
-/// The lines of the blocks of a function text that return: each returns
-/// after releasing `handles` handles through R19.
+/// The handle slots of the frame in `text`: an `alloca i64` of the entry
+/// block followed by the store of no handle into it. An error return
+/// releases each of them (rule M5).
+fn slot_count(text: &str) -> usize {
+    text.lines()
+        .zip(text.lines().skip(1))
+        .filter(|(alloca, stored)| {
+            alloca.contains("alloca i64") && stored.trim_start().starts_with("store i64 0, ptr %")
+        })
+        .count()
+}
+
+/// The releases among `lines` that empty a slot: each is followed by the
+/// store into the slot it frees, the loop rule (AZ-0154), the store into a
+/// binding (AZ-0177) or the end of the statement of a temporary (AZ-0184).
+fn emptied_pairs(lines: &[&str]) -> usize {
+    lines
+        .windows(2)
+        .filter(|pair| {
+            pair[0].contains(&format!("@{}", abi::R19_RELEASE_HANDLE))
+                && pair[1].starts_with("store i64 ")
+        })
+        .count()
+}
+
+/// Every block of `text` that returns releases exactly the handles still
+/// live at its exit, and no other block releases any; at least `exits` blocks
+/// return (the pipeline may merge blocks, so the count is asserted on the IR
+/// before it alone). `handles` is that number at a return. The error return
+/// (`b_err`, the block of error handling) releases every slot of the frame,
+/// [`slot_count`] of them: an error edge may stop a statement before its
+/// temporary is released (A10). A release that empties a slot
+/// ([`emptied_pairs`]) counts for no exit: a temporary released at the end
+/// of its statement is released there and nowhere else (AZ-0184).
 fn every_exit_releases(text: &str, handles: usize, exits: usize) {
-    let mut seen = 0;
+    let slots = slot_count(text);
+    let mut exits_seen = 0;
     for (label, lines) in blocks(text) {
-        let returns = lines.iter().filter(|line| line.starts_with("ret")).count();
-        if returns == 0 {
-            continue;
-        }
-        seen += 1;
         let releases = lines
             .iter()
-            .filter(|line| line.contains(abi::R19_RELEASE_HANDLE))
+            .filter(|line| line.contains(&format!("call i32 @{}", abi::R19_RELEASE_HANDLE)))
             .count();
+        let emptied = emptied_pairs(&lines);
+        let returns = lines.iter().filter(|line| line.starts_with("ret")).count();
+        if returns == 0 {
+            assert_eq!(
+                releases, emptied,
+                "{label}: a block that does not exit releases only before a store"
+            );
+            continue;
+        }
+        exits_seen += 1;
+        assert_eq!(returns, 1, "{label}: one return per exit block");
+        let live = if label == "b_err:" { slots } else { handles };
         assert_eq!(
-            releases, handles,
-            "{label}: every exit releases every handle"
+            releases - emptied,
+            live,
+            "{label}: every exit releases the handles still live at the exit ({slots} slots)"
         );
-        let last = lines
+        let last_release = lines
             .iter()
-            .rposition(|line| line.contains(abi::R19_RELEASE_HANDLE))
-            .unwrap();
-        let ret = lines
+            .rposition(|line| line.contains(&format!("@{}", abi::R19_RELEASE_HANDLE)));
+        let ret_at = lines
             .iter()
             .position(|line| line.starts_with("ret"))
-            .unwrap();
-        assert!(last < ret, "{label}: the releases precede the return");
+            .expect("the ret");
+        assert!(
+            last_release.is_none_or(|at| at < ret_at),
+            "{label}: the releases precede the return"
+        );
     }
     assert!(
-        seen >= exits,
-        "{seen} exits, at least {exits} expected:\n{text}"
+        exits_seen >= exits,
+        "{exits_seen} blocks return, at least {exits} expected: {text}"
     );
 }
 

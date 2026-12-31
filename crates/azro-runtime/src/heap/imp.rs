@@ -57,8 +57,11 @@ use crate::explicit::status::Status;
 use crate::{AzroThread, AzroValue, kind};
 
 /// Creates the collector of the process with the plan LXR and a heap of
-/// `heap_bytes`, and starts its GC workers. The first call creates it; a later
-/// call finds it and leaves `heap_bytes` alone.
+/// `heap_bytes`, and starts its GC workers. The first call creates it; a
+/// call while the heap lives is idempotent and leaves `heap_bytes` alone.
+/// The heap of a process starts once (AZ-0179): a start after [`shutdown`]
+/// is refused at once, by name (`HeapError::Runtime`), before any lock, join
+/// or collection.
 pub fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
     state::initialize(heap_bytes)
 }
@@ -86,8 +89,9 @@ pub fn unbind(ctx: &mut AzroThread) {
 }
 
 /// Stops the GC workers and joins them under a watchdog (the edge of R2).
-/// After it every entry of the heap refuses; the thread states are freed by
-/// the caller once this has returned.
+/// After it every entry of the heap refuses and a start is refused at once
+/// by name: the heap of a process starts once (AZ-0179). The thread states
+/// are freed by the caller once this has returned.
 pub fn shutdown() -> Result<(), HeapError> {
     state::shutdown()
 }

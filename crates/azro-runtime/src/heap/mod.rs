@@ -55,8 +55,10 @@
 //!   the pinned revision hangs at its first allocation, so [`initialize`]
 //!   refuses such a size, and R1 refuses it before, from the value of
 //!   [`HEAP_BYTES_ENV`] ([`parse_heap_bytes`]).
-//! - **One heap per process**: [`initialize`] creates it once; [`shutdown`]
-//!   stops its GC workers and joins them under a watchdog.
+//! - **The heap of a process starts once**: [`initialize`] creates it once and
+//!   a start while it lives is idempotent; [`shutdown`] stops its GC workers
+//!   and joins them under a watchdog, and a start after it is refused at
+//!   once, by name, before any lock, join or collection (AZ-0179).
 //!
 //! On a target MMTk does not implement, the heap fails closed: every entry
 //! refuses with [`HeapError::UnsupportedTarget`].

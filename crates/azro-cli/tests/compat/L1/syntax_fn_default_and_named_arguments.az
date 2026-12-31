@@ -1,5 +1,5 @@
 # Freezes default parameter values and named arguments at the call.
-fn greet(name, greeting = "Hello")
+fn greet(name: str, greeting: str = "Hello")
     return $"$greeting, $name"
 ? greet("Bob")
 ? greet(name = "Ann", greeting = "Hi")
