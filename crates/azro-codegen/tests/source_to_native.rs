@@ -2065,3 +2065,68 @@ fn a_module_that_builds_and_drops_a_few_values_in_a_row_runs_on_the_smallest_hea
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }
 }
+
+/// AZ-0168 (the decision (529)): a nested function that captures is returned
+/// by its function; two calls give two function values of two environments,
+/// called after the frames that built them ended, through `fn.closure`,
+/// R39, R40 and R13 as a lambda's. `2`, `101` and `105` against the run of
+/// the dispatch 53022762195.
+#[test]
+fn two_closures_of_a_nested_function_returned_by_its_function_run_natively() {
+    let output = native_source(
+        "fn make_adder(n)\n    fn add(x)\n        return x + n\n    return add\n\
+         let a = make_adder(1)\nlet b = make_adder(100)\n? a(1)\n? b(1)\n? a(2) + b(2)\n",
+        "nested_returned_two_closures",
+    );
+    assert_eq!(stdout_of(&output), "2\n101\n105\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0168: the environment of a nested function lives on the managed heap
+/// as long as the function value does. A closure bound at the top level
+/// survives the collections the allocation of 200,000 lists runs, and the
+/// value it captured is the one of the definition: `7`, against the run of
+/// the dispatch 53022762195.
+#[test]
+fn the_environment_of_a_nested_function_survives_the_collections_of_a_heavy_allocation() {
+    let output = native_source(
+        "fn make(n)\n    fn get()\n        return n\n    return get\nlet g = make(7)\n\
+         i = 0\nwhile i < 200000\n    xs = [i, i + 1]\n    i += 1\n? g()\n",
+        "nested_environment_survives_collections",
+    );
+    assert_eq!(stdout_of(&output), "7\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0168: a nested function of a method captures `self`, the instance the
+/// method receives, as a lambda does, and reads a field of the instance
+/// through R49 inside the lifted function: `10`, against the run of the job
+/// `llvm-feature` of 53024643429.
+#[test]
+fn a_nested_function_of_a_method_captures_self_and_reads_a_field() {
+    let output = native_source(
+        "class Box\n    fn __init__(self)\n        self.n = 5\n    fn get(self)\n        fn twice()\n            return self.n * 2\n        return twice()\nlet b = Box()\n? b.get()\n",
+        "nested_captures_self_in_a_method",
+    );
+    assert_eq!(stdout_of(&output), "10\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0168: a nested function defined in the body of a loop captures where
+/// each iteration stands (three iterations print `13`, `12` and `11`), and
+/// a nested function defined in both arms of an `if` is one of two function
+/// values at the merge, the block parameter of the merge typed `function`
+/// (`1`, `2`); against the run of the dispatch 53022762195.
+#[test]
+fn a_nested_function_in_a_loop_and_in_the_two_arms_of_an_if_run_natively() {
+    let output = native_source(
+        "fn outer(n)\n    while n > 0\n        fn inner(x)\n            return x + n\n        ? inner(10)\n        n -= 1\nfn pick(c)\n    if c\n        fn inner()\n            return 1\n    else\n        fn inner()\n            return 2\n    return inner()\nouter(3)\n? pick(1)\n? pick(0)\n",
+        "nested_in_a_loop_and_in_two_arms",
+    );
+    assert_eq!(stdout_of(&output), "13\n12\n11\n1\n2\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
