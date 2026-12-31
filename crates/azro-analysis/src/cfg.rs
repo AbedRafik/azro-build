@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use azro_ir::{FnName, Function, Label, Terminator, ValueId};
+use azro_ir::{FnName, Function, Label, Op, Terminator, ValueId};
 
 /// An edge of the graph: its target and the arguments passed to the parameters
 /// of the target block.
@@ -26,8 +26,14 @@ pub struct Cfg {
     pub succ: Vec<Vec<usize>>,
     /// The predecessors of every block, without a duplicate.
     pub pred: Vec<Vec<usize>>,
-    /// The edges of every block, in the order of the terminator.
+    /// The edges of every block: those of the terminator, in its order, then
+    /// one to the catch target of each guarded call of the block, without
+    /// arguments.
     pub edges: Vec<Vec<CfgEdge>>,
+    /// For every block, one entry per instruction: the catch target of a
+    /// guarded call whose label names a block of the function, `None` for
+    /// every other instruction.
+    pub catch: Vec<Vec<Option<usize>>>,
     /// The values defined by the parameters of every block.
     pub params: Vec<Vec<ValueId>>,
     /// Whether a block lies on a cycle, that is, reaches itself.
@@ -46,6 +52,11 @@ impl Cfg {
             .iter()
             .enumerate()
             .map(|(i, b)| (&b.label, i))
+            .collect();
+        let mut catch: Vec<Vec<Option<usize>>> = function
+            .blocks
+            .iter()
+            .map(|b| vec![None; b.instrs.len()])
             .collect();
         let mut edges: Vec<Vec<CfgEdge>> = Vec::with_capacity(n);
         let mut normal_exits = Vec::new();
@@ -81,6 +92,22 @@ impl Cfg {
                 }
             }
             edges.push(list);
+            // The catch target of a guarded call is a successor of the block
+            // of the call (AZ-0162): the error of the call enters it with no
+            // argument.
+            for (index, instr) in block.instrs.iter().enumerate() {
+                if let Op::Call {
+                    catch: Some(label), ..
+                } = &instr.op
+                    && let Some(&target) = labels.get(label)
+                {
+                    catch[i][index] = Some(target);
+                    edges[i].push(CfgEdge {
+                        target,
+                        args: Vec::new(),
+                    });
+                }
+            }
         }
         let mut succ = vec![Vec::new(); n];
         let mut pred = vec![Vec::new(); n];
@@ -105,6 +132,7 @@ impl Cfg {
             succ,
             pred,
             edges,
+            catch,
             params,
             on_cycle,
             normal_exits,

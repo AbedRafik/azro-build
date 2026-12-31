@@ -27,7 +27,9 @@
 //!   UNKNOWN with the construct `loop`.
 //! * A decision on a condition outside the fragment is not known to be
 //!   taken: such a path is counted as undetermined
-//!   ([`Path::undetermined`]) and cannot establish a violation.
+//!   ([`Path::undetermined`]) and cannot establish a violation. The catch
+//!   target of a guarded call is entered the same way, since whether the
+//!   callee raised is such a decision.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -390,6 +392,14 @@ pub fn summarize_with(
                 }
             }
             execute(&mut path, instr, prover, &mut summary.calls);
+            // A guarded call hands its error to its catch target (AZ-0162):
+            // the execution forks there with the state at the call, before
+            // the instructions that follow it.
+            if let Some(target) = cfg.catch[b][index] {
+                let mut caught = path.clone();
+                caught.undetermined += 1;
+                stack.push((target, caught));
+            }
         }
         match &block.term {
             Terminator::Jump { .. } => {

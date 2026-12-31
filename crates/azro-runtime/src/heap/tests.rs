@@ -225,6 +225,32 @@ mod scenarios {
         );
     }
 
+    /// With nothing pending, R42 records the internal error and leaves the
+    /// slot of the caller untouched. The thread is bound to the heap: without
+    /// the guard the take would build the empty string and answer `AZ_OK`.
+    #[test]
+    fn the_take_with_nothing_pending_is_an_internal_error_and_leaves_the_slot_untouched() {
+        in_child_process(
+            "the_take_with_nothing_pending_is_an_internal_error_and_leaves_the_slot_untouched",
+            || {
+                let mut ctx = bound(HEAP_BYTES);
+                let mut out = crate::AzroValue {
+                    meta: 0x1234,
+                    payload: 0x5678,
+                };
+                // SAFETY: `ctx` is a live thread state bound to the heap; `out` is
+                // a 16-byte slot of the caller.
+                assert_eq!(
+                    unsafe { crate::azro_err_take(&mut *ctx, &mut out) },
+                    err::INTERNAL
+                );
+                assert_eq!(ctx.pending_error, err::INTERNAL);
+                assert_eq!((out.meta, out.payload), (0x1234, 0x5678));
+                assert_eq!(ctx.roots().live_slots(), 0);
+            },
+        );
+    }
+
     /// The same take under the hook that collects before every allocation:
     /// the entry holds no managed object across the allocation of its result.
     #[test]
