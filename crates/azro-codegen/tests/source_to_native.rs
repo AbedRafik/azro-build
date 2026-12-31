@@ -1958,6 +1958,31 @@ fn a_signal_in_the_body_of_a_finally_is_refused_by_name() {
     }
 }
 
+/// AZ-0175: a `try` written in a `finally` is lifted into one function and
+/// called on both paths of the `try` of the `finally`. The loop runs the
+/// body of the `try` with `1`, then with `0`: the `finally` runs on the
+/// normal path, where the nested `try` raises and catches, and on the caught
+/// path, where the clause runs then the `finally`; the outputs come in the
+/// order of the paths and the program ends with the status 0. The text of
+/// the caught error is the text of the error, `type error: inner` as R44
+/// spells `raise "inner"`.
+#[test]
+fn a_try_in_a_finally_is_lifted_once_and_called_on_both_paths_natively() {
+    let output = native_source(
+        "? \"a\"\nfor k in [1, 0]\n    try\n        ? 1 // k\n    catch e\n        ? \
+         \"caught\"\n    finally\n        try\n            raise \"inner\"\n        catch e\n            ? \
+         e\n? \"end\"\n",
+        "try_in_finally",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "a\n1\ntype error: inner\ncaught\ntype error: inner\nend\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
 /// AZ-0160 (C5 of the review VERIFY-81): a store of a value without a handle
 /// into a module-level binding frees the value its slot rooted, seen on the
 /// smallest heap the collector serves. A branch on a constant keeps one value
@@ -2001,4 +2026,42 @@ fn a_scalar_store_to_a_module_level_binding_frees_the_string_of_its_slot() {
     assert_eq!(stdout_of(&output), "y\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0177 (the decision (528)): a module that builds and drops a few
+/// values in a row runs on the smallest heap the collector serves
+/// (`AZRO_HEAP_BYTES=312k`). Each list of 4,000 zeros (96,000 bytes) is
+/// bound, then dropped by the scalar stored into its binding. The store of
+/// the built list releases the slot of its maker once the binding roots the
+/// value, so each list dropped is reclaimed by the pause the next one asks
+/// for, and a function prints the sum of the four bindings, `0`. Before,
+/// every slot of a maker kept its handle to the exit of the module body:
+/// three lists filled the heap and the runtime refused the fourth with the
+/// error 15 (AZ-0173). Four lists bound before any is dropped do not fit
+/// the heap while the four bindings hold them; the build and the drop
+/// alternate. Under the hook of the collector and without it.
+#[test]
+fn a_module_that_builds_and_drops_a_few_values_in_a_row_runs_on_the_smallest_heap() {
+    let zeros = std::iter::repeat_n("0, ", 3_999)
+        .chain(std::iter::once("0"))
+        .collect::<String>();
+    let mut source = String::new();
+    for name in ["xs0", "xs1", "xs2", "xs3"] {
+        source.push_str(&format!("{name} = [{zeros}]\n{name} = 0\n"));
+    }
+    source.push_str("fn f()\n    return xs0 + xs1 + xs2 + xs3\n? f()\n");
+    for env in [
+        vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")],
+        vec![
+            ("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1"),
+            ("AZRO_HEAP_BYTES", "312k"),
+        ],
+    ] {
+        let smallest = if env.len() == 2 { "_smallest" } else { "" };
+        let tag = format!("binding_release_build_drop{smallest}");
+        let output = native_source_with_env(&source, &tag, &env);
+        assert_eq!(stdout_of(&output), "0\n", "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
 }
