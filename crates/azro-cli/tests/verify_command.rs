@@ -611,3 +611,125 @@ fn an_unsafe_contract_alone_makes_the_file_a_verified_file() {
     assert!(err.contains(&expected), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// An ordinary file that the translation of the native entry refuses by
+/// name: a slice of a string whose step is not an integer literal. `run`
+/// refuses it with the construct and its position (decision 536): `check`
+/// and `verify` give the file the same static answer, short of codegen and
+/// execution, without LLVM.
+const SLICE_STEP: &str = "fn head(s: str) -> str\n    k = 2\n    s[0:2:k]\n\n? head(\"hello\")\n";
+
+/// An ordinary file the ownership analysis refuses (AZ-0145, A3): a use
+/// after the release.
+const RELEASED: &str = "fn f() mem explicit -> int:\n    own o = alloc int(1)\n    release(o)\n    \
+                        let t = *o\n    return t\n\n? f()\n";
+
+/// The line of the report that names the construct at `line:column`: the
+/// position, `translation` and the construct.
+fn diagnostic_line(out: &str, line: usize, column: usize, construct: &str) -> String {
+    out.lines()
+        .find(|line| line.starts_with(&format!("{line}:{column} ")))
+        .filter(|line| line.contains("translation") && line.contains(construct))
+        .unwrap_or_else(|| panic!("the diagnostic line of {construct} at {line}:{column}: {out}"))
+        .to_owned()
+}
+
+#[test]
+fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
+    let dir = temp_dir("ordinary-refused");
+    let file = write(&dir, "slice.az", SLICE_STEP);
+    let line = line_number(SLICE_STEP, "s[0:2:k]");
+    let text = SLICE_STEP.lines().nth(line - 1).expect("the line of the slice");
+    let column = text.find("s[0:2:k]").expect("the slice in its line") + 1;
+    // The refusal of `run`: the construct, the function and its position;
+    // `check` ends it with its consequence.
+    let refusal = format!(
+        "error: a slice in the function `head`, which is outside the subset the native compiler \
+         builds; no artifact is permitted\n  in {file}:{line}:{column}\n"
+    );
+
+    let (ok, out, err) = azroc(&["check", &file]);
+    assert!(!ok, "`check` exits 1: {out}{err}");
+    assert_eq!(diagnostic_line(&out, line, column, "a slice"), format!("{line}:{column} head: translation: UNKNOWN (a slice)"), "{out}");
+    assert!(err.starts_with(&refusal), "`check` refuses as `run` does: {err}");
+    assert!(err.contains("remove the construct, then rerun the command"), "{err}");
+
+    let (ok, out, _) = azroc(&["verify", &file]);
+    assert!(!ok, "`verify` exits 1: {out}");
+    assert_eq!(diagnostic_line(&out, line, column, "a slice"), format!("{line}:{column} head: translation: UNKNOWN (a slice)"), "{out}");
+    assert!(out.trim_end().ends_with("FAIL"), "then FAIL: {out}");
+
+    // With LLVM in the binary, `run` names the same construct, in the same
+    // function, at the same position, and nothing runs.
+    if NATIVE {
+        let (ok, out, err) = azroc(&["run", &file]);
+        assert!(!ok, "`run` exits 1: {out}{err}");
+        assert!(out.is_empty(), "the program is not executed: {out}");
+        assert!(
+            err.starts_with(&format!(
+                "error: a slice in the function `head`, which is outside the subset the native compiler builds\n  in {file}:{line}:{column}\n"
+            )),
+            "{err}"
+        );
+    }
+
+    // The verified twin is refused by the gate: the same diagnostic line, and
+    // the refusal of a verified file, as before.
+    let twin = write(&dir, "verified.az", &format!("{DIRECTIVE}{SLICE_STEP}"));
+    let (ok, out, err) = azroc(&["check", &twin]);
+    assert!(!ok, "`check` exits 1: {out}{err}");
+    assert!(
+        out.lines().any(|line| line.contains("translation") && line.contains("a slice")),
+        "the diagnostic line of the gate: {out}"
+    );
+    assert!(
+        err.contains("a verified file that the verification refuses")
+            && err.contains("no artifact is permitted"),
+        "the refusal of the gate: {err}"
+    );
+    let (ok, out, _) = azroc(&["verify", &twin]);
+    assert!(!ok, "`verify` exits 1: {out}");
+    assert!(
+        out.lines().any(|line| line.contains("translation") && line.contains("a slice"))
+            && out.trim_end().ends_with("FAIL"),
+        "then FAIL: {out}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_ordinary_file_the_ownership_analysis_refuses_is_refused_by_check_and_fails_verify() {
+    let dir = temp_dir("ordinary-ownership");
+    let file = write(&dir, "released.az", RELEASED);
+
+    // The diagnostics of the analysis, as `run` prints them, then the
+    // refusal with its consequence.
+    let (ok, out, err) = azroc(&["check", &file]);
+    assert!(!ok, "`check` exits 1: {out}{err}");
+    assert!(out.is_empty(), "`check` prints no report line: {out}");
+    assert!(
+        err.contains(&format!("error E-MEM-MOVED at {file}:4:14: use of moved value `o`"))
+            && err.contains("-->"),
+        "the diagnostics of the analysis: {err}"
+    );
+    assert!(
+        err.contains("the ownership analysis refused the `mem explicit` function `f` (1 diagnostic)")
+            && err.contains("no artifact is permitted"),
+        "the refusal and its consequence: {err}"
+    );
+
+    let (ok, out, _) = azroc(&["verify", &file]);
+    assert!(!ok, "`verify` exits 1: {out}");
+    assert!(out.trim_end().ends_with("FAIL"), "then FAIL: {out}");
+
+    // An ordinary file that translates and verifies keeps the answers of
+    // today: `OK`, and no verification obligation.
+    let file = write(&dir, "ordinary.az", ORDINARY);
+    let (ok, out, err) = azroc(&["check", &file]);
+    assert!(ok, "`check` exits 0: {err}");
+    assert!(out.contains("OK"), "{out}");
+    let (ok, out, _) = azroc(&["verify", &file]);
+    assert!(ok, "`verify` exits 0: {out}");
+    assert!(out.contains("no verification obligation"), "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
