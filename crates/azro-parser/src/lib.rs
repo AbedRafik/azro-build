@@ -2060,14 +2060,22 @@ impl Parser {
     }
     /// The error for a spelling that left the language (card AZ-0049), at the
     /// token that carries it: the diagnostic names the spelling and the one
-    /// that stays.
+    /// that stays. The lexer emits the five spellings below alone; a token of
+    /// the kind with another spelling, which a caller of [`Parser::new`] may
+    /// build, is refused like a token of no kind the grammar knows (AZ-0163).
     fn removed_spelling_error(&self, spelling: &'static str) -> ParseError {
         let kept = match spelling {
             "def" => "`fn`",
             "True" => "`true`",
             "False" => "`false`",
             "none" | "None" => "`null`",
-            other => unreachable!("a spelling that left the language has no kept form: {other}"),
+            other => {
+                return ParseError::Expected {
+                    loc: self.loc(),
+                    expected: format!("a spelling of the language (`{other}` is not one)"),
+                    got: format!("`{other}`"),
+                };
+            }
         };
         ParseError::Expected {
             loc: self.loc(),

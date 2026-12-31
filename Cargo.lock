@@ -200,6 +200,7 @@ dependencies = [
  "azro-analysis",
  "azro-ast",
  "azro-ir",
+ "azro-lexer",
  "azro-ownership",
  "azro-parser",
  "azro-verify-kernel",

@@ -16,4 +16,5 @@ azro-analysis = { path = "../azro-analysis" }
 azro-parser = { path = "../azro-parser" }
 
 [dev-dependencies]
+azro-lexer = { path = "../azro-lexer" }
 azro-verify-kernel = { path = "../azro-verify-kernel" }
