@@ -136,6 +136,99 @@ fn a_heap_size_beyond_the_address_space_ends_the_start() {
 
 #[cfg(all(unix, feature = "managed-heap"))]
 mod scenarios {
+
+    /// AZ-0173 (an experiment of the Director; ignored by default: run one
+    /// test at a time with `--ignored` under a timeout): a request the
+    /// smallest heap cannot serve after a collection must be refused with the
+    /// error 15 at once, under the hook `AZRO_HEAP_COLLECT_BEFORE_ALLOC=1`
+    /// as without it. Each scenario writes what it saw to
+    /// `/tmp/az0173-<name>`, since the harness captures the output of the
+    /// child.
+    fn az0173_sizes(name: &str, sizes: &[usize], drop_previous: bool) {
+        let started = std::time::Instant::now();
+        let mut ctx = bound(heap::MIN_HEAP_BYTES);
+        let mut kept: Vec<_> = Vec::new();
+        let mut log = Vec::new();
+        for (round, len) in sizes.iter().enumerate() {
+            let t = std::time::Instant::now();
+            let outcome = match heap::new_string(&mut ctx, &vec![b'x'; *len]) {
+                Ok(string) => {
+                    if drop_previous {
+                        for previous in kept.drain(..) {
+                            let _ = previous.remove(&mut ctx);
+                        }
+                    }
+                    kept.push(string);
+                    format!("Ok ({} kept)", kept.len())
+                }
+                Err(error) => format!("Err({error:?}), pending {}", ctx.pending_error),
+            };
+            log.push(format!(
+                "round {round}: {len} bytes -> {outcome} in {:?}",
+                t.elapsed()
+            ));
+        }
+        az0173_report(
+            name,
+            &format!("{}\n  total {:?}", log.join("\n  "), started.elapsed()),
+        );
+    }
+
+    fn az0173_report(name: &str, line: &str) {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::File::create(format!("/tmp/az0173-{name}")) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    #[test]
+    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
+    fn az0173_a_string_of_128_kib_on_the_smallest_heap_under_the_hook() {
+        in_child_process_with(
+            "az0173_direct_128k",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            || az0173_sizes("direct_128k_hook", &[128 * 1024], false),
+        );
+    }
+
+    #[test]
+    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
+    fn az0173_the_doubling_of_a_string_to_256_kib_under_the_hook() {
+        in_child_process_with(
+            "az0173_double_hook",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            || az0173_sizes("double_hook", &[64 * 1024, 128 * 1024, 256 * 1024], true),
+        );
+    }
+
+    #[test]
+    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
+    fn az0173_the_doubling_of_a_string_to_256_kib_without_the_hook() {
+        in_child_process("az0173_double_plain", || {
+            az0173_sizes("double_plain", &[64 * 1024, 128 * 1024, 256 * 1024], true)
+        });
+    }
+
+    #[test]
+    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
+    fn az0173_large_strings_kept_live_fill_the_smallest_heap_under_the_hook() {
+        in_child_process_with(
+            "az0173_fill_large_hook",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            || az0173_sizes("fill_large_hook", &[100 * 1024; 6], false),
+        );
+    }
+
+    #[test]
+    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
+    fn az0173_small_strings_kept_live_fill_the_smallest_heap_under_the_hook() {
+        in_child_process_with(
+            "az0173_fill_small_hook",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            || az0173_sizes("fill_small_hook", &[16 * 1024; 40], false),
+        );
+    }
+
     use super::super::ManagedString;
     use super::*;
     use crate::err;
