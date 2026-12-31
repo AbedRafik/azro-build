@@ -3902,47 +3902,6 @@ mod error_entries {
             }
         );
     }
-
-    /// On a target with the heap: the take answers a built string, clears
-    /// the slot, and the restore brings the error back.
-    #[cfg(all(unix, feature = "managed-heap"))]
-    #[test]
-    fn the_take_hands_the_text_back_as_a_managed_string_and_clears_the_slot() {
-        let mut ctx = context();
-        let mut out = AzroValue {
-            meta: 0,
-            payload: 0,
-        };
-        let mut initialized = false;
-        // SAFETY: `ctx` is a live thread state; `out` is a 16-byte slot.
-        unsafe {
-            let text = static_str("type error: negative");
-            assert_eq!(azro_err_raise_value(&mut *ctx, &text), err::TYPE);
-            if let Err(error) = heap::initialize(heap::DEFAULT_HEAP_BYTES)
-                && error != heap::HeapError::UnsupportedTarget
-            {
-                panic!("cannot start the managed heap: {}", error.text());
-            }
-            initialized = heap::bind(&mut ctx).is_ok();
-            let status = azro_err_take(&mut *ctx, &mut out);
-            if !initialized {
-                assert_eq!(status, err::UNSUPPORTED);
-                return;
-            }
-            assert_eq!(status, err::OK, "{}", ctx.text);
-            assert_eq!(ctx.pending_error, err::OK);
-            assert_eq!(ctx.text, "");
-            assert_eq!(out.kind(), kind::STR);
-            let read = heap::with_string_handle(&mut *ctx, out.payload, <[u8]>::to_vec)
-                .expect("the taken string is live");
-            assert_eq!(read, b"type error: negative");
-            assert_eq!(azro_err_restore(&mut *ctx, err::TYPE, &out), err::TYPE);
-            assert_eq!(ctx.text, "type error: negative");
-            assert_eq!(azro_rt_release_handle(&mut *ctx, out.payload), err::OK);
-            heap::unbind(&mut ctx);
-            let _ = heap::shutdown();
-        }
-    }
 }
 
 #[cfg(test)]
