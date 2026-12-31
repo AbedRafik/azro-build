@@ -780,6 +780,11 @@ case!(
 // A step of zero prints before it fails: the first corpus case that prints
 // before a recorded error (AZ-0155).
 case!(slice_step_zero_compiles_from_source, "slice_step_zero");
+// The same step of zero on a string: R53 raises at run time (AZ-0180).
+case!(
+    slice_string_step_zero_compiles_from_source,
+    "slice_string_step_zero"
+);
 case!(
     syntax_destructure_list_compiles_from_source,
     "syntax_destructure_list"
@@ -1130,7 +1135,8 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// `syntax_range_step`) and the three cases of the slice of a list that
 /// translate (AZ-0066: `slice_list`, `slice_empty` and
 /// `slice_bound_type_error`; the fourth, `slice_step_zero`, prints before it
-/// fails and reproduces its recording, AZ-0155) joined L1, and the three cases of the destructuring assignment joined
+/// fails and reproduces its recording, AZ-0155, and its string twin
+/// `slice_string_step_zero` prints and fails the same way, AZ-0180) joined L1, and the three cases of the destructuring assignment joined
 /// L1 (AZ-0156: `syntax_destructure_list`, `syntax_destructure_dict` and
 /// `syntax_rest_destructure`), `tuple_membership`, the `in` on a tuple and
 /// the tuple inside a list (AZ-0159); `for_string` joined L1 (AZ-0178: the
@@ -1140,7 +1146,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 77);
+    assert_eq!(source::ACCEPTED_L1.len(), 78);
 }
 
 macro_rules! refused {
