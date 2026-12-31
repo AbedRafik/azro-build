@@ -623,6 +623,18 @@ case!(
     slice_bound_type_error_compiles_from_source,
     "slice_bound_type_error"
 );
+case!(
+    syntax_destructure_list_compiles_from_source,
+    "syntax_destructure_list"
+);
+case!(
+    syntax_destructure_dict_compiles_from_source,
+    "syntax_destructure_dict"
+);
+case!(
+    syntax_rest_destructure_compiles_from_source,
+    "syntax_rest_destructure"
+);
 case!(syntax_closure_compiles_from_source, "syntax_closure");
 
 /// The closure tests of AZ-0066, slice 2: a program run natively, whose
