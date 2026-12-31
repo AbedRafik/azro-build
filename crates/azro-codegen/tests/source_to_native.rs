@@ -422,6 +422,17 @@ case!(
     string_interpolation_compiles_from_source,
     "string_interpolation"
 );
+// AZ-0164: the services of a string, against their recordings.
+case!(
+    string_concat_repeat_compiles_from_source,
+    "string_concat_repeat"
+);
+case!(string_index_compiles_from_source, "string_index");
+case!(slice_string_compiles_from_source, "slice_string");
+case!(
+    syntax_multiline_string_compiles_from_source,
+    "syntax_multiline_string"
+);
 // AZ-0161: the two inherited methods return an interpolated string.
 case!(
     syntax_inheritance_compiles_from_source,
@@ -936,7 +947,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 43);
-    assert_eq!(source::ACCEPTED_L1.len(), 69);
+    assert_eq!(source::ACCEPTED_L1.len(), 73);
 }
 
 macro_rules! refused {

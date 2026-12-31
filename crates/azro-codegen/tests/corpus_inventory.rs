@@ -396,6 +396,22 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "string_interpolation",
         "accepted from source by the native entry (AZ-0161): an interpolated string is built at run time, a literal part a `const.str`, a part the translation knows to be a string its own box, any other part spelled through R51, joined through R18; the driver waits for its hand-built fixture",
     ),
+    (
+        "string_concat_repeat",
+        "accepted from source by the native entry (AZ-0164): the repetition of a string with `*` builds `str.repeat` over the heap of AZ-0099; the concatenations are served since AZ-0140",
+    ),
+    (
+        "string_index",
+        "accepted from source by the native entry (AZ-0164): the index of a string is `str.get` and `len` of a string is `str.len`, in Unicode scalar values over the heap of AZ-0099",
+    ),
+    (
+        "slice_string",
+        "accepted from source by the native entry (AZ-0164): a slice of a string is `str.slice`, the bounds settled on the length read through R54 as a slice of a list is (AZ-0066)",
+    ),
+    (
+        "syntax_multiline_string",
+        "accepted from source by the native entry (AZ-0164): the literal that spans lines prints, and `len` of it is `str.len`",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -512,10 +528,6 @@ pub const ASYNC_AWAIT: Reason = Reason::translated(
     "an `async` function and `await`: outside the subset of the translation; no slice lifts it",
     "an `async` function",
 );
-pub const STRING_REPETITION: Reason = Reason::translated(
-    "the repetition of a string with `*`: it builds a string at run time and waits for its lowering (AZ-0140); the concatenation with `+` is served since the managed heap (AZ-0099)",
-    "the operator `*` on a `str`",
-);
 pub const CLASS: Reason = Reason::translated(
     "a class definition inside a block of the top level of the file: a class is declared at the top level alone, where the native entry translates it (AZ-0158: the declaration, the constructor, the methods and the attributes of the instances); no slice lifts a class inside a block",
     "a class definition",
@@ -557,23 +569,15 @@ pub const DESTRUCTURING: Reason = Reason::translated(
     "a destructuring `let`",
 );
 pub const FOR_COLLECTION: Reason = Reason::translated(
-    "a `for` loop over a dict or a string: refused today for the loop; it waits for the managed heap (AZ-0099) and for the loop over a collection",
+    "a `for` loop over a dict or a string: refused today for the loop; the string takes its index, slice, repetition and `len` since AZ-0164 over the heap of AZ-0099, and waits for its loop; the dict waits for the loop over a collection",
     "a `for` loop",
-);
-pub const STRING_INDEX: Reason = Reason::translated(
-    "an index of a `str` value: it reads a character at run time and builds a string; it waits for the managed heap (AZ-0099)",
-    "an index",
-);
-pub const STRING_SLICE: Reason = Reason::translated(
-    "a slice of a `str` value whose bounds are not both literals: it builds a string at run time; it waits for the managed heap (AZ-0099)",
-    "a slice",
 );
 pub const METHOD_CALL: Reason = Reason::translated(
     "a call of a method, a call whose callee is not a name: it waits for the dynamic call on a value and, for the methods of a `str`, the managed heap (AZ-0099); no slice lifts it",
     "a call whose callee is not a name",
 );
 pub const BUILT_IN: Reason = Reason::translated(
-    "a call of a built-in function (`int`, `ord`, `len`) that is no function of the file: no service of the runtime answers it (`float(x)` of an int or of a string literal translates); it waits for the built-in services of the runtime; no slice lifts it",
+    "a call of a built-in function (`int`, `ord`) that is no function of the file: no service of the runtime answers it (`float(x)` of an int or of a string literal translates, and `len` since AZ-0099 for a list and a dict and since AZ-0164 for a string); it waits for the built-in services of the runtime; no slice lifts it",
     "which is not a function of the file",
 );
 pub const EQ_ON_BOOL: Reason = Reason::translated(
@@ -634,6 +638,7 @@ const REFUSED_L1: &[Refused] = &[
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
     refused("booleans", &EQ_ON_BOOL, 10, 3),
     refused("for_dict", &FOR_COLLECTION, 5, 1),
+    refused("for_string", &FOR_COLLECTION, 2, 1),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
     refused("for_string", &FOR_COLLECTION, 2, 1),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
@@ -650,15 +655,12 @@ const REFUSED_L1: &[Refused] = &[
     refused("removed_true", &REMOVED_KEYWORD, 1, 7),
     refused("slice_operand_type_error", &SLICE_OF_INT, 3, 3),
     refused("slice_step_zero", &SLICE_STEP_ZERO, 5, 10),
-    refused("slice_string", &STRING_SLICE, 4, 3),
     refused("string_add_type_error", &PLUS_ON_STR, 2, 3),
-    refused("string_concat_repeat", &STRING_REPETITION, 4, 3),
     refused("string_escape_above_range", &STRING_ESCAPE, 3, 4),
     refused("string_escape_forms", &BUILT_IN, 3, 3),
     refused("string_escape_non_hex_digit", &STRING_ESCAPE, 3, 4),
     refused("string_escape_short_digits", &STRING_ESCAPE, 3, 4),
     refused("string_escape_surrogate", &STRING_ESCAPE, 3, 4),
-    refused("string_index", &STRING_INDEX, 3, 3),
     refused("syntax_multiline_string", &BUILT_IN, 6, 3),
     refused("syntax_string_methods", &METHOD_CALL, 2, 3),
     refused("syntax_type_and_conversion", &BUILT_IN, 2, 3),
@@ -979,7 +981,6 @@ reason! {
     a_chained_comparison_is_refused_by_the_parser => PARSE_CHAINED_COMPARISON, "chained_comparison", ["? 1 < 2 < 3\n", 1, 9];
     a_declaration_of_a_type_is_refused_by_the_parser => PARSE_TYPE_DECLARATION, "type_declaration", ["type Pair = 3\n", 1, 6];
     an_async_function_is_refused => ASYNC_AWAIT, "async_await", ["async fn answer()\n    return 42\n", 1, 1];
-    the_repetition_of_a_string_is_refused => STRING_REPETITION, "string_repetition", ["? \"ab\" * 3\n", 1, 3, "s = \"ab\"\n? s * 2\n", 2, 3];
     a_class_inside_a_block_of_the_top_level_is_refused => CLASS, "class", ["let c = 1\nif c != 0:\n    class Point:\n        pass\n", 3, 5];
     a_parameter_with_a_default_value_is_refused => DEFAULT_ARGUMENT, "default_argument", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n", 1, 1];
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
@@ -991,10 +992,8 @@ reason! {
     a_slice_of_a_list_with_a_step_of_zero_is_refused_with_its_construct_and_its_position => SLICE_STEP_ZERO, "slice_step_zero", ["xs = [1, 2]\n? xs[::0]\n", 2, 8];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];
     a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for c in \"abc\"\n    ? c\n", 1, 1];
-    an_index_of_a_str_is_refused => STRING_INDEX, "string_index", ["s = \"abc\"\n? s[0]\n", 2, 3];
-    a_slice_of_a_str_is_refused => STRING_SLICE, "string_slice", ["s = \"abc\"\n? s[1:3]\n", 2, 3];
     a_call_of_a_method_is_refused => METHOD_CALL, "method_call", ["? \"abc\".upper()\n", 1, 3];
-    a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? int(\"12\")\n", 1, 3, "? ord(\"a\")\n", 1, 3, "? len(\"abc\")\n", 1, 3];
+    a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? int(\"12\")\n", 1, 3, "? ord(\"a\")\n", 1, 3];
 }
 
 /// The refusals inside a case of the corpus that no case is refused for

@@ -135,6 +135,11 @@ pub const ACCEPTED_L1: &[&str] = &[
     "try_catch_uncaught_error",
     // The interpolated string (AZ-0161).
     "string_interpolation",
+    // The services of a string (AZ-0164).
+    "string_concat_repeat",
+    "string_index",
+    "slice_string",
+    "syntax_multiline_string",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
