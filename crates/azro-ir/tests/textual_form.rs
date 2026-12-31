@@ -6,15 +6,16 @@ use azro_ir::printer::{
     print_block, print_function, print_instruction, print_module, print_terminator,
 };
 use azro_ir::{
-    BinaryOp, Block, Edge, ErrorCode, FnName, Function, Instruction, Kind, KwArg, Label, Module,
-    Op, OperatorCode, Param, SlotDecl, SlotId, SourceLoc, Terminator, Type, UnaryOp, ValueId,
+    BinaryOp, Block, ClassName, Edge, ErrorCode, FnName, Function, Instruction, Kind, KwArg, Label,
+    Module, Op, OperatorCode, Param, SlotDecl, SlotId, SourceLoc, Terminator, Type, UnaryOp,
+    ValueId,
 };
 
 /// The location printed after every row of the tables.
 const AT: SourceLoc = SourceLoc::new(1, 1);
 
 /// The number of instruction cases built by `instruction_cases`.
-const INSTRUCTION_CASES: usize = 74;
+const INSTRUCTION_CASES: usize = 80;
 
 /// The number of terminator cases built by `terminator_cases`.
 const TERMINATOR_CASES: usize = 12;
@@ -323,6 +324,57 @@ fn instruction_cases() -> Vec<(Instruction, String)> {
     for (op, name) in opcodes {
         cases.push(defines(binary(op), &format!("  %r = {name} %a, %b @1:1")));
     }
+    // 4.16 The class forms (AZ-0158): a class object with and without a base,
+    // an instance, a read attribute, a stored attribute and a method call.
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::ClassNew {
+            class: ClassName::from("Point"),
+            base: None,
+        },
+        "  %r = class.new @Point -> dynamic @1:1",
+    ));
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::ClassNew {
+            class: ClassName::from("Dog"),
+            base: Some(v("b")),
+        },
+        "  %r = class.new @Dog, [%b] -> dynamic @1:1",
+    ));
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::InstanceNew {
+            class: v("c"),
+            args: vec![v("a"), v("b")],
+        },
+        "  %r = instance.new %c, [%a, %b] -> dynamic @1:1",
+    ));
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::InstanceGet {
+            instance: v("p"),
+            name: "x".to_owned(),
+        },
+        "  %r = instance.get %p, \"x\" -> dynamic @1:1",
+    ));
+    cases.push(performs(
+        Op::InstanceSet {
+            instance: v("p"),
+            name: "x".to_owned(),
+            value: v("v"),
+        },
+        "  instance.set %p, \"x\", %v @1:1",
+    ));
+    cases.push(defines_typed(
+        Type::Dynamic,
+        Op::InstanceCall {
+            instance: v("p"),
+            name: "sum".to_owned(),
+            args: vec![v("a")],
+        },
+        "  %r = instance.call %p, \"sum\", [%a] -> dynamic @1:1",
+    ));
     cases
 }
 
@@ -569,6 +621,7 @@ fn listing_6_2_module() -> Module {
         ],
     };
     Module {
+        classes: Vec::new(),
         name: "example".to_owned(),
         slots: vec![SlotDecl {
             name: s("twice"),
@@ -769,6 +822,7 @@ fn block_with_parameters() {
 #[test]
 fn module_slot() {
     let module = Module {
+        classes: Vec::new(),
         name: "m".to_owned(),
         slots: vec![SlotDecl {
             name: s("x"),

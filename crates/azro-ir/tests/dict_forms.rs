@@ -59,6 +59,7 @@ fn module_of(instrs: Vec<Instruction>, with_err: bool) -> Module {
         });
     }
     Module {
+        classes: Vec::new(),
         name: "dicts".to_owned(),
         slots: Vec::new(),
         functions: vec![Function {

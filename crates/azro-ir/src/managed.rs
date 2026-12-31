@@ -26,7 +26,9 @@ use crate::{Function, Instruction, Op, Type};
 /// path; `dyn.call`, whose callee is not known and may create or read a
 /// managed object (AZ-0066); `fn.closure`, which creates the environment of
 /// a capturing lambda on the managed heap through R39, and `closure.get`,
-/// which reads a captured value through R40 (AZ-0066, slice 2); and a `call`
+/// which reads a captured value through R40 (AZ-0066, slice 2); the five
+/// forms of the class (R46 to R50, AZ-0158), which create a class object or
+/// an instance, read and store a field and call a method; and a `call`
 /// whose result is a box (VERIFY-49, F3): the callee creates the managed
 /// object on the call path of its caller. The other forms do no work of the
 /// collector by themselves: a `box` is built inline, a `fn.ref` is a constant
@@ -53,6 +55,11 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
             | Op::DictGet { .. }
             | Op::DictSet { .. }
             | Op::DictHas { .. }
+            | Op::ClassNew { .. }
+            | Op::InstanceNew { .. }
+            | Op::InstanceGet { .. }
+            | Op::InstanceSet { .. }
+            | Op::InstanceCall { .. }
     ) || matches!(
         (&instruction.op, instruction.ty.as_ref()),
         (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_)))

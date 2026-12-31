@@ -6,8 +6,8 @@
 //! the handle that names no slot: there is nothing to release, on any target.
 
 use super::{
-    Element, HeapError, ManagedDict, ManagedEnvironment, ManagedList, ManagedString, NO_HANDLE,
-    StringOperand,
+    Element, HeapError, ManagedClass, ManagedDict, ManagedEnvironment, ManagedInstance,
+    ManagedList, ManagedString, NO_HANDLE, StringOperand,
 };
 use crate::AzroThread;
 use crate::AzroValue;
@@ -203,6 +203,97 @@ pub fn list_map(
     _call: impl FnMut(&mut AzroThread, &AzroValue, &mut AzroValue) -> Result<(), i32>,
 ) -> Result<Rooted<ManagedList>, i32> {
     Err(fail(ctx).code())
+}
+
+/// Refuses: no class object exists on a target without a managed heap
+/// (AZ-0158).
+pub fn new_class(
+    ctx: &mut AzroThread,
+    _descriptor: u64,
+    _base: Option<&AzroValue>,
+) -> Result<Rooted<ManagedClass>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No class exists on this target (AZ-0158).
+pub fn class_of_handle(
+    ctx: &mut AzroThread,
+    _handle: u64,
+) -> Result<Rooted<ManagedClass>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No class exists on this target (AZ-0158).
+pub fn class_descriptor(
+    ctx: &mut AzroThread,
+    _class: &Rooted<ManagedClass>,
+) -> Result<u64, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No class exists on this target (AZ-0158).
+pub fn class_descriptor_of(ctx: &mut AzroThread, _reference: ManagedRef) -> Result<u64, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No class exists on this target (AZ-0158).
+pub fn class_base(
+    ctx: &mut AzroThread,
+    _class: &Rooted<ManagedClass>,
+) -> Result<Option<ManagedRef>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: no instance exists on a target without a managed heap (AZ-0158).
+pub fn new_instance(
+    ctx: &mut AzroThread,
+    _class: &AzroValue,
+    _fields: usize,
+) -> Result<Rooted<ManagedInstance>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No instance exists on this target (AZ-0158).
+pub fn instance_of_handle(
+    ctx: &mut AzroThread,
+    _handle: u64,
+) -> Result<Rooted<ManagedInstance>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No instance exists on this target (AZ-0158).
+pub fn instance_class(
+    ctx: &mut AzroThread,
+    _instance: &Rooted<ManagedInstance>,
+) -> Result<ManagedRef, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No instance exists on this target (AZ-0158).
+pub fn instance_field_count(
+    ctx: &mut AzroThread,
+    _instance: &Rooted<ManagedInstance>,
+) -> Result<usize, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No instance exists on this target (AZ-0158).
+pub fn instance_get(
+    ctx: &mut AzroThread,
+    _instance: &Rooted<ManagedInstance>,
+    _index: usize,
+) -> Result<Element, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No instance exists on this target (AZ-0158).
+pub fn instance_set(
+    ctx: &mut AzroThread,
+    _instance: &Rooted<ManagedInstance>,
+    _index: usize,
+    _element: Element,
+) -> Result<(), HeapError> {
+    Err(fail(ctx))
 }
 
 /// Refuses: there is no collector on this target.

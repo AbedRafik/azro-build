@@ -400,6 +400,7 @@ fn nested(name: &str, params: &[&str], uppers: &[Upper], scalars: &[(Scalar, Bod
         blocks,
     };
     Module {
+        classes: Vec::new(),
         name: name.to_owned(),
         slots: Vec::new(),
         functions: vec![function],

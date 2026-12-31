@@ -223,8 +223,8 @@ pub mod block;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use azro_ir::{
-    BinaryOp, Block, ErrorCode, FnName, Function, Instruction, Kind, Label, Module as IrModule, Op,
-    OperatorCode, Terminator, Type, UnaryOp, ValueId,
+    BinaryOp, Block, ClassName, ErrorCode, FnName, Function, Instruction, Kind, Label,
+    Module as IrModule, Op, OperatorCode, Terminator, Type, UnaryOp, ValueId,
 };
 use azro_ownership::ReleaseMode as Mode;
 use azro_verify_pipeline::{ExplicitFunction, IrPoint};
@@ -314,6 +314,18 @@ const R38_LIST_MAP: &str = "azro_list_map";
 const R39_CLOSURE_NEW: &str = "azro_closure_new";
 /// R40 (AZ-0066, slice 2): `azro_closure_get`.
 const R40_CLOSURE_GET: &str = "azro_closure_get";
+/// R46 to R50 (AZ-0158): the services of the class.
+const R46_CLASS_NEW: &str = "azro_class_new";
+const R47_INSTANCE_NEW: &str = "azro_instance_new";
+const R48_INSTANCE_GET: &str = "azro_instance_get";
+const R49_INSTANCE_SET: &str = "azro_instance_set";
+const R50_INSTANCE_CALL: &str = "azro_instance_call";
+/// The prefix of the private constant of the static class descriptor of a
+/// class of the module (AZ-0158): `azro.class_desc.<class>`.
+const CLASS_DESCRIPTOR_PREFIX: &str = "azro.class_desc.";
+/// The prefix of the private constant of the bytes of an attribute name the
+/// forms of the class read, store or call (AZ-0158): `azro.attr.<n>`.
+const ATTRIBUTE_CONSTANT_PREFIX: &str = "azro.attr.";
 /// Bit 8 of `meta` of a function box that is a closure (ABI 3.3, AZ-0066
 /// slice 2): the payload is then a rooted handle to the environment.
 const FUNCTION_CLOSURE_FLAG: u64 = 1 << 8;
@@ -464,6 +476,18 @@ struct Abi<'ctx> {
     param: StructType<'ctx>,
     /// The `azro_fn_desc_t` of 4.4: a static function descriptor.
     fn_desc: StructType<'ctx>,
+    /// R46 to R50, the services of the class (AZ-0158).
+    class_new: FunctionValue<'ctx>,
+    instance_new: FunctionValue<'ctx>,
+    instance_get: FunctionValue<'ctx>,
+    instance_set: FunctionValue<'ctx>,
+    instance_call: FunctionValue<'ctx>,
+    /// The `azro_class_field_t`, `azro_class_method_t` and
+    /// `azro_class_desc_t` of the class (AZ-0158): a static class descriptor
+    /// and its two tables, as the runtime reads them.
+    class_field: StructType<'ctx>,
+    class_method: StructType<'ctx>,
+    class_desc: StructType<'ctx>,
     /// R37, the refusal of a subscript on a value of a kind the language
     /// does not index (AZ-0099, TYPES-19).
     not_indexable: FunctionValue<'ctx>,
@@ -556,6 +580,27 @@ impl<'ctx> Abi<'ctx> {
                 i64.into(),
                 ptr.into(),
                 ptr.into(),
+                ptr.into(),
+            ],
+        );
+        // The static class descriptor of a class of the module and its tables
+        // (AZ-0158): the layout the runtime reads (`AzroClassDesc`,
+        // `AzroClassField`, `AzroClassMethod`).
+        let class_field = Self::struct_type(context, "azro.class_field", &[ptr.into(), i64.into()]);
+        let class_method = Self::struct_type(
+            context,
+            "azro.class_method",
+            &[ptr.into(), i64.into(), ptr.into()],
+        );
+        let class_desc = Self::struct_type(
+            context,
+            "azro.class_desc",
+            &[
+                ptr.into(),
+                i64.into(),
+                i64.into(),
+                ptr.into(),
+                i64.into(),
                 ptr.into(),
             ],
         );
@@ -794,6 +839,55 @@ impl<'ctx> Abi<'ctx> {
             ),
             None,
         );
+        // R46: `azro_status_t azro_class_new(azro_thread_t* ctx, const azro_class_desc_t* desc, const azro_value_t* base, azro_value_t* out)`,
+        // R47: `azro_status_t azro_instance_new(azro_thread_t* ctx, const azro_value_t* class, uint64_t argc, const azro_value_t* argv, azro_value_t* out)`,
+        // R48: `azro_status_t azro_instance_get(azro_thread_t* ctx, const azro_value_t* instance, const uint8_t* name, uint64_t name_len, azro_value_t* out)`,
+        // R49: `azro_status_t azro_instance_set(azro_thread_t* ctx, const azro_value_t* instance, const uint8_t* name, uint64_t name_len, const azro_value_t* value)` and
+        // R50: `azro_status_t azro_instance_call(azro_thread_t* ctx, const azro_value_t* instance, const uint8_t* name, uint64_t name_len, uint64_t argc, const azro_value_t* argv, azro_value_t* out)` (AZ-0158).
+        let class_new = module.add_function(
+            R46_CLASS_NEW,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let instance_new = module.add_function(
+            R47_INSTANCE_NEW,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), i64.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let named = || {
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), i64.into(), ptr.into()],
+                Some(i32.into()),
+            )
+        };
+        let instance_get = module.add_function(R48_INSTANCE_GET, named(), None);
+        let instance_set = module.add_function(R49_INSTANCE_SET, named(), None);
+        let instance_call = module.add_function(
+            R50_INSTANCE_CALL,
+            Self::fn_type(
+                &void,
+                &[
+                    ptr.into(),
+                    ptr.into(),
+                    ptr.into(),
+                    i64.into(),
+                    i64.into(),
+                    ptr.into(),
+                    ptr.into(),
+                ],
+                Some(i32.into()),
+            ),
+            None,
+        );
         let not_indexable = module.add_function(
             abi::R37_NOT_INDEXABLE,
             Self::fn_type(
@@ -887,6 +981,14 @@ impl<'ctx> Abi<'ctx> {
             closure_get,
             param,
             fn_desc,
+            class_new,
+            instance_new,
+            instance_get,
+            instance_set,
+            instance_call,
+            class_field,
+            class_method,
+            class_desc,
             not_indexable,
             global_register: None,
             undefined_name: None,
@@ -981,6 +1083,13 @@ fn raises(op: &Op) -> bool {
             // R39 and R40 return a status (AZ-0066, slice 2).
             | Op::FnClosure { .. }
             | Op::ClosureGet { .. }
+            // R46 to R50 return a status (AZ-0158): the error edge on a
+            // failed creation, a missing attribute or an error of a method.
+            | Op::ClassNew { .. }
+            | Op::InstanceNew { .. }
+            | Op::InstanceGet { .. }
+            | Op::InstanceSet { .. }
+            | Op::InstanceCall { .. }
     )
 }
 
@@ -1417,6 +1526,32 @@ pub fn lower_module_with_releases<'ctx>(
         global.set_alignment(1);
         strings.insert(name, global.as_pointer_value());
     }
+    // The bytes of the name of every attribute the forms of the class read,
+    // store or call (AZ-0158): R48 to R50 take the address and the length of
+    // the name, as R41 takes those of a binding. Under a prefix of their own,
+    // in the same map as the literals.
+    let mut attributes = 0;
+    for name in attribute_names(ir) {
+        if strings.contains_key(name) {
+            continue;
+        }
+        attributes += 1;
+        let ty = abi.i8.array_type(name.len() as u32);
+        let global = module.add_global(
+            ty,
+            None,
+            &format!("{ATTRIBUTE_CONSTANT_PREFIX}{attributes}"),
+        );
+        if name.is_empty() {
+            global.set_initializer(&ty.const_zero());
+        } else {
+            global.set_initializer(&context.const_string(name.as_bytes(), false));
+        }
+        global.set_linkage(Linkage::Private);
+        global.set_constant(true);
+        global.set_alignment(1);
+        strings.insert(name, global.as_pointer_value());
+    }
     // The string analysis of the module (AZ-0140): the plan of each function
     // under what its callees return, computed once.
     let string_plans = azro_ir::strings::ModuleStrings::new(ir);
@@ -1449,6 +1584,12 @@ pub fn lower_module_with_releases<'ctx>(
         if let Some(callee) = instruction.op.referenced_function() {
             referenced.insert(callee.as_str());
         }
+    }
+    // Every method of every class takes a descriptor too (AZ-0158): R50
+    // calls it through the body of R13 as a plain function, and the static
+    // class descriptor names it.
+    for (_, function) in ir.classes.iter().flat_map(|class| class.methods.iter()) {
+        referenced.insert(function.as_str());
     }
     // The lifted functions reached through a closure alone: their descriptor
     // lists the parameters of the lambda, since R13 hands the environment to
@@ -1485,6 +1626,21 @@ pub fn lower_module_with_releases<'ctx>(
         descriptors.insert(name, descriptor.as_pointer_value());
         described.push((name, entry, descriptor));
     }
+    // The private constant of the static class descriptor of every class of
+    // the module (AZ-0158), declared here so that every `class.new` takes its
+    // address, and initialised last, once the descriptors of the methods exist.
+    let mut class_descriptors: HashMap<&str, PointerValue<'ctx>> = HashMap::new();
+    let mut class_globals: Vec<(&str, GlobalValue<'ctx>)> = Vec::new();
+    for class in &ir.classes {
+        let escaped = abi::escape_name(class.name.as_str());
+        let global = module.add_global(
+            abi.class_desc,
+            None,
+            &format!("{CLASS_DESCRIPTOR_PREFIX}{escaped}"),
+        );
+        class_descriptors.insert(class.name.as_str(), global.as_pointer_value());
+        class_globals.push((class.name.as_str(), global));
+    }
     for function in &ir.functions {
         FunctionLowerer {
             context,
@@ -1517,6 +1673,7 @@ pub fn lower_module_with_releases<'ctx>(
             flag_of_id: HashMap::new(),
             shape: Shape::Static,
             descriptors: &descriptors,
+            class_descriptors: &class_descriptors,
         }
         .lower()?;
     }
@@ -1560,6 +1717,7 @@ pub fn lower_module_with_releases<'ctx>(
             flag_of_id: HashMap::new(),
             shape: Shape::Dynamic,
             descriptors: &descriptors,
+            class_descriptors: &class_descriptors,
             globals: &globals,
         }
         .lower()
@@ -1585,7 +1743,155 @@ pub fn lower_module_with_releases<'ctx>(
         let closure = closures.contains(name);
         initialise_descriptor(context, &module, &abi, function, entry, descriptor, closure)?;
     }
+    // The static class descriptors (AZ-0158): the name of the class, its
+    // fields in shape order and its methods by the descriptors of their
+    // functions.
+    for class in &ir.classes {
+        let (_, descriptor) = class_globals
+            .iter()
+            .find(|(name, _)| *name == class.name.as_str())
+            .expect("a class of the module has its descriptor");
+        initialise_class_descriptor(context, &module, &abi, class, &descriptors, *descriptor)?;
+    }
     Ok(module)
+}
+
+/// The initialiser of the static class descriptor `descriptor` of `class`
+/// (AZ-0158): the name of the class in a private constant, one
+/// `azro_class_field_t` per field in shape order, one `azro_class_method_t`
+/// per method naming the descriptor of its function, and the counts.
+fn initialise_class_descriptor<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+    abi: &Abi<'ctx>,
+    class: &azro_ir::ClassDesc,
+    descriptors: &HashMap<&str, PointerValue<'ctx>>,
+    descriptor: GlobalValue<'ctx>,
+) -> Result<(), LoweringError> {
+    // Each name is a private constant named after what it holds, under the
+    // name of the descriptor: the lowered text reads the class.
+    let escaped = abi::escape_name(class.name.as_str());
+    let bytes_of = |text: &str, what: &str| -> (PointerValue<'ctx>, IntValue<'ctx>) {
+        let global = module.add_global(
+            abi.i8.array_type(text.len() as u32),
+            None,
+            &format!("{CLASS_DESCRIPTOR_PREFIX}{escaped}.{what}"),
+        );
+        if text.is_empty() {
+            global.set_initializer(&abi.i8.array_type(0).const_zero());
+        } else {
+            global.set_initializer(&context.const_string(text.as_bytes(), false));
+        }
+        global.set_linkage(Linkage::Private);
+        global.set_constant(true);
+        global.set_alignment(1);
+        (
+            global.as_pointer_value(),
+            abi.i64.const_int(text.len() as u64, false),
+        )
+    };
+    let (name, name_len) = bytes_of(class.name.as_str(), "name");
+    // The fields, in shape order: a struct of `n` fields
+    // `azro_class_field_t`, the layout of `[n x azro_class_field_t]`.
+    let fields = if class.fields.is_empty() {
+        abi.ptr.const_null()
+    } else {
+        let mut entries: Vec<StructValue<'ctx>> = Vec::with_capacity(class.fields.len());
+        for field in &class.fields {
+            let (pointer, len) = bytes_of(field, &format!("field.{field}"));
+            entries.push(
+                abi.class_field
+                    .const_named_struct(&[pointer.into(), len.into()]),
+            );
+        }
+        let layout: Vec<BasicTypeEnum<'ctx>> =
+            std::iter::repeat_n(abi.class_field.into(), entries.len()).collect();
+        let table = module.add_global(
+            context.struct_type(&layout, false),
+            None,
+            &format!("{CLASS_DESCRIPTOR_PREFIX}{escaped}.fields"),
+        );
+        let elements: Vec<BasicValueEnum<'ctx>> = entries
+            .iter()
+            .copied()
+            .map(BasicValueEnum::StructValue)
+            .collect();
+        table.set_initializer(&context.const_struct(&elements, false));
+        table.set_linkage(Linkage::Private);
+        table.set_constant(true);
+        table.as_pointer_value()
+    };
+    // The methods: a struct of `m` methods `azro_class_method_t`, each
+    // naming the descriptor of its function.
+    let methods = if class.methods.is_empty() {
+        abi.ptr.const_null()
+    } else {
+        let mut entries: Vec<StructValue<'ctx>> = Vec::with_capacity(class.methods.len());
+        for (method, function) in &class.methods {
+            let function_descriptor = descriptors.get(function.as_str()).copied().ok_or_else(|| {
+                LoweringError::TypedIr(format!(
+                    "the method {method} of the class {} names {function}, which has no descriptor",
+                    class.name
+                ))
+            })?;
+            let (pointer, len) = bytes_of(method, &format!("method.{method}"));
+            entries.push(abi.class_method.const_named_struct(&[
+                pointer.into(),
+                len.into(),
+                function_descriptor.into(),
+            ]));
+        }
+        let layout: Vec<BasicTypeEnum<'ctx>> =
+            std::iter::repeat_n(abi.class_method.into(), entries.len()).collect();
+        let table = module.add_global(
+            context.struct_type(&layout, false),
+            None,
+            &format!("{CLASS_DESCRIPTOR_PREFIX}{escaped}.methods"),
+        );
+        let elements: Vec<BasicValueEnum<'ctx>> = entries
+            .iter()
+            .copied()
+            .map(BasicValueEnum::StructValue)
+            .collect();
+        table.set_initializer(&context.const_struct(&elements, false));
+        table.set_linkage(Linkage::Private);
+        table.set_constant(true);
+        table.as_pointer_value()
+    };
+    descriptor.set_initializer(&abi.class_desc.const_named_struct(&[
+        name.into(),
+        name_len.into(),
+        abi.i64.const_int(class.fields.len() as u64, false).into(),
+        fields.into(),
+        abi.i64.const_int(class.methods.len() as u64, false).into(),
+        methods.into(),
+    ]));
+    descriptor.set_linkage(Linkage::Private);
+    descriptor.set_constant(true);
+    Ok(())
+}
+
+/// The names of the attributes the forms of the class of `ir` read, store
+/// or call (AZ-0158), each once.
+fn attribute_names(ir: &IrModule) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for instruction in ir
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter())
+        .flat_map(|block| block.instrs.iter())
+    {
+        let name = match &instruction.op {
+            Op::InstanceGet { name, .. }
+            | Op::InstanceSet { name, .. }
+            | Op::InstanceCall { name, .. } => name.as_str(),
+            _ => continue,
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// `azro_dy_<mangled function>`: the name of the dynamic entry of a function
@@ -1759,6 +2065,9 @@ struct FunctionLowerer<'f, 'ctx> {
     /// names (4.4; AZ-0066), by the name of the function: the payload of a
     /// function value is its address.
     descriptors: &'f HashMap<&'f str, PointerValue<'ctx>>,
+    /// The static class descriptor of every class of the module (AZ-0158),
+    /// by name, for the `class.new` forms.
+    class_descriptors: &'f HashMap<&'f str, PointerValue<'ctx>>,
 }
 
 impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
@@ -2553,6 +2862,42 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             let prefix = match instruction.op {
                 Op::FnClosure { .. } => "closure.handle.",
                 _ => "closure.read.",
+            };
+            let slot = self.entry_handle_slot(prefix)?;
+            self.handle_slots.push(slot);
+            self.handle_of.insert(id, slot);
+        }
+        // The slot of the handle of every `class.new`, `instance.new`,
+        // `instance.get` and `instance.call` (AZ-0158): R46 and R47 root a
+        // new object, R48 and R50 may bring back a box that carries a
+        // reference; one slot per value, released by every exit through R19,
+        // unless a module-level binding registers the value or it leaves with
+        // a returned box (the rule of the handle).
+        for instruction in self
+            .ir
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .filter(|instruction| {
+                matches!(
+                    instruction.op,
+                    Op::ClassNew { .. }
+                        | Op::InstanceNew { .. }
+                        | Op::InstanceGet { .. }
+                        | Op::InstanceCall { .. }
+                )
+            })
+        {
+            let id = instruction
+                .result
+                .as_ref()
+                .map(ValueId::as_str)
+                .expect("the class forms with a handle define a value");
+            let prefix = match instruction.op {
+                Op::ClassNew { .. } => "class.handle.",
+                Op::InstanceNew { .. } => "instance.handle.",
+                Op::InstanceGet { .. } => "instance.read.",
+                _ => "instance.call.",
             };
             let slot = self.entry_handle_slot(prefix)?;
             self.handle_slots.push(slot);
@@ -4114,8 +4459,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     }
 
     /// The handle a box carries, or the handle that names no slot: the
-    /// payload of a box of kind `AZVK_LIST`, `AZVK_DICT` or `AZVK_STR` (3.3).
-    /// A box of another kind carries none.
+    /// payload of a box of kind `AZVK_LIST`, `AZVK_DICT`, `AZVK_STR`,
+    /// `AZVK_TUPLE`, `AZVK_CLASS` or `AZVK_INSTANCE` (3.3), or of a function
+    /// box flagged as a closure. A box of another kind carries none.
     fn carried_handle(
         &self,
         boxed: StructValue<'ctx>,
@@ -4149,10 +4495,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .builder
             .build_or(carries, is(Kind::Str)?, "")
             .map_err(build)?;
-        // A tuple box carries the handle of its container (AZ-0159).
+        // A tuple box carries the handle of its container (AZ-0159), and a
+        // class box or an instance box the handle of its object (AZ-0158).
         let carries = self
             .builder
             .build_or(carries, is(Kind::Tuple)?, "")
+            .map_err(build)?;
+        let carries = self
+            .builder
+            .build_or(carries, is(Kind::Class)?, "")
+            .map_err(build)?;
+        let carries = self
+            .builder
+            .build_or(carries, is(Kind::Instance)?, "")
             .map_err(build)?;
         // A function box flagged as a closure carries the handle of its
         // environment (AZ-0066, slice 2): bit 8 of `meta`.
@@ -4293,9 +4648,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
 
     /// A module-level binding written by the module body (AZ-0149): the box
     /// of the value goes to the LLVM global of its slot. A value whose box
-    /// carries a handle of the thread (a list, a dict, a built string or a
-    /// function box flagged as a closure, whose handle names its environment)
-    /// is registered in the global root table first, through
+    /// carries a handle of the thread (a list, a dict, a built string, a
+    /// class object or an instance (AZ-0158), or a function box flagged as a
+    /// closure, whose handle names its environment) is registered in the global root table first, through
     /// `azro_rt_global_register`: the value is rooted in the slot of the
     /// frame before the call and in the global slot after it, and the box
     /// stored carries the global handle. The frame releases its own handle at
@@ -4367,7 +4722,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 "",
             )
             .map_err(|error| self.llvm(position, error))?;
-        for of_kind in [Kind::Dict, Kind::Str] {
+        for of_kind in [Kind::Dict, Kind::Str, Kind::Class, Kind::Instance] {
             let is = self
                 .builder
                 .build_int_compare(
@@ -5054,6 +5409,363 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(Val::Box(boxed))
     }
 
+    /// `class.new @K, [%b]` (AZ-0158): R46 with the address of the static
+    /// class descriptor of `@K` and, when the form names a base, the base box
+    /// in a slot of the entry block (a null pointer otherwise); the status is
+    /// tested before the result is read; the handle of the class object goes
+    /// to the slot of the frame that every exit releases through R19 (the
+    /// rule of the handle), unless a module-level binding registers it.
+    fn class_new(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        class: &ClassName,
+        base: Option<&ValueId>,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let descriptor = self
+            .class_descriptors
+            .get(class.as_str())
+            .copied()
+            .ok_or_else(|| {
+                self.internal(
+                    position,
+                    format!(
+                        "class.new names {class}, which has no class descriptor: the verifier admitted \
+                         a class the lowering did not describe"
+                    ),
+                )
+            })?;
+        let base = match base {
+            Some(base) => {
+                self.box_slot(self.boxed_operand(base, position)?, "class.base.", position)?
+            }
+            None => self.abi.ptr.const_null(),
+        };
+        let out = self.entry_alloca(self.abi.value, "class.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.class_new,
+                &[
+                    self.ctx().into(),
+                    descriptor.into(),
+                    base.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R46 returns the error 7 for a base that is no class box, the error
+        // 15 on an exhausted heap and the error 14 on a target without a
+        // managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        self.store_handle(defined, handle, position)?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// The argument boxes of a form in an array of the entry block: the
+    /// address of the array, or a null pointer when there is no argument.
+    fn argument_array(
+        &mut self,
+        args: &[ValueId],
+        prefix: &str,
+        position: &str,
+    ) -> Result<PointerValue<'ctx>, LoweringError> {
+        let args_ty = self.abi.value.array_type(args.len() as u32);
+        let mut array = args_ty.const_zero();
+        for (index, arg) in args.iter().enumerate() {
+            let boxed = self.boxed_operand(arg, position)?;
+            array = match self
+                .builder
+                .build_insert_value(array, boxed, index as u32, "")
+                .map_err(|error| self.llvm(position, error))?
+            {
+                AggregateValueEnum::ArrayValue(array) => array,
+                _ => unreachable!("an insertvalue on an array gives an array"),
+            };
+        }
+        if args.is_empty() {
+            return Ok(self.abi.ptr.const_null());
+        }
+        let argv = self.entry_alloca(args_ty, prefix)?;
+        self.builder
+            .build_store(argv, array)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(argv)
+    }
+
+    /// The address and the byte length of the private constant of `name`,
+    /// an attribute or a method name the services R48 to R50 receive.
+    fn name_bytes(
+        &self,
+        name: &str,
+        position: &str,
+    ) -> Result<(PointerValue<'ctx>, IntValue<'ctx>), LoweringError> {
+        let pointer = self.strings.get(name).copied().ok_or_else(|| {
+            self.internal(
+                position,
+                format!("the name {name:?} has no constant: the lowering did not collect it"),
+            )
+        })?;
+        Ok((pointer, self.abi.i64.const_int(name.len() as u64, false)))
+    }
+
+    /// `instance.new %c, [%a, ...]`: R47 with the class box and the argument
+    /// boxes in slots of the entry block; the status is tested before the
+    /// result is read; the handle of the instance goes to the slot of the
+    /// frame that every exit releases through R19 (the rule of the handle).
+    fn instance_new(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        class: &ValueId,
+        args: &[ValueId],
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let class = self.box_slot(
+            self.boxed_operand(class, position)?,
+            "instance.class.",
+            position,
+        )?;
+        let argv = self.argument_array(args, "instance.args.", position)?;
+        let out = self.entry_alloca(self.abi.value, "instance.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.instance_new,
+                &[
+                    self.ctx().into(),
+                    class.into(),
+                    self.abi.i64.const_int(args.len() as u64, false).into(),
+                    argv.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R47 returns the error 11 for a box that is no class, the error 12
+        // for a wrong number of arguments, the code of an error of the
+        // constructor, the error 15 on an exhausted heap and the error 14 on
+        // a target without a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        self.store_handle(defined, handle, position)?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// `instance.get %p, "f"`: R48 with the instance box in a slot of the
+    /// entry block and the address and the length of the name; the status is
+    /// tested before the result is read; the handle a value that carries a
+    /// reference brings back goes to the slot of the read, which every exit
+    /// releases through R19 (the rule of the handle).
+    ///
+    /// An object of a kind the IR does not state (AZ-0158; the pattern of a
+    /// subscript, AZ-0099, TYPES-19): the lowering dispatches on the kind
+    /// byte of the box. A dict is read by its key through R30, as `d.f` is on
+    /// a dict the translation knows; every other kind takes R48, which raises
+    /// the error 19 with the name of the kind.
+    fn instance_get(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        instance: &ValueId,
+        attribute: &str,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        if self.stated_kind(instance).is_none() {
+            let boxed = self.boxed_operand(instance, position)?;
+            let merge = self.entry_alloca(self.abi.value, "attr.out.")?;
+            let dict_block = self.block("attr.dict");
+            let instance_block = self.block("attr.instance");
+            let join = self.block("attr.join");
+            self.builder
+                .build_conditional_branch(
+                    self.kind_is(boxed, Kind::Dict, position)?,
+                    dict_block,
+                    instance_block,
+                )
+                .map_err(|error| self.llvm(position, error))?;
+            // The dict branch: the name as the key.
+            self.builder.position_at_end(dict_block);
+            let key = self.box_value(self.string_constant(attribute), position)?;
+            let read = self.dict_read(defined, boxed, key, name, position)?;
+            self.store_box(merge, read, position)?;
+            self.jump(join, position)?;
+            // Every other kind: the service of the instances.
+            self.builder.position_at_end(instance_block);
+            let read = self.instance_read(defined, boxed, attribute, name, position)?;
+            self.store_box(merge, read, position)?;
+            self.jump(join, position)?;
+            self.builder.position_at_end(join);
+            return Ok(Val::Box(
+                self.builder
+                    .build_load(self.abi.value, merge, name)
+                    .map_err(|error| self.llvm(position, error))?
+                    .into_struct_value(),
+            ));
+        }
+        let boxed = self.boxed_operand(instance, position)?;
+        self.instance_read(defined, boxed, attribute, name, position)
+    }
+
+    /// R48 on an instance box given as a value: the read of the field or of
+    /// the method, with its handle in the slot of the result.
+    fn instance_read(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        instance: StructValue<'ctx>,
+        attribute: &str,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let instance = self.box_slot(instance, "instance.a.", position)?;
+        let (pointer, len) = self.name_bytes(attribute, position)?;
+        let out = self.entry_alloca(self.abi.value, "instance.read.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.instance_get,
+                &[
+                    self.ctx().into(),
+                    instance.into(),
+                    pointer.into(),
+                    len.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R48 returns the error 19 for a missing attribute, the error 7 for
+        // a box that is no live instance and the error 14 on a target
+        // without a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self.carried_handle(boxed, position)?;
+        self.store_handle(defined, handle, position)?;
+        Ok(Val::Box(boxed))
+    }
+
+    /// `instance.set %p, "f", %v`: R49 with the instance box and the value
+    /// box in slots of the entry block and the address and the length of the
+    /// name; the status is tested before the next instruction.
+    fn instance_set(
+        &mut self,
+        instance: &ValueId,
+        attribute: &str,
+        value: &ValueId,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let instance = self.box_slot(
+            self.boxed_operand(instance, position)?,
+            "instance.a.",
+            position,
+        )?;
+        let (pointer, len) = self.name_bytes(attribute, position)?;
+        let value = self.box_slot(
+            self.boxed_operand(value, position)?,
+            "instance.value.",
+            position,
+        )?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.instance_set,
+                &[
+                    self.ctx().into(),
+                    instance.into(),
+                    pointer.into(),
+                    len.into(),
+                    value.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R49 returns the error 19 for a name outside the shape of the
+        // class, the error 8 for a box that is no instance and the error 14
+        // on a target without a managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)
+    }
+
+    /// `instance.call %p, "m", [%a, ...]`: R50 with the instance box and the
+    /// argument boxes in slots of the entry block and the address and the
+    /// length of the method name; the status is tested before the result is
+    /// read; the handle the result box carries goes to the slot of the call
+    /// through [`Self::take_returned_handle`], as after a `dyn.call`.
+    fn instance_call(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        instance: &ValueId,
+        method: &str,
+        args: &[ValueId],
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let instance = self.box_slot(
+            self.boxed_operand(instance, position)?,
+            "instance.a.",
+            position,
+        )?;
+        let (pointer, len) = self.name_bytes(method, position)?;
+        let argv = self.argument_array(args, "instance.args.", position)?;
+        let out = self.entry_alloca(self.abi.value, "instance.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.instance_call,
+                &[
+                    self.ctx().into(),
+                    instance.into(),
+                    pointer.into(),
+                    len.into(),
+                    self.abi.i64.const_int(args.len() as u64, false).into(),
+                    argv.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R50 returns the error 19 for a name that is no method, the errors
+        // of R13 and of the method, and the error 14 on a target without a
+        // managed heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        self.take_returned_handle(defined, boxed, position)?;
+        Ok(Val::Box(boxed))
+    }
+
     /// Whether the kind byte of `boxed` is `expected` (3.3).
     fn kind_is(
         &self,
@@ -5527,6 +6239,37 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             Op::DictHas { dict, key } => {
                 let value = self.dict_has(dict, key, &name, position)?;
+                define(self, value);
+            }
+            // The class forms (AZ-0158): the calls of R46 to R50.
+            Op::ClassNew { class, base } => {
+                let value = self.class_new(result, class, base.as_ref(), &name, position)?;
+                define(self, value);
+            }
+            Op::InstanceNew { class, args } => {
+                let value = self.instance_new(result, class, args, &name, position)?;
+                define(self, value);
+            }
+            Op::InstanceGet {
+                instance,
+                name: attribute,
+            } => {
+                let value = self.instance_get(result, instance, attribute, &name, position)?;
+                define(self, value);
+            }
+            Op::InstanceSet {
+                instance,
+                name: attribute,
+                value,
+            } => {
+                self.instance_set(instance, attribute, value, position)?;
+            }
+            Op::InstanceCall {
+                instance,
+                name: method,
+                args,
+            } => {
+                let value = self.instance_call(result, instance, method, args, &name, position)?;
                 define(self, value);
             }
             // The comparison codes of `dyn.binop` on two boxes (AZ-0099,
@@ -6990,6 +7733,7 @@ mod owner_parameter_tests {
         // The module lowered holds the function alone; it lowers no call, so
         // the signatures of the module are never read.
         let ir_module = IrModule {
+            classes: Vec::new(),
             name: "owner_parameter".to_owned(),
             slots: Vec::new(),
             functions: vec![ir.clone()],
@@ -7026,6 +7770,7 @@ mod owner_parameter_tests {
             flag_of_id: HashMap::new(),
             shape: Shape::Static,
             descriptors: &descriptors,
+            class_descriptors: &HashMap::new(),
         }
         .lower()
         .expect("the function lowers");

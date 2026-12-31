@@ -551,13 +551,14 @@ fn a_received_dict_a_callee_returns_is_not_taken_by_the_function_that_received_i
     }
     // The comparison of the two handles is emitted in `sink`.
     let sink_text = function_text(&text, "dict_received", "sink");
-    // Eleven since AZ-0159: the handle a box carries is read through a
-    // function box flagged as a closure and through a tuple box too (four
-    // more kind tests).
+    // Fifteen since AZ-0158: the handle a box carries is read through a
+    // function box flagged as a closure, through a tuple box (AZ-0159) and
+    // through a class box or an instance box too (AZ-0158): six kinds per
+    // box and the comparison of the two handles.
     assert_eq!(
         count_text(&sink_text, "icmp eq i64"),
-        11,
-        "three kinds per box and the comparison of the two handles:\n{sink_text}"
+        15,
+        "six kinds per box and the comparison of the two handles:\n{sink_text}"
     );
     // The fourth `select` masks a global handle (AZ-0149): a returned box
     // carries one when a module-level binding holds its value, and the

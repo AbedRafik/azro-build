@@ -18,8 +18,10 @@ use azro_ir::{ErrorCode, Kind};
 pub const PROGRAM_ENTRY: &str = "azro_program_main";
 /// The version marker of Section 7, referenced by the link step.
 pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
-/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7).
-pub const ABI_VERSION_1: i32 = 65536;
+/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.1
+/// since the services R46 to R50 and the code 19 of the class (AZ-0158), an
+/// addition the marker takes a minor version for.
+pub const ABI_VERSION_1: i32 = 65537;
 
 /// R3, `print` of one value; also the print of a managed string, whose box
 /// of kind `AZVK_STR` the service reads through its handle (rule M7).
@@ -205,6 +207,58 @@ pub const R36_STR_CONTAINS: &str = "azro_str_contains";
 /// The LLVM declaration of R36, as the lowering emits it (6.2).
 pub const R36_DECLARE: &str = "declare i32 @azro_str_contains(ptr, ptr, ptr, ptr)";
 
+/// R46, the creation of a class object (AZ-0158; the decision (456)):
+/// `azro_status_t azro_class_new(azro_thread_t* ctx, const azro_class_desc_t*
+/// desc, const azro_value_t* base, azro_value_t* out)`. Creates the class
+/// object over the static class descriptor `desc` on the managed heap, with
+/// the class box `*base` in its base slot (`base` is null for a class without
+/// a base), and writes the box `AZVK_CLASS` to `out` on `AZ_OK`. It may
+/// collect; it raises the error 15 on an exhausted heap and the error 14 on
+/// a target without a managed heap.
+pub const R46_CLASS_NEW: &str = "azro_class_new";
+/// The LLVM declaration of R46, as the lowering emits it (6.2).
+pub const R46_DECLARE: &str = "declare i32 @azro_class_new(ptr, ptr, ptr, ptr)";
+/// R47, the creation of an instance (AZ-0158):
+/// `azro_status_t azro_instance_new(azro_thread_t* ctx, const azro_value_t*
+/// class, uint64_t argc, const azro_value_t* argv, azro_value_t* out)`.
+/// Creates an instance of the class the box `*class` names and runs its
+/// constructor `__init__` through the body of R13 with the instance first;
+/// writes the box `AZVK_INSTANCE` to `out` on `AZ_OK`. It raises the error
+/// 11 for a box that is no class, the error 12 for a wrong number of
+/// arguments, the error 15 on an exhausted heap, the code of an error of the
+/// constructor and the error 14 on a target without a managed heap.
+pub const R47_INSTANCE_NEW: &str = "azro_instance_new";
+/// The LLVM declaration of R47, as the lowering emits it (6.2).
+pub const R47_DECLARE: &str = "declare i32 @azro_instance_new(ptr, ptr, i64, ptr, ptr)";
+/// R48, the read of an attribute (AZ-0158):
+/// `azro_status_t azro_instance_get(azro_thread_t* ctx, const azro_value_t*
+/// instance, const uint8_t* name, uint64_t name_len, azro_value_t* out)`.
+/// Writes the field `name` of the instance, or the function value of the
+/// method `name`, to `out` on `AZ_OK`; a missing attribute is the error 19.
+/// A field that carries a handle comes back under a new handle of the
+/// calling frame, released through R19.
+pub const R48_INSTANCE_GET: &str = "azro_instance_get";
+/// The LLVM declaration of R48, as the lowering emits it (6.2).
+pub const R48_DECLARE: &str = "declare i32 @azro_instance_get(ptr, ptr, ptr, i64, ptr)";
+/// R49, the store of an attribute (AZ-0158):
+/// `azro_status_t azro_instance_set(azro_thread_t* ctx, const azro_value_t*
+/// instance, const uint8_t* name, uint64_t name_len, const azro_value_t*
+/// value)`. Stores `*value` into the field `name` through the barrier of the
+/// collector; a name outside the shape of the class is the error 19.
+pub const R49_INSTANCE_SET: &str = "azro_instance_set";
+/// The LLVM declaration of R49, as the lowering emits it (6.2).
+pub const R49_DECLARE: &str = "declare i32 @azro_instance_set(ptr, ptr, ptr, i64, ptr)";
+/// R50, the call of a method (AZ-0158):
+/// `azro_status_t azro_instance_call(azro_thread_t* ctx, const azro_value_t*
+/// instance, const uint8_t* name, uint64_t name_len, uint64_t argc, const
+/// azro_value_t* argv, azro_value_t* out)`. Calls the method `name` through
+/// the body of R13 with the instance first and the `argc` arguments; a name
+/// that is no method is the error 19, and the errors of the call are those
+/// of R13 and of the method.
+pub const R50_INSTANCE_CALL: &str = "azro_instance_call";
+/// The LLVM declaration of R50, as the lowering emits it (6.2).
+pub const R50_DECLARE: &str = "declare i32 @azro_instance_call(ptr, ptr, ptr, i64, i64, ptr, ptr)";
+
 /// R37, the refusal of a subscript on a value of a kind the language does not
 /// index (AZ-0099, TYPES-19): `azro_err_not_indexable`.
 pub const R37_NOT_INDEXABLE: &str = "azro_err_not_indexable";
@@ -352,6 +406,8 @@ pub const fn error_code(code: ErrorCode) -> i32 {
         // AZ-0145 (D-W7 a): the out-of-memory code of the managed heap is
         // the one of an exhausted host memory of the explicit domain (R20).
         ErrorCode::OutOfMemory => 15,
+        // AZ-0158 (the decision (450)): a missing attribute.
+        ErrorCode::Attribute => 19,
     }
 }
 

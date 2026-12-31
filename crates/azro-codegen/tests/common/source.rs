@@ -40,6 +40,8 @@ pub const ACCEPTED: &[&str] = &[
     "logic_values",
     "mem_explicit_probe",
     "syntax_bitwise_operators",
+    // The class (AZ-0158).
+    "syntax_class",
     "syntax_conditional_expression",
     "syntax_import",
     "syntax_power",
@@ -137,7 +139,6 @@ pub const REFUSED: &[(&str, &str)] = &[
         "which is neither a parameter nor a local",
     ),
     ("syntax_async_await", "`async`"),
-    ("syntax_class", "a class"),
     ("syntax_pipeline", "whose right side is not a call"),
     ("syntax_lambda", "has a default value"),
     ("syntax_match_literal", "`match`"),

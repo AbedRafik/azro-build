@@ -130,6 +130,7 @@ fn function(name: &str, params: Vec<Param>, result: Type, blocks: Vec<Block>) ->
 
 fn module(function: Function) -> Module {
     Module {
+        classes: Vec::new(),
         name: "loopnest".to_owned(),
         slots: Vec::new(),
         functions: vec![function],

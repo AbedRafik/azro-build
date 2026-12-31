@@ -494,6 +494,7 @@ fn module_of(functions: Vec<Function>) -> Module {
 
 fn with_slots(slots: Vec<SlotDecl>, functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: "review".to_owned(),
         slots,
         functions,

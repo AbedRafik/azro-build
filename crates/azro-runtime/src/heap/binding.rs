@@ -23,7 +23,9 @@
 //! - **Scanning.** An object's reference slots are those of its kind and only
 //!   those: for a container its one slot, for a storage object every `ref`
 //!   word up to its capacity and nothing else (`meta`, `pay`, `hash` and
-//!   `used` are never slots). The roots of a thread are the live slots of its
+//!   `used` are never slots); for a class object its base slot alone, and for
+//!   an instance its class word and the `ref` words of its fields (AZ-0158).
+//!   The roots of a thread are the live slots of its
 //!   root structure, which the collector rewrites in place (rule M1); the
 //!   global slots of the module-level bindings are roots too, scanned once
 //!   per pause ([`super::globals`]).
@@ -348,6 +350,13 @@ impl Scanning<AzroVM> for AzroVM {
                     object::environment_reference_offsets(capacity),
                     slot_visitor,
                 );
+            }
+            // An instance (AZ-0158): the word naming its class object, then
+            // the `ref` words of its fields alone.
+            kind::INSTANCE => {
+                for words in object::instance_reference_offsets(capacity) {
+                    visit_reference_words(start, words, slot_visitor);
+                }
             }
             _ => {
                 for offset in object::reference_slot_offsets(kind) {

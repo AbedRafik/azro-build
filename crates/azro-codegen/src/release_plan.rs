@@ -1057,6 +1057,13 @@ fn raises(op: &azro_ir::Op) -> bool {
             // status and the lowering takes the error edge on a failure.
             | Op::FnClosure { .. }
             | Op::ClosureGet { .. }
+            // The class forms (AZ-0158): R46 to R50 return a status and the
+            // lowering takes the error edge on a failure.
+            | Op::ClassNew { .. }
+            | Op::InstanceNew { .. }
+            | Op::InstanceGet { .. }
+            | Op::InstanceSet { .. }
+            | Op::InstanceCall { .. }
     )
 }
 
@@ -1325,6 +1332,18 @@ fn reads(op: &Op) -> Vec<&ValueId> {
         Op::ListNew { elements } | Op::TupleNew { elements } => elements.iter().collect(),
         Op::DictNew { keys, values } => keys.iter().chain(values).collect(),
         Op::FnClosure { captured, .. } => captured.iter().collect(),
+        // The class forms (AZ-0158): the base of a class, the class and the
+        // arguments of a creation, an instance, the value of a store, and the
+        // instance and the arguments of a method call.
+        Op::ClassNew { base, .. } => base.iter().collect(),
+        Op::InstanceNew { class, args } => std::iter::once(class).chain(args.iter()).collect(),
+        Op::InstanceGet { instance, .. } => vec![instance],
+        Op::InstanceSet {
+            instance, value, ..
+        } => vec![instance, value],
+        Op::InstanceCall { instance, args, .. } => {
+            std::iter::once(instance).chain(args.iter()).collect()
+        }
     }
 }
 
