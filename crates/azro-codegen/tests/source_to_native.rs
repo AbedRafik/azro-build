@@ -1221,3 +1221,57 @@ fn a_list_holding_a_closure_prints_and_two_closures_compare_not_equal() {
     );
     assert_eq!(&lines[1..], &["false", "true", "false"]);
 }
+
+/// A parameter of a lambda annotated `bool` is a `bool` of the body: the
+/// payload of its box is compared with zero, as a direct function reads its
+/// one-byte parameter, where it was read as one byte and a branch on it was
+/// refused by the verifier of LLVM (the decision on F1 of the review of
+/// TYPES-23).
+#[test]
+fn a_lambda_parameter_annotated_bool_is_a_bool_of_the_body() {
+    for (source, tag, expected) in [
+        (
+            "? [true, false].map((b: bool) => b and true)\n",
+            "lambda_bool_and",
+            "[true, false]\n",
+        ),
+        (
+            "? [true, false].map((b: bool) => 1 if b else 2)\n",
+            "lambda_bool_conditional",
+            "[1, 2]\n",
+        ),
+        (
+            "? [true, false].map((b: bool) => b)\n",
+            "lambda_bool_identity",
+            "[true, false]\n",
+        ),
+        (
+            "? [true, false].map((b: bool) => not b)\n",
+            "lambda_bool_not",
+            "[false, true]\n",
+        ),
+    ] {
+        let output = native_source(source, tag);
+        assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
+
+/// `in` on a list and on a dict held by a module-level binding, inside a
+/// function: the function reads the box with its global handle and the
+/// services R33 and R37 answer for it.
+#[test]
+fn in_on_a_module_level_collection_inside_a_function_runs_natively() {
+    let output = native_source(
+        "xs = [1, 2]\nd = {\"a\": 1}\nfn has(v)\n    return v in xs\nfn key(k: str)\n    return k in d\n? has(2)\n? has(5)\n? key(\"a\")\n? key(\"b\")\n",
+        "binding_in",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "true\nfalse\ntrue\nfalse\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}

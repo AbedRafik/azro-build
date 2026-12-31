@@ -930,7 +930,7 @@ pub fn translate_entry_with(
 }
 
 /// [`translate_entry_with`] with the functions of the file whose return
-/// annotation is `dict` (AZ-0099, slice 4d; the decision (291)
+/// annotation is `dict` (AZ-0099, slice 4d; the decision (291)):
 /// the result of a call of one of them is a value the translation
 /// knows to be a dict, as a parameter annotated `dict` is, without a new
 /// shape in the type model.
@@ -2913,6 +2913,15 @@ impl<'a> Builder<'a> {
                 args,
                 kwargs,
             } => match &callee.node {
+                // The built-in `range(..)`, unless a function of the file or a
+                // module-level binding carries the name (BIND-7; the decision
+                // on F3 of the review of LANG-28): a call of a binding is
+                // decided by [`Builder::call`], which refuses by name a value
+                // that is no function.
+                ExprKind::Name(name) if self.module_binding(name).is_some() => {
+                    self.expr(iter, script)?;
+                    false
+                }
                 ExprKind::Name(name) => {
                     is_range(name, args.len(), kwargs.is_empty()) && !self.is_function_of_file(name)
                 }
@@ -2920,10 +2929,15 @@ impl<'a> Builder<'a> {
             },
             // A name bound to a box of another kind than a string: a list
             // the callee returned, which the service refuses at run time if
-            // it is no list.
-            ExprKind::Name(name) => self.env.get(name).is_some_and(|value| {
-                self.lists.contains(value) || (self.is_box(value) && !self.is_string(value))
-            }),
+            // it is no list; a module-level binding the module body knows to
+            // be a list is that list inside the function too.
+            ExprKind::Name(name) => {
+                self.env.get(name).is_some_and(|value| {
+                    self.lists.contains(value) || (self.is_box(value) && !self.is_string(value))
+                }) || self
+                    .module_binding(name)
+                    .is_some_and(|binding| binding.collection == Some(Collection::List))
+            }
             _ => false,
         };
         if !known {
@@ -4800,6 +4814,22 @@ impl<'a> Builder<'a> {
                     span,
                 ));
             }
+            // A function value is no operand of an operator: refused by name
+            // before any unboxing (the decision on F2 of the review of
+            // TYPES-23), not by the verifier of the Typed IR once the operand
+            // is unboxed to `int`. Two function values compare above.
+            for operand in [&lhs, &rhs] {
+                if self.type_of(operand) == Type::Function {
+                    return Err(Outside::new(
+                        &format!(
+                            "the operator `{}` on {}",
+                            crate::op_name(op),
+                            describe_type(&Type::Function)
+                        ),
+                        span,
+                    ));
+                }
+            }
             if arithmetic && self.is_box(&lhs) && self.is_box(&rhs) {
                 lhs = self.compute_typed(
                     "t",
@@ -5768,6 +5798,29 @@ impl<'a> Builder<'a> {
                 expr.span,
             ));
         }
+        // A module-level binding named `range`, `len` or `float` wins over
+        // the built-in inside a function (BIND-7: a built-in is an ordinary
+        // binding; the decision on F3 of the review of LANG-28), as it does
+        // at the top level, where the body reads its own binding: a function
+        // value is called through its value, and any other value is refused
+        // by name, as a local that holds no function is.
+        if matches!(name.as_str(), RANGE | LEN | FLOAT_CONVERSION)
+            && let Some(binding) = self.module_binding(name)
+        {
+            if binding.ty == Type::Function {
+                let callee = self.module_load(name, &binding, expr.span);
+                return self.call_of_value(&callee, &format!("`{name}`"), args, expr.span, script);
+            }
+            let held = match binding.collection {
+                Some(Collection::List) => "a list".to_owned(),
+                Some(Collection::Dict) => "a dict".to_owned(),
+                None => describe_type(&binding.ty),
+            };
+            return Err(Outside::new(
+                &format!("a call of `{name}`, which is a module-level binding holding {held}"),
+                expr.span,
+            ));
+        }
         // `sqrt(x)`, `root(x)`: a name an import bound to a function of a
         // module (AZ-0121), when no function of the file carries the name.
         if !self.is_function_of_file(name)
@@ -6032,7 +6085,7 @@ impl<'a> Builder<'a> {
     /// RUNTIME_ABI 4.4: `env` is zero). A parameter with a default value is
     /// refused by name too.
     ///
-    /// The type of a parameter (AZ-0066, TYPES-23; the decision (395)
+    /// The type of a parameter (AZ-0066, TYPES-23; the decision (395)):
     /// a parameter without annotation is `dynamic`, a box of any
     /// kind — the lifted function receives the box its call gives it, and the
     /// body translates each use of the parameter as it translates a value of

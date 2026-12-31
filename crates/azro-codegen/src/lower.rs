@@ -3463,9 +3463,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .map_err(build)?
                     .into_float_value(),
             ),
+            // The payload of a `bool` box is 0 or 1: the `bool` of the body is
+            // the comparison of the payload with zero, as a direct function
+            // reads its one-byte parameter.
             Kind::Bool => Val::Bool(
                 self.builder
-                    .build_int_truncate(payload, self.abi.i8, "")
+                    .build_int_compare(IntPredicate::NE, payload, self.abi.i64.const_zero(), "")
                     .map_err(build)?,
             ),
             _ => Val::Int(payload),
@@ -4466,9 +4469,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .map_err(|error| self.llvm(position, error))?
                     .into_float_value(),
             ),
+            // The payload of a `bool` box is 0 or 1: the `bool` of the body is
+            // the comparison of the payload with zero, as a direct function
+            // reads its one-byte parameter.
             Kind::Bool => Val::Bool(
                 self.builder
-                    .build_int_truncate(payload, self.abi.i8, "")
+                    .build_int_compare(IntPredicate::NE, payload, self.abi.i64.const_zero(), "")
                     .map_err(|error| self.llvm(position, error))?,
             ),
             _ => Val::Int(payload),

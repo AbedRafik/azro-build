@@ -269,7 +269,7 @@ pub fn refused_by_the_parser(source: &str, tag: &str, construct: &str, line: u32
 /// construct and its position.
 /// A `for` loop over anything but a list the translation knows is refused
 /// by name: a string here (a loop over a list or over a range is translated,
-/// AZ-0099 slice 4c and AZ-0066) (a loop over a list is translated, AZ-0099 slice 4c).
+/// AZ-0099 slice 4c and AZ-0066).
 pub fn for_loop_is_refused() {
     refused_by_the_translation(
         "i = 0\nfor x in \"ab\"\n    ? x\n",
