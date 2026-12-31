@@ -226,7 +226,8 @@ fn list_append_calls_r27_once() {
 }
 
 /// The lowered text of `tuples` (AZ-0159): R45 once per tuple literal of the
-/// case (six), R24 once for `len`, R25 for each read by an index, and the
+/// case (seven: the module body holds one and the two lines of a nested tuple
+/// hold two each), R24 once for `len`, R25 for each read by an index, and the
 /// declaration of R45 in the module.
 #[test]
 fn the_lowered_text_of_tuples_names_r45_and_the_list_services() {
@@ -235,7 +236,7 @@ fn the_lowered_text_of_tuples_names_r45_and_the_list_services() {
     assert!(text.contains(abi::R45_DECLARE), "{text}");
     assert_eq!(
         count_text(&text, &format!("call i32 @{}", abi::R45_TUPLE_NEW)),
-        6,
+        7,
         "{text}"
     );
     assert_eq!(
@@ -418,12 +419,13 @@ fn a_received_list_a_callee_returns_is_not_taken_by_the_function_that_received_i
         4,
         "two kinds and two payloads:\n{sink}"
     );
-    // Nine since AZ-0066, slice 2: a function box flagged as a closure
-    // carries a handle too (two more kind tests).
+    // Eleven since AZ-0159: a tuple box carries a handle too, as a function
+    // box flagged as a closure does (AZ-0066, slice 2): four kinds per box
+    // and the comparison of the two handles.
     assert_eq!(
         count_text(&sink, "icmp eq i64"),
-        9,
-        "three kinds per box and the comparison of the two handles:\n{sink}"
+        11,
+        "four kinds per box and the comparison of the two handles:\n{sink}"
     );
     // The fourth `select` masks a global handle (AZ-0149): a returned box
     // carries one when a module-level binding holds its value, and the

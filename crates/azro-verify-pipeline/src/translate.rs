@@ -1411,7 +1411,7 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
         // refused here, before the body translates, so that the refusal names
         // the loop where it stands.
         StmtKind::For { iter, .. } => match &iter.node {
-            ExprKind::List(_) | ExprKind::Range { .. } => None,
+            ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Range { .. } => None,
             // A loop over `range(..)` (AZ-0066): the translation of the body
             // decides, as for the literal.
             ExprKind::Call { callee, args, kwargs } => match &callee.node {

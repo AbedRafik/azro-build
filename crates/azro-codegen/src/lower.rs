@@ -4996,7 +4996,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let list_or_static = self
             .builder
             .build_or(
-                self.kind_is(boxed, Kind::List, position)?,
+                // A tuple box is indexed as a list box is (AZ-0159).
+                self.builder
+                    .build_or(
+                        self.kind_is(boxed, Kind::List, position)?,
+                        self.kind_is(boxed, Kind::Tuple, position)?,
+                        "",
+                    )
+                    .map_err(build)?,
                 self.kind_is(boxed, Kind::StrStatic, position)?,
                 "",
             )
