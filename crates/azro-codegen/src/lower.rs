@@ -430,6 +430,8 @@ struct Abi<'ctx> {
     type_check: FunctionValue<'ctx>,
     /// R23 to R27, the services of the list (AZ-0099, slice 4b).
     list_new: FunctionValue<'ctx>,
+    /// R45, the creation of a tuple (AZ-0159).
+    tuple_new: FunctionValue<'ctx>,
     list_len: FunctionValue<'ctx>,
     list_get: FunctionValue<'ctx>,
     list_set: FunctionValue<'ctx>,
@@ -626,6 +628,16 @@ impl<'ctx> Abi<'ctx> {
         // R23: `azro_status_t azro_list_new(azro_thread_t* ctx, uint64_t count, const azro_value_t* elements, azro_value_t* out)`.
         let list_new = module.add_function(
             abi::R23_LIST_NEW,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), i64.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R45: `azro_status_t azro_tuple_new(azro_thread_t* ctx, uint64_t count, const azro_value_t* elements, azro_value_t* out)`.
+        let tuple_new = module.add_function(
+            abi::R45_TUPLE_NEW,
             Self::fn_type(
                 &void,
                 &[ptr.into(), i64.into(), ptr.into(), ptr.into()],
@@ -848,6 +860,7 @@ impl<'ctx> Abi<'ctx> {
             release,
             type_check,
             list_new,
+            tuple_new,
             list_len,
             list_get,
             list_set,
@@ -935,8 +948,9 @@ fn raises(op: &Op) -> bool {
             // R20 returns a status: a failed allocation takes the error edge.
             | Op::MemBlockAlloc { .. }
             // The list services return a status (R23 to R27) and the dict
-            // services too (R28 to R32).
+            // services too (R28 to R32); R45 returns one for a tuple (AZ-0159).
             | Op::ListNew { .. }
+            | Op::TupleNew { .. }
             | Op::ListLen { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
@@ -2348,6 +2362,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 matches!(
                     instruction.op,
                     Op::ListNew { .. }
+                        | Op::TupleNew { .. }
                         | Op::ListGet { .. }
                         | Op::ListMap { .. }
                         | Op::ListFilter { .. }
@@ -3541,10 +3556,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// R23 with the count and the address of the array; the status is tested
     /// before the result is read; the handle of the box `AZVK_LIST` goes to
     /// the slot of the frame that every exit releases through R19 (rule M5).
+    /// `tuple.new` takes the same path through R45 (AZ-0159), `service`.
     fn list_new(
         &mut self,
         defined: Option<&'f ValueId>,
         elements: &[ValueId],
+        service: FunctionValue<'ctx>,
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
@@ -3569,7 +3586,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let call = self
             .builder
             .build_call(
-                self.abi.list_new,
+                service,
                 &[
                     self.ctx().into(),
                     self.abi.i64.const_int(elements.len() as u64, false).into(),
@@ -3992,6 +4009,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let carries = self
             .builder
             .build_or(carries, is(Kind::Str)?, "")
+            .map_err(build)?;
+        // A tuple box carries the handle of its container (AZ-0159).
+        let carries = self
+            .builder
+            .build_or(carries, is(Kind::Tuple)?, "")
             .map_err(build)?;
         // A function box flagged as a closure carries the handle of its
         // environment (AZ-0066, slice 2): bit 8 of `meta`.
@@ -5035,6 +5057,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         match self.stated_kind(object) {
             Some(Kind::Dict) => return self.dict_get(defined, object, key, name, position),
             Some(Kind::List) => return self.list_get(defined, object, key, name, position),
+            // A tuple box is read through R25 as a list box is (AZ-0159).
+            Some(Kind::Tuple) => return self.list_get(defined, object, key, name, position),
             Some(_) | None => {}
         }
         let boxed = self.boxed_operand(object, position)?;
@@ -5296,7 +5320,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 define(self, value);
             }
             Op::ListNew { elements } => {
-                let value = self.list_new(result, elements, &name, position)?;
+                let value = self.list_new(result, elements, self.abi.list_new, &name, position)?;
+                define(self, value);
+            }
+            // The creation of a tuple (AZ-0159): R45 on the path of `list.new`.
+            Op::TupleNew { elements } => {
+                let value = self.list_new(result, elements, self.abi.tuple_new, &name, position)?;
                 define(self, value);
             }
             Op::ListLen { list } => {

@@ -385,8 +385,10 @@ fn raises(op: &Op) -> bool {
         // lowering takes the error edge, and the verifier counts `dyn.binop`
         // as raising (V6); a function that holds one has its `err` block.
         Op::DynBinop { .. } | Op::DynUnop { .. } => true,
-        // The list services return a status (R23 to R27; AZ-0099, slice 4b).
+        // The list services return a status (R23 to R27; AZ-0099, slice 4b),
+        // and R45 returns one for a tuple (AZ-0159).
         Op::ListNew { .. }
+        | Op::TupleNew { .. }
         | Op::ListLen { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }

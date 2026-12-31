@@ -116,6 +116,14 @@ pub const R26_DECLARE: &str = "declare i32 @azro_list_set(ptr, ptr, i64, ptr)";
 pub const R27_LIST_APPEND: &str = "azro_list_append";
 /// The LLVM declaration of R27, as the lowering emits it (6.2).
 pub const R27_DECLARE: &str = "declare i32 @azro_list_append(ptr, ptr, ptr)";
+/// R45, the creation of a tuple (AZ-0159):
+/// `azro_status_t azro_tuple_new(azro_thread_t* ctx, uint64_t count, const
+/// azro_value_t* elements, azro_value_t* out)`. The contract of R23 for a
+/// tuple: the box `AZVK_TUPLE` is written to `out` on `AZ_OK`; the errors 13,
+/// 15, 7 and 14 as R23 raises them.
+pub const R45_TUPLE_NEW: &str = "azro_tuple_new";
+/// The LLVM declaration of R45, as the lowering emits it (6.2).
+pub const R45_DECLARE: &str = "declare i32 @azro_tuple_new(ptr, i64, ptr, ptr)";
 /// R28, the creation of a dict (AZ-0099, slice 4d):
 /// `azro_status_t azro_dict_new(azro_thread_t* ctx, uint64_t count, const
 /// azro_value_t* keys, const azro_value_t* values, azro_value_t* out)`.
@@ -499,6 +507,12 @@ mod tests {
         );
         assert_eq!(R27_LIST_APPEND, "azro_list_append");
         assert_eq!(R27_DECLARE, "declare i32 @azro_list_append(ptr, ptr, ptr)");
+        // The tuple (AZ-0159): R45, numbered after the entries of AZ-0157.
+        assert_eq!(R45_TUPLE_NEW, "azro_tuple_new");
+        assert_eq!(
+            R45_DECLARE,
+            "declare i32 @azro_tuple_new(ptr, i64, ptr, ptr)"
+        );
         // The dict (AZ-0099, slice 4d): R28 to R32.
         assert_eq!(R28_DICT_NEW, "azro_dict_new");
         assert_eq!(

@@ -37,6 +37,7 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
         instruction.op,
         Op::DynBinop { .. }
             | Op::ListNew { .. }
+            | Op::TupleNew { .. }
             | Op::ListLen { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
