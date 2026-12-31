@@ -1429,9 +1429,9 @@ fn a_call_whose_result_is_overwritten_in_a_loop_releases_the_handle_before_its_t
     // The zero of the prologue and the take-over, per slot: four stores, two
     // after a release, one per call of the body; the two exits release the
     // two slots: six calls of R19 in all.
-    assert_eq!(stores_into(&run, "call.handle."), 4, "{run}");
-    assert_eq!(stores_after_a_release(&run, "call.handle."), 2, "{run}");
-    assert_eq!(releases(&run), 6, "{run}");
+    assert_eq!(stores_into(run, "call.handle."), 4, "{run}");
+    assert_eq!(stores_after_a_release(run, "call.handle."), 2, "{run}");
+    assert_eq!(releases(run), 6, "{run}");
     for env in RUNS {
         let output = run_program_with_env(
             &link_hooked(&compiled, &options),
@@ -1480,8 +1480,8 @@ fn a_for_body_holding_a_list_literal_and_a_dict_read_releases_before_each_store(
     // `list.handle.` slot after a release; the read of the dict into a
     // `dict.handle.` slot after one. The list of the `for` and the dict are
     // built before the loop: their stores release nothing.
-    assert_eq!(stores_after_a_release(&run, "list.handle."), 2, "{run}");
-    assert_eq!(stores_after_a_release(&run, "dict.handle."), 1, "{run}");
+    assert_eq!(stores_after_a_release(run, "list.handle."), 2, "{run}");
+    assert_eq!(stores_after_a_release(run, "dict.handle."), 1, "{run}");
     for env in RUNS {
         let output = run_program_with_env(
             &link_hooked(&compiled, &options),
