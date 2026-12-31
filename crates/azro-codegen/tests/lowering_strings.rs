@@ -2086,11 +2086,11 @@ fn a_store_of_a_module_level_binding_branches_on_the_handle_of_its_slot() {
             if label.starts_with("global.carry") {
                 let (on, store, register) = branch(terminator);
                 assert!(
-                    store.starts_with("%global.store"),
+                    store.starts_with("global.store"),
                     "{tag}: {terminator}\n{body}"
                 );
                 assert!(
-                    register.starts_with("%global.register"),
+                    register.starts_with("global.register"),
                     "{tag}: {terminator}\n{body}"
                 );
                 carry = Some(on.to_owned());
@@ -2100,11 +2100,11 @@ fn a_store_of_a_module_level_binding_branches_on_the_handle_of_its_slot() {
             }
             let (on, empty, kept) = branch(terminator);
             assert!(
-                empty.starts_with("%global.empty"),
+                empty.starts_with("global.empty"),
                 "{tag}: {terminator}\n{body}"
             );
             assert!(
-                kept.starts_with("%global.as.is"),
+                kept.starts_with("global.as.is"),
                 "{tag}: {terminator}\n{body}"
             );
             assert!(
