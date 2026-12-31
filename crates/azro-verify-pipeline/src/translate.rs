@@ -316,6 +316,10 @@
 //! program with `error: type error: <v>` and the status 1. The `catch` and
 //! `finally` bodies stay inline in the enclosing function, so their own
 //! errors propagate; the name of the clause lives in the clause alone.
+//! A `try` written in a `finally` is translated on both paths of the `try`
+//! of the `finally` and lifted once: the two paths call the function the
+//! first path lifted (AZ-0175), as long as they give its body the same
+//! names of the same types.
 //!
 //! Refused by name: a `try` or a `raise` inside a `mem explicit` function
 //! (E-MEM-MANAGED: the take builds a managed string); an assignment inside
@@ -324,7 +328,9 @@
 //! `try` (from its body, or from its `catch` clause, whose `finally` the
 //! signal would skip); a `raise`, `return`, `break` or `continue` written in
 //! the body of a `finally`, which runs on the two paths of the `try` (the
-//! merge of the two paths when both die is outside this slice).
+//! merge of the two paths when both die is outside this slice); a `try` in a
+//! `finally` whose body the two paths do not give the same names of the
+//! same types (the module `lifted`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -347,6 +353,7 @@ mod defaults;
 mod destructure_count;
 mod interpolation;
 mod leaving;
+mod lifted;
 mod pipeline;
 mod raise_text;
 mod slice_step;
@@ -3012,6 +3019,11 @@ struct Builder<'a> {
     list_returned: bool,
     /// The functions lifted from the lambdas of the body (AZ-0066, slice 1).
     lambdas: Vec<Function>,
+    /// The bodies of `try` statements lifted in this function, with the names
+    /// and the types each captured: a `try` in a `finally` is lifted once and
+    /// called on both paths of the `try` of the `finally` (AZ-0175;
+    /// [`Builder::lift_once`]).
+    lifted: Vec<(String, Vec<(String, Type)>)>,
     /// The module-level bindings a function may read, with the type and the
     /// collection of their value (AZ-0149); `None` for the verification, where
     /// nothing is read.
@@ -3154,6 +3166,7 @@ impl<'a> Builder<'a> {
             scalar_return: None,
             list_returned: false,
             lambdas: Vec::new(),
+            lifted: Vec::new(),
             module_bindings,
             module_body: def.name == crate::MODULE_BODY,
             module_slots: BTreeSet::new(),
@@ -5127,7 +5140,10 @@ impl<'a> Builder<'a> {
     /// built as a lambda is ([`Self::lambda`]): every parameter or local of
     /// the enclosing function that the body reads is captured by value
     /// through the environment a `fn.closure` builds here, and the body
-    /// assigns none of them. The statement is a guarded call: an error of
+    /// assigns none of them. A `try` written in a `finally` is translated on
+    /// both paths of the `try` of the `finally` and lifted once: the path
+    /// after the first calls the function the first lifted
+    /// ([`Self::lift_once`]). The statement is a guarded call: an error of
     /// the body reaches the block `c` with the error left pending. The normal
     /// path runs `finally` and jumps to the merge. The block `c` reads the
     /// code (`err.code`), takes the error (`err.take`) and binds the name of
@@ -5143,7 +5159,9 @@ impl<'a> Builder<'a> {
     /// function; a `return`, `break` or `continue` that crosses the `try`,
     /// from its body or from its `catch` clause, and a `raise`, `return`,
     /// `break` or `continue` written in the body of its `finally`, which
-    /// runs on the two paths of the `try` ([`leaving::signal_leaving`]).
+    /// runs on the two paths of the `try` ([`leaving::signal_leaving`]); a
+    /// `try` in a `finally` whose body the two paths do not give the same
+    /// names of the same types ([`Self::lift_once`]).
     fn try_statement(
         &mut self,
         body: &[Stmt],
@@ -5227,51 +5245,60 @@ impl<'a> Builder<'a> {
             .collect();
         let at = self.lines.loc(span.start);
         let name = format!("<try {}:{}>", at.line, at.column);
-        let def = FnDef {
-            name: name.clone(),
-            params: Vec::new(),
-            return_ty: None,
-            body: body.to_vec(),
-            mem_explicit: None,
-            is_async: false,
-            contracts: Vec::new(),
-        };
-        // The environment precedes the parameters of a lifted lambda; the
-        // body of a `try` has no parameter of its own.
-        let environment = (!capture_names.is_empty()).then(|| {
-            let env = Param {
-                name: ValueId::new(format!("{name}.env")),
-                ty: Type::Function,
+        // The body is lifted once: a `try` in a `finally` is translated on
+        // both paths of the `try` of the `finally`, and the path after the
+        // first calls the function the first lifted when it gives the body
+        // the same names of the same types (AZ-0175; [`Builder::lift_once`]).
+        let lift = self
+            .lift_once(&name, &capture_types)
+            .map_err(|refusal| Outside::new(&refusal, span))?;
+        if lift {
+            let def = FnDef {
+                name: name.clone(),
+                params: Vec::new(),
+                return_ty: None,
+                body: body.to_vec(),
+                mem_explicit: None,
+                is_async: false,
+                contracts: Vec::new(),
             };
-            (env, capture_types.clone())
-        });
-        let callees = self.callees.clone();
-        let dict_callees = self.dict_callees.clone();
-        let translated = translate_in(
-            &def,
-            span,
-            Vec::new(),
-            &callees,
-            self.results,
-            self.provisional,
-            self.lines,
-            false,
-            &dict_callees,
-            &HashMap::new(),
-            self.imports,
-            // The lifted body reads the module-level bindings its enclosing
-            // function reads (AZ-0149), and knows the classes of its file
-            // (AZ-0158), as a lifted lambda does.
-            self.module_bindings,
-            environment,
-            self.classes,
-        )
-        .map_err(|refusal| match refusal {
-            Refusal::Outside(outside) => outside,
-            Refusal::Ownership(_) => unreachable!("a `try` is never under the modifier"),
-        })?;
-        self.lambdas.extend(translated.lambdas);
-        self.lambdas.push(translated.function);
+            // The environment precedes the parameters of a lifted lambda; the
+            // body of a `try` has no parameter of its own.
+            let environment = (!capture_names.is_empty()).then(|| {
+                let env = Param {
+                    name: ValueId::new(format!("{name}.env")),
+                    ty: Type::Function,
+                };
+                (env, capture_types.clone())
+            });
+            let callees = self.callees.clone();
+            let dict_callees = self.dict_callees.clone();
+            let translated = translate_in(
+                &def,
+                span,
+                Vec::new(),
+                &callees,
+                self.results,
+                self.provisional,
+                self.lines,
+                false,
+                &dict_callees,
+                &HashMap::new(),
+                self.imports,
+                // The lifted body reads the module-level bindings its enclosing
+                // function reads (AZ-0149), and knows the classes of its file
+                // (AZ-0158), as a lifted lambda does.
+                self.module_bindings,
+                environment,
+                self.classes,
+            )
+            .map_err(|refusal| match refusal {
+                Refusal::Outside(outside) => outside,
+                Refusal::Ownership(_) => unreachable!("a `try` is never under the modifier"),
+            })?;
+            self.lambdas.extend(translated.lambdas);
+            self.lambdas.push(translated.function);
+        }
         // The guarded call: the environment of the lifted body is its one
         // argument when the body captures; the error of the body goes to `c`.
         let args: Vec<ValueId> = if capture_names.is_empty() {
