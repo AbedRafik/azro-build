@@ -1384,34 +1384,22 @@ pub fn lower_module_with_releases<'ctx>(
         let status = Some(BasicTypeEnum::IntType(abi.i32));
         abi.dict_keys = Some(module.add_function(
             abi::R56_DICT_KEYS,
-            Abi::fn_type(
-                &abi.void,
-                &[ptr.clone(), ptr.clone(), ptr.clone()],
-                status.clone(),
-            ),
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
             None,
         ));
         abi.type_name = Some(module.add_function(
             abi::R57_TYPE_NAME,
-            Abi::fn_type(
-                &abi.void,
-                &[ptr.clone(), ptr.clone(), ptr.clone()],
-                status.clone(),
-            ),
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
             None,
         ));
         abi.str_parse_int = Some(module.add_function(
             abi::R58_STR_PARSE_INT,
-            Abi::fn_type(
-                &abi.void,
-                &[ptr.clone(), ptr.clone(), ptr.clone()],
-                status.clone(),
-            ),
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
             None,
         ));
         abi.str_parse_float = Some(module.add_function(
             abi::R59_STR_PARSE_FLOAT,
-            Abi::fn_type(&abi.void, &[ptr.clone(), ptr.clone(), ptr], status),
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
             None,
         ));
     }
@@ -2802,20 +2790,18 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// R56 to R59 on a box: the operand box is stored to a slot of the entry
     /// block so that its address can be passed (4.3), the service is called
     /// with `prefix` naming its slots, and the status is tested before the
-    /// result is read. `handle` says whether the result carries a handle of
-    /// the frame (`dict.keys` and `type.name`: stored in the slot of the
-    /// result as the concatenation stores it); a parse answers a box that
-    /// carries none.
+    /// result is read. The result carries a handle of the frame (`dict.keys`
+    /// and `type.name`: stored in the slot of the result as the concatenation
+    /// stores it); a parse answers a box that carries none.
     fn boxed_service(
         &mut self,
         defined: Option<&'f ValueId>,
         operand: &ValueId,
-        name: &str,
         prefix: &str,
         service: Option<FunctionValue<'ctx>>,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        self.service_on_box(defined, operand, name, prefix, service, position, true)
+        self.service_on_box(defined, operand, prefix, service, position, true)
     }
 
     /// R58 or R59 on a box: the conversion answers an `int` or a `float` box
@@ -2824,27 +2810,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         &mut self,
         defined: Option<&'f ValueId>,
         operand: &ValueId,
-        name: &str,
         service: Option<FunctionValue<'ctx>>,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        self.service_on_box(
-            defined,
-            operand,
-            name,
-            "str.parse",
-            service,
-            position,
-            false,
-        )
+        self.service_on_box(defined, operand, "str.parse", service, position, false)
     }
 
-    /// The body shared by the services of a box (R56 to R59).
+    /// The body shared by the services of a box (R56 to R59); `handle` says
+    /// whether the result carries a handle of the frame. The loaded result is
+    /// named after the value it defines.
     fn service_on_box(
         &mut self,
         defined: Option<&'f ValueId>,
         operand: &ValueId,
-        name: &str,
         prefix: &str,
         service: Option<FunctionValue<'ctx>>,
         position: &str,
@@ -2861,6 +2839,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?;
         let status = self.status(call, position)?;
         self.branch_on_error(status, position)?;
+        let name = defined.map_or("converted", ValueId::as_str);
         let result = self
             .builder
             .build_load(self.abi.value, out, name)
@@ -6529,35 +6508,21 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             // The conversions of the built-ins (AZ-0165): R56 to R59.
             Op::DictKeys { dict } => {
-                let value = self.boxed_service(
-                    result,
-                    dict,
-                    &name,
-                    "dict.keys",
-                    self.abi.dict_keys,
-                    position,
-                )?;
+                let value =
+                    self.boxed_service(result, dict, "dict.keys", self.abi.dict_keys, position)?;
                 define(self, value);
             }
             Op::TypeName { operand } => {
-                let value = self.boxed_service(
-                    result,
-                    operand,
-                    &name,
-                    "type.name",
-                    self.abi.type_name,
-                    position,
-                )?;
+                let value =
+                    self.boxed_service(result, operand, "type.name", self.abi.type_name, position)?;
                 define(self, value);
             }
             Op::StrParseInt { operand } => {
-                let value =
-                    self.parsed_box(result, operand, &name, self.abi.str_parse_int, position)?;
+                let value = self.parsed_box(result, operand, self.abi.str_parse_int, position)?;
                 define(self, value);
             }
             Op::StrParseFloat { operand } => {
-                let value =
-                    self.parsed_box(result, operand, &name, self.abi.str_parse_float, position)?;
+                let value = self.parsed_box(result, operand, self.abi.str_parse_float, position)?;
                 define(self, value);
             }
             // The list forms (AZ-0099, slice 4b): the calls of R23 to R27.
