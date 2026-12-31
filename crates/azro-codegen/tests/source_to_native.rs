@@ -1142,6 +1142,89 @@ fn a_list_as_an_argument_of_a_call_through_a_value_runs_natively() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+/// AZ-0149: a function mutates a list or a dict held by a module-level
+/// binding. The module body registers the container in the global root table,
+/// the function reads the box with its global handle and the service
+/// resolves it: the mutation lands in the container the binding holds.
+#[test]
+fn a_function_mutates_a_list_or_a_dict_held_by_a_module_level_binding() {
+    for (source, tag, expected) in [
+        (
+            "xs = [1, 2]\nfn set0()\n    xs[0] = 9\nset0()\n? xs\n",
+            "binding_set0",
+            "[9, 2]\n",
+        ),
+        (
+            "xs = [1, 2]\nfn push(v)\n    xs.append(v)\npush(3)\npush(4)\n? xs\n",
+            "binding_push",
+            "[1, 2, 3, 4]\n",
+        ),
+        (
+            "xs = [1, 2]\nfn setv(i, v)\n    xs[i] = v\nsetv(1, 5)\n? xs\n",
+            "binding_setv",
+            "[1, 5]\n",
+        ),
+        (
+            "d = {\"a\": 1}\nfn put(k: str)\n    d[k] = 2\nput(\"a\")\n? d\n",
+            "binding_put",
+            "{'a': 2}\n",
+        ),
+        (
+            "d = {\"a\": 1}\nfn put(k: str, v)\n    d[k] = v\nput(\"b\", 3)\n? len(d)\n? d[\"b\"]\n",
+            "binding_put_new",
+            "2\n3\n",
+        ),
+        // The attribute store on a module-level dict, as on a `dict` parameter.
+        (
+            "d = {\"a\": 1}\nfn f()\n    d.a = 2\nf()\n? d\n",
+            "binding_attribute_store",
+            "{'a': 2}\n",
+        ),
+    ] {
+        let output = native_source(source, tag);
+        assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
+
+/// AZ-0149: the mutation survives a collection that runs during it. Under
+/// the hook of the collector a pause precedes every allocation, the growth
+/// of an append and of a dict store included; and a call that allocates
+/// stands between the read of the binding and each mutation, so the
+/// container moves while the function holds its box. The container the
+/// binding holds carries every mutation.
+#[test]
+fn a_mutation_of_a_module_level_binding_survives_a_collection_during_it() {
+    let source = "xs = [1, 2]\nd = {\"a\": 1}\nfn build()\n    return \"a\" + \"b\"\nfn push(v)\n    ys = xs\n    ? build()\n    ys.append(v)\n    ys[0] = 9\nfn put(k: str, v)\n    ? build()\n    d[k] = v\npush(3)\npush(4)\nput(\"a\", 2)\nput(\"b\", 5)\n? xs\n? d[\"a\"]\n? d[\"b\"]\n";
+    let expected = "ab\nab\nab\nab\n[9, 2, 3, 4]\n2\n5\n";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let tag = if env.is_empty() {
+            "binding_mutation"
+        } else {
+            "binding_mutation_hook"
+        };
+        let output = native_source_with_env(source, tag, &env);
+        assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
+
+/// AZ-0149: the rule of the language reference, bound by the executable: a
+/// direct assignment inside a function creates a local, as the native entry
+/// defines a name; the module-level binding keeps its value.
+#[test]
+fn an_assignment_inside_a_function_binds_a_local_and_leaves_the_binding() {
+    let output = native_source(
+        "count = 0\nfn f()\n    count = 1\n    ? count\nf()\n? count\n",
+        "binding_local_assignment",
+    );
+    assert_eq!(stdout_of(&output), "1\n0\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
 #[test]
 fn a_captured_list_is_read_after_the_allocation_of_its_environment_under_the_hook() {
     // AZ-0066 slice 2, repair (V72-1): R39 resolves each captured box again
