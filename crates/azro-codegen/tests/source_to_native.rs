@@ -417,12 +417,12 @@ macro_rules! case {
 }
 
 case!(bindings_assign_compiles_from_source, "bindings_assign");
-/// AZ-0161: the interpolated string of the corpus, against its recording.
+// AZ-0161: the interpolated string of the corpus, against its recording.
 case!(
     string_interpolation_compiles_from_source,
     "string_interpolation"
 );
-/// AZ-0161: the two inherited methods return an interpolated string.
+// AZ-0161: the two inherited methods return an interpolated string.
 case!(
     syntax_inheritance_compiles_from_source,
     "syntax_inheritance"
@@ -1768,4 +1768,50 @@ fn a_mem_explicit_function_reads_a_scalar_module_level_binding_natively() {
     assert_eq!(stdout_of(&output), "5\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0161: a program per refusal of an interpolated string (the design
+/// D-S, 2.6). Each is refused by the translation before anything is
+/// compiled: by name, at the position the translation reports (the string,
+/// or the statement that holds it). The capture refusals of a lambda are
+/// reached inside `mem explicit` alone, where the string is refused first.
+#[test]
+fn every_refusal_of_an_interpolated_string_names_its_construct() {
+    source::refused_by_the_translation(
+        "fn f() mem explicit\n    ? $\"a $\"\nf()\n",
+        "interp_explicit",
+        "an interpolated string",
+        2,
+        7,
+    );
+    source::refused_by_the_translation(
+        "? $\"${1 +}\"\n",
+        "interp_parse",
+        "an interpolation expression the parser refuses: '1 +'",
+        1,
+        3,
+    );
+    source::refused_by_the_translation(
+        "? $\"${1 |> twice}\"\n",
+        "interp_part_outside",
+        "a pipeline whose right side is not a call",
+        1,
+        3,
+    );
+    source::refused_by_the_translation(
+        "if $\"a $\"\n    ? 1\n",
+        "interp_condition",
+        "a condition",
+        1,
+        4,
+    );
+    source::refused_by_the_translation("?$\"a $\"[0]\n", "interp_index", "an index", 1, 2);
+    source::refused_by_the_translation("? $\"a $\"[0:1]\n", "interp_slice", "a slice", 1, 3);
+    source::refused_by_the_translation(
+        "for c in $\"a $\"\n    ? c\n",
+        "interp_for",
+        "`for` loop",
+        1,
+        1,
+    );
 }
