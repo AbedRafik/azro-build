@@ -117,6 +117,11 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "syntax_lambda",
         "accepted from source by the native entry (AZ-0167): a lambda with a default value lifts with the helper of its default, which the call through its value evaluates before R13 receives the full positional list; the driver waits for its hand-built fixture",
     ),
+    // A function defined inside a function (AZ-0168).
+    (
+        "syntax_nested_functions",
+        "accepted from source by the native entry (AZ-0168): a function defined inside a function lifts into a function of the module as a lambda is built; the locals of the enclosing function it reads are captured by value where it is defined, in the environment a `fn.closure` builds, and the call of its name goes through the dynamic call R13; the driver waits for its hand-built fixture",
+    ),
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the
@@ -124,6 +129,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
 /// fixture.
 pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
     ("for_dict", "the loop over a dict (AZ-0165)"),
+    (
+        "for_string",
+        "the loop over a string: inside a function (AZ-0164) and at the top level of a file (AZ-0178)",
+    ),
     (
         "syntax_type_and_conversion",
         "the conversions of the built-ins (AZ-0165)",
@@ -566,7 +575,7 @@ pub const MATCH: Reason = Reason::translated(
     "a `match` statement",
 );
 pub const NESTED_FUNCTION: Reason = Reason::translated(
-    "a nested function definition, which reads the local of the enclosing function: it waits for the function-local slots; no slice lifts it",
+    "a function defined inside a block of the top level of the file: a function defined inside a function translates since AZ-0168, and reads the locals of its enclosing function by value where it is defined, but a function of the file is declared at the top level alone or inside a function; no slice lifts a definition inside a block of the top level",
     "a nested function definition",
 );
 pub const ANNOTATION: Reason = Reason::translated(
@@ -576,10 +585,6 @@ pub const ANNOTATION: Reason = Reason::translated(
 pub const DESTRUCTURING: Reason = Reason::translated(
     "a destructuring `let` the native entry still refuses (AZ-0156 translates the forms on a list literal, a tuple literal and a dict, and since AZ-0155 on a list of a run-time length, whose count is checked at run time): a list pattern whose literal count differs (a static error), a pattern inside an arm of an `if`, a pattern of the other kind than its value; no slice lifts it",
     "a destructuring `let`",
-);
-pub const FOR_COLLECTION: Reason = Reason::translated(
-    "a `for` loop over a dict or a string: refused today for the loop; the string takes its index, slice, repetition and `len` since AZ-0164 over the heap of AZ-0099, and waits for its loop; the dict waits for the loop over a collection",
-    "a `for` loop",
 );
 pub const METHOD_CALL: Reason = Reason::translated(
     "a call of a method, a call whose callee is not a name: it waits for the dynamic call on a value and, for the methods of a `str`, the managed heap (AZ-0099); no slice lifts it",
@@ -635,16 +640,17 @@ const REFUSED_L0: &[Refused] = &[
     ),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
-    refused("syntax_nested_functions", &NESTED_FUNCTION, 4, 5),
     refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
     refused("syntax_type_annotations", &ANNOTATION, 3, 1),
 ];
 
-/// The L1 cases the driver refuses, with the reason.
+/// The L1 cases the driver refuses, with the reason. The loop over a string
+/// left the list when the gate of the top level let it reach the body
+/// (AZ-0178), as the loop over a dict did (AZ-0165): both translate from
+/// source, and their reason retired from the inventory.
 const REFUSED_L1: &[Refused] = &[
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
     refused("booleans", &EQ_ON_BOOL, 10, 3),
-    refused("for_string", &FOR_COLLECTION, 2, 1),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
     refused("null_value", &NONE_VALUE, 3, 3),
@@ -859,10 +865,12 @@ fn every_reason_of_the_inventory_is_bound_by_a_test() {
     // (AZ-0121, slice 2), no case destructures with a count that differs or
     // on a value the native entry refuses since AZ-0156, and no case declares
     // a class inside a block since AZ-0158 translates the class of the top
-    // level.
+    // level, and no case defines a function inside a block of the top level
+    // since AZ-0168 translates a function defined inside a function.
     used.insert(IMPORT.text);
     used.insert(DESTRUCTURING.text);
     used.insert(CLASS.text);
+    used.insert(NESTED_FUNCTION.text);
     let bound: BTreeSet<&str> = BOUND.iter().map(|reason| reason.text).collect();
     assert_eq!(
         used, bound,
@@ -922,7 +930,11 @@ fn every_case_of_the_class_is_refused_as_recorded(reason: &Reason) {
     // destructures as the entry refuses; since AZ-0158 no case declares a
     // class inside a block of the top level.
     assert!(
-        count > 0 || *reason == IMPORT || *reason == DESTRUCTURING || *reason == CLASS,
+        count > 0
+            || *reason == IMPORT
+            || *reason == DESTRUCTURING
+            || *reason == CLASS
+            || *reason == NESTED_FUNCTION,
         "no case of the inventory carries this reason: {}",
         reason.text
     );
@@ -988,10 +1000,9 @@ reason! {
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];
     a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
-    a_nested_function_definition_is_refused => NESTED_FUNCTION, "nested_function", ["fn outer()\n    base = 10\n    fn inner()\n        return base\n    return inner()\n", 3, 5];
+    a_function_defined_inside_a_block_of_the_top_level_is_refused => NESTED_FUNCTION, "nested_function", ["let c = 1\nif c != 0:\n    fn inner():\n        return 1\n    inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];
-    a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for c in \"abc\"\n    ? c\n", 1, 1];
     a_call_of_a_method_is_refused => METHOD_CALL, "method_call", ["? \"abc\".upper()\n", 1, 3];
     a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? chr(65)\n", 1, 3, "? ord(\"a\")\n", 1, 3];
 }

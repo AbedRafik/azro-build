@@ -193,9 +193,13 @@ mod with_llvm {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file outside the subset is a refusal from the native entry, with the
+    /// construct and its position: the gate of the top level refuses a `for`
+    /// over a concatenation, a string that is not a literal (over a string
+    /// literal the loop translates since AZ-0178); nothing runs.
     #[test]
     fn run_of_a_refused_file_is_a_refusal_and_never_runs_the_interpreter() {
-        let text = "for x in \"ab\"\n    ? x\n";
+        let text = "for x in \"a\" + \"b\"\n    ? x\n";
         let module = azro_parser::parse(text).expect("parses");
         let failure = azro_cli::native::run(Path::new("for.az"), text, &module)
             .expect_err("the file is refused");

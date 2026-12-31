@@ -61,6 +61,8 @@ pub const ACCEPTED: &[&str] = &[
     "while_loop",
     // The bare right side of a pipeline (AZ-0166).
     "syntax_pipeline",
+    // A function defined inside a function (AZ-0168).
+    "syntax_nested_functions",
 ];
 
 /// The L1 cases the native entry compiles from source (slice R1d: the
@@ -143,11 +145,13 @@ pub const ACCEPTED_L1: &[&str] = &[
     "try_catch_uncaught_error",
     // The interpolated string (AZ-0161).
     "string_interpolation",
-    // The services of a string (AZ-0164).
+    // The services of a string (AZ-0164), and its loop: in a function since
+    // AZ-0164, at the top level of a file since AZ-0178.
     "string_concat_repeat",
     "string_index",
     "slice_string",
     "syntax_multiline_string",
+    "for_string",
     // A step of zero: the first case that prints before a recorded error
     // (AZ-0155).
     "slice_step_zero",
@@ -171,7 +175,6 @@ pub const REFUSED: &[(&str, &str)] = &[
         "a str for a parameter of type int",
     ),
     ("syntax_match_literal", "`match`"),
-    ("syntax_nested_functions", "a nested function definition"),
     (
         "syntax_type_annotations",
         "a type annotation other than `int`",
@@ -307,14 +310,14 @@ pub fn refused_by_the_parser(source: &str, tag: &str, construct: &str, line: u32
     assert_eq!(produced(tag), 0, "{tag}: files were produced");
 }
 
-/// A `for` loop, outside the file-level fragment, is refused with its
-/// construct and its position.
-/// A `for` loop over anything but a list the translation knows is refused
-/// by name: a string here (a loop over a list or over a range is translated,
-/// AZ-0099 slice 4c and AZ-0066).
+/// A `for` loop over an iterable the gate of the top level refuses is refused
+/// with its construct and its position: a concatenation here, a string that
+/// is not a literal. Over a string literal (AZ-0164 in a function, AZ-0178 at
+/// the top level), a list, a tuple, a range (AZ-0099 slice 4c, AZ-0066) or a
+/// dict (AZ-0165) the loop translates.
 pub fn for_loop_is_refused() {
     refused_by_the_translation(
-        "i = 0\nfor x in \"ab\"\n    ? x\n",
+        "i = 0\nfor x in \"a\" + \"b\"\n    ? x\n",
         "for_loop",
         "`for` loop",
         2,
