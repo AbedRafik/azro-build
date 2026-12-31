@@ -1955,7 +1955,7 @@ fn the_interpolated_string_calls_r51_once_per_spelled_part_and_r18_once_per_join
     let _guard = lock();
     let options = source::options("interp_text");
     let compiled = compile_source(
-        "? \"1 + 2 = ${1 + 2}\"\n? \"a $\"\nname = \"world\"\n? \"{name}\"\n",
+        "? $\"1 + 2 = ${1 + 2}\"\n? $\"a $\"\nname = \"world\"\n? $\"{name}\"\n",
         "interp_text",
         &options,
     )
