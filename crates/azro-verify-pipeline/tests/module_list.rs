@@ -4,7 +4,7 @@
 //! same instructions; `xs |> list.map(f)` is `list.map(xs, f)`; `list.sum(xs)`
 //! is a loop over the list, an `int` or a `float` by its elements; a list the
 //! sum cannot decide, another number of arguments, an unknown name and a
-//! pipeline whose right side is not a call are refused by name, before LLVM.
+//! callee that is no call are refused by name, before LLVM.
 //! A store by index follows the elements the sum reads: a literal index
 //! replaces the element, any other store, and a list a call or a lambda
 //! receives, makes the sum refuse by name.
@@ -261,7 +261,7 @@ fn the_sum_is_a_loop_over_the_list() {
 
 /// The refusals by name: a list whose elements the translation does not
 /// know, an element that is not a number, another number of arguments, an
-/// unknown name of `list`, and a pipeline whose right side is not a call.
+/// unknown name of `list`, and a right side that is no call.
 #[test]
 fn the_forms_the_slice_does_not_decide_are_refused_by_name() {
     assert_refused(
@@ -294,16 +294,16 @@ fn the_forms_the_slice_does_not_decide_are_refused_by_name() {
         2,
         3,
     );
+    // The bare right side is the call of the right side (AZ-0166): a
+    // function of the file, a function value, a name of a module.
+    accepted("fn double(x)\n    return x * 2\n\n? 5 |> double\n");
+    accepted("double = x => x * 2\n? 5 |> double\n");
+    accepted("import list\n? [1, 2] |> list.sum\n");
+    assert_refused("? 5 |> 3\n", "a call whose callee is not a name", 1, 3);
     assert_refused(
         "? 5 |> double\n",
-        "a pipeline whose right side is not a call",
+        "which is not a function of the file",
         1,
-        3,
-    );
-    assert_refused(
-        "import list\n? [1, 2] |> list.sum\n",
-        "a pipeline whose right side is not a call",
-        2,
         3,
     );
     // An import of a module or of a name the native path does not know.

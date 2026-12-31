@@ -2988,6 +2988,9 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
     // whole module first: a `fn.ref` or a `call` that precedes a `fn.closure`
     // in textual order is refused like one that follows it.
     let mut counts: HashMap<&str, usize> = HashMap::new();
+    // The closure of each lifted function: the results of the `fn.closure`
+    // that names it, which alone are the environments of its calls.
+    let mut closures: HashMap<&crate::ValueId, &str> = HashMap::new();
     for (function, instr) in module.functions.iter().flat_map(|function| {
         function
             .blocks
@@ -3008,6 +3011,9 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
                 ));
             }
             counts.insert(callee.as_str(), count);
+            if let Some(result) = &instr.result {
+                closures.insert(result, callee.as_str());
+            }
         }
     }
     for (function, facts) in module.functions.iter().zip(facts) {
@@ -3072,6 +3078,44 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
                                 "{name} names {callee}, a function reached through the environment of a closure alone"
                             ),
                         ));
+                    }
+                    // A call of a function a `fn.closure` names takes, as its
+                    // environment, the closure that names that function alone
+                    // (AZ-0157): the closure of another lifted function, which
+                    // V2 admits by its type `function` and R40 reads within
+                    // its count, is refused by the callee and the foreign
+                    // environment; so is a first argument no `fn.closure`
+                    // builds.
+                    Op::Call { callee, args, .. } if counts.contains_key(callee.as_str()) => {
+                        let given = args
+                            .first()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "nothing".to_owned());
+                        match args.first().and_then(|first| closures.get(first).copied()) {
+                            Some(environment) if environment == callee.as_str() => {}
+                            Some(foreign) => {
+                                return Err(failure(
+                                    V15,
+                                    position,
+                                    format!(
+                                        "{name} of {callee} takes {given}, the closure of @{foreign}: a \
+                                         function a fn.closure names is called with the closure that \
+                                         names it alone"
+                                    ),
+                                ));
+                            }
+                            None => {
+                                return Err(failure(
+                                    V15,
+                                    position,
+                                    format!(
+                                        "{name} of {callee} takes {given}, which no fn.closure of the \
+                                         module builds: a function a fn.closure names is called with \
+                                         the closure that names it alone"
+                                    ),
+                                ));
+                            }
+                        }
                     }
                     Op::ClosureGet { env, index } => {
                         let count = match counts.get(function.name.as_str()) {

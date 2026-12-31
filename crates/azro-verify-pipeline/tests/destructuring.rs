@@ -4,10 +4,10 @@
 //! each name to `list.get` at its index, a rest to a new list built by
 //! `list.new` of no element and a walk of `list.get` and `list.append`, each
 //! value of a dict pattern to `dict.get` by its key. Every program translates
-//! and its Typed IR passes the verifier. A count that differs, a list whose
-//! length is not known before run time (no entry of the runtime raises the
-//! error of the count), a pattern inside an arm of an `if` and a value of
-//! another kind are refused by name.
+//! and its Typed IR passes the verifier. A count that differs on a literal,
+//! a pattern inside an arm of an `if` and a value of another kind are refused
+//! by name; a value whose length is known at run time alone translates, its
+//! count checked at run time (`run_time_errors.rs`).
 
 use azro_ir::Module;
 use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
@@ -186,27 +186,20 @@ fn a_count_that_differs_is_refused_by_name() {
     );
 }
 
-/// A list whose length is known at run time alone is refused by name: the
-/// count cannot be checked, since no entry of the runtime raises its error.
+/// A list whose length is known at run time alone translates and verifies:
+/// its count is checked at run time (`run_time_errors.rs` binds the check).
 #[test]
-fn a_list_whose_length_is_not_known_is_refused_by_name() {
-    let unknown = "a destructuring `let` of a list pattern on a list whose length is not known before run time";
-    refused("xs = [1, 2]\nlet [a, b] = xs\n", unknown);
-    refused("xs = [1, 2]\n[a, b] = xs\n", unknown);
-    refused("fn f(xs: list)\n    let [a] = xs\n\nf([1])\n", unknown);
-    refused("let [a, b] = 0..2\n", unknown);
-    refused("let [a] = [1, 2][0:1]\n", unknown);
-    refused("let [a] = range(1)\n", unknown);
-    refused(
-        "fn make() -> list:\n    return [0, 1]\n\nlet [a] = make()\n",
-        unknown,
-    );
+fn a_list_whose_length_is_not_known_translates_and_verifies() {
+    verified("xs = [1, 2]\nlet [a, b] = xs\n");
+    verified("xs = [1, 2]\n[a, b] = xs\n");
+    verified("fn f(xs: list)\n    let [a] = xs\n\nf([1])\n");
+    verified("let [a, b] = 0..2\n");
+    verified("let [a] = [1, 2][0:1]\n");
+    verified("let [a] = range(1)\n");
+    verified("fn make() -> list:\n    return [0, 1]\n\nlet [a] = make()\n");
     // A value read from a dict, and a list a rest bound to a name.
-    refused("d = {\"a\": [1, 2]}\nlet [x] = d[\"a\"]\n", unknown);
-    refused(
-        "let [a, *rest] = [1, 2, 3]\nlet [b, *tail] = rest\n? tail\n",
-        unknown,
-    );
+    verified("d = {\"a\": [1, 2]}\nlet [x] = d[\"a\"]\n");
+    verified("let [a, *rest] = [1, 2, 3]\nlet [b, *tail] = rest\n? tail\n");
 }
 
 #[test]
@@ -301,7 +294,7 @@ fn a_refusal_names_its_position() {
         (1, 1),
         "{diagnostic:?}"
     );
-    let diagnostic = refusal("fn f(xs: list)\n    let [a] = xs\n\nf([1])\n");
+    let diagnostic = refusal("fn f(xs: list)\n    let {a: v} = xs\n\nf([1])\n");
     assert_eq!(
         (diagnostic.line, diagnostic.column),
         (2, 5),
