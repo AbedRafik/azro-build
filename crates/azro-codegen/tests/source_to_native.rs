@@ -1959,3 +1959,26 @@ fn a_signal_in_the_body_of_a_finally_is_refused_by_name() {
         source::refused_by_the_translation(source, tag, construct, line, column);
     }
 }
+
+/// AZ-0175: a `try` written in a `finally` is lifted into one function and
+/// called on both paths of the `try` of the `finally`. The loop runs the
+/// body of the `try` with `1`, then with `0`: the `finally` runs on the
+/// normal path, where the nested `try` raises and catches, and on the caught
+/// path, where the clause runs then the `finally`; the outputs come in the
+/// order of the paths and the program ends with the status 0.
+#[test]
+fn a_try_in_a_finally_is_lifted_once_and_called_on_both_paths_natively() {
+    let output = native_source(
+        "? \"a\"\nfor k in [1, 0]\n    try\n        ? 1 // k\n    catch e\n        ? \
+         \"caught\"\n    finally\n        try\n            raise \"inner\"\n        catch e\n            ? \
+         e\n? \"end\"\n",
+        "try_in_finally",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "a\n1\ninner\ncaught\ninner\nend\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
