@@ -393,8 +393,8 @@ mod the_class {
         refused(
             "class Point\n    fn __init__(self)\n        pass\nlet p = Point()\np.x = 1\n",
             "the top level of the file",
-            "a store of an attribute into a value whose class is not known: an instance holds the \
-             attributes its methods assign through `self`",
+            "an instance of `Point` holds the attributes its methods assign through `self`: `x` \
+             is not one",
             5,
             1,
         );

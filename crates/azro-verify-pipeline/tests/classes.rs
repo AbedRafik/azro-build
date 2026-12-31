@@ -389,3 +389,54 @@ fn the_verification_still_refuses_a_class_by_name() {
         report.diagnostics
     );
 }
+
+/// The attribute of a lambda parameter (C1 of VERIFY-80): the translation
+/// knows no class for it, so the read is an `instance.get` on the box of the
+/// parameter, and the lowering dispatches on the kind at run time (a dict by
+/// its key through R30, anything else through R48). `d => d.a` on dicts and
+/// `d => d.x` on instances translate alike.
+#[test]
+fn an_attribute_of_a_lambda_parameter_is_read_through_the_instance_form() {
+    for (element, name) in [("[{\"a\": 7}]", "a"), ("[Point(3)]", "x")] {
+        let source = format!(
+            "import list\nclass Point\n    fn __init__(self, x)\n        self.x = x\n? \
+             list.map({element}, d => d.{name})\n"
+        );
+        let module = module_of(&source);
+        let lambda = module
+            .functions
+            .iter()
+            .find(|function| function.name.as_str().starts_with("<lambda "))
+            .unwrap_or_else(|| panic!("no lambda in {source}"));
+        let ops = ops(lambda);
+        assert!(
+            matches!(
+                ops.as_slice(),
+                [Op::InstanceGet { instance, name: read }] if *instance == lambda.params[0].name
+                    && read == name
+            ),
+            "{ops:?}"
+        );
+    }
+}
+
+/// The refusal of a store of a name outside the shape of a class (C4 of
+/// VERIFY-80): the text names the class when the translation knows it, and
+/// says the class is not known otherwise.
+#[test]
+fn a_store_outside_the_shape_is_refused_by_the_name_of_the_class() {
+    let diagnostic =
+        refusal("class Point\n    fn __init__(self)\n        pass\nlet p = Point()\np.z = 1\n");
+    assert_eq!((diagnostic.line, diagnostic.column), (5, 1));
+    assert_eq!(
+        diagnostic.message,
+        "an instance of `Point` holds the attributes its methods assign through `self`: `z` \
+         is not one"
+    );
+    let diagnostic = refusal("fn store(x)\n    x.z = 1\n");
+    assert_eq!(
+        diagnostic.message,
+        "a store of an attribute into a value whose class is not known: an instance holds the \
+         attributes its methods assign through `self`"
+    );
+}

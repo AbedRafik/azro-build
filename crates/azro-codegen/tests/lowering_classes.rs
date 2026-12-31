@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use azro_codegen::abi;
 use azro_codegen::{CompileOptions, Optimization, compile_slice};
 use azro_ir::{
-    Block, ClassDesc, ClassName, FnName, Function, Instruction, Label, Module, Op, Param,
+    Block, ClassDesc, ClassName, FnName, Function, Instruction, Kind, Label, Module, Op, Param,
     SourceLoc, Terminator, Type, ValueId,
 };
 
@@ -495,6 +495,160 @@ fn a_method_call_on_a_parameter_takes_the_handle_of_its_result() {
         .filter(|line| line.contains(abi::R19_RELEASE_HANDLE))
         .count();
     assert!(err >= 1, "{caller}");
+}
+
+/// The dispatch of `instance.get` on a box of unstated kind (AZ-0158; C1 of
+/// VERIFY-80): an element read from a list states no kind, so the lowering
+/// branches on the kind byte of the box — a dict is read by its key through
+/// R30 in the block `attr.dict`, every other kind takes R48 in the block
+/// `attr.instance`, and the two reads rejoin.
+#[test]
+fn an_instance_get_on_an_unstated_kind_sends_a_dict_to_r30_and_any_other_kind_to_r48() {
+    let _guard = lock();
+    let key = "k";
+    let mut instrs = vec![
+        ins(Some(key), Some(Type::Str), Op::ConstStr("a".to_owned())),
+        ins(Some("kb"), Some(Type::Dynamic), Op::Box { operand: v(key) }),
+        ins(
+            Some("d"),
+            Some(Type::Dynamic),
+            Op::DictNew {
+                keys: vec![v("kb")],
+                values: vec![v("kb")],
+            },
+        ),
+        ins(
+            Some("c"),
+            Some(Type::Dynamic),
+            Op::ClassNew {
+                class: ClassName::from("Point"),
+                base: None,
+            },
+        ),
+        ins(
+            Some("p"),
+            Some(Type::Dynamic),
+            Op::InstanceNew {
+                class: v("c"),
+                args: vec![v("kb"), v("kb")],
+            },
+        ),
+        ins(
+            Some("xs"),
+            Some(Type::Dynamic),
+            Op::ListNew {
+                elements: vec![v("d"), v("p")],
+            },
+        ),
+    ];
+    for (index, name) in [(0, "a"), (1, "x")] {
+        instrs.push(ins(
+            Some(&format!("i{index}")),
+            Some(Type::Int),
+            Op::ConstInt(index),
+        ));
+        instrs.push(ins(
+            Some(&format!("e{index}")),
+            Some(Type::Dynamic),
+            Op::ListGet {
+                list: v("xs"),
+                index: v(&format!("i{index}")),
+            },
+        ));
+        instrs.push(ins(
+            Some(&format!("r{index}")),
+            Some(Type::Dynamic),
+            Op::InstanceGet {
+                instance: v(&format!("e{index}")),
+                name: name.to_owned(),
+            },
+        ));
+        instrs.push(ins(
+            None,
+            None,
+            Op::Print {
+                operand: v(&format!("r{index}")),
+            },
+        ));
+    }
+    let mut module = module();
+    let body = body(instrs);
+    let last = module.functions.len() - 1;
+    module.functions[last] = body;
+    module.slots.clear();
+    let text = lowered(&module, "dispatch");
+    let function = function_text(&text, "module");
+    let blocks = blocks(&function);
+    let of = |part: &str| {
+        blocks
+            .iter()
+            .find(|(label, _)| label.contains(part))
+            .unwrap_or_else(|| panic!("no block {part} in:\n{function}"))
+            .1
+            .clone()
+    };
+    let dict = of("attr.dict");
+    let instance = of("attr.instance");
+    assert!(
+        dict.iter()
+            .any(|line| line.contains(&format!("@{}", abi::R30_DICT_GET))),
+        "the dict branch reads by its key through R30:\n{function}"
+    );
+    assert!(
+        !dict.iter().any(|line| line.contains(abi::R48_INSTANCE_GET)),
+        "{function}"
+    );
+    assert!(
+        instance
+            .iter()
+            .any(|line| line.contains(&format!("@{}", abi::R48_INSTANCE_GET))),
+        "every other kind takes R48:\n{function}"
+    );
+    assert!(
+        !instance.iter().any(|line| line.contains(abi::R30_DICT_GET)),
+        "{function}"
+    );
+    // The test of the dispatch is the kind byte of the box against the code
+    // of the dict, and its two targets are the two blocks.
+    let dispatch = blocks
+        .iter()
+        .find(|(_, lines)| {
+            lines.iter().any(|line| {
+                line.starts_with("br i1 ")
+                    && line.contains("attr.dict")
+                    && line.contains("attr.instance")
+            })
+        })
+        .unwrap_or_else(|| panic!("no dispatch on the kind byte in:\n{function}"))
+        .1
+        .clone();
+    // `br i1 %p, label %attr.dict..., label %attr.instance...`: the predicate
+    // `%p` is the test of the kind byte of the box against the code of the
+    // dict, and no other comparison of the block.
+    let branch = dispatch
+        .iter()
+        .find(|line| {
+            line.starts_with("br i1 ")
+                && line.contains("attr.dict")
+                && line.contains("attr.instance")
+        })
+        .unwrap_or_else(|| panic!("no dispatch on the kind byte in:\n{function}"));
+    let predicate = branch
+        .split_whitespace()
+        .nth(2)
+        .filter(|operand| operand.starts_with('%'))
+        .map_or_else(
+            || panic!("no predicate in the branch:\n{branch}"),
+            |operand| operand.trim_end_matches(',').to_owned(),
+        );
+    let test = format!("{predicate} = icmp eq i64 ");
+    let code = format!(", {}", abi::kind_code(Kind::Dict));
+    assert!(
+        dispatch
+            .iter()
+            .any(|line| line.starts_with(&test) && line.ends_with(&code)),
+        "the kind byte is tested against the code of the dict:\n{function}"
+    );
 }
 
 #[test]
