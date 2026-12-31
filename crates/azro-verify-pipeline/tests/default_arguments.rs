@@ -572,3 +572,34 @@ fn the_verification_keeps_a_defaulted_parameter_outside_its_fragment() {
     );
     assert!(!report.artifact_permitted);
 }
+
+/// A lambda with a default written in a `finally` is lifted once (AZ-0182):
+/// one function and one function of its default in the module, and each
+/// path of the `try` binds the call through its value by the signature.
+#[test]
+fn a_lambda_with_a_default_written_in_a_finally_is_lifted_once_and_binds() {
+    let source = "fn f(n)\n    try\n        ? n\n    finally\n        let g = (a, b = n + 1) => a \
+                   + b\n        ? g(1)\n? f(1)\n";
+    let module = translated(source);
+    let lifted = module
+        .functions
+        .iter()
+        .filter(|function| function.name.as_str().starts_with("<lambda 5:"))
+        .count();
+    assert_eq!(lifted, 1);
+    let helper = function(&module, "<default of b in <lambda 5:17>>");
+    assert_eq!(helper.params.len(), 1);
+    assert_eq!(helper.params[0].name.as_str(), "n.p");
+    let f = function(&module, "f");
+    // The body of the `finally` stands on both paths of the `try`: the
+    // default is evaluated once per path, before the call of that path.
+    assert_eq!(
+        calls(f),
+        [
+            ("<try 2:5>".to_owned(), 1),
+            ("<default of b in <lambda 5:17>>".to_owned(), 1),
+            ("<default of b in <lambda 5:17>>".to_owned(), 1),
+        ]
+    );
+    assert_eq!(dyn_calls(f), [(2, 0), (2, 0)]);
+}
