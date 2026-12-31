@@ -261,6 +261,11 @@ fn op_text(op: &Op) -> String {
         }
         Op::StrLen { string } => format!("str.len {string}"),
         Op::StrRepeat { string, count } => format!("str.repeat {string}, {count}"),
+        Op::StrUpper { string } => format!("str.upper {string}"),
+        Op::StrSplit { string, separator } => {
+            format!("str.split {string}, {separator}")
+        }
+        Op::StrFind { string, needle } => format!("str.find {string}, {needle}"),
         Op::DictKeys { dict } => format!("dict.keys {dict}"),
         Op::TypeName { operand } => format!("type.name {operand}"),
         Op::StrParseInt { operand } => format!("str.parse_int {operand}"),

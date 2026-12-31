@@ -343,6 +343,14 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
             Use::new(string, "the string"),
             Use::numbered(count, "operand", 1),
         ],
+        Op::StrUpper { string } => vec![Use::new(string, "the string")],
+        Op::StrSplit { string, separator } => vec![
+            Use::new(string, "the string"),
+            Use::new(separator, "the separator"),
+        ],
+        Op::StrFind { string, needle } => {
+            vec![Use::new(string, "the string"), Use::new(needle, "the part")]
+        }
         Op::ListNew { elements } | Op::TupleNew { elements } => elements
             .iter()
             .enumerate()
@@ -538,6 +546,9 @@ fn op_name(op: &Op) -> String {
         Op::StrSlice { .. } => "str.slice",
         Op::StrLen { .. } => "str.len",
         Op::StrRepeat { .. } => "str.repeat",
+        Op::StrUpper { .. } => "str.upper",
+        Op::StrSplit { .. } => "str.split",
+        Op::StrFind { .. } => "str.find",
         Op::DictKeys { .. } => "dict.keys",
         Op::TypeName { .. } => "type.name",
         Op::StrParseInt { .. } => "str.parse_int",
@@ -684,6 +695,10 @@ fn row_result(op: &Op) -> Option<Type> {
         // repetition are string boxes; the length is an `int`.
         Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. } => Some(Type::Dynamic),
         Op::StrLen { .. } => Some(Type::Int),
+        // The methods of a string (AZ-0171): `upper` answers a string box
+        // and `split` a list box; `find` answers an `int`.
+        Op::StrUpper { .. } | Op::StrSplit { .. } => Some(Type::Dynamic),
+        Op::StrFind { .. } => Some(Type::Int),
         // The conversions of the built-ins (AZ-0165): the keys of a dict, the
         // name of a kind, an `int` box and a `float` box are boxes.
         Op::DictKeys { .. }
@@ -1408,11 +1423,15 @@ fn raises(op: &Op) -> bool {
         // R51 returns a status (AZ-0161); R56 to R59 return one too (AZ-0165).
         | Op::ValueText { .. }
         // R52 to R55 return a status (AZ-0164): the refusal of another kind
-        // and the errors of R18 take the error edge.
+        // and the errors of R18 take the error edge; R60 to R62 (AZ-0171)
+        // return one too.
         | Op::StrGet { .. }
         | Op::StrSlice { .. }
         | Op::StrLen { .. }
         | Op::StrRepeat { .. }
+        | Op::StrUpper { .. }
+        | Op::StrSplit { .. }
+        | Op::StrFind { .. }
         | Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
@@ -2173,8 +2192,19 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                 Op::StrGet { string, .. }
                 | Op::StrSlice { string, .. }
                 | Op::StrLen { string }
-                | Op::StrRepeat { string, .. } => {
+                | Op::StrRepeat { string, .. }
+                | Op::StrUpper { string } => {
                     takes(Use::new(string, "the string"), A_BOX, is_box)?;
+                }
+                // The methods of a string (AZ-0171) take a box for the
+                // string and for the separator or the part.
+                Op::StrSplit { string, separator } => {
+                    takes(Use::new(string, "the string"), A_BOX, is_box)?;
+                    takes(Use::new(separator, "the separator"), A_BOX, is_box)?;
+                }
+                Op::StrFind { string, needle } => {
+                    takes(Use::new(string, "the string"), A_BOX, is_box)?;
+                    takes(Use::new(needle, "the part"), A_BOX, is_box)?;
                 }
                 Op::DynBinop { lhs, rhs, .. } => {
                     takes(operand(lhs, 1), A_BOX, is_box)?;
@@ -2658,6 +2688,22 @@ fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
                     takes_box(facts, Use::new(string, "the string"), &name, &position)?;
                     takes_index(facts, count, &name, &position)?;
                 }
+                Op::StrUpper { string } => {
+                    takes_box(facts, Use::new(string, "the string"), &name, &position)?;
+                }
+                Op::StrSplit { string, separator } => {
+                    takes_box(facts, Use::new(string, "the string"), &name, &position)?;
+                    takes_box(
+                        facts,
+                        Use::new(separator, "the separator"),
+                        &name,
+                        &position,
+                    )?;
+                }
+                Op::StrFind { string, needle } => {
+                    takes_box(facts, Use::new(string, "the string"), &name, &position)?;
+                    takes_box(facts, Use::new(needle, "the part"), &name, &position)?;
+                }
                 Op::StrSlice {
                     string,
                     start,
@@ -2755,74 +2801,83 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
         for (index, instr) in block.instrs.iter().enumerate() {
             let position = at(&facts.function.name, block.label.as_str(), index);
             let name = op_name(&instr.op);
-            let (object, wants) = match &instr.op {
+            // Each operand with the kinds it admits and its role in a refusal.
+            let operands: Vec<(&ValueId, &[Kind], &str)> = match &instr.op {
                 Op::ListNew { .. } | Op::TupleNew { .. } | Op::DictNew { .. } => continue,
                 // A tuple box is read as a list is (AZ-0159): `list.len` and
                 // `list.get` admit it; the forms that change a list refuse it.
                 Op::ListLen { list } | Op::ListGet { list, .. } => {
-                    (list, &[Kind::List, Kind::Tuple][..])
+                    vec![(list, &[Kind::List, Kind::Tuple][..], "the list")]
                 }
                 // The services of a string (AZ-0164) take no list, dict,
                 // class or instance box the IR states; an operand of unstated
-                // kind is admitted, as the list forms admit it.
+                // kind is admitted, as the list forms admit it. The methods
+                // of a string (AZ-0171) take a string box for the separator
+                // and for the part too.
                 Op::StrGet { string, .. }
                 | Op::StrSlice { string, .. }
                 | Op::StrLen { string }
-                | Op::StrRepeat { string, .. } => (string, &[Kind::Str][..]),
+                | Op::StrRepeat { string, .. }
+                | Op::StrUpper { string } => vec![(string, &[Kind::Str][..], "the string")],
+                Op::StrSplit { string, separator } => vec![
+                    (string, &[Kind::Str][..], "the string"),
+                    (separator, &[Kind::Str][..], "the separator"),
+                ],
+                Op::StrFind { string, needle } => vec![
+                    (string, &[Kind::Str][..], "the string"),
+                    (needle, &[Kind::Str][..], "the part"),
+                ],
                 Op::ListAppend { list, .. }
                 | Op::ListMap { list, .. }
-                | Op::ListFilter { list, .. } => (list, &[Kind::List][..]),
-                Op::ListSet { list, .. } => (list, &[Kind::List][..]),
+                | Op::ListFilter { list, .. } => vec![(list, &[Kind::List][..], "the list")],
+                Op::ListSet { list, .. } => vec![(list, &[Kind::List][..], "the list")],
                 Op::DictLen { dict } | Op::DictGet { dict, .. } | Op::DictHas { dict, .. } => {
-                    (dict, &[Kind::Dict][..])
+                    vec![(dict, &[Kind::Dict][..], "the dict")]
                 }
-                Op::DictSet { dict, .. } => (dict, &[Kind::Dict][..]),
+                Op::DictSet { dict, .. } => vec![(dict, &[Kind::Dict][..], "the dict")],
                 // The class forms (V16 e, AZ-0158): the object must be a class
                 // for a creation and an instance for the other three; a box of
                 // another stated managed kind is refused.
-                Op::InstanceNew { class, .. } => (class, &[Kind::Class][..]),
+                Op::InstanceNew { class, .. } => vec![(class, &[Kind::Class][..], "the class")],
                 Op::InstanceGet { instance, .. }
                 | Op::InstanceSet { instance, .. }
-                | Op::InstanceCall { instance, .. } => (instance, &[Kind::Instance][..]),
+                | Op::InstanceCall { instance, .. } => {
+                    vec![(instance, &[Kind::Instance][..], "the instance")]
+                }
                 _ => continue,
             };
-            let Some(definition) = facts.defs.get(object.as_str()) else {
-                continue;
-            };
-            let Site::Instr(b, i) = definition.site else {
-                continue;
-            };
-            let Some(produced) = facts.function.blocks[b].instrs.get(i) else {
-                continue;
-            };
-            let Some(kind) = crate::kinds::produced_kind(&produced.op) else {
-                continue;
-            };
-            // A stated kind is admitted by a form of that kind alone (a list
-            // form admits a tuple box where the tuple slice says so): a
-            // collection form takes no class or instance box, and an instance
-            // form takes no box of another stated managed kind.
-            if !wants.contains(&kind) {
-                let role = match wants[0] {
-                    Kind::Str => "the string",
-                    Kind::List => "the list",
-                    Kind::Dict => "the dict",
-                    Kind::Class => "the class",
-                    _ => "the instance",
+            for (object, wants, role) in operands {
+                let Some(definition) = facts.defs.get(object.as_str()) else {
+                    continue;
                 };
-                let article = |of: Kind| if of == Kind::Instance { "an" } else { "a" };
-                return Err(failure(
-                    V14,
-                    position,
-                    format!(
-                        "{name} takes {} {} for {role} and got {} {} box: {object} is defined by {}",
-                        article(wants[0]),
-                        crate::kinds::kind_name(wants[0]),
-                        article(kind),
-                        crate::kinds::kind_name(kind),
-                        op_name(&produced.op)
-                    ),
-                ));
+                let Site::Instr(b, i) = definition.site else {
+                    continue;
+                };
+                let Some(produced) = facts.function.blocks[b].instrs.get(i) else {
+                    continue;
+                };
+                let Some(kind) = crate::kinds::produced_kind(&produced.op) else {
+                    continue;
+                };
+                // A stated kind is admitted by a form of that kind alone (a list
+                // form admits a tuple box where the tuple slice says so): a
+                // collection form takes no class or instance box, and an instance
+                // form takes no box of another stated managed kind.
+                if !wants.contains(&kind) {
+                    let article = |of: Kind| if of == Kind::Instance { "an" } else { "a" };
+                    return Err(failure(
+                        V14,
+                        position.clone(),
+                        format!(
+                            "{name} takes {} {} for {role} and got {} {} box: {object} is defined by {}",
+                            article(wants[0]),
+                            crate::kinds::kind_name(wants[0]),
+                            article(kind),
+                            crate::kinds::kind_name(kind),
+                            op_name(&produced.op)
+                        ),
+                    ));
+                }
             }
         }
     }

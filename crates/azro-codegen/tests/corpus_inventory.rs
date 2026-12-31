@@ -442,6 +442,12 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "slice_string_step_zero",
         "accepted from source by the native entry (AZ-0180): a step of zero of a slice of a string is no longer refused by name; the slice translates to one `str.slice` and R53 raises the code 9, `value error: slice step cannot be zero`, at run time, after the bounds were evaluated, as the slice of a list does",
     ),
+    // The five methods of a string (AZ-0171): the reason `METHOD_CALL` left the
+    // inventory with its last case.
+    (
+        "syntax_string_methods",
+        "accepted from source by the native entry (AZ-0171): `upper` is `str.upper` through R60, `split` on a separator `str.split` through R61, `find` `str.find` through R62 in scalar values, `contains` the membership `dyn.binop AZOP_IN` of the part in the string, which R36 answers, and `repeat` the `str.repeat` of R55",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -590,10 +596,6 @@ pub const DESTRUCTURING: Reason = Reason::translated(
     "a destructuring `let` the native entry still refuses (AZ-0156 translates the forms on a list literal, a tuple literal and a dict, and since AZ-0155 on a list of a run-time length, whose count is checked at run time): a list pattern whose literal count differs (a static error), a pattern inside an arm of an `if`, a pattern of the other kind than its value; no slice lifts it",
     "a destructuring `let`",
 );
-pub const METHOD_CALL: Reason = Reason::translated(
-    "a call of a method, a call whose callee is not a name: it waits for the dynamic call on a value and, for the methods of a `str`, the managed heap (AZ-0099); no slice lifts it",
-    "a call whose callee is not a name",
-);
 pub const BUILT_IN: Reason = Reason::translated(
     "a call of a built-in function (`int`, `ord`) that is no function of the file: no service of the runtime answers it (`float(x)` of an int or of a string literal translates, and `len` since AZ-0099 for a list and a dict and since AZ-0164 for a string); it waits for the built-in services of the runtime; no slice lifts it",
     "which is not a function of the file",
@@ -650,7 +652,8 @@ const REFUSED_L0: &[Refused] = &[
 
 /// The L1 cases the driver refuses, with the reason. The loop over a string
 /// left the list when the gate of the top level let it reach the body
-/// (AZ-0178), as the loop over a dict did (AZ-0165): both translate from
+/// (AZ-0178), as the loop over a dict did (AZ-0165), and the methods of a
+/// string when the five of them translate (AZ-0171): all translate from
 /// source, and their reason retired from the inventory.
 const REFUSED_L1: &[Refused] = &[
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
@@ -675,7 +678,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("string_escape_non_hex_digit", &STRING_ESCAPE, 3, 4),
     refused("string_escape_short_digits", &STRING_ESCAPE, 3, 4),
     refused("string_escape_surrogate", &STRING_ESCAPE, 3, 4),
-    refused("syntax_string_methods", &METHOD_CALL, 2, 3),
 ];
 
 /// `crates/azro-cli/tests/compat/L1`, the next to the directory of L0.
@@ -1007,7 +1009,6 @@ reason! {
     a_function_defined_inside_a_block_of_the_top_level_is_refused => NESTED_FUNCTION, "nested_function", ["let c = 1\nif c != 0:\n    fn inner():\n        return 1\n    inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];
-    a_call_of_a_method_is_refused => METHOD_CALL, "method_call", ["? \"abc\".upper()\n", 1, 3];
     a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? chr(65)\n", 1, 3, "? ord(\"a\")\n", 1, 3];
 }
 

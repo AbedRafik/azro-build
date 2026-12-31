@@ -454,6 +454,10 @@ fn raises(op: &Op) -> bool {
         | Op::StrSlice { .. }
         | Op::StrLen { .. }
         | Op::StrRepeat { .. }
+        // R60 to R62 return a status too (AZ-0171).
+        | Op::StrUpper { .. }
+        | Op::StrSplit { .. }
+        | Op::StrFind { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. } => true,
@@ -8238,6 +8242,22 @@ impl<'a> Builder<'a> {
                     script,
                 );
             }
+            // The five methods of a string (AZ-0171): on a receiver the
+            // translation types `str` they build their forms, and a method a
+            // string does not have is refused by name there. Any other
+            // receiver keeps the method of its class or of its instance,
+            // which read the receiver the call evaluated once.
+            let receiver = if self.executable() {
+                Some(self.expr(object, script)?)
+            } else {
+                None
+            };
+            if let Some(receiver) = &receiver
+                && let Some(called) =
+                    self.string_method(receiver, field, args, kwargs, expr.span, script)?
+            {
+                return Ok(called);
+            }
             // `K.m(args)`, the method of a class of the file applied to its
             // arguments (AZ-0158), and `p.m(args)` or `self.m(args)`, a method
             // call on an instance. A keyword argument is bound by the
@@ -8249,7 +8269,7 @@ impl<'a> Builder<'a> {
             {
                 return Ok(called);
             }
-            return self.instance_call(object, field, args, kwargs, expr.span, script);
+            return self.instance_call(object, receiver, field, args, kwargs, expr.span, script);
         }
         // A call of a value that is not a name: a lambda called where it is
         // written (`(() => 42)()`) is a call through its function value
@@ -8827,10 +8847,14 @@ impl<'a> Builder<'a> {
     /// method. The class of `self` is unknown at compile time, an instance of
     /// the class or of a subclass, so no method call is resolved statically.
     /// A receiver the translation knows to hold no instance keeps the refusal
-    /// of a call whose callee is not a name.
+    /// of a call whose callee is not a name. `receiver` is the object of the
+    /// call, when the call evaluated it already (AZ-0171): it is never
+    /// evaluated twice.
+    #[allow(clippy::too_many_arguments)]
     fn instance_call(
         &mut self,
         object: &Expr,
+        receiver: Option<ValueId>,
         field: &str,
         args: &[Expr],
         kwargs: &[(String, Expr)],
@@ -8840,7 +8864,10 @@ impl<'a> Builder<'a> {
         if !self.executable() {
             return Err(Outside::new("a call whose callee is not a name", span));
         }
-        let instance = self.expr(object, script)?;
+        let instance = match receiver {
+            Some(instance) => instance,
+            None => self.expr(object, script)?,
+        };
         if !self.instances.contains_key(&instance) && !self.unstated_box(&instance) {
             return Err(Outside::new("a call whose callee is not a name", span));
         }

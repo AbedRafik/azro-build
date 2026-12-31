@@ -627,10 +627,14 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         // The text of a value (AZ-0161): a string box the analysis does not model.
         Op::ValueText { .. } => Some(Sym::Tainted("value.text".to_owned())),
         // The services of a string (AZ-0164): opaque here, as the list forms are.
-        Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. } => {
-            Some(Sym::Tainted("str.*".to_owned()))
-        }
+        Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrRepeat { .. }
+        | Op::StrUpper { .. }
+        | Op::StrSplit { .. } => Some(Sym::Tainted("str.*".to_owned())),
         Op::StrLen { .. } => Some(Sym::Tainted("str.len".to_owned())),
+        // The index of the first occurrence of a part (AZ-0171): opaque here too.
+        Op::StrFind { .. } => Some(Sym::Tainted("str.find".to_owned())),
         // The conversions of the built-ins (AZ-0165): boxes the analysis does not model.
         Op::DictKeys { .. } => Some(Sym::Tainted("dict.keys".to_owned())),
         Op::TypeName { .. } => Some(Sym::Tainted("type.name".to_owned())),

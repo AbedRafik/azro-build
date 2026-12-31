@@ -317,14 +317,15 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                             changed |= plan.concatenations.insert(id);
                         }
                         // Rule 8: the text of a value (AZ-0161), the name
-                        // of a kind (AZ-0165) and the index, the slice and
-                        // the repetition of a string (AZ-0164) are string
-                        // boxes that carry a handle.
+                        // of a kind (AZ-0165), the index, the slice, the
+                        // repetition (AZ-0164) and the `upper` of a string
+                        // (AZ-0171) are string boxes that carry a handle.
                         Op::ValueText { .. }
                         | Op::TypeName { .. }
                         | Op::StrGet { .. }
                         | Op::StrSlice { .. }
-                        | Op::StrRepeat { .. } => {
+                        | Op::StrRepeat { .. }
+                        | Op::StrUpper { .. } => {
                             changed |= plan.strings.insert(id);
                             changed |= plan.managed.insert(id);
                         }
@@ -347,6 +348,8 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                         // leaves with a returned box.
                         Op::ListNew { .. }
                         | Op::DictKeys { .. }
+                        // The parts of a `split` (AZ-0171) are a new list.
+                        | Op::StrSplit { .. }
                         | Op::TupleNew { .. }
                         | Op::ListGet { .. }
                         | Op::ListMap { .. }

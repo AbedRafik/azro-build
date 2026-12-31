@@ -553,6 +553,11 @@ case!(
     syntax_multiline_string_compiles_from_source,
     "syntax_multiline_string"
 );
+// AZ-0171: the five methods of a string value, against their recording.
+case!(
+    syntax_string_methods_compiles_from_source,
+    "syntax_string_methods"
+);
 // AZ-0161: the two inherited methods return an interpolated string.
 case!(
     syntax_inheritance_compiles_from_source,
@@ -1142,11 +1147,13 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// the tuple inside a list (AZ-0159); `for_string` joined L1 (AZ-0178: the
 /// loop over a string at the top level of a file); `syntax_class` joined L0
 /// (AZ-0158: a class of the top level, its constructor, its methods and the
-/// attributes of its instances).
+/// attributes of its instances); `syntax_string_methods` joined L1 (AZ-0171:
+/// the five methods of a string value, and its reason `METHOD_CALL` left the
+/// inventory).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 78);
+    assert_eq!(source::ACCEPTED_L1.len(), 79);
 }
 
 macro_rules! refused {
@@ -2332,4 +2339,65 @@ fn a_nested_function_calls_its_sibling_and_a_lambda_calls_what_it_captures_nativ
     assert_eq!(stdout_of(&output), "4\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0171: the five methods of a string run natively. A binding typed
+/// `str`, a parameter annotated `str`, a slice, a concatenation and an
+/// interpolation are receivers; `upper` maps the case of every scalar value
+/// (`ß` to `SS`); `find` counts scalar values (`"héllo".find("l")` is 2)
+/// and answers -1 for an absent part; `contains` answers `false` then;
+/// `split` answers the empty parts at a separator at each end and alone, and
+/// the whole string for a separator absent; its list is read by `len`, by an
+/// index and by a `for`.
+#[test]
+fn the_methods_of_a_string_run_natively() {
+    let output = native_source(
+        "s = \"héllo\"\n? s.upper()\n? s.find(\"l\")\n? s.find(\"z\")\n? s.contains(\"llo\")\n\
+         ? s.contains(\"z\")\n?\"straße\".upper()\n?\"a,b,c\".split(\",\")\n?,\".split(\",\")\n\
+         ?\"a,\".split(\",\")\n?\"abc\".split(\",\")\n?\"\".split(\",\")\n?\"a,,b\".split(\",\")\n\
+         parts = \"a,b\".split(\",\")\n? len(parts)\n? parts[0]\n? parts[1]\n\
+         for p in parts\n    ? p\n? (\"a\" + \"bc\").upper()\n? (\"x\" * 2).repeat(2)\n\
+         name = \"ab\"\n? $\"x$name\".contains(\"b\")\n\
+         fn shout(s: str)\n    ? s.upper()\n    ? s.find(\"b\")\n    ? s.repeat(2)\nshout(\"ab\")\n",
+        "string_methods_native",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "HÉLLO\n2\n-1\ntrue\nfalse\nSTRASSE\n['a', 'b', 'c']\n['', '']\n['a', '']\n['abc']\n['']\n\
+         ['a', '', 'b']\n2\na\nb\na\nb\nABC\nxxxx\ntrue\nAB\n1\nabab\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0171: the limits are the error 13 before anything is built. A string
+/// of 5,000,001 sharp s maps to 10,000,002 scalar values, over the limit of
+/// `upper`; 1,000,001 commas give 1,000,002 parts, over the limit of a list
+/// for `split`. The program prints its first line, then stops with the
+/// recorded text of each.
+#[test]
+fn the_limits_of_upper_and_split_stop_the_program_with_the_size_limit() {
+    let output = native_source(
+        "? \"abc\".upper()\n?\"ß\".repeat(5_000_001).upper()\n",
+        "string_methods_upper_limit",
+    );
+    assert_eq!(stdout_of(&output), "ABC\n", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: size limit exceeded: 10000000\n",
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let output = native_source(
+        "? \"abc\".upper()\n?\",\".repeat(1_000_001).split(\",\")\n",
+        "string_methods_split_limit",
+    );
+    assert_eq!(stdout_of(&output), "ABC\n", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: size limit exceeded: 1000000\n",
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
 }

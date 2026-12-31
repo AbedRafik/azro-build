@@ -152,7 +152,8 @@ fn an_index_that_is_not_an_int_is_boxed() {
 /// The refusals by name: an index of a `str` or of a scalar, `append` on a
 /// value that is not a known list, a method other than `append`, `len` of
 /// another value, a slice of a value that is not a known list, and a list literal inside a `mem
-/// explicit` function.
+/// explicit` function. The five methods of a string translate since
+/// AZ-0171; a sixth is refused by name with the five.
 #[test]
 fn the_constructs_outside_the_subset_are_refused_by_name() {
     for (source, construct) in [
@@ -163,7 +164,10 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
             "xs = [1]\n? xs.push(2)\n",
             "a call whose callee is not a name",
         ),
-        ("? \"abc\".upper()\n", "a call whose callee is not a name"),
+        (
+            "? \"abc\".lower()\n",
+            "the method `lower` of a string: the native subset answers",
+        ),
         ("? len([1, 2], 3)\n", "which is not a function of the file"),
         (
             "fn probe() mem explicit
