@@ -326,7 +326,8 @@ mod the_class {
         refused(
             "? \"abc\".lower()\n",
             "the top level of the file",
-            "the method `lower` of a string",
+            "the method `lower` of a string: the native subset answers `upper`, `split`, \
+         `contains`, `find` and `repeat` alone",
             1,
             3,
         );
