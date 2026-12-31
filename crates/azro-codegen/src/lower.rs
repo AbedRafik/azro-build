@@ -5288,8 +5288,15 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let value = self.load_module_binding(slot.as_str(), &name, position)?;
                 define(self, value);
             }
-            Op::KindTest { .. }
-            | Op::LoadLocal { .. }
+            // `kind.test`: the kind byte of the box against the stated kind
+            // (3.3); the sum of a list dispatches an element on it (AZ-0121,
+            // slice 2). Raises nothing.
+            Op::KindTest { operand, kind } => {
+                let boxed = self.boxed_operand(operand, position)?;
+                let answer = self.kind_is(boxed, *kind, position)?;
+                define(self, Val::Bool(answer));
+            }
+            Op::LoadLocal { .. }
             | Op::DynTruthy { .. }
             | Op::DynBinop { .. }
             | Op::DynUnop { .. } => {

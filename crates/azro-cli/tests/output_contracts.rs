@@ -541,7 +541,7 @@ fn an_import_is_refused_by_the_native_entry() {
     let expected = if NATIVE {
         outside(
             "the top level of the file",
-            "an import: the module `json` is not known to the native path; `math` is",
+            "an import: the module `json` is not known to the native path; `math` and `list` are",
             &import,
             1,
             1,
@@ -560,7 +560,7 @@ fn an_import_is_refused_by_the_native_entry() {
     let expected = if NATIVE {
         outside(
             "the top level of the file",
-            "an import: the module `json` is not known to the native path; `math` is",
+            "an import: the module `json` is not known to the native path; `math` and `list` are",
             &from,
             1,
             1,

@@ -2390,6 +2390,7 @@ fn expr_depth(expr: &Expr) -> usize {
                 input,
                 callee,
                 extra_args,
+                ..
             } => {
                 pending.push((&**input, child));
                 pending.push((&**callee, child));
@@ -2849,6 +2850,36 @@ mod regression_tests {
         };
         assert!(matches!(callee.node, ExprKind::Name(ref name) if name == "add"));
         assert_eq!(extra_args.len(), 2);
+    }
+
+    /// AZ-0121, slice 2: a pipeline whose right side is a call (`f(y)`, `f()`)
+    /// stores the callee with its own span, which ends before the parentheses,
+    /// while a bare right side (`f`, `m.f`) is the callee with the span of the
+    /// whole right side. The translation tells the two forms apart by that.
+    #[test]
+    fn the_pipeline_keeps_whether_its_right_side_is_a_call() {
+        for (source, called, extra) in [
+            ("r = 5 |> add(2)\n", true, 1),
+            ("r = 5 |> add()\n", true, 0),
+            ("r = 5 |> add\n", false, 0),
+            ("r = 5 |> m.f\n", false, 0),
+            ("r = 5 |> add(1) |> add(2)\n", true, 1),
+        ] {
+            let module = parse(source).expect("the source parses");
+            let (StmtKind::Assign { value, .. } | StmtKind::Let { value, .. }) =
+                &module.stmts[0].node
+            else {
+                panic!("expected an assignment statement");
+            };
+            let ExprKind::Pipeline {
+                callee, extra_args, ..
+            } = &value.node
+            else {
+                panic!("expected a pipeline expression");
+            };
+            assert_eq!(callee.span.end != value.span.end, called, "{source:?}");
+            assert_eq!(extra_args.len(), extra, "{source:?}");
+        }
     }
 }
 
