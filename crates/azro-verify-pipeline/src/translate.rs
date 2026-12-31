@@ -2571,6 +2571,16 @@ impl<'a> Builder<'a> {
         self.env.contains_key(name)
     }
 
+    /// Whether the ownership facts name `name`: a parameter, a local, an
+    /// owner or a reference of the function, which has a place in its frame.
+    /// A module-level binding has none (AZ-0149) — its value is loaded from
+    /// the slot of the module — so a `return`, an assignment or a call that
+    /// holds it records no use of a place for it: the replay of the facts
+    /// looks every name it receives up among the locals.
+    fn holds_a_place(&self, name: &str) -> bool {
+        self.is_defined(name)
+    }
+
     /// The ownership event of an assignment that stores a computed value
     /// into `name`: a write when `name` is a local already, and its
     /// declaration otherwise. The native entry defines a name nothing
@@ -4078,10 +4088,15 @@ impl<'a> Builder<'a> {
                         }
                         self.store_module_binding(name, &source_value, span);
                         self.env.insert(name.clone(), source_value);
-                        if defined {
+                        if !defined {
+                            script.local(name, at);
+                        } else if self.holds_a_place(source) {
                             script.copy(name, source, at);
                         } else {
-                            script.local(name, at);
+                            // The source is a module-level binding: the local
+                            // is written with a value that is no place of the
+                            // frame.
+                            script.write(name, at);
                         }
                     }
                     _ => {
@@ -4284,8 +4299,13 @@ impl<'a> Builder<'a> {
             _ => None,
         };
         let at = self.lines.position(span.start);
+        // A bare name that is a local of the function is returned by its
+        // name. A module-level binding is no local of the function: its
+        // return is recorded as the return of any other expression is.
         match expr.filter(|_| !printed).map(|expr| &expr.node) {
-            Some(ExprKind::Name(name)) => script.return_(Some(name), at),
+            Some(ExprKind::Name(name)) if self.holds_a_place(name) => {
+                script.return_(Some(name), at)
+            }
             Some(_) => {
                 let temp = self.fresh_name(".ret");
                 script.local(&temp, at);
@@ -6877,11 +6897,12 @@ impl<'a> Builder<'a> {
         }
         // The ownership fact of the call (AZ-0145): recorded after the reads
         // of its arguments, as the instruction follows their evaluation. The
-        // arguments it names are the locals a call reads by their name alone.
+        // arguments it names are the locals a call reads by their name alone;
+        // an argument that is a module-level binding is no place of the frame.
         let arguments = args
             .iter()
             .filter_map(|arg| match &arg.node {
-                ExprKind::Name(name) => Some(name.clone()),
+                ExprKind::Name(name) if self.holds_a_place(name) => Some(name.clone()),
                 _ => None,
             })
             .collect();
@@ -7851,6 +7872,19 @@ impl<'a> Builder<'a> {
                     return Ok(self.compute("k", literal, span));
                 }
                 let operand = self.expr(operand, script)?;
+                // A function value is no operand of the unary `-`: refused
+                // by name, as it is beside a binary operator, and not by the
+                // verifier of the Typed IR once the instruction is built on
+                // the box of the function.
+                if self.type_of(&operand) == Type::Function {
+                    return Err(Outside::new(
+                        &format!(
+                            "the unary operator `-` on {}",
+                            describe_type(&Type::Function)
+                        ),
+                        span,
+                    ));
+                }
                 // The unary `-` of a float value is `fneg` (slice R1d).
                 let op = if self.executable() && self.type_of(&operand) == Type::Float {
                     IrUnaryOp::FNeg

@@ -334,3 +334,25 @@ fn a_function_operand_of_an_arithmetic_operator_is_refused_by_name() {
     translated("fn double(x)\n    return x * 2\n? [double].map(f => f == f)\n");
     translated("fn double(x)\n    return x * 2\n? [double].map((f: function) => f)\n");
 }
+
+/// The unary `-` on a function value is refused by name, with the operator
+/// and the type, as `not f`, `f and true` and `1 if f else 2` are. Before,
+/// the negation was built on the box of the function and the verifier of the
+/// Typed IR refused it (`ineg needs int for operand 1 and got function`).
+#[test]
+fn the_unary_minus_on_a_function_value_is_refused_by_name() {
+    for source in [
+        "fn double(x)\n    return x * 2\n? [double].map((f: function) => -f)\n",
+        "fn double(x)\n    return x * 2\n? -double\n",
+    ] {
+        let diagnostic = refused(source);
+        assert!(
+            diagnostic
+                .message
+                .contains("the unary operator `-` on a function"),
+            "{source:?}: {diagnostic:?}"
+        );
+    }
+    // A function value stays a value of the other forms of the subset.
+    translated("fn double(x)\n    return x * 2\n? [double].map((f: function) => f)\n");
+}

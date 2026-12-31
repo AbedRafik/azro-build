@@ -1512,3 +1512,19 @@ run()
         assert_eq!(output.status.code(), Some(0), "{output:?}");
     }
 }
+
+/// A `mem explicit` function reads a scalar module-level binding: the box of
+/// `load.global` is unboxed to the kind of the binding through R16, and the
+/// function returns it. Before, the translation of the function stopped on a
+/// panic: the ownership facts of its body named the binding as a local of the
+/// function.
+#[test]
+fn a_mem_explicit_function_reads_a_scalar_module_level_binding_natively() {
+    let output = native_source(
+        "x = 5\nfn f() mem explicit -> int\n    return x\n? f()\n",
+        "explicit_module_binding",
+    );
+    assert_eq!(stdout_of(&output), "5\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
