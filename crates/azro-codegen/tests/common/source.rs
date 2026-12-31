@@ -116,6 +116,10 @@ pub const ACCEPTED_L1: &[&str] = &[
     "slice_list",
     "slice_empty",
     "slice_bound_type_error",
+    // The destructuring assignment (AZ-0156).
+    "syntax_destructure_list",
+    "syntax_destructure_dict",
+    "syntax_rest_destructure",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

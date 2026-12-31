@@ -337,7 +337,7 @@ fn a_clause_on_a_construct_the_translation_refuses_is_refused_by_name() {
         ),
         (
             "a destructuring `let`",
-            "fn f(n: int) -> int\n    requires n > 0\n    let [a, b] = [1, 2]\n    a\n\n? f(1)\n",
+            "fn f(n: int) -> int\n    requires n > 0\n    let [a, b] = n\n    a\n\n? f(1)\n",
         ),
     ];
     for (construct, source) in sources {

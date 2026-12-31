@@ -335,6 +335,18 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "slice_list",
         "accepted from source by the native entry (AZ-0066): a slice of a list is a new list built at run time by `list.new`, the bounds settled through `list.len`, and a walk of `list.get` and `list.append`, with a negative bound counting from the end and a step that may be negative; the driver waits for its hand-built fixture",
     ),
+    (
+        "syntax_destructure_dict",
+        "accepted from source by the native entry (AZ-0156): a dict pattern binds each name through `dict.get` by its key; the driver waits for its hand-built fixture",
+    ),
+    (
+        "syntax_destructure_list",
+        "accepted from source by the native entry (AZ-0156): a list pattern binds each name through `list.get` at its index, on a list literal or a tuple literal whose count the translation checks; the driver waits for its hand-built fixture",
+    ),
+    (
+        "syntax_rest_destructure",
+        "accepted from source by the native entry (AZ-0156): the rest of a list pattern is a new list built at run time by `list.new`, the length read through `list.len`, and a walk of `list.get` and `list.append`; the driver waits for its hand-built fixture",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -496,7 +508,7 @@ pub const TUPLE: Reason = Reason::translated(
     "a tuple",
 );
 pub const DESTRUCTURING: Reason = Reason::translated(
-    "a destructuring `let` of a list, a tuple or a dict: the translation has no rule for it; it waits for the managed heap (AZ-0099) and for the rule; no slice lifts it",
+    "a destructuring `let` the native entry still refuses (AZ-0156 translates the forms on a list literal, a tuple literal and a dict): a list pattern on a list whose length is not known before run time or a count that differs, since the count check stops the program with `list destructuring expected N value(s), got M`, an error no entry of the runtime raises (the raise of the Typed IR carries a code alone); a pattern inside an arm of an `if`; a pattern of the other kind than its value; no slice lifts it until an error service of the runtime raises a text",
     "a destructuring `let`",
 );
 pub const FOR_COLLECTION: Reason = Reason::translated(
@@ -614,11 +626,8 @@ const REFUSED_L1: &[Refused] = &[
     refused("string_escape_surrogate", &STRING_ESCAPE, 3, 4),
     refused("string_index", &STRING_INDEX, 3, 3),
     refused("string_interpolation", &STRING_INTERPOLATION, 5, 3),
-    refused("syntax_destructure_dict", &DESTRUCTURING, 2, 1),
-    refused("syntax_destructure_list", &DESTRUCTURING, 2, 1),
     refused("syntax_multiline_string", &BUILT_IN, 6, 3),
     refused("syntax_raise_try_finally", &TRY, 6, 1),
-    refused("syntax_rest_destructure", &DESTRUCTURING, 2, 1),
     refused("syntax_string_methods", &METHOD_CALL, 2, 3),
     refused("syntax_type_and_conversion", &BUILT_IN, 2, 3),
     refused("try_catch_runtime_error", &TRY, 3, 1),
@@ -816,8 +825,10 @@ fn every_reason_of_the_inventory_is_bound_by_a_test() {
         .collect();
     // Bound by its written programs alone: no case of the corpus imports a
     // module the native path does not know since `list` joined `math`
-    // (AZ-0121, slice 2).
+    // (AZ-0121, slice 2), and no case destructures with a count that differs
+    // or on a value the native entry refuses since AZ-0156.
     used.insert(IMPORT.text);
+    used.insert(DESTRUCTURING.text);
     let bound: BTreeSet<&str> = BOUND.iter().map(|reason| reason.text).collect();
     assert_eq!(
         used, bound,
@@ -874,7 +885,7 @@ fn every_case_of_the_class_is_refused_as_recorded(reason: &Reason) {
     // written programs alone: since `list` joined `math` (AZ-0121, slice 2),
     // no case of the corpus imports such a module.
     assert!(
-        count > 0 || *reason == IMPORT,
+        count > 0 || *reason == IMPORT || *reason == DESTRUCTURING,
         "no case of the inventory carries this reason: {}",
         reason.text
     );
@@ -946,7 +957,7 @@ reason! {
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
     a_slice_of_a_list_with_a_step_of_zero_is_refused_with_its_construct_and_its_position => SLICE_STEP_ZERO, "slice_step_zero", ["xs = [1, 2]\n? xs[::0]\n", 2, 8];
     a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
-    a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [a, b] = [10, 20]\n", 1, 1, "let {name} = {\"name\": \"Ada\"}\n", 1, 1];
+    a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];
     a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for c in \"abc\"\n    ? c\n", 1, 1, "for v in (10, 20)\n    ? v\n", 1, 1];
     an_index_of_a_str_is_refused => STRING_INDEX, "string_index", ["s = \"abc\"\n? s[0]\n", 2, 3];
     a_slice_of_a_str_is_refused => STRING_SLICE, "string_slice", ["s = \"abc\"\n? s[1:3]\n", 2, 3];

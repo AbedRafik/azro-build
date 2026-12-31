@@ -623,6 +623,18 @@ case!(
     slice_bound_type_error_compiles_from_source,
     "slice_bound_type_error"
 );
+case!(
+    syntax_destructure_list_compiles_from_source,
+    "syntax_destructure_list"
+);
+case!(
+    syntax_destructure_dict_compiles_from_source,
+    "syntax_destructure_dict"
+);
+case!(
+    syntax_rest_destructure_compiles_from_source,
+    "syntax_rest_destructure"
+);
 case!(syntax_closure_compiles_from_source, "syntax_closure");
 
 /// The closure tests of AZ-0066, slice 2: a program run natively, whose
@@ -818,11 +830,13 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// translate (AZ-0066: `slice_list`, `slice_empty` and
 /// `slice_bound_type_error`; `slice_step_zero` prints before it fails and
 /// is refused by name, since no entry of the runtime raises its error)
-/// joined L1.
+/// joined L1, and the three cases of the destructuring assignment joined
+/// L1 (AZ-0156: `syntax_destructure_list`, `syntax_destructure_dict` and
+/// `syntax_rest_destructure`).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 41);
-    assert_eq!(source::ACCEPTED_L1.len(), 57);
+    assert_eq!(source::ACCEPTED_L1.len(), 60);
 }
 
 macro_rules! refused {

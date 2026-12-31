@@ -166,30 +166,30 @@ mod outside_the_subset {
     }
 
     #[test]
-    fn test_list_destructuring() {
+    fn test_list_destructuring_then_an_interpolated_string_is_refused() {
         refused(
             r#"
             let [a, b, c] = [10, 20, 30]
             ? $"$a $b $c"
         "#,
             "the top level of the file",
-            "a destructuring `let`",
-            1,
-            1,
+            "an interpolated string",
+            2,
+            3,
         );
     }
 
     #[test]
-    fn test_dict_destructuring() {
+    fn test_dict_destructuring_then_an_interpolated_string_is_refused() {
         refused(
             r#"
             let {name, age} = {"name": "Alice", "age": 30}
             ? $"$name is $age"
         "#,
             "the top level of the file",
-            "a destructuring `let`",
-            1,
-            1,
+            "an interpolated string",
+            2,
+            3,
         );
     }
 
