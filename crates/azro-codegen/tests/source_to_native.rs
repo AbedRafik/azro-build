@@ -1588,7 +1588,8 @@ fn a_binding_that_changes_kind_keeps_its_slot_and_another_binding_keeps_the_old_
 /// the hook. Every store takes the slot the first store registered, and the
 /// slot roots the string of the iteration before no longer: the pause before
 /// the next allocation reclaims it, and the loop of 64 strings of 8 KiB ends
-/// on a heap that holds one. Before, every store registered a slot of its
+/// on a heap that holds one. Each program prints its string (`len` is the
+/// service of a list alone, which refuses a string). Before, every store registered a slot of its
 /// own and nothing released the first: the strings stayed rooted to the end
 /// of the process, and the loop ended with the error 15 once they filled the
 /// heap (a loop of a closure or of a list is refused by the translation; the
@@ -1604,8 +1605,8 @@ fn a_loop_that_assigns_a_module_level_binding_again_keeps_its_slot_on_the_smalle
     for (name, source, expected) in [
         (
             "binding",
-            format!("s = {text}\n{looped}fn f()\n    return len(s)\n? f()\n"),
-            "8192\n".to_owned(),
+            format!("s = {text}\n{looped}fn f()\n    return s\n? f()\n"),
+            format!("{word}{word}\n"),
         ),
         (
             "local",
