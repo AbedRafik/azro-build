@@ -505,7 +505,10 @@ fn a_first_assignment_of_a_new_name_in_a_verified_file_is_refused_by_name_with_t
 
     let (ok, out, err) = azroc(&["check", &file]);
     assert!(!ok, "`check` exits 1: {out}{err}");
-    assert!(out.lines().any(|line| line == diagnostic), "the diagnostic line: {out}");
+    assert!(
+        out.lines().any(|line| line == diagnostic),
+        "the diagnostic line: {out}"
+    );
     assert!(
         err.contains("a verified file that the verification refuses")
             && err.contains("no artifact is permitted"),

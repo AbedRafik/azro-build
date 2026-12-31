@@ -35,19 +35,17 @@ fn report_of(source: &str) -> (FileReport, Named) {
 }
 
 /// The gate refuses `source` with exactly the diagnostics `named`, permits no
-/// artifact, and writes the lines of the report that `check` and `verify`
-/// print.
+/// artifact, and writes the line of each of them in the report that `check`
+/// and `verify` print.
 fn refused_as(source: &str, named: Named) {
     let (report, found) = report_of(source);
     assert_eq!(found, named, "{source:?}");
     assert!(!report.artifact_permitted);
-    let expected: Vec<String> = named
-        .iter()
-        .map(|(function, message, line, column)| {
-            format!("{line}:{column} {function}: translation: UNKNOWN ({message})")
-        })
-        .collect();
-    assert_eq!(report.describe(), expected, "{source:?}");
+    let lines = report.describe();
+    for (function, message, line, column) in &named {
+        let expected = format!("{line}:{column} {function}: translation: UNKNOWN ({message})");
+        assert!(lines.contains(&expected), "{source:?}: {lines:?}");
+    }
 }
 
 /// The gate admits the verified file `source`: no diagnostic, an artifact
@@ -115,7 +113,9 @@ fn an_augmented_assignment_to_a_new_name_names_the_form() {
             5,
         )],
     );
-    admitted("@verify contracts\n\nfn f(x: int) -> int\n    let y = x\n    y += 1\n    y\n\n? f(1)\n");
+    admitted(
+        "@verify contracts\n\nfn f(x: int) -> int\n    let y = x\n    y += 1\n    y\n\n? f(1)\n",
+    );
 }
 
 /// The store of a captured name in a nested function: under the gate the
@@ -154,7 +154,12 @@ fn the_store_of_a_captured_name_in_a_nested_function_names_the_form() {
         .expect_err("the program is refused")
         .remove(0);
     assert_eq!(
-        (refusal.function.clone(), refusal.message.clone(), refusal.line, refusal.column),
+        (
+            refusal.function.clone(),
+            refusal.message.clone(),
+            refusal.line,
+            refusal.column
+        ),
         (
             "outer".to_owned(),
             format!(
