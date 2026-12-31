@@ -709,6 +709,19 @@ pub fn translate_admitted(
         .map(|translated| translated.module)
 }
 
+/// Verifies the Typed IR of a translated file with the structural verifier of
+/// `azro-ir` ([`azro_ir::verify::verify_module`]): the check the lowering
+/// runs before it lowers. `translated` is the translation of one file
+/// ([`translate_module_with_ownership`]); the result is `Ok(())` when the
+/// verifier admits its Typed IR, otherwise the report of the verifier. Needs
+/// no LLVM, so a command that answers without codegen reaches the verifier
+/// through here.
+pub fn verify_translated(
+    translated: &TranslatedModule,
+) -> Result<(), azro_ir::verify::VerifierError> {
+    azro_ir::verify::verify_module(&translated.module)
+}
+
 /// The refusal of the translation of the module body: the construct is a
 /// statement of the top level of the file, so the gate names it as the top
 /// level names it ([`translate::describe_top_level_at`]) and not as a
@@ -1249,5 +1262,40 @@ pub fn op_name(op: BinOp) -> &'static str {
         BinOp::NotIn => "not in",
         BinOp::Is => "is",
         BinOp::IsNot => "is not",
+    }
+}
+
+#[cfg(test)]
+mod verify_translated_tests {
+    use super::*;
+
+    /// The Typed IR of a file that translates is admitted; once the callee of
+    /// a call is no longer a function of the module, the verifier refuses the
+    /// module with its report.
+    #[test]
+    fn a_translated_file_is_admitted_and_a_callee_outside_its_module_is_refused() {
+        let source = "fn inc(x: int) -> int\n    x + 1\n\n? inc(1)\n";
+        let module = azro_parser::parse(source).expect("the file parses");
+        let mut translated = translate_module_with_ownership(&module, "inc", source)
+            .expect("an ordinary file translates");
+        assert_eq!(
+            verify_translated(&translated).map_err(|report| report.to_string()),
+            Ok(())
+        );
+        // The function `inc` leaves the module: the call of the module body
+        // names a function the module no longer holds.
+        translated
+            .module
+            .functions
+            .retain(|function| function.name.as_str() != "inc");
+        let report = verify_translated(&translated).expect_err("the verifier refuses the module");
+        assert_eq!(report.id, "V2");
+        assert!(
+            report
+                .message
+                .contains("call names @inc, which is not a function of the module"),
+            "{}",
+            report.message
+        );
     }
 }
