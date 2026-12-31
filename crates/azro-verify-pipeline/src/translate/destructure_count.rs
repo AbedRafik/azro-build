@@ -76,7 +76,7 @@ impl<'a> Builder<'a> {
         });
         self.start(raise);
         let head = format!(
-            "list destructuring expected {} value(s), got ",
+            "value error: list destructuring expected {} value(s), got ",
             if rest {
                 format!("at least {names}")
             } else {

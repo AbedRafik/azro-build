@@ -106,7 +106,7 @@ fn a_list_of_a_run_time_length_is_checked_at_run_time() {
     assert!(text.contains("ieq"), "{text}");
     assert!(text.contains("const.int 9"), "{text}");
     assert!(
-        text.contains("const.str \"list destructuring expected 2 value(s), got \""),
+        text.contains("const.str \"value error: list destructuring expected 2 value(s), got \""),
         "{text}"
     );
     assert_eq!(text.matches("value.text").count(), 1, "{text}");
@@ -127,7 +127,9 @@ fn a_rest_is_admitted_when_the_length_is_at_least_the_names() {
     assert_eq!(text.matches("list.len").count(), 1, "{text}");
     assert!(text.contains("ige"), "{text}");
     assert!(
-        text.contains("const.str \"list destructuring expected at least 1 value(s), got \""),
+        text.contains(
+            "const.str \"value error: list destructuring expected at least 1 value(s), got \""
+        ),
         "{text}"
     );
     assert_eq!(text.matches("list.append").count(), 1, "{text}");
