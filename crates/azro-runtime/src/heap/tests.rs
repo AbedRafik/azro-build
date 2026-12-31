@@ -147,6 +147,65 @@ mod scenarios {
     const HEAP_BYTES: usize = 8 * 1024 * 1024;
     const TINY_HEAP_BYTES: usize = 1024 * 1024;
 
+    /// Three strings of 80 KiB kept on the smallest heap: the shape of the
+    /// two tests of AZ-0173 that follow, one child process each (a second
+    /// start of the heap in one process is not what a program does).
+    fn three_large_strings() -> (
+        Box<AzroThread>,
+        Vec<crate::explicit::rooted::Rooted<ManagedString>>,
+    ) {
+        let mut ctx = bound(heap::MIN_HEAP_BYTES);
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            kept.push(
+                heap::new_string(&mut ctx, &vec![b'x'; 80 * 1024])
+                    .expect("a string of 80 KiB is served"),
+            );
+        }
+        (ctx, kept)
+    }
+
+    /// AZ-0173: a collection the runtime requests over large objects that
+    /// fill the smallest heap ends at once, and the small allocation that
+    /// finds no block after it is refused with the error 15 at once. Before
+    /// the guard the request of a large object never returned; these two
+    /// steps are the pause itself over large objects alone.
+    #[test]
+    fn a_collection_and_a_small_allocation_over_large_objects_end_at_once() {
+        in_child_process(
+            "a_collection_and_a_small_allocation_over_large_objects_end_at_once",
+            || {
+                let (mut ctx, _kept) = three_large_strings();
+                assert_eq!(
+                    heap::collect(&mut ctx),
+                    Ok(true),
+                    "the collection over large objects alone ends"
+                );
+                let error = heap::new_string(&mut ctx, b"small")
+                    .expect_err("no block is left for a small string");
+                assert_eq!(error, HeapError::OutOfMemory);
+                assert_eq!(ctx.pending_error, err::OUT_OF_MEMORY);
+            },
+        );
+    }
+
+    /// AZ-0173: the same pause ends under the hook of the heap, which
+    /// collects before every allocation.
+    #[test]
+    fn a_collection_and_a_small_allocation_over_large_objects_end_at_once_under_the_hook() {
+        in_child_process_with(
+            "a_collection_and_a_small_allocation_over_large_objects_end_at_once_under_the_hook",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            || {
+                let (mut ctx, _kept) = three_large_strings();
+                assert!(heap::collect(&mut ctx).expect("the collection runs"));
+                let error = heap::new_string(&mut ctx, b"small")
+                    .expect_err("no block is left for a small string");
+                assert_eq!(error, HeapError::OutOfMemory);
+            },
+        );
+    }
+
     /// AZ-0173: a large object (above 16 KiB, the large-object space) that
     /// the heap cannot hold while it keeps live data is refused with the
     /// error 15 at once, by the guard of the runtime before MMTk is asked
