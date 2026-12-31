@@ -1973,15 +1973,18 @@ fn a_signal_in_the_body_of_a_finally_is_refused_by_name() {
 /// of the maker lets the first round go) and the arm `else` stores a static
 /// string into `s`, which empties the slot of `s`. A built string of 128,000
 /// bytes is then asked for: with the string of the first round gone, 96,000
-/// bytes are live and it fits on the heap of 312k. With the branch on a
-/// constant the string of the first round stays rooted in the slot and the
-/// program does not end within the limit of the harness: with large strings
-/// alone on the smallest heap the collector does not end the pause the string
-/// asked for needs (AZ-0173; the dispatch 53006075245). A list asked for in
-/// its place is refused at once where a small list is kept live, but then the
-/// program without the mutation does not end either (the dispatch
-/// 53008031157). A list in place of the string of the loop is refused: a loop
-/// may not assign a binding that holds a boxed value (RTMEM-37).
+/// bytes are live and the heap of 312k holds it. With the branch on a constant
+/// the string of the first round stays rooted in the slot: 192,000 bytes are
+/// live, the heap cannot hold the string asked for, and the runtime refuses it
+/// with the error 15 after one collection (AZ-0173). Before that refusal of
+/// the runtime the program did not end within the limit of the harness: the
+/// collector did not end its pause over a string asked for among large
+/// strings alone (the dispatch 53006075245). A list asked for in its place is
+/// refused at once under the mutation even before AZ-0173 where a small list
+/// is kept live, but then the program without the mutation does not end
+/// either (the dispatch 53008031157). A list in place of the string of the
+/// loop is refused: a loop may not assign a binding that holds a boxed value
+/// (RTMEM-37).
 #[test]
 fn a_scalar_store_to_a_module_level_binding_frees_the_string_of_its_slot() {
     let text = |byte: char, len: usize| std::iter::repeat_n(byte, len).collect::<String>();
