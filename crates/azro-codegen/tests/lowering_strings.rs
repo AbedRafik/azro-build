@@ -2027,3 +2027,166 @@ fn the_interpolated_string_calls_r51_once_per_spelled_part_and_r18_once_per_join
     );
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
+
+/// The three operands of a conditional branch ending a block: its condition,
+/// the label taken when the condition holds and the label taken otherwise.
+fn branch<'t>(label: &str, terminator: &'t str) -> (&'t str, &'t str, &'t str) {
+    let rest = terminator.strip_prefix("br i1 ").unwrap_or_else(|| {
+        panic!("the block {label} does not end in a conditional branch: {terminator}")
+    });
+    let mut operands = rest.split(", label %");
+    (
+        operands.next().unwrap_or_default(),
+        operands.next().unwrap_or_default(),
+        operands.next().unwrap_or_default(),
+    )
+}
+
+/// The private word of the global root table the condition `on` of a branch
+/// ends a block with, as the lowering writes it when the branch decides on the
+/// handle a module-level binding owns: `on` is a value defined by
+/// `icmp ne i64 <X>, 0` where `<X>` is defined by a load of one
+/// `@azro.global.handle.<word>` of the module; `None` when the condition is
+/// anything else. The block is found by its own condition: the names of two
+/// blocks are never compared (a site writes its block `global.plain` before
+/// its block `global.carry`, and two sites of one binding name two loads).
+fn handle_word_of(lines: &[&str], on: &str) -> Option<String> {
+    if !on.starts_with('%') {
+        return None;
+    }
+    let compare = format!("{on} = icmp ne i64 ");
+    let compared = lines
+        .iter()
+        .copied()
+        .find(|line| line.starts_with(&compare))?;
+    let loaded = compared.strip_prefix(&compare)?.strip_suffix(", 0")?;
+    let load = format!("{loaded} = load i64, ptr @azro.global.handle.");
+    let line = lines.iter().copied().find(|line| line.starts_with(&load))?;
+    // The word ends at the alignment that follows it (`global.g, align 4`).
+    let word = line[load.len()..].split(',').next().unwrap_or_default();
+    Some(word.trim().to_owned())
+}
+
+/// AZ-0160 (C5 of the review VERIFY-81): each branch on the slot of a
+/// module-level binding is taken on the handle the binding owns, by a
+/// condition of its own. In the block `global.plain` of a store site (a box
+/// that carries no handle empties the slot the binding owns or is stored as
+/// it is) and in the block `global.carry` (a box that carries a handle takes
+/// the slot or registers one), the operand of the `br i1` is defined by the
+/// comparison of the private word of the binding with zero, and that word
+/// alone is loaded: no constant reaches a `br i1`. A branch on a constant
+/// changes which values stay rooted and which service runs, and no other
+/// call of the text changes: the condition alone binds it. Every site has a
+/// block `global.plain`; a site whose operand is built by `fn.ref` carries
+/// no handle by construction and has no block `global.carry`.
+#[test]
+fn a_store_of_a_module_level_binding_branches_on_the_handle_of_its_slot() {
+    let _guard = lock();
+    let make = "fn make(n)\n    return x => x + n\n";
+    // (tag, source, blocks `global.plain`, blocks `global.carry`, declared words)
+    for (tag, source, plains, carries, words) in [
+        (
+            "list_then_scalar",
+            "xs = [1, 2]\nxs = 5\nfn f()\n    return xs\n? f()\n".to_owned(),
+            2,
+            2,
+            1,
+        ),
+        (
+            "scalar_then_list",
+            "xs = 5\nxs = [1, 2]\nfn f()\n    return xs\n? f()\n".to_owned(),
+            2,
+            2,
+            1,
+        ),
+        // A lambda that captures nothing is built by `fn.ref`: its site has
+        // no kind test and no block `global.carry`.
+        (
+            "lambda_then_scalar",
+            "h = x => x * 2\nh = 5\nfn f()\n    return h\n? f()\n".to_owned(),
+            2,
+            1,
+            1,
+        ),
+        (
+            "closure_then_scalar",
+            format!("{make}g = make(2)\ng = 5\nfn f()\n    return g\n? f()\n"),
+            2,
+            2,
+            1,
+        ),
+        // A destructuring binds two bindings: four sites over two words. A
+        // function reads a binding through a form that accepts any kind: a
+        // call of a binding that holds an `int` is refused by the translation.
+        (
+            "two_bindings",
+            format!(
+                "{make}let [g, h] = [make(2), make(3)]\ng = 5\nh = 5\nfn f()\n    return g + h\n? f()\n"
+            ),
+            4,
+            4,
+            2,
+        ),
+    ] {
+        let options = source::options(tag);
+        let compiled = compile_source(&source, tag, &options).expect("the source compiles");
+        let text = &compiled.ir_before;
+        let body = function_text(text, "module");
+        let lines: Vec<&str> = body.lines().map(str::trim_start).collect();
+        // The private word of every module-level binding of the program.
+        let declared: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("@azro.global.handle.") && line.contains(" = "))
+            .map(|line| {
+                line.strip_prefix("@azro.global.handle.")
+                    .and_then(|rest| rest.split_once(" = "))
+                    .map_or("", |(word, _)| word)
+            })
+            .collect();
+        assert_eq!(declared.len(), words, "{tag}: the words declared\n{text}");
+        let mut loaded = Vec::new();
+        let mut plain = 0;
+        let mut carry = 0;
+        for (label, block_lines) in blocks(body) {
+            let Some(terminator) = block_lines.last().copied() else {
+                continue;
+            };
+            let site = label.starts_with("global.plain") || label.starts_with("global.carry");
+            if !site {
+                continue;
+            }
+            let (on, taken, other) = branch(&label, terminator);
+            if label.starts_with("global.plain") {
+                assert!(
+                    taken.starts_with("global.empty") && other.starts_with("global.as.is"),
+                    "{tag}: {terminator}\n{body}"
+                );
+                plain += 1;
+            } else {
+                assert!(
+                    taken.starts_with("global.store") && other.starts_with("global.register"),
+                    "{tag}: {terminator}\n{body}"
+                );
+                carry += 1;
+            }
+            let word = handle_word_of(&lines, on).unwrap_or_else(|| {
+                panic!(
+                    "{tag}: the block {label} does not branch on the handle the binding owns: {terminator}\n{body}"
+                )
+            });
+            assert!(
+                declared.contains(&word.as_str()),
+                "{tag}: the block {label} branches on {word}, the word of no binding of the program\n{body}"
+            );
+            loaded.push(word);
+        }
+        assert_eq!(plain, plains, "{tag}: the blocks `global.plain`\n{body}");
+        assert_eq!(carry, carries, "{tag}: the blocks `global.carry`\n{body}");
+        for word in declared {
+            assert!(
+                loaded.iter().any(|loaded| loaded.as_str() == word),
+                "{tag}: no branch loads the word {word}\n{body}"
+            );
+        }
+    }
+}
