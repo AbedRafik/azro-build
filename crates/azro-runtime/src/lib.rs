@@ -3832,7 +3832,10 @@ mod error_entries {
         unsafe {
             assert_eq!(azro_err_restore(&mut *ctx, 0, &text), err::INTERNAL);
             assert_eq!(azro_err_restore(&mut *ctx, 1, &other), err::INTERNAL);
-            assert_eq!(azro_err_restore(&mut *ctx, 1, std::ptr::null()), err::INTERNAL);
+            assert_eq!(
+                azro_err_restore(&mut *ctx, 1, std::ptr::null()),
+                err::INTERNAL
+            );
         }
         assert_eq!(ctx.pending_error, err::INTERNAL);
     }
@@ -3840,10 +3843,34 @@ mod error_entries {
     #[test]
     fn a_raised_value_is_the_type_error_with_the_text_of_the_print() {
         let cases: [(AzroValue, &str); 5] = [
-            (AzroValue { meta: u64::from(kind::INT), payload: 3 }, "3"),
-            (AzroValue { meta: u64::from(kind::FLOAT), payload: 2.5f64.to_bits() }, "2.5"),
-            (AzroValue { meta: u64::from(kind::BOOL), payload: 1 }, "true"),
-            (AzroValue { meta: u64::from(kind::NONE), payload: 0 }, "null"),
+            (
+                AzroValue {
+                    meta: u64::from(kind::INT),
+                    payload: 3,
+                },
+                "3",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::FLOAT),
+                    payload: 2.5f64.to_bits(),
+                },
+                "2.5",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::BOOL),
+                    payload: 1,
+                },
+                "true",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::NONE),
+                    payload: 0,
+                },
+                "null",
+            ),
             (static_str("negative"), "negative"),
         ];
         for (value, printed) in cases {
@@ -3859,12 +3886,21 @@ mod error_entries {
     #[test]
     fn the_take_without_a_pending_error_is_an_internal_error() {
         let mut ctx = context();
-        let mut out = AzroValue { meta: 0, payload: 0 };
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
         // SAFETY: `ctx` is a live thread state; `out` is a 16-byte slot.
         let status = unsafe { azro_err_take(&mut *ctx, &mut out) };
         assert_eq!(status, err::INTERNAL);
         assert_eq!(ctx.pending_error, err::INTERNAL);
-        assert_eq!(out, AzroValue { meta: 0, payload: 0 });
+        assert_eq!(
+            out,
+            AzroValue {
+                meta: 0,
+                payload: 0
+            }
+        );
     }
 
     /// On a target with the heap: the take answers a built string, clears
@@ -3873,7 +3909,10 @@ mod error_entries {
     #[test]
     fn the_take_hands_the_text_back_as_a_managed_string_and_clears_the_slot() {
         let mut ctx = context();
-        let mut out = AzroValue { meta: 0, payload: 0 };
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
         let mut initialized = false;
         // SAFETY: `ctx` is a live thread state; `out` is a 16-byte slot.
         unsafe {
