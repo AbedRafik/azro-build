@@ -135,7 +135,7 @@ fn the_refusals_name_the_construct() {
         // A part outside the subset is refused as that construct, at the string.
         (
             "? $\"${1 |> twice}\"\n",
-            "a pipeline whose right side is not a call",
+            "which is not a function of the file",
             1,
             3,
         ),
