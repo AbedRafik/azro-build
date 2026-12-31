@@ -1659,7 +1659,7 @@ fn a_module_level_binding_registers_once_and_stores_into_its_slot_afterwards() {
         let options = source::options(tag);
         let compiled = compile_source(&source, tag, &options).expect("the source compiles");
         let text = &compiled.ir_before;
-        let body = function_text(text, abi::PROGRAM_ENTRY);
+        let body = function_text(text, "module");
         // A call of a service assigns its status: the line names the call
         // after its result; the declaration of the module names no call.
         assert_eq!(
@@ -1708,7 +1708,7 @@ fn a_module_level_binding_registers_once_and_stores_into_its_slot_afterwards() {
                 .nth(1)
                 .and_then(|rest| rest.split('(').next())
                 .unwrap_or("");
-            if name == abi::PROGRAM_ENTRY {
+            if name.ends_with("_7_module") {
                 continue;
             }
             assert!(
