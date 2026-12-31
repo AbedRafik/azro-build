@@ -42,6 +42,11 @@
 //! `<class K>`; R35 refuses an instance operand under `==` with the
 //! interpreter's type error; R13 refuses a class box as not callable.
 //!
+//! R3 and R44 spell a value through one function, [`value_text`]: the print
+//! writes its text and one line, and the `raise` of a value (R44) stores it
+//! after `type error: `, so a value of any kind is raised in the words the
+//! language prints it (AZ-0157).
+//!
 //! Every `extern "C"` symbol is a service of 6.2 with its exact C name; no
 //! Rust type crosses the boundary (7). R1 to R17 create no managed object;
 //! the managed heap lives in [`heap`], which R1 starts, R2 stops, R18 is
@@ -61,6 +66,7 @@ use std::ptr::NonNull;
 
 use azro_diagnostics::RuntimeError;
 use explicit::rooted::{ManagedRef, RootStructure, Rooted};
+use heap::HeapError;
 
 /// Major number of the ABI (`azro_abi_version_1 >> 16`), section 7.
 pub const ABI_MAJOR_VERSION: i32 = 1;
@@ -599,6 +605,12 @@ pub(crate) fn format_box(value: &AzroValue) -> Result<Vec<u8>, String> {
         return Ok(bytes.to_vec());
     }
     if kind == kind::FUNCTION || kind == kind::NATIVE_FUNCTION {
+        // A null payload names no descriptor (as R13 refuses a function box
+        // whose descriptor is null): read as a pointer it would be a wild
+        // read, so the box is refused here by its kind.
+        if value.payload == 0 {
+            return Err(format!("function box with kind {kind} names no descriptor"));
+        }
         // SAFETY: the payload is the address of a static descriptor (4.4).
         let (name, len) = unsafe {
             let descriptor = &*(value.payload as *const AzroFnDesc);
@@ -749,6 +761,12 @@ pub unsafe extern "C" fn azro_rt_shutdown(ctx: *mut AzroThread) {
 
 /// R3: `azro_status_t azro_io_print_value(azro_thread_t* ctx, const azro_value_t* value)`.
 ///
+/// Writes the value to stdout as the language prints it, through
+/// [`value_text`], then one line (PRN-3). A box the runtime cannot spell is
+/// `AZ_ERR_INTERNAL`: a box of a kind the language has no value of, or one
+/// whose handle names no live object, because the compiler released a handle
+/// it still prints or built the box itself (M7).
+///
 /// # Safety
 ///
 /// `ctx` is a live thread state of this runtime; `value` points to a box
@@ -766,280 +784,209 @@ pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const
                 )),
             );
         };
-        // A managed string is read through its handle, by the runtime alone
-        // (M7): its bytes are never an address generated code holds.
-        if box_.kind() == kind::STR {
-            return print_managed_string(ctx, box_);
-        }
-        // A list is read through its handle too (M7): the runtime walks its
-        // elements and formats them as the retired interpreter did.
-        if box_.kind() == kind::LIST {
-            return print_managed_list(ctx, box_);
-        }
-        // A dict is read through its handle the same way (AZ-0099, slice 4d).
-        if box_.kind() == kind::DICT {
-            return print_managed_dict(ctx, box_);
-        }
-        // A tuple is read through its handle as a list is (AZ-0159).
-        if box_.kind() == kind::TUPLE {
-            return print_managed_tuple(ctx, box_);
-        }
-        // A closure names its descriptor through its environment (AZ-0066,
-        // slice 2): the handle of the box is read by the runtime alone (M7).
-        if box_.kind() == kind::FUNCTION && box_.meta & kind::FUNCTION_CLOSURE != 0 {
-            return print_closure(ctx, box_);
-        }
-        // An instance and a class are read through their handles too
-        // (AZ-0158, the decision (453)): the name of the class comes from the
-        // static descriptor the class object names.
-        if box_.kind() == kind::INSTANCE {
-            return print_instance(ctx, box_);
-        }
-        if box_.kind() == kind::CLASS {
-            return print_class(ctx, box_);
-        }
-        let Some(mut text) = format_box(box_).ok() else {
-            return set_error(
+        // SAFETY: `ctx` is a live thread state of this runtime (the contract
+        // of R3).
+        match value_text(unsafe { &mut *ctx }, box_) {
+            Ok(mut text) => {
+                // PRN-3: print writes the value and a line, as the interpreter does.
+                text.push(b'\n');
+                write_stdout(ctx, &text)
+            }
+            Err(error) => set_error(
                 ctx,
                 err::INTERNAL,
                 internal(format_args!(
-                    "azro_io_print_value received an invalid box of kind {}",
-                    box_.kind()
+                    "azro_io_print_value received {}",
+                    unspellable(box_, &error)
                 )),
-            );
-        };
-        // PRN-3: print writes the value and a line, as the interpreter does.
-        text.push(b'\n');
-        write_stdout(ctx, &text)
+            ),
+        }
     })
 }
 
-/// R3 on a function box flagged as a closure (AZ-0066, slice 2): the name
-/// of the lifted function, read from the static descriptor its environment
-/// names through its handle, then the line; the text is that of a function
-/// of the program (`<function <name>>`). A handle that names no environment
-/// is an internal error.
-fn print_closure(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
-    // SAFETY: `ctx` is a live thread state of this runtime (the contract of R3).
-    let text = match heap::environment_descriptor(unsafe { &mut *ctx }, value.payload) {
-        Ok(address) if address != 0 => {
-            // The descriptor is read by `format_box`, as for a function box.
-            match format_box(&AzroValue {
-                meta: u64::from(kind::FUNCTION),
-                payload: address,
-            }) {
-                Ok(mut text) => {
-                    text.push(b'\n');
-                    Ok(text)
-                }
-                Err(detail) => Err(detail),
-            }
-        }
-        Ok(_) => Err("an environment names no descriptor".to_owned()),
-        Err(error) => Err(error.text().to_owned()),
-    };
-    match text {
-        Ok(text) => write_stdout(ctx, &text),
-        Err(detail) => set_error(
-            ctx,
-            err::INTERNAL,
-            internal(format_args!(
-                "azro_io_print_value received a closure whose name cannot be read: {detail}"
-            )),
-        ),
+/// The text of the box `value` as the language prints it, without the line:
+/// the one spelling of a value, shared by the print (R3), the `raise` of a
+/// value (R44) and every service that names a value in a text. A box of a
+/// kind that carries a handle is read through the managed heap, by the
+/// runtime alone (M7): a managed string by its bytes; a list, a dict or a
+/// tuple as the retired interpreter formatted them, each element as a nested
+/// value; a closure (a function box flagged [`kind::FUNCTION_CLOSURE`]) by
+/// the name in the static descriptor its environment names; an instance as
+/// `<K instance>` and a class as `<class K>`, `K` read from the static class
+/// descriptor the class object names. Any other box is spelled by
+/// [`format_box`]. [`reads_the_heap`] names the kinds that come to the heap.
+///
+/// Nothing here allocates on the managed heap and nothing collects (M2, M3):
+/// the text is built in host memory, and a reference read through a handle
+/// identifies its object for the whole call. The error is the refusal of the
+/// heap for a handle it cannot read, which the heap records in the thread
+/// state as every entry does, or the detail of a box no arm spells; the
+/// service that called composes its own internal error from it through
+/// [`unspellable`].
+pub(crate) fn value_text(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, HeapError> {
+    match value.kind() {
+        kind::STR => heap::with_string_handle(ctx, value.payload, <[u8]>::to_vec),
+        kind::LIST => format_list_box(ctx, value),
+        kind::DICT => format_dict_box(ctx, value),
+        kind::TUPLE => format_tuple_box(ctx, value),
+        // A closure names its descriptor through its environment (AZ-0066,
+        // slice 2): the handle of the box is read by the runtime alone (M7).
+        kind::FUNCTION if value.meta & kind::FUNCTION_CLOSURE != 0 => closure_text(ctx, value),
+        // An instance and a class are read through their handles too
+        // (AZ-0158): the name of the class comes from the static descriptor
+        // the class object names.
+        kind::INSTANCE => format_instance_box(ctx, value),
+        kind::CLASS => format_class_box(ctx, value),
+        _ => format_box(value).map_err(HeapError::Runtime),
     }
 }
 
-/// R3 on a box of kind `AZVK_STR`: the bytes of the managed string through
-/// its handle, then the line. A handle that names no live string is an
-/// internal error: the compiler released a handle it still prints, or the
-/// box was never built by R18.
-fn print_managed_string(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
-    // SAFETY: `ctx` is a live thread state of this runtime (the contract of R3).
-    let text = heap::with_string_handle(unsafe { &mut *ctx }, value.payload, |bytes| {
-        // PRN-3: the value and a line.
-        let mut text = bytes.to_vec();
-        text.push(b'\n');
-        text
-    });
-    match text {
-        Ok(text) => write_stdout(ctx, &text),
-        Err(error) => set_error(
-            ctx,
-            err::INTERNAL,
-            internal(format_args!(
-                "azro_io_print_value received a box of kind {} it cannot read: {}",
-                kind::STR,
-                error.text()
-            )),
-        ),
-    }
+/// Whether the text of the box `value` is read through the managed heap
+/// ([`value_text`]): the kinds that carry a handle in `payload` ([`kind::STR`],
+/// [`kind::LIST`], [`kind::DICT`], [`kind::TUPLE`], [`kind::INSTANCE`],
+/// [`kind::CLASS`]), and a function box flagged as a closure, whose handle
+/// names its environment. The text of any other box is its own two words.
+fn reads_the_heap(value: &AzroValue) -> bool {
+    matches!(
+        value.kind(),
+        kind::STR | kind::LIST | kind::DICT | kind::TUPLE | kind::INSTANCE | kind::CLASS
+    ) || (value.kind() == kind::FUNCTION && value.meta & kind::FUNCTION_CLOSURE != 0)
 }
 
-/// R3 on a box of kind `AZVK_LIST`: the list through its handle, formatted
-/// as the retired interpreter printed it, then the line. A handle that names
-/// no live list is an internal error: the compiler released a handle it still
-/// prints, or the box was never built by R23.
-fn print_managed_list(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
-    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
-    // R3).
-    let text = format_list_box(unsafe { &mut *ctx }, value);
-    match text {
-        Ok(mut text) => {
-            // PRN-3: the value and a line.
-            text.push(b'\n');
-            write_stdout(ctx, &text)
-        }
-        Err(error) => set_error(
-            ctx,
-            err::INTERNAL,
-            internal(format_args!(
-                "azro_io_print_value received a box of kind {} it cannot read: {}",
-                kind::LIST,
-                error
-            )),
-        ),
+/// The box `value` a service could not spell, in the words of the internal
+/// error of that service (`<service> received <this>`): a box whose text is
+/// read through the managed heap and could not be names its kind and the
+/// text of the error, and a closure its name; a box of any other kind is
+/// invalid and is named by its kind alone, as every service refuses a box
+/// of a kind the language has no value of.
+fn unspellable(value: &AzroValue, error: &HeapError) -> String {
+    if !reads_the_heap(value) {
+        return format!("an invalid box of kind {}", value.kind());
     }
+    if value.kind() == kind::FUNCTION {
+        return format!("a closure whose name cannot be read: {}", error.text());
+    }
+    format!(
+        "a box of kind {} it cannot read: {}",
+        value.kind(),
+        error.text()
+    )
 }
 
-/// The text of the list the handle of `value` names, without the line.
-fn format_list_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, String> {
-    let list = heap::list_of_handle(ctx, value.payload).map_err(|error| error.text())?;
+/// The text of a closure, a function box flagged [`kind::FUNCTION_CLOSURE`]
+/// (AZ-0066, slice 2): the name of the lifted function, read from the static
+/// descriptor its environment names through the handle of the box. The text
+/// is that of a function of the program (`<function <name>>`). A handle that
+/// names no live environment is the refusal of the heap; an environment that
+/// names no descriptor is a fault of the heap.
+fn closure_text(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, HeapError> {
+    closure_name(heap::environment_descriptor(ctx, value.payload)?)
+}
+
+/// The text of the lifted function whose static descriptor is at `address`,
+/// read as a function box names one: `<function <name>>`. A zero address
+/// names no descriptor, a fault of the heap; read as a pointer it would be
+/// a wild read.
+fn closure_name(address: u64) -> Result<Vec<u8>, HeapError> {
+    if address == 0 {
+        return Err(HeapError::Runtime(
+            "an environment names no descriptor".to_owned(),
+        ));
+    }
+    format_box(&AzroValue {
+        meta: u64::from(kind::FUNCTION),
+        payload: address,
+    })
+    .map_err(HeapError::Runtime)
+}
+
+/// Writes the name of the closure whose environment the reference
+/// `reference` names, for a closure inside a container: the text
+/// [`closure_name`] reads from the descriptor the environment names.
+fn closure_of_environment(
+    ctx: &mut AzroThread,
+    reference: ManagedRef,
+    out: &mut Vec<u8>,
+) -> Result<(), HeapError> {
+    let address = heap::environment_descriptor_of(ctx, reference)?;
+    let text = closure_name(address)?;
+    out.extend_from_slice(&text);
+    Ok(())
+}
+
+/// The text of the list the handle of `value` names, without the line. A
+/// handle that names no live list is the refusal of the heap.
+fn format_list_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, HeapError> {
+    let list = heap::list_of_handle(ctx, value.payload)?;
     let mut text = Vec::new();
     format_list(ctx, &list, &mut Vec::new(), 0, &mut text)?;
     Ok(text)
 }
 
-/// R3 on a box of kind `AZVK_DICT`: the dict through its handle, formatted
-/// as the retired interpreter printed it, then the line. A handle that names
-/// no live dict is an internal error: the compiler released a handle it still
-/// prints, or the box was never built by R28.
-fn print_managed_dict(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
-    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
-    // R3).
-    let text = format_dict_box(unsafe { &mut *ctx }, value);
-    match text {
-        Ok(mut text) => {
-            // PRN-3: the value and a line.
-            text.push(b'\n');
-            write_stdout(ctx, &text)
-        }
-        Err(error) => set_error(
-            ctx,
-            err::INTERNAL,
-            internal(format_args!(
-                "azro_io_print_value received a box of kind {} it cannot read: {}",
-                kind::DICT,
-                error
-            )),
-        ),
-    }
-}
-
-/// The text of the dict the handle of `value` names, without the line.
-fn format_dict_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, String> {
-    let dict = heap::dict_of_handle(ctx, value.payload).map_err(|error| error.text())?;
+/// The text of the dict the handle of `value` names, without the line. A
+/// handle that names no live dict is the refusal of the heap.
+fn format_dict_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, HeapError> {
+    let dict = heap::dict_of_handle(ctx, value.payload)?;
     let mut text = Vec::new();
     format_dict(ctx, &dict, &mut Vec::new(), 0, &mut text)?;
     Ok(text)
 }
 
-/// R3 on a box of kind `AZVK_INSTANCE` (AZ-0158, the decision (453)): the
-/// text `<K instance>`, where `K` is the name of the class the instance
-/// names from its class word, then the line. A handle that names no live
-/// instance, or a class object that names no descriptor, is an internal
-/// error: the compiler released a handle it still prints, or the box was
-/// never built by R47.
-fn print_instance(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
-    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
-    // R3).
-    let text = heap::instance_of_handle(unsafe { &mut *ctx }, value.payload)
-        .map_err(|error| error.text())
-        .and_then(|instance| format_instance(unsafe { &mut *ctx }, &instance));
-    match text {
-        Ok(mut text) => {
-            // PRN-3: the value and a line.
-            text.push(b'\n');
-            write_stdout(ctx, &text)
-        }
-        Err(error) => set_error(
-            ctx,
-            err::INTERNAL,
-            internal(format_args!(
-                "azro_io_print_value received a box of kind {} it cannot read: {}",
-                kind::INSTANCE,
-                error
-            )),
-        ),
-    }
+/// The text of the instance the handle of `value` names, without the line.
+/// A handle that names no live instance is the refusal of the heap.
+fn format_instance_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, HeapError> {
+    let instance = heap::instance_of_handle(ctx, value.payload)?;
+    format_instance(ctx, &instance)
 }
 
-/// The text of the instance `instance`, without the line: `<K instance>`.
-/// Nothing here collects, so the class reference read from the instance
-/// stays valid for the call (M3).
+/// The text of the instance `instance`, without the line: `<K instance>`,
+/// where `K` is the name of the class the instance names from its class
+/// word (AZ-0158). Nothing here collects, so the class reference read from
+/// the instance stays valid for the call (M3). An instance that names no
+/// class object, or a class object that names no descriptor, is the refusal
+/// of the heap.
 fn format_instance(
     ctx: &mut AzroThread,
     instance: &Rooted<heap::ManagedInstance>,
-) -> Result<Vec<u8>, String> {
-    let class = heap::instance_class(ctx, instance).map_err(|error| error.text())?;
-    let descriptor = heap::class_descriptor_of(ctx, class).map_err(|error| error.text())?;
+) -> Result<Vec<u8>, HeapError> {
+    let class = heap::instance_class(ctx, instance)?;
+    let descriptor = heap::class_descriptor_of(ctx, class)?;
     // SAFETY: a class object names a static class descriptor of the
     // executable, as the lowering emits one per class.
     let name = unsafe { class_name(descriptor) }?;
     Ok(format!("<{name} instance>").into_bytes())
 }
 
-/// R3 on a box of kind `AZVK_CLASS` (AZ-0158, the decision (453)): the text
-/// `<class K>`, where `K` is the name in the static descriptor the class
-/// object names, then the line. A handle that names no live class object is
-/// an internal error.
-fn print_class(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
-    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
-    // R3).
-    let text = format_class_box(unsafe { &mut *ctx }, value);
-    match text {
-        Ok(mut text) => {
-            // PRN-3: the value and a line.
-            text.push(b'\n');
-            write_stdout(ctx, &text)
-        }
-        Err(error) => set_error(
-            ctx,
-            err::INTERNAL,
-            internal(format_args!(
-                "azro_io_print_value received a box of kind {} it cannot read: {}",
-                kind::CLASS,
-                error
-            )),
-        ),
-    }
-}
-
 /// The text of the class the handle of `value` names, without the line:
-/// `<class K>`.
-fn format_class_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, String> {
-    let class = heap::class_of_handle(ctx, value.payload).map_err(|error| error.text())?;
-    let descriptor = heap::class_descriptor(ctx, &class).map_err(|error| error.text())?;
+/// `<class K>` (AZ-0158). A handle that names no live class object is the
+/// refusal of the heap.
+fn format_class_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, HeapError> {
+    let class = heap::class_of_handle(ctx, value.payload)?;
+    let descriptor = heap::class_descriptor(ctx, &class)?;
     // SAFETY: a class object names a static class descriptor.
     let name = unsafe { class_name(descriptor) }?;
     Ok(format!("<class {name}>").into_bytes())
 }
 
 /// The name of the class the static class descriptor at `address` names, or
-/// the reason it cannot be read.
+/// the fault of the heap that keeps it from being read.
 ///
 /// # Safety
 ///
 /// `address` is the address of a static class descriptor of the executable,
 /// which lives for the whole process, or zero.
-unsafe fn class_name(address: u64) -> Result<String, String> {
+unsafe fn class_name(address: u64) -> Result<String, HeapError> {
     if address == 0 {
-        return Err("the class object names no descriptor".to_owned());
+        return Err(HeapError::Runtime(
+            "the class object names no descriptor".to_owned(),
+        ));
     }
     // SAFETY: `address` names a static class descriptor, per the contract.
     let descriptor = unsafe { &*(address as *const AzroClassDesc) };
     if descriptor.name.is_null() {
-        return Err("the class descriptor has no name".to_owned());
+        return Err(HeapError::Runtime(
+            "the class descriptor has no name".to_owned(),
+        ));
     }
     // SAFETY: the name lives in static storage for the whole process.
     let bytes =
@@ -1069,13 +1016,14 @@ fn with_instance_reference<R>(
 /// than [`MAX_FORMAT_DEPTH`] is `<...>`. The entries follow the order of the
 /// slots of the storage, which is deterministic for one dict; nothing here
 /// collects, so a reference identifies its container for the whole call (M3).
+/// A read the heap refuses ends the formatting with its error.
 fn format_dict(
     ctx: &mut AzroThread,
     dict: &Rooted<heap::ManagedDict>,
     active: &mut Vec<u64>,
     depth: usize,
     out: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), HeapError> {
     if depth > MAX_FORMAT_DEPTH {
         out.extend_from_slice(b"<...>");
         return Ok(());
@@ -1084,21 +1032,19 @@ fn format_dict(
     // resolves its handle (AZ-0149; V-1 of the review VERIFY-66): a global
     // handle names a slot of the global root table, which `Rooted::load`
     // alone does not reach.
-    let identity = heap::dict_reference(ctx, dict)
-        .map_err(|error| error.text())?
-        .bits();
+    let identity = heap::dict_reference(ctx, dict)?.bits();
     if active.contains(&identity) {
         out.extend_from_slice(b"{...}");
         return Ok(());
     }
     active.push(identity);
-    let count = heap::dict_len(ctx, dict).map_err(|error| error.text())?;
+    let count = heap::dict_len(ctx, dict)?;
     out.push(b'{');
     let formatted = (0..count).try_for_each(|rank| {
         if rank > 0 {
             out.extend_from_slice(b", ");
         }
-        let (key, value) = heap::dict_at(ctx, dict, rank).map_err(|error| error.text())?;
+        let (key, value) = heap::dict_at(ctx, dict, rank)?;
         format_element(ctx, key, active, depth + 1, out)?;
         out.extend_from_slice(b": ");
         format_element(ctx, value, active, depth + 1, out)
@@ -1108,34 +1054,10 @@ fn format_dict(
     formatted
 }
 
-/// R3 on a box of kind `AZVK_TUPLE` (AZ-0159): the tuple through its handle,
-/// formatted as the retired interpreter printed it, then the line. A handle
-/// that names no live tuple is an internal error.
-fn print_managed_tuple(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
-    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
-    // R3).
-    let text = format_tuple_box(unsafe { &mut *ctx }, value);
-    match text {
-        Ok(mut text) => {
-            // PRN-3: the value and a line.
-            text.push(b'\n');
-            write_stdout(ctx, &text)
-        }
-        Err(error) => set_error(
-            ctx,
-            err::INTERNAL,
-            internal(format_args!(
-                "azro_io_print_value received a box of kind {} it cannot read: {}",
-                kind::TUPLE,
-                error
-            )),
-        ),
-    }
-}
-
-/// The text of the tuple the handle of `value` names, without the line.
-fn format_tuple_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, String> {
-    let tuple = heap::list_of_handle(ctx, value.payload).map_err(|error| error.text())?;
+/// The text of the tuple the handle of `value` names, without the line. A
+/// handle that names no live tuple is the refusal of the heap.
+fn format_tuple_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, HeapError> {
+    let tuple = heap::list_of_handle(ctx, value.payload)?;
     let mut text = Vec::new();
     format_tuple(ctx, &tuple, &mut Vec::new(), 0, &mut text)?;
     Ok(text)
@@ -1145,33 +1067,32 @@ fn format_tuple_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, 
 /// `(` and `)` around its elements joined by `, `, each formatted as a nested
 /// value; one element prints as `(item,)` and none as `()`; a tuple that is
 /// being formatted already, because a container holds it twice on one path, is
-/// `(...)`; a value nested deeper than [`MAX_FORMAT_DEPTH`] is `<...>`.
+/// `(...)`; a value nested deeper than [`MAX_FORMAT_DEPTH`] is `<...>`. A read
+/// the heap refuses ends the formatting with its error.
 fn format_tuple(
     ctx: &mut AzroThread,
     tuple: &Rooted<heap::ManagedList>,
     active: &mut Vec<u64>,
     depth: usize,
     out: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), HeapError> {
     if depth > MAX_FORMAT_DEPTH {
         out.extend_from_slice(b"<...>");
         return Ok(());
     }
-    let identity = heap::list_reference(ctx, tuple)
-        .map_err(|error| error.text())?
-        .bits();
+    let identity = heap::list_reference(ctx, tuple)?.bits();
     if active.contains(&identity) {
         out.extend_from_slice(b"(...)");
         return Ok(());
     }
     active.push(identity);
-    let count = heap::list_len(ctx, tuple).map_err(|error| error.text())?;
+    let count = heap::list_len(ctx, tuple)?;
     out.push(b'(');
     let formatted = (0..count).try_for_each(|index| {
         if index > 0 {
             out.extend_from_slice(b", ");
         }
-        let element = heap::list_get(ctx, tuple, index).map_err(|error| error.text())?;
+        let element = heap::list_get(ctx, tuple, index)?;
         format_element(ctx, element, active, depth + 1, out)
     });
     if count == 1 {
@@ -1193,32 +1114,31 @@ const MAX_FORMAT_DEPTH: usize = 128;
 /// a value nested deeper than [`MAX_FORMAT_DEPTH`] is `<...>`. `active`
 /// holds the references of the containers being formatted: nothing here
 /// collects, so a reference identifies its container for the whole call (M3).
+/// A read the heap refuses ends the formatting with its error.
 fn format_list(
     ctx: &mut AzroThread,
     list: &Rooted<heap::ManagedList>,
     active: &mut Vec<u64>,
     depth: usize,
     out: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), HeapError> {
     if depth > MAX_FORMAT_DEPTH {
         out.extend_from_slice(b"<...>");
         return Ok(());
     }
-    let identity = heap::list_reference(ctx, list)
-        .map_err(|error| error.text())?
-        .bits();
+    let identity = heap::list_reference(ctx, list)?.bits();
     if active.contains(&identity) {
         out.extend_from_slice(b"[...]");
         return Ok(());
     }
     active.push(identity);
-    let count = heap::list_len(ctx, list).map_err(|error| error.text())?;
+    let count = heap::list_len(ctx, list)?;
     out.push(b'[');
     let formatted = (0..count).try_for_each(|index| {
         if index > 0 {
             out.extend_from_slice(b", ");
         }
-        let element = heap::list_get(ctx, list, index).map_err(|error| error.text())?;
+        let element = heap::list_get(ctx, list, index)?;
         format_element(ctx, element, active, depth + 1, out)
     });
     out.push(b']');
@@ -1228,15 +1148,18 @@ fn format_list(
 
 /// Writes one element of a list as a nested value: a managed string with the
 /// quotes and the escapes of its representation, read through a temporary
-/// root of its reference; a nested list recursively; any other element as
-/// the text of its box, a static string with its representation.
+/// root of its reference; a nested list, dict or tuple recursively; a
+/// closure, a class or an instance as at the top level; any other element as
+/// the text of its box, a static string with its representation. An element
+/// of a kind that carries a handle and that no arm spells is a fault of the
+/// heap; a read the heap refuses ends the formatting with its error.
 fn format_element(
     ctx: &mut AzroThread,
     element: heap::Element,
     active: &mut Vec<u64>,
     depth: usize,
     out: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), HeapError> {
     if depth > MAX_FORMAT_DEPTH {
         out.extend_from_slice(b"<...>");
         return Ok(());
@@ -1245,52 +1168,40 @@ fn format_element(
         return match element.meta as u8 {
             kind::STR => heap::with_string_reference(ctx, element.reference, |bytes| {
                 write_repr_string(bytes, out)
-            })
-            .map_err(|error| error.text()),
+            }),
             kind::LIST => heap::with_list_reference(ctx, element.reference, |ctx, nested| {
                 format_list(ctx, nested, active, depth, out)
             })
-            .map_err(|error| error.text())
             .and_then(|formatted| formatted),
             kind::DICT => heap::with_dict_reference(ctx, element.reference, |ctx, nested| {
                 format_dict(ctx, nested, active, depth, out)
             })
-            .map_err(|error| error.text())
             .and_then(|formatted| formatted),
             // A tuple inside a container (AZ-0159): with its parentheses.
             kind::TUPLE => heap::with_list_reference(ctx, element.reference, |ctx, nested| {
                 format_tuple(ctx, nested, active, depth, out)
             })
-            .map_err(|error| error.text())
             .and_then(|formatted| formatted),
             // A closure (AZ-0066, slice 2): its name is read from the
             // static descriptor its environment names.
-            kind::FUNCTION => heap::environment_descriptor_of(ctx, element.reference)
-                .map_err(|error| error.text())
-                .and_then(|address| {
-                    let formatted = format_box(&AzroValue {
-                        meta: u64::from(kind::FUNCTION),
-                        payload: address,
-                    })?;
-                    out.extend_from_slice(&formatted);
-                    Ok(())
-                }),
+            kind::FUNCTION => closure_of_environment(ctx, element.reference, out),
             // A class or an instance (AZ-0158): the name of the class comes
             // from the static descriptor the class object names.
-            kind::CLASS => heap::class_descriptor_of(ctx, element.reference)
-                .map_err(|error| error.text())
-                .and_then(|descriptor| {
+            kind::CLASS => {
+                heap::class_descriptor_of(ctx, element.reference).and_then(|descriptor| {
                     // SAFETY: a class object names a static class descriptor.
                     let name = unsafe { class_name(descriptor) }?;
                     out.extend_from_slice(format!("<class {name}>").as_bytes());
                     Ok(())
-                }),
+                })
+            }
             kind::INSTANCE => with_instance_reference(ctx, element.reference, |ctx, instance| {
                 format_instance(ctx, instance).map(|text| out.extend_from_slice(&text))
             })
-            .map_err(|error| error.text())
             .and_then(|formatted| formatted),
-            other => Err(format!("an element of kind {other} carries a handle")),
+            other => Err(HeapError::Runtime(format!(
+                "an element of kind {other} carries a handle"
+            ))),
         };
     }
     let box_ = AzroValue {
@@ -1305,7 +1216,7 @@ fn format_element(
         write_repr_string(bytes, out);
         return Ok(());
     }
-    out.extend_from_slice(&format_box(&box_)?);
+    out.extend_from_slice(&format_box(&box_).map_err(HeapError::Runtime)?);
     Ok(())
 }
 
@@ -1581,10 +1492,16 @@ pub unsafe extern "C" fn azro_err_restore(
 /// R44: `azro_status_t azro_err_raise_value(azro_thread_t* ctx, const azro_value_t* v)`.
 ///
 /// The `raise` of a value: stores the code 8 and `type error: <v>`, where
-/// `<v>` is the value as R3 prints it (`format_box`), and returns the code.
-/// The text is built in host memory: nothing is allocated on the managed heap
-/// and nothing collects (M3). A null `v` or a box `format_box` does not
-/// spell is `AZ_ERR_INTERNAL`.
+/// `<v>` is the value as R3 prints it, through the one spelling of a value
+/// ([`value_text`]), and returns the code. Every kind the language has a
+/// value of is spelled: a managed string, a list, a dict, a tuple, a closure,
+/// an instance and a class through their handles, and the other boxes by
+/// their own words, so the `raise` of any value is the type error of the
+/// retired interpreter. The text is built in host memory: nothing is
+/// allocated on the managed heap and nothing collects (M3). A null `v` is
+/// `AZ_ERR_INTERNAL`; so is a box no arm spells, a box of a kind the
+/// language has no value of, and a box whose handle the heap refuses, both
+/// named as R3 names them.
 ///
 /// # Safety
 ///
@@ -1601,15 +1518,19 @@ pub unsafe extern "C" fn azro_err_raise_value(ctx: *mut AzroThread, v: *const Az
                 internal(format_args!("azro_err_raise_value received no box")),
             );
         };
-        match format_box(value) {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        match value_text(unsafe { &mut *ctx }, value) {
             Ok(bytes) => {
                 let msg = String::from_utf8_lossy(&bytes).into_owned();
                 set_error(ctx, err::TYPE, RuntimeError::TypeError { msg }.to_string())
             }
-            Err(detail) => set_error(
+            Err(error) => set_error(
                 ctx,
                 err::INTERNAL,
-                internal(format_args!("azro_err_raise_value received {detail}")),
+                internal(format_args!(
+                    "azro_err_raise_value received {}",
+                    unspellable(value, &error)
+                )),
             ),
         }
     })
@@ -5143,6 +5064,186 @@ mod error_entries {
             assert_eq!(ctx.pending_error, err::TYPE, "{printed}");
             assert_eq!(ctx.text, format!("type error: {printed}"));
         }
+    }
+
+    /// The descriptor of a function of the program, as the lowering emits one
+    /// for `twice`; its entry is never called.
+    fn twice() -> &'static AzroFnDesc {
+        Box::leak(Box::new(AzroFnDesc {
+            name: b"twice".as_ptr(),
+            name_len: 5,
+            param_count: 0,
+            params: std::ptr::null(),
+            entry: None,
+            env: std::ptr::null_mut(),
+        }))
+    }
+
+    /// R44 is built on the text of the print: it stores `type error: ` and
+    /// what [`value_text`] spells, for every kind that carries no handle: a
+    /// function of the program and a native function by the name in the
+    /// static descriptor each names, and the other boxes as [`format_box`]
+    /// spells them. The kinds that carry a handle are bound by the scenarios
+    /// of `heap::tests`, which need the managed heap.
+    #[test]
+    fn a_raised_value_stores_the_text_of_the_value_text() {
+        let descriptor = twice() as *const AzroFnDesc as u64;
+        let cases: [(AzroValue, &str); 7] = [
+            (
+                AzroValue {
+                    meta: u64::from(kind::INT),
+                    payload: 3,
+                },
+                "3",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::FLOAT),
+                    payload: 2.5f64.to_bits(),
+                },
+                "2.5",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::BOOL),
+                    payload: 1,
+                },
+                "true",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::NONE),
+                    payload: 0,
+                },
+                "null",
+            ),
+            (static_str("negative"), "negative"),
+            (
+                AzroValue {
+                    meta: u64::from(kind::FUNCTION),
+                    payload: descriptor,
+                },
+                "<function twice>",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::NATIVE_FUNCTION),
+                    payload: descriptor,
+                },
+                "<builtin function twice>",
+            ),
+        ];
+        for (value, printed) in cases {
+            let mut ctx = context();
+            let text = value_text(&mut ctx, &value).expect("the box is spelled");
+            assert_eq!(text, printed.as_bytes(), "the text of the value");
+            // SAFETY: `ctx` is a live thread state; `value` is borrowed.
+            let status = unsafe { azro_err_raise_value(&mut *ctx, &value) };
+            assert_eq!(status, err::TYPE, "{printed}");
+            assert_eq!(
+                ctx.text,
+                format!("type error: {}", String::from_utf8_lossy(&text))
+            );
+        }
+    }
+
+    /// A box no arm of the text spells stays an internal error that names its
+    /// kind, as every service refuses a box of a kind the language has no
+    /// value of: the all-zero box, the box of a handle the runtime keeps to
+    /// itself (`AZVK_REF`), a reserved kind, a `bool` box of a payload the
+    /// language has no value of, and a function box that names no descriptor,
+    /// which was a wild read before it was refused. A null pointer names no
+    /// box.
+    #[test]
+    fn a_raised_box_no_arm_spells_is_an_internal_error_that_names_its_kind() {
+        let cases = [
+            AzroValue {
+                meta: 0,
+                payload: 0,
+            },
+            AzroValue {
+                meta: u64::from(kind::REF),
+                payload: 0,
+            },
+            AzroValue {
+                meta: 13,
+                payload: 0,
+            },
+            AzroValue {
+                meta: u64::from(kind::BOOL),
+                payload: 2,
+            },
+            AzroValue {
+                meta: u64::from(kind::FUNCTION),
+                payload: 0,
+            },
+        ];
+        for value in cases {
+            let mut ctx = context();
+            // SAFETY: `ctx` is a live thread state; `value` is borrowed.
+            let status = unsafe { azro_err_raise_value(&mut *ctx, &value) };
+            assert_eq!(status, err::INTERNAL, "{value:?}");
+            assert_eq!(ctx.pending_error, err::INTERNAL, "{value:?}");
+            assert_eq!(
+                ctx.text,
+                format!(
+                    "internal error: azro_err_raise_value received an invalid box of kind {}",
+                    value.kind()
+                ),
+                "{value:?}"
+            );
+        }
+        let mut ctx = context();
+        // SAFETY: `ctx` is a live thread state.
+        assert_eq!(
+            unsafe { azro_err_raise_value(&mut *ctx, std::ptr::null()) },
+            err::INTERNAL
+        );
+        assert_eq!(
+            ctx.text,
+            "internal error: azro_err_raise_value received no box"
+        );
+    }
+
+    /// A box of a kind that is read through the managed heap, on a thread
+    /// that has no heap, is an internal error that names the kind and the
+    /// refusal of the heap; a closure names its name. The same boxes on a
+    /// thread bound to a heap are the type error, in the scenarios of
+    /// `heap::tests`. Before the text of a value was one function, a closure
+    /// box was read here as a descriptor pointer: a wild read.
+    #[test]
+    fn a_raised_handle_the_heap_refuses_is_an_internal_error_that_names_the_kind() {
+        let string = AzroValue {
+            meta: u64::from(kind::STR) | (2 << 8),
+            payload: heap::NO_HANDLE,
+        };
+        let closure = AzroValue {
+            meta: u64::from(kind::FUNCTION) | kind::FUNCTION_CLOSURE,
+            payload: heap::NO_HANDLE,
+        };
+        let mut ctx = context();
+        // SAFETY: `ctx` is a live thread state; the boxes are borrowed.
+        assert_eq!(
+            unsafe { azro_err_raise_value(&mut *ctx, &string) },
+            err::INTERNAL
+        );
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        assert!(
+            ctx.text.starts_with(&format!(
+                "internal error: azro_err_raise_value received a box of kind {} it cannot read: ",
+                kind::STR
+            )),
+            "{}",
+            ctx.text
+        );
+        // SAFETY: `ctx` is a live thread state; the boxes are borrowed.
+        assert_eq!(
+            unsafe { azro_err_raise_value(&mut *ctx, &closure) },
+            err::INTERNAL
+        );
+        assert!(ctx.text.starts_with(
+            "internal error: azro_err_raise_value received a closure whose name cannot be read: "
+        ));
     }
 
     #[test]
