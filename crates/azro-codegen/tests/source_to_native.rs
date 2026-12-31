@@ -1815,3 +1815,88 @@ fn every_refusal_of_an_interpolated_string_names_its_construct() {
         1,
     );
 }
+
+/// AZ-0157: the texts R3 spells for a raised class (`<class K>`), a raised
+/// instance (`<K instance>`) and a raised closure (`<function <name>>`,
+/// the closure a function returns as its value); and the arm `(TUPLE,
+/// TUPLE)` of the equality service, without which `(1, 2) in [(1, 2)]`
+/// answers `false`: the walk falls to the arm that answers `false` for two
+/// tuples. The four programs end with the status 1, 1, 1 and 0.
+#[test]
+fn a_raised_class_an_instance_and_a_closure_spell_the_texts_of_r3_and_a_tuple_is_in_a_list() {
+    let class = "class Point\n    fn __init__(self, x)\n        self.x = x\n? \"before\"\nraise \
+                 Point\n? \"after\"\n";
+    let output = native_source(class, "raise_class");
+    assert_eq!(stdout_of(&output), "before\n", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: type error: <class Point>\n",
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+
+    let instance = "class Point\n    fn __init__(self, x)\n        self.x = x\nlet p = Point(1)\n? \
+                    p.x\nraise p\n? \"after\"\n";
+    let output = native_source(instance, "raise_instance");
+    assert_eq!(stdout_of(&output), "1\n", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: type error: <Point instance>\n",
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+
+    let closure = "fn make(n)\n    return x => x + n\nlet f = make(2)\n? f(5)\nraise f\n";
+    let output = native_source(closure, "raise_closure");
+    assert_eq!(stdout_of(&output), "7\n", "{output:?}");
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.starts_with("error: type error: <function <lambda 2:") && stderr.ends_with(">>\n"),
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+
+    let output = native_source("? (1, 2) in [(1, 2)]\n", "tuple_in_list");
+    assert_eq!(stdout_of(&output), "true\n", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0157: a `raise`, a `return`, a `break` and a `continue` written in
+/// the body of a `finally` are refused by the native entry at the position
+/// of the construct; nothing is compiled.
+#[test]
+fn a_signal_in_the_body_of_a_finally_is_refused_by_name() {
+    for (tag, source, construct, line, column) in [
+        (
+            "finally_raise_native",
+            "? \"a\"\ntry\n    ? 1 // 0\ncatch e\n    ? \"caught\"\nfinally\n    raise \"in \
+             finally\"\n",
+            "a `raise` inside the body of a `finally`",
+            7,
+            5,
+        ),
+        (
+            "finally_return_native",
+            "fn f()\n    try\n        ? 1 // 0\n    finally\n        return 7\nf()\n",
+            "a `return` inside the body of a `finally`",
+            5,
+            9,
+        ),
+        (
+            "finally_break_native",
+            "while 1\n    try\n        ? \"a\"\n    finally\n        break\n",
+            "a `break` inside the body of a `finally`, outside a loop of the block",
+            5,
+            9,
+        ),
+        (
+            "finally_continue_native",
+            "while 1\n    try\n        ? \"a\"\n    finally\n        continue\n",
+            "a `continue` inside the body of a `finally`, outside a loop of the block",
+            5,
+            9,
+        ),
+    ] {
+        source::refused_by_the_translation(source, tag, construct, line, column);
+    }
+}
