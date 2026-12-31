@@ -6542,7 +6542,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     result,
                     self.abi.str_get,
                     string,
-                    &[index.clone()],
+                    std::slice::from_ref(index),
                     "str.get.out.",
                     position,
                 )?;
@@ -6573,7 +6573,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     result,
                     self.abi.str_repeat,
                     string,
-                    &[count.clone()],
+                    std::slice::from_ref(count),
                     "str.repeat.out.",
                     position,
                 )?;
