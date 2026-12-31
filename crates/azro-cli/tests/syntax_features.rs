@@ -155,7 +155,7 @@ mod outside_the_subset {
                 x * 2
             fn add_one(x)
                 x + 1
-            let result = 5 |> double |> add_one
+            let result = 5 |> 3 |> add_one
             ? result
         "#;
         let (_file, out, err, ok) = run_src(src);
@@ -163,7 +163,7 @@ mod outside_the_subset {
         assert!(out.is_empty(), "{src}\n{out}");
         if NATIVE {
             assert!(
-                err.starts_with("error: a pipeline whose right side is not a call"),
+                err.starts_with("error: a call whose callee is not a name"),
                 "{src}\n{err}"
             );
         } else {

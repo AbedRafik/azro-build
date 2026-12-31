@@ -146,13 +146,14 @@ fn only_a_step_of_more_than_one_guards_the_wrap() {
 }
 
 #[test]
-fn a_zero_step_and_a_step_that_is_not_a_literal_are_refused_by_name() {
+fn a_step_of_zero_translates_and_a_step_that_is_not_a_literal_is_refused_by_name() {
     for source in [
         "xs = [1, 2]\n? xs[1:2:0]\n",
         "xs = [1, 2]\n? xs[::0]\n",
         "xs = [1, 2]\n? xs[::-0]\n",
     ] {
-        refused(source, "a slice whose step is zero");
+        // A step of zero raises at run time (AZ-0155, `run_time_errors.rs`).
+        verified(source);
     }
     for source in [
         "fn f(xs: list, s)\n    return xs[::s]\n\n? f([1, 2], 2)\n",
@@ -229,16 +230,18 @@ fn a_refusal_names_its_position() {
     );
 }
 
-/// The three cases of the corpus that the native entry translates: each
-/// translates and its Typed IR verifies (the fourth, `slice_step_zero`, is
-/// refused by name: a step of zero is a run-time error no entry of the
-/// runtime raises).
+/// The four cases of the corpus that the native entry translates: each
+/// translates and its Typed IR verifies; a step of zero raises at run time
+/// (`run_time_errors.rs` binds the raise).
 #[test]
-fn the_cases_of_the_corpus_translate_and_verify_or_are_refused_by_name() {
+fn the_cases_of_the_corpus_translate_and_verify() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../azro-cli/tests/compat/L1/");
-    for case in ["slice_list", "slice_empty", "slice_bound_type_error"] {
+    for case in [
+        "slice_list",
+        "slice_empty",
+        "slice_bound_type_error",
+        "slice_step_zero",
+    ] {
         verified(&std::fs::read_to_string(format!("{dir}{case}.az")).expect("the case"));
     }
-    let step_zero = std::fs::read_to_string(format!("{dir}slice_step_zero.az")).expect("the case");
-    refused(&step_zero, "a slice whose step is zero");
 }

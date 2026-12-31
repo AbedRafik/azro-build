@@ -56,6 +56,8 @@ pub const ACCEPTED: &[&str] = &[
     "syntax_until",
     "while_break_continue",
     "while_loop",
+    // The bare right side of a pipeline (AZ-0166).
+    "syntax_pipeline",
 ];
 
 /// The L1 cases the native entry compiles from source (slice R1d: the
@@ -135,6 +137,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     "try_catch_uncaught_error",
     // The interpolated string (AZ-0161).
     "string_interpolation",
+    // A step of zero: the first case that prints before a recorded error
+    // (AZ-0155).
+    "slice_step_zero",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -148,7 +153,6 @@ pub const REFUSED: &[(&str, &str)] = &[
         "which is neither a parameter nor a local",
     ),
     ("syntax_async_await", "`async`"),
-    ("syntax_pipeline", "whose right side is not a call"),
     ("syntax_lambda", "has a default value"),
     ("syntax_match_literal", "`match`"),
     ("syntax_nested_functions", "a nested function definition"),
