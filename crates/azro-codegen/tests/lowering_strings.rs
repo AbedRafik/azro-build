@@ -2030,7 +2030,7 @@ fn the_interpolated_string_calls_r51_once_per_spelled_part_and_r18_once_per_join
 
 /// The three operands of a conditional branch ending a block: its condition,
 /// the label taken when the condition holds and the label taken otherwise.
-fn branch(label: &str, terminator: &str) -> (&str, &str, &str) {
+fn branch<'t>(label: &str, terminator: &'t str) -> (&'t str, &'t str, &'t str) {
     let rest = terminator.strip_prefix("br i1 ").unwrap_or_else(|| {
         panic!("the block {label} does not end in a conditional branch: {terminator}")
     });
@@ -2110,16 +2110,18 @@ fn a_store_of_a_module_level_binding_branches_on_the_handle_of_its_slot() {
         ),
         (
             "closure_then_scalar",
-            format!("{make}g = make(2)\ng = 5\nfn f()\n    return g(1)\n? f()\n"),
+            format!("{make}g = make(2)\ng = 5\nfn f()\n    return g\n? f()\n"),
             2,
             2,
             1,
         ),
-        // A destructuring binds two bindings: four sites over two words.
+        // A destructuring binds two bindings: four sites over two words. A
+        // function reads a binding through a form that accepts any kind: a
+        // call of a binding that holds an `int` is refused by the translation.
         (
             "two_bindings",
             format!(
-                "{make}let [g, h] = [make(2), make(3)]\ng = 5\nh = 5\nfn f()\n    return g(1) + h(1)\n? f()\n"
+                "{make}let [g, h] = [make(2), make(3)]\ng = 5\nh = 5\nfn f()\n    return g + h\n? f()\n"
             ),
             4,
             4,
@@ -2173,7 +2175,7 @@ fn a_store_of_a_module_level_binding_branches_on_the_handle_of_its_slot() {
                 )
             });
             assert!(
-                declared.iter().any(|declared| *declared == word.as_str()),
+                declared.contains(&word.as_str()),
                 "{tag}: the block {label} branches on {word}, the word of no binding of the program\n{body}"
             );
             loaded.push(word);

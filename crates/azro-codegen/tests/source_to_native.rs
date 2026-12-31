@@ -1973,12 +1973,15 @@ fn a_signal_in_the_body_of_a_finally_is_refused_by_name() {
 /// of the maker lets the first round go) and the arm `else` stores a static
 /// string into `s`, which empties the slot of `s`. A built string of 128,000
 /// bytes is then asked for: with the string of the first round gone, 96,000
-/// bytes are live and it fits on the heap of 312k; still rooted, 192,000 bytes
-/// are live and the allocation is refused, the error 15. The hook of the heap
-/// stays off: near a full heap a small allocation does not end under it,
-/// while an allocation that cannot fit is refused at once (the dispatch
-/// 53003029787). A list in place of a string is refused: a loop may not
-/// assign a binding that holds a boxed value (RTMEM-37).
+/// bytes are live and it fits on the heap of 312k. With the branch on a
+/// constant the string of the first round stays rooted in the slot and the
+/// program does not end within the limit of the harness: with large strings
+/// alone on the smallest heap the collector does not end the pause the string
+/// asked for needs (AZ-0173; the dispatch 53006075245). A list asked for in
+/// its place is refused at once where a small list is kept live, but then the
+/// program without the mutation does not end either (the dispatch
+/// 53008031157). A list in place of the string of the loop is refused: a loop
+/// may not assign a binding that holds a boxed value (RTMEM-37).
 #[test]
 fn a_scalar_store_to_a_module_level_binding_frees_the_string_of_its_slot() {
     let text = |byte: char, len: usize| std::iter::repeat_n(byte, len).collect::<String>();
@@ -1987,14 +1990,14 @@ fn a_scalar_store_to_a_module_level_binding_frees_the_string_of_its_slot() {
     let source = format!(
         "s = \"x\"\nlet i = 0\nwhile i < 2\n    t = \"{c}\" + \"{d}\"\n    if i == 0\n        \
          s = t\n    else\n        s = \"y\"\n    i = i + 1\nu = \"{e}\" + \"{f}\"\nfn f()\n    \
-         ? s\n    return len(u)\n? f()\n"
+         ? s\nf()\n"
     );
     let output = native_source_with_env(
         &source,
         "binding_scalar_frees_the_slot",
         &[("AZRO_HEAP_BYTES", "312k")],
     );
-    assert_eq!(stdout_of(&output), "y\n128000\n", "{output:?}");
+    assert_eq!(stdout_of(&output), "y\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
