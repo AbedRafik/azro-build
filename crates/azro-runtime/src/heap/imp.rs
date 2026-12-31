@@ -2997,6 +2997,36 @@ fn prime_immix_chunk_map(ctx: &mut AzroThread) -> Result<(), HeapError> {
     Ok(())
 }
 
+/// The slack a large object needs over and above its size: MMTk serves it in
+/// whole blocks of its large-object space, so the accounting in pages may be
+/// short by a block (AZ-0173).
+const LARGE_OBJECT_MARGIN: usize = 32 * 1024;
+
+/// Whether the heap can hold a large object of `size` bytes. When the free
+/// bytes cannot, one collection of the runtime runs first; `false` when even
+/// then they cannot (AZ-0173): a large object asked of MMTk while the heap
+/// is full never gets its answer there, for the collector at the pinned
+/// revision collects again and again instead of refusing (the mutator
+/// parked, the pause never ending), so the runtime refuses the request
+/// itself. A collection of the runtime ends in that state, which is what
+/// the hook of the heap showed. Small objects are left to MMTk, which
+/// refuses them at once.
+fn large_object_fits(ctx: &mut AzroThread, size: usize) -> Result<bool, HeapError> {
+    // Before the collector started the regular path answers its own error.
+    let Some(mmtk) = state::mmtk().ok() else {
+        return Ok(true);
+    };
+    let fits = || {
+        let needed = size.saturating_add(LARGE_OBJECT_MARGIN);
+        memory_manager::free_bytes(mmtk) >= needed
+    };
+    if fits() {
+        return Ok(true);
+    }
+    collect(ctx)?;
+    Ok(fits())
+}
+
 /// Asks the collector for `size` bytes with `semantics`. An allocation MMTk
 /// cannot satisfy is the error 15, after every collection MMTk ran for it.
 fn allocate(
@@ -3004,6 +3034,9 @@ fn allocate(
     size: usize,
     semantics: AllocationSemantics,
 ) -> Result<Address, HeapError> {
+    if semantics == AllocationSemantics::Los && !large_object_fits(ctx, size)? {
+        return Err(fail(ctx, HeapError::OutOfMemory));
+    }
     let mutator = bound_mutator(ctx)?;
     state::take_out_of_memory();
     let address = memory_manager::alloc(mutator, size, object::OBJECT_ALIGN, 0, semantics);
