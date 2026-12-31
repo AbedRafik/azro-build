@@ -1427,6 +1427,57 @@ fn a_closure_held_by_a_module_level_binding_keeps_its_environment_under_the_hook
     }
 }
 
+/// A closure held by a module-level binding is registered in the global root
+/// table by the store of the binding, as a list is, and its environment
+/// resolves through the global handle: a function calls the closure through
+/// the binding and the lifted lambda reads the value it captured through
+/// that handle (R13 and R40); the print of the closure inside a function
+/// reads the descriptor of its environment through it. The binding is
+/// assigned a second closure: the top level and the function both answer the
+/// second one. Which of the two environments a pause reclaims is not
+/// observable here: the second store registers the second environment in a
+/// slot of its own, and the slot of the first stays to the end of the
+/// process, as the slot of a list the binding is assigned again does. Under
+/// the hook a pause precedes every allocation of the run.
+#[test]
+fn a_closure_held_by_a_module_level_binding_is_registered_and_called_through_its_global_handle() {
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let hook = if env.is_empty() { "" } else { "_hook" };
+        for (source, name, expected) in [
+            (
+                "fn make(n)\n    return x => x + n\ng = make(2)\nfn f()\n    return g(1)\n? f()\n",
+                "call",
+                Some("3\n"),
+            ),
+            (
+                "fn make(n)\n    return x => x + n\ng = make(2)\ng = make(3)\nfn f()\n    return g(1)\n? g(1)\n? f()\n",
+                "reassigned",
+                Some("4\n4\n"),
+            ),
+            (
+                "fn make(n)\n    return x => x + n\ng = make(2)\nfn f()\n    ? g\nf()\n",
+                "print",
+                None,
+            ),
+        ] {
+            let tag = format!("module_binding_closure_global_{name}{hook}");
+            let output = native_source_with_env(source, &tag, &env);
+            let stdout = stdout_of(&output);
+            match expected {
+                Some(expected) => assert_eq!(stdout, expected, "{tag}: {output:?}"),
+                None => {
+                    assert!(
+                        stdout.starts_with("<function <lambda ") && stdout.ends_with(">>\n"),
+                        "{tag}: {output:?}"
+                    );
+                }
+            }
+            assert_eq!(stderr_of(&output), "", "{tag}");
+            assert_eq!(output.status.code(), Some(0), "{tag}");
+        }
+    }
+}
+
 /// AZ-0154: a loop of a thousand iterations that builds a list, a closure
 /// and the result of a `map` again on each iteration releases the handle of
 /// the iteration before each store, so the live slots stay bounded; under

@@ -4132,14 +4132,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
 
     /// A module-level binding written by the module body (AZ-0149): the box
     /// of the value goes to the LLVM global of its slot. A value whose box
-    /// carries a handle of the thread (a list, a dict or a built string) is
-    /// registered in the global root table first, through
+    /// carries a handle of the thread (a list, a dict, a built string or a
+    /// function box flagged as a closure, whose handle names its environment)
+    /// is registered in the global root table first, through
     /// `azro_rt_global_register`: the value is rooted in the slot of the
     /// frame before the call and in the global slot after it, and the box
     /// stored carries the global handle. The frame releases its own handle at
     /// its exit, as it releases every handle it registered; the binding keeps
-    /// the value alive. A box without a handle (a scalar, a static string) is
-    /// stored as it is.
+    /// the value alive, so a function calls the closure through the binding
+    /// once that frame is gone. A box without a handle (a scalar, a static
+    /// string, a lambda that captures nothing) is stored as it is.
     fn store_module_binding(
         &mut self,
         slot: &str,
@@ -4205,6 +4207,42 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 .build_or(carries, is, "")
                 .map_err(|error| self.llvm(position, error))?;
         }
+        // A function box flagged as a closure carries the handle of its
+        // environment (AZ-0066, slice 2): the environment is registered as
+        // the other kinds are. The flag decides with the kind: the payload of
+        // a lambda that captures nothing is the address of a static
+        // descriptor, which names no slot.
+        let function = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                kind,
+                self.abi
+                    .i64
+                    .const_int(abi::kind_code(Kind::Function), false),
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let flagged = self
+            .builder
+            .build_and(
+                meta,
+                self.abi.i64.const_int(FUNCTION_CLOSURE_FLAG, false),
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let flagged = self
+            .builder
+            .build_int_compare(IntPredicate::NE, flagged, self.abi.i64.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        let closure = self
+            .builder
+            .build_and(function, flagged, "")
+            .map_err(|error| self.llvm(position, error))?;
+        let carries = self
+            .builder
+            .build_or(carries, closure, "")
+            .map_err(|error| self.llvm(position, error))?;
         let payload = self
             .builder
             .build_extract_value(boxed, 1, "")
