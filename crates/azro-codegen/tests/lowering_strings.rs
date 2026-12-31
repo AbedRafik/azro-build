@@ -1505,3 +1505,46 @@ fn a_for_body_holding_a_list_literal_and_a_dict_read_releases_before_each_store(
     }
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
+
+/// AZ-0149: a closure held by a module-level binding is registered in the
+/// global root table as a list is, and a lambda that captures nothing is
+/// not. The store of a closure names one call of `azro_rt_global_register`
+/// and a binding assigned again names two; the store of a lambda without a
+/// capture names none, since its function value is built by `fn.ref` and
+/// carries no handle by construction (a call whose result is no closure
+/// keeps the call site and its flag test leaves it unreached). Each program
+/// has a function that reads the binding: a name no function reads is a
+/// local of the module body, which stores no slot.
+#[test]
+fn a_closure_held_by_a_module_level_binding_is_registered_and_a_lambda_without_a_capture_is_not() {
+    let _guard = lock();
+    for (tag, source, registrations) in [
+        (
+            "binding_closure_registered",
+            "fn make(n)\n    return x => x + n\ng = make(2)\nfn f()\n    return g(1)\n? f()\n",
+            1,
+        ),
+        (
+            "binding_closure_reassigned",
+            "fn make(n)\n    return x => x + n\ng = make(2)\ng = make(3)\nfn f()\n    return g(1)\n? g(1)\n? f()\n",
+            2,
+        ),
+        (
+            "binding_lambda_not_registered",
+            "h = x => x * 2\nfn f()\n    return h(1)\n? f()\n",
+            0,
+        ),
+    ] {
+        let options = source::options(tag);
+        let compiled = compile_source(source, tag, &options).expect("the source compiles");
+        // A call of the service assigns its status: the line names the call
+        // after its result; the declaration of the module names no call.
+        let calls = compiled
+            .ir_before
+            .lines()
+            .filter(|line| line.contains("call i32 @azro_rt_global_register("))
+            .count();
+        assert_eq!(calls, registrations, "{tag}:\n{}", compiled.ir_before);
+        let _ = std::fs::remove_dir_all(&options.out_dir);
+    }
+}

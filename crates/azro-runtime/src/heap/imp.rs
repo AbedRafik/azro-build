@@ -2363,12 +2363,18 @@ pub fn environment_get(
 }
 
 /// The address of the environment `environment` names through its handle,
-/// which must name a live object of the kind.
+/// which must name a live object of the kind. The handle names a slot of the
+/// root structure of the calling thread or, for the environment of a closure
+/// held by a module-level binding, a slot of the global root table
+/// (AZ-0149): the resolution of R13 and R40 goes through
+/// [`reference_of_handle`], as the services of a list and a dict do, so a
+/// closure registered by a binding is called and read after the frame that
+/// built its environment has released its own handle.
 fn environment_address(
     ctx: &mut AzroThread,
     environment: &Rooted<ManagedEnvironment>,
 ) -> Result<Address, HeapError> {
-    let reference = environment.load(ctx).map_err(unknown_handle)?;
+    let reference = reference_of_handle(ctx, environment.handle().bits())?;
     let address = address_of(reference)?;
     if object::header_kind(header_at(address)) != kind::ENVIRONMENT {
         return Err(HeapError::Runtime(
