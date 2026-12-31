@@ -1254,6 +1254,93 @@ fn a_list_holding_a_closure_prints_and_two_closures_compare_not_equal() {
     assert_eq!(&lines[1..], &["false", "true", "false"]);
 }
 
+/// A parameter of a lambda annotated `bool` is a `bool` of the body: the
+/// payload of its box is compared with zero, as a direct function reads its
+/// one-byte parameter, where it was read as one byte and a branch on it was
+/// refused by the verifier of LLVM (the decision on F1 of the review of
+/// TYPES-23).
+#[test]
+fn a_lambda_parameter_annotated_bool_is_a_bool_of_the_body() {
+    for (source, tag, expected) in [
+        (
+            "? [true, false].map((b: bool) => b and true)\n",
+            "lambda_bool_and",
+            "[true, false]\n",
+        ),
+        (
+            "? [true, false].map((b: bool) => 1 if b else 2)\n",
+            "lambda_bool_conditional",
+            "[1, 2]\n",
+        ),
+        (
+            "? [true, false].map((b: bool) => b)\n",
+            "lambda_bool_identity",
+            "[true, false]\n",
+        ),
+        (
+            "? [true, false].map((b: bool) => not b)\n",
+            "lambda_bool_not",
+            "[false, true]\n",
+        ),
+    ] {
+        let output = native_source(source, tag);
+        assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
+
+/// `in` on a list and on a dict held by a module-level binding, inside a
+/// function: the function reads the box with its global handle and the
+/// services R33 and R37 answer for it.
+#[test]
+fn in_on_a_module_level_collection_inside_a_function_runs_natively() {
+    let output = native_source(
+        "xs = [1, 2]\nd = {\"a\": 1}\nfn has(v)\n    return v in xs\nfn key(k: str)\n    return k in d\n? has(2)\n? has(5)\n? key(\"a\")\n? key(\"b\")\n",
+        "binding_in",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "true\nfalse\ntrue\nfalse\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// A store by a literal index followed by `list.sum`: the `float` stored makes
+/// the sum a `float`, the `int` stored over a `float` an `int`. A `float`
+/// appended under a condition that does not run still makes the sum a
+/// `float`: the executable prints `3.0` where the retired interpreter prints
+/// `3` (a recorded divergence: the translation decides the loop from the
+/// elements it knows on every path; a service that decides at run time
+/// resolves it).
+#[test]
+fn the_sum_follows_a_store_by_index_and_a_conditional_append() {
+    for (source, tag, stdout) in [
+        (
+            "import list\nxs = [1, 2]\nxs[0] = 2.5\n? list.sum(xs)\n",
+            "list_sum_store_float",
+            "4.5\n",
+        ),
+        (
+            "import list\nxs = [1, 2.5]\nxs[1] = 7\n? list.sum(xs)\n",
+            "list_sum_store_int",
+            "8\n",
+        ),
+        (
+            "import list\nxs = [1, 2]\nn = 0\nif n > 1\n    xs.append(2.5)\n? list.sum(xs)\n",
+            "list_sum_conditional_append",
+            "3.0\n",
+        ),
+    ] {
+        let output = native_source(source, tag);
+        assert_eq!(stdout_of(&output), stdout, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}: {output:?}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
+
 /// AZ-0154: a loop of a thousand iterations that builds a list, a closure
 /// and the result of a `map` again on each iteration releases the handle of
 /// the iteration before each store, so the live slots stay bounded; under

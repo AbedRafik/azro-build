@@ -1,4 +1,4 @@
-//! The parameter of a lambda (AZ-0066, TYPES-23; the decision (395)
+//! The parameter of a lambda (AZ-0066, TYPES-23; the decision (395)):
 //! a parameter without annotation has the type `dynamic` — the
 //! lifted function receives the box and the body translates each use of the
 //! parameter as it translates a value of unstated kind (an arithmetic
@@ -285,7 +285,52 @@ fn the_programs_of_the_native_tests_translate_and_verify() {
         "fn double(x)\n    return x * 2\n? [1, 2].map(x => double(x))\n",
         "fn double(x)\n    return x * 2\n? [1, \"a\"].map(x => double(x))\n",
         "fn double(x)\n    return x * 2\n? [double].map(f => f(1))\n",
+        "? [true, false].map((b: bool) => b and true)\n",
+        "? [true, false].map((b: bool) => 1 if b else 2)\n",
+        "? [true, false].map((b: bool) => b)\n",
+        "? [true, false].map((b: bool) => not b)\n",
+        "xs = [1, 2]\nd = {\"a\": 1}\nfn has(v)\n    return v in xs\nfn key(k: str)\n    return k in d\n? has(2)\n? has(5)\n? key(\"a\")\n? key(\"b\")\n",
     ] {
         translated(source);
     }
+}
+
+/// A function value is no operand of an arithmetic operator: refused by
+/// name, with the operator and the type, before any unboxing (the decision on
+/// F2 of the review of TYPES-23); two function values still compare through
+/// the service of the Typed IR.
+#[test]
+fn a_function_operand_of_an_arithmetic_operator_is_refused_by_name() {
+    for (source, operator) in [
+        (
+            "fn double(x)\n    return x * 2\n? [double].map(f => f(1) + f)\n",
+            "`+`",
+        ),
+        (
+            "fn double(x)\n    return x * 2\n? [double].map(f => f(1) * f)\n",
+            "`*`",
+        ),
+        (
+            "fn double(x)\n    return x * 2\n? [double].map((f: function) => f + 1)\n",
+            "`+`",
+        ),
+        (
+            "fn double(x)\n    return x * 2\n? [double].map((f: function) => 1 + f)\n",
+            "`+`",
+        ),
+        (
+            "fn double(x)\n    return x * 2\n? [double].map((f: function) => f + f)\n",
+            "`+`",
+        ),
+    ] {
+        let diagnostic = refused(source);
+        assert!(
+            diagnostic
+                .message
+                .contains(&format!("the operator {operator} on a function")),
+            "{source:?}: {diagnostic:?}"
+        );
+    }
+    translated("fn double(x)\n    return x * 2\n? [double].map(f => f == f)\n");
+    translated("fn double(x)\n    return x * 2\n? [double].map((f: function) => f)\n");
 }

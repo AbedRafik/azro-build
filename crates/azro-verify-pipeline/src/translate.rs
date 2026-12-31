@@ -472,12 +472,42 @@ fn names_of(module: &str) -> &'static [&'static str] {
 
 /// `` `a`, `b` and `c` ``: the names a refusal lists.
 fn quoted_list(names: &[&str]) -> String {
-    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
-    match quoted.as_slice() {
+    prose_list(
+        &names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// `` `a`, `b` and `c` `` of parts already written: the list of a refusal.
+fn prose_list(parts: &[String]) -> String {
+    match parts {
         [] => String::new(),
         [one] => one.clone(),
         [head @ .., last] => format!("{} and {last}", head.join(", ")),
     }
+}
+
+/// The calls of the functions of `module` a refusal names, through the name
+/// `name` an import bound to it, in the order of [`KNOWN_MODULES`]:
+/// `math.sqrt(x)` and `math.pi()` under `math`; `list.filter(xs, f)`,
+/// `list.map(xs, f)` and `list.sum(xs)` under `list`.
+fn module_calls(module: &str, name: &str) -> String {
+    let calls: Vec<String> = names_of(module)
+        .iter()
+        .map(|function| {
+            let args = match (module, *function) {
+                (MATH, SQRT) => "x",
+                (MATH, PI) => "",
+                (LIST, FILTER | MAP) => "xs, f",
+                (LIST, SUM) => "xs",
+                _ => "...",
+            };
+            format!("`{name}.{function}({args})`")
+        })
+        .collect();
+    prose_list(&calls)
 }
 
 /// `is` for one name, `are` for more: the verb of the list of a refusal.
@@ -943,7 +973,7 @@ pub fn translate_entry_with(
 }
 
 /// [`translate_entry_with`] with the functions of the file whose return
-/// annotation is `dict` (AZ-0099, slice 4d; the decision (291)
+/// annotation is `dict` (AZ-0099, slice 4d; the decision (291)):
 /// the result of a call of one of them is a value the translation
 /// knows to be a dict, as a parameter annotated `dict` is, without a new
 /// shape in the type model.
@@ -2213,7 +2243,10 @@ struct Builder<'a> {
     /// to know that every element is a number. A list the translation knows
     /// without an entry here (a parameter annotated `list`, a list a callee
     /// returned, the result of `map` or `filter`) has elements it does not
-    /// know.
+    /// know. The table describes the list on every path that reaches a sum:
+    /// a store by index replaces or joins an element
+    /// ([`Builder::store_element`]), and a list a callee may change loses its
+    /// entry ([`Builder::value_given_away`]).
     list_elements: HashMap<ValueId, Vec<ValueId>>,
     /// The values the translation knows to be dicts at run time although
     /// their type is `dynamic` (AZ-0099, slice 4d; the decision (291)): the
@@ -2232,6 +2265,13 @@ struct Builder<'a> {
     imports: &'a Imports,
     /// The `while` loops being translated, innermost last.
     loops: Vec<Loop>,
+    /// The depth of the conditional bodies being translated (an arm of an
+    /// `if`, the body of a loop: [`Builder::conditional_body`]), which no
+    /// path has to run. A store by index into a list there joins the element
+    /// it stores with the one the list may still hold on another path, where
+    /// a store outside any such body replaces the element
+    /// ([`Builder::store_element`]).
+    conditional: usize,
     /// Whether a `return` gave a value whose type is open.
     returned_unknown: bool,
     /// The value of every `const.int` of the function, by value: the
@@ -2356,6 +2396,7 @@ impl<'a> Builder<'a> {
             dict_params: dict_params.clone(),
             imports,
             loops: Vec::new(),
+            conditional: 0,
             returned_unknown: false,
             constants: HashMap::new(),
             explicit,
@@ -2876,7 +2917,7 @@ impl<'a> Builder<'a> {
             self.env.insert(name.clone(), element);
             script.local(name, self.lines.position(span.start));
         }
-        self.stmts(body, script)?;
+        self.conditional_body(body, script)?;
         if !self.dead {
             let args = self.back_edge_args()?;
             self.terminate(Terminator::Jump {
@@ -2926,6 +2967,15 @@ impl<'a> Builder<'a> {
                 args,
                 kwargs,
             } => match &callee.node {
+                // The built-in `range(..)`, unless a function of the file or a
+                // module-level binding carries the name (BIND-7; the decision
+                // on F3 of the review of LANG-28): a call of a binding is
+                // decided by [`Builder::call`], which refuses by name a value
+                // that is no function.
+                ExprKind::Name(name) if self.module_binding(name).is_some() => {
+                    self.expr(iter, script)?;
+                    false
+                }
                 ExprKind::Name(name) => {
                     is_range(name, args.len(), kwargs.is_empty()) && !self.is_function_of_file(name)
                 }
@@ -2933,10 +2983,15 @@ impl<'a> Builder<'a> {
             },
             // A name bound to a box of another kind than a string: a list
             // the callee returned, which the service refuses at run time if
-            // it is no list.
-            ExprKind::Name(name) => self.env.get(name).is_some_and(|value| {
-                self.lists.contains(value) || (self.is_box(value) && !self.is_string(value))
-            }),
+            // it is no list; a module-level binding the module body knows to
+            // be a list is that list inside the function too.
+            ExprKind::Name(name) => {
+                self.env.get(name).is_some_and(|value| {
+                    self.lists.contains(value) || (self.is_box(value) && !self.is_string(value))
+                }) || self
+                    .module_binding(name)
+                    .is_some_and(|binding| binding.collection == Some(Collection::List))
+            }
             _ => false,
         };
         if !known {
@@ -3286,7 +3341,8 @@ impl<'a> Builder<'a> {
         match self.imports.get(name) {
             Some(Imported::Module(module)) => format!(
                 "`{name}`, which an import binds to the module `{module}`: the native path calls \
-                 its functions (`{name}.{SQRT}(x)`) and gives no value to a module"
+                 its functions ({}) and gives no value to a module",
+                module_calls(module, name)
             ),
             Some(Imported::Function {
                 module,
@@ -3455,6 +3511,17 @@ impl<'a> Builder<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The statements of a body that no path has to run: an arm of an `if`,
+    /// the body of a loop. Every construct that translates such a body goes
+    /// through here, since a store by index into a list reads the depth
+    /// ([`Builder::store_element`]).
+    fn conditional_body(&mut self, list: &[Stmt], script: &mut Script) -> Result<(), Outside> {
+        self.conditional += 1;
+        let result = self.stmts(list, script);
+        self.conditional -= 1;
+        result
     }
 
     fn one_statement(&mut self, stmt: &Stmt, script: &mut Script) -> Result<(), Outside> {
@@ -4239,7 +4306,7 @@ impl<'a> Builder<'a> {
         let mark = script.mark();
 
         self.start(then_label);
-        let then_result = self.stmts(then_body, script);
+        let then_result = self.conditional_body(then_body, script);
         let env_then = std::mem::replace(&mut self.env, before.clone());
         let next = self.fresh_label();
         let then_tail = self.take(next);
@@ -4252,7 +4319,7 @@ impl<'a> Builder<'a> {
                 self.if_chain(&first.0, &first.1, rest, else_body, span, script, false)
             }
             None => match else_body {
-                Some(body) => self.stmts(body, script),
+                Some(body) => self.conditional_body(body, script),
                 None => Ok(()),
             },
         };
@@ -4812,6 +4879,22 @@ impl<'a> Builder<'a> {
                     Type::Bool,
                     span,
                 ));
+            }
+            // A function value is no operand of an operator: refused by name
+            // before any unboxing (the decision on F2 of the review of
+            // TYPES-23), not by the verifier of the Typed IR once the operand
+            // is unboxed to `int`. Two function values compare above.
+            for operand in [&lhs, &rhs] {
+                if self.type_of(operand) == Type::Function {
+                    return Err(Outside::new(
+                        &format!(
+                            "the operator `{}` on {}",
+                            crate::op_name(op),
+                            describe_type(&Type::Function)
+                        ),
+                        span,
+                    ));
+                }
             }
             if arithmetic && self.is_box(&lhs) && self.is_box(&rhs) {
                 lhs = self.compute_typed(
@@ -5853,7 +5936,9 @@ impl<'a> Builder<'a> {
 
     /// `xs[i] = v` or `d[k] = v`: `list.set` or `dict.set`. A `str` key on a
     /// box of an unknown kind goes to `dict.set`, as a read of it goes to
-    /// `dict.get` (`collection_index`).
+    /// `dict.get` (`collection_index`). The table of the elements follows the
+    /// store ([`Self::store_element`]): the index is read as the literal it is
+    /// written as, before the value is evaluated.
     fn collection_index_assign(
         &mut self,
         object: &Expr,
@@ -5870,6 +5955,10 @@ impl<'a> Builder<'a> {
         // first, then the checks of the operand on the value read above.
         self.list_domain("a store to an element of a list", span)?;
         let list = self.list_value(&operand, object.span)?;
+        let literal = match &index.node {
+            ExprKind::Int(literal) => Some(*literal),
+            _ => None,
+        };
         let read = self.expr(index, script)?;
         // A `str` key on a box of an unknown kind (a dict read from a dict, a
         // value of a callee annotated `-> dict`) is `dict.set`, as it is
@@ -5897,9 +5986,141 @@ impl<'a> Builder<'a> {
         } else {
             self.boxed(&read, index.span)
         };
-        let value = self.element_box(value, script)?;
+        let stored = self.element(value, script)?;
+        // After the value: a change the evaluation of the value does to the
+        // same list (`xs[0] = xs.append(2.5)`) is recorded first.
+        self.store_element(&list, literal, &stored);
+        let value = if self.is_box(&stored) {
+            stored
+        } else {
+            self.boxed(&stored, value.span)
+        };
         self.emit(None, None, Op::ListSet { list, index, value }, span);
         Ok(())
+    }
+
+    /// What the store by index `literal` (`None` when the index is not an
+    /// integer literal) does to the elements of `list` the translation
+    /// knows, which `list.sum` reads ([`Self::list_sum`]). A literal that
+    /// names an element of the list (a negative one counts from the end, as
+    /// R26 resolves it) replaces that element: the entry is the value stored
+    /// outside any conditional body, and otherwise the join of it with the
+    /// element the list may still hold on a path that skips the store
+    /// ([`Self::conditional`]). Any other store, by an index the translation
+    /// does not read or one that names no element, forgets the elements of
+    /// the list, whose sum is then refused by name as the sum of a list that
+    /// never had an entry is. A list without an entry (a parameter annotated
+    /// `list`, a module-level list a function stores into) keeps none.
+    fn store_element(&mut self, list: &ValueId, literal: Option<i64>, value: &ValueId) {
+        let Some(elements) = self.list_elements.get(list) else {
+            return;
+        };
+        let len = elements.len();
+        let position = literal.and_then(|literal| {
+            let position = if literal < 0 {
+                len as i128 + i128::from(literal)
+            } else {
+                i128::from(literal)
+            };
+            usize::try_from(position)
+                .ok()
+                .filter(|position| *position < len)
+        });
+        let Some(position) = position else {
+            self.list_elements.remove(list);
+            return;
+        };
+        let replaced = if self.conditional == 0 {
+            Some(value.clone())
+        } else {
+            self.joined_element(&elements[position], value)
+        };
+        match replaced {
+            Some(replaced) => {
+                self.list_elements
+                    .get_mut(list)
+                    .expect("the entry was read above")[position] = replaced;
+            }
+            // The list may keep an element that is no number: it is one whose
+            // elements the translation no longer knows.
+            None => {
+                self.list_elements.remove(list);
+            }
+        }
+    }
+
+    /// The element a list holds once a store by index may have replaced
+    /// `kept` by `stored`: the loop of `list.sum` adds an `int` element to a
+    /// `float` accumulator and reads either by its kind, so the entry is the
+    /// `float` one when either value is a `float`; `None` when either is no
+    /// number, since the list may then hold one the sum refuses.
+    fn joined_element(&self, kept: &ValueId, stored: &ValueId) -> Option<ValueId> {
+        match (self.type_of(kept), self.type_of(stored)) {
+            (Type::Int, Type::Int) => Some(kept.clone()),
+            (Type::Int | Type::Float, Type::Float) => Some(stored.clone()),
+            (Type::Float, Type::Int) => Some(kept.clone()),
+            _ => None,
+        }
+    }
+
+    /// Forgets the elements of `list` and of every list it holds (an element
+    /// that is a list the translation knows an entry of): what a callee may
+    /// change through `list` is no longer known to the translation.
+    fn forget_elements_of(&mut self, list: &ValueId) {
+        let Some(elements) = self.list_elements.remove(list) else {
+            return;
+        };
+        for element in elements {
+            self.forget_elements_of(&element);
+        }
+    }
+
+    /// `value` reaches a callee: an argument of a call, or a local a lambda
+    /// captures and its body may hand to a call. A list the translation
+    /// knows is given with the lists it holds, so their elements are
+    /// forgotten; a box of another kind than a string or a function may hold
+    /// such a list (a dict, a value of a kind the translation does not
+    /// know), so every entry is forgotten. A scalar, a string and a function
+    /// value hold none: the captures of a function value were given away
+    /// where it was created.
+    fn value_given_away(&mut self, value: &ValueId) {
+        if self.is_list(value) {
+            self.forget_elements_of(value);
+        } else if self.is_box(value)
+            && !self.is_string(value)
+            && self.type_of(value) != Type::Function
+        {
+            self.list_elements.clear();
+        }
+    }
+
+    /// In the module body, every binding a function reads is given to each
+    /// call: a function of the file reaches the module-level lists by their
+    /// name, whatever the arguments of the call are.
+    fn bindings_read_by_functions_taken(&mut self) {
+        if !self.module_body {
+            return;
+        }
+        let Some(bindings) = self.module_bindings else {
+            return;
+        };
+        let given: Vec<ValueId> = bindings
+            .keys()
+            .filter_map(|name| self.env.get(name).cloned())
+            .collect();
+        for value in &given {
+            self.value_given_away(value);
+        }
+    }
+
+    /// The lists a call takes: the bindings a function reads in the module
+    /// body ([`Self::bindings_read_by_functions_taken`]), then each argument
+    /// the callee receives.
+    fn call_takes_lists(&mut self, args: &[ValueId]) {
+        self.bindings_read_by_functions_taken();
+        for value in args {
+            self.value_given_away(value);
+        }
     }
 
     /// `d.name = v`: the attribute as a key, `d["name"] = v` through
@@ -6155,6 +6376,29 @@ impl<'a> Builder<'a> {
                 expr.span,
             ));
         }
+        // A module-level binding named `range`, `len` or `float` wins over
+        // the built-in inside a function (BIND-7: a built-in is an ordinary
+        // binding; the decision on F3 of the review of LANG-28), as it does
+        // at the top level, where the body reads its own binding: a function
+        // value is called through its value, and any other value is refused
+        // by name, as a local that holds no function is.
+        if matches!(name.as_str(), RANGE | LEN | FLOAT_CONVERSION)
+            && let Some(binding) = self.module_binding(name)
+        {
+            if binding.ty == Type::Function {
+                let callee = self.module_load(name, &binding, expr.span);
+                return self.call_of_value(&callee, &format!("`{name}`"), args, expr.span, script);
+            }
+            let held = match binding.collection {
+                Some(Collection::List) => "a list".to_owned(),
+                Some(Collection::Dict) => "a dict".to_owned(),
+                None => describe_type(&binding.ty),
+            };
+            return Err(Outside::new(
+                &format!("a call of `{name}`, which is a module-level binding holding {held}"),
+                expr.span,
+            ));
+        }
         // `sqrt(x)`, `root(x)`: a name an import bound to a function of a
         // module (AZ-0121), when no function of the file carries the name.
         if !self.is_function_of_file(name)
@@ -6322,6 +6566,9 @@ impl<'a> Builder<'a> {
             };
             return Err(Outside::new(&message, expr.span));
         }
+        // The callee may change the elements of a list it receives, or of a
+        // module-level list it reads ([`Self::call_takes_lists`]).
+        self.call_takes_lists(&values);
         let call = Op::Call {
             callee: FnName::new(name.clone()),
             args: values,
@@ -6378,6 +6625,7 @@ impl<'a> Builder<'a> {
             ));
         }
         let mut values = Vec::new();
+        let mut given = Vec::new();
         for arg in args {
             let value = self.expr(arg, script)?;
             let ty = self.type_of(&value);
@@ -6391,6 +6639,7 @@ impl<'a> Builder<'a> {
                     arg.span,
                 ));
             }
+            given.push(value.clone());
             let boxed = if self.is_box(&value) {
                 value
             } else {
@@ -6398,6 +6647,9 @@ impl<'a> Builder<'a> {
             };
             values.push(boxed);
         }
+        // The callee is not known here: it may change the elements of any
+        // list it receives, or of a module-level list it reads.
+        self.call_takes_lists(&given);
         Ok(self.compute_typed(
             "t",
             Op::DynCall {
@@ -6419,7 +6671,7 @@ impl<'a> Builder<'a> {
     /// RUNTIME_ABI 4.4: `env` is zero). A parameter with a default value is
     /// refused by name too.
     ///
-    /// The type of a parameter (AZ-0066, TYPES-23; the decision (395)
+    /// The type of a parameter (AZ-0066, TYPES-23; the decision (395)):
     /// a parameter without annotation is `dynamic`, a box of any
     /// kind — the lifted function receives the box its call gives it, and the
     /// body translates each use of the parameter as it translates a value of
@@ -6512,6 +6764,13 @@ impl<'a> Builder<'a> {
                 ));
             }
             captured.push((name.clone(), value.clone()));
+        }
+        // The lambda may run any number of times after its creation, and its
+        // body may give a captured list to a call that changes its elements
+        // (`x => f(ys)`): the elements of a captured list are no longer known
+        // to the enclosing function ([`Self::value_given_away`]).
+        for (_, value) in &captured {
+            self.value_given_away(value);
         }
         let captured_values: Vec<ValueId> = captured
             .iter()
@@ -6648,6 +6907,18 @@ impl<'a> Builder<'a> {
         } else {
             self.boxed(&callback, callback_span)
         };
+        // The callback receives each element of the list: a list the list
+        // holds may be changed by it (the captures of a lambda were given
+        // away where it was created, [`Self::lambda`]); in the module body a
+        // function of the file reads the module-level lists by their name.
+        // The list itself is read by the service alone, which changes
+        // nothing in it.
+        if let Some(elements) = self.list_elements.get(&list).cloned() {
+            for element in elements {
+                self.forget_elements_of(&element);
+            }
+        }
+        self.bindings_read_by_functions_taken();
         let op = if filter {
             Op::ListFilter { list, callback }
         } else {
@@ -6834,7 +7105,9 @@ impl<'a> Builder<'a> {
     /// a number is refused by name, and so is a list whose elements the
     /// translation does not know: their sum waits for a service of the
     /// runtime, which alone raises the text of the interpreter
-    /// (`list elements must be numbers`).
+    /// (`list elements must be numbers`). The table of the elements follows
+    /// the stores by index ([`Self::store_element`]) and the lists a callee
+    /// may change ([`Self::value_given_away`]).
     fn list_sum(
         &mut self,
         object: &Expr,
@@ -6855,8 +7128,10 @@ impl<'a> Builder<'a> {
             return Err(Outside::new(
                 &format!(
                     "a call of `{LIST}.{SUM}` on a list whose elements the translation does not \
-                     know: a parameter, a list a function returned or the result of `map`; the sum \
-                     of such a list waits for its service in the runtime"
+                     know: a parameter, a list a function returned, the result of `map`, a list \
+                     stored into by an index that is not an integer literal naming one of its \
+                     elements, or a list a call or a lambda received; the sum of such a list \
+                     waits for its service in the runtime"
                 ),
                 object.span,
             ));
@@ -7328,8 +7603,9 @@ impl<'a> Builder<'a> {
                     return Err(Outside::new(
                         &format!(
                             "`{object}.{field}`, an attribute of the module `{module}`: the native \
-                             path calls its names (`{object}.{SQRT}(x)`, `{object}.{PI}()`) and \
-                             gives no value to a module or to its functions"
+                             path calls its names ({}) and gives no value to a module or to its \
+                             functions",
+                            module_calls(module, object.as_str())
                         ),
                         span,
                     ));
