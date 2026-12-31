@@ -151,6 +151,7 @@ fn sink() -> Function {
 
 fn module_of(functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: "m".to_owned(),
         slots: Vec::new(),
         functions,

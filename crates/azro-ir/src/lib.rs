@@ -64,6 +64,9 @@ identifiers! {
     Label, "";
     /// A function name `@name`.
     FnName, "@";
+    /// A class name `@name`: the class a `class.new` creates, as the textual
+    /// form writes it (AZ-0158).
+    ClassName, "@";
 }
 
 macro_rules! named_codes {
@@ -100,8 +103,11 @@ named_codes! {
     /// The kind of a box (section 3): the `AZVK_*` names of the kind table of
     /// `RUNTIME_ABI.md`. Slice 0 produces `Int`, `Float`, `Bool`, `StrStatic`,
     /// `None`, `Function` and `NativeFunction`. `Invalid` is what a slot holds
-    /// before its binding is defined. The other kinds are reserved and never
-    /// produced.
+    /// before its binding is defined. The list and dict kinds come with the
+    /// collections (AZ-0099), `Class` and `Instance` with the class (AZ-0158):
+    /// a `class.new` result is a box `AZVK_CLASS` and an `instance.new` result
+    /// a box `AZVK_INSTANCE`, as [`kinds::produced_kind`] states it. `Tuple`
+    /// and `Ref` are reserved and never produced.
     pub enum Kind {
         Invalid => "AZVK_INVALID",
         Int => "AZVK_INT",
@@ -178,7 +184,10 @@ impl OperatorCode {
 
 named_codes! {
     /// An error code, the `AZ_ERR_*` names of `RUNTIME_ABI.md`: the code `C`
-    /// of a `raise` terminator.
+    /// of a `raise` terminator. `Attribute` is the code 19 of a missing
+    /// attribute (AZ-0158; the decision (450)): the services R48, R49 and
+    /// R50 raise it on the error edge of an instance form, and no terminator
+    /// of the IR carries it.
     pub enum ErrorCode {
         DivByZero => "AZ_ERR_DIV_BY_ZERO",
         IntDivOverflow => "AZ_ERR_INT_DIV_OVERFLOW",
@@ -195,6 +204,7 @@ named_codes! {
         SizeLimit => "AZ_ERR_SIZE_LIMIT",
         Unsupported => "AZ_ERR_UNSUPPORTED",
         OutOfMemory => "AZ_ERR_OUT_OF_MEMORY",
+        Attribute => "AZ_ERR_ATTRIBUTE",
     }
 }
 
@@ -532,6 +542,49 @@ pub enum Op {
     /// reading frame, which releases it on every exit, as a `dict.get` does.
     /// Raises: the error edge of a failed read.
     ClosureGet { env: ValueId, index: u32 },
+    /// `class.new @K, [%b] -> dynamic` (AZ-0158; the decision (448)): the
+    /// class object of the class `@K` of the module, created on the managed
+    /// heap through R46 over the static class descriptor the lowering emits
+    /// for `@K`; `%b` is the box of the base class, or nothing for a class
+    /// without a base. The result is the box `AZVK_CLASS` of a handle the
+    /// function releases on every exit, unless a module-level binding
+    /// registers it. Raises: the error edge of a failed creation.
+    ClassNew {
+        class: ClassName,
+        base: Option<ValueId>,
+    },
+    /// `instance.new %c, [%a, ...] -> dynamic`: an instance of the class the
+    /// box `%c` names, created on the managed heap through R47 with one slot
+    /// per field of the class, whose constructor `__init__` runs with the
+    /// instance and the boxes `%a`, ... as its arguments. The result is the
+    /// box `AZVK_INSTANCE` of a handle the function releases on every exit.
+    /// Raises: the error edge of a failed creation or of the constructor.
+    InstanceNew { class: ValueId, args: Vec<ValueId> },
+    /// `instance.get %p, "f" -> dynamic`: the attribute `"f"` of the instance
+    /// box `%p` through R48: an assigned field, which comes back as a box
+    /// with a new handle of the reading frame when it carries a reference,
+    /// or the function value of a method. Raises: the error edge of the code
+    /// 19 for a missing attribute.
+    InstanceGet { instance: ValueId, name: String },
+    /// `instance.set %p, "f", %v`: stores the box `%v` into the field `"f"`
+    /// of the instance box `%p` through R49, through the barrier of the
+    /// collector. Raises: the error edge of the code 19 for a name outside
+    /// the shape of the class.
+    InstanceSet {
+        instance: ValueId,
+        name: String,
+        value: ValueId,
+    },
+    /// `instance.call %p, "m", [%a, ...] -> dynamic`: calls the method `"m"`
+    /// of the instance box `%p` through R50 with the boxes `%a`, ... as its
+    /// arguments, the instance first; the box the method returns may carry a
+    /// handle of the calling frame. Raises: the error edge of the code 19 for
+    /// a name that is no method, and those of the call.
+    InstanceCall {
+        instance: ValueId,
+        name: String,
+        args: Vec<ValueId>,
+    },
 }
 
 impl Op {
@@ -541,6 +594,15 @@ impl Op {
     pub fn referenced_function(&self) -> Option<&FnName> {
         match self {
             Op::FnRef { callee } | Op::FnClosure { callee, .. } => Some(callee),
+            _ => None,
+        }
+    }
+
+    /// The class a `class.new` names, when `self` is the form.
+    #[must_use]
+    pub fn referenced_class(&self) -> Option<&ClassName> {
+        match self {
+            Op::ClassNew { class, .. } => Some(class),
             _ => None,
         }
     }
@@ -811,8 +873,30 @@ pub struct Function {
     pub blocks: Vec<Block>,
 }
 
-/// A module: its slots, its functions and, through its name, the header
-/// comment of its textual form.
+/// A class of the module (AZ-0158; the design D-C): its shape and its
+/// methods, as the translation records them at the declaration and as the
+/// verifier ties them over the module (V16) and the lowering emits them into
+/// a static class descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassDesc {
+    /// The name of the class, as `class.new @K` names it.
+    pub name: ClassName,
+    /// The base class, a class of the module declared before this one, or
+    /// `None` for a class without a base.
+    pub base: Option<ClassName>,
+    /// The fields, in shape order: the names assigned through `self.f = ...`
+    /// in the methods of the class, those of the base first. The slot of a
+    /// field keeps its index in every subclass.
+    pub fields: Vec<String>,
+    /// The methods: the name of each and the function of the module that
+    /// lifts it, whose first parameter is `self`, a `dynamic` box. The table
+    /// is flat: the methods of the base are those of the class, replaced by
+    /// its own where a name is defined again.
+    pub methods: Vec<(String, FnName)>,
+}
+
+/// A module: its slots, its classes, its functions and, through its name,
+/// the header comment of its textual form.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     /// The name written in the header comment of the textual form.
@@ -821,6 +905,17 @@ pub struct Module {
     pub slots: Vec<SlotDecl>,
     /// The functions. The module body is the function `@module`.
     pub functions: Vec<Function>,
+    /// The classes of the module (AZ-0158), in declaration order. The
+    /// textual form writes them before the functions.
+    pub classes: Vec<ClassDesc>,
+}
+
+impl Module {
+    /// The class of the module whose name is `name`.
+    #[must_use]
+    pub fn class(&self, name: &ClassName) -> Option<&ClassDesc> {
+        self.classes.iter().find(|class| class.name == *name)
+    }
 }
 
 pub mod kinds;

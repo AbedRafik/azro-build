@@ -1,19 +1,21 @@
 //! The managed kind of a box (AZ-0099, TYPES-19): which values of a function
-//! are a list box or a dict box, as the Typed IR alone states it.
+//! are a list box, a dict box, a class box or an instance box, as the Typed
+//! IR alone states it.
 //!
-//! A managed box is a `dynamic` value whose kind is `AZVK_LIST` or
-//! `AZVK_DICT`. The type model has one type for every box, so the kind is read
-//! from the instruction that produces the value: [`produced_kind`] names the
-//! kind a `list.new` or a `dict.new` result carries; nothing else in a
-//! function states it (a parameter, a call result, a read of a slot or of an
-//! element, the box of a scalar). An annotation of the source (`dict`, `list`)
-//! is no fact of the IR: the retired interpreter ignored every annotation, so
-//! a box of the claimed kind is reached with a box of another kind at run
-//! time, and a subscript on a box of unknown kind is lowered by the kind the
-//! box carries (`TYPE_MODEL.md`, T24).
+//! A managed box is a `dynamic` value whose kind is `AZVK_LIST`, `AZVK_DICT`,
+//! `AZVK_CLASS` or `AZVK_INSTANCE`. The type model has one type for every
+//! box, so the kind is read from the instruction that produces the value:
+//! [`produced_kind`] names the kind a `list.new`, a `dict.new`, a `class.new`
+//! or an `instance.new` result carries; nothing else in a function states it
+//! (a parameter, a call result, a read of a slot or of an element, the box of
+//! a scalar). An annotation of the source (`dict`, `list`) is no fact of the
+//! IR: the retired interpreter ignored every annotation, so a box of the
+//! claimed kind is reached with a box of another kind at run time, and a
+//! subscript on a box of unknown kind is lowered by the kind the box carries
+//! (`TYPE_MODEL.md`, T24).
 //!
 //! Two callers share it: the verifier, whose rule V14 refuses a collection
-//! form whose object is a box of the other managed kind
+//! form whose object is a box of another managed kind
 //! (`verify::managed_kinds`), and the lowering, which needs no kind test for
 //! a box whose kind the IR states.
 
@@ -21,12 +23,15 @@ use crate::{Kind, Op};
 
 /// The managed kind of the box an instruction produces, when it states one:
 /// `AZVK_LIST` for `list.new` and for the new list of `list.map` and
-/// `list.filter` (AZ-0066), `AZVK_DICT` for `dict.new`.
+/// `list.filter` (AZ-0066), `AZVK_DICT` for `dict.new`, `AZVK_CLASS` for
+/// `class.new` and `AZVK_INSTANCE` for `instance.new` (AZ-0158).
 #[must_use]
 pub fn produced_kind(op: &Op) -> Option<Kind> {
     match op {
         Op::ListNew { .. } | Op::ListMap { .. } | Op::ListFilter { .. } => Some(Kind::List),
         Op::DictNew { .. } => Some(Kind::Dict),
+        Op::ClassNew { .. } => Some(Kind::Class),
+        Op::InstanceNew { .. } => Some(Kind::Instance),
         _ => None,
     }
 }
@@ -37,12 +42,15 @@ pub fn is_managed(kind: Kind) -> bool {
     matches!(kind, Kind::List | Kind::Dict)
 }
 
-/// The name of a managed kind in a message: `list` or `dict`.
+/// The name of a managed kind in a message: `list`, `dict`, `class` or
+/// `instance`.
 #[must_use]
 pub fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::List => "list",
         Kind::Dict => "dict",
+        Kind::Class => "class",
+        Kind::Instance => "instance",
         _ => "a value of another kind",
     }
 }

@@ -49,6 +49,7 @@ fn verified(source: &str) -> Result<(), VerifierError> {
 fn verified_without(source: &str, without: &[&str]) -> Result<(), VerifierError> {
     let functions = translated(source).expect("the source is in the fragment");
     let module = Module {
+        classes: Vec::new(),
         name: "print_builtin".to_owned(),
         slots: Vec::new(),
         functions: functions

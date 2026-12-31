@@ -149,6 +149,13 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         // decides about, so it stays under the same opaque family.
         Op::ListMap { .. } | Op::ListFilter { .. } | Op::FnRef { .. } => "dynamic-operations",
         Op::FnClosure { .. } | Op::ClosureGet { .. } => "dynamic-operations",
+        // The class forms (AZ-0158): a family of dynamic operations, as the
+        // collection forms are; the passes do not model them.
+        Op::ClassNew { .. }
+        | Op::InstanceNew { .. }
+        | Op::InstanceGet { .. }
+        | Op::InstanceSet { .. }
+        | Op::InstanceCall { .. } => "dynamic-operations",
     }
 }
 
@@ -523,6 +530,7 @@ mod tests {
         );
         function.blocks[0].instrs.push(read);
         let module = Module {
+            classes: Vec::new(),
             name: "explicit".to_owned(),
             slots: Vec::new(),
             functions: vec![function],

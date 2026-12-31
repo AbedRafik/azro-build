@@ -97,6 +97,7 @@ pub(crate) mod test_support {
             blocks: vec![entry],
         };
         Module {
+            classes: Vec::new(),
             name: "sum".to_owned(),
             slots: Vec::new(),
             functions: vec![function],

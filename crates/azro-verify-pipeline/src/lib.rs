@@ -1053,6 +1053,7 @@ fn translate_plain(
     }
     Ok(TranslatedModule {
         module: azro_ir::Module {
+            classes: Vec::new(),
             name: name.to_owned(),
             slots,
             functions,

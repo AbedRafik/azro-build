@@ -57,6 +57,7 @@ fn module(name: &str, params: Vec<Param>, instrs: Vec<Instruction>, returned: &s
         blocks: vec![entry],
     };
     Module {
+        classes: Vec::new(),
         name: name.to_owned(),
         slots: Vec::new(),
         functions: vec![function],
