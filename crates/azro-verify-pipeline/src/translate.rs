@@ -290,13 +290,41 @@
 //! time when it is no dict. A pattern inside an arm of an `if`, a pattern of
 //! the other kind than its value and a value of another kind are refused by
 //! name.
+//!
+//! # The error text (AZ-0157, the design D-A)
+//!
+//! `try`, `catch`, `finally` and `raise` translate for the native entry
+//! alone. The body of a `try` is lifted into a function `@<try L:C>` of
+//! result `none`, named by the position of the `try`, built as a lambda is:
+//! a parameter or a local of the enclosing function that the body reads is
+//! captured by value, through the environment a `fn.closure` builds where
+//! the `try` stands. The statement is a guarded call,
+//! `call @<try L:C>(%env) -> none catch c`: an error of the body reaches
+//! the block `c` with the error left pending. The normal path runs
+//! `finally` and jumps to the merge. The block `c` reads the code
+//! (`err.code`), takes the error (`err.take`, a built string) and binds the
+//! name of the `catch` clause to its text when the clause names one, runs
+//! `catch` then `finally`, and jumps to the merge; without a `catch`
+//! clause, `c` reads the code, takes the error, runs `finally` and ends
+//! with `raise.err`: the original error continues outward with its text.
+//! `raise v` is `box %v` then `raise.value`; an uncaught `raise` ends the
+//! program with `error: type error: <v>` and the status 1. The `catch` and
+//! `finally` bodies stay inline in the enclosing function, so their own
+//! errors propagate; the name of the clause lives in the clause alone.
+//!
+//! Refused by name: a `try` or a `raise` inside a `mem explicit` function
+//! (E-MEM-MANAGED: the take builds a managed string); an assignment inside
+//! the body to a local of the enclosing function, which the lifted function
+//! receives by value; a `return`, `break` or `continue` that crosses a
+//! `try` (from its body, or from its `catch` clause, whose `finally` the
+//! signal would skip).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use azro_ast::{
     AssignTarget, BinOp, ContractKind, DestructPattern, Expr, ExprKind, FnDef, Param as AstParam,
-    Span, Spanned, Stmt, StmtKind, TypeExpr, UnaryOp,
+    Span, Spanned, Stmt, StmtKind, TryCatch, TypeExpr, UnaryOp,
 };
 use azro_ir::{
     BLOCK_ALIGN, BinaryOp, Block, Edge, FnName, Function, Instruction, Kind, Label, Op,
@@ -375,7 +403,12 @@ const PRINT: &str = "print";
 /// raising instructions the fragment emits; the verifier counts the same.
 fn raises(op: &Op) -> bool {
     match op {
-        Op::Call { .. } | Op::Print { .. } => true,
+        // A guarded call sends its error to its catch target (AZ-0157).
+        Op::Call { catch: None, .. } => true,
+        // R42 builds a managed string: a failed allocation takes the error
+        // edge, so a function with a `catch` block has its `err` block.
+        Op::ErrTake => true,
+        Op::Print { .. } => true,
         // R20 returns a status: a failed allocation takes the error edge.
         Op::MemBlockAlloc { .. } => true,
         // A module-level binding read inside a function (AZ-0149): R14 on a
@@ -614,9 +647,11 @@ pub struct Translated {
     /// correspondence the lowering reads (AZ-0145, slice 1); `None` for every
     /// other function and for the verification.
     pub explicit: Option<crate::ExplicitFunction>,
-    /// The functions lifted from the lambdas without captures of the body,
-    /// in source order (AZ-0066, slice 1): a lambda is a function of the
-    /// module, named by its position, that the body names through `fn.ref`.
+    /// The functions lifted from the lambdas without captures of the body and
+    /// from the bodies of its `try` statements (AZ-0066, slice 1; AZ-0157),
+    /// in source order: a lambda is a function of the module, named by its
+    /// position, that the body names through `fn.ref` or `fn.closure`; the
+    /// body of a `try` is one that the statement calls.
     pub lambdas: Vec<Function>,
 }
 
@@ -1404,6 +1439,9 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
         | StmtKind::While { .. }
         | StmtKind::Pass => None,
         StmtKind::Until { .. } | StmtKind::Repeat { .. } | StmtKind::Unless { .. } => None,
+        // A `try` statement and a `raise` (AZ-0157): the translation of the
+        // module body decides them, as it decides a `while`.
+        StmtKind::Try { .. } | StmtKind::Raise(_) => None,
         // A destructuring assignment (AZ-0156): the translation of the body
         // decides it, as it decides a `let`.
         StmtKind::LetDestruct { .. } => None,
@@ -1661,6 +1699,22 @@ fn assigned_in(list: &[Stmt]) -> BTreeSet<String> {
                         walk(body, names);
                     }
                 }
+                // The `catch` and `finally` clauses of a `try` stay inline in
+                // the function (AZ-0157): a loop around the `try` carries what
+                // they assign. The body of the `try` is lifted into a function
+                // of its own and assigns no local of the enclosing function.
+                StmtKind::Try {
+                    catch_clause,
+                    finally_body,
+                    ..
+                } => {
+                    if let Some(catch) = catch_clause {
+                        walk(&catch.body, names);
+                    }
+                    if let Some(body) = finally_body {
+                        walk(body, names);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1668,6 +1722,163 @@ fn assigned_in(list: &[Stmt]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     walk(list, &mut names);
     names
+}
+
+/// The names the statements `list` bind, at any depth, with the span of the
+/// statement that binds each: the targets of every assignment form, the
+/// variable of a `for` loop and the bodies of a nested `try` (AZ-0157). The
+/// body of a `try` is lifted into a function of its own, so a name it binds
+/// that is a local of the enclosing function is refused by name.
+fn bindings_of(list: &[Stmt]) -> Vec<(String, Span)> {
+    fn walk(list: &[Stmt], names: &mut Vec<(String, Span)>) {
+        for stmt in list {
+            let span = stmt.span;
+            match &stmt.node {
+                StmtKind::Let { name, .. } => names.push((name.clone(), span)),
+                StmtKind::Assign {
+                    target: AssignTarget::Name(name),
+                    ..
+                }
+                | StmtKind::AugAssign { target: name, .. } => names.push((name.clone(), span)),
+                StmtKind::LetDestruct { pattern, .. } => match pattern {
+                    DestructPattern::List { names: bound, rest } => {
+                        names.extend(bound.iter().map(|name| (name.clone(), span)));
+                        names.extend(rest.iter().map(|name| (name.clone(), span)));
+                    }
+                    DestructPattern::Dict { entries, rest } => {
+                        names.extend(entries.iter().map(|(_, alias)| (alias.clone(), span)));
+                        names.extend(rest.iter().map(|name| (name.clone(), span)));
+                    }
+                },
+                StmtKind::For { name, body, .. } => {
+                    names.push((name.clone(), span));
+                    walk(body, names);
+                }
+                StmtKind::If {
+                    then_body,
+                    elif_clauses,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, names);
+                    for (_, body) in elif_clauses {
+                        walk(body, names);
+                    }
+                    if let Some(body) = else_body {
+                        walk(body, names);
+                    }
+                }
+                StmtKind::Unless {
+                    body, else_body, ..
+                } => {
+                    walk(body, names);
+                    if let Some(body) = else_body {
+                        walk(body, names);
+                    }
+                }
+                StmtKind::While { body, .. }
+                | StmtKind::Until { body, .. }
+                | StmtKind::Repeat { body, .. } => walk(body, names),
+                StmtKind::Match {
+                    arms, else_body, ..
+                } => {
+                    for arm in arms {
+                        walk(&arm.body, names);
+                    }
+                    if let Some(body) = else_body {
+                        walk(body, names);
+                    }
+                }
+                StmtKind::Try {
+                    body,
+                    catch_clause,
+                    finally_body,
+                } => {
+                    walk(body, names);
+                    if let Some(catch) = catch_clause {
+                        walk(&catch.body, names);
+                    }
+                    if let Some(body) = finally_body {
+                        walk(body, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut names = Vec::new();
+    walk(list, &mut names);
+    names
+}
+
+/// The first `return`, `break` or `continue` of `list` that leaves `list`
+/// (AZ-0157), with its span: a `return` at any depth, and a `break` or a
+/// `continue` outside a loop of `list`. The body of a `try` is lifted into a
+/// function of its own, so a signal of the body would end that function and
+/// skip the `finally`; a signal of its `catch` clause would skip the
+/// `finally` the interpreter runs after the clause.
+fn signal_leaving(list: &[Stmt], in_loop: bool) -> Option<(&'static str, Span)> {
+    list.iter().find_map(|stmt| {
+        let span = stmt.span;
+        match &stmt.node {
+            StmtKind::Return(_) => Some(("a `return`", span)),
+            StmtKind::Break if !in_loop => Some(("a `break`", span)),
+            StmtKind::Continue if !in_loop => Some(("a `continue`", span)),
+            StmtKind::If {
+                then_body,
+                elif_clauses,
+                else_body,
+                ..
+            } => signal_leaving(then_body, in_loop)
+                .or_else(|| {
+                    elif_clauses
+                        .iter()
+                        .find_map(|(_, body)| signal_leaving(body, in_loop))
+                })
+                .or_else(|| {
+                    else_body
+                        .as_deref()
+                        .and_then(|body| signal_leaving(body, in_loop))
+                }),
+            StmtKind::Unless {
+                body, else_body, ..
+            } => signal_leaving(body, in_loop).or_else(|| {
+                else_body
+                    .as_deref()
+                    .and_then(|body| signal_leaving(body, in_loop))
+            }),
+            StmtKind::While { body, .. }
+            | StmtKind::Until { body, .. }
+            | StmtKind::Repeat { body, .. }
+            | StmtKind::For { body, .. } => signal_leaving(body, true),
+            StmtKind::Match {
+                arms, else_body, ..
+            } => arms
+                .iter()
+                .find_map(|arm| signal_leaving(&arm.body, in_loop))
+                .or_else(|| {
+                    else_body
+                        .as_deref()
+                        .and_then(|body| signal_leaving(body, in_loop))
+                }),
+            StmtKind::Try {
+                body,
+                catch_clause,
+                finally_body,
+            } => signal_leaving(body, in_loop)
+                .or_else(|| {
+                    catch_clause
+                        .as_ref()
+                        .and_then(|catch| signal_leaving(&catch.body, in_loop))
+                })
+                .or_else(|| {
+                    finally_body
+                        .as_deref()
+                        .and_then(|body| signal_leaving(body, in_loop))
+                }),
+            _ => None,
+        }
+    })
 }
 
 /// The statements a loop of the native entry is translating: its edges, the
@@ -4249,8 +4460,349 @@ impl<'a> Builder<'a> {
             StmtKind::LetDestruct { pattern, value } if self.executable() => {
                 self.destructure(pattern, value, span, script)
             }
+            // A `try` statement with its clauses and a `raise` (AZ-0157): the
+            // native entry alone; the verification keeps its refusal by name.
+            StmtKind::Try {
+                body,
+                catch_clause,
+                finally_body,
+            } if self.executable() => self.try_statement(
+                body,
+                catch_clause.as_ref(),
+                finally_body.as_deref(),
+                span,
+                script,
+            ),
+            StmtKind::Raise(expr) if self.executable() => self.raise_value(expr, script, span),
             _ => Err(Outside::new(&describe_stmt(stmt), span)),
         }
+    }
+
+    /// A `try` statement with its `catch` clause and its `finally` body
+    /// (AZ-0157, the design D-A). The body is lifted into a function
+    /// `@<try L:C>` of result `none`, named by the position of the `try` and
+    /// built as a lambda is ([`Self::lambda`]): every parameter or local of
+    /// the enclosing function that the body reads is captured by value
+    /// through the environment a `fn.closure` builds here, and the body
+    /// assigns none of them. The statement is a guarded call: an error of
+    /// the body reaches the block `c` with the error left pending. The normal
+    /// path runs `finally` and jumps to the merge. The block `c` reads the
+    /// code (`err.code`), takes the error (`err.take`) and binds the name of
+    /// the clause to its text when the clause names one, runs `catch` then
+    /// `finally`, and jumps to the merge; without a clause, `c` runs
+    /// `finally` and ends with `raise.err`, so the original error continues
+    /// outward with its text. The two paths merge as the arms of an `if` do
+    /// ([`Self::merge_paths`]).
+    ///
+    /// Refused by name: the statement inside a `mem explicit` function
+    /// (E-MEM-MANAGED: the take builds a managed string on the managed
+    /// heap); an assignment inside the body to a local of the enclosing
+    /// function; a `return`, `break` or `continue` that crosses the `try`
+    /// ([`signal_leaving`]).
+    fn try_statement(
+        &mut self,
+        body: &[Stmt],
+        catch_clause: Option<&TryCatch>,
+        finally_body: Option<&[Stmt]>,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_path_refusal(
+                    "a `try` statement inside a `mem explicit` function",
+                    "the `catch` block reads the text of the error through R42, which creates a \
+                     managed string on the managed heap",
+                ),
+                span,
+            ));
+        }
+        // The refusal of a signal that leaves a block lifted or followed by a
+        // `finally`: what the signal would skip, by the block it stands in.
+        let crossing = |signal: &str, block: &str| {
+            let (keyword, outside) = if signal == "a `return`" {
+                (signal, "")
+            } else {
+                (signal, ", outside a loop of the block")
+            };
+            match block {
+                "try" => format!(
+                    "{keyword} inside the body of a `try`{outside}: the body is lifted into a function \
+                     of its own, so the `return` would end that function and a `break` or a `continue` \
+                     would name no loop of it, and the `finally` would be skipped; a signal that \
+                     crosses a `try` is outside this slice"
+                ),
+                _ => format!(
+                    "{keyword} inside the body of a `catch`{outside}: the `finally` of the `try` runs \
+                     after the clause, and the signal would skip it; a signal that crosses a `catch` \
+                     clause is outside this slice"
+                ),
+            }
+        };
+        if let Some((signal, at)) = signal_leaving(body, false) {
+            return Err(Outside::new(&crossing(signal, "try"), at));
+        }
+        if let Some(catch) = catch_clause
+            && let Some((signal, at)) = signal_leaving(&catch.body, false)
+        {
+            return Err(Outside::new(&crossing(signal, "catch"), at));
+        }
+        for (name, at) in bindings_of(body) {
+            if self.env.contains_key(&name) {
+                return Err(Outside::new(
+                    &format!(
+                        "an assignment to `{name}` inside the body of a `try`, where `{name}` is a \
+                         local of the enclosing function: the body is lifted into a function of its \
+                         own, which receives the locals it reads by value; an assignment inside the \
+                         body to a local of the enclosing function is outside this slice"
+                    ),
+                    at,
+                ));
+            }
+        }
+        // The captures, as a lambda's: a name the body reads that is a
+        // parameter or a local of the enclosing function. A function of the
+        // file resolves in the lifted function as its callee; a module-level
+        // binding a function reads is loaded there as it is here. The body
+        // may give a captured list to a call that changes its elements, so
+        // the elements of a captured list are no longer known here
+        // ([`Self::value_given_away`]).
+        let (read, _) = uses_of(body);
+        let mut captured: Vec<(String, ValueId)> = Vec::new();
+        for name in &read {
+            if let Some(value) = self.env.get(name) {
+                captured.push((name.clone(), value.clone()));
+            }
+        }
+        for (_, value) in &captured {
+            self.value_given_away(value);
+        }
+        let captured_values: Vec<ValueId> = captured
+            .iter()
+            .map(|(_, value)| {
+                let ty = self.type_of(value);
+                // A box is captured as it is; a scalar takes its box.
+                if matches!(ty, Type::Dynamic | Type::Union(_) | Type::Function) {
+                    value.clone()
+                } else {
+                    self.boxed(value, span)
+                }
+            })
+            .collect();
+        let capture_names: Vec<String> = captured.iter().map(|(name, _)| name.clone()).collect();
+        let capture_types: Vec<(String, Type)> = captured
+            .iter()
+            .map(|(name, value)| (name.clone(), self.type_of(value)))
+            .collect();
+        let at = self.lines.loc(span.start);
+        let name = format!("<try {}:{}>", at.line, at.column);
+        let def = FnDef {
+            name: name.clone(),
+            params: Vec::new(),
+            return_ty: None,
+            body: body.to_vec(),
+            mem_explicit: None,
+            is_async: false,
+            contracts: Vec::new(),
+        };
+        // The environment precedes the parameters of a lifted lambda; the
+        // body of a `try` has no parameter of its own.
+        let environment = (!capture_names.is_empty()).then(|| {
+            let env = Param {
+                name: ValueId::new(format!("{name}.env")),
+                ty: Type::Function,
+            };
+            (env, capture_types.clone())
+        });
+        let callees = self.callees.clone();
+        let dict_callees = self.dict_callees.clone();
+        let translated = translate_in(
+            &def,
+            span,
+            Vec::new(),
+            &callees,
+            self.results,
+            self.provisional,
+            self.lines,
+            false,
+            &dict_callees,
+            &HashMap::new(),
+            self.imports,
+            self.module_bindings,
+            environment,
+        )
+        .map_err(|refusal| match refusal {
+            Refusal::Outside(outside) => outside,
+            Refusal::Ownership(_) => unreachable!("a `try` is never under the modifier"),
+        })?;
+        self.lambdas.extend(translated.lambdas);
+        self.lambdas.push(translated.function);
+        // The guarded call: the environment of the lifted body is its one
+        // argument when the body captures; the error of the body goes to `c`.
+        let args: Vec<ValueId> = if capture_names.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.compute_typed(
+                "f",
+                Op::FnClosure {
+                    callee: FnName::new(name.clone()),
+                    captured: captured_values,
+                },
+                Type::Function,
+                span,
+            )]
+        };
+        let catch = self.fresh_label();
+        let normal = self.fresh_label();
+        let merge = self.fresh_label();
+        let loc = self.lines.loc(span.start);
+        self.compute_typed(
+            "t",
+            Op::Call {
+                callee: FnName::new(name),
+                args,
+                catch: Some(catch.clone()),
+            },
+            Type::None,
+            span,
+        );
+        // The block of the call ends here and the normal path continues in
+        // its own block, as the block of a condition ends before the arms of
+        // an `if`: the blocks the catch path closes then follow the block of
+        // the call, whose error reaches them.
+        let call_block = self.take(normal.clone());
+        self.close(
+            call_block,
+            Terminator::Jump {
+                target: normal,
+                args: Vec::new(),
+                loc,
+            },
+        );
+        // The facts of an ordinary function are not replayed (`translate_in`),
+        // and a `try` stands in no other: the events of the two paths are cut
+        // away, so the facts of the statements after the `try` stay in order.
+        let before = self.env.clone();
+        let mark = script.mark();
+        let resumed_normal = match finally_body {
+            Some(list) => self.conditional_body(list, script),
+            None => Ok(()),
+        };
+        let normal_env = std::mem::replace(&mut self.env, before.clone());
+        // The open block becomes the block of the catch path.
+        let normal_tail = self.take(catch.clone());
+        script.cut(mark);
+        let normal_dead = self.dead;
+        resumed_normal?;
+
+        // The catch path: the code, then the text of the pending error, which
+        // clears it; the block starts with the two reads (V6).
+        let code = self.compute_typed("k", Op::ErrCode, Type::Int, span);
+        let text = self.compute_typed("e", Op::ErrTake, Type::Dynamic, span);
+        self.built_strings.insert(text.clone());
+        let mark = script.mark();
+        let caught = match catch_clause {
+            Some(catch) => {
+                if let Some(err_var) = &catch.err_var {
+                    self.env.insert(err_var.clone(), text.clone());
+                }
+                self.conditional_body(&catch.body, script)
+            }
+            None => Ok(()),
+        };
+        // The name of the clause lives in the clause alone: the `finally` of
+        // this path and the merge find the name as it was before the `try`.
+        if let Some(catch) = catch_clause
+            && let Some(err_var) = &catch.err_var
+        {
+            match before.get(err_var) {
+                Some(value) => {
+                    self.env.insert(err_var.clone(), value.clone());
+                }
+                None => {
+                    self.env.remove(err_var);
+                }
+            }
+        }
+        let resumed_catch = match finally_body {
+            Some(list) => self.conditional_body(list, script),
+            None => Ok(()),
+        };
+        let catch_env = std::mem::replace(&mut self.env, before.clone());
+        // Without a clause the original error continues outward: the code and
+        // the text R42 took are restored by R43, and the error edge follows.
+        // The block of the catch path ends with the restore, unless a
+        // `finally` on this path ended it already.
+        if catch_clause.is_none() && !self.dead {
+            self.raising = true;
+            let pending = self.take(merge.clone());
+            self.close(pending, Terminator::RaiseErr { code, text, loc });
+            self.dead = true;
+        }
+        // The open block is the tail of the catch path: empty when the path
+        // ended; the merge starts in it.
+        let catch_tail = self.take(merge.clone());
+        script.cut(mark);
+        let catch_dead = self.dead;
+        caught?;
+        resumed_catch?;
+        self.merge_paths(
+            normal_env,
+            catch_env,
+            normal_tail,
+            catch_tail,
+            normal_dead,
+            catch_dead,
+            merge,
+            "defined on one path of a `try` only",
+            span,
+        )?;
+        Ok(())
+    }
+
+    /// `raise v` (AZ-0157): the value is boxed unless it is a box already,
+    /// and `raise.value` ends the path with it. R44 stores the code 8 and
+    /// `type error: <v>`, where `<v>` is the value as the print service
+    /// spells it; the error edge follows, and an uncaught `raise` ends the
+    /// program with that text and the status 1. A body that raised is left
+    /// where a `return` leaves it: the statements after it are dead code.
+    /// Inside a `mem explicit` function the statement is refused by name
+    /// (E-MEM-MANAGED).
+    fn raise_value(&mut self, expr: &Expr, script: &mut Script, span: Span) -> Result<(), Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_path_refusal(
+                    "a `raise` statement inside a `mem explicit` function",
+                    "the error it raises is taken up by the error services of the runtime, whose \
+                     texts are managed strings on the managed heap",
+                ),
+                span,
+            ));
+        }
+        let value = self.expr(expr, script)?;
+        // A value of the explicit domain is never boxed (V12).
+        let ty = self.type_of(&value);
+        if ty.is_explicit() {
+            return Err(Outside::new(
+                &format!(
+                    "{}, raised: a value of the explicit memory domain is never boxed",
+                    describe_type(&ty)
+                ),
+                expr.span,
+            ));
+        }
+        let boxed = if self.is_box(&value) {
+            value
+        } else {
+            self.boxed(&value, expr.span)
+        };
+        self.raising = true;
+        self.terminate(Terminator::RaiseValue {
+            value: boxed,
+            loc: self.lines.loc(span.start),
+        });
+        self.dead = true;
+        Ok(())
     }
 
     fn return_value(
@@ -4408,46 +4960,88 @@ impl<'a> Builder<'a> {
         then_result?;
         else_result?;
 
-        let mut names: Vec<String> = env_then.keys().chain(env_else.keys()).cloned().collect();
+        let merged_names = self.merge_paths(
+            env_then,
+            env_else,
+            then_tail,
+            else_tail,
+            then_dead,
+            else_dead,
+            merge,
+            "defined in one arm of an `if` only",
+            span,
+        )?;
+        script.branch(&cond_local, then_events, else_events, merged_names, at);
+        Ok(())
+    }
+
+    /// Joins the two paths of a construct at the block `merge`, a label the
+    /// caller took before it translated the paths: the arms of an `if`
+    /// ([`Self::if_chain`]) or the normal path and the catch path of a `try`
+    /// ([`Self::try_statement`]). `left_tail` and `right_tail` are the open
+    /// blocks the two paths ended in; a path is dead when it ended with a
+    /// `return` or a `raise` and reaches nothing. The tails end with a jump
+    /// to `merge`, whose parameters carry every name the two paths bind to
+    /// different values, typed as the two values when they agree and
+    /// `dynamic` otherwise; a name the two paths bind to the same value keeps
+    /// it. The builder continues in the merge block. Returns the names the
+    /// paths write at the join, for the ownership facts; `one_path` names, in
+    /// the refusal, a local that one path alone defines while the other
+    /// reaches the join.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_paths(
+        &mut self,
+        left_env: HashMap<String, ValueId>,
+        right_env: HashMap<String, ValueId>,
+        left_tail: Pending,
+        right_tail: Pending,
+        left_dead: bool,
+        right_dead: bool,
+        merge: Label,
+        one_path: &str,
+        span: Span,
+    ) -> Result<Vec<String>, Outside> {
+        let loc = self.lines.loc(span.start);
+        let mut names: Vec<String> = left_env.keys().chain(right_env.keys()).cloned().collect();
         names.sort();
         names.dedup();
         let mut params = Vec::new();
-        let mut then_args = Vec::new();
-        let mut else_args = Vec::new();
+        let mut left_args = Vec::new();
+        let mut right_args = Vec::new();
         let mut merged = Vec::new();
         for name in names {
-            match (env_then.get(&name), env_else.get(&name)) {
+            match (left_env.get(&name), right_env.get(&name)) {
                 // A local assigned the same value in both arms keeps that value
                 // after the merge (VERIFY-49, F6): the value is defined before
                 // the `if`, no block parameter is needed, and the name is bound
                 // at the join as the names the edges carry are.
-                (Some(then_value), Some(else_value)) if then_value == else_value => {
-                    merged.push((name.clone(), then_value.clone()));
+                (Some(left_value), Some(right_value)) if left_value == right_value => {
+                    merged.push((name.clone(), left_value.clone()));
                 }
-                (Some(then_value), Some(else_value)) => {
+                (Some(left_value), Some(right_value)) => {
                     let value = self.fresh_value(&format!("{name}."));
                     // The parameter has the type of the two values when
                     // they agree, and `dynamic` otherwise.
-                    let then_ty = self.type_of(then_value);
-                    let else_ty = self.type_of(else_value);
+                    let left_ty = self.type_of(left_value);
+                    let right_ty = self.type_of(right_value);
                     // An owner or a reference of the explicit domain merges
                     // with a value of its own type only: it never becomes a
                     // box (V12).
                     if self.explicit
-                        && then_ty != else_ty
-                        && (then_ty.is_explicit() || else_ty.is_explicit())
+                        && left_ty != right_ty
+                        && (left_ty.is_explicit() || right_ty.is_explicit())
                     {
                         return Err(Outside::new(
                             &format!(
                                 "the local `{name}`, which holds {} in one arm of the `if` and {} in the other",
-                                describe_type(&then_ty),
-                                describe_type(&else_ty)
+                                describe_type(&left_ty),
+                                describe_type(&right_ty)
                             ),
                             span,
                         ));
                     }
-                    let ty = if then_ty == else_ty {
-                        then_ty
+                    let ty = if left_ty == right_ty {
+                        left_ty
                     } else {
                         Type::Dynamic
                     };
@@ -4457,14 +5051,14 @@ impl<'a> Builder<'a> {
                     });
                     self.types.insert(value.clone(), ty);
                     // A built string that crosses the edge (AZ-0140): the
-                    // parameter is a string when an arm passes one; the
+                    // parameter is a string when a path passes one; the
                     // verifier decides whether every edge into the block
                     // passes a string box.
-                    if self.is_string(then_value) || self.is_string(else_value) {
+                    if self.is_string(left_value) || self.is_string(right_value) {
                         self.built_strings.insert(value.clone());
                     }
-                    then_args.push(then_value.clone());
-                    else_args.push(else_value.clone());
+                    left_args.push(left_value.clone());
+                    right_args.push(right_value.clone());
                     // A2: a binding of an owner local is known to the lowering
                     // by the values bound to the local, the merged one included.
                     if let Some(index) = self.owner_index(&name) {
@@ -4478,22 +5072,22 @@ impl<'a> Builder<'a> {
                 // drop flag read that slot; the local has no value of the IR
                 // after the join, so a use of it is refused where it is read.
                 (Some(_), None) | (None, Some(_)) if self.explicit && self.is_owner(&name) => {}
-                // An arm that returns is dead (AZ-0140; F1 of VERIFY-58): no
-                // edge of it reaches the merge, so the name the live arm
-                // defines alone merges as the live arm bound it — unless it is
+                // A path that returns is dead (AZ-0140; F1 of VERIFY-58): no
+                // edge of it reaches the merge, so the name the live path
+                // defines alone merges as the live path bound it — unless it is
                 // a local of the explicit domain (an owner or a reference):
                 // that local is never merged (the arm above), and a reference
-                // defined by the live arm alone is refused like any local of
-                // one arm, since the replay declares it in that arm only.
-                (None, Some(else_value)) if then_dead && !self.is_explicit_local(&name) => {
-                    merged.push((name.clone(), else_value.clone()))
+                // defined by the live path alone is refused like any local of
+                // one path, since the replay declares it in that path only.
+                (None, Some(right_value)) if left_dead && !self.is_explicit_local(&name) => {
+                    merged.push((name.clone(), right_value.clone()))
                 }
-                (Some(then_value), None) if else_dead && !self.is_explicit_local(&name) => {
-                    merged.push((name.clone(), then_value.clone()))
+                (Some(left_value), None) if right_dead && !self.is_explicit_local(&name) => {
+                    merged.push((name.clone(), left_value.clone()))
                 }
                 _ => {
                     return Err(Outside::new(
-                        &format!("the local `{name}`, defined in one arm of an `if` only"),
+                        &format!("the local `{name}`, {one_path}"),
                         span,
                     ));
                 }
@@ -4504,27 +5098,27 @@ impl<'a> Builder<'a> {
             args,
             loc,
         };
-        // The native entry: when every arm returns, no edge reaches the
-        // merge; the arms are left as they ended, and the function does not
+        // The native entry: when both paths are dead, no edge reaches the
+        // merge; the paths are left as they ended, and the function does not
         // end without a `return`.
-        let all_dead = then_dead && else_dead && self.executable();
+        let all_dead = left_dead && right_dead && self.executable();
         if !all_dead {
-            // An arm that returns leaves a tail no edge reaches and that
+            // A path that returns leaves a tail no edge reaches and that
             // holds nothing: the block `terminate` opened after its `ret`, or
-            // the merge of a nested `if` whose every arm returns. It is left
-            // out, as `finish` leaves the last block of a function out
+            // the merge of a nested construct whose every path returns. It is
+            // left out, as `finish` leaves the last block of a function out
             // (VERIFY-63, R1); a tail that holds instructions is closed.
-            if !then_dead || !then_tail.instrs.is_empty() {
-                self.close(then_tail, jump(then_args));
+            if !left_dead || !left_tail.instrs.is_empty() {
+                self.close(left_tail, jump(left_args));
             }
-            if !else_dead || !else_tail.instrs.is_empty() {
-                self.close(else_tail, jump(else_args));
+            if !right_dead || !right_tail.instrs.is_empty() {
+                self.close(right_tail, jump(right_args));
             }
         }
         self.start(merge);
         self.current.params = params;
         // The names the facts write at the join: the copied locals alone; an
-        // owner or a reference keeps what its arms did (AZ-0145).
+        // owner or a reference keeps what its paths did (AZ-0145).
         let merged_names: Vec<String> = merged
             .iter()
             .map(|(name, _)| name.clone())
@@ -4536,8 +5130,7 @@ impl<'a> Builder<'a> {
         if all_dead {
             self.dead = true;
         }
-        script.branch(&cond_local, then_events, else_events, merged_names, at);
-        Ok(())
+        Ok(merged_names)
     }
 
     /// `a if cond else b` (the native entry): the condition decides which arm
