@@ -58,6 +58,8 @@ pub const ACCEPTED: &[&str] = &[
     "while_loop",
     // The bare right side of a pipeline (AZ-0166).
     "syntax_pipeline",
+    // A function defined inside a function (AZ-0168).
+    "syntax_nested_functions",
 ];
 
 /// The L1 cases the native entry compiles from source (slice R1d: the
@@ -165,7 +167,6 @@ pub const REFUSED: &[(&str, &str)] = &[
     ("syntax_async_await", "`async`"),
     ("syntax_lambda", "has a default value"),
     ("syntax_match_literal", "`match`"),
-    ("syntax_nested_functions", "a nested function definition"),
     (
         "syntax_type_annotations",
         "a type annotation other than `int`",
