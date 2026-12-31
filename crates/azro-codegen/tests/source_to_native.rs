@@ -1816,36 +1816,40 @@ fn every_refusal_of_an_interpolated_string_names_its_construct() {
     );
 }
 
-/// AZ-0160 (C5 of the review VERIFY-81): a binding takes a scalar after a
-/// built string of 256 KiB, on a heap of 520k and under the hook: the store
-/// of the scalar empties the slot of the binding, the pause before the next
-/// allocation reclaims the string, and a string of 256 KiB doubles into
-/// another binding (384 KiB live at its last concatenation). A branch on a
-/// constant keeps the first string rooted in the slot: 640 KiB live at that
-/// concatenation, and the program ends with the error 15. A loop of stores
-/// with a handle takes the slot again and accumulates nothing: the leak of
-/// C5 is one value per binding, held while the binding has a value without
-/// a handle; the sized heap makes it visible.
+/// AZ-0160 (C5 of the review VERIFY-81): sixteen bindings each take a list
+/// of 4,000 elements and then a scalar, on the smallest heap the collector
+/// serves and under the hook; a function reads them all. The store of the
+/// scalar empties the slot of its binding, the list is reclaimed by the pause
+/// before the next allocation, and one value of a binding is live at a time.
+/// A branch on a constant keeps every list rooted in the slot of its binding
+/// (a store with a handle takes the slot again and accumulates nothing: the
+/// leak of C5 is one value per binding, held while the binding has a value
+/// without a handle): more than 500 KiB stay live on a heap of 312k and the
+/// program ends with the error 15. A built string in place of a list is not
+/// the shape: a string of 128 KiB on the smallest heap does not end under the
+/// hook (the dispatch 52993604270), which AZ-0173 records.
 #[test]
-fn a_scalar_store_to_a_module_level_binding_frees_the_string_of_its_slot_for_the_next_one() {
-    let word = "azro";
-    let grow = |name: &str, counter: &str| {
-        format!(
-            "let {counter} = 0\nwhile {counter} < 16\n    {name} = {name} + {name}\n    {counter} = {counter} + 1\n"
-        )
-    };
-    let source = format!(
-        "s = \"{word}\"\n{}s = 0\nu = \"{word}\"\n{}fn f()\n    return s\n? f()\nfn g()\n    return u\n? g()\n",
-        grow("s", "j"),
-        grow("u", "k")
-    );
-    let expected = format!("0\n{}", word.repeat(1 << 16));
+fn a_scalar_store_to_a_module_level_binding_frees_the_list_of_its_slot() {
+    let elements = (0..4000)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let list = format!("[{elements}]");
+    let mut source = String::new();
+    for k in 0..16 {
+        source += &format!("xs{k} = {list}\nxs{k} = 0\n");
+    }
+    let names = (0..16)
+        .map(|k| format!("xs{k}"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    source += &format!("fn f()\n    return {names}\n? f()\n");
     let env = vec![
         ("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1"),
-        ("AZRO_HEAP_BYTES", "520k"),
+        ("AZRO_HEAP_BYTES", "312k"),
     ];
     let output = native_source_with_env(&source, "binding_scalar_frees_the_slot", &env);
-    assert_eq!(stdout_of(&output), expected, "{output:?}");
+    assert_eq!(stdout_of(&output), "0\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
