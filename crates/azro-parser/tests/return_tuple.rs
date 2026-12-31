@@ -1,8 +1,10 @@
 //! `return a, b` is `return (a, b)` (AZ-0174, the decision (519)): the parser
 //! builds the tuple the parentheses build, with the forms the parentheses
 //! admit (a trailing comma, one value, a nested tuple). A `return` of one
-//! value and a bare `return` stay as they were. A comma without its value is
-//! refused by name at the comma, and no other statement changed.
+//! value stays as it was, and a bare `return` stays `Return(None)`, ended
+//! where its list is, at the end of the line, of the file or of the block
+//! (AZ-0176, the decision (525)). A comma without its value is refused by
+//! name at the comma, and no other statement changed.
 
 use azro_ast::{Expr, ExprKind, Module, Span, Stmt, StmtKind};
 use azro_parser::parse;
@@ -183,6 +185,109 @@ fn the_end_of_the_file_ends_the_list() {
         let on_a_line = parse(&format!("{source}\n"))
             .unwrap_or_else(|error| panic!("{source:?} with a final newline: {error}"));
         assert_eq!(at_end, on_a_line, "{source:?}");
+    }
+}
+
+/// The end of a file ends a bare `return` as it ends its list (AZ-0176, the
+/// decision (525)): the lexer emits a `Dedent` before `Eof` when the file ends
+/// inside a block, and the bare form ends there too. In the body of the
+/// function or in a block nested under it, the statement is `Return(None)` of
+/// the span of the word, and the file without its final newline has the AST of
+/// the file with it.
+#[test]
+fn the_end_of_the_file_ends_a_bare_return() {
+    for source in [
+        "fn f(a, b)\n    return",
+        "fn f(a, b)\n    if a\n        return",
+        "fn f(a, b)\n    while a\n        return",
+        "fn f(a, b)\n    if a\n        if b\n            return",
+    ] {
+        let at_end = parse(source).unwrap_or_else(|error| panic!("{source:?}: {error}"));
+        let on_a_line = parse(&format!("{source}\n"))
+            .unwrap_or_else(|error| panic!("{source:?} with a final newline: {error}"));
+        assert_eq!(at_end, on_a_line, "{source:?}");
+    }
+
+    // The last line of the body: no value, the span of the word alone.
+    let source = "fn f(a, b)\n    return";
+    let statement = return_statement(source);
+    assert_eq!(statement.node, StmtKind::Return(None));
+    let r#return = offset(source, "return");
+    assert_eq!(
+        statement.span,
+        Span::new(r#return, r#return + "return".len())
+    );
+
+    // In a block nested in the body: the one statement of the `if`.
+    let module: Module = parse("fn f(a, b)\n    if a\n        return")
+        .unwrap_or_else(|error| panic!("a bare `return` in an `if` at the end of a file: {error}"));
+    let [statement] = &module.stmts[..] else {
+        panic!("the file holds one function");
+    };
+    let StmtKind::FnDef(def) = &statement.node else {
+        panic!("the statement is a function");
+    };
+    let [statement] = &def.body[..] else {
+        panic!("the body holds the `if`");
+    };
+    let StmtKind::If { then_body, .. } = &statement.node else {
+        panic!("the statement of the body is an `if`");
+    };
+    assert_eq!(then_body.len(), 1);
+    assert_eq!(then_body[0].node, StmtKind::Return(None));
+    let r#return = offset("fn f(a, b)\n    if a\n        return", "return");
+    assert_eq!(
+        then_body[0].span,
+        Span::new(r#return, r#return + "return".len())
+    );
+}
+
+/// A bare `return` in a one-line file is outside every function: refused at
+/// the word, with or without a final newline, as one at the end of a block of
+/// the top level of a file is, where the lexer emits its `Dedent`. The check
+/// of the function comes first.
+#[test]
+fn a_bare_return_in_a_one_line_file_stays_outside_every_function() {
+    for (source, line, column) in [
+        ("return", 1, 1),
+        ("return\n", 1, 1),
+        ("if a\n    return", 2, 5),
+        ("if a\n    return\n    pass\n", 2, 5),
+    ] {
+        assert_eq!(
+            diagnostic(source),
+            format!("parse error: {line}:{column}: `return` outside function"),
+            "{source:?}"
+        );
+    }
+}
+
+/// At the end of a file without its newline, the bare form alone is admitted:
+/// what follows `return` is refused as it is on a line, at its position.
+#[test]
+fn the_end_of_the_file_refuses_what_a_line_refuses() {
+    for (source, line, column, message) in [
+        ("fn f()\n    return ,", 2, 12, NO_VALUE_BEFORE),
+        ("fn f()\n    return 1,, 2", 2, 14, NO_VALUE_BETWEEN),
+        ("fn f()\n    return )", 2, 12, "unexpected token `RParen`"),
+        (
+            "fn f()\n    return 1, )",
+            2,
+            15,
+            "unexpected token `RParen`",
+        ),
+        (
+            "fn f()\n    return ;",
+            2,
+            12,
+            "unexpected token `Semicolon`",
+        ),
+    ] {
+        assert_eq!(
+            diagnostic(source),
+            format!("parse error: {line}:{column}: {message}"),
+            "{source:?}"
+        );
     }
 }
 

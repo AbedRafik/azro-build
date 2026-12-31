@@ -156,7 +156,7 @@ fn an_index_that_is_not_an_int_is_boxed() {
 #[test]
 fn the_constructs_outside_the_subset_are_refused_by_name() {
     for (source, construct) in [
-        ("s = \"abc\"\n? s[0]\n", "an index of a `str`"),
+        // The index, `len` and the slice of a `str` translate since AZ-0164.
         ("x = 1\n? x[0]\n", "an index of an `int`"),
         ("x = 1\nx.append(2)\n", "a call of `append` on a value"),
         (
@@ -164,9 +164,7 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
             "a call whose callee is not a name",
         ),
         ("? \"abc\".upper()\n", "a call whose callee is not a name"),
-        ("? len(\"abc\")\n", "which is not a function of the file"),
         ("? len([1, 2], 3)\n", "which is not a function of the file"),
-        ("s = \"abc\"\n? s[0:1]\n", "a slice"),
         (
             "fn probe() mem explicit
     xs = [1]

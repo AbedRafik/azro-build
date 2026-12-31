@@ -316,10 +316,15 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                             changed |= plan.managed.insert(id);
                             changed |= plan.concatenations.insert(id);
                         }
-                        // Rule 8: the text of a value (AZ-0161) and the name
-                        // of a kind (AZ-0165) are string boxes that carry a
-                        // handle.
-                        Op::ValueText { .. } | Op::TypeName { .. } => {
+                        // Rule 8: the text of a value (AZ-0161), the name
+                        // of a kind (AZ-0165) and the index, the slice and
+                        // the repetition of a string (AZ-0164) are string
+                        // boxes that carry a handle.
+                        Op::ValueText { .. }
+                        | Op::TypeName { .. }
+                        | Op::StrGet { .. }
+                        | Op::StrSlice { .. }
+                        | Op::StrRepeat { .. } => {
                             changed |= plan.strings.insert(id);
                             changed |= plan.managed.insert(id);
                         }

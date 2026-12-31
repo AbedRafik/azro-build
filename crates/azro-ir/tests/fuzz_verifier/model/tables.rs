@@ -168,13 +168,16 @@ pub fn row_result(op: &Op) -> Option<Type> {
         Op::ClosureGet { .. }
         | Op::ErrTake
         | Op::ValueText { .. }
-        | Op::DictKeys { .. }
+        | Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrRepeat { .. } => Some(Type::Dynamic),
+        Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
         | Op::StrParseFloat { .. } => Some(Type::Dynamic),
         Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
-        Op::ListLen { .. } => Some(Type::Int),
+        Op::ListLen { .. } | Op::StrLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
         Op::DictNew { .. } | Op::DictGet { .. } => Some(Type::Dynamic),
         Op::DictLen { .. } => Some(Type::Int),
@@ -214,6 +217,10 @@ pub fn raises(op: &Op) -> bool {
         | Op::DynTruthy { .. }
         | Op::ErrTake
         | Op::ValueText { .. }
+        | Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrLen { .. }
+        | Op::StrRepeat { .. }
         | Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
@@ -281,6 +288,11 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
         Op::DictNew { .. } => Some(Kind::Dict),
         Op::ClassNew { .. } => Some(Kind::Class),
         Op::InstanceNew { .. } => Some(Kind::Instance),
+        Op::ValueText { .. }
+        | Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrRepeat { .. }
+        | Op::TypeName { .. } => Some(Kind::Str),
         _ => None,
     }
 }
@@ -341,8 +353,22 @@ pub fn operands(op: &Op) -> Vec<&ValueId> {
         Op::ListMap { list, callback } | Op::ListFilter { list, callback } => vec![list, callback],
         Op::DictNew { keys, values } => keys.iter().chain(values.iter()).collect(),
         Op::DictLen { dict } => vec![dict],
-        Op::ValueText { operand }
-        | Op::DictKeys { dict: operand }
+        Op::ValueText { operand } => vec![operand],
+        Op::StrGet { string, index }
+        | Op::StrRepeat {
+            string,
+            count: index,
+        } => {
+            vec![string, index]
+        }
+        Op::StrSlice {
+            string,
+            start,
+            stop,
+            step,
+        } => vec![string, start, stop, step],
+        Op::StrLen { string } => vec![string],
+        Op::DictKeys { dict: operand }
         | Op::TypeName { operand }
         | Op::StrParseInt { operand }
         | Op::StrParseFloat { operand } => vec![operand],
