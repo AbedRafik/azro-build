@@ -40,6 +40,9 @@ pub const ACCEPTED: &[&str] = &[
     "logic_values",
     "mem_explicit_probe",
     "syntax_bitwise_operators",
+    // A lambda with a default value and the call that omits the argument
+    // (AZ-0167).
+    "syntax_lambda",
     // The class (AZ-0158).
     "syntax_class",
     // Inheritance with an interpolated string in a method (AZ-0161).
@@ -165,7 +168,12 @@ pub const REFUSED: &[(&str, &str)] = &[
         "which is neither a parameter nor a local",
     ),
     ("syntax_async_await", "`async`"),
-    ("syntax_lambda", "has a default value"),
+    // The default and the keyword arguments translate (AZ-0167); the case
+    // gives a `str` to a parameter without annotation (D0025).
+    (
+        "syntax_fn_default_and_named_arguments",
+        "a str for a parameter of type int",
+    ),
     ("syntax_match_literal", "`match`"),
     (
         "syntax_type_annotations",

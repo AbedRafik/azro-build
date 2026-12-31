@@ -113,6 +113,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "syntax_pipeline",
         "accepted from source by the native entry (AZ-0166): `x |> f` and `xs |> list.sum` are the calls `f(x)` and `list.sum(xs)`, a static call, the dynamic call R13 or the loop of the sum; the driver waits for its hand-built fixture",
     ),
+    (
+        "syntax_lambda",
+        "accepted from source by the native entry (AZ-0167): a lambda with a default value lifts with the helper of its default, which the call through its value evaluates before R13 receives the full positional list; the driver waits for its hand-built fixture",
+    ),
     // A function defined inside a function (AZ-0168).
     (
         "syntax_nested_functions",
@@ -554,9 +558,9 @@ pub const CLASS: Reason = Reason::translated(
     "a class definition inside a block of the top level of the file: a class is declared at the top level alone, where the native entry translates it (AZ-0158: the declaration, the constructor, the methods and the attributes of the instances); no slice lifts a class inside a block",
     "a class definition",
 );
-pub const DEFAULT_ARGUMENT: Reason = Reason::translated(
-    "a parameter with a default value, of a function or of a lambda, and a call that names its arguments: the translation has no rule for them; no slice lifts it",
-    "has a default value",
+pub const STR_FOR_AN_UNANNOTATED_PARAMETER: Reason = Reason::translated(
+    "a `str` given to a parameter without annotation, as an argument or as its default value: D0025 types the parameter as an integer and the call refuses every value of another type; the default and the keyword arguments translate since AZ-0167, annotating the parameters `str` admits the case of the corpus, and no slice lifts it otherwise",
+    "a str for a parameter of type int",
 );
 pub const IMPORT: Reason = Reason::translated(
     "an import of a module the native path does not know (`json`, `string`, `dict`): the imports of `math` (AZ-0121, slice 1) and of `list` (slice 2) are admitted; the other modules of the retired library wait for their services in the runtime (AZ-0066)",
@@ -630,11 +634,10 @@ const REFUSED_L0: &[Refused] = &[
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
     refused(
         "syntax_fn_default_and_named_arguments",
-        &DEFAULT_ARGUMENT,
-        2,
-        1,
+        &STR_FOR_AN_UNANNOTATED_PARAMETER,
+        4,
+        9,
     ),
-    refused("syntax_lambda", &DEFAULT_ARGUMENT, 5, 5),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
     refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
@@ -993,7 +996,7 @@ reason! {
     a_declaration_of_a_type_is_refused_by_the_parser => PARSE_TYPE_DECLARATION, "type_declaration", ["type Pair = 3\n", 1, 6];
     an_async_function_is_refused => ASYNC_AWAIT, "async_await", ["async fn answer()\n    return 42\n", 1, 1];
     a_class_inside_a_block_of_the_top_level_is_refused => CLASS, "class", ["let c = 1\nif c != 0:\n    class Point:\n        pass\n", 3, 5];
-    a_parameter_with_a_default_value_is_refused => DEFAULT_ARGUMENT, "default_argument", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n", 1, 1];
+    a_str_for_a_parameter_without_annotation_is_refused => STR_FOR_AN_UNANNOTATED_PARAMETER, "str_for_an_int", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n? greet(1)\n", 3, 3, "fn greet(name)\n    return name\n? greet(\"Ann\")\n", 3, 9];
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];
     a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
@@ -1061,12 +1064,28 @@ fn the_other_constructs_of_a_case_are_refused_with_their_position() {
         5,
         9,
     );
+    // The keyword argument binds by name (AZ-0167); the `str` is refused
+    // because the parameter without annotation is an integer (D0025).
     source::refused_by_the_translation(
         "fn greet(name)\n    return name\n? greet(name = \"Ann\")\n",
-        "keyword_arguments",
-        "a call with keyword arguments",
+        "keyword_argument",
+        "a str for a parameter of type int",
         3,
+        16,
+    );
+    source::refused_by_the_translation(
+        "fn greet(name)\n    return name\n? greet(name = 1, nom = 2)\n",
+        "unknown_keyword_argument",
+        "got an unexpected keyword argument 'nom'",
         3,
+        25,
+    );
+    source::refused_by_the_translation(
+        "fn greet(name, other)\n    return name\n? greet(1, name = 2)\n",
+        "keyword_twice",
+        "got multiple values for argument 'name'",
+        3,
+        19,
     );
 
     // The class (AZ-0158): the refusals of the design, each where it stands.

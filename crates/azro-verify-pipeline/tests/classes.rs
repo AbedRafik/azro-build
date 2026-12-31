@@ -323,16 +323,33 @@ fn a_method_declared_twice_is_refused_by_name() {
 
 #[test]
 fn a_parameter_of_a_method_follows_the_signature_of_a_function_of_the_file() {
-    // The annotation `str` is admitted; a default value is refused as it is
-    // for a function: the pre-scan of the classes refuses it, a diagnostic
-    // of the module body at the method.
-    let diagnostic = refusal("class Point\n    fn get(self, x = 1)\n        return x\n");
-    assert_eq!(diagnostic.function, "module");
-    assert_eq!(
-        diagnostic.message,
-        "the parameter `x`, which has a default value"
+    // The annotation `str` is admitted, and a default value is admitted as
+    // it is for a function (AZ-0167): the method has its helper of default,
+    // and a call that omits the argument binds it through R50.
+    let module = module_of(
+        "class Point\n    fn get(self, x = 1)\n        return x\nlet p = Point()\n? p.get()\n",
     );
-    assert_eq!((diagnostic.line, diagnostic.column), (2, 5));
+    assert!(
+        function(&module, "<default of x in <class Point>.get>")
+            .params
+            .is_empty()
+    );
+    let calls: Vec<&str> = ops(body(&module))
+        .iter()
+        .filter_map(|op| match op {
+            Op::Call { callee, .. } => Some(callee.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, ["<default of x in <class Point>.get>"]);
+    assert!(
+        ops(body(&module)).iter().any(|op| matches!(
+            op,
+            Op::InstanceCall { name, args, .. } if name == "get" && args.len() == 1
+        )),
+        "{:?}",
+        ops(body(&module))
+    );
     let module = module_of(
         "class Point\n    fn get(self, s: str)\n        return s\nlet p = Point()\n? p.get(\"a\")\n",
     );

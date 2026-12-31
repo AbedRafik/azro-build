@@ -43,7 +43,9 @@ use std::collections::BTreeSet;
 use azro_ast::{FnDef, Span, Stmt, StmtKind};
 use azro_ir::{FnName, Op, Param, Type, ValueId};
 
-use super::{Builder, Script, bindings_of, check_signature, translate_in, uses_of};
+use super::{
+    Builder, Script, bindings_of, check_signature, translate_in, uses_of, uses_of_expression,
+};
 use crate::Outside;
 
 /// The refusal of a function definition inside the lifted body of a `try`.
@@ -146,8 +148,9 @@ impl<'a> Builder<'a> {
             ));
         }
         // The signature of a function of the file: an annotation among `int`,
-        // `str`, `list` and `dict` or none, no default value, and a result
-        // `int`, `list`, `dict` or absent.
+        // `str`, `list` and `dict` or none (a parameter with a default value
+        // binds the calls as a function of the file does, AZ-0167), and a
+        // result `int`, `list`, `dict` or absent.
         let params: Vec<Param> = check_signature(def, span)?;
         if self.is_parameter(&def.name) {
             return Err(Outside::new(
@@ -170,7 +173,12 @@ impl<'a> Builder<'a> {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        let (read, _) = uses_of(&def.body);
+        let (mut read, _) = uses_of(&def.body);
+        // The names the defaults read are captured too (AZ-0167): the helper
+        // of a default takes them as parameters.
+        for default in def.params.iter().filter_map(|param| param.default.as_ref()) {
+            read.extend(uses_of_expression(default).0);
+        }
         // A parameter or a local of the nested function carrying its own name
         // shadows it; any other read of the name in the body reads what the
         // definition meets, never the nested function.
@@ -224,6 +232,17 @@ impl<'a> Builder<'a> {
             .collect();
         let at = self.lines.loc(span.start);
         let name = format!("<fn {} {}:{}>", def.name, at.line, at.column);
+        // The signature of the nested function (AZ-0167), as a lambda's: a
+        // call through its value binds its arguments by it; the captures are
+        // those a default may read.
+        let signature = super::defaults::Signature::new(
+            &def.params,
+            params.iter().map(|param| param.ty.clone()),
+            capture_types.clone(),
+        );
+        if let Some(classes) = self.classes {
+            classes.note_lambda(&name, signature);
+        }
         let lifted = FnDef {
             name: name.clone(),
             params: def.params.clone(),
@@ -274,15 +293,18 @@ impl<'a> Builder<'a> {
         self.lambdas.push(translated.function);
         let op = if captured.is_empty() {
             Op::FnRef {
-                callee: FnName::new(name),
+                callee: FnName::new(name.clone()),
             }
         } else {
             Op::FnClosure {
-                callee: FnName::new(name),
+                callee: FnName::new(name.clone()),
                 captured: captured_values,
             }
         };
         let value = self.compute_typed("f", op, Type::Function, span);
+        // The value holds that one function: a call through it binds its
+        // arguments by the signature (AZ-0167).
+        self.function_of.insert(value.clone(), name);
         self.env.insert(def.name.clone(), value);
         script.local(&def.name, self.lines.position(span.start));
         Ok(())

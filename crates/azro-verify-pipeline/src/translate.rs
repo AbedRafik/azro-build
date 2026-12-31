@@ -349,6 +349,7 @@ use crate::Outside;
 use crate::lines::Lines;
 
 mod conversions;
+mod defaults;
 mod destructure_count;
 mod interpolation;
 mod leaving;
@@ -812,8 +813,11 @@ fn managed_binding_refusal(name: &str, ty: &Type) -> String {
 /// Checks the signature of `def` and returns its parameters of the IR: every
 /// parameter is annotated `int`, `str`, `list` or `dict`, or has no
 /// annotation (decision D0025, extended to `list` by AZ-0099, slice 4c, to
-/// `dict` by slice 4d and to `str` by AZ-0140), has no default value, and
-/// the return type is `int`, `list`, `dict` or absent. A parameter annotated
+/// `dict` by slice 4d and to `str` by AZ-0140), and the return type is `int`,
+/// `list`, `dict` or absent. A parameter with a default value is admitted by
+/// the native entry (AZ-0167: a call binds its arguments by the signature,
+/// the pre-scan of `Classes` keeps); the verification refuses it by name in
+/// [`translate_in`] (D0025, condition 3). A parameter annotated
 /// `list` or `dict` is a box of `dynamic` type that the translation knows to
 /// be a list or a dict: the handle of the collection stays the caller's
 /// (D-C10). A parameter annotated `str` is of type `str`: its argument
@@ -879,12 +883,6 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                             param.name
                         ),
                     },
-                    span,
-                ));
-            }
-            if param.default.is_some() {
-                return Err(Outside::new(
-                    &format!("the parameter `{}`, which has a default value", param.name),
                     span,
                 ));
             }
@@ -974,6 +972,17 @@ pub struct Classes {
     pub methods: Vec<LiftedMethod>,
     /// The span of every declaration of the top level, admitted or refused.
     pub declared: Vec<Span>,
+    /// The signature of each function of the top level whose parameters
+    /// [`check_signature`] admits (AZ-0167): what a call binds its arguments
+    /// by, the keyword arguments by name and a missing argument to its
+    /// default.
+    signatures: BTreeMap<String, defaults::Signature>,
+    /// The signature of each lambda of the file, by the name of its lifted
+    /// function, which the translation that creates the lambda registers
+    /// when it translates: the module body translates before the functions in
+    /// each pass, so a function finds there the lambdas a module-level
+    /// binding holds.
+    lambdas: RefCell<BTreeMap<String, defaults::Signature>>,
 }
 
 impl Classes {
@@ -982,20 +991,68 @@ impl Classes {
     /// that is no class of the file declared before it, a statement of the
     /// body that is neither a method nor `pass`, a method whose first
     /// parameter is not `self`, a method under `mem explicit`, and what
-    /// [`check_signature`] refuses in the parameters of a method.
+    /// [`check_signature`] refuses in the parameters of a method. The scan
+    /// also keeps the signature of each function of the top level.
     pub fn scan(module: &azro_ast::Module) -> (Self, Vec<(String, Span)>) {
         let mut classes = Classes::default();
         let mut refusals = Vec::new();
         for stmt in &module.stmts {
-            let StmtKind::ClassDef(class) = &stmt.node else {
-                continue;
-            };
-            classes.declared.push(stmt.span);
-            if let Err(refusal) = classes.admit(class, stmt.span) {
-                refusals.push(refusal);
+            match &stmt.node {
+                StmtKind::ClassDef(class) => {
+                    classes.declared.push(stmt.span);
+                    if let Err(refusal) = classes.admit(class, stmt.span) {
+                        refusals.push(refusal);
+                    }
+                }
+                StmtKind::FnDef(def) => {
+                    if let Ok(params) = check_signature(def, stmt.span) {
+                        classes.signatures.insert(
+                            def.name.clone(),
+                            defaults::Signature::new(
+                                &def.params,
+                                params.iter().map(|param| param.ty.clone()),
+                                Vec::new(),
+                            ),
+                        );
+                    }
+                }
+                _ => {}
             }
         }
         (classes, refusals)
+    }
+
+    /// The signature of the function `function` of the top level.
+    fn signature(&self, function: &str) -> Option<&defaults::Signature> {
+        self.signatures.get(function)
+    }
+
+    /// The signature of the method lifted as the function `function`, or of
+    /// the constructor of the class `class`.
+    fn method_signature(&self, function: &FnName) -> Option<defaults::Signature> {
+        let method = self
+            .methods
+            .iter()
+            .find(|method| method.def.name.as_str() == function.as_str())?;
+        Some(defaults::Signature::new(
+            &method.def.params,
+            method.params.iter().map(|param| param.ty.clone()),
+            Vec::new(),
+        ))
+    }
+
+    /// The signature of the lambda lifted as the function `lambda`, which the
+    /// translation that creates it registered ([`Self::note_lambda`]).
+    fn lambda(&self, lambda: &str) -> Option<defaults::Signature> {
+        self.lambdas.borrow().get(lambda).cloned()
+    }
+
+    /// Registers the signature of the lambda `lambda`, a function of the
+    /// module named by the position of its arrow.
+    fn note_lambda(&self, lambda: &str, signature: defaults::Signature) {
+        self.lambdas
+            .borrow_mut()
+            .insert(lambda.to_owned(), signature);
     }
 
     /// The descriptor of the class `name`, when the scan admitted it.
@@ -1483,6 +1540,17 @@ fn translate_in(
             span,
         )));
     }
+    // A parameter with a default value is admitted by the native entry alone
+    // (AZ-0167): a parameter without annotation enters the verified fragment
+    // without one (D0025, condition 3), so the verification refuses it.
+    if results.is_none()
+        && let Some(param) = def.params.iter().find(|param| param.default.is_some())
+    {
+        return Err(Refusal::Outside(Outside::new(
+            &format!("the parameter `{}`, which has a default value", param.name),
+            span,
+        )));
+    }
     // A parameter annotated `str` is admitted by the native entry alone
     // (AZ-0140): the verification keeps the parameters of its fragment.
     if results.is_none() && params.iter().any(|param| param.ty == Type::Str) {
@@ -1491,6 +1559,47 @@ fn translate_in(
              and `dict` is outside the fragment of the verification; the native entry admits `str`",
             span,
         )));
+    }
+    // The default of a parameter (AZ-0167; `translate/defaults.rs`): one
+    // function of the module per defaulted parameter, which returns the
+    // default expression in the scope of the parameters before it the
+    // default reads, and of the names a lambda captures that it reads. The
+    // native entry alone: the verification refused a defaulted parameter above.
+    // A helper the translation refuses is left out: a call that needs it is
+    // refused there by name, and a default no call needs stops nothing, as in
+    // the interpreter.
+    let mut helpers = Vec::new();
+    if results.is_some() && def.params.iter().any(|param| param.default.is_some()) {
+        let captures = environment
+            .as_ref()
+            .map_or_else(Vec::new, |(_, names)| names.clone());
+        let signature = defaults::Signature::new(
+            &def.params,
+            params.iter().map(|param| param.ty.clone()),
+            captures,
+        );
+        for index in (0..def.params.len()).filter(|index| def.params[*index].default.is_some()) {
+            let (helper, helper_params, at) = signature.helper(&def.name, index);
+            if let Ok(translated) = translate_in(
+                &helper,
+                at,
+                helper_params,
+                callees,
+                results,
+                provisional,
+                lines,
+                false,
+                dict_callees,
+                &HashMap::new(),
+                imports,
+                module_bindings,
+                None,
+                classes,
+            ) {
+                helpers.push(translated.function);
+                helpers.extend(translated.lambdas);
+            }
+        }
     }
     let mut script = Script::default();
     let at = lines.position(span.start);
@@ -1515,6 +1624,7 @@ fn translate_in(
         module_bindings,
         classes,
     );
+    builder.lambdas.extend(helpers);
     if let Some((env, names)) = &environment {
         builder.bind_captures(env, names, span);
         // The environment is the first parameter of the lifted function; the
@@ -2954,6 +3064,10 @@ struct Builder<'a> {
     /// lifted method, and the reads of a module-level binding that holds an
     /// instance.
     instances: HashMap<ValueId, String>,
+    /// The function each function value names (AZ-0167): what a `fn.ref`
+    /// or a `fn.closure` builds, a function of the file or a lifted lambda. A
+    /// call through the value binds its arguments by that signature.
+    function_of: HashMap<ValueId, String>,
     /// Whether the function is the module body, which stores the bindings.
     module_body: bool,
     /// The module-level slots this function reads or writes.
@@ -3071,6 +3185,7 @@ impl<'a> Builder<'a> {
             method_of,
             class_boxes: HashMap::new(),
             instances,
+            function_of: HashMap::new(),
             arms: 0,
         }
     }
@@ -3104,10 +3219,14 @@ impl<'a> Builder<'a> {
         if *collection != holds {
             *collection = None;
         }
+        // A function value a binding holds alone is published the same way
+        // (AZ-0167): a function reading the binding binds the arguments of
+        // its call by the signature of that function.
         let class = self
             .class_boxes
             .get(value)
             .or_else(|| self.instances.get(value))
+            .or_else(|| self.function_of.get(value))
             .cloned();
         let recorded = self
             .classes_of
@@ -3124,8 +3243,12 @@ impl<'a> Builder<'a> {
     /// the order the `fn.closure` lists them. The environment holds boxes; a
     /// name the enclosing function typed as a scalar is read back as that
     /// scalar through an `unbox`, whose check the box of the arrow always
-    /// passes (the verifier ties no type to the read yet); a box (a
-    /// `function` value, a list, a built string) is bound as the box read.
+    /// passes; a box (a list, a built string) is bound as the box read; a
+    /// captured value whose type at its capture is `function` is read back
+    /// as `function` (AZ-0185, the decision (540)): the box is a function
+    /// box, so a call of the name is a `dyn.call` of it, as the call of a
+    /// function value held by a local is. The verifier ties `dynamic` and
+    /// `function` to the read and no other type (R1).
     fn bind_captures(&mut self, env: &Param, captures: &[(String, Type)], span: Span) {
         self.types.insert(env.name.clone(), Type::Function);
         for (index, (name, ty)) in captures.iter().enumerate() {
@@ -3135,7 +3258,11 @@ impl<'a> Builder<'a> {
                     env: env.name.clone(),
                     index: index as u32,
                 },
-                Type::Dynamic,
+                if *ty == Type::Function {
+                    Type::Function
+                } else {
+                    Type::Dynamic
+                },
                 span,
             );
             let value = match ty {
@@ -4149,14 +4276,7 @@ impl<'a> Builder<'a> {
                     // The name is read here: a reference above the definition of
                     // the function is a read before a definition, as a call is.
                     script.read(name, self.lines.position(span.start));
-                    return Ok(self.compute_typed(
-                        "f",
-                        Op::FnRef {
-                            callee: FnName::new(name.to_owned()),
-                        },
-                        Type::Function,
-                        span,
-                    ));
+                    return Ok(self.function_value(name, span));
                 }
                 // A module-level binding read inside a function (AZ-0149): the
                 // box of its module-level slot, unboxed to a scalar kind. A
@@ -8115,16 +8235,16 @@ impl<'a> Builder<'a> {
             }
             // `K.m(args)`, the method of a class of the file applied to its
             // arguments (AZ-0158), and `p.m(args)` or `self.m(args)`, a method
-            // call on an instance.
-            if self.executable() && kwargs.is_empty() {
-                if let Some(called) =
-                    self.class_method_call(object, field, args, expr.span, script)?
-                {
-                    return Ok(called);
-                }
-                return self.instance_call(object, field, args, expr.span, script);
+            // call on an instance. A keyword argument is bound by the
+            // signature of the method when the translation knows it (AZ-0167);
+            // any other call on an attribute is refused by name there.
+            if self.executable()
+                && let Some(called) =
+                    self.class_method_call(object, field, args, kwargs, expr.span, script)?
+            {
+                return Ok(called);
             }
-            return Err(Outside::new("a call whose callee is not a name", expr.span));
+            return self.instance_call(object, field, args, kwargs, expr.span, script);
         }
         // A call of a value that is not a name: a lambda called where it is
         // written (`(() => 42)()`) is a call through its function value
@@ -8134,25 +8254,28 @@ impl<'a> Builder<'a> {
                 return Err(Outside::new("a lambda", expr.span));
             }
             let function = self.lambda(params, body, callee.span, script)?;
-            return self.call_of_value(&function, "the lambda", args, expr.span, script);
+            return self.call_of_value(&function, "the lambda", args, kwargs, expr.span, script);
         }
         let ExprKind::Name(name) = &callee.node else {
             return Err(Outside::new("a call whose callee is not a name", expr.span));
         };
-        if !kwargs.is_empty() {
+        // A keyword argument is bound by the signature of a function of the
+        // file, of a constructor with parameters or of a function value the
+        // translation knows (AZ-0167); any other call with one is refused.
+        if !kwargs.is_empty() && !self.binds_keyword_arguments(name) {
             return Err(Outside::new("a call with keyword arguments", expr.span));
         }
         if let Some(function) = self.env.get(name).cloned() {
             // `Point(1, 2)`, a class of the file the body declared (AZ-0158):
             // `instance.new` on the class box, then the constructor.
             if self.class_boxes.contains_key(&function) {
-                return self.instance_new(&function, name, args, expr.span, script);
+                return self.instance_new(&function, name, args, kwargs, expr.span, script);
             }
             // A call through a function value (AZ-0066, slice 1): `dyn.call`,
             // which the runtime checks; a local that holds no function stays
             // outside the subset, as before.
             if self.executable() && self.type_of(&function) == Type::Function {
-                return self.call_of_value(&function, name, args, expr.span, script);
+                return self.call_of_value(&function, name, args, kwargs, expr.span, script);
             }
             return Err(Outside::new(
                 &format!("a call of `{name}`, which is a local of the function"),
@@ -8173,7 +8296,7 @@ impl<'a> Builder<'a> {
             // class box read from the slot of the binding.
             if binding.collection == Some(Collection::Class) {
                 let class = self.module_load(name, &binding, expr.span);
-                return self.instance_new(&class, name, args, expr.span, script);
+                return self.instance_new(&class, name, args, kwargs, expr.span, script);
             }
             let held = match (&binding.ty, binding.collection) {
                 (Type::Function, _) | (Type::Dynamic, None) => None,
@@ -8185,10 +8308,17 @@ impl<'a> Builder<'a> {
             match held {
                 None => {
                     let callee = self.module_load(name, &binding, expr.span);
+                    // A binding whose every value is one function (AZ-0167):
+                    // the value read names it, and a call binds its arguments
+                    // by its signature.
+                    if let Some(function) = &binding.class {
+                        self.function_of.insert(callee.clone(), function.clone());
+                    }
                     return self.call_of_value(
                         &callee,
                         &format!("`{name}`"),
                         args,
+                        kwargs,
                         expr.span,
                         script,
                     );
@@ -8284,75 +8414,94 @@ impl<'a> Builder<'a> {
         // A function of another file, or no function at all, stays in the
         // model as a call to an unknown callee: the analysis answers UNKNOWN.
         // The native entry calls the functions of the file only.
-        match self.callees.iter().find(|(callee, _)| callee == name) {
-            Some((_, arity)) if *arity == args.len() => {}
-            Some((_, arity)) => {
-                return Err(Outside::new(
-                    &format!(
-                        "a call of `{name}` with {} argument{}, which takes {arity}",
-                        args.len(),
-                        if args.len() == 1 { "" } else { "s" }
-                    ),
-                    expr.span,
-                ));
+        // The native entry binds the arguments of a function of the file by
+        // its signature (AZ-0167): the keyword arguments by name, a missing
+        // argument to its default, an argument the parameter cannot take
+        // refused by name. The verification knows no signature: a call gives
+        // one positional argument per parameter, as before.
+        let (values, arguments) = match self
+            .classes
+            .and_then(|classes| classes.signature(name.as_str()))
+        {
+            Some(signature) => {
+                let callee = defaults::Callee::written(signature, name, format!("`{name}`"), false);
+                self.bound_call(&callee, args, kwargs, expr.span, script)?
             }
-            None if self.executable() => {
-                return Err(Outside::new(
-                    &format!("a call of `{name}`, which is not a function of the file"),
-                    expr.span,
-                ));
+            None => {
+                match self.callees.iter().find(|(callee, _)| callee == name) {
+                    Some((_, arity)) if *arity == args.len() => {}
+                    Some((_, arity)) => {
+                        return Err(Outside::new(
+                            &format!(
+                                "a call of `{name}` with {} argument{}, which takes {arity}",
+                                args.len(),
+                                if args.len() == 1 { "" } else { "s" }
+                            ),
+                            expr.span,
+                        ));
+                    }
+                    None if self.executable() => {
+                        return Err(Outside::new(
+                            &format!("a call of `{name}`, which is not a function of the file"),
+                            expr.span,
+                        ));
+                    }
+                    None => {}
+                }
+                let mut values = Vec::new();
+                for (position, arg) in args.iter().enumerate() {
+                    let value = self.expr(arg, script)?;
+                    // P11 of VERIFY-52 (AZ-0099, TYPES-19): a list the translation
+                    // knows is no argument of a parameter annotated `dict`. Refused
+                    // by name, at the argument; a list that reaches the parameter
+                    // unseen is read by the lowering as the interpreter reads it.
+                    if self.is_list(&value)
+                        && self
+                            .dict_params
+                            .get(name.as_str())
+                            .and_then(|params| params.get(position))
+                            == Some(&true)
+                    {
+                        return Err(Outside::new(
+                            &format!(
+                                "argument {} of `{name}`, a list for a parameter annotated `dict`: \
+                                 expected dict, got list",
+                                position + 1
+                            ),
+                            arg.span,
+                        ));
+                    }
+                    // AZ-0145, section 3.6, rule 4: an owner or a reference
+                    // is no argument of a call in this slice.
+                    let ty = self.type_of(&value);
+                    if ty.is_explicit() {
+                        return Err(Outside::new(
+                            &format!(
+                                "{}, as an argument of the call of `{name}`: a value of the explicit \
+                                 memory domain does not cross a function boundary",
+                                describe_type(&ty)
+                            ),
+                            arg.span,
+                        ));
+                    }
+                    values.push(value);
+                }
+                // The arguments the call reads by their name alone: the
+                // locals its argument expressions name.
+                let arguments = args
+                    .iter()
+                    .filter_map(|arg| match &arg.node {
+                        ExprKind::Name(name) if self.holds_a_place(name) => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                (values, arguments)
             }
-            None => {}
-        }
-        let mut values = Vec::new();
-        for (position, arg) in args.iter().enumerate() {
-            let value = self.expr(arg, script)?;
-            // P11 of VERIFY-52 (AZ-0099, TYPES-19): a list the translation
-            // knows is no argument of a parameter annotated `dict`. Refused
-            // by name, at the argument; a list that reaches the parameter
-            // unseen is read by the lowering as the interpreter reads it.
-            if self.is_list(&value)
-                && self
-                    .dict_params
-                    .get(name.as_str())
-                    .and_then(|params| params.get(position))
-                    == Some(&true)
-            {
-                return Err(Outside::new(
-                    &format!(
-                        "argument {} of `{name}`, a list for a parameter annotated `dict`: \
-                         expected dict, got list",
-                        position + 1
-                    ),
-                    arg.span,
-                ));
-            }
-            // AZ-0145, section 3.6, rule 4: an owner or a reference is no
-            // argument of a call in this slice.
-            let ty = self.type_of(&value);
-            if ty.is_explicit() {
-                return Err(Outside::new(
-                    &format!(
-                        "{}, as an argument of the call of `{name}`: a value of the explicit memory domain \
-                         does not cross a function boundary",
-                        describe_type(&ty)
-                    ),
-                    arg.span,
-                ));
-            }
-            values.push(value);
-        }
+        };
         // The ownership fact of the call (AZ-0145): recorded after the reads
         // of its arguments, as the instruction follows their evaluation. The
         // arguments it names are the locals a call reads by their name alone;
         // an argument that is a module-level binding is no place of the frame.
-        let arguments = args
-            .iter()
-            .filter_map(|arg| match &arg.node {
-                ExprKind::Name(name) if self.holds_a_place(name) => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
         script.call(name, arguments, self.lines.position(expr.span.start));
         // A call whose result is a box is refused inside a `mem explicit`
         // function (AZ-0145; VERIFY-49, F3): the callee creates a managed
@@ -8432,6 +8581,7 @@ impl<'a> Builder<'a> {
         callee: &ValueId,
         name: &str,
         args: &[Expr],
+        kwargs: &[(String, Expr)],
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
@@ -8444,31 +8594,67 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        let mut values = Vec::new();
-        let mut given = Vec::new();
-        for arg in args {
-            let value = self.expr(arg, script)?;
-            let ty = self.type_of(&value);
-            if ty.is_explicit() {
-                return Err(Outside::new(
-                    &format!(
-                        "{}, as an argument of a call through a function value: a value of the \
-                         explicit memory domain does not cross a function boundary",
-                        describe_type(&ty)
-                    ),
-                    arg.span,
-                ));
+        // The function behind the value is known (AZ-0167): the call binds
+        // its arguments by its signature, the keyword ones by name and a
+        // missing one to its default, then hands R13 the full positional
+        // list, which the dynamic entry binds.
+        let what = match name {
+            "the lambda" => name.to_owned(),
+            _ => format!("`{name}`"),
+        };
+        let bound = self
+            .function_of_value(callee)
+            .map(|(function, signature)| (function, signature, what.clone()));
+        let (given, values) = match bound {
+            Some((function, signature, _)) => {
+                let callee = defaults::Callee::written(&signature, &function, what, true);
+                let mut given = Vec::new();
+                let mut evaluate =
+                    |this: &mut Self, expr: &Expr, param: usize, script: &mut Script| {
+                        let what = format!("a call through the function value {name}");
+                        let (raw, value) =
+                            this.boxed_argument(expr, param, script, &callee, &what)?;
+                        given.push(raw);
+                        Ok(value)
+                    };
+                let values =
+                    self.bound_values(&callee, args, kwargs, span, script, &mut evaluate)?;
+                (given, values)
             }
-            given.push(value.clone());
-            let boxed = if self.is_box(&value) {
-                value
-            } else {
-                self.boxed(&value, arg.span)
-            };
-            values.push(boxed);
-        }
-        // The callee is not known here: it may change the elements of any
-        // list it receives, or of a module-level list it reads.
+            // The callee is not known: R13 checks the positional arguments,
+            // and a keyword argument is refused by name, as before.
+            None => {
+                if !kwargs.is_empty() {
+                    return Err(Outside::new("a call with keyword arguments", span));
+                }
+                let mut values = Vec::new();
+                let mut given = Vec::new();
+                for arg in args {
+                    let value = self.expr(arg, script)?;
+                    let ty = self.type_of(&value);
+                    if ty.is_explicit() {
+                        return Err(Outside::new(
+                            &format!(
+                                "{}, as an argument of a call through a function value: a value of the \
+                                 explicit memory domain does not cross a function boundary",
+                                describe_type(&ty)
+                            ),
+                            arg.span,
+                        ));
+                    }
+                    given.push(value.clone());
+                    let boxed = if self.is_box(&value) {
+                        value
+                    } else {
+                        self.boxed(&value, arg.span)
+                    };
+                    values.push(boxed);
+                }
+                (given, values)
+            }
+        };
+        // The callee may change the elements of any list it receives, or of
+        // a module-level list it reads.
         self.call_takes_lists(&given);
         Ok(self.compute_typed(
             "t",
@@ -8523,6 +8709,7 @@ impl<'a> Builder<'a> {
         class: &ValueId,
         name: &str,
         args: &[Expr],
+        kwargs: &[(String, Expr)],
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
@@ -8535,11 +8722,36 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        let args = self.class_arguments(
-            args,
-            &format!("the construction of an instance of `{name}`"),
-            script,
-        )?;
+        // The constructor binds its arguments by its signature (AZ-0167):
+        // `self` is the instance the service builds, which no default reads.
+        // A class without one takes no keyword argument, as before.
+        let args = match self
+            .class_boxes
+            .get(class)
+            .and_then(|class| self.constructor(class))
+        {
+            Some((function, signature)) => {
+                let callee =
+                    defaults::Callee::constructed(&signature, &function, format!("`{name}`"));
+                let mut evaluate =
+                    |this: &mut Self, expr: &Expr, param: usize, script: &mut Script| {
+                        let what = format!("the construction of an instance of `{name}`");
+                        this.boxed_argument(expr, param, script, &callee, &what)
+                            .map(|(_, value)| value)
+                    };
+                self.bound_values(&callee, args, kwargs, span, script, &mut evaluate)?
+            }
+            None => {
+                if !kwargs.is_empty() {
+                    return Err(Outside::new("a call with keyword arguments", span));
+                }
+                self.class_arguments(
+                    args,
+                    &format!("the construction of an instance of `{name}`"),
+                    script,
+                )?
+            }
+        };
         let instance = self.compute_typed(
             "t",
             Op::InstanceNew {
@@ -8566,6 +8778,7 @@ impl<'a> Builder<'a> {
         object: &Expr,
         field: &str,
         args: &[Expr],
+        kwargs: &[(String, Expr)],
         span: Span,
         script: &mut Script,
     ) -> Result<Option<ValueId>, Outside> {
@@ -8591,11 +8804,12 @@ impl<'a> Builder<'a> {
         else {
             return Ok(None);
         };
-        let callee = self.compute_typed("f", Op::FnRef { callee: function }, Type::Function, span);
+        let callee = self.function_value(function.as_str(), span);
         let called = self.call_of_value(
             &callee,
             &format!("the method `{name}.{field}`"),
             args,
+            kwargs,
             span,
             script,
         )?;
@@ -8614,9 +8828,13 @@ impl<'a> Builder<'a> {
         object: &Expr,
         field: &str,
         args: &[Expr],
+        kwargs: &[(String, Expr)],
         span: Span,
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
+        if !self.executable() {
+            return Err(Outside::new("a call whose callee is not a name", span));
+        }
         let instance = self.expr(object, script)?;
         if !self.instances.contains_key(&instance) && !self.unstated_box(&instance) {
             return Err(Outside::new("a call whose callee is not a name", span));
@@ -8629,6 +8847,53 @@ impl<'a> Builder<'a> {
                 ),
                 span,
             ));
+        }
+        // The class of the instance is known and is not that of `self`, which
+        // may be a subclass: the method the class names binds the arguments by
+        // its signature (AZ-0167), and R50 receives the full positional list.
+        // The value of `self` is the instance itself.
+        let method = self
+            .instances
+            .get(&instance)
+            .filter(|_| instance.as_str() != "self.p")
+            .and_then(|class| {
+                self.classes
+                    .and_then(|classes| classes.method(class, field))
+                    .map(|function| function.as_str().to_owned())
+            })
+            .and_then(|function| {
+                self.signature_of(&function)
+                    .map(|signature| (function, signature))
+            });
+        if let Some((function, signature)) = method {
+            let callee = defaults::Callee::on(
+                &signature,
+                &function,
+                format!("the method `{field}`"),
+                instance.clone(),
+            );
+            let mut evaluate = |this: &mut Self, expr: &Expr, param: usize, script: &mut Script| {
+                let what = format!("the call of the method `{field}`");
+                this.boxed_argument(expr, param, script, &callee, &what)
+                    .map(|(_, value)| value)
+            };
+            let args = self.bound_values(&callee, args, kwargs, span, script, &mut evaluate)?;
+            return Ok(self.compute_typed(
+                "t",
+                Op::InstanceCall {
+                    instance,
+                    name: field.to_owned(),
+                    args,
+                },
+                Type::Dynamic,
+                span,
+            ));
+        }
+        // A keyword argument is bound by the signature of a method alone: a
+        // receiver whose method the translation does not know keeps the
+        // refusal of a call whose callee is not a name.
+        if !kwargs.is_empty() {
+            return Err(Outside::new("a call whose callee is not a name", span));
         }
         let args =
             self.class_arguments(args, &format!("the call of the method `{field}`"), script)?;
@@ -8690,7 +8955,9 @@ impl<'a> Builder<'a> {
     /// a local of the enclosing function captures it: refused by name, since a
     /// function of the module receives `ctx` and its parameters only (T23;
     /// RUNTIME_ABI 4.4: `env` is zero). A parameter with a default value is
-    /// refused by name too.
+    /// admitted (AZ-0167): the default is evaluated by its helper
+    /// (`translate/defaults.rs`), which takes as parameters the names of
+    /// the enclosing function the default reads, as a capture of the lambda.
     ///
     /// A lambda written in a `finally` is translated on both paths of the
     /// `try` of the `finally` and lifted once: the path after the first
@@ -8730,16 +8997,6 @@ impl<'a> Builder<'a> {
             ));
         }
         for param in params {
-            if param.default.is_some() {
-                return Err(Outside::new(
-                    &format!(
-                        "a lambda whose parameter `{}` has a default value: a parameter with a default \
-                         value is outside this slice",
-                        param.name
-                    ),
-                    span,
-                ));
-            }
             if let Some(ty) = &param.ty
                 && lambda_parameter(ty).is_none()
             {
@@ -8762,7 +9019,15 @@ impl<'a> Builder<'a> {
         // function of the file resolves to its value, anything else is
         // refused there by name.
         let own: BTreeSet<&str> = params.iter().map(|param| param.name.as_str()).collect();
-        let (read, called) = uses_of_expression(body);
+        let (mut read, called) = uses_of_expression(body);
+        // The names the defaults read are captured too (AZ-0167): the helper
+        // of a default takes them as parameters. In the module body they are
+        // module-level bindings, which a helper reads through its slot.
+        if !self.module_body {
+            for default in params.iter().filter_map(|param| param.default.as_ref()) {
+                read.extend(uses_of_expression(default).0);
+            }
+        }
         let mut captured: Vec<(String, ValueId)> = Vec::new();
         for name in &read {
             if own.contains(name.as_str()) {
@@ -8856,6 +9121,18 @@ impl<'a> Builder<'a> {
                     ),
                 })
                 .collect();
+            // The signature of the lambda (AZ-0167): a call through its value binds
+            // its arguments by it; the captures are those a default may read. The
+            // path that lifts registers it; a path that follows builds the closure
+            // of the same function.
+            let signature = defaults::Signature::new(
+                params,
+                ir_params.iter().map(|param| param.ty.clone()),
+                capture_types.clone(),
+            );
+            if let Some(classes) = self.classes {
+                classes.note_lambda(&name, signature);
+            }
             // The environment precedes the parameters of the lambda when it
             // captures; a lambda without captures keeps the form of slice 1.
             let environment = (!capture_names.is_empty()).then(|| {
@@ -8900,15 +9177,17 @@ impl<'a> Builder<'a> {
         // a lambda that captures creates its environment where it stands.
         let op = if capture_names.is_empty() {
             Op::FnRef {
-                callee: FnName::new(name),
+                callee: FnName::new(name.clone()),
             }
         } else {
             Op::FnClosure {
-                callee: FnName::new(name),
+                callee: FnName::new(name.clone()),
                 captured: captured_values,
             }
         };
-        Ok(self.compute_typed("f", op, Type::Function, span))
+        let value = self.compute_typed("f", op, Type::Function, span);
+        self.function_of.insert(value.clone(), name);
+        Ok(value)
     }
 
     /// `xs.map(f)` and `xs.filter(f)` (AZ-0066, slice 1), `list.map(xs, f)`

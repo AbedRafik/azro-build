@@ -125,6 +125,50 @@ fn a_parameter_list_without_parentheses_is_rejected_with_the_kept_header() {
 }
 
 #[test]
+fn a_header_without_parentheses_at_the_end_of_a_block_in_a_file_without_its_final_newline_gives_the_kept_form()
+ {
+    // AZ-0189: the lexer closes a block with a `Dedent` before `Eof` when a
+    // file ends without its final newline, so the message of a header
+    // without parentheses names the kept form there too, as it does after a
+    // line ending: the end of the line, of the file or of the block
+    // (`Parser::at_end_of_line`).
+    let kept = "invalid function parameters: the parameters of a function are written between parentheses: `fn inner a, b` left the language; write `fn inner(a, b)`";
+    assert_eq!(
+        diagnostic("fn outer()\n    fn inner a, b"),
+        format!("parse error: 2:14: {kept}"),
+        "a function nested in a function"
+    );
+    assert_eq!(
+        diagnostic("fn outer()\n    fn inner a, b\n"),
+        format!("parse error: 2:14: {kept}"),
+        "the same file with its final newline"
+    );
+    assert_eq!(
+        diagnostic("class C:\n    fn m a, b"),
+        format!(
+            "{}invalid function parameters: the parameters of a function are written between parentheses: `fn m a, b` left the language; write `fn m(a, b)`",
+            "parse error: 2:10: "
+        ),
+        "a method of a class"
+    );
+    // A type still makes the message general, with or without the final
+    // newline.
+    for source in [
+        "fn outer()\n    fn inner a: int",
+        "fn outer()\n    fn inner a: int\n",
+    ] {
+        assert_eq!(
+            diagnostic(source),
+            format!(
+                "{}invalid function parameters: the parameters of `fn inner` are written between parentheses",
+                "parse error: 2:14: "
+            ),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
 fn a_variable_of_an_interpolated_string_is_rejected_like_the_spelling() {
     // The error sits at the string, whose token carries the name.
     assert_eq!(
