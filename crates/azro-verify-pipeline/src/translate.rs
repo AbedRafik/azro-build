@@ -269,10 +269,13 @@
 //! another kind is unboxed through R16, which raises the recorded type
 //! error. A step of zero raises at run time, after the bounds, through
 //! `raise.err` of the code 9 and `value error: slice step cannot be zero`
-//! (AZ-0155, the decision (500)). A slice of a value the translation does
-//! not know to be a list and a step that is not an integer literal are
-//! refused by name. A slice of a `str` value other than the folded literal of the
-//! fragment stays refused.
+//! (AZ-0155, the decision (500)) for a list; a slice of a string keeps the
+//! refusal by name until a card aligns the two (AZ-0164, the decision (493)).
+//! A slice of a value the translation does not know to be a list and a step
+//! that is not an integer literal are refused by name. The index, the slice,
+//! the repetition with `*` and `len` of a string the translation knows build
+//! the forms of R52 to R55 (AZ-0164, `translate/strings.rs`); a slice of a
+//! `str` literal with literal bounds stays one constant.
 //!
 //! The destructuring assignment (AZ-0156), `let [a, b] = xs`, `[a, b] = xs`
 //! and `let {k: v} = d`, is a sequence of bindings read from the collection
@@ -346,6 +349,7 @@ mod leaving;
 mod pipeline;
 mod raise_text;
 mod slice_step;
+mod strings;
 
 /// Why the translation of a function stops: a construct outside the subset,
 /// or, for a `mem explicit` function only, a diagnostic of the ownership
@@ -435,6 +439,10 @@ fn raises(op: &Op) -> bool {
         Op::ListNew { .. }
         | Op::TupleNew { .. }
         | Op::ListLen { .. }
+        | Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrLen { .. }
+        | Op::StrRepeat { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. } => true,
@@ -2232,6 +2240,10 @@ enum Head<'e> {
     /// before the header and its count read once through R24 (A10); the body
     /// reads its element through R25 at its start and binds it to `name`.
     List { list: ValueId, name: String },
+    /// `for name in <string>` (AZ-0164): the string is evaluated once before
+    /// the header and its count read once through R54 (A10); the body reads
+    /// its scalar value through R52 at its start and binds it to `name`.
+    String { string: ValueId, name: String },
 }
 
 /// Whether the right side of the pipeline `expr` was written as a call
@@ -3402,7 +3414,7 @@ impl<'a> Builder<'a> {
             } => "while",
             Head::Condition { inverted: true, .. } => "until",
             Head::Count(_) => "repeat",
-            Head::List { .. } => "for",
+            Head::List { .. } | Head::String { .. } => "for",
         };
         let carried: Vec<String> = assigned_in(body)
             .into_iter()
@@ -3432,6 +3444,24 @@ impl<'a> Builder<'a> {
             // A10: the count of the list is read once, before the header, so
             // every R25 of the body reads an element of the box the entry
             // captured, as the retired interpreter iterates a copy.
+            Head::String { string, .. } => {
+                let total = self.compute_typed(
+                    "t",
+                    Op::StrLen {
+                        string: string.clone(),
+                    },
+                    Type::Int,
+                    span,
+                );
+                args.insert(0, self.compute("k", Op::ConstInt(0), span));
+                let counter = self.fresh_value("k");
+                self.types.insert(counter.clone(), Type::Int);
+                head_params.push(Param {
+                    name: counter,
+                    ty: Type::Int,
+                });
+                Some(total)
+            }
             Head::List { list, .. } => {
                 let total =
                     self.compute_typed("t", Op::ListLen { list: list.clone() }, Type::Int, span);
@@ -3476,6 +3506,7 @@ impl<'a> Builder<'a> {
                 Head::Condition { condition, .. } => self.condition(condition, script)?,
                 Head::Count(_) => unreachable!("a count was evaluated"),
                 Head::List { .. } => unreachable!("the length of the list was evaluated"),
+                Head::String { .. } => unreachable!("the length of the string was evaluated"),
             },
         };
         // The body is the `then` edge of the header, except for `until`.
@@ -3565,6 +3596,28 @@ impl<'a> Builder<'a> {
             self.env.insert(name.clone(), element);
             script.local(name, self.lines.position(span.start));
         }
+        if let Head::String { string, name } = &given {
+            // The scalar value of the iteration: read through R52 as a built
+            // string and bound to the loop variable, as the element of a list
+            // is (AZ-0164).
+            let index = self
+                .loops
+                .last()
+                .map(|loopy| loopy.head_params[0].name.clone())
+                .expect("the loop was pushed");
+            let element = self.compute_typed(
+                "t",
+                Op::StrGet {
+                    string: string.clone(),
+                    index,
+                },
+                Type::Dynamic,
+                span,
+            );
+            self.built_strings.insert(element.clone());
+            self.env.insert(name.clone(), element);
+            script.local(name, self.lines.position(span.start));
+        }
         self.conditional_body(body, script)?;
         if !self.dead {
             let args = self.back_edge_args()?;
@@ -3617,6 +3670,31 @@ impl<'a> Builder<'a> {
             // list R56 builds before the loop reads it; the loop is then the
             // loop over a list, and the loop variable a key.
             return self.for_dict(iter, script);
+        }
+        // A string the translation knows, a literal or a name bound to one
+        // (AZ-0164): an index loop over `str.len` with `str.get`, never a
+        // list built from its characters. Refused by name inside a `mem
+        // explicit` function, which creates a managed object.
+        if str_literal(iter).is_some()
+            || match &iter.node {
+                ExprKind::Name(name) => self
+                    .env
+                    .get(name)
+                    .is_some_and(|value| self.is_string(&value.clone())),
+                _ => false,
+            }
+        {
+            if self.explicit {
+                return Err(mem_managed("a `for` loop over a string", iter.span));
+            }
+            let string = self.expr(iter, script)?;
+            let string = if self.type_of(&string) == Type::Str {
+                self.boxed_as(&string, Type::Dynamic, iter.span)
+            } else {
+                string
+            };
+            self.built_strings.insert(string.clone());
+            return Ok(Some(string));
         }
         let known = match &iter.node {
             ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Range { .. } => true,
@@ -4854,9 +4932,16 @@ impl<'a> Builder<'a> {
                             ));
                         }
                         self.loop_shape(
-                            Head::List {
-                                list,
-                                name: name.clone(),
+                            if self.is_string(&list) {
+                                Head::String {
+                                    string: list.clone(),
+                                    name: name.clone(),
+                                }
+                            } else {
+                                Head::List {
+                                    list,
+                                    name: name.clone(),
+                                }
                             },
                             body,
                             span,
@@ -5886,6 +5971,14 @@ impl<'a> Builder<'a> {
             if matches!(op, BinOp::Add) && self.is_string(&lhs) && self.is_string(&rhs) {
                 return self.string_concatenation(lhs, rhs, span);
             }
+            // AZ-0164: `s * n` and `n * s` on a string the translation knows
+            // and an `int` repeat the string through R55.
+            if matches!(op, BinOp::Mul)
+                && ((self.is_string(&lhs) && rty == Type::Int)
+                    || (self.is_string(&rhs) && lty == Type::Int))
+            {
+                return self.string_repetition(&lhs, &rhs, lty == Type::Int, span);
+            }
             // Slice R1e: the six comparisons on two `str` operands are the
             // string comparisons of the Typed IR; a `str` with a value of
             // another type falls through to the refusal by name.
@@ -6556,9 +6649,16 @@ impl<'a> Builder<'a> {
     /// step is a non-zero integer literal, as the step of `range(a, b, step)`
     /// is: its sign decides the walk. A step of zero raises at run time, after
     /// the bounds were read (`slice_step`, the decision (500)).
-    fn list_slice(
+    /// The slice of a list on an operand already evaluated once, as the index
+    /// of a string the translation knows and a list are told apart after one
+    /// evaluation of the object (AZ-0164): the bounds are read before the
+    /// step is decided and a step of zero raises at run time (`slice_step`,
+    /// the decision (500)).
+    #[allow(clippy::too_many_arguments)]
+    fn list_slice_value(
         &mut self,
         object: &Expr,
+        list: ValueId,
         start: Option<&Expr>,
         end: Option<&Expr>,
         step: Option<&Expr>,
@@ -6566,7 +6666,6 @@ impl<'a> Builder<'a> {
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
         self.list_domain("a slice of a list", span)?;
-        let list = self.expr(object, script)?;
         if !self.is_list(&list) {
             let construct = if self.is_dict(&list) {
                 "a slice of a dict".to_owned()
@@ -6639,37 +6738,8 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> ValueId {
         let n = self.compute_typed("t", Op::ListLen { list: list.clone() }, Type::Int, span);
+        let (first, stop) = self.slice_settled(n, start, end, step, span);
         let ascending = step > 0;
-        // The clamp range of a written bound: `0..=n` for a positive step,
-        // `-1..=n-1` for a negative one.
-        let (low, high) = if ascending {
-            (0, n.clone())
-        } else {
-            let one = self.compute("k", Op::ConstInt(1), span);
-            let last = self.compute_typed(
-                "t",
-                Op::Binary {
-                    op: BinaryOp::ISub,
-                    lhs: n.clone(),
-                    rhs: one,
-                },
-                Type::Int,
-                span,
-            );
-            (-1, last)
-        };
-        // The inclusive first index and the exclusive stop: an omitted start
-        // is 0 or the last index, an omitted end is `n` or `-1`.
-        let first = match start {
-            Some(bound) => self.slice_clamp(bound, &n, low, high.clone(), span),
-            None if ascending => self.compute("k", Op::ConstInt(0), span),
-            None => high.clone(),
-        };
-        let stop = match end {
-            Some(bound) => self.slice_clamp(bound, &n, low, high, span),
-            None if ascending => n,
-            None => self.compute("k", Op::ConstInt(-1), span),
-        };
         let result = self.compute_typed(
             "t",
             Op::ListNew {
@@ -6791,6 +6861,56 @@ impl<'a> Builder<'a> {
         }
         self.start(last);
         result
+    }
+
+    /// The inclusive first index and the exclusive stop of a slice on the
+    /// length `n` of its operand, from the written bounds (already `int`
+    /// values, `None` when omitted) and a non-zero constant `step`, as the
+    /// language computes them (`slice_bounds`): a negative bound counts from
+    /// the end, then is clamped to `0..=n` for a positive step and to
+    /// `-1..=n-1` for a negative one; an omitted start is 0 or `n - 1`, an
+    /// omitted end is `n` or `-1`. No bound raises. The walk of the list
+    /// slice and the `str.slice` of a string share it.
+    fn slice_settled(
+        &mut self,
+        n: ValueId,
+        start: Option<ValueId>,
+        end: Option<ValueId>,
+        step: i64,
+        span: Span,
+    ) -> (ValueId, ValueId) {
+        let ascending = step > 0;
+        // The clamp range of a written bound: `0..=n` for a positive step,
+        // `-1..=n-1` for a negative one.
+        let (low, high) = if ascending {
+            (0, n.clone())
+        } else {
+            let one = self.compute("k", Op::ConstInt(1), span);
+            let last = self.compute_typed(
+                "t",
+                Op::Binary {
+                    op: BinaryOp::ISub,
+                    lhs: n.clone(),
+                    rhs: one,
+                },
+                Type::Int,
+                span,
+            );
+            (-1, last)
+        };
+        // The inclusive first index and the exclusive stop: an omitted start
+        // is 0 or the last index, an omitted end is `n` or `-1`.
+        let first = match start {
+            Some(bound) => self.slice_clamp(bound, &n, low, high.clone(), span),
+            None if ascending => self.compute("k", Op::ConstInt(0), span),
+            None => high.clone(),
+        };
+        let stop = match end {
+            Some(bound) => self.slice_clamp(bound, &n, low, high, span),
+            None if ascending => n,
+            None => self.compute("k", Op::ConstInt(-1), span),
+        };
+        (first, stop)
     }
 
     /// A written bound of a slice on the length `n` of its list: a negative
@@ -7042,6 +7162,11 @@ impl<'a> Builder<'a> {
         }
         // The refusal of the domain comes first, then that of a `str` object
         // or of a scalar, as before.
+        // The index of a string the translation knows is `str.get`
+        // (AZ-0164); a box of another kind than a string follows the list.
+        if self.is_string(&value) || self.type_of(&value) == Type::Str {
+            return self.string_index(&value, index, span, script);
+        }
         self.list_domain("an index of a list", span)?;
         let list = self.list_value(&value, object.span)?;
         let read = self.expr(index, script)?;
@@ -8078,6 +8203,11 @@ impl<'a> Builder<'a> {
                     Type::Int,
                     expr.span,
                 ));
+            }
+            // A string the translation knows counts its scalar values
+            // through R54 (AZ-0164).
+            if self.is_string(&list) || self.type_of(&list) == Type::Str {
+                return self.string_len(&list, expr.span);
             }
             if self.lists.contains(&list) || (self.is_box(&list) && !self.is_string(&list)) {
                 self.list_domain("`len` of a list", expr.span)?;
@@ -9468,14 +9598,31 @@ impl<'a> Builder<'a> {
                     None if self.executable() && self.is_tuple(object) => {
                         Err(Outside::new("a slice of a tuple", object.span))
                     }
-                    None if self.executable() => self.list_slice(
-                        object,
-                        start.as_deref(),
-                        end.as_deref(),
-                        step.as_deref(),
-                        span,
-                        script,
-                    ),
+                    None if self.executable() => {
+                        // A slice of a string the translation knows is
+                        // `str.slice` (AZ-0164); anything else is a list.
+                        let value = self.expr(object, script)?;
+                        if self.is_string(&value) || self.type_of(&value) == Type::Str {
+                            self.string_slice(
+                                &value,
+                                start.as_deref(),
+                                end.as_deref(),
+                                step.as_deref(),
+                                span,
+                                script,
+                            )
+                        } else {
+                            self.list_slice_value(
+                                object,
+                                value,
+                                start.as_deref(),
+                                end.as_deref(),
+                                step.as_deref(),
+                                span,
+                                script,
+                            )
+                        }
+                    }
                     None => Err(Outside::new(&describe_expr(expr), span)),
                 }
             }

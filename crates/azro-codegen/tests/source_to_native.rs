@@ -422,6 +422,17 @@ case!(
     string_interpolation_compiles_from_source,
     "string_interpolation"
 );
+// AZ-0164: the services of a string, against their recordings.
+case!(
+    string_concat_repeat_compiles_from_source,
+    "string_concat_repeat"
+);
+case!(string_index_compiles_from_source, "string_index");
+case!(slice_string_compiles_from_source, "slice_string");
+case!(
+    syntax_multiline_string_compiles_from_source,
+    "syntax_multiline_string"
+);
 // AZ-0161: the two inherited methods return an interpolated string.
 case!(
     syntax_inheritance_compiles_from_source,
@@ -681,7 +692,8 @@ case!(
 /// run time alone binds its names, a rest takes the rest, and a count that
 /// differs stops the program with the text of the retired interpreter and the
 /// status 1; a tuple returned between parentheses is destructured by the
-/// caller (the parser refuses `return a, b` itself).
+/// caller (since AZ-0174 the parser admits `return a, b` too: it builds the
+/// tuple the parentheses build).
 #[test]
 fn the_destructuring_of_a_run_time_length_and_a_returned_tuple_run_natively() {
     assert_eq!(
@@ -995,7 +1007,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 44);
-    assert_eq!(source::ACCEPTED_L1.len(), 72);
+    assert_eq!(source::ACCEPTED_L1.len(), 76);
 }
 
 macro_rules! refused {
@@ -1856,22 +1868,6 @@ fn every_refusal_of_an_interpolated_string_names_its_construct() {
         "which is not a function of the file",
         1,
         3,
-    );
-    source::refused_by_the_translation(
-        "if $\"a $\"\n    ? 1\n",
-        "interp_condition",
-        "a condition",
-        1,
-        4,
-    );
-    source::refused_by_the_translation("?$\"a $\"[0]\n", "interp_index", "an index", 1, 2);
-    source::refused_by_the_translation("? $\"a $\"[0:1]\n", "interp_slice", "a slice", 1, 3);
-    source::refused_by_the_translation(
-        "for c in $\"a $\"\n    ? c\n",
-        "interp_for",
-        "`for` loop",
-        1,
-        1,
     );
 }
 

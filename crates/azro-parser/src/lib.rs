@@ -676,13 +676,19 @@ impl Parser {
 
     /// `return`, bare or with its values: `return a, b` is `return (a, b)`
     /// (the decision (519)); the value is read by [`Parser::returned_value`].
+    /// A bare `return` ends where its list ends, at the end of the line, of
+    /// the file or of the block (the decision (525)): the lexer emits a
+    /// `Dedent` before `Eof` when a file ends inside a block.
     fn parse_return(&mut self) -> Result<Stmt, ParseError> {
         if self.fn_depth == 0 {
             return Err(ParseError::ReturnOutsideFunction { loc: self.loc() });
         }
         let start = self.span();
         self.advance();
-        let val = if matches!(self.peek(), TokenKind::Newline | TokenKind::Eof) {
+        let val = if matches!(
+            self.peek(),
+            TokenKind::Newline | TokenKind::Eof | TokenKind::Dedent
+        ) {
             None
         } else {
             Some(self.returned_value()?)
