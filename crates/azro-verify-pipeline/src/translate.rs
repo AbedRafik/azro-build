@@ -1865,6 +1865,14 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
             // A dict: the loop over the snapshot of its keys, as the body
             // decides it (AZ-0165).
             ExprKind::Dict(_) => None,
+            // A string literal (AZ-0178, the decision (533)): as for a dict,
+            // the translation of the body decides, and decides as it does
+            // inside a function (AZ-0164): an index loop over `str.len` whose
+            // body reads its scalar value through `str.get`, never a list
+            // built from the characters. A string that is not a literal (a
+            // concatenation, an interpolated string) is refused here as any
+            // other iterable.
+            ExprKind::Str(_) => None,
             // A name: the translation of the body decides (a list, a tuple
             // or a dict it knows, AZ-0165 for the dict) and refuses it there
             // as ``a `for` loop``.

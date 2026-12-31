@@ -541,6 +541,8 @@ case!(
 );
 // AZ-0165: the loop over a dict and the built-in conversions, against their recordings.
 case!(for_dict_compiles_from_source, "for_dict");
+// AZ-0178: the loop over a string at the top level of a file, against its recording.
+case!(for_string_compiles_from_source, "for_string");
 case!(
     syntax_type_and_conversion_compiles_from_source,
     "syntax_type_and_conversion"
@@ -1001,13 +1003,14 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// fails and reproduces its recording, AZ-0155) joined L1, and the three cases of the destructuring assignment joined
 /// L1 (AZ-0156: `syntax_destructure_list`, `syntax_destructure_dict` and
 /// `syntax_rest_destructure`), `tuple_membership`, the `in` on a tuple and
-/// the tuple inside a list (AZ-0159); `syntax_class` joined L0 (AZ-0158: a
-/// class of the top level, its constructor, its methods and the attributes of
-/// its instances).
+/// the tuple inside a list (AZ-0159); `for_string` joined L1 (AZ-0178: the
+/// loop over a string at the top level of a file); `syntax_class` joined L0
+/// (AZ-0158: a class of the top level, its constructor, its methods and the
+/// attributes of its instances).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 44);
-    assert_eq!(source::ACCEPTED_L1.len(), 76);
+    assert_eq!(source::ACCEPTED_L1.len(), 77);
 }
 
 macro_rules! refused {

@@ -226,12 +226,14 @@ mod with_llvm {
     }
 
     /// A file outside the subset is refused with the construct and its
-    /// position, from either binary: nothing runs.
+    /// position, from either binary: nothing runs. The gate of the top level
+    /// refuses a `for` over a concatenation, a string that is not a literal;
+    /// over a string literal the loop runs since AZ-0178.
     #[test]
     fn a_file_outside_the_subset_is_refused_with_its_construct() {
         let dir = temp_dir("for");
         let program = dir.join("for.az");
-        fs::write(&program, "for x in \"ab\"\n    ? x\n").expect("the program is written");
+        fs::write(&program, "for x in \"a\" + \"b\"\n    ? x\n").expect("the program is written");
         for output in both_run(&program) {
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             assert!(output.stdout.is_empty(), "{output:?}");
