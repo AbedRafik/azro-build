@@ -1,13 +1,14 @@
 //! The lowered text of the store of a value built by the module body into a
 //! module-level binding (AZ-0177): the slot of the maker of the value is
 //! released right after the store, on each path that carries a handle, once
-//! the binding roots the value, and each release is followed by the store of
-//! the handle that names no slot into the slot it freed. A store of a value
-//! without a handle names no release, a value the module body reads again
-//! after its store keeps its slot, and a store in a loop names none. The
-//! native runs bind that the value stays readable through its binding,
-//! however many times it is read, and, under a hook that names each handle
-//! released, that a handle is released exactly once.
+//! the binding roots the value (in the continuation of the service, after
+//! its status), and each release is followed by the store of the handle that
+//! names no slot into the slot it freed. A store of a value without a
+//! handle names no release, a value the module body reads again after its
+//! store keeps its slot, and a store in a loop names none. The native runs
+//! bind that the value stays readable through its binding, however many
+//! times it is read, and, under a hook that names each handle, that a handle
+//! is released exactly once.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -29,17 +30,18 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     LLVM.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The functions of a lowered module, each from its `define` to the line
-/// before the next one. LLVM omits the label of the entry block of a
-/// function, whose lines go to the bucket the `define` line opens.
-fn blocks(text: &str) -> Vec<(String, Vec<&str>)> {
-    let mut blocks: Vec<(String, Vec<&str>)> = Vec::new();
+/// The blocks of a lowered function, each with its label, the labels of its
+/// predecessors as LLVM prints them, and its lines. LLVM omits the label of
+/// the entry block of a function, whose lines go to the bucket the `define`
+/// line opens.
+fn blocks(text: &str) -> Vec<(String, Vec<String>, Vec<&str>)> {
+    let mut blocks: Vec<(String, Vec<String>, Vec<&str>)> = Vec::new();
     for line in text.lines() {
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
         if line.starts_with("define ") {
-            blocks.push(("(the entry block)".to_owned(), Vec::new()));
+            blocks.push(("(the entry block)".to_owned(), Vec::new(), Vec::new()));
             continue;
         }
         if !line.starts_with([' ', '\t']) {
@@ -49,11 +51,18 @@ fn blocks(text: &str) -> Vec<(String, Vec<&str>)> {
                     character.is_ascii_alphanumeric() || "_.$-".contains(character)
                 })
             {
-                blocks.push((format!("{label}:"), Vec::new()));
+                let preds = line
+                    .rsplit_once("preds = ")
+                    .map_or_else(Vec::new, |(_, rest)| {
+                        rest.split(',')
+                            .map(|pred| pred.trim().trim_start_matches('%').to_owned())
+                            .collect()
+                    });
+                blocks.push((format!("{label}:"), preds, Vec::new()));
             }
             continue;
         }
-        if let Some((_, lines)) = blocks.last_mut() {
+        if let Some((_, _, lines)) = blocks.last_mut() {
             lines.push(line.trim_start());
         }
     }
@@ -91,39 +100,35 @@ fn lowered(source: &str, tag: &str) -> String {
     text
 }
 
-/// The calls of R19 in the blocks of the module body `body` whose label
-/// starts with `prefix`.
-fn releases_in(body: &str, prefix: &str) -> usize {
-    blocks(body)
-        .into_iter()
-        .filter(|(label, _)| label.starts_with(prefix))
-        .map(|(_, lines)| {
-            lines
-                .iter()
-                .filter(|line| line.contains(&format!("@{R19_RELEASE_HANDLE}")))
-                .count()
-        })
-        .sum()
+/// The calls of R19 among `lines`.
+fn releases(lines: &[&str]) -> usize {
+    lines
+        .iter()
+        .filter(|line| line.contains(&format!("@{R19_RELEASE_HANDLE}")))
+        .count()
 }
 
-/// The calls of R19 in the blocks of `body` whose label starts with `prefix`
-/// that their line follows with the store of no handle into a slot of
-/// `slots`: a release followed by its store.
-fn releases_followed_by_their_store(body: &str, prefix: &str, slots: &str) -> usize {
+/// The calls of R19 among `lines` that the next line follows with the store
+/// of no handle into a slot of `slots`: a release followed by its store.
+fn releases_followed_by_their_store(lines: &[&str], slots: &str) -> usize {
+    lines
+        .windows(2)
+        .filter(|pair| {
+            pair[0].contains(&format!("@{R19_RELEASE_HANDLE}"))
+                && pair[1].starts_with("store i64 0,")
+                && pair[1].contains(&format!("ptr %{slots}"))
+        })
+        .count()
+}
+
+/// The number of handles each block of the module body `body` that returns
+/// releases before its `ret`, in the order of the text.
+fn exits(body: &str) -> Vec<usize> {
     blocks(body)
         .into_iter()
-        .filter(|(label, _)| label.starts_with(prefix))
-        .map(|(_, lines)| {
-            lines
-                .windows(2)
-                .filter(|pair| {
-                    pair[0].contains(&format!("@{R19_RELEASE_HANDLE}"))
-                        && pair[1].starts_with("store i64 0,")
-                        && pair[1].contains(&format!("ptr %{slots}"))
-                })
-                .count()
-        })
-        .sum()
+        .filter(|(_, _, lines)| lines.iter().any(|line| line.starts_with("ret")))
+        .map(|(_, _, lines)| releases(&lines))
+        .collect()
 }
 
 /// Compiles `source` (named `tag`), links it with the runtime and runs it
@@ -217,13 +222,13 @@ fn link_hooked(
 }
 
 /// A list built by the module body and bound is released by its store: the
-/// block of the registration (the first value that carries a handle of the
-/// binding) and the block of the store into the slot of the binding (a
-/// later one) each end with a release of R19 followed by the store of no
-/// handle into the slot of the list, and the path of a box that carries no
-/// handle (the store of the scalar that follows) names none. The slot is
-/// still released by each exit of the module body, where it names no
-/// handle from then on.
+/// continuation of the service of the store into the slot of the binding and
+/// the continuation of the registration each hold one release of R19
+/// followed by the store of no handle into the slot of the list; no block of
+/// the paths of the store itself releases, since the service must succeed
+/// first. The store of the scalar that follows names none. The slot is
+/// still released by each exit of the module body, where it names no handle
+/// from then on.
 #[test]
 fn a_store_of_a_built_value_releases_the_slot_of_its_maker_right_after_it() {
     let _guard = lock();
@@ -231,36 +236,32 @@ fn a_store_of_a_built_value_releases_the_slot_of_its_maker_right_after_it() {
         "xs = [1, 2]\nxs = 5\nfn f()\n    ? xs\nf()\n? xs\n",
         "binding_release_text",
     ));
-    for path in ["global.store", "global.register"] {
-        assert_eq!(releases_in(&body, path), 1, "{path}:\n{body}");
-        assert_eq!(
-            releases_followed_by_their_store(&body, path, "list.handle."),
-            1,
-            "{path}:\n{body}"
-        );
-    }
-    for path in [
-        "global.plain",
-        "global.empty",
-        "global.as.is",
-        "global.done",
-    ] {
-        assert_eq!(releases_in(&body, path), 0, "{path}:\n{body}");
-    }
-    // The normal return and the error return release the slot, which holds
-    // no handle any more.
-    for (label, lines) in blocks(&body) {
-        if lines.iter().any(|line| line.starts_with("ret")) {
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.contains(&format!("@{R19_RELEASE_HANDLE}")))
-                    .count(),
-                1,
-                "{label}: one slot, one release:\n{body}"
+    let mut continuations = Vec::new();
+    for (label, preds, lines) in blocks(&body) {
+        let on_a_path = label.starts_with("global.");
+        if on_a_path {
+            assert_eq!(releases(&lines), 0, "{label}: a path of the store:\n{body}");
+        }
+        if releases_followed_by_their_store(&lines, "list.handle.") > 0 {
+            assert!(
+                preds.iter().any(|pred| {
+                    pred.starts_with("global.store") || pred.starts_with("global.register")
+                }),
+                "{label} ({preds:?}): a release outside the continuation of the service:\n{body}"
             );
+            continuations.push(label);
         }
     }
+    assert_eq!(
+        continuations.len(),
+        2,
+        "the store into the slot and the registration:\n{body}"
+    );
+    assert_eq!(
+        exits(&body),
+        vec![1, 1],
+        "one slot, one release on each exit:\n{body}"
+    );
 }
 
 /// A scalar carries no handle: its store opens no slot and names no release
@@ -276,8 +277,9 @@ fn a_store_of_a_scalar_names_no_release() {
 }
 
 /// A value the module body reads again after its store keeps its slot: the
-/// store of the list into `ys` names no release, and the slot is released by
-/// the exits alone.
+/// store of the list into `ys` is followed by no release, and the two slots
+/// of the module body (the list and the call of `f`) are released by the
+/// exits alone.
 #[test]
 fn a_value_read_after_its_store_keeps_its_slot() {
     let _guard = lock();
@@ -285,26 +287,18 @@ fn a_value_read_after_its_store_keeps_its_slot() {
         "xs = [1]\nys = xs\nxs = 0\n? ys\nfn f()\n    return ys\n? f()\n",
         "binding_release_kept",
     ));
-    for path in ["global.store", "global.register"] {
-        assert_eq!(releases_in(&body, path), 0, "{path}:\n{body}");
+    for (_, _, lines) in blocks(&body) {
+        assert_eq!(
+            releases_followed_by_their_store(&lines, "list.handle."),
+            0,
+            "no release after the store:\n{body}"
+        );
     }
-    let exits = blocks(&body)
-        .into_iter()
-        .filter(|(_, lines)| lines.iter().any(|line| line.starts_with("ret")))
-        .count();
-    assert_eq!(exits, 2, "{body}");
-    for (label, lines) in blocks(&body) {
-        if lines.iter().any(|line| line.starts_with("ret")) {
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.contains(&format!("@{R19_RELEASE_HANDLE}")))
-                    .count(),
-                1,
-                "{label}:\n{body}"
-            );
-        }
-    }
+    assert_eq!(
+        exits(&body),
+        vec![2, 2],
+        "the list and the call, on each exit:\n{body}"
+    );
 }
 
 /// A store that stands in a loop names no release: the loop rule frees the
@@ -317,25 +311,31 @@ fn a_store_in_a_loop_names_no_release() {
          fn f()\n    return len(s)\n? f()\n",
         "binding_release_loop",
     ));
-    assert_eq!(releases_in(&body, "global."), 0, "{body}");
+    for (_, _, lines) in blocks(&body) {
+        assert_eq!(
+            releases_followed_by_their_store(&lines, "concat.handle."),
+            0,
+            "no release after a store:\n{body}"
+        );
+    }
 }
 
 /// A value built by the module body and bound stays readable through its
 /// binding after the release of the slot of its maker: a function reads it
-/// twice, the binding takes another value of a kind that carries a handle
-/// and then a scalar, a second binding keeps the closure it received when
-/// the first binding takes another one, and the module body prints the
-/// scalar it stored. Alone and under the hook of the collector, where a
-/// pause precedes every allocation.
+/// twice, the binding takes a scalar and then another list (its slot is
+/// emptied and taken again), a second binding keeps the closure it received
+/// when the first binding takes another one. A function reads a binding as
+/// the kind of its last store, so each program ends on a store of the kind
+/// it reads. Alone and under the hook of the collector, where a pause
+/// precedes every allocation.
 #[test]
 fn a_bound_value_stays_readable_through_its_binding_after_the_release_of_its_maker() {
     let _guard = lock();
     for (name, source, expected) in [
         (
             "read_twice",
-            "xs = [1, 2]\nfn f()\n    ? xs\n    ? xs\nf()\nxs = [3, 4]\nf()\nxs = 5\nf()\n\
-             ? xs\n",
-            "[1, 2]\n[1, 2]\n[3, 4]\n[3, 4]\n5\n5\n",
+            "xs = [1, 2]\nfn f()\n    ? xs\n    ? xs\nf()\nxs = 5\nxs = [3, 4]\nf()\n? xs\n",
+            "[1, 2]\n[1, 2]\n[3, 4]\n[3, 4]\n[3, 4]\n",
         ),
         (
             "two_bindings",
@@ -359,15 +359,16 @@ fn a_bound_value_stays_readable_through_its_binding_after_the_release_of_its_mak
 }
 
 /// Each handle is released exactly once (AZ-0177): a binding takes a list
-/// twice and a scalar, and a function prints the binding after each store.
-/// Under the hook, the handle of each list is named by one line, that of
-/// the release of its store, and the two slots of the module body are
-/// released empty at its exit: two lines name no handle. The store of the
-/// scalar releases nothing.
+/// twice, a scalar and a list again (the slot is emptied and taken again),
+/// and a function prints the binding after each store of a list. Under the
+/// hook, the handle of each list is named by one line, that of the release
+/// of its store, and the three slots of the module body are released empty
+/// at its exit: three lines name no handle. The store of the scalar
+/// releases nothing.
 #[test]
 fn each_handle_of_a_value_bound_by_the_module_body_is_released_once() {
     let _guard = lock();
-    let source = "xs = [1]\nxs = [2]\nfn f()\n    ? xs\nf()\nxs = 5\nf()\n";
+    let source = "xs = [1]\nxs = [2]\nfn f()\n    ? xs\nf()\nxs = 5\nxs = [3]\nf()\n";
     let options = source::options("binding_release_count");
     let compiled =
         compile_source(source, "binding_release_count", &options).expect("the source compiles");
@@ -375,7 +376,7 @@ fn each_handle_of_a_value_bound_by_the_module_body_is_released_once() {
     for env in RUNS {
         let output =
             run_program_with_env(&program, PROGRAM_LIMIT_SECONDS, env).expect("the program runs");
-        assert_eq!(stdout_of(&output), "[2]\n5\n", "{output:?}");
+        assert_eq!(stdout_of(&output), "[2]\n[3]\n", "{output:?}");
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let stderr = stderr_of(&output);
         let mut handles: Vec<i64> = Vec::new();
@@ -388,12 +389,12 @@ fn each_handle_of_a_value_bound_by_the_module_body_is_released_once() {
             };
             handles.push(handle);
         }
-        // A line per handle at the store of each list, and the two slots of
-        // the module body, empty, at its exit; the status says no handle was
-        // released twice.
-        assert_eq!(handles.len(), 4, "{stderr}");
-        assert!(handles[0] != 0 && handles[1] != 0, "{stderr}");
-        assert_eq!(&handles[2..], &[0, 0], "{stderr}");
+        // A line per handle at the store of each list, and the three slots
+        // of the module body, empty, at its exit; the status says no handle
+        // was released twice.
+        assert_eq!(handles.len(), 6, "{stderr}");
+        assert!(handles[..3].iter().all(|handle| *handle != 0), "{stderr}");
+        assert_eq!(&handles[3..], &[0, 0, 0], "{stderr}");
     }
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
