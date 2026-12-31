@@ -524,6 +524,14 @@ const RANGE: &str = "range";
 const CLASS_IN_A_BLOCK: &str = "a class definition inside a block of the top level: a class is \
                                 declared at the top level of the file alone";
 
+/// The cause that the refusal of a store to a name which is not a local of the
+/// function names (AZ-0190; the decision (547)): the verified fragment
+/// declares a local by `let` alone, where the native entry defines a name
+/// nothing defined yet. Both refusals read it, inside the parenthesis that
+/// follows their noun phrase.
+const NOT_A_LOCAL_OF_A_VERIFIED_FILE: &str =
+    "a name of a verified file is declared by `let` before its first assignment";
+
 /// The built-ins the translation recognises by the name of a call: an import
 /// never binds one of their names (AZ-0121; one name, one binding), since the
 /// statement `print(1)` and the expression `print(1)` would otherwise resolve
@@ -4899,7 +4907,10 @@ impl<'a> Builder<'a> {
                 // interpreter does (`x = 1` at the top level of a file).
                 if !self.env.contains_key(name) && !self.executable() {
                     return Err(Outside::new(
-                        &format!("an assignment to `{name}`, which is not a local of the function"),
+                        &format!(
+                            "an assignment to `{name}`, which is not a local of the function \
+                             ({NOT_A_LOCAL_OF_A_VERIFIED_FILE}: `let {name} = …`)"
+                        ),
                         span,
                     ));
                 }
@@ -5014,7 +5025,8 @@ impl<'a> Builder<'a> {
                 let Some(current) = self.env.get(target).cloned() else {
                     return Err(Outside::new(
                         &format!(
-                            "an augmented assignment to `{target}`, which is not a local of the function"
+                            "an augmented assignment to `{target}`, which is not a local of the \
+                             function ({NOT_A_LOCAL_OF_A_VERIFIED_FILE})"
                         ),
                         span,
                     ));

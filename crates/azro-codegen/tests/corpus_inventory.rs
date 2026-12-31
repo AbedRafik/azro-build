@@ -443,6 +443,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0180): a step of zero of a slice of a string is no longer refused by name; the slice translates to one `str.slice` and R53 raises the code 9, `value error: slice step cannot be zero`, at run time, after the bounds were evaluated, as the slice of a list does",
     ),
     (
+        "fn_closure_counter",
+        "accepted from source by the native entry (AZ-0186): a nested function mutates the list its enclosing function holds; a store of a name in a nested function binds a local of its own call",
+    ),
+    (
         "syntax_fn_default_and_named_arguments",
         "accepted from source by the native entry (AZ-0194): a default value of a parameter and keyword arguments at a call (AZ-0167) on parameters annotated `str`; a parameter without annotation is typed `int` (D0025), which refused the case; the recording is the run of the same program",
     ),
@@ -832,6 +836,19 @@ fn every_case_of_the_corpus_is_accepted_or_refused_exactly_once() {
         source_only.len(),
         source_only_l1.len()
     );
+}
+
+/// The counter of the language reference (AZ-0186): its recording is the one
+/// the interpreter made — the three calls print `1`, `2`, `3` — and its
+/// status is `ok`.
+#[test]
+fn the_counter_of_the_reference_counts_to_three() {
+    let dir = l1_dir();
+    let out = std::fs::read_to_string(dir.join("fn_closure_counter.out")).expect("the recording");
+    assert_eq!(out, "1\n2\n3\n");
+    let status =
+        std::fs::read_to_string(dir.join("fn_closure_counter.status")).expect("the status");
+    assert_eq!(status, "ok\n");
 }
 
 /// The case `syntax_fn_default_and_named_arguments` (AZ-0194, the decision
