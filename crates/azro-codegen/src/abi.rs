@@ -18,10 +18,11 @@ use azro_ir::{ErrorCode, Kind};
 pub const PROGRAM_ENTRY: &str = "azro_program_main";
 /// The version marker of Section 7, referenced by the link step.
 pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
-/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.1
-/// since the services R46 to R50 and the code 19 of the class (AZ-0158), an
-/// addition the marker takes a minor version for.
-pub const ABI_VERSION_1: i32 = 65537;
+/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.2
+/// since the services R56 to R59 (AZ-0165), after 1.1 for the services R46
+/// to R50 and the code 19 of the class (AZ-0158): each addition takes a
+/// minor version.
+pub const ABI_VERSION_1: i32 = 65538;
 
 /// R3, `print` of one value; also the print of a managed string, whose box
 /// of kind `AZVK_STR` the service reads through its handle (rule M7).
