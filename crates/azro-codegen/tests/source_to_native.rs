@@ -362,6 +362,126 @@ fn an_import_inside_a_function_is_still_refused_by_name() {
 /// with its newline, with status 1. The errors of run time follow the retired
 /// interpreter (the decision (266) of the Director), so nothing is compared
 /// by inclusion.
+/// AZ-0167: `f(1)` gives `b` its default and `f(b = 3, a = 1)` binds each
+/// parameter by its name, as the retired interpreter printed them.
+#[test]
+fn a_default_value_and_the_keyword_arguments_run_natively() {
+    let output = native_source(
+        "fn f(a, b = 2)\n    return a + b\n? f(1)\n? f(b = 3, a = 1)\n? f(1, 5)\n? f(7, b = 9)\n",
+        "default_arguments",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "3\n4\n6\n16\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0167: the interpreter evaluated each argument expression in the
+/// caller, the positional ones in order then the keyword ones in source
+/// order, then each default the call needs, in the order of the parameters.
+/// The three calls print their evaluations in that order.
+#[test]
+fn the_order_of_the_arguments_and_of_the_defaults_is_the_one_of_the_interpreter() {
+    let output = native_source(
+        "fn side(x)\n    ? x\n    return x\nfn f(a, b = side(2), c = side(3))\n    \
+         return a + b + c\n? f(side(1))\n? f(side(1), c = side(9))\n? f(side(4), b = side(5))\n",
+        "default_order",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "1\n2\n3\n6\n1\n9\n2\n12\n4\n5\n3\n12\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0167: a default reads the parameters bound before it, and a default
+/// that builds a list gives a new list at each call that needs it.
+#[test]
+fn a_default_reads_the_parameters_before_it_and_a_list_default_is_new_at_each_call() {
+    let output = native_source(
+        "fn f(a, b = a + 1, c = b * 2)\n    return c\n? f(1)\n? f(1, 5)\n\
+         fn g(a, xs: list = [a])\n    xs.append(a)\n    return len(xs)\n? g(1)\n? g(1)\n",
+        "default_reads",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "4\n10\n2\n2\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0167: a lambda with a default value, called where the value is a
+/// local or a module-level binding read from a function; a function of the
+/// file through a module-level binding, at the top level. The names are
+/// distinct: a name that a top-level `let` binds and that a later function
+/// of the file defines again is the clash of the module-level bindings, not
+/// a call of this feature.
+#[test]
+fn a_lambda_with_a_default_and_a_function_through_a_value_run_natively() {
+    let output = native_source(
+        "let f = (a, b = 10) => a + b\n? f(1)\n? f(1, 2)\n? f(b = 5, a = 1)\n\
+         fn h()\n    let g = (a, n = 10) => a + n\n    return g(1)\n? h()\n\
+         double = (x, y = 3) => x * y\nfn k()\n    return double(2)\n? k()\n\
+         fn scale(a, b = 2)\n    return a * b\nlet v = scale\n? v(5)\n",
+        "lambda_default",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "11\n3\n6\n11\n6\n10\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0167: a method on an instance, a method applied through the name of
+/// its class and a constructor bind their arguments by the signature of the
+/// method: the missing argument takes its default, a keyword argument binds
+/// by name.
+#[test]
+fn a_method_and_a_constructor_bind_their_arguments() {
+    let output = native_source(
+        "class Point\n    fn __init__(self, x, y = 1)\n        self.x = x\n        \
+         self.y = y\nlet p = Point(1)\n? p.x + p.y\n? Point(y = 5, x = 2).y\n\
+         class K\n    fn m(self, a, b = 2)\n        return a + b\nlet k = K()\n\
+         ? k.m(1)\n? k.m(b = 3, a = 1)\n? K.m(k, 5)\n",
+        "default_method",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "2\n5\n3\n4\n7\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0167: the case of the corpus whose parameters receive strings, its two
+/// parameters annotated `str` (D0025 types a parameter without annotation as
+/// an integer), prints its recording: `Hello, Bob`, `Hi, Ann`, `Hey, Cy`.
+#[test]
+fn the_function_case_of_the_corpus_with_its_parameters_annotated_str_prints_its_recording() {
+    let output = native_source(
+        "fn greet(name: str, greeting: str = \"Hello\")\n    return $\"$greeting, $name\"\n\
+         ? greet(\"Bob\")\n? greet(name = \"Ann\", greeting = \"Hi\")\n? greet(\"Cy\", greeting = \"Hey\")\n",
+        "default_annotated",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "Hello, Bob\nHi, Ann\nHey, Cy\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
 fn check(case: &str) {
     let dir = source::dir_of(case);
     let expected = std::fs::read_to_string(dir.join(format!("{case}.out")))
@@ -438,6 +558,9 @@ case!(
     syntax_inheritance_compiles_from_source,
     "syntax_inheritance"
 );
+// AZ-0167: a lambda with a default value, called with one argument, against
+// its recording.
+case!(syntax_lambda_compiles_from_source, "syntax_lambda");
 case!(fn_define_call_compiles_from_source, "fn_define_call");
 case!(
     fn_recursion_depth_200_compiles_from_source,
@@ -1022,7 +1145,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// attributes of its instances).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 45);
+    assert_eq!(ACCEPTED.len(), 46);
     assert_eq!(source::ACCEPTED_L1.len(), 78);
 }
 
@@ -1049,7 +1172,11 @@ refused!(
     "which is neither a parameter nor a local"
 );
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
-refused!(a_lambda_is_refused, "syntax_lambda", "");
+refused!(
+    a_str_for_a_parameter_without_annotation_is_refused,
+    "syntax_fn_default_and_named_arguments",
+    "a str for a parameter of type int"
+);
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 
 #[test]
@@ -2158,6 +2285,51 @@ fn a_nested_function_in_a_loop_and_in_the_two_arms_of_an_if_run_natively() {
         "nested_in_a_loop_and_in_two_arms",
     );
     assert_eq!(stdout_of(&output), "13\n12\n11\n1\n2\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0167 with AZ-0168: a nested function with a default value binds the
+/// calls through its value: the default is evaluated at each call, with the
+/// capture it reads, and a keyword argument binds by name.
+#[test]
+fn a_nested_function_with_a_default_value_binds_its_calls_natively() {
+    let output = native_source(
+        "fn outer(n)\n    fn inner(y = n + 1)\n        return y\n    return inner() + \
+         inner(y = 2)\n? outer(1)\nfn plain()\n    fn pick(y = 1)\n        return y\n    \
+         return pick() + pick(y = 5)\n? plain()\n",
+        "nested_default",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "4\n6\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// AZ-0185: a function value captured in an environment is read back as
+/// `function`, so a nested function calls a sibling nested function and a
+/// lambda calls the function value it captures. `outer(2)` binds `b`, whose
+/// sibling `a` adds `n`: `b(3)` is `(3 + 2) * 2`. `twice` calls the `add` it
+/// captures twice on `1`.
+#[test]
+fn a_nested_function_calls_its_sibling_and_a_lambda_calls_what_it_captures_natively() {
+    let output = native_source(
+        "fn outer(n)\n    fn a(x)\n        return x + n\n    fn b(x)\n        return a(x) * 2\n    \
+         return b\nlet b = outer(2)\n? b(3)\n",
+        "captured_function_nested",
+    );
+    assert_eq!(stdout_of(&output), "10\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let output = native_source(
+        "fn f()\n    let add = x => x + 1\n    let twice = y => add(y) + add(y)\n    return \
+         twice(1)\n? f()\n",
+        "captured_function_lambda",
+    );
+    assert_eq!(stdout_of(&output), "4\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }

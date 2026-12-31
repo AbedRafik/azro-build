@@ -16,6 +16,12 @@
 //! and lowers the releases as their plan says. Without the feature `llvm23-1`
 //! every build and every run is refused by [`LLVM_NOT_COMPILED_IN`] and
 //! nothing runs.
+//!
+//! `check` and `verify` answer every file the gate admits with the static
+//! answer of `run` ([`static_answer`], the decision (536)): the translation
+//! for the native entry, then the verifier of the Typed IR, short of codegen
+//! and execution. A refusal is the refusal of `run`, and it needs no LLVM: the
+//! two commands refuse a file by name in a build without it too.
 
 use std::path::{Path, PathBuf};
 #[cfg(feature = "llvm23-1")]
@@ -23,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::report::{self, Failure};
 use azro_ast::Module;
-use azro_verify_pipeline::{FileReport, OwnershipRefusal};
+use azro_verify_pipeline::{FileReport, OwnershipRefusal, TranslateError, TranslatedModule};
 
 /// The refusal of a build or of a run asked of an `azroc` built without LLVM.
 pub const LLVM_NOT_COMPILED_IN: &str =
@@ -167,11 +173,19 @@ fn parse(input: &Path, source: &str) -> Result<Module, Failure> {
     azro_parser::parse(source).map_err(|error| report::syntax_error(input, source, &error, "build"))
 }
 
+/// The consequence of the refusal of `run` and `build` on a `mem explicit`
+/// function the ownership analysis refused.
+#[cfg(feature = "llvm23-1")]
+const NOTHING_BUILT_NOTHING_RUNS: &str = "nothing is built and nothing runs";
+
 /// The refusal of a file outside the subset the native entry translates: the
-/// first construct, the function that holds it and its position.
+/// first construct, the function that holds it and its position. `consequence`
+/// ends the first line when the command states what it refuses; `None` for
+/// `run` and `build`, whose next step says it.
 pub fn outside(
     input: &Path,
     diagnostics: &[azro_verify_pipeline::TranslationDiagnostic],
+    consequence: Option<&str>,
 ) -> Failure {
     let first = &diagnostics[0];
     let function = if first.function == azro_verify_pipeline::MODULE_BODY {
@@ -179,11 +193,16 @@ pub fn outside(
     } else {
         format!("the function `{}`", first.function)
     };
+    let mut what = format!(
+        "{} in {function}, which is outside the subset the native compiler builds",
+        first.message
+    );
+    if let Some(consequence) = consequence {
+        what.push_str("; ");
+        what.push_str(consequence);
+    }
     Failure {
-        what: format!(
-            "{} in {function}, which is outside the subset the native compiler builds",
-            first.message
-        ),
+        what,
         place: Some(format!(
             "{}:{}:{}",
             input.display(),
@@ -212,13 +231,13 @@ pub fn print_ownership_refusal(input: &Path, refusal: &OwnershipRefusal) {
 /// refused a `mem explicit` function (AZ-0145, A3): its diagnostics are
 /// printed on the error stream before it ([`print_ownership_refusal`]), and
 /// the failure names the function, their number and the position of the
-/// first. No executable is produced.
-pub fn ownership(input: &Path, refusal: &OwnershipRefusal) -> Failure {
+/// first, ended by `consequence`: what the command refuses.
+pub fn ownership(input: &Path, refusal: &OwnershipRefusal, consequence: &str) -> Failure {
     print_ownership_refusal(input, refusal);
     let count = refusal.diagnostics.len();
     let mut failure = Failure::new(format!(
         "the ownership analysis refused the `mem explicit` function `{}` ({count} diagnostic{}); \
-         nothing is built and nothing runs",
+         {consequence}",
         refusal.function,
         if count == 1 { "" } else { "s" }
     ))
@@ -242,9 +261,8 @@ fn temp(purpose: &str) -> PathBuf {
     std::env::temp_dir().join(format!("azroc-{purpose}-{}-{nanos}", std::process::id()))
 }
 
-/// The base name of the artifacts: the letters, the digits, `_` and `-` of
-/// the name of the source.
-#[cfg(feature = "llvm23-1")]
+/// The base name of the artifacts and the name of the module of the Typed
+/// IR: the letters, the digits, `_` and `-` of the name of the source.
 fn stem(input: &Path) -> String {
     let name = input
         .file_stem()
@@ -298,29 +316,29 @@ fn compile(
 }
 
 /// The translation of the parsed file for the native compiler (AZ-0145,
-/// slice 1b): its Typed IR and the publication of each `mem explicit`
-/// function, the verdict of the ownership analysis with the correspondence
-/// the lowering of its releases reads
-/// ([`azro_codegen::compile_slice_with_releases`]).
+/// slice 1b): its Typed IR, under the name of the source ([`stem`]), and the
+/// publication of each `mem explicit` function, the verdict of the ownership
+/// analysis with the correspondence the lowering of its releases reads
+/// ([`azro_codegen::compile_slice_with_releases`]). One translation for every
+/// route, the native entry of [`compile`] and the static answer of
+/// [`static_answer`]; it needs no LLVM.
 ///
 /// `gate` is the answer of the verification gate on `module` when the caller
-/// ran it and found the file admitted ([`build`], [`run_file`]): a verified
-/// file is then erased of its proof evidence here, as
+/// ran it and found the file admitted ([`build`], [`run_file`], `check`,
+/// `verify`): a verified file is then erased of its proof evidence here, as
 /// [`azro_verify_pipeline::translate_admitted`] erases it, so that the
 /// translation runs no gate a second time; without a report, a verified file
 /// goes through the gate inside the translation. An ordinary file is
-/// translated as it is. A construct outside the subset is refused as
-/// [`outside`] says; a `mem explicit` function the ownership analysis refuses
-/// refuses the file as [`ownership`] says.
-#[cfg(feature = "llvm23-1")]
-fn translate(
+/// translated as it is. A construct outside the subset is
+/// [`TranslateError::Outside`]; a `mem explicit` function the ownership
+/// analysis refuses is [`TranslateError::Ownership`].
+pub fn translate(
     input: &Path,
     module: &Module,
-    name: &str,
     source: &str,
     gate: Option<&FileReport>,
-) -> Result<azro_verify_pipeline::TranslatedModule, Failure> {
-    use azro_verify_pipeline::{TranslateError, translate_module_with_ownership};
+) -> Result<TranslatedModule, TranslateError> {
+    use azro_verify_pipeline::translate_module_with_ownership;
     let erased;
     let module = if gate.is_some() && module.verification().is_verified {
         erased = module.without_proof_evidence();
@@ -328,10 +346,99 @@ fn translate(
     } else {
         module
     };
-    translate_module_with_ownership(module, name, source).map_err(|error| match error {
-        TranslateError::Outside(diagnostics) => outside(input, &diagnostics),
-        TranslateError::Ownership(refusal) => ownership(input, &refusal),
-    })
+    translate_module_with_ownership(module, &stem(input), source)
+}
+
+/// The consequence of the refusal of the static answer: `check` permits no
+/// artifact for the file, as for a verified file the gate refuses.
+pub const NO_ARTIFACT_PERMITTED: &str = "no artifact is permitted";
+
+/// The refusal of the static answer of a file the gate admits: the lines
+/// that name the refusal, and the refusal of `run`, ended by
+/// [`NO_ARTIFACT_PERMITTED`].
+#[derive(Debug)]
+pub struct StaticRefusal {
+    /// One line per translation diagnostic of the file, as the report of the
+    /// gate writes them ([`azro_verify_pipeline::FileReport::describe`]), or
+    /// the report of the verifier of the Typed IR. Empty for an ownership
+    /// refusal, whose diagnostics [`ownership`] prints on the error stream.
+    pub lines: Vec<String>,
+    /// The refusal of `run`: [`outside`], [`ownership`] or the report of the
+    /// Typed IR verifier.
+    pub failure: Failure,
+}
+
+/// One line per translation diagnostic, as the report of the gate writes
+/// them: the position, the function, `translation` and the construct.
+fn translation_lines(diagnostics: &[azro_verify_pipeline::TranslationDiagnostic]) -> Vec<String> {
+    diagnostics
+        .iter()
+        .map(|diagnostic| {
+            format!(
+                "{} {}: translation: UNKNOWN ({})",
+                diagnostic.position(),
+                diagnostic.function,
+                diagnostic.message
+            )
+        })
+        .collect()
+}
+
+impl StaticRefusal {
+    /// The refusal of the translation of a file: the lines of its
+    /// translation diagnostics and the refusal of `run` ended by
+    /// [`NO_ARTIFACT_PERMITTED`]. The diagnostics of an ownership refusal go
+    /// to the error stream with the refusal, as `run` prints them: no line.
+    fn of_translation(input: &Path, error: TranslateError) -> Self {
+        match error {
+            TranslateError::Outside(diagnostics) => Self {
+                lines: translation_lines(&diagnostics),
+                failure: outside(input, &diagnostics, Some(NO_ARTIFACT_PERMITTED)),
+            },
+            TranslateError::Ownership(refusal) => Self {
+                lines: Vec::new(),
+                failure: ownership(input, &refusal, NO_ARTIFACT_PERMITTED),
+            },
+        }
+    }
+
+    /// The lines of the refusal on the output stream, as `check` and `verify`
+    /// print the report of the gate.
+    pub fn print_lines(&self) {
+        for line in &self.lines {
+            let line = azro_pkg::sanitize_terminal_text(line, 4096);
+            println!("{line}");
+        }
+    }
+}
+
+/// The static answer of a file the gate admits, short of codegen and
+/// execution (the decision (536)): the Typed IR of its translation for the
+/// native entry, once the verifier of the Typed IR admitted it.
+///
+/// `translated` is the translation of [`translate`], which `run` hands to the
+/// lowering. A refusal of the translation or of the verifier is the refusal
+/// of `run` ([`outside`], [`ownership`] or the report of the verifier), ended
+/// by [`NO_ARTIFACT_PERMITTED`]: `check` fails with it, `verify` prints the
+/// lines then fails. The refusal travels boxed: it holds the lines and the
+/// failure. Needs no LLVM.
+pub fn static_answer(
+    input: &Path,
+    translated: Result<TranslatedModule, TranslateError>,
+) -> Result<TranslatedModule, Box<StaticRefusal>> {
+    let translated =
+        translated.map_err(|error| Box::new(StaticRefusal::of_translation(input, error)))?;
+    azro_verify_pipeline::verify_translated(&translated).map_err(|report| {
+        Box::new(StaticRefusal {
+            lines: vec![report.to_string()],
+            failure: Failure::new(format!(
+                "the native compiler refused {}: the Typed IR verifier refused the module: {report}; {}",
+                input.display(),
+                NO_ARTIFACT_PERMITTED
+            )),
+        })
+    })?;
+    Ok(translated)
 }
 
 /// Compiles the parsed file `module` to the executable `output` (next to the
@@ -349,7 +456,14 @@ fn compile(
 ) -> Result<PathBuf, Failure> {
     let stem = stem(input);
     let output = output.map_or_else(|| default_output(input), Path::to_path_buf);
-    let translated = translate(input, module, &stem, source, gate)?;
+    let translated = translate(input, module, source, gate).map_err(|error| match error {
+        TranslateError::Outside(diagnostics) => outside(input, &diagnostics, None),
+        // The refusal of `run` and `build`: their consequence is the one
+        // they always stated.
+        TranslateError::Ownership(refusal) => {
+            ownership(input, &refusal, NOTHING_BUILT_NOTHING_RUNS)
+        }
+    })?;
     let work = temp("build");
     std::fs::create_dir_all(&work)
         .map_err(|error| Failure::new(format!("cannot create {}: {error}", work.display())))?;
@@ -450,4 +564,51 @@ pub fn run(_: &Path, _: &str, _: &Module) -> Result<i32, Failure> {
 #[cfg(not(feature = "llvm23-1"))]
 fn run_with(_: &Path, _: &str, _: &Module, _: Option<&FileReport>) -> Result<i32, Failure> {
     Err(not_compiled_in())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The static answer runs the verifier of the Typed IR on the translation
+    /// of an ordinary file: a Typed IR whose call names a callee that is not
+    /// a function of the module is refused with the report of the verifier,
+    /// the refusal of `run` ended by the consequence of `check`. No LLVM is
+    /// needed for either answer.
+    #[test]
+    fn the_static_answer_refuses_a_typed_ir_whose_callee_left_the_module() {
+        let source = "fn inc(x: int) -> int\n    x + 1\n\n? inc(1)\n";
+        let module = azro_parser::parse(source).expect("the file parses");
+        let input = Path::new("inc.az");
+        let translated =
+            translate(input, &module, source, None).expect("an ordinary file translates");
+        assert!(static_answer(input, Ok(translated)).is_ok());
+
+        // The function `inc` leaves the Typed IR: the call of the module body
+        // names a callee the module no longer holds.
+        let mut damaged =
+            translate(input, &module, source, None).expect("an ordinary file translates");
+        damaged
+            .module
+            .functions
+            .retain(|function| function.name.as_str() != "inc");
+        let refusal =
+            static_answer(input, Ok(damaged)).expect_err("the verifier refuses the module");
+        assert_eq!(refusal.lines.len(), 1, "{:?}", refusal.lines);
+        assert!(
+            refusal.lines[0].contains("V2 (operand types)")
+                && refusal.lines[0]
+                    .contains("call names @inc, which is not a function of the module"),
+            "{}",
+            refusal.lines[0]
+        );
+        assert_eq!(
+            refusal.failure.what,
+            format!(
+                "the native compiler refused inc.az: the Typed IR verifier refused the module: {}; {}",
+                refusal.lines[0], NO_ARTIFACT_PERMITTED
+            )
+        );
+        assert!(refusal.failure.place.is_none(), "{:?}", refusal.failure);
+    }
 }

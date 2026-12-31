@@ -673,7 +673,9 @@ fn row_result(op: &Op) -> Option<Type> {
         // new list of `list.map` and `list.filter` is a box, as `list.new`.
         Op::FnRef { .. } | Op::FnClosure { .. } => Some(Type::Function),
         // A captured value read from an environment is a box whose kind the
-        // frontend does not know (AZ-0066, slice 2).
+        // frontend does not know (AZ-0066, slice 2), or a function box when
+        // the frontend typed its capture `function` (AZ-0185): unwritten,
+        // the row gives `dynamic`, and R1 takes `function` written.
         Op::ClosureGet { .. } | Op::ErrTake => Some(Type::Dynamic),
         Op::ErrCode => Some(Type::Int),
         // The text of a value is a box of kind `AZVK_STR` (AZ-0161).
@@ -1856,6 +1858,17 @@ fn written_result_types(facts: &[FnFacts]) -> Result<(), VerifierError> {
                             "{name} writes the result type {written}; its row gives the type of its operands, int or bool"
                         )),
                         (None, _) => None,
+                    },
+                    // A captured value read from an environment is a box
+                    // whose kind the frontend does not know, or a function box
+                    // when the frontend typed its capture `function`
+                    // (AZ-0185, the decision (540)): its row takes the two
+                    // types and no other.
+                    Op::ClosureGet { .. } => match &instr.ty {
+                        None | Some(Type::Dynamic | Type::Function) => None,
+                        Some(written) => Some(format!(
+                            "{name} writes the result type {written} and its row gives dynamic or function"
+                        )),
                     },
                     _ => match (&instr.ty, row_result(&instr.op)) {
                         (Some(written), Some(fixed)) if written != &fixed => Some(format!(
@@ -3183,4 +3196,144 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{R1, verify_module};
+    use crate::{
+        Block, FnName, Function, Instruction, Label, Module, Op, Param, SourceLoc, Terminator,
+        Type, ValueId,
+    };
+
+    fn v(name: &str) -> ValueId {
+        ValueId::from(name)
+    }
+
+    fn ins(result: Option<&str>, ty: Option<Type>, op: Op) -> Instruction {
+        Instruction {
+            result: result.map(v),
+            ty,
+            op,
+            loc: SourceLoc::new(1, 1),
+        }
+    }
+
+    fn loc() -> SourceLoc {
+        SourceLoc::new(1, 1)
+    }
+
+    fn entry(term: Terminator) -> Block {
+        Block {
+            label: Label::from("entry"),
+            params: Vec::new(),
+            instrs: Vec::new(),
+            term,
+        }
+    }
+
+    fn err() -> Block {
+        Block {
+            label: Label::from("err"),
+            params: Vec::new(),
+            instrs: Vec::new(),
+            term: Terminator::RetErr,
+        }
+    }
+
+    /// The module of a lifted function reading its first capture with the
+    /// result type `written`, of the function the capture holds, and of the
+    /// module body that creates the closure of a value of that function.
+    fn module(written: Option<Type>) -> Module {
+        let held = Function {
+            name: FnName::from("<held>"),
+            params: Vec::new(),
+            result: Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks: vec![entry(Terminator::Ret {
+                value: None,
+                loc: loc(),
+            })],
+        };
+        let mut lifted = entry(Terminator::Ret {
+            value: Some(v("n")),
+            loc: loc(),
+        });
+        lifted.instrs = vec![ins(
+            Some("n"),
+            written,
+            Op::ClosureGet {
+                env: v("env"),
+                index: 0,
+            },
+        )];
+        let lifted = Function {
+            name: FnName::from("<lambda L:C>"),
+            params: vec![Param {
+                name: v("env"),
+                ty: Type::Function,
+            }],
+            result: Type::Dynamic,
+            loc: None,
+            slots: Vec::new(),
+            blocks: vec![lifted, err()],
+        };
+        let mut body = entry(Terminator::Ret {
+            value: None,
+            loc: loc(),
+        });
+        body.instrs = vec![
+            ins(
+                Some("f"),
+                Some(Type::Function),
+                Op::FnRef {
+                    callee: FnName::from("<held>"),
+                },
+            ),
+            ins(
+                Some("c"),
+                Some(Type::Function),
+                Op::FnClosure {
+                    callee: FnName::from("<lambda L:C>"),
+                    captured: vec![v("f")],
+                },
+            ),
+        ];
+        let body = Function {
+            name: FnName::from("module"),
+            params: Vec::new(),
+            result: Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks: vec![body, err()],
+        };
+        Module {
+            classes: Vec::new(),
+            name: "closure_get".to_owned(),
+            slots: Vec::new(),
+            functions: vec![held, lifted, body],
+        }
+    }
+
+    /// R1 on `closure.get`: the row takes `dynamic`, which it gives when the
+    /// type is not written, and `function`, the box of a capture the frontend
+    /// typed as a function value (AZ-0185, the decision (540)); no other
+    /// type.
+    #[test]
+    fn a_captured_value_is_read_as_dynamic_or_as_function() {
+        for written in [None, Some(Type::Dynamic), Some(Type::Function)] {
+            verify_module(&module(written.clone())).unwrap_or_else(|error| {
+                panic!("the read written {written:?} is refused: {error:?}")
+            });
+        }
+        let error =
+            verify_module(&module(Some(Type::Int))).expect_err("the verifier refuses the module");
+        assert_eq!(error.id, R1.0);
+        assert_eq!(
+            error.message,
+            "closure.get writes the result type int and its row gives dynamic or function"
+        );
+        assert_eq!(error.position, "@<lambda L:C>/entry/0");
+    }
 }
