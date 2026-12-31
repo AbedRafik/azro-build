@@ -1808,6 +1808,104 @@ pub fn store_releases(function: &Function) -> BTreeSet<&str> {
     releases
 }
 
+/// The stores of the module body into a module-level binding after which the
+/// lowering releases the slots of the makers of the stored value (AZ-0177),
+/// by the position of the store as the lowering writes it
+/// (`@<function>/<block>/<index>`); the values of each entry are the makers
+/// released, by the value they define.
+///
+/// The binding roots the value it receives (AZ-0149), and the slot of its
+/// maker was a second root of it from the store to the exit of the module
+/// body: a value the binding dropped later stayed reachable until then (rule
+/// M5 kept the slot, and [`store_releases`] frees one only when its
+/// instruction runs again, in a loop). The slot is released right after the
+/// store, once the binding roots the value, when nothing reads that handle
+/// after the store:
+///
+/// - the makers of the stored value are the instructions with a slot whose
+///   handle the box of the operand may carry: the operand itself, or a copy
+///   of it through a block parameter, a box or a call that gave it back
+///   ([`holders`]);
+/// - a maker is released when no value that may carry the handle of its
+///   slot is live after the store: an operand read again later, by a print
+///   or a second store, keeps its slot in place as before;
+/// - a store that stands in a loop releases nothing here: it would release
+///   the handle once and call R19 on the empty slot at each of its next
+///   executions, and the slot of a maker of the loop is governed by the
+///   loop rule ([`store_releases`], AZ-0154), which frees it before the
+///   next store of its instruction. A store outside every loop runs once
+///   per run of the module body, so each handle is released exactly once,
+///   and a maker of a loop releases its last handle there, where the loop
+///   rule never runs again.
+///
+/// The store ends the statement that built the value: once the binding
+/// drops it, a pause reclaims it, and no value a name holds no longer is
+/// kept to the exit of the module body. The locals of a function store into
+/// no module-level slot and nothing changes for them; the slot of a maker
+/// the loop rule frees is left to it. A box that carries no handle opens no
+/// slot: the lowered store of a scalar names no release. The values read
+/// through the binding are the box of its LLVM global, rooted by the
+/// binding alone, so a value stays readable as long as the binding holds
+/// it, however many times it is read.
+pub fn binding_releases(function: &Function) -> BTreeMap<String, Vec<&str>> {
+    let strings = crate::abi::string_plan(function);
+    let concatenations = &strings.concatenations;
+    let built = &strings.built;
+    let reachable = reachable(function);
+    let by_label = blocks_of(function, &reachable);
+    // The instructions with a slot, by the value they define.
+    let makers: Vec<&str> = by_label
+        .values()
+        .flat_map(|block| block.instrs.iter())
+        .filter(|instruction| handle_store(instruction, concatenations, built).is_some())
+        .filter_map(|instruction| instruction.result.as_ref().map(ValueId::as_str))
+        .collect();
+    // The stores into a module-level slot, with their block and index.
+    let stores: Vec<(&str, usize, &str)> =
+        by_label
+            .iter()
+            .flat_map(|(label, block)| {
+                block.instrs.iter().enumerate().filter_map(
+                    |(index, instruction)| match &instruction.op {
+                        Op::StoreBox { operand, .. } => Some((*label, index, operand.as_str())),
+                        _ => None,
+                    },
+                )
+            })
+            .collect();
+    if stores.is_empty() {
+        return BTreeMap::new();
+    }
+    let reaches = reaches(&successors(&by_label));
+    let liveness = Liveness::of(function);
+    // The values whose box may carry the handle of each maker's slot, built
+    // once per maker on its first store.
+    let mut carriers_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut releases = BTreeMap::new();
+    for (label, index, operand) in stores {
+        if reaches[label].contains(label) {
+            continue;
+        }
+        let live = liveness.after(label, index);
+        let mut released = Vec::new();
+        for maker in &makers {
+            let carriers = carriers_of
+                .entry(*maker)
+                .or_insert_with(|| holders(maker, &by_label, concatenations, built));
+            if carriers.contains(operand) && !carriers.iter().any(|value| live.contains(*value)) {
+                released.push(*maker);
+            }
+        }
+        if !released.is_empty() {
+            releases.insert(
+                format!("@{}/{label}/{index}", function.name.as_str()),
+                released,
+            );
+        }
+    }
+    releases
+}
+
 #[cfg(test)]
 mod store_release_tests {
     use std::collections::BTreeMap;
@@ -1816,7 +1914,7 @@ mod store_release_tests {
 
     /// The functions of the program `source`, by name, after the translation
     /// of the native entry.
-    fn functions(source: &str) -> BTreeMap<String, azro_ir::Function> {
+    pub(super) fn functions(source: &str) -> BTreeMap<String, azro_ir::Function> {
         let module = azro_parser::parse(source).expect("the source parses");
         let translated =
             azro_verify_pipeline::translate_module_with_ownership(&module, "program", source)
@@ -1916,5 +2014,185 @@ mod store_release_tests {
             !rows.iter().any(|row| row.starts_with("DictNew")),
             "{rows:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod binding_release_tests {
+    use super::binding_releases;
+    use super::store_release_tests::functions;
+
+    /// The stores of the module body of `source` followed by a release, as
+    /// `(the position of the store, the instructions whose slot it
+    /// releases)`: the position of the store is that of its row of the
+    /// Typed IR, which the entry of the plan must name.
+    fn released(source: &str) -> Vec<(String, Vec<String>)> {
+        let function = &functions(source)["module"];
+        let defined = |value: &str| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instrs.iter())
+                .find(|instruction| {
+                    instruction
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result.as_str() == value)
+                })
+                .unwrap_or_else(|| panic!("{value} names no instruction"))
+        };
+        binding_releases(function)
+            .into_iter()
+            .map(|(position, makers)| {
+                // The position is `@<function>/<block>/<index>`: the store it
+                // names stands there.
+                let mut parts = position.trim_start_matches('@').split('/');
+                let name = parts.next().unwrap_or_default();
+                let block = parts.next().unwrap_or_default();
+                let index: usize = parts
+                    .next()
+                    .unwrap_or_default()
+                    .parse()
+                    .unwrap_or_else(|error| panic!("{position}: {error}"));
+                assert_eq!(name, function.name.as_str(), "{position}");
+                let store = function
+                    .blocks
+                    .iter()
+                    .find(|candidate| candidate.label.as_str() == block)
+                    .unwrap_or_else(|| panic!("{position}: no block {block}"))
+                    .instrs
+                    .get(index)
+                    .unwrap_or_else(|| panic!("{position}: no instruction {index}"));
+                assert!(
+                    matches!(store.op, azro_ir::Op::StoreBox { .. }),
+                    "{position}: {:?}",
+                    store.op
+                );
+                let rows = makers
+                    .iter()
+                    .map(|maker| {
+                        let text = format!("{:?}", defined(maker).op);
+                        text.split([' ', '(']).next().unwrap_or_default().to_owned()
+                    })
+                    .collect();
+                (store.loc.to_string(), rows)
+            })
+            .collect::<Vec<_>>()
+    }
+
+    /// A list built by the module body is released by the store that binds
+    /// it: the binding roots it from then on. The store of a scalar into the
+    /// binding names no release.
+    #[test]
+    fn a_list_built_by_the_module_body_is_released_by_the_store_into_its_binding() {
+        assert_eq!(
+            released("xs = [1, 2]\nxs = 5\nfn f()\n    ? xs\nf()\n? xs\n"),
+            vec![("@1:1".to_owned(), vec!["ListNew".to_owned()])]
+        );
+    }
+
+    /// A scalar and a static string carry no handle: no maker, no release.
+    #[test]
+    fn a_store_of_a_scalar_or_a_static_string_names_no_release() {
+        assert!(released("x = 1\ns = \"a\"\nfn f()\n    ? x + len(s)\n? f()\n").is_empty());
+    }
+
+    /// A value the module body reads again after its store keeps its slot:
+    /// the local of the module body hands the list to a print after the
+    /// binding received it.
+    #[test]
+    fn a_value_read_after_its_store_keeps_its_slot() {
+        assert!(
+            released("xs = [1]\nys = xs\nxs = 0\n? ys\nfn f()\n    return ys\n? f()\n").is_empty()
+        );
+    }
+
+    /// A value bound twice: the first store keeps the slot, since the second
+    /// reads the value, and the second releases it.
+    #[test]
+    fn a_value_stored_into_two_bindings_is_released_by_its_last_store() {
+        let source = "fn make(n)\n    return x => x + n\ng = make(2)\nh = g\ng = make(3)\n\
+                      fn f()\n    return g(1) + h(1)\n? f()\n";
+        assert_eq!(
+            released(source),
+            [
+                ("@4:1".to_owned(), vec!["Call".to_owned()]),
+                ("@5:1".to_owned(), vec!["Call".to_owned()]),
+            ]
+        );
+    }
+
+    /// A binding assigned again takes a new list: each store releases the
+    /// maker of its own value, and the store of the scalar nothing.
+    #[test]
+    fn a_binding_assigned_again_releases_each_list_by_its_own_store() {
+        assert_eq!(
+            released("xs = [1]\nxs = [2]\nxs = 0\nfn f()\n    ? xs\nf()\n"),
+            [
+                ("@1:1".to_owned(), vec!["ListNew".to_owned()]),
+                ("@2:1".to_owned(), vec!["ListNew".to_owned()]),
+            ]
+        );
+    }
+
+    /// An element read from a dict and the result of a call are released by
+    /// their store; the dict itself, read again by the module body, is not.
+    #[test]
+    fn an_element_read_and_a_call_result_are_released_by_their_store() {
+        assert_eq!(
+            released(
+                "d = {\"a\": [1, 2]}\nxs = d[\"a\"]\nfn make(n)\n    return [n]\nys = make(3)\n\
+                 fn f()\n    ? xs\n    ? ys\n    ? d\nf()\n"
+            ),
+            [
+                ("@2:1".to_owned(), vec!["DictGet".to_owned()]),
+                ("@5:1".to_owned(), vec!["Call".to_owned()]),
+            ]
+        );
+    }
+
+    /// A built string, a read of a dict by a key and a concatenation of the
+    /// module body follow the rule: the concatenation bound once is released.
+    #[test]
+    fn a_built_string_bound_by_the_module_body_is_released_by_its_store() {
+        assert_eq!(
+            released("s = \"a\" + \"b\"\nfn f()\n    ? s[0]\n? f()\n"),
+            vec![("@1:1".to_owned(), vec!["DynBinop".to_owned()])]
+        );
+    }
+
+    /// A store in a loop releases nothing: the loop rule frees the slot of
+    /// the concatenation of the body before its next store. The first store
+    /// hands its value to the loop as a block parameter, which keeps it.
+    #[test]
+    fn a_store_in_a_loop_releases_nothing() {
+        assert!(
+            released(
+                "s = \"a\" + \"b\"\nlet i = 0\nwhile i < 3\n    s = \"c\" + \"d\"\n    i = i + 1\n\
+             fn f()\n    return len(s)\n? f()\n"
+            )
+            .is_empty()
+        );
+    }
+
+    /// The plan frees the slot of the maker wherever the binding is read:
+    /// a function reads the binding twice through its LLVM global, and the
+    /// module body reads nothing of the value after the store.
+    #[test]
+    fn a_binding_a_function_reads_twice_is_released_once_its_store_is_done() {
+        assert_eq!(
+            released("xs = [1, 2]\nfn f()\n    ? xs\n    ? xs\nf()\n"),
+            vec![("@1:1".to_owned(), vec!["ListNew".to_owned()])]
+        );
+    }
+
+    /// A function of the file stores into no module-level slot: its locals
+    /// release nothing here, and the module body of the program neither.
+    #[test]
+    fn a_function_stores_into_no_module_level_slot() {
+        let source = "fn run()\n    let xs = [1, 2]\n    ? xs\nrun()\n";
+        let functions = functions(source);
+        assert!(binding_releases(&functions["run"]).is_empty());
+        assert!(binding_releases(&functions["module"]).is_empty());
     }
 }
