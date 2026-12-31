@@ -757,3 +757,55 @@ fn an_ordinary_file_the_ownership_analysis_refuses_is_refused_by_check_and_fails
     assert!(out.contains("no verification obligation"), "{out}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The limit of a default through a callee the translation cannot name
+/// (AZ-0193; the decision (549)), as the two commands answer it: a call
+/// relying on a default through a parameter is admitted (`check` prints `OK`,
+/// `verify` that the file carries no obligation; the run time answers the
+/// missing argument), and a keyword argument on such a callee is refused by
+/// name. The test pins the behaviour as it stands.
+#[test]
+fn a_default_through_a_callee_the_translation_cannot_name_is_admitted_by_both_commands() {
+    let dir = temp_dir("default-unnamed-callee");
+    let admitted = write(
+        &dir,
+        "admitted.az",
+        "fn g(a, b = 2)\n    return a + b\nfn apply(f, x)\n    return f(x)\n? apply(g, 1)\n",
+    );
+    let (ok, out, err) = azroc(&["check", &admitted]);
+    assert!(ok, "`check` admits the file: {err}");
+    assert!(out.contains("OK"), "{out}");
+    let (ok, out, _) = azroc(&["verify", &admitted]);
+    assert!(ok, "`verify` admits the file: {out}");
+    assert!(out.contains("no verification obligation"), "{out}");
+
+    let refused = write(
+        &dir,
+        "refused.az",
+        "fn g(a, b = 2)\n    return a + b\nfn apply(f, x)\n    return f(x, b = 5)\n? apply(g, 1)\n",
+    );
+    let diagnostic = "4:12 apply: translation: UNKNOWN (a call with keyword arguments)";
+    let (ok, out, err) = azroc(&["check", &refused]);
+    assert!(!ok, "`check` exits 1: {out}{err}");
+    assert!(out.lines().any(|line| line == diagnostic), "{out}");
+    assert!(
+        err.starts_with(
+            "error: a call with keyword arguments in the function `apply`, which is outside the \
+             subset the native compiler builds; no artifact is permitted\n  in "
+        ) && err.contains(":4:12\n"),
+        "{err}"
+    );
+    let (ok, out, _) = azroc(&["verify", &refused]);
+    assert!(!ok, "`verify` exits 1: {out}");
+    // The body of `apply` is refused, so its result stays open: the report
+    // names the call at the top level on a second line, then FAIL.
+    assert_eq!(
+        out,
+        format!(
+            "{diagnostic}\n5:3 module: translation: UNKNOWN (the result of `apply`, which no \
+             `return` of the file states)\nFAIL\n"
+        ),
+        "{out}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

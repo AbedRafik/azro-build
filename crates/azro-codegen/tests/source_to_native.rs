@@ -791,6 +791,13 @@ case!(
     syntax_fn_default_and_named_arguments_compiles_from_source,
     "syntax_fn_default_and_named_arguments"
 );
+// A default through a callee the translation cannot name: admitted, and R13
+// refuses the missing argument at run time, after the line printed by the
+// call by name (AZ-0193).
+case!(
+    default_value_unnamed_callee_compiles_from_source,
+    "default_value_unnamed_callee"
+);
 case!(
     syntax_destructure_list_compiles_from_source,
     "syntax_destructure_list"
@@ -1150,11 +1157,13 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// (AZ-0158: a class of the top level, its constructor, its methods and the
 /// attributes of its instances); `syntax_fn_default_and_named_arguments`
 /// moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
-/// refused no longer).
+/// refused no longer); `default_value_unnamed_callee` joined L1 (AZ-0193: a
+/// default through a callee the translation cannot name; it prints, then
+/// fails at run time and reproduces its recording).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 79);
+    assert_eq!(source::ACCEPTED_L1.len(), 80);
 }
 
 macro_rules! refused {
