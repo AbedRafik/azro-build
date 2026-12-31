@@ -470,3 +470,89 @@ fn a_read_at_the_count_of_the_environment_is_refused() {
         "{text}"
     );
 }
+
+/// AZ-0066, TYPES-23: a lifted function whose parameter is a box gives it to
+/// a `call` of a function of the module whose parameter is `int`: V2 admits
+/// the box, which the lowering unboxes through R16 at the call site. A box
+/// for a parameter of type `str` stays under the rule of the string analysis.
+#[test]
+fn a_box_argument_of_a_call_for_a_scalar_parameter_is_admitted() {
+    let callee = |ty: Type| Function {
+        name: FnName::from("double"),
+        params: vec![Param { name: v("x.p"), ty }],
+        result: Type::Int,
+        loc: None,
+        slots: Vec::new(),
+        blocks: vec![Block {
+            label: Label::from("entry"),
+            params: Vec::new(),
+            instrs: Vec::new(),
+            term: Terminator::Ret {
+                value: Some(v("x.p")),
+                loc: loc(),
+            },
+        }],
+    };
+    let lambda = Function {
+        name: FnName::from("<lambda L:C>"),
+        params: vec![Param {
+            name: v("x.p"),
+            ty: Type::Dynamic,
+        }],
+        result: Type::Int,
+        loc: None,
+        slots: Vec::new(),
+        blocks: vec![
+            Block {
+                label: Label::from("entry"),
+                params: Vec::new(),
+                instrs: vec![ins(
+                    Some("r"),
+                    Some(Type::Int),
+                    Op::Call {
+                        callee: FnName::from("double"),
+                        args: vec![v("x.p")],
+                    },
+                )],
+                term: Terminator::Ret {
+                    value: Some(v("r")),
+                    loc: loc(),
+                },
+            },
+            Block {
+                label: Label::from("err"),
+                params: Vec::new(),
+                instrs: Vec::new(),
+                term: Terminator::RetErr,
+            },
+        ],
+    };
+    let mut instrs = int_box("k");
+    instrs.push(ins(
+        Some("f"),
+        Some(Type::Function),
+        Op::FnRef {
+            callee: FnName::from("<lambda L:C>"),
+        },
+    ));
+    instrs.push(ins(
+        Some("r"),
+        Some(Type::Dynamic),
+        Op::DynCall {
+            callee: v("f"),
+            args: vec![v("kb")],
+            kwargs: Vec::new(),
+        },
+    ));
+    let module = module_of(vec![callee(Type::Int), lambda.clone(), body(instrs, true)]);
+    verify_module(&module).expect("the box is unboxed at the call site");
+    let module = module_of(vec![callee(Type::Str), lambda, body(Vec::new(), false)]);
+    let error = error_of(&module);
+    assert_eq!(error.id, "V2", "{error}");
+    assert!(
+        error
+            .message
+            .starts_with("call needs str for argument 1 and got dynamic"),
+        "{error}"
+    );
+}

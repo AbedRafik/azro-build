@@ -7,7 +7,7 @@
 //! type `function`; `xs.map(f)` and `xs.filter(f)` are `list.map` and
 //! `list.filter` on the list with the callback. A lambda that captures a
 //! parameter or a local of its enclosing function, a lambda with a default
-//! value or an annotation other than `int`, `map` on a value that is not a known list, and every form
+//! value or an annotation other than `int`, `float`, `bool`, `str`, `list`, `dict` and `function`, `map` on a value that is not a known list, and every form
 //! inside a `mem explicit` function stay refused by name; a callback that is not a function value is boxed for R38,
 //! which refuses it at run time with the error 11 (AZ-0121, slice 2).
 
@@ -120,7 +120,9 @@ fn a_lambda_without_captures_is_lifted_into_a_function_of_the_module() {
         .find(|function| function.name.as_str() == "<lambda 1:9>")
         .expect("the lifted lambda");
     assert_eq!(lambda.params[0].name.as_str(), "x.p");
-    assert_eq!(lambda.params[0].ty, Type::Int);
+    // The parameter has no annotation: a box of any kind (AZ-0066, TYPES-23),
+    // unboxed to an int for the multiplication through R16.
+    assert_eq!(lambda.params[0].ty, Type::Dynamic);
     assert_eq!(lambda.result, Type::Int);
     let ops = body(&module);
     assert_eq!(ops[0], "%f1 = fn.ref @<lambda 1:9> -> function");
@@ -130,7 +132,8 @@ fn a_lambda_without_captures_is_lifted_into_a_function_of_the_module() {
     );
     // The body of the lambda: `x * 2` returned.
     let text = print_function(lambda);
-    assert!(text.contains(" = imul %x.p, %k"), "{text}");
+    assert!(text.contains(" = unbox %x.p -> int"), "{text}");
+    assert!(text.contains(" = imul %t"), "{text}");
 }
 
 #[test]
@@ -156,7 +159,10 @@ fn a_lambda_with_two_parameters_receives_two_boxes() {
             .any(|line| line == "%t6 = dyn.call %f1, [%t3, %t5] -> dynamic"),
         "{ops:?}"
     );
-    assert!(text("let add = (a, b) => a + b\n? add(1, 2)\n").contains(" = iadd %a.p, %b.p"));
+    // Each parameter is a box, unboxed to an int for the addition.
+    let printed = text("let add = (a, b) => a + b\n? add(1, 2)\n");
+    assert!(printed.contains(" = unbox %a.p -> int"), "{printed}");
+    assert!(printed.contains(" = iadd %t"), "{printed}");
 }
 
 #[test]
@@ -198,7 +204,7 @@ fn a_lambda_that_captures_lifts_with_its_environment() {
     let text =
         text("fn make_adder(n)\n    return x => x + n\nlet add3 = make_adder(3)\n? add3(4)\n");
     assert!(
-        text.contains("fn @<lambda 2:12>(%<lambda 2:12>.env: function, %x.p: int)"),
+        text.contains("fn @<lambda 2:12>(%<lambda 2:12>.env: function, %x.p: dynamic)"),
         "{text}"
     );
     assert!(
@@ -230,8 +236,10 @@ fn two_names_are_captured_in_the_order_of_their_names() {
         text.contains(" = closure.get %<lambda 3:12>.env, 1 -> dynamic @3:12"),
         "{text}"
     );
-    // Each captured scalar comes back through an `unbox` typed as it was.
-    assert_eq!(text.matches(" = unbox ").count(), 2, "{text}");
+    // Each captured scalar comes back through an `unbox` typed as it was
+    // (the reads of the environment are `%n`); the parameter of the lambda is
+    // unboxed for the addition on its own (AZ-0066, TYPES-23).
+    assert_eq!(text.matches(" = unbox %n").count(), 2, "{text}");
 }
 
 /// The corpus case `syntax_closure`: a lambda capturing a parameter,
@@ -270,11 +278,13 @@ fn a_lambda_with_a_default_value_or_an_annotation_is_refused_by_name() {
             .contains("a lambda whose parameter `b` has a default value"),
         "{diagnostic:?}"
     );
-    let diagnostic = refused("let f = (a: list) => a\n");
+    let diagnostic = refused("let f = (a: foo) => a\n");
     assert!(
         diagnostic
             .message
-            .contains("a lambda whose parameter `a` is annotated with a type other than `int`"),
+            .contains(
+                "a lambda whose parameter `a` is annotated with a type other than `int`, `float`, `bool`, `str`, `list`, `dict` and `function`"
+            ),
         "{diagnostic:?}"
     );
 }
@@ -334,16 +344,20 @@ fn the_first_class_functions_case_translates() {
     assert!(text.contains("fn @<lambda 8:9>("), "{text}");
 }
 
-/// The lambda reads a function of the file: no capture.
+/// The lambda reads a function of the file: no capture. Its parameter is a
+/// box of any kind (AZ-0066, TYPES-23): given to the `int` parameter of a
+/// direct call, the verifier admits the box and the lowering unboxes it
+/// through R16 at the call site (the decision on F7).
 #[test]
 fn a_lambda_may_call_a_function_of_the_file() {
     let module = translated("fn double(x)\n    return x * 2\n? [1, 2].map(x => double(x) + 1)\n");
-    assert!(
-        module
-            .functions
-            .iter()
-            .any(|function| function.name.as_str() == "<lambda 3:14>")
-    );
+    let lambda = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<lambda 3:14>")
+        .expect("the lifted lambda");
+    let text = print_function(lambda);
+    assert!(text.contains(" = call @double(%x.p) -> int"), "{text}");
 }
 
 /// F4 of VERIFY-69: a function value is a box: the print and the list

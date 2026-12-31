@@ -588,6 +588,7 @@ case!(
     "syntax_first_class_functions"
 );
 case!(list_map_compiles_from_source, "list_map");
+case!(list_filter_compiles_from_source, "list_filter");
 case!(
     list_map_not_callable_compiles_from_source,
     "list_map_not_callable"
@@ -977,6 +978,99 @@ fn a_filter_whose_callback_answers_a_managed_value_runs_natively() {
         assert_eq!(stderr_of(&output), "", "{tag}");
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }
+}
+
+/// AZ-0066, TYPES-23: the parameter of a lambda without annotation receives a
+/// value of any kind. `x => x` gives each box back as it is: the identity
+/// prints an int, a str and the null value as the case `lists` prints them,
+/// and a filter keeps the truthy elements of the case `list_filter`; `x % 2`
+/// unboxes the element through R16, so a filter on ints keeps the even ones
+/// and a str element stops the map with the text of the interpreter; a
+/// parameter annotated `str` keeps its box; a callback that receives lists
+/// reads their length through R24 and their first element through R25.
+#[test]
+fn a_lambda_parameter_without_annotation_receives_a_value_of_any_kind() {
+    for (source, tag, expected) in [
+        (
+            "? [1, \"a\", null].map(x => x)\n",
+            "lambda_identity_map",
+            "[1, 'a', null]\n",
+        ),
+        (
+            "? [0, \"\", \"a\", null, 7].filter(x => x)\n",
+            "lambda_identity_filter",
+            "['a', 7]\n",
+        ),
+        (
+            "? [1, 2, 3, 4].filter(x => x % 2 == 0)\n",
+            "lambda_mod_filter",
+            "[2, 4]\n",
+        ),
+        (
+            "? [\"ab\", \"c\"].map((s: str) => s)\n",
+            "lambda_str_annotation",
+            "['ab', 'c']\n",
+        ),
+        (
+            "? [[1, 2], [3]].map(xs => len(xs))\n",
+            "lambda_list_length",
+            "[2, 1]\n",
+        ),
+        (
+            "? [[1, 2], [3]].map(xs => xs[0])\n",
+            "lambda_list_index",
+            "[1, 3]\n",
+        ),
+    ] {
+        let output = native_source(source, tag);
+        assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+    let output = native_source("? [1, \"a\"].map(x => x % 2)\n", "lambda_mod_str");
+    assert_eq!(stdout_of(&output), "", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: type error: expected int, got str\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// AZ-0066, TYPES-23 (the decision on F7): a box given to a
+/// scalar parameter of a function of the file at a direct call is unboxed
+/// through R16 at the call site, as the dynamic entry of the callee binds a
+/// scalar parameter: `[1, 2].map(x => double(x))` prints the doubled ints,
+/// and a str element stops the program with the type error the corpus
+/// records for R16 (`list_element_type_error`). A parameter of a lambda
+/// that the body calls is `function`: `[double].map(f => f(1))` calls each
+/// function value of the list.
+#[test]
+fn a_box_argument_of_a_direct_call_is_unboxed_at_the_call_site() {
+    let output = native_source(
+        "fn double(x)\n    return x * 2\n? [1, 2].map(x => double(x))\n",
+        "lambda_direct_call",
+    );
+    assert_eq!(stdout_of(&output), "[2, 4]\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+    let output = native_source(
+        "fn double(x)\n    return x * 2\n? [1, \"a\"].map(x => double(x))\n",
+        "lambda_direct_call_str",
+    );
+    assert_eq!(stdout_of(&output), "", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: type error: expected int, got str\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let output = native_source(
+        "fn double(x)\n    return x * 2\n? [double].map(f => f(1))\n",
+        "lambda_called_parameter",
+    );
+    // The list holds one function value: one call, one result.
+    assert_eq!(stdout_of(&output), "[2]\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
 }
 
 /// AZ-0149 (F-4 of the review of BACKEND-77): a list given as an argument

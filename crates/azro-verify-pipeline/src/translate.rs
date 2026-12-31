@@ -734,6 +734,28 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
         .collect()
 }
 
+/// The type of a parameter of a lambda annotated `ty` (AZ-0066, TYPES-23):
+/// the type of the kind the annotation names, when the translation admits
+/// that kind; `None` for any other annotation, which [`Builder::lambda`]
+/// refuses by name, and for a parameter without annotation, which is a box of
+/// any kind (`dynamic`). A parameter annotated `list` or `dict` is a box of
+/// `dynamic` type that the translation knows to be a list or a dict, as a
+/// parameter of a named function is ([`check_signature`]).
+fn lambda_parameter(ty: &TypeExpr) -> Option<Type> {
+    match ty {
+        TypeExpr::Name(name) => match name.as_str() {
+            "int" => Some(Type::Int),
+            "float" => Some(Type::Float),
+            "bool" => Some(Type::Bool),
+            "str" => Some(Type::Str),
+            "list" | "dict" => Some(Type::Dynamic),
+            "function" => Some(Type::Function),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The indexes of the parameters of `def` without annotation (decision
 /// D0025): they carry the implicit precondition that the argument is an
 /// integer.
@@ -2213,7 +2235,10 @@ impl<'a> Builder<'a> {
         let mut types = HashMap::new();
         // A parameter annotated `list` is a list the translation knows (AZ-0099,
         // slice 4c): `append`, the index, `len` and the loop recognise it; one
-        // annotated `dict` is a dict the translation knows (slice 4d).
+        // annotated `dict` is a dict the translation knows (slice 4d). A box of
+        // `dynamic` type without that annotation (a parameter of a lambda
+        // without annotation, AZ-0066, TYPES-23) is a box of any kind: the
+        // services refuse it at run time when it is no collection.
         let mut lists = HashSet::new();
         let mut dicts = HashSet::new();
         for (source, param) in def.params.iter().zip(params) {
@@ -2221,7 +2246,7 @@ impl<'a> Builder<'a> {
             types.insert(param.name.clone(), param.ty.clone());
             if matches!(&source.ty, Some(TypeExpr::Name(name)) if name == "dict") {
                 dicts.insert(param.name.clone());
-            } else if param.ty == Type::Dynamic {
+            } else if matches!(&source.ty, Some(TypeExpr::Name(name)) if name == "list") {
                 lists.insert(param.name.clone());
             }
             script.parameter(&source.name, at);
@@ -5592,15 +5617,28 @@ impl<'a> Builder<'a> {
         ))
     }
 
-    /// A lambda without captures (AZ-0066, slice 1), lifted into a function
-    /// of the module named by the position of its arrow: its parameters are
-    /// those of the lambda, without annotation or default, and its body is
-    /// the return of the expression. The value of the lambda is `fn.ref` of
-    /// that function. A lambda that reads a parameter or a local of the
-    /// enclosing function captures it: refused by name, since a function of
-    /// the module receives `ctx` and its parameters only (T23; RUNTIME_ABI
-    /// 4.4: `env` is zero). A parameter with a default value, or annotated
-    /// with a type other than `int`, is refused by name too.
+    /// A lambda (AZ-0066, slice 1), lifted into a function of the module
+    /// named by the position of its arrow: its parameters are those of the
+    /// lambda, and its body is the return of the expression. The value of the
+    /// lambda is `fn.ref` of that function. A lambda that reads a parameter or
+    /// a local of the enclosing function captures it: refused by name, since a
+    /// function of the module receives `ctx` and its parameters only (T23;
+    /// RUNTIME_ABI 4.4: `env` is zero). A parameter with a default value is
+    /// refused by name too.
+    ///
+    /// The type of a parameter (AZ-0066, TYPES-23; the decision (395) of the
+    /// Director): a parameter without annotation is `dynamic`, a box of any
+    /// kind — the lifted function receives the box its call gives it, and the
+    /// body translates each use of the parameter as it translates a value of
+    /// unstated kind (an arithmetic operation unboxes it through R16, an
+    /// index goes to the service by the kind of the box, a return gives the
+    /// box as it is), so a predicate such as `x => x` filters a list of mixed
+    /// kinds; a parameter without annotation that the body calls is a
+    /// `function` value (`f => f(1)`), as for a named function. A parameter
+    /// with an annotation has the type of its annotation
+    /// when that names a kind the translation admits ([`lambda_parameter`]);
+    /// another annotation is refused by name. A parameter without annotation
+    /// of a named function stays `int` (D0025, [`check_signature`]).
     fn lambda(
         &mut self,
         params: &[AstParam],
@@ -5630,11 +5668,12 @@ impl<'a> Builder<'a> {
                 ));
             }
             if let Some(ty) = &param.ty
-                && !matches!(ty, TypeExpr::Name(name) if name == "int")
+                && lambda_parameter(ty).is_none()
             {
                 return Err(Outside::new(
                     &format!(
-                        "a lambda whose parameter `{}` is annotated with a type other than `int`",
+                        "a lambda whose parameter `{}` is annotated with a type other than `int`, \
+                         `float`, `bool`, `str`, `list`, `dict` and `function`",
                         param.name
                     ),
                     span,
@@ -5650,7 +5689,7 @@ impl<'a> Builder<'a> {
         // function of the file resolves to its value, anything else is
         // refused there by name.
         let own: BTreeSet<&str> = params.iter().map(|param| param.name.as_str()).collect();
-        let (read, _) = uses_of_expression(body);
+        let (read, called) = uses_of_expression(body);
         let mut captured: Vec<(String, ValueId)> = Vec::new();
         for name in &read {
             if own.contains(name.as_str()) {
@@ -5710,11 +5749,22 @@ impl<'a> Builder<'a> {
             is_async: false,
             contracts: Vec::new(),
         };
+        // A parameter without annotation is a box of any kind (TYPES-23), or
+        // a `function` value when the body calls it, as a parameter of a named
+        // function the body calls is (check_signature); a parameter with an
+        // annotation has the type of its annotation, which the loop above
+        // proved admitted.
         let ir_params: Vec<Param> = params
             .iter()
             .map(|param| Param {
                 name: ValueId::new(format!("{}.p", param.name)),
-                ty: Type::Int,
+                ty: param.ty.as_ref().and_then(lambda_parameter).unwrap_or(
+                    if called.contains(&param.name) {
+                        Type::Function
+                    } else {
+                        Type::Dynamic
+                    },
+                ),
             })
             .collect();
         // The environment precedes the parameters of the lambda when it
