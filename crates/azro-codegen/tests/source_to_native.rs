@@ -1965,7 +1965,9 @@ fn a_signal_in_the_body_of_a_finally_is_refused_by_name() {
 /// body of the `try` with `1`, then with `0`: the `finally` runs on the
 /// normal path, where the nested `try` raises and catches, and on the caught
 /// path, where the clause runs then the `finally`; the outputs come in the
-/// order of the paths and the program ends with the status 0.
+/// order of the paths and the program ends with the status 0. The text of
+/// the caught error is the text of the error, `type error: inner` as R44
+/// spells `raise "inner"`.
 #[test]
 fn a_try_in_a_finally_is_lifted_once_and_called_on_both_paths_natively() {
     let output = native_source(
@@ -1976,7 +1978,7 @@ fn a_try_in_a_finally_is_lifted_once_and_called_on_both_paths_natively() {
     );
     assert_eq!(
         stdout_of(&output),
-        "a\n1\ninner\ncaught\ninner\nend\n",
+        "a\n1\ntype error: inner\ncaught\ntype error: inner\nend\n",
         "{output:?}"
     );
     assert_eq!(stderr_of(&output), "", "{output:?}");
