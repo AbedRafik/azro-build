@@ -626,6 +626,11 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::ErrTake | Op::ErrCode => Some(Sym::Tainted("err".to_owned())),
         // The text of a value (AZ-0161): a string box the analysis does not model.
         Op::ValueText { .. } => Some(Sym::Tainted("value.text".to_owned())),
+        // The conversions of the built-ins (AZ-0165): boxes the analysis does not model.
+        Op::DictKeys { .. } => Some(Sym::Tainted("dict.keys".to_owned())),
+        Op::TypeName { .. } => Some(Sym::Tainted("type.name".to_owned())),
+        Op::StrParseInt { .. } => Some(Sym::Tainted("str.parse_int".to_owned())),
+        Op::StrParseFloat { .. } => Some(Sym::Tainted("str.parse_float".to_owned())),
         Op::ConstNone => Some(Sym::Tainted("const.none".to_owned())),
         Op::Box { .. } => Some(Sym::Tainted("box".to_owned())),
         Op::Unbox { .. } => Some(Sym::Tainted("unbox".to_owned())),

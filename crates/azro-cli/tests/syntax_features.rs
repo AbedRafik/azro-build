@@ -495,3 +495,44 @@ mod interpolated_strings_run {
         );
     }
 }
+
+/// The conversions of the built-ins (AZ-0165): the refusals by name.
+mod the_conversions {
+    use super::*;
+
+    /// `int` with two arguments: the conversion takes one.
+    #[test]
+    fn test_int_with_two_arguments() {
+        refused(
+            "? int(1, 2)\n",
+            "the top level of the file",
+            "a call of `int` with 2 arguments, where the conversion takes one",
+            1,
+            3,
+        );
+    }
+
+    /// `int` of the null value: the value `none` stays outside the subset.
+    #[test]
+    fn test_int_of_null() {
+        refused(
+            "? int(null)\n",
+            "the top level of the file",
+            "the value `none`",
+            1,
+            7,
+        );
+    }
+
+    /// `type` with two arguments: it takes one.
+    #[test]
+    fn test_type_with_two_arguments() {
+        refused(
+            "? type(1, 2)\n",
+            "the top level of the file",
+            "a call of `type` with 2 arguments, where it takes one",
+            1,
+            3,
+        );
+    }
+}

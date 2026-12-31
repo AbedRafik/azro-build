@@ -140,6 +140,10 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         | Op::ListLen { .. }
         | Op::ErrTake
         | Op::ValueText { .. }
+        | Op::DictKeys { .. }
+        | Op::TypeName { .. }
+        | Op::StrParseInt { .. }
+        | Op::StrParseFloat { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. }

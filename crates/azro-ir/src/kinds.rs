@@ -35,6 +35,10 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
         Op::InstanceNew { .. } => Some(Kind::Instance),
         // The text of a value is a managed string box (AZ-0161).
         Op::ValueText { .. } => Some(Kind::Str),
+        // The snapshot of the keys of a dict is a list box, the name of a
+        // kind a string box (AZ-0165).
+        Op::DictKeys { .. } => Some(Kind::List),
+        Op::TypeName { .. } => Some(Kind::Str),
         _ => None,
     }
 }

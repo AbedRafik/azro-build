@@ -115,6 +115,11 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
 /// floats; slice R1e: the strings compared and printed) and the driver does not run yet: each waits for a hand-built
 /// fixture.
 pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
+    ("for_dict", "the loop over a dict (AZ-0165)"),
+    (
+        "syntax_type_and_conversion",
+        "the conversions of the built-ins (AZ-0165)",
+    ),
     (
         "float_arithmetic",
         "accepted from source by the native entry (slice R1d): the float arithmetic converts an int operand; the driver waits for a hand-built fixture",
@@ -633,7 +638,6 @@ const REFUSED_L0: &[Refused] = &[
 const REFUSED_L1: &[Refused] = &[
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
     refused("booleans", &EQ_ON_BOOL, 10, 3),
-    refused("for_dict", &FOR_COLLECTION, 5, 1),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
     refused("for_string", &FOR_COLLECTION, 2, 1),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
@@ -661,7 +665,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("string_index", &STRING_INDEX, 3, 3),
     refused("syntax_multiline_string", &BUILT_IN, 6, 3),
     refused("syntax_string_methods", &METHOD_CALL, 2, 3),
-    refused("syntax_type_and_conversion", &BUILT_IN, 2, 3),
 ];
 
 /// `crates/azro-cli/tests/compat/L1`, the next to the directory of L0.
@@ -994,7 +997,7 @@ reason! {
     an_index_of_a_str_is_refused => STRING_INDEX, "string_index", ["s = \"abc\"\n? s[0]\n", 2, 3];
     a_slice_of_a_str_is_refused => STRING_SLICE, "string_slice", ["s = \"abc\"\n? s[1:3]\n", 2, 3];
     a_call_of_a_method_is_refused => METHOD_CALL, "method_call", ["? \"abc\".upper()\n", 1, 3];
-    a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? int(\"12\")\n", 1, 3, "? ord(\"a\")\n", 1, 3, "? len(\"abc\")\n", 1, 3];
+    a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? chr(65)\n", 1, 3, "? ord(\"a\")\n", 1, 3, "? len(\"abc\")\n", 1, 3];
 }
 
 /// The refusals inside a case of the corpus that no case is refused for

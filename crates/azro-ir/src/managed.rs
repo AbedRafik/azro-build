@@ -40,6 +40,8 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
         Op::DynBinop { .. }
             | Op::ErrTake
             | Op::ValueText { .. }
+            | Op::DictKeys { .. }
+            | Op::TypeName { .. }
             | Op::ListNew { .. }
             | Op::TupleNew { .. }
             | Op::ListLen { .. }

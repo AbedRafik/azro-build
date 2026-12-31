@@ -264,24 +264,7 @@ fn two_values_read_from_a_dict_add_through_two_unboxes() {
 #[test]
 fn the_constructs_outside_the_subset_are_refused_by_name() {
     for (source, construct) in [
-        ("d = {\"a\": 1}\nfor k in d:\n    ? k\n", "a `for` loop"),
-        (
-            "for k in {\"a\": 1}:\n    ? k\n",
-            "a `for` loop over a dict",
-        ),
-        ("d = {}\nfor k in d:\n    ? k\n", "a `for` loop"),
-        (
-            "fn f():\n    d = {}\n    for k in d:\n        ? k\n",
-            "a `for` loop over a dict",
-        ),
-        (
-            "fn f(d: dict):\n    for k in d:\n        ? k\n",
-            "a `for` loop over a dict",
-        ),
-        (
-            "fn make() -> dict:\n    return {}\n\nfn f():\n    d = make()\n    for k in d:\n        ? k\n",
-            "a `for` loop over a dict",
-        ),
+        // A `for` over a dict translates since AZ-0165 (the test below).
         ("x = 1\n? x.name\n", "a field access"),
         ("xs = [1]\n? xs.name\n", "a field access"),
         // The equality of two boxes and the membership in a list translate
@@ -361,5 +344,24 @@ fn the_dict_forms_inside_a_mem_explicit_function_are_refused_with_e_mem_managed(
             message.contains(&format!("{form} inside a `mem explicit` function")),
             "{message}"
         );
+    }
+}
+
+/// A `for` over a dict iterates the snapshot of its keys since AZ-0165: a
+/// literal, a name, an empty dict, a dict local to a function, a parameter
+/// annotated `dict` and the result of a callee annotated `-> dict` translate
+/// through `dict.keys` and pass the verifier.
+#[test]
+fn a_loop_over_a_dict_translates_through_its_keys() {
+    for source in [
+        "d = {\"a\": 1}\nfor k in d:\n    ? k\n",
+        "for k in {\"a\": 1}:\n    ? k\n",
+        "d = {}\nfor k in d:\n    ? k\n",
+        "fn f():\n    d = {}\n    for k in d:\n        ? k\n",
+        "fn f(d: dict):\n    for k in d:\n        ? k\n",
+        "fn make() -> dict:\n    return {}\n\nfn f():\n    d = make()\n    for k in d:\n        ? k\n",
+    ] {
+        let text = text(source);
+        assert!(text.contains("dict.keys"), "{source}:\n{text}");
     }
 }

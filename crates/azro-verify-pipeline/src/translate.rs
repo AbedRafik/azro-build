@@ -335,6 +335,7 @@ use azro_ownership::{Argument, Body, BodyBuilder, LocalId, LocalKind, Operand, P
 use crate::Outside;
 use crate::lines::Lines;
 
+mod conversions;
 mod interpolation;
 
 /// Why the translation of a function stops: a construct outside the subset,
@@ -466,6 +467,18 @@ fn raises(op: &Op) -> bool {
 /// The conversion of the interpreter the native entry translates (slice
 /// R1d): `float(x)` of an `int` value or of a string literal.
 const FLOAT_CONVERSION: &str = "float";
+const DICT_BINDING: bool = true;
+
+/// The built-in `int` (AZ-0165): `int(x)` of a number is the conversion of
+/// today; of a string the parse of R58.
+const INT_CONVERSION: &str = "int";
+
+/// The built-in `str` (AZ-0165): `str(x)` is the text of the value (R51).
+const STR_CONVERSION: &str = "str";
+
+/// The built-in `type` (AZ-0165): `type(x)` is the name of the kind of the
+/// value (R57).
+const TYPE_NAME: &str = "type";
 
 /// The built-in `len` (AZ-0099, slice 4b): the length of a list the
 /// translation knows is the service R24; of any other value it stays a call
@@ -487,7 +500,16 @@ const CLASS_IN_A_BLOCK: &str = "a class definition inside a block of the top lev
 /// never binds one of their names (AZ-0121; one name, one binding), since the
 /// statement `print(1)` and the expression `print(1)` would otherwise resolve
 /// two ways, the built-in and the import.
-const BUILTINS: &[&str] = &[PRINT, LEN, FLOAT_CONVERSION, RELEASE, RANGE];
+const BUILTINS: &[&str] = &[
+    PRINT,
+    LEN,
+    FLOAT_CONVERSION,
+    INT_CONVERSION,
+    STR_CONVERSION,
+    TYPE_NAME,
+    RELEASE,
+    RANGE,
+];
 
 /// The modules the native path knows and the names an import of them binds
 /// (AZ-0121): `math` holds `pi` and `sqrt` (slice 1); `list` holds `filter`,
@@ -1808,16 +1830,21 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
             ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Range { .. } => None,
             // A loop over `range(..)` (AZ-0066): the translation of the body
             // decides, as for the literal.
-            ExprKind::Call { callee, args, kwargs } => match &callee.node {
+            ExprKind::Call {
+                callee,
+                args,
+                kwargs,
+            } => match &callee.node {
                 ExprKind::Name(name) if is_range(name, args.len(), kwargs.is_empty()) => None,
                 _ => Some(describe_stmt(stmt)),
             },
-            // The iteration of a dict stays outside the slice (AZ-0099, 4d).
-            ExprKind::Dict(_) => Some(
-                "a `for` loop over a dict: the iteration of a dict is outside the slice, since the \
-                 order of its entries is not stable under an insertion"
-                    .to_owned(),
-            ),
+            // A dict: the loop over the snapshot of its keys, as the body
+            // decides it (AZ-0165).
+            ExprKind::Dict(_) => None,
+            // A name: the translation of the body decides (a list, a tuple
+            // or a dict it knows, AZ-0165 for the dict) and refuses it there
+            // as ``a `for` loop``.
+            ExprKind::Name(_) => None,
             _ => Some(describe_stmt(stmt)),
         },
         // An import of a module the native path knows binds its name for the
@@ -3629,18 +3656,28 @@ impl<'a> Builder<'a> {
         // name, before the loop is taken for one over a list.
         let is_dict = match &iter.node {
             ExprKind::Dict(_) => true,
-            ExprKind::Name(name) => self
-                .env
-                .get(name)
-                .is_some_and(|value| self.dicts.contains(value)),
+            ExprKind::Name(name) => {
+                self.env
+                    .get(name)
+                    .is_some_and(|value| self.dicts.contains(value))
+                    || (DICT_BINDING
+                        && self
+                            .module_binding(name)
+                            .is_some_and(|binding| binding.collection == Some(Collection::Dict)))
+                    // A name read through its slot or load (a module-level
+                    // binding): the value it evaluates to decides, as it does
+                    // for `len`; a name refused below was a pure read.
+                    || self
+                        .expr(iter, script)
+                        .is_ok_and(|value| self.dicts.contains(&value))
+            }
             _ => false,
         };
         if is_dict {
-            return Err(Outside::new(
-                "a `for` loop over a dict: the iteration of a dict is outside the slice, since the \
-                 order of its entries is not stable under an insertion",
-                iter.span,
-            ));
+            // The loop over a dict (AZ-0165): the snapshot of its keys, a new
+            // list R56 builds before the loop reads it; the loop is then the
+            // loop over a list, and the loop variable a key.
+            return self.for_dict(iter, script);
         }
         let known = match &iter.node {
             ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Range { .. } => true,
@@ -5848,6 +5885,15 @@ impl<'a> Builder<'a> {
                 },
                 span,
             )),
+            // A string (AZ-0165): the parse of R59 at run time.
+            Type::Str => {
+                let boxed = self.boxed(&value, span);
+                Ok(self.parse_float(boxed, span))
+            }
+            // A box the translation knows to hold a string: the same parse.
+            Type::Dynamic if self.is_box(&value) && self.is_string(&value) => {
+                Ok(self.parse_float(value, span))
+            }
             ty => Err(Outside::new(
                 &format!(
                     "the conversion by `{FLOAT_CONVERSION}` of {}",
@@ -8110,6 +8156,15 @@ impl<'a> Builder<'a> {
         // the file is named `float` (slice R1d).
         if self.executable() && name == FLOAT_CONVERSION && !self.is_function_of_file(name) {
             return self.float_conversion(args, expr.span, script);
+        }
+        // `int(x)`, `str(x)` and `type(x)` under the same rule (AZ-0165).
+        if self.executable() && !self.is_function_of_file(name) {
+            match name.as_str() {
+                INT_CONVERSION => return self.int_conversion(args, expr.span, script),
+                STR_CONVERSION => return self.str_conversion(args, expr.span, script),
+                TYPE_NAME => return self.type_conversion(args, expr.span, script),
+                _ => {}
+            }
         }
         // A function of another file, or no function at all, stays in the
         // model as a call to an unknown callee: the analysis answers UNKNOWN.

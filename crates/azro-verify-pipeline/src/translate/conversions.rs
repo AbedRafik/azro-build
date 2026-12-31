@@ -1,0 +1,170 @@
+//! The conversions of the built-ins of the translation (AZ-0165): `int(x)`,
+//! `str(x)` and `type(x)`, the string case of `float(x)`, and the loop over a
+//! dict, which iterates the snapshot of the keys of the dict that R56 builds.
+//!
+//! A value the translation knows to be a number converts as it did (`int` of
+//! an `int`, of a `bool`; `float` of a `float`, of an `int`); a string literal
+//! given to `float` keeps its constant, as before. Everything else is a box
+//! handed to a service: `str.parse_int`, `str.parse_float`, `value.text` or
+//! `type.name`. The refusals name the conversion.
+
+use azro_ast::{Expr, ExprKind, Span};
+use azro_ir::{Op, Type, UnaryOp as IrUnaryOp, ValueId};
+
+use super::{
+    Builder, INT_CONVERSION, STR_CONVERSION, Script, TYPE_NAME, describe_type, mem_managed,
+};
+use crate::Outside;
+
+impl<'a> Builder<'a> {
+    /// `for k in d` over a dict (AZ-0165; the decision (496)): the dict is
+    /// evaluated once and its keys snapshotted into a new list through R56,
+    /// before the loop reads anything; the loop is then the loop over a list
+    /// and the loop variable a key, in the order of the dict's entries. A
+    /// dict assigned in the body of its own loop is a recorded limit: the
+    /// snapshot is fixed. Inside a `mem explicit` function the loop is
+    /// refused by name: it creates a managed object.
+    pub(super) fn for_dict(
+        &mut self,
+        iter: &Expr,
+        script: &mut Script,
+    ) -> Result<Option<ValueId>, Outside> {
+        self.list_domain("a `for` loop over a dict", iter.span)?;
+        let dict = self.expr(iter, script)?;
+        let keys = self.compute_typed("t", Op::DictKeys { dict }, Type::Dynamic, iter.span);
+        self.lists.insert(keys.clone());
+        Ok(Some(keys))
+    }
+
+    /// `int(x)` (AZ-0165): of an `int` the value itself, of a `bool` its
+    /// `int`; of a `float` the truncation and of a string the parse of R58 at
+    /// run time; of a box the same service, which refuses a kind it does not
+    /// convert with the text of the retired interpreter. Anything else is
+    /// refused by name.
+    pub(super) fn int_conversion(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let [arg] = args else {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{INT_CONVERSION}` with {} arguments, where the conversion takes one",
+                    args.len()
+                ),
+                span,
+            ));
+        };
+        if let ExprKind::Str(_) = &arg.node {
+            let text = self.element_box(arg, script)?;
+            return Ok(self.parse_int(text, span));
+        }
+        let value = self.expr(arg, script)?;
+        match self.type_of(&value) {
+            Type::Int => Ok(value),
+            Type::Bool => Ok(self.compute(
+                "t",
+                Op::Unary {
+                    op: IrUnaryOp::B2I,
+                    operand: value,
+                },
+                span,
+            )),
+            Type::Float | Type::Str => {
+                let boxed = self.boxed(&value, span);
+                Ok(self.parse_int(boxed, span))
+            }
+            Type::Dynamic if self.is_box(&value) => Ok(self.parse_int(value, span)),
+            ty => Err(Outside::new(
+                &format!(
+                    "the conversion by `{INT_CONVERSION}` of {}",
+                    describe_type(&ty)
+                ),
+                span,
+            )),
+        }
+    }
+
+    /// `str(x)` (AZ-0165): a value the translation knows to be a string is
+    /// itself; anything else is the text of its box, `value.text` (R51).
+    pub(super) fn str_conversion(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let [arg] = args else {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{STR_CONVERSION}` with {} arguments, where the conversion takes one",
+                    args.len()
+                ),
+                span,
+            ));
+        };
+        if self.explicit {
+            return Err(mem_managed("a `str` conversion", span));
+        }
+        let value = self.element_box(arg, script)?;
+        let ty = self.type_of(&value);
+        if ty.is_explicit() {
+            return Err(Outside::new(
+                &format!(
+                    "a `str` conversion of {}: the text service spells a box, and a value of that domain never becomes one",
+                    describe_type(&ty)
+                ),
+                span,
+            ));
+        }
+        if self.is_string(&value) {
+            return Ok(value);
+        }
+        Ok(self.compute_typed("t", Op::ValueText { operand: value }, Type::Dynamic, span))
+    }
+
+    /// `type(x)` (AZ-0165): the name of the kind of the box of `x`, `type.name`
+    /// (R57), as the retired interpreter spelled it.
+    pub(super) fn type_conversion(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let [arg] = args else {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{TYPE_NAME}` with {} arguments, where it takes one",
+                    args.len()
+                ),
+                span,
+            ));
+        };
+        if self.explicit {
+            return Err(mem_managed("a `type` conversion", span));
+        }
+        let value = self.element_box(arg, script)?;
+        let ty = self.type_of(&value);
+        if ty.is_explicit() {
+            return Err(Outside::new(
+                &format!(
+                    "a `type` conversion of {}: the name service spells a box, and a value of that domain never becomes one",
+                    describe_type(&ty)
+                ),
+                span,
+            ));
+        }
+        Ok(self.compute_typed("t", Op::TypeName { operand: value }, Type::Dynamic, span))
+    }
+
+    /// The `str.parse_float` of the box `operand` (R59): the string case of
+    /// `float(x)` ([`super::Builder::float_conversion`]).
+    pub(super) fn parse_float(&mut self, operand: ValueId, span: Span) -> ValueId {
+        self.compute_typed("t", Op::StrParseFloat { operand }, Type::Dynamic, span)
+    }
+
+    /// The `str.parse_int` of the box `operand` (R58).
+    fn parse_int(&mut self, operand: ValueId, span: Span) -> ValueId {
+        self.compute_typed("t", Op::StrParseInt { operand }, Type::Dynamic, span)
+    }
+}
