@@ -3527,7 +3527,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let releases = self
             .store_releases
             .get_or_insert_with(|| crate::release_plan::store_releases(ir));
-        if releases.contains(defined.as_str()) {
+        let release = releases.contains(defined.as_str());
+        if release {
             self.release_handle(slot, position)?;
         }
         Ok(())
