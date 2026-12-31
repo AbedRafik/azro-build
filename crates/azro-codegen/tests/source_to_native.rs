@@ -2333,3 +2333,19 @@ fn a_nested_function_calls_its_sibling_and_a_lambda_calls_what_it_captures_nativ
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
+
+/// AZ-0191: a function annotated `-> str` translates, verifies and runs, and
+/// its callers read its result as a `str`: the interpolation it returns
+/// prints, and the length of its result is read in Unicode scalar values
+/// (R54).
+#[test]
+fn a_function_annotated_str_returns_a_string_and_its_callers_read_a_str_natively() {
+    let output = native_source(
+        "fn greet(name: str) -> str\n    return $\"Hello, {name}\"\n? greet(\"Ann\")\nlet g = \
+         greet(\"Ann\")\n? g.len()\n",
+        "return_type_str",
+    );
+    assert_eq!(stdout_of(&output), "Hello, Ann\n11\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}

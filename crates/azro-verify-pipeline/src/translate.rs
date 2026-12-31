@@ -846,7 +846,11 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
     };
     let returns = match &def.return_ty {
         None => true,
-        Some(TypeExpr::Name(name)) => name == "int" || name == "list" || name == "dict",
+        // `-> str` returns a string box the caller owns (AZ-0191, the
+        // decision (544)); `float`, `bool` and every other stay outside.
+        Some(TypeExpr::Name(name)) => {
+            matches!(name.as_str(), "int" | "list" | "dict" | "str")
+        }
         Some(_) => false,
     };
     if !returns {
@@ -854,9 +858,9 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
         return Err(Outside::new(
             &match explicit {
                 Some(what) => format!(
-                    "a return type other than `int`, `list` and `dict`: {what} of the explicit memory domain, which does not cross a function boundary"
+                    "a return type other than `int`, `list`, `dict` and `str`: {what} of the explicit memory domain, which does not cross a function boundary"
                 ),
-                None => "a return type other than `int`, `list` and `dict`".to_owned(),
+                None => "a return type other than `int`, `list`, `dict` and `str`".to_owned(),
             },
             span,
         ));
@@ -979,6 +983,9 @@ pub struct Classes {
     /// by, the keyword arguments by name and a missing argument to its
     /// default.
     signatures: BTreeMap<String, defaults::Signature>,
+    /// The functions of the file annotated `-> str`: their call is typed `str`
+    /// where the result of the callee is not known (AZ-0191).
+    string_results: BTreeSet<String>,
     /// The signature of each lambda of the file, by the name of its lifted
     /// function, which the translation that creates the lambda registers
     /// when it translates: the module body translates before the functions in
@@ -1016,6 +1023,9 @@ impl Classes {
                                 Vec::new(),
                             ),
                         );
+                        if matches!(&def.return_ty, Some(TypeExpr::Name(kind)) if kind == "str") {
+                            classes.string_results.insert(def.name.clone());
+                        }
                     }
                 }
                 _ => {}
@@ -1658,6 +1668,16 @@ fn translate_in(
     let falls_off = !builder.dead;
     let end = builder.point();
     if falls_off {
+        if builder.str_result {
+            return Err(Refusal::Outside(Outside::new(
+                &format!(
+                    "a path that reaches the end of `{}` without a `return`, in a function annotated \
+                     `-> str`: every `return` of the function gives a `str`",
+                    builder.function
+                ),
+                span,
+            )));
+        }
         if builder.result_required {
             return Err(Refusal::Outside(Outside::new(
                 "a path that reaches the end of the function without returning a value, in a function that has an `ensures` clause",
@@ -3023,6 +3043,11 @@ struct Builder<'a> {
     /// scalar returned where no path returns a list is then a type error by
     /// name. A scalar returned beside a list keeps the boxing of RTMEM-29.
     list_result: bool,
+    /// The function is annotated `-> str`: every `return` gives a `str`, a
+    /// string box the caller owns (AZ-0191; the decision (544)).
+    str_result: bool,
+    /// The name of the function, for a refusal that names it.
+    function: String,
     /// The annotation of that result, `list` or `dict`: the kind the
     /// function must return on some path, named by the refusal.
     result_kind: &'static str,
@@ -3172,6 +3197,8 @@ impl<'a> Builder<'a> {
             headers: Vec::new(),
             last_exit: None,
             list_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "list" || name == "dict"),
+            str_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "str"),
+            function: def.name.clone(),
             result_kind: if matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "dict") {
                 "dict"
             } else {
@@ -5530,7 +5557,7 @@ impl<'a> Builder<'a> {
             }
             _ => false,
         };
-        let value = match expr {
+        let mut value = match expr {
             Some(expr) if !printed => {
                 let value = self.expr(expr, script)?;
                 // A value of the explicit domain does not leave its function
@@ -5587,6 +5614,11 @@ impl<'a> Builder<'a> {
             }
             None => script.return_(None, at),
         }
+        // Every `return` of a function annotated `-> str` gives a `str` (AZ-0191,
+        // the decision (544)).
+        if self.str_result {
+            value = self.string_returned(value, span)?;
+        }
         match &value {
             Some(value) if self.unknown.contains(value) => self.returned_unknown = true,
             Some(value) => self.returned.push(self.type_of(value)),
@@ -5599,6 +5631,62 @@ impl<'a> Builder<'a> {
         });
         self.dead = true;
         Ok(())
+    }
+
+    /// Every `return` of a function annotated `-> str` gives a `str` (AZ-0191,
+    /// the decision (544)): a literal, a parameter or local typed `str`, a
+    /// call of a `-> str` function; a value whose type is open is read as a
+    /// `str`. A computed string (a concatenation, an interpolation, a slice
+    /// or a repeat) is a string box the Typed IR types `dynamic`, and the
+    /// verifier admits no `dynamic` on a `ret` of a function whose result is
+    /// `str`: refused by name until the verifier proves the box on a `ret`
+    /// as it proves an argument of a `str` parameter (AZ-0140). A value of
+    /// another type, and a `return` without a value, are refused by name at
+    /// their position.
+    fn string_returned(
+        &mut self,
+        value: Option<ValueId>,
+        span: Span,
+    ) -> Result<Option<ValueId>, Outside> {
+        let Some(value) = value else {
+            return Err(Outside::new(
+                &format!(
+                    "a `return` without a value in `{}`, a function annotated `-> str`: every \
+                     `return` of the function gives a `str`",
+                    self.function
+                ),
+                span,
+            ));
+        };
+        if self.type_of(&value) == Type::Str {
+            return Ok(Some(value));
+        }
+        if self.unknown.contains(&value) {
+            self.types.insert(value.clone(), Type::Str);
+            return Ok(Some(value));
+        }
+        if self.is_string(&value) {
+            return Err(Outside::new(
+                &format!(
+                    "`return` of a computed string in `{}`, a function annotated `-> str`: every \
+                     `return` of the function gives a `str`, and a concatenation, an \
+                     interpolation, a slice or a repeat is a string box the Typed IR types \
+                     `dynamic`, which no `ret` of a result `str` admits; a literal, a `str` \
+                     parameter or local, or the result of a `-> str` function do",
+                    self.function
+                ),
+                span,
+            ));
+        }
+        Err(Outside::new(
+            &format!(
+                "`return` of {} in `{}`, a function annotated `-> str`: every `return` of the \
+                 function gives a `str`",
+                describe_type(&self.type_of(&value)),
+                self.function
+            ),
+            span,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8559,6 +8647,15 @@ impl<'a> Builder<'a> {
                     ));
                 }
             },
+            // The verification knows no result of a callee: a function
+            // annotated `-> str` is read as `str` from its signature, as its
+            // keyword arguments are (AZ-0191).
+            None if self
+                .classes
+                .is_some_and(|classes| classes.string_results.contains(name.as_str())) =>
+            {
+                self.compute_typed("t", call, Type::Str, expr.span)
+            }
             None => self.compute("t", call, expr.span),
         };
         // A callee annotated `-> dict` gives a dict the translation knows
