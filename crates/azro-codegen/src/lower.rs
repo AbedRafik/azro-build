@@ -5757,8 +5757,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                         Type::Dynamic
                         | Type::Union(_)
                         | Type::Function
-                        | Type::Str
-                        | Type::Function,
+                        | Type::Str,
                         ValueKind::Basic(BasicValueEnum::StructValue(struct_)),
                     ) => Some(Val::Box(struct_)),
                     _ => unreachable!("a call returns the type of its declaration"),
