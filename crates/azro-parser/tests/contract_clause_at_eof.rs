@@ -61,12 +61,17 @@ fn a_clause_on_the_last_line_of_a_file_without_its_final_newline_parses_as_with_
         // The clause after a statement of the body.
         "fn f(a)\n    ? a\n    requires a > 0",
         "fn f(a)\n    ? a\n    ensures a > 0",
+        // A comment ends the last line.
+        "fn f(a)\n    ? a\n    requires a > 0 # the value is positive",
         // The third kind of clause.
         "fn f()\n    pass\n    unsafe contract(\"text\")",
         // Two clauses: the second one ends the file.
         "fn f(a)\n    requires a > 0\n    ? a\n    ensures a > 0",
         // After a block of the body.
         "fn f(a)\n    if a\n        ? a\n    requires a > 0",
+        // The expression of the clause continues on a line of its own, in its
+        // parentheses.
+        "fn f(a, b, c)\n    pass\n    requires between(\n        a, b, c)",
         // In a method: two blocks end with the file.
         "class Counter:\n    fn bump(self, by: int) -> int\n        self.count + by\n        ensures result >= by",
         // In a function nested in another.
@@ -110,9 +115,17 @@ fn the_clause_at_the_end_of_the_file_is_carried_with_its_kind_and_its_spans() {
                 if left.node == ExprKind::Name("a".to_owned())
                     && right.node == ExprKind::Int(0)
         ));
-        // The clauses are not statements of the body: the body holds the print.
+        // The clauses are not statements of the body: the body holds the
+        // print alone, which is the value of its last line.
         assert_eq!(function.body.len(), 1);
-        assert!(matches!(function.body[0].node, StmtKind::Expr(_)));
+        let StmtKind::Return(Some(value)) = &function.body[0].node else {
+            panic!("the statement of the body is the value of its last line");
+        };
+        assert!(matches!(
+            &value.node,
+            ExprKind::Call { callee, args, .. }
+                if callee.node == ExprKind::Name("print".to_owned()) && args.len() == 1
+        ));
     }
 }
 
