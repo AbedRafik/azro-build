@@ -5378,6 +5378,27 @@ mod scenarios {
         super::raised_values::closure_scenario();
     }
 
+    /// R56: a dict answers a new list of its keys, fixed at the call (AZ-0165).
+    fn dict_keys_snapshot() {
+        super::dict_keys::snapshot_scenario();
+    }
+
+    /// R56 refuses a box of another kind (AZ-0165).
+    fn dict_keys_refusal() {
+        super::dict_keys::refusal_scenario();
+    }
+
+    /// R57 names every kind as the retired interpreter did (AZ-0165).
+    fn conversion_names() {
+        super::conversions::names_scenario();
+    }
+
+    /// R58 and R59 parse a string and refuse a text or a box they cannot
+    /// convert (AZ-0165).
+    fn conversion_parse() {
+        super::conversions::parse_scenario();
+    }
+
     without_the_hook! {
         class_services => the_class_services_build_read_write_and_call,
         class_refusals => the_class_services_refuse_with_their_codes_and_texts,
@@ -5386,6 +5407,10 @@ mod scenarios {
         class_inheritance => a_class_with_a_base_names_it_and_inherits_its_shape,
         class_survival => an_instance_a_field_and_its_class_survive_a_collection,
         class_map => a_map_whose_callback_answers_instances_releases_each_handle,
+        dict_keys_snapshot => a_dict_answers_a_new_list_of_its_keys_fixed_at_the_call,
+        dict_keys_refusal => the_keys_service_refuses_a_box_of_another_kind,
+        conversion_names => the_type_service_names_every_kind_as_the_retired_interpreter_did,
+        conversion_parse => the_parse_services_convert_and_refuse_with_their_texts,
         closure_references => the_references_of_a_closure_survive_a_collection,
         closure_stale_probe => probe_the_environment_names_the_live_capture_without_the_hook,
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_without_the_hook,
@@ -5402,6 +5427,10 @@ mod scenarios {
         class_inheritance => a_class_with_a_base_names_it_and_inherits_its_shape_under_the_hook,
         class_survival => an_instance_a_field_and_its_class_survive_a_collection_under_the_hook,
         class_map => a_map_whose_callback_answers_instances_releases_each_handle_under_the_hook,
+        dict_keys_snapshot => a_dict_answers_a_new_list_of_its_keys_under_the_hook,
+        dict_keys_refusal => the_keys_service_refuses_a_box_of_another_kind_under_the_hook,
+        conversion_names => the_type_service_names_every_kind_under_the_hook,
+        conversion_parse => the_parse_services_convert_and_refuse_under_the_hook,
         closure_stale_probe => probe_the_environment_names_the_live_capture_under_the_hook,
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_under_the_hook,
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_under_the_hook,
@@ -8208,3 +8237,10 @@ mod value_text {
         heap::global_release(&mut ctx, handle).expect("the release");
     }
 }
+
+/// The conversions of the built-ins (R57 to R59, AZ-0165).
+#[cfg(all(unix, feature = "managed-heap"))]
+mod conversions;
+/// The snapshot of the keys of a dict (R56, AZ-0165).
+#[cfg(all(unix, feature = "managed-heap"))]
+mod dict_keys;
