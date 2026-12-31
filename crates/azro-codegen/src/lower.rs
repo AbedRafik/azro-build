@@ -1191,7 +1191,10 @@ pub fn lower_module_with_releases<'ctx>(
         ERR_TAKE,
         Abi::fn_type(
             &abi.void,
-            &[ptr, ptr],
+            &[
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+            ],
             Some(BasicTypeEnum::IntType(abi.i32)),
         ),
         None,
@@ -1209,7 +1212,10 @@ pub fn lower_module_with_releases<'ctx>(
         ERR_RAISE_VALUE,
         Abi::fn_type(
             &abi.void,
-            &[ptr, ptr],
+            &[
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+            ],
             Some(BasicTypeEnum::IntType(abi.i32)),
         ),
         None,
