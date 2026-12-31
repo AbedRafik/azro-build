@@ -134,7 +134,7 @@ mod outside_the_subset {
             let result = 5 |> double |> add_one
             ? result
         "#,
-            "the top level of the file",
+            "a pipeline whose right side is not a call",
             "a pipeline",
             5,
             14,
