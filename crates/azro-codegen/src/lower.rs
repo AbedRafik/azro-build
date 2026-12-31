@@ -4121,7 +4121,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         // released before the store when nothing still holds it (AZ-0154):
         // after the comparisons above, which read the other slots.
         self.release_before_store(defined, own, position)?;
-        self.builder.build_store(own, handle).map_err(build)?;
+        self.builder
+            .build_store(own, handle)
+            .map_err(|error| self.llvm(position, error))?;
         Ok(())
     }
 
