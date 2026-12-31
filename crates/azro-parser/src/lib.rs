@@ -674,6 +674,8 @@ impl Parser {
         let _ = self.eat(&TokenKind::Colon);
     }
 
+    /// `return`, bare or with its values: `return a, b` is `return (a, b)`
+    /// (the decision (519)); the value is read by [`Parser::returned_value`].
     fn parse_return(&mut self) -> Result<Stmt, ParseError> {
         if self.fn_depth == 0 {
             return Err(ParseError::ReturnOutsideFunction { loc: self.loc() });
@@ -683,11 +685,56 @@ impl Parser {
         let val = if matches!(self.peek(), TokenKind::Newline | TokenKind::Eof) {
             None
         } else {
-            Some(self.parse_expr()?)
+            Some(self.returned_value()?)
         };
         let end = val.as_ref().map(|e| e.span).unwrap_or(start);
         self.eat_nl();
         Ok(Spanned::new(StmtKind::Return(val), start.merge(end)))
+    }
+
+    /// The value of a `return` that carries one. A comma after a value starts
+    /// the list of a tuple, built as the parentheses build it (the decision
+    /// (519)): a trailing comma makes a tuple of one value (`return a,` is
+    /// `return (a,)`), a tuple between the commas stays nested, and the list
+    /// ends the line. Without a comma the value is the expression it is. A
+    /// comma with no value before it, or written right after another comma,
+    /// is refused by name at the comma.
+    fn returned_value(&mut self) -> Result<Expr, ParseError> {
+        const NO_VALUE_BEFORE: &str =
+            "a value before the comma after `return` (`return a, b` returns `(a, b)`)";
+        const NO_VALUE_BETWEEN: &str =
+            "a value between two commas after `return` (`return a, b` returns `(a, b)`)";
+        // The refusal at the comma under the cursor.
+        let comma_without_value = |parser: &Self, expected: &str| ParseError::Expected {
+            loc: parser.loc(),
+            expected: expected.to_owned(),
+            got: format!("{:?}", parser.peek()),
+        };
+        if matches!(self.peek(), TokenKind::Comma) {
+            return Err(comma_without_value(self, NO_VALUE_BEFORE));
+        }
+        let first = self.parse_expr()?;
+        if !self.eat(&TokenKind::Comma) {
+            return Ok(first);
+        }
+        let start = first.span;
+        let mut items = vec![first];
+        // The end of the line, of the file or of the block ends the list: the
+        // last comma eaten is then a trailing one.
+        while !matches!(
+            self.peek(),
+            TokenKind::Newline | TokenKind::Eof | TokenKind::Dedent
+        ) {
+            if matches!(self.peek(), TokenKind::Comma) {
+                return Err(comma_without_value(self, NO_VALUE_BETWEEN));
+            }
+            items.push(self.parse_expr()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self.last_span();
+        Ok(Spanned::new(ExprKind::Tuple(items), start.merge(end)))
     }
 
     fn parse_if(&mut self) -> Result<Stmt, ParseError> {
