@@ -1821,6 +1821,7 @@ pub fn lower_module_with_releases<'ctx>(
             handle_of: HashMap::new(),
             store_releases: None,
             binding_releases: None,
+            temporary_releases: None,
             release_plan: plans.remove(function.name.as_str()),
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
@@ -1866,6 +1867,7 @@ pub fn lower_module_with_releases<'ctx>(
             handle_of: HashMap::new(),
             store_releases: None,
             binding_releases: None,
+            temporary_releases: None,
             release_plan: None,
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
@@ -2207,6 +2209,10 @@ struct FunctionLowerer<'f, 'ctx> {
     /// ([`crate::release_plan::binding_releases`]; AZ-0177), by the position
     /// of the store, built on the first of them.
     binding_releases: Option<BTreeMap<String, Vec<&'f str>>>,
+    /// The temporaries of the module body released at the end of their
+    /// statement ([`crate::release_plan::temporary_releases`]; AZ-0184),
+    /// built on the first release that asks.
+    temporary_releases: Option<crate::release_plan::TemporaryReleases<'f>>,
     /// The plan of the releases of a `mem explicit` function (AZ-0145);
     /// `None` for every other function.
     release_plan: Option<ReleasePlan>,
@@ -2398,11 +2404,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// handle of one of several slots the other handles are released here
     /// (AZ-0140; C1 of the review VERIFY-64). Without it, every kept slot
     /// stays in place: a box whose slot holds its handle by construction, or
-    /// no box at all.
+    /// no box at all. The slots in `emptied` hold no handle at the exit, a
+    /// temporary of the module body released at the end of its statement
+    /// (AZ-0184): the exit releases the handles still live and none of them.
     fn release_handles_except(
         &mut self,
         kept: &BTreeSet<&str>,
         carried: Option<IntValue<'ctx>>,
+        emptied: &[PointerValue<'ctx>],
         position: &str,
     ) -> Result<(), LoweringError> {
         let transferred: Vec<PointerValue<'ctx>> = self
@@ -2413,6 +2422,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .collect();
         let slots: Vec<PointerValue<'ctx>> = self.handle_slots.clone();
         for slot in &slots {
+            if emptied.contains(slot) {
+                continue;
+            }
             if transferred.contains(slot) {
                 if let Some(carried) = carried {
                     self.release_unless_carried(*slot, carried, position)?;
@@ -2651,13 +2663,17 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// in `kept`, which leave with the returned box (D-C10). A kept slot is
     /// released when it does not hold the handle the box carries, unless
     /// `certain` says the box carries the handle of its own slot by
-    /// construction ([`Self::carries_own_handle`]).
+    /// construction ([`Self::carries_own_handle`]). The slots in `emptied`
+    /// are left alone: those of the temporaries of the module body released
+    /// at the end of their statement, at a return alone
+    /// ([`Self::emptied_slots`]; AZ-0184).
     fn return_value(
         &mut self,
         value: Option<BasicValueEnum<'ctx>>,
         position: &str,
         kept: &BTreeSet<&'f str>,
         certain: bool,
+        emptied: &[PointerValue<'ctx>],
     ) -> Result<(), LoweringError> {
         let carried = match value.as_ref() {
             Some(BasicValueEnum::StructValue(boxed)) if !kept.is_empty() && !certain => {
@@ -2665,7 +2681,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             _ => None,
         };
-        self.release_handles_except(kept, carried, position)?;
+        self.release_handles_except(kept, carried, emptied, position)?;
         if let Some(old_depth) = self.old_depth {
             let depth = self.thread_field(abi::THREAD_CALL_DEPTH, position)?;
             self.builder
@@ -2683,7 +2699,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// The error return: the exit half of the bracket, then `ret` of the zero
     /// value of the result type.
     fn return_error(&mut self, position: &str) -> Result<(), LoweringError> {
-        self.return_value(self.zero_result(), position, &BTreeSet::new(), true)
+        self.return_value(self.zero_result(), position, &BTreeSet::new(), true, &[])
     }
 
     /// The error return of a terminator that raises (`ret_err`, `raise`) in
@@ -3866,6 +3882,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 false,
             )?;
             self.lower_instruction(instruction, &self.position(label, index))?;
+            // The temporaries whose statement ends with this instruction are
+            // released right after it (AZ-0184).
+            let position = self.position(label, index);
+            let released = self.released_temporaries(&position)?;
+            self.release_makers(&released, &position)?;
         }
         // The sites, the flag stores and the cleanup of the exit that lie at
         // the entry of the terminator.
@@ -4345,12 +4366,64 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         if let Some(named) = releases.get(position) {
             makers.extend(named.iter().copied());
         }
+        self.slots_of(
+            &makers,
+            position,
+            "a maker the plan releases after its store has no handle slot",
+        )
+    }
+
+    /// The slots of the temporaries of the module body whose statement ends
+    /// with the instruction at `position` (AZ-0184): the plan names the makers
+    /// their statement reads no more; they are released right after the
+    /// instruction, and a name without a slot is a fault of the lowering.
+    fn released_temporaries(
+        &mut self,
+        position: &str,
+    ) -> Result<Vec<PointerValue<'ctx>>, LoweringError> {
+        let ir = self.ir;
+        let temporaries = self
+            .temporary_releases
+            .get_or_insert_with(|| crate::release_plan::temporary_releases(ir));
+        let makers: Vec<&'f str> = temporaries.at(position).to_vec();
+        self.slots_of(
+            &makers,
+            position,
+            "a temporary the plan releases at the end of its statement has no handle slot",
+        )
+    }
+
+    /// The slots of the temporaries of the module body released at the end of
+    /// their statement (AZ-0184): a return leaves them alone, since their
+    /// slot holds no handle there. The error return releases every slot.
+    fn emptied_slots(&mut self) -> Result<Vec<PointerValue<'ctx>>, LoweringError> {
+        let ir = self.ir;
+        let temporaries = self
+            .temporary_releases
+            .get_or_insert_with(|| crate::release_plan::temporary_releases(ir));
+        let makers: Vec<&'f str> = temporaries.makers().to_vec();
+        let position = format!("@{}", ir.name.as_str());
+        self.slots_of(
+            &makers,
+            &position,
+            "a temporary the plan names has no handle slot",
+        )
+    }
+
+    /// The slots of `makers`; a name without a slot is a fault of the
+    /// lowering, `fault` saying which: the plan and the lowering differ.
+    fn slots_of(
+        &self,
+        makers: &[&'f str],
+        position: &str,
+        fault: &str,
+    ) -> Result<Vec<PointerValue<'ctx>>, LoweringError> {
         let mut slots = Vec::new();
-        for maker in &makers {
+        for maker in makers {
             slots.push(self.handle_of.get(*maker).copied().ok_or_else(|| {
                 self.internal(
                     position,
-                    "a maker the plan releases after its store has no handle slot: the plan and the lowering differ",
+                    format!("{fault}: the plan and the lowering differ"),
                 )
             })?);
         }
@@ -4362,6 +4435,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// no exit releases the same handle again. The binding roots the value
     /// from the service on; the slot is released once, where the store runs
     /// once, and the path of a box that carries no handle never reaches it.
+    /// A temporary of the module body ([`Self::released_temporaries`]) is
+    /// released the same way at the end of its statement, which nothing of
+    /// it reads again (AZ-0184).
     fn release_makers(
         &mut self,
         makers: &[PointerValue<'ctx>],
@@ -8163,15 +8239,17 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 // releases everything (A10).
                 let transferred = self.sources(value);
                 let certain = transferred.len() == 1 && self.carries_own_handle(value);
-                self.return_value(Some(returned), position, &transferred, certain)?;
+                let emptied = self.emptied_slots()?;
+                self.return_value(Some(returned), position, &transferred, certain, &emptied)?;
             }
             Terminator::Ret { value: None, .. } => {
+                let emptied = self.emptied_slots()?;
                 if self.shape == Shape::Dynamic {
                     // RET-2: the end of a body without a value gives `null`.
                     let null = BasicValueEnum::StructValue(self.none_box());
-                    self.return_value(Some(null), position, &BTreeSet::new(), true)?
+                    self.return_value(Some(null), position, &BTreeSet::new(), true, &emptied)?
                 } else {
-                    self.return_value(None, position, &BTreeSet::new(), true)?
+                    self.return_value(None, position, &BTreeSet::new(), true, &emptied)?
                 }
             }
             Terminator::RetErr => self.raising_terminator_return(position, "ret_err", label)?,
@@ -8370,6 +8448,7 @@ mod owner_parameter_tests {
             handle_of: HashMap::new(),
             store_releases: None,
             binding_releases: None,
+            temporary_releases: None,
             release_plan: Some(plan),
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
