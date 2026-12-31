@@ -1,0 +1,14 @@
+# Freezes the counter of the language reference (AZ-0186): the state shared
+# with a nested function lives in a list that the nested function mutates; the
+# three calls print the next integer.
+fn make_counter():
+    let count = [0]
+    fn increment():
+        count[0] = count[0] + 1
+        count[0]
+    increment
+
+counter = make_counter()
+? counter()
+? counter()
+? counter()
