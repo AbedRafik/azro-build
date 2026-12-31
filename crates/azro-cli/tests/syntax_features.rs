@@ -144,7 +144,7 @@ mod outside_the_subset {
                 "{src}\n{err}"
             );
         } else {
-            assert!(err.starts_with(common::llvm()), "{src}\n{err}");
+            assert!(err.starts_with(&common::llvm()), "{src}\n{err}");
         }
         assert!(err.ends_with(NEXT_STEP), "{src}\n{err}");
         assert_eq!(err.matches('→').count(), 1, "{src}\n{err}");
