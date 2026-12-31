@@ -1041,6 +1041,10 @@ fn raises(op: &azro_ir::Op) -> bool {
             | Op::ListNew { .. }
             | Op::TupleNew { .. }
             | Op::ListLen { .. }
+            | Op::StrGet { .. }
+            | Op::StrSlice { .. }
+            | Op::StrLen { .. }
+            | Op::StrRepeat { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
@@ -1288,6 +1292,20 @@ fn reads(op: &Op) -> Vec<&ValueId> {
         | Op::ListLen { list: operand }
         | Op::DictLen { dict: operand }
         | Op::ClosureGet { env: operand, .. } => vec![operand],
+        Op::StrGet { string, index }
+        | Op::StrRepeat {
+            string,
+            count: index,
+        } => {
+            vec![string, index]
+        }
+        Op::StrSlice {
+            string,
+            start,
+            stop,
+            step,
+        } => vec![string, start, stop, step],
+        Op::StrLen { string } => vec![string],
         Op::StoreBox { operand, .. } => vec![operand],
         Op::Binary { lhs, rhs, .. }
         | Op::DynBinop { lhs, rhs, .. }
@@ -1554,6 +1572,9 @@ fn handle_store(
         (Op::ErrTake, _) => Some(true),
         // The text of a value registers a new handle at each of its executions (AZ-0161).
         (Op::ValueText { .. }, _) => Some(false),
+        // A scalar value, a slice and a repetition of a string register a new
+        // handle at each of their executions (AZ-0164).
+        (Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. }, _) => Some(false),
         (Op::DynCall { .. }, _) => Some(true),
         (
             Op::ListNew { .. }

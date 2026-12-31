@@ -618,6 +618,38 @@ pub enum Op {
     /// the error edge of a box the runtime cannot spell, of a text over the
     /// limit of a string, of an exhausted heap or of a target without a heap.
     ValueText { operand: ValueId },
+    /// `str.get %s, %i -> dynamic` (AZ-0164): the one scalar value of the
+    /// string box `%s` at the index `%i`, a negative one counting from the
+    /// end, as a new managed string box `AZVK_STR` built through R52 as R18
+    /// builds its result; the handle is released on every exit of the
+    /// function, as a concatenation result is. Raises: the error edge of the
+    /// error 17 for an index out of range, of a box of another kind and of
+    /// the errors of R18.
+    StrGet { string: ValueId, index: ValueId },
+    /// `str.slice %s, %a, %b, %c -> dynamic` (AZ-0164): the scalar values of
+    /// the string box `%s` from the index `%a` included to `%b`, excluded for
+    /// a positive step `%c` and included for a negative one, as the
+    /// translation settles them for a list (`slice_bounds`), as a new managed
+    /// string box `AZVK_STR` built through R53. A slice never raises the error
+    /// 17. Raises: the error edge of a box of another kind and of the errors
+    /// of R18.
+    StrSlice {
+        string: ValueId,
+        start: ValueId,
+        stop: ValueId,
+        step: ValueId,
+    },
+    /// `str.len %s -> int` (AZ-0164): the count of scalar values of the
+    /// string box `%s` through R54, a read that allocates nothing and never
+    /// collects; `len("héllo")` is 5. Raises: the error edge of the refusal
+    /// of a box of another kind, as `len` of the retired interpreter.
+    StrLen { string: ValueId },
+    /// `str.repeat %s, %n -> dynamic` (AZ-0164): the string box `%s`
+    /// repeated `%n` times, an `int` below 0 giving the empty string, as a
+    /// new managed string box `AZVK_STR` built through R55; the limit of a
+    /// string is tested before any allocation (the error 13). Raises: the
+    /// error edge of the errors of R18.
+    StrRepeat { string: ValueId, count: ValueId },
 }
 
 impl Op {

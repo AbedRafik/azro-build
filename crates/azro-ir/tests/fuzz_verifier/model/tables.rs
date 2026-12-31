@@ -165,10 +165,15 @@ pub fn row_result(op: &Op) -> Option<Type> {
         Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. } => None,
         Op::ListNew { .. } | Op::TupleNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
         Op::FnRef { .. } | Op::FnClosure { .. } => Some(Type::Function),
-        Op::ClosureGet { .. } | Op::ErrTake | Op::ValueText { .. } => Some(Type::Dynamic),
+        Op::ClosureGet { .. }
+        | Op::ErrTake
+        | Op::ValueText { .. }
+        | Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrRepeat { .. } => Some(Type::Dynamic),
         Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
-        Op::ListLen { .. } => Some(Type::Int),
+        Op::ListLen { .. } | Op::StrLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
         Op::DictNew { .. } | Op::DictGet { .. } => Some(Type::Dynamic),
         Op::DictLen { .. } => Some(Type::Int),
@@ -208,6 +213,10 @@ pub fn raises(op: &Op) -> bool {
         | Op::DynTruthy { .. }
         | Op::ErrTake
         | Op::ValueText { .. }
+        | Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrLen { .. }
+        | Op::StrRepeat { .. }
         | Op::Call { catch: None, .. }
         | Op::DynCall { .. }
         | Op::Print { .. }
@@ -271,6 +280,9 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
         Op::DictNew { .. } => Some(Kind::Dict),
         Op::ClassNew { .. } => Some(Kind::Class),
         Op::InstanceNew { .. } => Some(Kind::Instance),
+        Op::ValueText { .. } | Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. } => {
+            Some(Kind::Str)
+        }
         _ => None,
     }
 }
@@ -332,6 +344,20 @@ pub fn operands(op: &Op) -> Vec<&ValueId> {
         Op::DictNew { keys, values } => keys.iter().chain(values.iter()).collect(),
         Op::DictLen { dict } => vec![dict],
         Op::ValueText { operand } => vec![operand],
+        Op::StrGet { string, index }
+        | Op::StrRepeat {
+            string,
+            count: index,
+        } => {
+            vec![string, index]
+        }
+        Op::StrSlice {
+            string,
+            start,
+            stop,
+            step,
+        } => vec![string, start, stop, step],
+        Op::StrLen { string } => vec![string],
         Op::DictGet { dict, key } | Op::DictHas { dict, key } => vec![dict, key],
         Op::ClassNew { base, .. } => base.iter().collect(),
         Op::InstanceNew { class, args } => std::iter::once(class).chain(args.iter()).collect(),

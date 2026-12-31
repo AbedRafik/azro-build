@@ -318,7 +318,10 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                         }
                         // Rule 8: the text of a value (AZ-0161) is a string
                         // box that carries a handle.
-                        Op::ValueText { .. } => {
+                        Op::ValueText { .. }
+                        | Op::StrGet { .. }
+                        | Op::StrSlice { .. }
+                        | Op::StrRepeat { .. } => {
                             changed |= plan.strings.insert(id);
                             changed |= plan.managed.insert(id);
                         }

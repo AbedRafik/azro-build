@@ -34,7 +34,9 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
         Op::ClassNew { .. } => Some(Kind::Class),
         Op::InstanceNew { .. } => Some(Kind::Instance),
         // The text of a value is a managed string box (AZ-0161).
-        Op::ValueText { .. } => Some(Kind::Str),
+        Op::ValueText { .. } | Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. } => {
+            Some(Kind::Str)
+        }
         _ => None,
     }
 }
@@ -51,6 +53,7 @@ pub fn is_managed(kind: Kind) -> bool {
 pub fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::List => "list",
+        Kind::Str => "str",
         Kind::Dict => "dict",
         Kind::Class => "class",
         Kind::Instance => "instance",

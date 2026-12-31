@@ -553,6 +553,9 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         | MemBlockBorrow { owner: operand }
         | MemBlockRead { pointer: operand }
         | MemBlockRelease { owner: operand } => vec![operand],
+        StrGet { string, index } | StrRepeat { string, count: index } => vec![string, index],
+        StrSlice { string, start, stop, step } => vec![string, start, stop, step],
+        StrLen { string } => vec![string],
         StoreBox { operand, .. } => vec![operand],
         LoadLocal { .. } => Vec::new(),
         Binary { lhs, rhs, .. } | DynBinop { lhs, rhs, .. } => vec![lhs, rhs],

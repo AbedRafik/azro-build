@@ -806,6 +806,26 @@ impl<'m> FunctionModel<'m> {
                         takes_box(list, &position)?;
                         takes_box(value, &position)?;
                     }
+                    Op::StrGet { string, index } => {
+                        takes_box(string, &position)?;
+                        takes_index(index, &position)?;
+                    }
+                    Op::StrLen { string } => takes_box(string, &position)?,
+                    Op::StrRepeat { string, count } => {
+                        takes_box(string, &position)?;
+                        takes_index(count, &position)?;
+                    }
+                    Op::StrSlice {
+                        string,
+                        start,
+                        stop,
+                        step,
+                    } => {
+                        takes_box(string, &position)?;
+                        for bound in [start, stop, step] {
+                            takes_index(bound, &position)?;
+                        }
+                    }
                     Op::ListMap { list, callback } | Op::ListFilter { list, callback } => {
                         takes_box(list, &position)?;
                         takes_box(callback, &position)?;
