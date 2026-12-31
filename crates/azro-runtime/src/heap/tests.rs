@@ -137,7 +137,7 @@ fn a_heap_size_beyond_the_address_space_ends_the_start() {
 #[cfg(all(unix, feature = "managed-heap"))]
 mod scenarios {
 
-    /// AZ-0173 (an experiment of the Director; ignored by default: run one
+    /// AZ-0173 (an experiment; ignored by default: run one
     /// test at a time with `--ignored` under a timeout): a request the
     /// smallest heap cannot serve after a collection must be refused with the
     /// error 15 at once, under the hook `AZRO_HEAP_COLLECT_BEFORE_ALLOC=1`
