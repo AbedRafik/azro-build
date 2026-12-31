@@ -2155,3 +2155,28 @@ fn a_nested_function_in_a_loop_and_in_the_two_arms_of_an_if_run_natively() {
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
+
+/// AZ-0185: a function value captured in an environment is read back as
+/// `function`, so a nested function calls a sibling nested function and a
+/// lambda calls the function value it captures. `outer(2)` binds `b`, whose
+/// sibling `a` adds `n`: `b(3)` is `(3 + 2) * 2`. `twice` calls the `add` it
+/// captures twice on `1`.
+#[test]
+fn a_nested_function_calls_its_sibling_and_a_lambda_calls_what_it_captures_natively() {
+    let output = native_source(
+        "fn outer(n)\n    fn a(x)\n        return x + n\n    fn b(x)\n        return a(x) * 2\n    \
+         return b\nlet b = outer(2)\n? b(3)\n",
+        "captured_function_nested",
+    );
+    assert_eq!(stdout_of(&output), "10\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let output = native_source(
+        "fn f()\n    let add = x => x + 1\n    let twice = y => add(y) + add(y)\n    return \
+         twice(1)\n? f()\n",
+        "captured_function_lambda",
+    );
+    assert_eq!(stdout_of(&output), "4\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}

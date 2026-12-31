@@ -3124,8 +3124,12 @@ impl<'a> Builder<'a> {
     /// the order the `fn.closure` lists them. The environment holds boxes; a
     /// name the enclosing function typed as a scalar is read back as that
     /// scalar through an `unbox`, whose check the box of the arrow always
-    /// passes (the verifier ties no type to the read yet); a box (a
-    /// `function` value, a list, a built string) is bound as the box read.
+    /// passes; a box (a list, a built string) is bound as the box read; a
+    /// captured value whose type at its capture is `function` is read back
+    /// as `function` (AZ-0185, the decision (540)): the box is a function
+    /// box, so a call of the name is a `dyn.call` of it, as the call of a
+    /// function value held by a local is. The verifier ties `dynamic` and
+    /// `function` to the read and no other type (R1).
     fn bind_captures(&mut self, env: &Param, captures: &[(String, Type)], span: Span) {
         self.types.insert(env.name.clone(), Type::Function);
         for (index, (name, ty)) in captures.iter().enumerate() {
@@ -3135,7 +3139,11 @@ impl<'a> Builder<'a> {
                     env: env.name.clone(),
                     index: index as u32,
                 },
-                Type::Dynamic,
+                if *ty == Type::Function {
+                    Type::Function
+                } else {
+                    Type::Dynamic
+                },
                 span,
             );
             let value = match ty {
