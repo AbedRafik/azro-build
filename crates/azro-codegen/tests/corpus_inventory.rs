@@ -248,6 +248,30 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0099, slice 4d): a dict the caller owns and gets back keeps the release of the caller; the driver waits for a hand-built fixture",
     ),
     (
+        "list_map",
+        "accepted from source by the native entry (AZ-0121, slice 2): `import list` binds `map`, `filter` and `sum`; `list.map(xs, f)` is the form `list.map` of `xs.map(f)` through R38, and `[1, 2, 3] |> list.map(f)` is `list.map(xs, f)`; the driver waits for its hand-built fixture",
+    ),
+    (
+        "list_filter",
+        "accepted from source by the native entry (AZ-0121, slice 2): `list.filter(xs, f)` is the form `list.filter` of `xs.filter(f)` through R38; its first and third lines reproduce their recording; its second line (`[0, \"\", \"a\", null, 7] |> list.filter(x => x)`) stops with `error: type error: expected int, got str`, because the parameter of a lambda without annotation is typed `int` (D0025) where the recording answers `['a', 7]`: a recorded divergence, to be lifted by the typing of the parameter of a callback (AZ-0099); the driver waits for its hand-built fixture",
+    ),
+    (
+        "list_map_not_callable",
+        "accepted from source by the native entry (AZ-0121, slice 2): `list.map([1], 5)` boxes the callback and R38 refuses it before any element is read with the error 11; the driver waits for its hand-built fixture",
+    ),
+    (
+        "list_map_callee_error",
+        "accepted from source by the native entry (AZ-0121, slice 2): an error of the function of `list.map` ends the call and keeps the output of the calls that ran; the driver waits for its hand-built fixture",
+    ),
+    (
+        "list_filter_predicate_error",
+        "accepted from source by the native entry (AZ-0121, slice 2): an error of the predicate of `list.filter` ends the call and keeps the output of the calls that ran; the driver waits for its hand-built fixture",
+    ),
+    (
+        "syntax_list_append",
+        "accepted from source by the native entry (AZ-0121, slice 2): `list.sum(xs)` is a loop over the list through R24 and R25 on a list of numbers; the driver waits for its hand-built fixture",
+    ),
+    (
         "list_method_map",
         "accepted from source by the native entry (AZ-0066, slice 1): `xs.map(f)` calls the callback once per element through R38, with a named function or a lambda; the driver waits for a hand-built fixture",
     ),
@@ -428,8 +452,12 @@ pub const DEFAULT_ARGUMENT: Reason = Reason::translated(
     "has a default value",
 );
 pub const IMPORT: Reason = Reason::translated(
-    "an import of a module the native path does not know (`list`, in the five cases of L1 and the pipeline): the import of `math` is admitted since AZ-0121, slice 1; `list` waits for the services of its module in the runtime (AZ-0066, TYPES-21)",
+    "an import of a module the native path does not know (`json`, `string`, `dict`): the imports of `math` (AZ-0121, slice 1) and of `list` (slice 2) are admitted; the other modules of the retired library wait for their services in the runtime (AZ-0066)",
     "is not known to the native path",
+);
+pub const PIPELINE: Reason = Reason::translated(
+    "a pipeline whose right side is not a call (`x |> f`, `xs |> list.sum`): the native path translates `x |> f(args)` alone (AZ-0121, slice 2); a bare callee waits for the call of a function value of a module or of the file (AZ-0066)",
+    "whose right side is not a call",
 );
 pub const NONE_VALUE: Reason = Reason::translated(
     "the value `none`, written `null`: it waits for `const.none` and the nullable types; no slice lifts it",
@@ -538,7 +566,7 @@ const REFUSED_L0: &[Refused] = &[
     refused("syntax_match_literal", &MATCH, 3, 5),
     refused("syntax_nested_functions", &NESTED_FUNCTION, 4, 5),
     refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
-    refused("syntax_pipeline", &IMPORT, 2, 1),
+    refused("syntax_pipeline", &PIPELINE, 4, 3),
     refused("syntax_type_annotations", &ANNOTATION, 3, 1),
 ];
 
@@ -550,11 +578,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
     refused("for_string", &FOR_COLLECTION, 2, 1),
     refused("for_tuple", &FOR_COLLECTION, 2, 1),
-    refused("list_filter", &IMPORT, 4, 1),
-    refused("list_filter_predicate_error", &IMPORT, 3, 1),
-    refused("list_map", &IMPORT, 4, 1),
-    refused("list_map_callee_error", &IMPORT, 3, 1),
-    refused("list_map_not_callable", &IMPORT, 3, 1),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
     refused("null_value", &NONE_VALUE, 3, 3),
     refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
@@ -584,7 +607,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("string_interpolation", &STRING_INTERPOLATION, 5, 3),
     refused("syntax_destructure_dict", &DESTRUCTURING, 2, 1),
     refused("syntax_destructure_list", &DESTRUCTURING, 2, 1),
-    refused("syntax_list_append", &IMPORT, 2, 1),
     refused("syntax_multiline_string", &BUILT_IN, 6, 3),
     refused("syntax_raise_try_finally", &TRY, 6, 1),
     refused("syntax_rest_destructure", &DESTRUCTURING, 2, 1),
@@ -778,11 +800,15 @@ fn every_reason_names_what_lifts_it() {
 /// reason.
 #[test]
 fn every_reason_of_the_inventory_is_bound_by_a_test() {
-    let used: BTreeSet<&str> = REFUSED_L0
+    let mut used: BTreeSet<&str> = REFUSED_L0
         .iter()
         .chain(REFUSED_L1)
         .map(|case| case.reason.text)
         .collect();
+    // Bound by its written programs alone: no case of the corpus imports a
+    // module the native path does not know since `list` joined `math`
+    // (AZ-0121, slice 2).
+    used.insert(IMPORT.text);
     let bound: BTreeSet<&str> = BOUND.iter().map(|reason| reason.text).collect();
     assert_eq!(
         used, bound,
@@ -835,8 +861,11 @@ fn every_case_of_the_class_is_refused_as_recorded(reason: &Reason) {
             }
         }
     }
+    // The import of a module the native path does not know is refused by its
+    // written programs alone: since `list` joined `math` (AZ-0121, slice 2),
+    // no case of the corpus imports such a module.
     assert!(
-        count > 0,
+        count > 0 || *reason == IMPORT,
         "no case of the inventory carries this reason: {}",
         reason.text
     );
@@ -901,6 +930,7 @@ reason! {
     a_class_definition_is_refused => CLASS, "class", ["class Point\n    fn sum(self)\n        return 1\n", 1, 1];
     a_parameter_with_a_default_value_is_refused => DEFAULT_ARGUMENT, "default_argument", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n", 1, 1];
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
+    a_pipeline_whose_right_side_is_not_a_call_is_refused => PIPELINE, "pipeline_not_called", ["? 5 |> double\n", 1, 3];
     the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];
     a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
     a_nested_function_definition_is_refused => NESTED_FUNCTION, "nested_function", ["fn outer()\n    base = 10\n    fn inner()\n        return base\n    return inner()\n", 3, 5];

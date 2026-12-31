@@ -7,9 +7,9 @@
 //! type `function`; `xs.map(f)` and `xs.filter(f)` are `list.map` and
 //! `list.filter` on the list with the callback. A lambda that captures a
 //! parameter or a local of its enclosing function, a lambda with a default
-//! value or an annotation other than `int`, `map` with a callback that is not
-//! a function, `map` on a value that is not a known list, and every form
-//! inside a `mem explicit` function stay refused by name.
+//! value or an annotation other than `int`, `map` on a value that is not a known list, and every form
+//! inside a `mem explicit` function stay refused by name; a callback that is not a function value is boxed for R38,
+//! which refuses it at run time with the error 11 (AZ-0121, slice 2).
 
 use azro_ir::Type;
 use azro_ir::printer::{print_function, print_module};
@@ -280,14 +280,13 @@ fn a_lambda_with_a_default_value_or_an_annotation_is_refused_by_name() {
 }
 
 #[test]
-fn a_callback_that_is_not_a_function_is_refused_by_name() {
-    let diagnostic = refused("nums = [1]\n? nums.map(5)\n");
-    assert!(
-        diagnostic.message.contains(
-            "a call of `map` with a callback that is not a function: a value of type an `int`"
-        ),
-        "{diagnostic:?}"
-    );
+fn a_callback_that_is_not_a_function_is_boxed_and_a_value_that_is_no_list_is_refused_by_name() {
+    // A callback that is not a function value is boxed for R38, which
+    // refuses it before any element is read with the error 11: the rule of
+    // the decision on F1, the same for `nums.map(5)` and `list.map(xs, 5)`,
+    // as the recordings show (AZ-0121, slice 2).
+    let module = translated("nums = [1]\n? nums.map(5)\n");
+    assert!(print_module(&module).contains("list.map"), "{module:?}");
     let diagnostic = refused("n = 1\n? n.map(x => x)\n");
     assert!(
         diagnostic
