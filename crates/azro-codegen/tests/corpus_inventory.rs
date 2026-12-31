@@ -271,6 +271,34 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "function_value_print",
         "accepted from source by the native entry (AZ-0066, slice 1): an error of the callback of `xs.map(f)` ends the call and keeps the output of the calls that ran; the driver waits for a hand-built fixture",
     ),
+    (
+        "for_range",
+        "accepted from source by the native entry (AZ-0066): a range is a list of integers built at run time by `list.new` and a walk of `list.append`, and the loop over it reads that list; the driver waits for its hand-built fixture",
+    ),
+    (
+        "range_literal",
+        "accepted from source by the native entry (AZ-0066): a range is a list of integers built at run time by `list.new` and a walk of `list.append`, and the loop over it reads that list; the driver waits for its hand-built fixture",
+    ),
+    (
+        "range_literal_empty",
+        "accepted from source by the native entry (AZ-0066): a range is a list of integers built at run time by `list.new` and a walk of `list.append`, and the loop over it reads that list; the driver waits for its hand-built fixture",
+    ),
+    (
+        "range_literal_max_int",
+        "accepted from source by the native entry (AZ-0066): a range is a list of integers built at run time by `list.new` and a walk of `list.append`, and the loop over it reads that list; the driver waits for its hand-built fixture",
+    ),
+    (
+        "range_literal_size_limit",
+        "accepted from source by the native entry (AZ-0066): a range is a list of integers built at run time by `list.new` and a walk of `list.append`, and the loop over it reads that list; the driver waits for its hand-built fixture",
+    ),
+    (
+        "range_literal_type_error",
+        "accepted from source by the native entry (AZ-0066): a range is a list of integers built at run time by `list.new` and a walk of `list.append`, and the loop over it reads that list; the driver waits for its hand-built fixture",
+    ),
+    (
+        "syntax_range_step",
+        "accepted from source by the native entry (AZ-0066): a range is a list of integers built at run time by `list.new` and a walk of `list.append`, and the loop over it reads that list; the driver waits for its hand-built fixture",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -431,17 +459,9 @@ pub const DESTRUCTURING: Reason = Reason::translated(
     "a destructuring `let` of a list, a tuple or a dict: the translation has no rule for it; it waits for the managed heap (AZ-0099) and for the rule; no slice lifts it",
     "a destructuring `let`",
 );
-pub const FOR_RANGE: Reason = Reason::translated(
-    "a `for` loop over `range(..)`: refused today for the loop; it waits for the lowering of the range literal (AZ-0066, ABI v2) and for the loop over it",
-    "a `for` loop",
-);
 pub const FOR_COLLECTION: Reason = Reason::translated(
     "a `for` loop over a list, a dict, a string or a tuple: refused today for the loop; it waits for the managed heap (AZ-0099) and for the loop over a collection",
     "a `for` loop",
-);
-pub const RANGE: Reason = Reason::translated(
-    "the range literal `a..b`: no Typed IR instruction and no lowering rule at this commit; the lowering belongs to ABI v2 (AZ-0066)",
-    "a range",
 );
 pub const STRING_INDEX: Reason = Reason::translated(
     "an index of a `str` value: it reads a character at run time and builds a string; it waits for the managed heap (AZ-0099)",
@@ -528,7 +548,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("booleans", &EQ_ON_BOOL, 10, 3),
     refused("for_dict", &FOR_COLLECTION, 5, 1),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
-    refused("for_range", &FOR_RANGE, 2, 1),
     refused("for_string", &FOR_COLLECTION, 2, 1),
     refused("for_tuple", &FOR_COLLECTION, 2, 1),
     refused("list_filter", &IMPORT, 4, 1),
@@ -541,11 +560,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
     refused("parse_chained_comparison", &PARSE_CHAINED_COMPARISON, 1, 9),
     refused("parse_type_before_name", &PARSE_TYPE_DECLARATION, 1, 6),
-    refused("range_literal", &RANGE, 5, 3),
-    refused("range_literal_empty", &RANGE, 4, 3),
-    refused("range_literal_max_int", &RANGE, 3, 3),
-    refused("range_literal_size_limit", &RANGE, 3, 3),
-    refused("range_literal_type_error", &RANGE, 4, 3),
     refused("removed_def", &REMOVED_KEYWORD, 1, 1),
     refused("removed_false", &REMOVED_KEYWORD, 1, 7),
     refused("removed_fn_without_parens", &REMOVED_PARAMETERS, 1, 8),
@@ -573,7 +587,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("syntax_list_append", &IMPORT, 2, 1),
     refused("syntax_multiline_string", &BUILT_IN, 6, 3),
     refused("syntax_raise_try_finally", &TRY, 6, 1),
-    refused("syntax_range_step", &FOR_RANGE, 2, 1),
     refused("syntax_rest_destructure", &DESTRUCTURING, 2, 1),
     refused("syntax_string_methods", &METHOD_CALL, 2, 3),
     refused("syntax_type_and_conversion", &BUILT_IN, 2, 3),
@@ -745,30 +758,6 @@ fn the_refused_cases_group_by_their_cause() {
         assert!(!cases.is_empty());
         println!("{} case(s): {reason} ({})", cases.len(), cases.join(", "));
     }
-    // The range literal and its loops: seven cases, each refused for a
-    // construct that waits for the lowering of the range literal.
-    let range_and_loops = [
-        "for_range",
-        "range_literal",
-        "range_literal_empty",
-        "range_literal_max_int",
-        "range_literal_size_limit",
-        "range_literal_type_error",
-        "syntax_range_step",
-    ];
-    let mut found = 0;
-    for case in REFUSED_L0.iter().chain(REFUSED_L1) {
-        if range_and_loops.contains(&case.name) {
-            found += 1;
-            assert!(
-                case.reason.text.contains("range literal") && case.reason.text.contains("AZ-0066"),
-                "{}: {}",
-                case.name,
-                case.reason.text
-            );
-        }
-    }
-    assert_eq!(found, 7, "the range literal and its loops");
 }
 
 /// Every reason names what lifts it: a card, or that no slice does.
@@ -919,9 +908,7 @@ reason! {
     a_slice_of_a_list_is_refused_with_its_construct_and_its_position => LIST, "list_slice", ["? [1, 2][0:1]\n", 1, 3];
     a_tuple_is_refused => TUPLE, "tuple", ["? (1, 2)\n", 1, 3];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [a, b] = [10, 20]\n", 1, 1, "let {name} = {\"name\": \"Ada\"}\n", 1, 1];
-    a_for_loop_over_a_range_is_refused => FOR_RANGE, "for_over_range", ["for i in range(3)\n    ? i\n", 1, 1];
     a_for_loop_over_a_collection_is_refused => FOR_COLLECTION, "for_over_collection", ["for c in \"abc\"\n    ? c\n", 1, 1, "for v in (10, 20)\n    ? v\n", 1, 1];
-    a_range_literal_is_refused => RANGE, "range", ["? 1..5\n", 1, 3];
     an_index_of_a_str_is_refused => STRING_INDEX, "string_index", ["s = \"abc\"\n? s[0]\n", 2, 3];
     a_slice_of_a_str_is_refused => STRING_SLICE, "string_slice", ["s = \"abc\"\n? s[1:3]\n", 2, 3];
     an_interpolated_string_is_refused => STRING_INTERPOLATION, "interpolation", ["name = \"x\"\n? $\"a $name\"\n", 2, 3];

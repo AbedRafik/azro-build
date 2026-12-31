@@ -22,7 +22,7 @@ use common::{PROGRAM_LIMIT_SECONDS, run_program, run_program_with_env};
 fn native(case: &str) -> std::process::Output {
     let options = source::options(case);
     let program = options.out_dir.join("program");
-    let compiled = compile_source(&source::source_of(case), case, &options)
+    let compiled = compile_source(&source_of(case), case, &options)
         .unwrap_or_else(|error| panic!("{case}: the source does not compile: {error}"));
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
     link_executable(&compiled.object_path, &runtime, &program)
@@ -365,7 +365,7 @@ fn an_import_inside_a_function_is_still_refused_by_name() {
 /// interpreter (the decision (266) of the Director), so nothing is compared
 /// by inclusion.
 fn check(case: &str) {
-    let dir = source::dir_of(case);
+    let dir = dir_of(case);
     let expected = std::fs::read_to_string(dir.join(format!("{case}.out")))
         .unwrap_or_else(|error| panic!("{case}: {error}"))
         .replace('\r', "");
@@ -416,6 +416,32 @@ fn check(case: &str) {
             panic!("{case}: the golden status is one line, `ok` or `error <text>`, got {status:?}")
         }
     }
+}
+
+/// The cases of the range (AZ-0066), held by L1.
+const RANGE_CASES: &[&str] = &[
+    "range_literal",
+    "range_literal_empty",
+    "range_literal_max_int",
+    "range_literal_size_limit",
+    "range_literal_type_error",
+    "for_range",
+    "syntax_range_step",
+];
+
+/// The directory of the corpus holding `case`: L1 when L0 does not hold it.
+fn dir_of(case: &str) -> std::path::PathBuf {
+    let l0 = source::dir_of(case);
+    if l0.join(format!("{case}.az")).exists() {
+        return l0;
+    }
+    l0.with_file_name("L1")
+}
+
+/// The source of `case`.
+fn source_of(case: &str) -> String {
+    std::fs::read_to_string(dir_of(case).join(format!("{case}.az")))
+        .unwrap_or_else(|error| panic!("{case}: {error}"))
 }
 
 macro_rules! case {
@@ -588,6 +614,25 @@ case!(
     "syntax_first_class_functions"
 );
 case!(list_method_map_compiles_from_source, "list_method_map");
+case!(range_literal_compiles_from_source, "range_literal");
+case!(
+    range_literal_empty_compiles_from_source,
+    "range_literal_empty"
+);
+case!(
+    range_literal_max_int_compiles_from_source,
+    "range_literal_max_int"
+);
+case!(
+    range_literal_size_limit_compiles_from_source,
+    "range_literal_size_limit"
+);
+case!(
+    range_literal_type_error_compiles_from_source,
+    "range_literal_type_error"
+);
+case!(for_range_compiles_from_source, "for_range");
+case!(syntax_range_step_compiles_from_source, "syntax_range_step");
 case!(syntax_closure_compiles_from_source, "syntax_closure");
 
 /// The closure tests of AZ-0066, slice 2: a program run natively, whose
@@ -705,7 +750,7 @@ case!(
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 41);
-    assert_eq!(source::ACCEPTED_L1.len(), 41);
+    assert_eq!(source::ACCEPTED_L1.len() + RANGE_CASES.len(), 48);
 }
 
 macro_rules! refused {
@@ -742,7 +787,13 @@ refused!(
 
 #[test]
 fn a_for_loop_outside_the_file_fragment_is_refused() {
-    source::for_loop_is_refused();
+    source::refused_by_the_translation(
+        "for x in \"ab\"\n    ? x\n",
+        "for_loop",
+        "`for` loop",
+        1,
+        1,
+    );
 }
 
 #[test]
