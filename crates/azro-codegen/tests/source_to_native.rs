@@ -1340,3 +1340,75 @@ fn the_sum_follows_a_store_by_index_and_a_conditional_append() {
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }
 }
+
+/// A file that imports a module has a function that reads one of its
+/// module-level bindings: the module body gives its bindings to the
+/// functions as the native entry translates it, with the imports of the
+/// file. Before, the top-level `math.sqrt(16)` refused that translation of
+/// the body, every function of the file that read a binding was refused, and
+/// no such file compiled.
+#[test]
+fn a_function_of_a_file_that_imports_a_module_reads_a_module_level_binding_natively() {
+    let output = native_source(
+        "import math\nx = 1\nfn f()\n    return x\n? math.sqrt(16)\n? f()\n",
+        "module_binding_import",
+    );
+    assert_eq!(stdout_of(&output), "4.0\n1\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// A function calls a lambda held by a module-level binding: the call is a
+/// `dyn.call` on the box of the binding and the built-in `range` does not
+/// answer. Before, the function printed `[0, 1, 2]` where the top level
+/// printed `6`.
+#[test]
+fn a_function_calls_a_lambda_held_by_a_module_level_binding_natively() {
+    let output = native_source(
+        "range = x => x * 2\nfn f()\n    return range(3)\n? f()\n",
+        "module_binding_function_value",
+    );
+    assert_eq!(stdout_of(&output), "6\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// A module-level binding named `print` wins over the print service inside a
+/// function (BIND-7: `print` is lowered to the print service only when no
+/// statement binds the name): a binding that holds no function is refused by
+/// name, as a call of a non-function value. Before, the statement lowered to
+/// the print service and printed `3`.
+#[test]
+fn a_module_level_binding_named_print_wins_over_the_print_service_inside_a_function() {
+    source::refused_by_the_translation(
+        "print = 5\nfn f()\n    print(3)\nf()\n",
+        "module_binding_print",
+        "a call of `print`, which is a module-level binding holding an `int`",
+        3,
+        5,
+    );
+}
+
+/// A closure held by a module-level binding keeps its environment through a
+/// collection: a function calls it after allocations that force the collector
+/// to run, under the hook (a pause precedes every allocation of the run: the
+/// environment moves between its creation and the calls) and without it. The
+/// top level calls the closure through its local and the function through
+/// the binding.
+#[test]
+fn a_closure_held_by_a_module_level_binding_keeps_its_environment_under_the_hook() {
+    let source = "fn make(n)\n    return x => x + n\ng = make(2)\nfn churn()\n    s = \"a\" + \"b\"\n    \
+                  xs = [1, 2]\n    return s\nfn f()\n    return g(1)\nchurn()\nchurn()\n? g(1)\n? \
+                  f()\n";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let tag = if env.is_empty() {
+            "module_binding_closure"
+        } else {
+            "module_binding_closure_hook"
+        };
+        let output = native_source_with_env(source, tag, &env);
+        assert_eq!(stdout_of(&output), "3\n3\n", "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
