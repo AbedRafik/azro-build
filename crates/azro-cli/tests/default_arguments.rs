@@ -5,6 +5,10 @@
 //! translation, names the construct and its position, with nothing on the
 //! output stream. Without the feature nothing runs: `LLVM_NOT_COMPILED_IN`.
 
+// With the feature `llvm23-1` this binary never reads the refusal of the
+// build (`common::llvm`), which the clippy of the native commands would
+// refuse as dead code; without the feature the attribute is inert.
+#[cfg_attr(feature = "llvm23-1", allow(dead_code))]
 mod common;
 
 use std::path::PathBuf;
@@ -103,7 +107,11 @@ mod with_llvm {
             err.contains(&format!("{}:{line}:{column}", file.display())),
             "{source}\n{err}"
         );
-        assert!(err.ends_with(NEXT_STEP), "{source}\n{err}");
+        let next_step = format!(
+            "  → correct the file under the caret, then rerun `azroc run {}`\n",
+            file.display()
+        );
+        assert!(err.ends_with(&next_step), "{source}\n{err}");
     }
 
     /// `f(1)` gives `b` its default, `f(b = 3, a = 1)` binds each parameter
@@ -140,14 +148,14 @@ mod with_llvm {
         );
     }
 
-    /// A default of an earlier parameter, a lambda with a default reached
-    /// from a function through a module-level binding, and a function of the
-    /// file through a value.
+    /// A default of an earlier parameter, a lambda with a default held by a
+    /// module-level binding and called from a function (the names of the
+    /// binding and of the function are distinct).
     #[test]
     fn test_a_default_reads_the_parameter_before_it_and_a_binding_holds_a_lambda() {
         runs(
             "fn f(a, b = a + 1, c = b * 2)\n    return c\n? f(1)\n? f(1, 5)\n\
-             f = (a, b = 10) => a + b\nfn g()\n    return f(1)\n? g()\n",
+             add = (a, b = 10) => a + b\nfn g()\n    return add(1)\n? g()\n",
             "4\n10\n11\n",
         );
     }
@@ -201,7 +209,7 @@ mod with_llvm {
             "fn f(a, b, c)\n    return a\nfn g()\n    return f(1, c = 3)\n? g()\n",
             "the function `g`",
             "a call of `f` with 2 arguments, which takes 3",
-            3,
+            4,
             12,
         );
     }

@@ -418,15 +418,18 @@ fn a_default_reads_the_parameters_before_it_and_a_list_default_is_new_at_each_ca
 }
 
 /// AZ-0167: a lambda with a default value, called where the value is a
-/// local, a module-level binding read from a function, or a parameter the
-/// closure captures; a function of the file through a value.
+/// local or a module-level binding read from a function; a function of the
+/// file through a module-level binding, at the top level. The names are
+/// distinct: a name that a top-level `let` binds and that a later function
+/// of the file defines again is the clash of the module-level bindings, not
+/// a call of this feature.
 #[test]
 fn a_lambda_with_a_default_and_a_function_through_a_value_run_natively() {
     let output = native_source(
         "let f = (a, b = 10) => a + b\n? f(1)\n? f(1, 2)\n? f(b = 5, a = 1)\n\
          fn h()\n    let g = (a, n = 10) => a + n\n    return g(1)\n? h()\n\
          double = (x, y = 3) => x * y\nfn k()\n    return double(2)\n? k()\n\
-         fn f(a, b = 2)\n    return a * b\nlet v = f\n? v(5)\n",
+         fn scale(a, b = 2)\n    return a * b\nlet v = scale\n? v(5)\n",
         "lambda_default",
     );
     assert_eq!(
@@ -1153,7 +1156,11 @@ refused!(
     "which is neither a parameter nor a local"
 );
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
-refused!(a_lambda_is_refused, "syntax_lambda", "");
+refused!(
+    a_str_for_a_parameter_without_annotation_is_refused,
+    "syntax_fn_default_and_named_arguments",
+    "a str for a parameter of type int"
+);
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 refused!(
     a_nested_function_is_refused,
