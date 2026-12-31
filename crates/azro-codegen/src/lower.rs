@@ -2852,7 +2852,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     ) -> Result<Val<'ctx>, LoweringError> {
         let boxed = self.boxed_operand(operand, position)?;
         let source = self.box_slot(boxed, &format!("{prefix}.in."), position)?;
-        let out = self.entry_alloca(self.abi.value, format!("{prefix}.out."))?;
+        let out = self.entry_alloca(self.abi.value, &format!("{prefix}.out."))?;
         let service =
             service.ok_or_else(|| self.internal(position, "the service is not declared"))?;
         let call = self
@@ -6531,7 +6531,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Op::DictKeys { dict } => {
                 let value = self.boxed_service(
                     result,
-                    &dict,
+                    dict,
                     &name,
                     "dict.keys",
                     self.abi.dict_keys,
@@ -6542,7 +6542,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             Op::TypeName { operand } => {
                 let value = self.boxed_service(
                     result,
-                    &operand,
+                    operand,
                     &name,
                     "type.name",
                     self.abi.type_name,
@@ -6550,13 +6550,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 )?;
                 define(self, value);
             }
-            Op::StrParseInt { operand } | Op::StrParseFloat { operand } => {
-                let service = if matches!(instruction.op, Op::StrParseInt { .. }) {
-                    self.abi.str_parse_int
-                } else {
-                    self.abi.str_parse_float
-                };
-                let value = self.parsed_box(result, &operand, &name, service, position)?;
+            Op::StrParseInt { operand } => {
+                let value =
+                    self.parsed_box(result, operand, &name, self.abi.str_parse_int, position)?;
+                define(self, value);
+            }
+            Op::StrParseFloat { operand } => {
+                let value =
+                    self.parsed_box(result, operand, &name, self.abi.str_parse_float, position)?;
                 define(self, value);
             }
             // The list forms (AZ-0099, slice 4b): the calls of R23 to R27.
