@@ -559,3 +559,104 @@ fn a_box_argument_of_a_call_for_a_scalar_parameter_is_admitted() {
         "{error}"
     );
 }
+
+/// A second lifted function `@<try 5:1>`: the environment, its parameter,
+/// a read of the first captured value and the two blocks.
+fn other_lifted() -> Function {
+    let mut function = lifted(true);
+    function.name = FnName::from("<try 5:1>");
+    function
+}
+
+/// AZ-0157: a call of a lifted function takes the closure that names it
+/// alone. The closure of another lifted function, capturing the same number
+/// of values or more, is refused by V15 with the callee and the foreign
+/// environment; so is a first argument no `fn.closure` builds.
+#[test]
+fn a_lifted_call_given_the_closure_of_another_function_is_refused_by_v15() {
+    for captured in [vec![v("kb")], vec![v("kb"), v("qb")]] {
+        let mut instrs = int_box("k");
+        instrs.push(creation(vec![v("kb")]));
+        instrs.extend(int_box("q"));
+        instrs.push(ins(
+            Some("c2"),
+            Some(Type::Function),
+            Op::FnClosure {
+                callee: FnName::from("<try 5:1>"),
+                captured,
+            },
+        ));
+        instrs.push(ins(
+            Some("t"),
+            Some(Type::Dynamic),
+            Op::Call {
+                callee: FnName::from("<lambda L:C>"),
+                args: vec![v("c2"), v("q")],
+                catch: None,
+            },
+        ));
+        let error = error_of(&module_of(vec![
+            lifted(true),
+            other_lifted(),
+            body(instrs, true),
+        ]));
+        assert_eq!(error.id, "V15");
+        let text = format!("{error:?}");
+        assert!(
+            text.contains(
+                "call of @<lambda L:C> takes %c2, the closure of @<try 5:1>: a function a \
+                 fn.closure names is called with the closure that names it alone"
+            ),
+            "{text}"
+        );
+    }
+
+    // A function of the module in the place of the environment.
+    let mut plain = body(Vec::new(), false);
+    plain.name = FnName::from("other");
+    let mut instrs = int_box("k");
+    instrs.push(creation(vec![v("kb")]));
+    instrs.extend(int_box("q"));
+    instrs.push(ins(
+        Some("f"),
+        Some(Type::Function),
+        Op::FnRef {
+            callee: FnName::from("other"),
+        },
+    ));
+    instrs.push(ins(
+        Some("t"),
+        Some(Type::Dynamic),
+        Op::Call {
+            callee: FnName::from("<lambda L:C>"),
+            args: vec![v("f"), v("q")],
+            catch: None,
+        },
+    ));
+    let error = error_of(&module_of(vec![lifted(true), plain, body(instrs, true)]));
+    assert_eq!(error.id, "V15");
+    let text = format!("{error:?}");
+    assert!(
+        text.contains("call of @<lambda L:C> takes %f, which no fn.closure of the module builds"),
+        "{text}"
+    );
+}
+
+/// AZ-0157: the call of a lifted function whose first argument is the
+/// `fn.closure` that names it verifies.
+#[test]
+fn a_lifted_call_given_the_closure_of_its_callee_verifies() {
+    let mut instrs = int_box("k");
+    instrs.push(creation(vec![v("kb")]));
+    instrs.extend(int_box("q"));
+    instrs.push(ins(
+        Some("t"),
+        Some(Type::Dynamic),
+        Op::Call {
+            callee: FnName::from("<lambda L:C>"),
+            args: vec![v("c"), v("q")],
+            catch: None,
+        },
+    ));
+    assert!(verify_module(&module_of(vec![lifted(true), body(instrs, true)])).is_ok());
+}
