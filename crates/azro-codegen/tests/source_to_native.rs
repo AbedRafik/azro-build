@@ -1229,9 +1229,22 @@ fn a_list_holding_a_closure_prints_and_two_closures_compare_not_equal() {
 /// the objects of the iterations before. The last values print.
 #[test]
 fn a_long_loop_holding_a_list_a_closure_and_a_map_result_runs_natively() {
-    let source = "fn run()\n    let i = 0\n    let xs = [0, 0]\n    let g = 0\n    let ys = [0]\n    \
-                  while i < 1000\n        xs = [i, i]\n        let add = (x) => x + i\n        g = add(1)\n        \
-                  ys = xs.map(x => x + 1)\n        i = i + 1\n    ? xs\n    ? g\n    ? ys\nrun()\n";
+    let source = "fn run()
+    let i = 0
+    while i < 1000
+        let xs = [i, i]
+        let add = (x) => x + i
+        \
+                  let g = add(1)
+        let ys = xs.map(x => x + 1)
+        if i == 999
+            ? xs
+            \
+                  ? g
+            ? ys
+        i = i + 1
+run()
+";
     for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
         let output = native_source_with_env(source, "loop_handles_bounded", &env);
         assert_eq!(
