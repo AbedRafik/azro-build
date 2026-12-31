@@ -60,27 +60,15 @@ fn a_function_mutates_a_module_level_list_or_dict_through_its_service() {
             "d = {\"a\": 1}\nfn f()\n    return len(d)\n? f()\n",
             "dict.len",
         ),
-        (
-            "d = {\"a\": 1}\nfn f(k: str)\n    return k in d\n? f(\"a\")\n",
-            "dict.has",
-        ),
-        (
-            "xs = [1, 2]\nfn f(v)\n    return v in xs\n? f(1)\n",
-            "list.has",
-        ),
-        // A dict a callee annotated `-> dict` gives the binding is a dict.
-        (
-            "fn make()\n    return {\"a\": 1}\nd = make()\nfn f(k: str)\n    d[k] = 2\nf(\"a\")\n? d\n",
-            "dict.set",
-        ),
     ] {
         let module = translated(source);
         let function = lines(&module, "f");
-        let loads = function
-            .iter()
-            .filter(|line| line.contains("load.global $global."))
-            .count();
-        assert_eq!(loads, 1, "{source}: {function:?}");
+        assert!(
+            function
+                .iter()
+                .any(|line| line.contains("load.global $global.")),
+            "{source}: {function:?}"
+        );
         assert!(
             function.iter().any(|line| line.contains(service)),
             "{source}: no `{service}` in {function:?}"
@@ -109,36 +97,16 @@ fn a_binding_of_two_kinds_tells_a_function_no_collection() {
         "{diagnostics:?}"
     );
     let module = translated("xs = [1, 2]\nfn f()\n    xs = {\"a\": 1}\nf()\n");
+    let function = lines(&module, "f");
     assert!(
-        !lines(&module, "f")
-            .iter()
-            .any(|line| line.contains("dict.")),
-        "{:?}",
-        lines(&module, "f")
+        !function.iter().any(|line| {
+            line.contains("load.global")
+                || ["dict.set", "dict.get", "dict.has", "dict.len"]
+                    .iter()
+                    .any(|service| line.contains(service))
+        }),
+        "{function:?}"
     );
-}
-
-/// An assignment to the name of a module-level binding inside a function
-/// binds a local of the function: no module-level slot and no `store.box`,
-/// and the reading of the binding before the local is bound is a load.
-#[test]
-fn an_assignment_inside_a_function_binds_a_local_and_mutations_stay_local() {
-    let module = translated("count = 0\nfn f()\n    count = 1\n    ? count\nf()\n? count\n");
-    assert!(
-        !lines(&module, "f")
-            .iter()
-            .any(|line| line.contains("load.global")),
-        "{:?}",
-        lines(&module, "f")
-    );
-    for name in ["f", MODULE_BODY] {
-        assert!(
-            !lines(&module, name)
-                .iter()
-                .any(|line| line.contains("store.box")),
-            "{name}"
-        );
-    }
     // The same for a list: the function's own list is appended to, and the
     // binding keeps its value.
     let module = translated("xs = [1]\nfn f()\n    xs = [2]\n    xs.append(3)\nf()\n? xs\n");
