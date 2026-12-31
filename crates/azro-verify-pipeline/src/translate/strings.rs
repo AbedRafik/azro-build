@@ -18,11 +18,10 @@ use azro_ir::{Op, Type, ValueId};
 
 use super::{Builder, Outside, Script, mem_managed};
 
-/// The text of the two refusals of a step the list slice refuses too
-/// (`Builder::list_slice`).
-const STEP_OF_ZERO: &str = "a slice whose step is zero: a step of zero stops the program at run \
-                             time with `value error: slice step cannot be zero`, which the \
-                             native path does not raise";
+/// The refusal of a step that is not an integer literal, as for the slice of
+/// a list (`Builder::list_slice`): the native path decides the walk from a
+/// constant step. A step of zero is a literal, and the slice of a string
+/// takes it as the slice of a list does: the error 9 is raised at run time.
 const STEP_NOT_LITERAL: &str = "a slice whose step is not an integer literal: the native path \
                                 decides the walk from a constant step";
 
@@ -74,8 +73,12 @@ impl Builder<'_> {
     /// evaluated once; the bounds are settled by the lowered code on the
     /// length read through R54 ([`Builder::slice_settled`], the settling of
     /// the list slice), then one `str.slice` through R53 builds the result.
-    /// The step is a non-zero integer literal and a bound is an `int`, as for
-    /// a list; a slice never raises the error 17.
+    /// The step is an integer literal and a bound is an `int`, as for a list.
+    /// A step of zero is the rule of both slices (AZ-0180, the decision
+    /// (537)): the translation refuses it no longer; the bounds are evaluated
+    /// as above, then R53 raises the code 9, `value error: slice step cannot
+    /// be zero`, and the program stops, as a slice of a list stops. A slice
+    /// never raises the error 17.
     pub(super) fn string_slice(
         &mut self,
         string: &ValueId,
@@ -91,7 +94,6 @@ impl Builder<'_> {
         let step = match step {
             None => 1,
             Some(step) => match super::int_literal(step) {
-                Some(0) => return Err(Outside::new(STEP_OF_ZERO, step.span)),
                 Some(step) => step,
                 None => return Err(Outside::new(STEP_NOT_LITERAL, step.span)),
             },
