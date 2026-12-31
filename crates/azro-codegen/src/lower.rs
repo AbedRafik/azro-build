@@ -1820,6 +1820,7 @@ pub fn lower_module_with_releases<'ctx>(
             handle_slots: Vec::new(),
             handle_of: HashMap::new(),
             store_releases: None,
+            binding_releases: None,
             release_plan: plans.remove(function.name.as_str()),
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
@@ -1864,6 +1865,7 @@ pub fn lower_module_with_releases<'ctx>(
             handle_slots: Vec::new(),
             handle_of: HashMap::new(),
             store_releases: None,
+            binding_releases: None,
             release_plan: None,
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
@@ -2200,6 +2202,11 @@ struct FunctionLowerer<'f, 'ctx> {
     /// execution ([`crate::release_plan::store_releases`]; AZ-0154), built on
     /// the first store that asks.
     store_releases: Option<BTreeSet<&'f str>>,
+    /// The stores of the module body after which the slots of the makers of
+    /// the stored value are released
+    /// ([`crate::release_plan::binding_releases`]; AZ-0177), by the position
+    /// of the store, built on the first of them.
+    binding_releases: Option<BTreeMap<String, Vec<&'f str>>>,
     /// The plan of the releases of a `mem explicit` function (AZ-0145);
     /// `None` for every other function.
     release_plan: Option<ReleasePlan>,
@@ -4322,6 +4329,54 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(())
     }
 
+    /// The slots the store of the module body at `position` releases right
+    /// after it (AZ-0177): the plan names the makers of the stored value
+    /// that nothing reads after the store, and a name without a slot is a
+    /// fault of the lowering, as for a store of a handle.
+    fn released_makers(
+        &mut self,
+        position: &str,
+    ) -> Result<Vec<PointerValue<'ctx>>, LoweringError> {
+        let ir = self.ir;
+        let releases = self
+            .binding_releases
+            .get_or_insert_with(|| crate::release_plan::binding_releases(ir));
+        let mut makers: Vec<&'f str> = Vec::new();
+        if let Some(named) = releases.get(position) {
+            makers.extend(named.iter().copied());
+        }
+        let mut slots = Vec::new();
+        for maker in &makers {
+            slots.push(self.handle_of.get(*maker).copied().ok_or_else(|| {
+                self.internal(
+                    position,
+                    "a maker the plan releases after its store has no handle slot: the plan and the lowering differ",
+                )
+            })?);
+        }
+        Ok(slots)
+    }
+
+    /// R19 on each slot of `makers`, then the store of the handle that names
+    /// no slot into it (AZ-0177): a release followed by its store, so that
+    /// no exit releases the same handle again. The binding roots the value
+    /// from the service on; the slot is released once, where the store runs
+    /// once, and the path of a box that carries no handle never reaches it.
+    fn release_makers(
+        &mut self,
+        makers: &[PointerValue<'ctx>],
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let none = self.abi.i64.const_int(abi::NO_HANDLE, false);
+        for slot in makers {
+            self.release_handle(*slot, position)?;
+            self.builder
+                .build_store(*slot, none)
+                .map_err(|error| self.llvm(position, error))?;
+        }
+        Ok(())
+    }
+
     /// `list.new`: the element boxes into an array of the entry block, then
     /// R23 with the count and the address of the array; the status is tested
     /// before the result is read; the handle of the box `AZVK_LIST` goes to
@@ -5126,6 +5181,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// the slot the same way; the slot stays the binding's and the next value
     /// that carries a handle takes it. The kind of every other box decides at
     /// run time.
+    ///
+    /// The binding roots the value from its service on, so the slot of the
+    /// maker of a value built by the module body is released right after the
+    /// store on each path that carries a handle (AZ-0177), when nothing reads
+    /// that value after the store ([`Self::released_makers`]): a value the
+    /// binding drops later is reclaimed from the next pause instead of
+    /// staying rooted by the frame to the exit of the module body. The path
+    /// of a box that carries no handle reaches no release.
     fn store_module_binding(
         &mut self,
         slot: &str,
@@ -5149,6 +5212,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 MODULE_SLOT_OUTSIDE,
             ));
         }
+        let released = self.released_makers(position)?;
         let boxed = self.boxed_operand(operand, position)?;
         let plain_value = self
             .definition(operand.as_str())
@@ -5217,6 +5281,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             let status = self.status(call, position)?;
             self.branch_on_error(status, position)?;
             self.build_boxed_handle(out, meta, owned, position)?;
+            self.release_makers(&released, position)?;
             self.builder
                 .build_unconditional_branch(done)
                 .map_err(|error| self.llvm(position, error))?;
@@ -5248,6 +5313,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 .build_store(owned_slot, handle)
                 .map_err(|error| self.llvm(position, error))?;
             self.build_boxed_handle(out, meta, handle, position)?;
+            self.release_makers(&released, position)?;
             self.builder
                 .build_unconditional_branch(done)
                 .map_err(|error| self.llvm(position, error))?;
@@ -8303,6 +8369,7 @@ mod owner_parameter_tests {
             handle_slots: Vec::new(),
             handle_of: HashMap::new(),
             store_releases: None,
+            binding_releases: None,
             release_plan: Some(plan),
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
