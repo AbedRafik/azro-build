@@ -468,7 +468,7 @@ mod interpolation {
     #[test]
     fn test_an_interpolated_string_inside_mem_explicit_is_refused() {
         refused_with(
-            "fn f() mem explicit\n    ? \"a $\"\nf()\n",
+            "fn f() mem explicit\n    ? $\"a $\"\nf()\n",
             "an interpolated string",
             2,
             7,
@@ -478,7 +478,7 @@ mod interpolation {
     #[test]
     fn test_a_part_the_parser_refuses_is_refused_by_name() {
         refused_with(
-            "? \"${1 +}\"\n",
+            "? $\"${1 +}\"\n",
             "an interpolation expression the parser refuses: '1 +'",
             1,
             3,
@@ -487,21 +487,21 @@ mod interpolation {
 
     #[test]
     fn test_a_condition_that_is_an_interpolated_string_is_refused() {
-        refused_with("if \"a $\"\n    ? 1\n", "a condition", 1, 4);
+        refused_with("if $\"a $\"\n    ? 1\n", "a condition", 1, 4);
     }
 
     #[test]
     fn test_an_index_of_an_interpolated_string_is_refused() {
-        refused_with("?\"a $\"[0]\n", "an index", 1, 2);
+        refused_with("?$\"a $\"[0]\n", "an index", 1, 2);
     }
 
     #[test]
     fn test_a_slice_of_an_interpolated_string_is_refused() {
-        refused_with("? \"a $\"[0:1]\n", "a slice", 1, 3);
+        refused_with("? $\"a $\"[0:1]\n", "a slice", 1, 3);
     }
 
     #[test]
     fn test_a_for_over_an_interpolated_string_is_refused() {
-        refused_with("for c in \"a $\"\n    ? c\n", "`for` loop", 1, 1);
+        refused_with("for c in $\"a $\"\n    ? c\n", "`for` loop", 1, 1);
     }
 }

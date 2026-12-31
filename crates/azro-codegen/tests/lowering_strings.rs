@@ -1948,14 +1948,14 @@ fn the_forms_of_the_error_text_call_their_services_with_the_right_arguments() {
 /// part the translation does not know to be a string and one call of R18 per
 /// join. `? $"1 + 2 = ${1 + 2}"` spells the int through R51 and joins the
 /// literal to its text; `? $"a $"` is a `const.str` and calls neither;
-/// `? $"{name}"` on a module-level binding spells it through R51 and joins
-/// nothing. The service is declared once.
+/// `? $"($name)"` on a module-level binding spells the binding through R51
+/// and joins three pieces. The service is declared once.
 #[test]
 fn the_interpolated_string_calls_r51_once_per_spelled_part_and_r18_once_per_join() {
     let _guard = lock();
     let options = source::options("interp_text");
     let compiled = compile_source(
-        "? $\"1 + 2 = ${1 + 2}\"\n? $\"a $\"\nname = \"world\"\n? $\"{name}\"\n",
+        "? $\"1 + 2 = ${1 + 2}\"\n? $\"a $\"\nname = \"world\"\n? $\"($name)\"\n",
         "interp_text",
         &options,
     )
@@ -1968,7 +1968,7 @@ fn the_interpolated_string_calls_r51_once_per_spelled_part_and_r18_once_per_join
     );
     assert_eq!(
         count_text(text, &format!("call i32 @{}", R18_STR_CONCAT)),
-        1,
+        3,
         "one call of R18 per join:\n{text}"
     );
     assert_eq!(
