@@ -1246,7 +1246,7 @@ pub fn list_has(
 /// never its handle. Nothing is allocated and nothing is collected (M3).
 pub fn same_object(a: &Element, b: &Element) -> Result<bool, HeapError> {
     Ok(match (a.reference.bits() != 0, b.reference.bits() != 0) {
-        (true, true) => a.meta == b.meta && a.reference == b.reference,
+        (true, true) => a.meta == b.meta && a.reference.bits() == b.reference.bits(),
         (false, false) => a.meta == b.meta && a.payload == b.payload,
         _ => false,
     })
@@ -1281,6 +1281,14 @@ fn equal_within(
             max: MAX_COMPARISON_DEPTH,
         });
     }
+    // A function box that is a closure is an element holding the reference
+    // of its environment (AZ-0066, slice 2): two closures are equal when
+    // they name one environment, and a closure equals no function box.
+    if a.meta as u8 == kind::FUNCTION || b.meta as u8 == kind::FUNCTION {
+        return Ok(a.meta == b.meta
+            && a.payload == b.payload
+            && a.reference.bits() == b.reference.bits());
+    }
     Ok(match (a.meta as u8, b.meta as u8) {
         (kind::INT | kind::FLOAT, kind::INT | kind::FLOAT) => {
             numeric_value(a.meta, a.payload) == numeric_value(b.meta, b.payload)
@@ -1293,14 +1301,14 @@ fn equal_within(
             a_bytes == b_bytes
         }
         (kind::LIST, kind::LIST) => {
-            if a.reference == b.reference {
+            if a.reference.bits() == b.reference.bits() {
                 true
             } else {
                 lists_equal(ctx, a.reference, b.reference, depth - 1)?
             }
         }
         (kind::DICT, kind::DICT) => {
-            if a.reference == b.reference {
+            if a.reference.bits() == b.reference.bits() {
                 true
             } else {
                 dicts_equal(ctx, a.reference, b.reference, depth - 1)?
@@ -2234,7 +2242,7 @@ fn store_words_at(
 pub fn new_environment(
     ctx: &mut AzroThread,
     descriptor: u64,
-    values: &[Element],
+    values: &[AzroValue],
 ) -> Result<Rooted<ManagedEnvironment>, HeapError> {
     let count = values.len();
     if count > COLLECTION_LIMIT {
@@ -2265,7 +2273,11 @@ pub fn new_environment(
         },
     )?;
     let rooted = root_new_object::<ManagedEnvironment>(ctx, address);
-    for (index, element) in values.iter().enumerate() {
+    for (index, value) in values.iter().enumerate() {
+        // The allocation above may have run a pause that moved the objects
+        // the handles name: each box is resolved again right before its
+        // store (M1, M2), as R23 does for the elements of a list.
+        let element = element_of_box(ctx, value)?;
         store_words_at(
             ctx,
             address,
@@ -2276,6 +2288,28 @@ pub fn new_environment(
         )?;
     }
     Ok(rooted)
+}
+
+/// The address of the static descriptor of the lifted function whose
+/// environment is the object `reference` names; for the print of a closure
+/// an element holds (AZ-0066, slice 2). Allocates nothing, never collects.
+pub fn environment_descriptor_of(
+    ctx: &mut AzroThread,
+    reference: ManagedRef,
+) -> Result<u64, HeapError> {
+    let address = address_of(reference).map_err(|error| fail(ctx, error))?;
+    if object::header_kind(header_at(address)) != kind::ENVIRONMENT {
+        return Err(fail(
+            ctx,
+            HeapError::Runtime(
+                "a reference to the environment of a closure names an object of another kind"
+                    .to_owned(),
+            ),
+        ));
+    }
+    // SAFETY: the object is a live environment; its second word names the
+    // static descriptor.
+    Ok(unsafe { (address + object::ENVIRONMENT_DESCRIPTOR_OFFSET).load::<u64>() })
 }
 
 /// The environment the handle `handle` names (the payload of a function box

@@ -153,7 +153,7 @@ pub fn list_append(
 pub fn new_environment(
     ctx: &mut AzroThread,
     _descriptor: u64,
-    _values: &[Element],
+    _values: &[AzroValue],
 ) -> Result<Rooted<ManagedEnvironment>, HeapError> {
     Err(fail(ctx))
 }
@@ -163,6 +163,14 @@ pub fn environment_of_handle(
     ctx: &mut AzroThread,
     _handle: u64,
 ) -> Result<Rooted<ManagedEnvironment>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// No environment exists on this target (AZ-0066, slice 2).
+pub fn environment_descriptor_of(
+    ctx: &mut AzroThread,
+    _reference: ManagedRef,
+) -> Result<u64, HeapError> {
     Err(fail(ctx))
 }
 

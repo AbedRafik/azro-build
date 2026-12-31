@@ -410,3 +410,63 @@ fn a_form_without_its_err_block_is_refused() {
 fn the_closure_box_is_no_collection_kind() {
     assert_eq!(kinds::produced_kind(&creation(vec![]).op), None);
 }
+
+/// AZ-0066 slice 2, repair (V72-5): two `fn.closure` of one function
+/// capture the same number of values; two creations that disagree are
+/// refused by name.
+#[test]
+fn two_closures_of_one_function_with_disagreeing_counts_are_refused() {
+    let mut instrs = int_box("k");
+    instrs.push(creation(vec![v("kb")]));
+    instrs.extend(int_box("q"));
+    instrs.push(ins(
+        Some("c2"),
+        Some(Type::Function),
+        Op::FnClosure {
+            callee: FnName::from("<lambda L:C>"),
+            captured: vec![v("kb"), v("qb")],
+        },
+    ));
+    let error = error_of(&module_of(vec![lifted(true), body(instrs, true)]));
+    let text = format!("{error:?}");
+    assert!(
+        text.contains("captures 2 value(s) and another fn.closure of @<lambda L:C> captures 1"),
+        "{text}"
+    );
+}
+
+/// AZ-0066 slice 2, repair (V72-5): a `fn.closure` of a function that has
+/// no parameter for its environment is refused by name.
+#[test]
+fn a_closure_of_a_function_without_a_parameter_is_refused() {
+    let mut bare = body(Vec::new(), false);
+    bare.name = FnName::from("<lambda L:C>");
+    let mut instrs = int_box("k");
+    instrs.push(creation(vec![v("kb")]));
+    let error = error_of(&module_of(vec![bare, body(instrs, true)]));
+    let text = format!("{error:?}");
+    assert!(
+        text.contains("names @<lambda L:C>, which has no parameter for its environment"),
+        "{text}"
+    );
+}
+
+/// AZ-0066 slice 2, repair (V72-5): a `closure.get` at the count of the
+/// environment reads beyond it.
+#[test]
+fn a_read_at_the_count_of_the_environment_is_refused() {
+    let mut lifted = lifted(true);
+    for instruction in &mut lifted.blocks[0].instrs {
+        if let Op::ClosureGet { index, .. } = &mut instruction.op {
+            *index = 1;
+        }
+    }
+    let mut instrs = int_box("k");
+    instrs.push(creation(vec![v("kb")]));
+    let error = error_of(&module_of(vec![lifted, body(instrs, true)]));
+    let text = format!("{error:?}");
+    assert!(
+        text.contains("reads the captured value 1 of @<lambda L:C> and its environment holds 1"),
+        "{text}"
+    );
+}

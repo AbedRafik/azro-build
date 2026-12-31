@@ -19,6 +19,7 @@
 //! | `AZVK_LIST` (6) | the header word (the count in its data bits), then one word naming the storage object | one, at offset 8 |
 //! | `AZVK_DICT` (7) | the header word, then one word naming the storage object | one, at offset 8 |
 //! | 24, the storage of a list | the header word (the capacity in its data bits), then the arrays `meta`, `pay` and `ref` of `capacity` words each | `capacity`: `ref[0 .. capacity]`, the unused ones included (zero) |
+//! | 26, the environment of a closure (AZ-0066, slice 2) | the header word (the count of captured values in its data bits), one word naming the static descriptor, then the arrays `meta`, `pay` and `ref` of `count` words each | `count`: `ref[0 .. count]` |
 //! | 25, the storage of a dict | the header word, then the arrays `kmeta`, `kpay`, `kref`, `vmeta`, `vpay`, `vref` and `hash` of `capacity` words each, then `capacity` bytes `used`, then zero padding to a word | `2 × capacity`: `kref[0 .. capacity]` and `vref[0 .. capacity]` |
 //!
 //! A storage object holds an element as the triple (`meta[i]`, `pay[i]`,
