@@ -115,3 +115,45 @@ fn the_seven_cases_of_the_corpus_translate_and_verify() {
         verified(&std::fs::read_to_string(format!("{dir}{case}.az")).expect("the case"));
     }
 }
+
+/// A module-level binding named `range`, `len` or `float` wins over the
+/// built-in inside a function (BIND-7; the decision on F3 of the review of
+/// LANG-28), as it does at the top level: a call of a binding that holds no
+/// function is refused by name, and a `for` loop over a binding the module
+/// body knows to be a list iterates that list.
+#[test]
+fn a_module_level_binding_named_like_a_built_in_wins_inside_a_function() {
+    refused(
+        "range = 5\nfn f()\n    return range(1, 2)\n? f()\n",
+        "a call of `range`, which is a module-level binding holding an `int`",
+    );
+    refused(
+        "float = 3\nfn f()\n    return float(3)\n? f()\n",
+        "a call of `float`, which is a module-level binding holding an `int`",
+    );
+    refused(
+        "len = 5\nxs = [1, 2]\nfn f()\n    return len(xs)\n? f()\n",
+        "a call of `len`, which is a module-level binding holding an `int`",
+    );
+    refused(
+        "range = [1, 2]\nfn f()\n    for x in range(2)\n        ? x\nf()\n",
+        "a call of `range`, which is a module-level binding holding a list",
+    );
+    // The loop over the binding iterates the list the binding holds: the
+    // function reads the module-level slot and its service of the lists.
+    let text = azro_ir::printer::print_module(&verified(
+        "range = [1, 2]\nfn f()\n    for x in range\n        ? x\nf()\n",
+    ));
+    let f = text
+        .split("fn @f()")
+        .nth(1)
+        .unwrap_or_default()
+        .split("fn @module")
+        .next()
+        .unwrap_or_default();
+    assert!(f.contains("load.global $global.range"), "{text}");
+    assert!(f.contains("list.len") && f.contains("list.get"), "{text}");
+    assert!(!f.contains("list.new"), "{text}");
+    // Without a binding of that name the built-in answers, as before.
+    verified("fn f()\n    return range(1, 2)\n? f()\n");
+}
