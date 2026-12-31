@@ -1292,18 +1292,21 @@ pub fn same_object(a: &Element, b: &Element) -> Result<bool, HeapError> {
 /// the elements carry, valid for the call (M2): allocates nothing, never
 /// collects (M3), no store, no barrier.
 pub fn values_equal(ctx: &AzroThread, a: &Element, b: &Element) -> Result<bool, HeapError> {
-    // An instance operand is refused before any walk (AZ-0158, the decision
-    // (454)): the retired interpreter raised the type error of an operator
-    // it does not define, where the fallback of the walk would answer
+    // An instance operand, or a class operand (the decision (480)), is refused
+    // before any walk: the retired interpreter raised the type error of an
+    // operator it does not define, where the fallback of the walk would answer
     // `false` silently.
-    refuse_instance_operands(a, b)?;
+    refused_operands(a, b)?;
     equal_within(ctx, a, b, MAX_COMPARISON_DEPTH)
 }
 
-/// The refusal of two elements one of which is an instance under `==`: the
-/// kinds of the two, left first, as the retired interpreter named them.
-fn refuse_instance_operands(a: &Element, b: &Element) -> Result<(), HeapError> {
-    if a.meta as u8 == kind::INSTANCE || b.meta as u8 == kind::INSTANCE {
+/// The refusal of two elements one of which is an instance (the decision
+/// (454)) or a class (the decision (480)) under `==`: the kinds of the two,
+/// left first, as the retired interpreter named them.
+fn refused_operands(a: &Element, b: &Element) -> Result<(), HeapError> {
+    if matches!(a.meta as u8, kind::INSTANCE | kind::CLASS)
+        || matches!(b.meta as u8, kind::INSTANCE | kind::CLASS)
+    {
         // Built out of line: the walk of R35 recurses to its depth limit,
         // and the strings of the error must not widen its frames.
         return Err(unsupported_operands(a, b));
@@ -1372,8 +1375,9 @@ fn equal_within(
         (kind::FUNCTION, kind::FUNCTION) | (kind::NATIVE_FUNCTION, kind::NATIVE_FUNCTION) => {
             a.meta == b.meta && a.payload == b.payload
         }
-        // A class is a reference to one object, equal to itself without a
-        // walk and to no other class (AZ-0158), as a list box is.
+        // A class met inside the walk is a reference to one object, equal to
+        // itself without a walk and to no other class (AZ-0158), as a list
+        // box is. A class OPERAND never reaches this arm: refused above.
         (kind::CLASS, kind::CLASS) => a.reference.bits() == b.reference.bits(),
         // An instance met inside the walk is refused as an operand is: two
         // containers holding instances never compare equal by a silent

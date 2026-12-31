@@ -5224,6 +5224,12 @@ mod scenarios {
         super::value_text::string_scenario();
     }
 
+    /// A `list.map` whose callback answers instances releases each handle
+    /// (AZ-0158, C3 of VERIFY-80).
+    fn class_map() {
+        super::classes::map_scenario();
+    }
+
     /// R44 raises a built string as the type error with the text of R3
     /// (AZ-0157).
     fn raised_string() {
@@ -5268,6 +5274,7 @@ mod scenarios {
         class_print => the_print_service_prints_an_instance_and_a_class,
         class_inheritance => a_class_with_a_base_names_it_and_inherits_its_shape,
         class_survival => an_instance_a_field_and_its_class_survive_a_collection,
+        class_map => a_map_whose_callback_answers_instances_releases_each_handle,
         closure_references => the_references_of_a_closure_survive_a_collection,
         closure_stale_probe => probe_the_environment_names_the_live_capture_without_the_hook,
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_without_the_hook,
@@ -5283,6 +5290,7 @@ mod scenarios {
         class_print => the_print_service_prints_an_instance_and_a_class_under_the_hook,
         class_inheritance => a_class_with_a_base_names_it_and_inherits_its_shape_under_the_hook,
         class_survival => an_instance_a_field_and_its_class_survive_a_collection_under_the_hook,
+        class_map => a_map_whose_callback_answers_instances_releases_each_handle_under_the_hook,
         closure_stale_probe => probe_the_environment_names_the_live_capture_under_the_hook,
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_under_the_hook,
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_under_the_hook,
@@ -7241,10 +7249,14 @@ mod classes {
             ctx.text,
             "type error: str does not support attribute assignment"
         );
-        // A class box holds no instance attribute either.
+        // A class box holds no instance attribute either: the error names the
+        // class (the decision (481)).
         let (status, _) = get(&mut ctx, &point, b"x");
         assert_eq!(status, err::ATTRIBUTE);
-        assert_eq!(ctx.text, "attribute `x` not found on `class`");
+        assert_eq!(ctx.text, "attribute `x` not found on `Point`");
+        let (status, _) = call(&mut ctx, &point, b"sum");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `sum` not found on `Point`");
         // The all-zero box and a dead handle are internal errors.
         let zero = AzroValue {
             meta: 0,
@@ -7315,11 +7327,49 @@ mod classes {
             "type error: unsupported operand types for Eq: int and instance"
         );
         ctx.pending_error = 0;
-        // Two classes compare by their kinds' fallback, as two lists of
-        // different objects do: the decision names the instance alone.
+        // Two class operands are refused before any walk (the decision
+        // (480)), as an instance operand is: the kinds, left first, and
+        // nothing written.
         // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
         let status = unsafe { azro_value_eq(&mut *ctx, &point, &point, &mut equal) };
-        assert_eq!((status, equal), (0, 1), "a class is equal to itself");
+        assert_eq!(
+            (status, equal),
+            (err::TYPE, 9),
+            "nothing is written on a refusal"
+        );
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: class and class"
+        );
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &point, &five, &mut equal) };
+        assert_eq!(status, err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: class and int"
+        );
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &five, &point, &mut equal) };
+        assert_eq!(status, err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: int and class"
+        );
+        ctx.pending_error = 0;
+        // A class met inside the walk keeps the identity of its object: two
+        // lists holding one class are equal without a walk, two lists holding
+        // two classes are not.
+        let (status, other_class) = class(&mut ctx, empty(), None);
+        assert_eq!(status, 0);
+        let classes = list(&mut ctx, &[point]);
+        let twice = list(&mut ctx, &[point]);
+        let others = list(&mut ctx, &[other_class]);
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &classes, &twice, &mut equal) };
+        assert_eq!((status, equal), (0, 1));
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &classes, &others, &mut equal) };
+        assert_eq!((status, equal), (0, 0));
         // The identity: the same instance through two boxes.
         let mut same = 9u8;
         // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
@@ -7363,6 +7413,10 @@ mod classes {
             one.payload,
             other.payload,
             again.payload,
+            other_class.payload,
+            twice.payload,
+            classes.payload,
+            others.payload,
         ] {
             // SAFETY: `ctx` is live and owned by the scenario.
             assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
@@ -7450,9 +7504,111 @@ mod classes {
             }
         });
         assert_eq!(text, "<Dog instance>\n<class Dog>\n");
-        for handle in [animal.payload, dog.payload, rex.payload] {
+        // The base class object lives through the base slot of its subclass
+        // alone (C5 of VERIFY-80): the handle of the base ends, the pause
+        // scans the base slot of the derived class, and the base is read back
+        // live from it.
+        // SAFETY: `ctx` is live and owned by the scenario.
+        unsafe {
+            assert_eq!(azro_rt_release_handle(&mut *ctx, animal.payload), 0);
+        }
+        assert_eq!(
+            ctx.roots().live_slots(),
+            2,
+            "the derived class and its instance"
+        );
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let base_after = heap::class_base(&mut ctx, &derived)
+            .expect("the base slot")
+            .expect("the base slot still names the base class");
+        assert!(
+            heap::is_live(base_after),
+            "the base class object survived the pause through the base slot"
+        );
+        for handle in [dog.payload, rex.payload] {
             // SAFETY: `ctx` is live and owned by the scenario.
             assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// C3 of VERIFY-80: the `carries_handle` arm of `list.map` for an
+    /// instance. A callback that answers a new instance of `Point` puts a box
+    /// whose handle names a root slot of the thread on the path of the map, as
+    /// R47 built it; the map stores the instance by its reference and ends
+    /// that handle, as it ends the handle of a list or of a tuple a callback
+    /// answers: after the call the live slots of the thread are those of
+    /// before, plus the one of the new list. Before the arm, each call left
+    /// one slot behind. The instances stay alive by the reference of the new
+    /// list, survive a pause, and read back through new handles.
+    pub(super) fn map_scenario() {
+        use crate::explicit::rooted::{RootHandle, Rooted};
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0);
+        let source = list(&mut ctx, &[int_box(1), int_box(2), int_box(3)]);
+        let before = ctx.roots().live_slots();
+        let source =
+            Rooted::<heap::ManagedList>::from_handle(RootHandle::from_bits(source.payload));
+        // The live slots at the entry of each call, and while the call holds
+        // the instance it built: the handle of the instance of the call
+        // before has ended with its store.
+        let mut at_entry = Vec::new();
+        let mut holding = Vec::new();
+        let built = heap::list_map(&mut ctx, &source, false, |ctx, element, result| {
+            at_entry.push(ctx.roots().live_slots());
+            let (status, made) =
+                instance(ctx, &point, &[int_box(element.payload as i64), int_box(0)]);
+            assert_eq!(status, 0, "{}", ctx.text);
+            holding.push(ctx.roots().live_slots());
+            *result = made;
+            Ok(())
+        })
+        .expect("the map builds the list");
+        assert_eq!(
+            at_entry,
+            [before + 1; 3],
+            "the handle of the instance of each call ended with its store"
+        );
+        assert_eq!(
+            holding,
+            [before + 2; 3],
+            "the new list and the instance of the current call"
+        );
+        assert_eq!(
+            ctx.roots().live_slots(),
+            before + 1,
+            "the handle of every instance ended with its store"
+        );
+        assert_eq!(ctx.pending_error, err::OK, "{}", ctx.text);
+        // The instances are held by the new list alone: they survive a pause
+        // and read back with their fields.
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        for index in 0..3 {
+            let element = heap::list_get(&mut ctx, &built, index).expect("the element reads");
+            assert_eq!(element.meta as u8, kind::INSTANCE);
+            assert!(
+                heap::is_live(element.reference),
+                "the instance survived the pause"
+            );
+        }
+        assert_eq!(
+            ctx.roots().live_slots(),
+            before + 1,
+            "the reads root nothing"
+        );
+        let (status, made) = instance(&mut ctx, &point, &[int_box(7), int_box(8)]);
+        assert_eq!(status, 0);
+        assert_eq!(get(&mut ctx, &made, b"x"), (0, int_box(7)));
+        // SAFETY: `ctx` is live and owned by the scenario.
+        unsafe {
+            assert_eq!(azro_rt_release_handle(&mut *ctx, made.payload), 0);
+            assert_eq!(azro_rt_release_handle(&mut *ctx, built.as_box().payload), 0);
+            assert_eq!(azro_rt_release_handle(&mut *ctx, point.payload), 0);
+            assert_eq!(
+                azro_rt_release_handle(&mut *ctx, source.as_box().payload),
+                0
+            );
         }
         assert_eq!(ctx.roots().live_slots(), 0);
     }

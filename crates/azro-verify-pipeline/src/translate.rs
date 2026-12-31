@@ -7359,7 +7359,13 @@ impl<'a> Builder<'a> {
                 .classes
                 .is_some_and(|classes| classes.holds(&class, field))
         {
-            return Err(unknown());
+            return Err(Outside::new(
+                &format!(
+                    "an instance of `{class}` holds the attributes its methods assign through \
+                     `self`: `{field}` is not one"
+                ),
+                span,
+            ));
         }
         if self.explicit {
             return Err(Outside::new(

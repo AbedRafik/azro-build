@@ -4035,6 +4035,22 @@ unsafe fn class_name_of(descriptor: &AzroClassDesc) -> String {
         .unwrap_or_default()
 }
 
+/// The name of the box `value` in the error 19 on a box that is no instance
+/// (the decision (481)): the name of its class for a class box, as the
+/// `type_name` of the retired interpreter read it; the name of its kind
+/// otherwise.
+fn type_name_of(ctx: &mut AzroThread, value: &AzroValue) -> String {
+    if value.kind() == kind::CLASS
+        && let Ok(class) = heap::class_of_handle(ctx, value.payload)
+        && let Ok(descriptor) = heap::class_descriptor(ctx, &class)
+    {
+        // SAFETY: a class object names a static class descriptor of the
+        // executable, as the lowering emits one per class.
+        return unsafe { class_name_of(&*(descriptor as *const AzroClassDesc)) };
+    }
+    kind_name(value.kind()).to_owned()
+}
+
 /// Records the error 19 for the attribute `name` on `ty` and returns the code
 /// (the decision (450)): the text of the retired interpreter.
 fn attribute_not_found(ctx: *mut AzroThread, name: &[u8], ty: &str) -> i32 {
@@ -4439,9 +4455,10 @@ pub unsafe extern "C" fn azro_instance_get(
             );
         }
         if kind != kind::INSTANCE {
-            // On a value of another kind the text names the kind, as the
-            // retired interpreter did.
-            return attribute_not_found(ctx, name, kind_name(kind));
+            // On a value of another kind the text names the class of a class
+            // box (the decision (481)) or the kind, as the retired interpreter
+            // named them.
+            return attribute_not_found(ctx, name, &type_name_of(thread, value));
         }
         let instance = match heap::instance_of_handle(thread, value.payload) {
             Ok(instance) => instance,
@@ -4664,7 +4681,7 @@ pub unsafe extern "C" fn azro_instance_call(
             );
         }
         if kind != kind::INSTANCE {
-            return attribute_not_found(ctx, name, kind_name(kind));
+            return attribute_not_found(ctx, name, &type_name_of(thread, value));
         }
         if argc > 0 && argv.is_null() {
             return set_error(

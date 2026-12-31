@@ -1108,7 +1108,7 @@ fn the_other_constructs_of_a_case_are_refused_with_their_position() {
     source::refused_by_the_translation(
         "class Point\n    fn __init__(self)\n        pass\nlet p = Point()\np.x = 1\n",
         "class_store_outside_the_shape",
-        "a store of an attribute into a value whose class is not known",
+        "an instance of `Point` holds the attributes its methods assign through `self`: `x` is not one",
         5,
         1,
     );
