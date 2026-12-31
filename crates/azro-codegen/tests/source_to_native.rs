@@ -785,6 +785,12 @@ case!(
     slice_string_step_zero_compiles_from_source,
     "slice_string_step_zero"
 );
+// A default value and keyword arguments on parameters annotated `str`, the
+// run of the same program the retired interpreter recorded (AZ-0167, AZ-0194).
+case!(
+    syntax_fn_default_and_named_arguments_compiles_from_source,
+    "syntax_fn_default_and_named_arguments"
+);
 case!(
     syntax_destructure_list_compiles_from_source,
     "syntax_destructure_list"
@@ -1142,11 +1148,13 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// the tuple inside a list (AZ-0159); `for_string` joined L1 (AZ-0178: the
 /// loop over a string at the top level of a file); `syntax_class` joined L0
 /// (AZ-0158: a class of the top level, its constructor, its methods and the
-/// attributes of its instances).
+/// attributes of its instances); `syntax_fn_default_and_named_arguments`
+/// moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
+/// refused no longer).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 78);
+    assert_eq!(source::ACCEPTED_L1.len(), 79);
 }
 
 macro_rules! refused {
@@ -1172,11 +1180,6 @@ refused!(
     "which is neither a parameter nor a local"
 );
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
-refused!(
-    a_str_for_a_parameter_without_annotation_is_refused,
-    "syntax_fn_default_and_named_arguments",
-    "a str for a parameter of type int"
-);
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 
 #[test]

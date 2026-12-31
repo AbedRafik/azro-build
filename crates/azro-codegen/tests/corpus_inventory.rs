@@ -442,6 +442,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "slice_string_step_zero",
         "accepted from source by the native entry (AZ-0180): a step of zero of a slice of a string is no longer refused by name; the slice translates to one `str.slice` and R53 raises the code 9, `value error: slice step cannot be zero`, at run time, after the bounds were evaluated, as the slice of a list does",
     ),
+    (
+        "syntax_fn_default_and_named_arguments",
+        "accepted from source by the native entry (AZ-0194): a default value of a parameter and keyword arguments at a call (AZ-0167) on parameters annotated `str`; a parameter without annotation is typed `int` (D0025), which refused the case; the recording is the run of the same program",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -563,7 +567,7 @@ pub const CLASS: Reason = Reason::translated(
     "a class definition",
 );
 pub const STR_FOR_AN_UNANNOTATED_PARAMETER: Reason = Reason::translated(
-    "a `str` given to a parameter without annotation, as an argument or as its default value: D0025 types the parameter as an integer and the call refuses every value of another type; the default and the keyword arguments translate since AZ-0167, annotating the parameters `str` admits the case of the corpus, and no slice lifts it otherwise",
+    "a `str` given to a parameter without annotation, as an argument or as its default value: D0025 types the parameter as an integer and the call refuses every value of another type; the default and the keyword arguments translate since AZ-0167, annotating the parameters `str` admits it (AZ-0194 moved the case of the corpus to L1), and no slice lifts it otherwise",
     "a str for a parameter of type int",
 );
 pub const IMPORT: Reason = Reason::translated(
@@ -636,12 +640,6 @@ const REFUSED_L0: &[Refused] = &[
         4,
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
-    refused(
-        "syntax_fn_default_and_named_arguments",
-        &STR_FOR_AN_UNANNOTATED_PARAMETER,
-        4,
-        9,
-    ),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
     refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
@@ -927,11 +925,14 @@ fn every_reason_of_the_inventory_is_bound_by_a_test() {
     // on a value the native entry refuses since AZ-0156, and no case declares
     // a class inside a block since AZ-0158 translates the class of the top
     // level, and no case defines a function inside a block of the top level
-    // since AZ-0168 translates a function defined inside a function.
+    // since AZ-0168 translates a function defined inside a function, and no
+    // case gives a `str` to a parameter without annotation since AZ-0194
+    // annotated the parameters of its case.
     used.insert(IMPORT.text);
     used.insert(DESTRUCTURING.text);
     used.insert(CLASS.text);
     used.insert(NESTED_FUNCTION.text);
+    used.insert(STR_FOR_AN_UNANNOTATED_PARAMETER.text);
     let bound: BTreeSet<&str> = BOUND.iter().map(|reason| reason.text).collect();
     assert_eq!(
         used, bound,
@@ -989,13 +990,16 @@ fn every_case_of_the_class_is_refused_as_recorded(reason: &Reason) {
     // programs alone: since `list` joined `math` (AZ-0121, slice 2), no case
     // of the corpus imports such a module, and since AZ-0156 none
     // destructures as the entry refuses; since AZ-0158 no case declares a
-    // class inside a block of the top level.
+    // class inside a block of the top level; since AZ-0194 no case gives a
+    // `str` to a parameter without annotation, the parameters of its case
+    // being annotated `str`.
     assert!(
         count > 0
             || *reason == IMPORT
             || *reason == DESTRUCTURING
             || *reason == CLASS
-            || *reason == NESTED_FUNCTION,
+            || *reason == NESTED_FUNCTION
+            || *reason == STR_FOR_AN_UNANNOTATED_PARAMETER,
         "no case of the inventory carries this reason: {}",
         reason.text
     );
