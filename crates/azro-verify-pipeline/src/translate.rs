@@ -255,10 +255,9 @@
 //! The pipeline `x |> f(args)` (slice 2) is one rule: the left operand
 //! becomes the first argument of the call, `xs |> list.map(f)` being
 //! `list.map(xs, f)`. The rule translates the call as it stands, after its
-//! left operand, so a call it refuses is refused as `f(x, args)` is. A
-//! pipeline whose right side is not a call (`x |> f`, `xs |> list.sum`) is
-//! refused by name: the native path gives no value to a function of a
-//! module, and the call of a bare name is written `f(x)`.
+//! left operand, so a call it refuses is refused as `f(x, args)` is; the bare
+//! right side (AZ-0166) is that call with the left value as its only
+//! argument, `x |> f` being `f(x)` and `xs |> list.sum` being `list.sum(xs)`.
 //!
 //! The slice of a list (AZ-0066), `xs[a:b]` and `xs[a:b:step]`, is a new
 //! list, never a view, built at run time: `list.new` of no element, the
@@ -268,9 +267,11 @@
 //! through R25 and appends it through R27. The step is a non-zero integer
 //! literal. A bound is an `int` value, 0 or 1 for a `bool`, and a value of
 //! another kind is unboxed through R16, which raises the recorded type
-//! error. A slice of a value the translation does not know to be a list, a
-//! step of zero and a step that is not an integer literal are refused by
-//! name. A slice of a `str` value other than the folded literal of the
+//! error. A step of zero raises at run time, after the bounds, through
+//! `raise.err` of the code 9 and `value error: slice step cannot be zero`
+//! (AZ-0155, the decision (500)). A slice of a value the translation does
+//! not know to be a list and a step that is not an integer literal are
+//! refused by name. A slice of a `str` value other than the folded literal of the
 //! fragment stays refused.
 //!
 //! The destructuring assignment (AZ-0156), `let [a, b] = xs`, `[a, b] = xs`
@@ -280,12 +281,13 @@
 //! R30, whose absent key raises the recorded `key not found`. A rest,
 //! `[a, *rest]`, binds a new list of the remaining elements, built as a slice
 //! is (`list.new` of no element, then a walk of `list.get` and `list.append`
-//! from the index after the last name to the length read through R24). The
-//! count of a list pattern is settled before run time: the value is a list
-//! literal or a tuple literal, whose count the translation knows, and a
-//! mismatch is refused by name with the text of the language reference; a
-//! list whose length is known at run time alone is refused by name, since no
-//! entry of the runtime raises that error. A dict pattern takes a dict the
+//! from the index after the last name to the length read through R24). On a
+//! list or a tuple literal the count is settled before run time and a
+//! mismatch is refused by name; on a value whose length is known at run time
+//! alone the length is read once through R24 and a count that differs ends
+//! the path with `raise.err` of the code 9 and the text of the retired
+//! interpreter, `list destructuring expected N value(s), got M` (AZ-0155,
+//! the decision (502)). A dict pattern takes a dict the
 //! translation knows, or a box of an unknown kind that R30 refuses at run
 //! time when it is no dict. A pattern inside an arm of an `if`, a pattern of
 //! the other kind than its value and a value of another kind are refused by
@@ -337,8 +339,12 @@ use azro_ownership::{Argument, Body, BodyBuilder, LocalId, LocalKind, Operand, P
 use crate::Outside;
 use crate::lines::Lines;
 
+mod destructure_count;
 mod interpolation;
 mod leaving;
+mod pipeline;
+mod raise_text;
+mod slice_step;
 
 /// Why the translation of a function stops: a construct outside the subset,
 /// or, for a `mem explicit` function only, a diagnostic of the ownership
@@ -5245,6 +5251,18 @@ impl<'a> Builder<'a> {
                 // path returns a list is a type error by name, decided at
                 // the end of the function (`translate_in`). A scalar returned
                 // beside a list is boxed at its `ret` (RTMEM-29).
+                // A tuple where the result is annotated `list` or `dict`
+                // (the decision (504)): `return a, b` returns a tuple.
+                if self.list_result && self.tuples.contains(&value) {
+                    return Err(Outside::new(
+                        &format!(
+                            "a tuple returned in a function whose result is annotated `{}`: \
+                             `return a, b` returns a tuple, which is no {}",
+                            self.result_kind, self.result_kind
+                        ),
+                        expr.span,
+                    ));
+                }
                 if self.list_result && !self.is_box(&value) {
                     self.scalar_return.get_or_insert((expr.span, ty.clone()));
                 } else if self.list_result {
@@ -6490,9 +6508,8 @@ impl<'a> Builder<'a> {
     /// list: on anything else the slice is refused by name, since no service
     /// of the runtime answers the slicing error of another kind of value. The
     /// step is a non-zero integer literal, as the step of `range(a, b, step)`
-    /// is: its sign decides the walk. A step of zero is refused by name too:
-    /// it stops a program at run time with `value error: slice step cannot be
-    /// zero`, an error no entry of the runtime raises.
+    /// is: its sign decides the walk. A step of zero raises at run time, after
+    /// the bounds were read (`slice_step`, the decision (500)).
     fn list_slice(
         &mut self,
         object: &Expr,
@@ -6516,27 +6533,8 @@ impl<'a> Builder<'a> {
             };
             return Err(Outside::new(&construct, object.span));
         }
-        let step = match step {
-            None => 1,
-            Some(step) => match int_literal(step) {
-                Some(0) => {
-                    return Err(Outside::new(
-                        "a slice whose step is zero: a step of zero stops the program at run time \
-                         with `value error: slice step cannot be zero`, which the native path does \
-                         not raise",
-                        step.span,
-                    ));
-                }
-                Some(step) => step,
-                None => {
-                    return Err(Outside::new(
-                        "a slice whose step is not an integer literal: the native path decides the \
-                         walk from a constant step",
-                        step.span,
-                    ));
-                }
-            },
-        };
+        // The bounds are read before the step is decided: a step of zero
+        // raises after they were evaluated (the decision (500)).
         let start = match start {
             Some(bound) => Some(self.slice_bound(bound, script)?),
             None => None,
@@ -6545,6 +6543,12 @@ impl<'a> Builder<'a> {
             Some(bound) => Some(self.slice_bound(bound, script)?),
             None => None,
         };
+        let step = self.slice_step(step)?;
+        if self.dead {
+            // The path ended with the raise: the block that follows is dead
+            // code, and its value is a placeholder nothing reads.
+            return Ok(self.compute("k", Op::ConstNone, span));
+        }
         Ok(self.slice_walk(&list, start, end, step, span))
     }
 
@@ -7533,37 +7537,32 @@ impl<'a> Builder<'a> {
         script: &mut Script,
     ) -> Result<(), Outside> {
         self.list_domain("a destructuring `let` of a list", span)?;
-        let items: &[Expr] = match &value.node {
-            ExprKind::List(items) | ExprKind::Tuple(items) => items,
-            // The value is read once, to name its kind; nothing is bound.
-            _ => {
-                let read = self.expr(value, script)?;
-                if !self.is_list(&read) {
-                    if self.is_dict(&read) {
-                        return Err(Outside::new(
-                            "a destructuring `let` of a list pattern on a dict",
-                            span,
-                        ));
-                    }
-                    if !self.is_box(&read) {
-                        return Err(Outside::new(
-                            &format!(
-                                "a destructuring `let` of a list pattern on {}",
-                                describe_type(&self.type_of(&read))
-                            ),
-                            span,
-                        ));
-                    }
+        // The count of a literal is settled here; anything else is read once
+        // and checked at run time (the decision (502)).
+        let items: Option<&[Expr]> = match &value.node {
+            ExprKind::List(items) | ExprKind::Tuple(items) => Some(items),
+            _ => None,
+        };
+        let Some(items) = items else {
+            let list = self.expr(value, script)?;
+            if !self.is_list(&list) {
+                if self.is_dict(&list) {
+                    return Err(Outside::new(
+                        "a destructuring `let` of a list pattern on a dict",
+                        span,
+                    ));
                 }
-                return Err(Outside::new(
-                    "a destructuring `let` of a list pattern on a list whose length is not known \
-                     before run time: the count of the names is checked against the length of the \
-                     list, and a mismatch stops the program with `list destructuring expected N \
-                     value(s), got M`, an error no entry of the runtime raises; a list literal or \
-                     a tuple literal has a count the translation knows",
-                    span,
-                ));
+                if !self.is_box(&list) {
+                    return Err(Outside::new(
+                        &format!(
+                            "a destructuring `let` of a list pattern on {}",
+                            describe_type(&self.type_of(&list))
+                        ),
+                        span,
+                    ));
+                }
             }
+            return self.destructure_runtime(&list, names, rest, span, script);
         };
         let expected = names.len();
         let got = items.len();
@@ -7586,21 +7585,10 @@ impl<'a> Builder<'a> {
             return Err(Outside::new(&construct, span));
         }
         let list = self.list_literal(items, value.span, script)?;
-        for (index, name) in names.iter().enumerate() {
-            let index = self.compute("k", Op::ConstInt(index as i64), span);
-            let element = self.compute_typed(
-                "t",
-                Op::ListGet {
-                    list: list.clone(),
-                    index,
-                },
-                Type::Dynamic,
-                span,
-            );
-            self.bind_destructured(name, element, span, script);
-        }
+        self.bind_names(&list, names, span, script);
         if let Some(rest) = rest {
-            let tail = self.rest_walk(&list, names.len(), span);
+            let n = self.compute_typed("t", Op::ListLen { list: list.clone() }, Type::Int, span);
+            let tail = self.rest_walk(&list, &n, names.len(), span);
             self.bind_destructured(rest, tail, span, script);
         }
         Ok(())
@@ -7674,15 +7662,38 @@ impl<'a> Builder<'a> {
         self.assigned(name, defined, script, at);
     }
 
+    /// Binds each name of a list pattern to the element at its index, read
+    /// through R25.
+    pub(super) fn bind_names(
+        &mut self,
+        list: &ValueId,
+        names: &[String],
+        span: Span,
+        script: &mut Script,
+    ) {
+        for (index, name) in names.iter().enumerate() {
+            let index = self.compute("k", Op::ConstInt(index as i64), span);
+            let element = self.compute_typed(
+                "t",
+                Op::ListGet {
+                    list: list.clone(),
+                    index,
+                },
+                Type::Dynamic,
+                span,
+            );
+            self.bind_destructured(name, element, span, script);
+        }
+    }
+
     /// The rest of a list pattern (AZ-0156): a NEW list of the elements of
     /// `list` from the index `first`, built as a slice is: one `list.new` of
-    /// no element, the length read once through R24, then a walk that reads
+    /// no element, the length `n` read once through R24 by the caller, then a walk that reads
     /// `list[i]` through R25 and appends it through R27. The count of the
     /// pattern was settled, so `first` is at most the length and an index of
     /// the body is in `first..n`: R25 raises nothing there, and the increment
     /// of one cannot wrap.
-    fn rest_walk(&mut self, list: &ValueId, first: usize, span: Span) -> ValueId {
-        let n = self.compute_typed("t", Op::ListLen { list: list.clone() }, Type::Int, span);
+    fn rest_walk(&mut self, list: &ValueId, n: &ValueId, first: usize, span: Span) -> ValueId {
         let result = self.compute_typed(
             "t",
             Op::ListNew {
@@ -7714,7 +7725,7 @@ impl<'a> Builder<'a> {
             Op::Binary {
                 op: BinaryOp::ILt,
                 lhs: index.clone(),
-                rhs: n,
+                rhs: n.clone(),
             },
             Type::Bool,
             span,
@@ -9328,37 +9339,16 @@ impl<'a> Builder<'a> {
                 self.walk(first, last, 1, true, span)
             }
             ExprKind::Call { .. } => self.call(expr, script),
-            // `x |> f(args)` (AZ-0121, slice 2): the left operand becomes the
-            // first argument of the call, `xs |> list.map(f)` being
-            // `list.map(xs, f)`. The call is translated as it stands, after
-            // its left operand, so it is refused as `f(x, args)` is. A right
-            // side that is not a call is refused by name.
+            // `x |> f(args)` and `x |> f` (AZ-0121, slice 2; AZ-0166): the
+            // left operand becomes the first argument of the call,
+            // `xs |> list.map(f)` being `list.map(xs, f)` and `x |> f` being
+            // `f(x)`. The call is translated as it stands, after its left
+            // operand, so it is refused as that call is.
             ExprKind::Pipeline {
                 input,
                 callee,
                 extra_args,
-            } if self.executable() => {
-                if !pipeline_called(expr) {
-                    return Err(Outside::new(
-                        "a pipeline whose right side is not a call: the native path translates \
-                         `x |> f(args)`, where the left operand becomes the first argument of the \
-                         call; the call of a bare name is written `f(x)`",
-                        span,
-                    ));
-                }
-                let mut args = Vec::with_capacity(extra_args.len() + 1);
-                args.push((**input).clone());
-                args.extend(extra_args.iter().cloned());
-                let call = Spanned::new(
-                    ExprKind::Call {
-                        callee: callee.clone(),
-                        args,
-                        kwargs: Vec::new(),
-                    },
-                    span,
-                );
-                self.expr(&call, script)
-            }
+            } if self.executable() => self.pipeline(input, callee, extra_args, span, script),
             // A lambda without captures (AZ-0066, slice 1): a function of the
             // module, named through `fn.ref`.
             ExprKind::Lambda { params, body } if self.executable() => {
