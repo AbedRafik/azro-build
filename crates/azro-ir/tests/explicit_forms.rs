@@ -277,6 +277,7 @@ fn an_owner_crosses_no_function_boundary() {
                 Op::Call {
                     callee: FnName::from("g"),
                     args: vec![v("o")],
+                    catch: None,
                 },
             ),
         ],

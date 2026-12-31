@@ -531,6 +531,7 @@ fn has_result(op: &Op) -> bool {
 fn operands(op: &Op) -> Vec<&ValueId> {
     use Op::*;
     match op {
+        ErrTake | ErrCode => Vec::new(),
         ConstInt(_)
         | ConstFloat(_)
         | ConstBool(_)

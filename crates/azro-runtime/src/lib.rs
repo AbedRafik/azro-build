@@ -1246,6 +1246,148 @@ pub unsafe extern "C" fn azro_err_undefined_name(
     })
 }
 
+/// R42: `azro_status_t azro_err_take(azro_thread_t* ctx, azro_value_t* out)`.
+///
+/// Hands the pending error to generated code and clears the slot: `*out`
+/// receives the box `AZVK_STR` of a managed string holding the text of the
+/// error, rooted in a new handle slot of the thread (built as R18 builds its
+/// result, so R3 prints it, R18 concatenates it and R19 releases its handle).
+/// The text is host memory that the entry copies into the new object, so the
+/// collection the allocation may run moves nothing the entry holds. With no
+/// error pending the service records `AZ_ERR_INTERNAL` and returns it; a
+/// failed allocation records its own code (13, 14 or 15) in the slot already
+/// cleared. On a target without a managed heap the service raises the error
+/// 14.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `out` is a caller-owned
+/// 16-byte slot, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_take(ctx: *mut AzroThread, out: *mut AzroValue) -> i32 {
+    guarded(ctx, "azro_err_take", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let state = unsafe { &mut *ctx };
+        if state.pending_error == err::OK {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_take called without a pending error")),
+            );
+        }
+        let text = std::mem::take(&mut state.text);
+        state.pending_error = err::OK;
+        match heap::new_string(state, text.as_bytes()) {
+            Ok(string) => {
+                // The byte length above the kind byte, as R18 writes it.
+                let box_ = AzroValue {
+                    meta: u64::from(kind::STR) | ((text.len() as u64) << 8),
+                    payload: string.handle().bits(),
+                };
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = box_ };
+                err::OK
+            }
+            Err(error) => error.code(),
+        }
+    })
+}
+
+/// R43: `azro_status_t azro_err_restore(azro_thread_t* ctx, int32_t code, const azro_value_t* text)`.
+///
+/// Stores `code` and the bytes of the string box `*text` (a static or a
+/// managed string, read through its handle when it is managed) as the pending
+/// error, and returns the code: the re-raise of an error R42 took. The text
+/// copied into host memory is the restored error's; nothing is allocated on
+/// the managed heap and nothing collects (M3). The code 0, a null `text` and
+/// a box of another kind are `AZ_ERR_INTERNAL`.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `text` points to a box
+/// borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_restore(
+    ctx: *mut AzroThread,
+    code: i32,
+    text: *const AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_err_restore", || {
+        if code == err::OK {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_restore received the code 0")),
+            );
+        }
+        // SAFETY: `text` points to a box borrowed for the call.
+        let operand = unsafe { string_operand(text) };
+        let Some(operand) = operand else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_err_restore received a box that is not a string"
+                )),
+            );
+        };
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let read = match operand {
+            heap::StringOperand::Static(bytes) => Ok(bytes.to_vec()),
+            heap::StringOperand::Handle(handle) => {
+                heap::with_string_handle(unsafe { &mut *ctx }, handle, <[u8]>::to_vec)
+            }
+        };
+        match read {
+            Ok(bytes) => set_error(ctx, code, String::from_utf8_lossy(&bytes).into_owned()),
+            Err(_) => set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_err_restore received a string it cannot read"
+                )),
+            ),
+        }
+    })
+}
+
+/// R44: `azro_status_t azro_err_raise_value(azro_thread_t* ctx, const azro_value_t* v)`.
+///
+/// The `raise` of a value: stores the code 8 and `type error: <v>`, where
+/// `<v>` is the value as R3 prints it (`format_box`), and returns the code.
+/// The text is built in host memory: nothing is allocated on the managed heap
+/// and nothing collects (M3). A null `v` or a box `format_box` does not
+/// spell is `AZ_ERR_INTERNAL`.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `v` points to a box borrowed
+/// for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_raise_value(ctx: *mut AzroThread, v: *const AzroValue) -> i32 {
+    guarded(ctx, "azro_err_raise_value", || {
+        // SAFETY: `v` points to a box borrowed for the call.
+        let Some(value) = (unsafe { v.as_ref() }) else {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_raise_value received no box")),
+            );
+        };
+        match format_box(value) {
+            Ok(bytes) => {
+                let msg = String::from_utf8_lossy(&bytes).into_owned();
+                set_error(ctx, err::TYPE, RuntimeError::TypeError { msg }.to_string())
+            }
+            Err(detail) => set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_raise_value received {detail}")),
+            ),
+        }
+    })
+}
+
 /// The order of two byte strings as R17 defines it: the lexicographic order of
 /// their bytes (the order of the code points of two valid UTF-8 strings), a
 /// proper prefix being less than its extension; `-1`, 0 or 1. This is the
@@ -3837,6 +3979,118 @@ pub extern "C" fn main(
         }
     };
     std::process::exit(status)
+}
+
+/// The unit tests of R42 to R44. The take needs the managed heap, so its
+/// test runs on a target that carries it.
+#[cfg(test)]
+mod error_entries {
+    use super::*;
+
+    fn static_str(text: &str) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::STR_STATIC) | ((text.len() as u64) << 8),
+            payload: text.as_ptr() as u64,
+        }
+    }
+
+    fn context() -> Box<AzroThread> {
+        Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH))
+    }
+
+    #[test]
+    fn the_restore_stores_the_code_and_the_text_of_a_string_box() {
+        let mut ctx = context();
+        let text = static_str("arithmetic error: division by zero");
+        // SAFETY: `ctx` is a live thread state; `text` is borrowed for the call.
+        let status = unsafe { azro_err_restore(&mut *ctx, 1, &text) };
+        assert_eq!(status, 1);
+        assert_eq!(ctx.pending_error, 1);
+        assert_eq!(ctx.text, "arithmetic error: division by zero");
+    }
+
+    #[test]
+    fn the_restore_refuses_the_code_zero_and_a_box_that_is_no_string() {
+        let mut ctx = context();
+        let text = static_str("x");
+        let other = AzroValue {
+            meta: u64::from(kind::INT),
+            payload: 7,
+        };
+        // SAFETY: `ctx` is a live thread state; the boxes are borrowed.
+        unsafe {
+            assert_eq!(azro_err_restore(&mut *ctx, 0, &text), err::INTERNAL);
+            assert_eq!(azro_err_restore(&mut *ctx, 1, &other), err::INTERNAL);
+            assert_eq!(
+                azro_err_restore(&mut *ctx, 1, std::ptr::null()),
+                err::INTERNAL
+            );
+        }
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+    }
+
+    #[test]
+    fn a_raised_value_is_the_type_error_with_the_text_of_the_print() {
+        let cases: [(AzroValue, &str); 5] = [
+            (
+                AzroValue {
+                    meta: u64::from(kind::INT),
+                    payload: 3,
+                },
+                "3",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::FLOAT),
+                    payload: 2.5f64.to_bits(),
+                },
+                "2.5",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::BOOL),
+                    payload: 1,
+                },
+                "true",
+            ),
+            (
+                AzroValue {
+                    meta: u64::from(kind::NONE),
+                    payload: 0,
+                },
+                "null",
+            ),
+            (static_str("negative"), "negative"),
+        ];
+        for (value, printed) in cases {
+            let mut ctx = context();
+            // SAFETY: `ctx` is a live thread state; `value` is borrowed.
+            let status = unsafe { azro_err_raise_value(&mut *ctx, &value) };
+            assert_eq!(status, err::TYPE, "{printed}");
+            assert_eq!(ctx.pending_error, err::TYPE, "{printed}");
+            assert_eq!(ctx.text, format!("type error: {printed}"));
+        }
+    }
+
+    #[test]
+    fn the_take_without_a_pending_error_is_an_internal_error() {
+        let mut ctx = context();
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is a live thread state; `out` is a 16-byte slot.
+        let status = unsafe { azro_err_take(&mut *ctx, &mut out) };
+        assert_eq!(status, err::INTERNAL);
+        assert_eq!(ctx.pending_error, err::INTERNAL);
+        assert_eq!(
+            out,
+            AzroValue {
+                meta: 0,
+                payload: 0
+            }
+        );
+    }
 }
 
 #[cfg(test)]

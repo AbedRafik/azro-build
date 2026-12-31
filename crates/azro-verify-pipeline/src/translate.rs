@@ -886,6 +886,7 @@ pub fn stub(def: &FnDef, params: Vec<Param>, outside: &Outside, lines: &Lines) -
                 op: Op::Call {
                     callee: FnName::new(format!("<{}>", outside.construct)),
                     args: Vec::new(),
+                    catch: None,
                 },
                 loc,
             }],
@@ -7012,6 +7013,7 @@ impl<'a> Builder<'a> {
         let call = Op::Call {
             callee: FnName::new(name.clone()),
             args: values,
+            catch: None,
         };
         let dict = self.dict_callees.contains(name);
         let value = match self.results {

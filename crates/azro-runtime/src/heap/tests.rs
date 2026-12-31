@@ -167,6 +167,75 @@ mod scenarios {
         heap::with_string_bytes(ctx, string, |bytes| bytes.to_vec()).expect("the string reads")
     }
 
+    /// A static string box of `text`, as generated code holds a literal.
+    fn static_str(text: &'static str) -> crate::AzroValue {
+        crate::AzroValue {
+            meta: u64::from(crate::kind::STR_STATIC) | ((text.len() as u64) << 8),
+            payload: text.as_ptr() as u64,
+        }
+    }
+
+    /// R42 hands the text of a pending error back as a built string and
+    /// clears the slot; R43 then brings the error back with its code.
+    fn take_scenario() {
+        let mut ctx = bound(HEAP_BYTES);
+        let value = static_str("negative");
+        // SAFETY: `ctx` is a live thread state bound to the heap; `value` is
+        // borrowed for the call.
+        assert_eq!(
+            unsafe { crate::azro_err_raise_value(&mut *ctx, &value) },
+            err::TYPE
+        );
+        let mut out = crate::AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `out` is a 16-byte slot of the caller.
+        assert_eq!(
+            unsafe { crate::azro_err_take(&mut *ctx, &mut out) },
+            err::OK,
+            "{}",
+            ctx.text
+        );
+        assert_eq!(ctx.pending_error, err::OK);
+        assert_eq!(ctx.text, "");
+        assert_eq!(out.kind(), crate::kind::STR);
+        let read = heap::with_string_handle(&mut ctx, out.payload, <[u8]>::to_vec)
+            .expect("the taken string is live");
+        assert_eq!(read, b"type error: negative");
+        // SAFETY: `out` is the string box R42 built.
+        assert_eq!(
+            unsafe { crate::azro_err_restore(&mut *ctx, err::TYPE, &out) },
+            err::TYPE
+        );
+        assert_eq!(ctx.pending_error, err::TYPE);
+        assert_eq!(ctx.text, "type error: negative");
+        // SAFETY: the payload of `out` is the slot R42 rooted.
+        assert_eq!(
+            unsafe { crate::azro_rt_release_handle(&mut *ctx, out.payload) },
+            err::OK
+        );
+    }
+
+    #[test]
+    fn the_take_hands_the_text_back_as_a_managed_string_and_clears_the_slot() {
+        in_child_process(
+            "the_take_hands_the_text_back_as_a_managed_string_and_clears_the_slot",
+            take_scenario,
+        );
+    }
+
+    /// The same take under the hook that collects before every allocation:
+    /// the entry holds no managed object across the allocation of its result.
+    #[test]
+    fn the_take_allocates_its_string_under_a_collection_before_every_allocation() {
+        in_child_process_with(
+            "the_take_allocates_its_string_under_a_collection_before_every_allocation",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            take_scenario,
+        );
+    }
+
     #[test]
     fn string_allocated_rooted_and_read_back() {
         in_child_process("string_allocated_rooted_and_read_back", || {

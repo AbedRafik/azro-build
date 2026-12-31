@@ -80,7 +80,9 @@ fn function_without_positions(mut function: azro_ir::Function) -> azro_ir::Funct
             | Terminator::Ret { loc, .. }
             | Terminator::Raise { loc, .. }
             | Terminator::RaiseType { loc, .. }
-            | Terminator::RaiseUndefined { loc, .. } => *loc = ORIGIN,
+            | Terminator::RaiseUndefined { loc, .. }
+            | Terminator::RaiseErr { loc, .. }
+            | Terminator::RaiseValue { loc, .. } => *loc = ORIGIN,
             Terminator::RetErr => {}
         }
     }
@@ -111,7 +113,9 @@ fn locations(module: &azro_ir::Module) -> Vec<SourceLoc> {
                 | Terminator::Ret { loc, .. }
                 | Terminator::Raise { loc, .. }
                 | Terminator::RaiseType { loc, .. }
-                | Terminator::RaiseUndefined { loc, .. } => found.push(*loc),
+                | Terminator::RaiseUndefined { loc, .. }
+                | Terminator::RaiseErr { loc, .. }
+                | Terminator::RaiseValue { loc, .. } => found.push(*loc),
                 Terminator::RetErr => {}
             }
         }

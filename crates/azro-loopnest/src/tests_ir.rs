@@ -653,6 +653,7 @@ fn recognize_refuses_what_the_subset_does_not_admit() {
         Op::Call {
             callee: FnName::from("f"),
             args: vec![v("i1")],
+            catch: None,
         },
         6,
     ));

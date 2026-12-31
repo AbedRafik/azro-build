@@ -63,6 +63,7 @@ fn call(result: &str, ty: Type, callee: &str, args: &[&str]) -> Instruction {
         Op::Call {
             callee: FnName::new(callee.to_owned()),
             args: args.iter().map(|arg| v(arg)).collect(),
+            catch: None,
         },
     )
 }
