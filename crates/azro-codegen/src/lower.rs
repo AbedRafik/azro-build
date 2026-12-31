@@ -4140,8 +4140,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// stored carries the global handle. The frame releases its own handle at
     /// its exit, as it releases every handle it registered; the binding keeps
     /// the value alive, so a function calls the closure through the binding
-    /// once that frame is gone. A box without a handle (a scalar, a static
-    /// string, a lambda that captures nothing) is stored as it is.
+    /// once that frame is gone. The kind of the box decides at run time; a box
+    /// without a handle (a scalar, a static string, a function value that is
+    /// no closure) takes the store without a registration. A function value
+    /// `fn.ref` builds carries no handle by construction (a lambda that
+    /// captures nothing, a function of the file), so its store names no
+    /// registration at all.
     fn store_module_binding(
         &mut self,
         slot: &str,
@@ -4163,6 +4167,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             ));
         }
         let boxed = self.boxed_operand(operand, position)?;
+        if self
+            .definition(operand.as_str())
+            .is_some_and(|instruction| matches!(instruction.op, Op::FnRef { .. }))
+        {
+            return self
+                .builder
+                .build_store(global, boxed)
+                .map(|_| ())
+                .map_err(|error| self.llvm(position, error));
+        }
         let out = self.entry_alloca(self.abi.value, "global.out.")?;
         let out_handle = self.entry_alloca(self.abi.i64, "global.handle.")?;
         let register = self
