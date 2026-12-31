@@ -520,6 +520,7 @@ pub const LARGEST_INT: i64 = 9_223_372_036_854_775_807;
 /// A module of the fixtures: no slots, its functions.
 pub fn module(name: &str, functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: name.to_owned(),
         slots: Vec::<SlotDecl>::new(),
         functions,

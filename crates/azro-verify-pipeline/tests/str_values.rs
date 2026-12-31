@@ -42,6 +42,7 @@ fn translated(source: &str) -> Vec<Translated> {
 fn verified(source: &str) -> Result<(), VerifierError> {
     let functions = translated(source);
     let module = Module {
+        classes: Vec::new(),
         name: "str_values".to_owned(),
         slots: Vec::new(),
         functions: functions

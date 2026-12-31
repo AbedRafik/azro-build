@@ -58,6 +58,7 @@ fn module_reading(read: Op) -> Module {
         term: Terminator::RetErr,
     };
     Module {
+        classes: Vec::new(),
         name: "managed_kinds".to_owned(),
         slots: Vec::new(),
         functions: vec![Function {

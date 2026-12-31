@@ -419,13 +419,14 @@ fn a_received_list_a_callee_returns_is_not_taken_by_the_function_that_received_i
         4,
         "two kinds and two payloads:\n{sink}"
     );
-    // Eleven since AZ-0159: a tuple box carries a handle too, as a function
-    // box flagged as a closure does (AZ-0066, slice 2): four kinds per box
-    // and the comparison of the two handles.
+    // Fifteen since AZ-0158: a tuple box carries a handle too (AZ-0159), as
+    // a class box and an instance box do (AZ-0158) and a function box flagged
+    // as a closure does (AZ-0066, slice 2): six kinds per box and the
+    // comparison of the two handles.
     assert_eq!(
         count_text(&sink, "icmp eq i64"),
-        11,
-        "four kinds per box and the comparison of the two handles:\n{sink}"
+        15,
+        "six kinds per box and the comparison of the two handles:\n{sink}"
     );
     // The fourth `select` masks a global handle (AZ-0149): a returned box
     // carries one when a module-level binding holds its value, and the

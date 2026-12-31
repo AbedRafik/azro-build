@@ -149,6 +149,7 @@ fn function(name: &str, params: Vec<Param>, blocks: Vec<Block>) -> Function {
 
 fn module(functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: "analysis tests".to_string(),
         slots: Vec::new(),
         functions,

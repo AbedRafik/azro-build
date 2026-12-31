@@ -139,6 +139,7 @@ fn creation(captured: Vec<ValueId>) -> Instruction {
 
 fn module_of(functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: "closures".to_owned(),
         slots: Vec::new(),
         functions,

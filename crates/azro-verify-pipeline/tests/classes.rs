@@ -1,0 +1,391 @@
+//! The translation of a class (AZ-0158): a class declared at the top level
+//! of the file becomes a descriptor of the module, its methods functions of
+//! the module with `self` a box, and the statements of the body the five
+//! forms of the class — `class.new` at the declaration, `instance.new` at a
+//! call of the class, `instance.get`, `instance.set` and `instance.call` on
+//! an instance. Every module the translation gives passes the verifier of
+//! the Typed IR, and every refusal of the design is named where it stands.
+//! Runs without LLVM.
+
+use azro_ir::{Op, Type};
+use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
+
+fn translated(source: &str) -> Result<azro_ir::Module, Vec<TranslationDiagnostic>> {
+    let module = azro_parser::parse(source).expect("the source parses");
+    translate_module(&module, "program", source)
+}
+
+fn module_of(source: &str) -> azro_ir::Module {
+    let module = translated(source).unwrap_or_else(|diagnostics| {
+        panic!("refused: {diagnostics:?}");
+    });
+    azro_ir::verify::verify_module(&module).expect("the verifier accepts the module");
+    module
+}
+
+fn refusal(source: &str) -> TranslationDiagnostic {
+    let mut diagnostics = translated(source).expect_err("the source is refused");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    diagnostics.remove(0)
+}
+
+/// The function `name` of the module.
+fn function<'m>(module: &'m azro_ir::Module, name: &str) -> &'m azro_ir::Function {
+    module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == name)
+        .unwrap_or_else(|| panic!("no function {name}"))
+}
+
+/// The module body `@module`.
+fn body(module: &azro_ir::Module) -> &azro_ir::Function {
+    function(module, "module")
+}
+
+/// The operations of `function`, in order.
+fn ops(function: &azro_ir::Function) -> Vec<&Op> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .map(|instruction| &instruction.op)
+        .collect()
+}
+
+const POINT: &str = "class Point\n    fn __init__(self, x, y)\n        self.x = x\n        self.y = y\n    \
+                     fn sum(self)\n        return self.x + self.y\nlet p = Point(1, 2)\n? p.x\n? p.sum()\n\
+                     p.x = 10\n? p.sum()\n";
+
+#[test]
+fn a_class_of_the_top_level_is_a_descriptor_of_the_module() {
+    let module = module_of(POINT);
+    assert_eq!(module.classes.len(), 1);
+    let class = &module.classes[0];
+    assert_eq!(class.name.as_str(), "Point");
+    assert!(class.base.is_none());
+    // The shape: what the methods assign through `self`, in source order.
+    assert_eq!(class.fields, ["x", "y"]);
+    let methods: Vec<(&str, &str)> = class
+        .methods
+        .iter()
+        .map(|(name, function)| (name.as_str(), function.as_str()))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("__init__", "<class Point>.__init__"),
+            ("sum", "<class Point>.sum")
+        ]
+    );
+}
+
+#[test]
+fn every_method_is_a_function_of_the_module_whose_first_parameter_is_a_box() {
+    let module = module_of(POINT);
+    let init = function(&module, "<class Point>.__init__");
+    let params: Vec<(&str, Type)> = init
+        .params
+        .iter()
+        .map(|param| (param.name.as_str(), param.ty.clone()))
+        .collect();
+    assert_eq!(
+        params,
+        [
+            ("self.p", Type::Dynamic),
+            ("x.p", Type::Int),
+            ("y.p", Type::Int)
+        ]
+    );
+    // The constructor returns nothing; `sum` returns the int of its sum.
+    assert_eq!(init.result, Type::None);
+    let sum = function(&module, "<class Point>.sum");
+    assert_eq!(sum.params[0].name.as_str(), "self.p");
+    assert_eq!(sum.params[0].ty, Type::Dynamic);
+    assert_eq!(sum.result, Type::Int);
+    // No function of the file carries the bare name of a method.
+    assert!(module.functions.iter().all(|f| f.name.as_str() != "sum"));
+}
+
+#[test]
+fn the_methods_read_assign_and_call_through_the_instance_forms() {
+    let module = module_of(POINT);
+    let init = ops(function(&module, "<class Point>.__init__"));
+    assert!(
+        matches!(
+            init.as_slice(),
+            [
+                Op::Box { .. },
+                Op::InstanceSet { name: first, .. },
+                Op::Box { .. },
+                Op::InstanceSet { name, .. }
+            ] if first == "x" && name == "y"
+        ),
+        "{init:?}"
+    );
+    // `self.x + self.y`: two reads, two unboxes to `int`, one addition.
+    let sum = ops(function(&module, "<class Point>.sum"));
+    assert!(
+        matches!(
+            sum.as_slice(),
+            [
+                Op::InstanceGet { name, .. },
+                Op::InstanceGet { name: second, .. },
+                Op::Unbox { .. },
+                Op::Unbox { .. },
+                Op::Binary { .. }
+            ] if name == "x" && second == "y"
+        ),
+        "{sum:?}"
+    );
+}
+
+#[test]
+fn the_module_body_declares_constructs_reads_calls_and_stores() {
+    let module = module_of(POINT);
+    let ops = ops(body(&module));
+    let forms: Vec<&str> = ops
+        .iter()
+        .map(|op| match op {
+            Op::ClassNew { .. } => "class.new",
+            Op::InstanceNew { .. } => "instance.new",
+            Op::InstanceGet { .. } => "instance.get",
+            Op::InstanceSet { .. } => "instance.set",
+            Op::InstanceCall { .. } => "instance.call",
+            _ => "-",
+        })
+        .filter(|form| *form != "-")
+        .collect();
+    assert_eq!(
+        forms,
+        [
+            "class.new",
+            "instance.new",
+            "instance.get",
+            "instance.call",
+            "instance.set",
+            "instance.call"
+        ]
+    );
+    // The constructor takes the two boxed arguments.
+    let Some(Op::InstanceNew { class, args }) =
+        ops.iter().find(|op| matches!(op, Op::InstanceNew { .. }))
+    else {
+        unreachable!("the body constructs");
+    };
+    assert_eq!(class.as_str(), "c1");
+    assert_eq!(args.len(), 2);
+}
+
+#[test]
+fn a_subclass_takes_the_shape_and_the_table_of_its_base() {
+    let module = module_of(
+        "class Animal\n    fn __init__(self, name)\n        self.name = name\n    fn speak(self)\n        \
+         return self.name\nclass Dog(Animal)\n    fn speak(self)\n        return self.name\n    fn \
+         fetch(self, toy)\n        self.toy = toy\n        return self.toy\nlet d = Dog(\"Rex\")\n? d.speak()\n",
+    );
+    let dog = &module.classes[1];
+    assert_eq!(dog.name.as_str(), "Dog");
+    assert_eq!(dog.base.as_ref().map(|base| base.as_str()), Some("Animal"));
+    // The shape of the base first, then the names the subclass adds.
+    assert_eq!(dog.fields, ["name", "toy"]);
+    // The table of the base with the method of the class replacing the one
+    // of the same name, and the others appended.
+    let methods: Vec<(&str, &str)> = dog
+        .methods
+        .iter()
+        .map(|(name, function)| (name.as_str(), function.as_str()))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("__init__", "<class Animal>.__init__"),
+            ("speak", "<class Dog>.speak"),
+            ("fetch", "<class Dog>.fetch")
+        ]
+    );
+    // The declaration names its base: the class box of the base, read as
+    // the local of the body.
+    let ops = ops(body(&module));
+    assert!(matches!(
+        ops.as_slice(),
+        [Op::ClassNew { class: animal, base: None }, Op::ClassNew { class: dog, base: Some(base) }, ..]
+            if animal.as_str() == "Animal" && dog.as_str() == "Dog" && base.as_str() == "c1"
+    ));
+}
+
+#[test]
+fn the_method_of_a_base_is_applied_through_the_name_of_its_class() {
+    let module = module_of(
+        "class Animal\n    fn __init__(self, name)\n        self.name = name\n    fn speak(self)\n        \
+         return self.name\nclass Dog(Animal)\n    fn speak(self)\n        return self.name\nlet a = \
+         Animal(\"Rex\")\nlet d = Dog(\"Rex\")\n? Animal.speak(d)\n? Dog.speak(a)\n",
+    );
+    let ops = ops(body(&module));
+    // `fn.ref` of the method, then a call through its value with the
+    // argument as written.
+    let pairs: Vec<(&str, String)> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::FnRef { callee } => Some(("fn.ref", callee.as_str().to_owned())),
+            Op::DynCall { args, .. } => Some(("dyn.call", args.len().to_string())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("fn.ref", "<class Animal>".to_owned() + ".speak"),
+            ("dyn.call", "1".to_owned()),
+            ("fn.ref", "<class Dog>".to_owned() + ".speak"),
+            ("dyn.call", "1".to_owned())
+        ]
+    );
+    // No `instance.call`: the receiver is a class, not an instance.
+    assert!(!ops.iter().any(|op| matches!(op, Op::InstanceCall { .. })));
+}
+
+#[test]
+fn a_function_constructs_through_a_class_binding_and_reads_an_instance_binding() {
+    let module = module_of(
+        "class Point\n    fn __init__(self, x)\n        self.x = x\n    fn get(self)\n        return \
+         self.x\nlet p = Point(7)\nfn read()\n    return p.x\nfn make(x)\n    let q = Point(x)\n    return \
+         q.get()\n? read()\n? make(3)\np.x = 9\n? read()\n",
+    );
+    let read = ops(function(&module, "read"));
+    assert!(matches!(
+        read.as_slice(),
+        [
+            Op::LoadGlobal { slot },
+            Op::InstanceGet { name, .. }
+        ] if slot.as_str() == "global.p" && name == "x"
+    ));
+    let make = ops(function(&module, "make"));
+    // The class box comes from the slot of the binding of the module.
+    assert!(matches!(
+        make.as_slice(),
+        [
+            Op::LoadGlobal { slot },
+            Op::Box { .. },
+            Op::InstanceNew { .. },
+            Op::InstanceCall { name, .. }
+        ] if slot.as_str() == "global.Point" && name == "get"
+    ));
+    // The body gives both bindings to their module-level slot, and the store
+    // made at the top level is an `instance.set` on the instance of a known
+    // class.
+    let ops = ops(body(&module));
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, Op::StoreBox { .. }))
+            .count(),
+        2
+    );
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        Op::InstanceSet { name, .. } if name == "x"
+    )));
+}
+
+#[test]
+fn a_class_without_methods_and_a_method_without_parameters_after_self_translate() {
+    let module = module_of("class Empty\n    pass\nlet e = Empty()\n? e\n");
+    assert_eq!(module.classes[0].fields, Vec::<String>::new());
+    assert!(module.classes[0].methods.is_empty());
+    // Printing an instance is a print of its box.
+    assert!(
+        matches!(ops(body(&module)).as_slice(), [Op::ClassNew { .. }, Op::InstanceNew { args, .. }, Op::Print { .. }] if args.is_empty())
+    );
+}
+
+#[test]
+fn a_class_declared_twice_is_refused_by_name() {
+    let diagnostic = refusal("class Point\n    pass\nclass Point\n    pass\n");
+    assert_eq!(diagnostic.function, "module");
+    assert_eq!(
+        diagnostic.message,
+        "a class `Point`, declared twice in the file"
+    );
+    assert_eq!((diagnostic.line, diagnostic.column), (3, 1));
+}
+
+#[test]
+fn a_method_declared_twice_is_refused_by_name() {
+    let diagnostic = refusal(
+        "class Point\n    fn get(self)\n        return 1\n    fn get(self)\n        return 2\n",
+    );
+    assert_eq!(
+        diagnostic.message,
+        "the method `get` of the class `Point`, declared twice"
+    );
+    assert_eq!((diagnostic.line, diagnostic.column), (4, 5));
+}
+
+#[test]
+fn a_parameter_of_a_method_follows_the_signature_of_a_function_of_the_file() {
+    // The annotation `str` is admitted; a default value is refused as it is
+    // for a function: the pre-scan of the classes refuses it, a diagnostic
+    // of the module body at the method.
+    let diagnostic = refusal("class Point\n    fn get(self, x = 1)\n        return x\n");
+    assert_eq!(diagnostic.function, "module");
+    assert_eq!(
+        diagnostic.message,
+        "the parameter `x`, which has a default value"
+    );
+    assert_eq!((diagnostic.line, diagnostic.column), (2, 5));
+    let module = module_of(
+        "class Point\n    fn get(self, s: str)\n        return s\nlet p = Point()\n? p.get(\"a\")\n",
+    );
+    let params: Vec<Type> = function(&module, "<class Point>.get")
+        .params
+        .iter()
+        .map(|param| param.ty.clone())
+        .collect();
+    assert_eq!(params, [Type::Dynamic, Type::Str]);
+}
+
+#[test]
+fn an_attribute_of_a_class_box_is_outside_the_slice() {
+    // `Point.sum` as a value: the attribute of a class box stays a field
+    // access; the method is reached through an instance or through a call.
+    let diagnostic =
+        refusal("class Point\n    fn get(self)\n        return 1\nlet f = Point.get\n");
+    assert_eq!(diagnostic.message, "a field access");
+    assert_eq!((diagnostic.line, diagnostic.column), (4, 9));
+}
+
+#[test]
+fn an_instance_is_compared_by_identity_and_by_equality_through_the_runtime() {
+    let module =
+        module_of("class Point\n    pass\nlet p = Point()\nlet q = Point()\n? p is q\n? p == q\n");
+    let ops = ops(body(&module));
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, Op::DynBinop { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn the_verification_still_refuses_a_class_by_name() {
+    // The gate of a verified file admits no class: the module body is
+    // refused as the top level names it.
+    let source = "@verify all\nfn small(n)\n    return n + 1\nclass Point:\n    pass\n? small(3)\n";
+    let module = azro_parser::parse(source).expect("the source parses");
+    let report = azro_verify_pipeline::verify_module(
+        &module,
+        &azro_analysis::edition::Edition::default(),
+        source,
+    );
+    assert!(!report.artifact_permitted);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message == "a class definition"
+                && diagnostic.function == "module"),
+        "{:?}",
+        report.diagnostics
+    );
+}

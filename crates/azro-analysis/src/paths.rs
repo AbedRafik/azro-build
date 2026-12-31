@@ -722,6 +722,14 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::FnClosure { .. } => Some(Sym::Tainted("fn.closure".to_owned())),
         Op::ClosureGet { .. } => Some(Sym::Tainted("closure.get".to_owned())),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Sym::Tainted("list.*".to_owned())),
+        // The class forms (AZ-0158) decide nothing: a class object, an
+        // instance, a read attribute and the result of a method are tainted,
+        // as a value read from a collection is; a store defines nothing.
+        Op::ClassNew { .. }
+        | Op::InstanceNew { .. }
+        | Op::InstanceGet { .. }
+        | Op::InstanceCall { .. } => Some(Sym::Tainted("class.*".to_owned())),
+        Op::InstanceSet { .. } => None,
     };
     put(path, instr, value);
 }

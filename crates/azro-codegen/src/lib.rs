@@ -263,6 +263,7 @@ mod stub_tests {
     #[test]
     fn the_stub_refuses_to_compile_without_llvm() {
         let module = azro_ir::Module {
+            classes: Vec::new(),
             name: "stub".to_owned(),
             slots: Vec::new(),
             functions: Vec::new(),

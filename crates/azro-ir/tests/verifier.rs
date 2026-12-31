@@ -246,6 +246,7 @@ fn plain(name: &str, result: Type, instrs: Vec<Instruction>, term: Terminator) -
 
 fn module_of(functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: "verifier".to_owned(),
         slots: vec![],
         functions,
@@ -254,6 +255,7 @@ fn module_of(functions: Vec<Function>) -> Module {
 
 fn with_slots(slots: Vec<SlotDecl>, functions: Vec<Function>) -> Module {
     Module {
+        classes: Vec::new(),
         name: "verifier".to_owned(),
         slots,
         functions,
@@ -1384,6 +1386,7 @@ fn listing_6_2_module() -> Module {
         comment: Some("function names are module-level bindings".to_owned()),
     };
     Module {
+        classes: Vec::new(),
         name: "example".to_owned(),
         slots: vec![slot],
         functions: vec![twice, body],

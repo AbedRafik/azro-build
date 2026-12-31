@@ -49,7 +49,8 @@ use super::object::{self, DICT_SLOT_OFFSET, HEADER_BYTES, LIST_SLOT_OFFSET};
 use super::state;
 use super::{
     COLLECTION_LIMIT, Element, FIRST_LIST_CAPACITY, MAX_COMPARISON_DEPTH, MAX_DICT_CAPACITY,
-    ManagedDict, ManagedEnvironment, ManagedList, ManagedString, NO_HANDLE, STRING_CHAR_LIMIT,
+    ManagedClass, ManagedDict, ManagedEnvironment, ManagedInstance, ManagedList, ManagedString,
+    NO_HANDLE, STRING_CHAR_LIMIT,
 };
 use crate::explicit::rooted::{ManagedRef, RootHandle, Rooted};
 use crate::explicit::status::Status;
@@ -342,16 +343,23 @@ pub fn dict_reference(
 }
 
 /// The reference the handle `handle` names when its object is of a kind that
-/// carries a handle (`AZVK_STR`, `AZVK_LIST`, `AZVK_DICT`): what the global
-/// root table accepts ([`global_register`] and [`global_store`], which check
-/// the kind of their source alike; V-2 of the review VERIFY-66). A value of
+/// carries a handle (`AZVK_STR`, `AZVK_LIST`, `AZVK_DICT`, `AZVK_CLASS`,
+/// `AZVK_INSTANCE`, the environment of a closure): what the global root
+/// table accepts ([`global_register`] and [`global_store`], which check the
+/// kind of their source alike; V-2 of the review VERIFY-66). A value of
 /// another kind is refused and nothing is written.
 fn handle_carrying_reference(ctx: &AzroThread, handle: u64) -> Result<ManagedRef, HeapError> {
     let reference = reference_of_handle(ctx, handle)?;
     let address = address_of(reference)?;
     if !matches!(
         object::header_kind(header_at(address)),
-        kind::STR | kind::LIST | kind::TUPLE | kind::DICT | kind::ENVIRONMENT
+        kind::STR
+            | kind::LIST
+            | kind::TUPLE
+            | kind::DICT
+            | kind::ENVIRONMENT
+            | kind::CLASS
+            | kind::INSTANCE
     ) {
         return Err(HeapError::Runtime(
             "a value of a kind that carries no handle was given to the global root table"
@@ -935,12 +943,13 @@ pub fn element_of_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Element
 }
 
 /// Whether the box `value` carries a handle in its payload: a managed
-/// string, a list, a dict, or a function box flagged as a closure, whose
-/// handle names the environment (AZ-0066, slice 2).
+/// string, a list, a dict, a class, an instance (AZ-0158), or a function box
+/// flagged as a closure, whose handle names the environment (AZ-0066, slice
+/// 2).
 fn carries_handle(value: &AzroValue) -> bool {
     matches!(
         value.kind(),
-        kind::STR | kind::LIST | kind::TUPLE | kind::DICT
+        kind::STR | kind::LIST | kind::TUPLE | kind::DICT | kind::CLASS | kind::INSTANCE
     ) || (value.kind() == kind::FUNCTION && value.meta & kind::FUNCTION_CLOSURE != 0)
 }
 
@@ -962,7 +971,13 @@ fn element_of_box_unrecorded(ctx: &AzroThread, value: &AzroValue) -> Result<Elem
         kind::FUNCTION if value.meta & kind::FUNCTION_CLOSURE == 0 => {
             Ok(Element::immediate(value.meta, value.payload))
         }
-        kind::STR | kind::LIST | kind::TUPLE | kind::DICT | kind::FUNCTION => {
+        kind::STR
+        | kind::LIST
+        | kind::TUPLE
+        | kind::DICT
+        | kind::CLASS
+        | kind::INSTANCE
+        | kind::FUNCTION => {
             let reference = reference_of_handle(ctx, value.payload)?;
             let address = address_of(reference)?;
             let expected = if value.kind() == kind::FUNCTION {
@@ -1259,16 +1274,51 @@ pub fn same_object(a: &Element, b: &Element) -> Result<bool, HeapError> {
 /// numbers compare as `double`s, as the table of the keys of a dict does (A11,
 /// the decision (161)); two strings compare by their bytes, static or managed
 /// alike; two lists are equal when their elements are equal in order; two
-/// dicts when every key of one is a key of the other with an equal value; a
-/// function is equal to itself alone; values of different families are never
-/// equal. Two references to one object are equal without a walk, which ends
-/// the comparison of a container that contains itself; a path of distinct
-/// containers nested deeper than [`MAX_COMPARISON_DEPTH`] is
+/// dicts when every key of one is a key of the other with an equal value; two
+/// tuples met inside the walk (elements of a list or of a tuple) when their
+/// elements are equal in order, as the retired interpreter answers for
+/// `[(1, 2)] == [(1, 2)]` and `(1, 2) in [(1, 2)]` (AZ-0159, the decision
+/// (472)); a list and a tuple are never equal, whatever their elements; a
+/// function is equal to itself alone; a class, which is a reference to one
+/// object, is equal to itself alone (AZ-0158); values of different families
+/// are never equal. Two tuples as OPERANDS of R35 are refused by the service
+/// before this walk, with the type error the interpreter raised; an instance
+/// operand is refused before the walk, and an instance met inside it, with
+/// the type error of the retired interpreter (the decision (454)): never a
+/// silent `false`. Two references to one object are equal without a walk,
+/// which ends the comparison of a container that contains itself; a path of
+/// distinct containers nested deeper than [`MAX_COMPARISON_DEPTH`] is
 /// [`HeapError::ComparisonTooDeep`]. Reads the heap through the references
 /// the elements carry, valid for the call (M2): allocates nothing, never
 /// collects (M3), no store, no barrier.
 pub fn values_equal(ctx: &AzroThread, a: &Element, b: &Element) -> Result<bool, HeapError> {
+    // An instance operand is refused before any walk (AZ-0158, the decision
+    // (454)): the retired interpreter raised the type error of an operator
+    // it does not define, where the fallback of the walk would answer
+    // `false` silently.
+    refuse_instance_operands(a, b)?;
     equal_within(ctx, a, b, MAX_COMPARISON_DEPTH)
+}
+
+/// The refusal of two elements one of which is an instance under `==`: the
+/// kinds of the two, left first, as the retired interpreter named them.
+fn refuse_instance_operands(a: &Element, b: &Element) -> Result<(), HeapError> {
+    if a.meta as u8 == kind::INSTANCE || b.meta as u8 == kind::INSTANCE {
+        // Built out of line: the walk of R35 recurses to its depth limit,
+        // and the strings of the error must not widen its frames.
+        return Err(unsupported_operands(a, b));
+    }
+    Ok(())
+}
+
+/// The refusal of two elements one of which is an instance, with the kinds of
+/// the two as the retired interpreter named them.
+#[inline(never)]
+fn unsupported_operands(a: &Element, b: &Element) -> HeapError {
+    HeapError::instance_operands(
+        crate::kind_name(a.meta as u8),
+        crate::kind_name(b.meta as u8),
+    )
 }
 
 /// [`values_equal`] at the depth `depth` left to walk.
@@ -1302,7 +1352,10 @@ fn equal_within(
             let b_bytes = key_bytes(ctx, b.meta, b.payload, b.reference)?;
             a_bytes == b_bytes
         }
-        (kind::LIST, kind::LIST) => {
+        // Two lists, or two tuples met inside the walk (AZ-0159, the decision
+        // (472)): the walk of the elements decides. A list beside a tuple
+        // falls to the last arm and is never equal.
+        (kind::LIST, kind::LIST) | (kind::TUPLE, kind::TUPLE) => {
             if a.reference.bits() == b.reference.bits() {
                 true
             } else {
@@ -1319,21 +1372,34 @@ fn equal_within(
         (kind::FUNCTION, kind::FUNCTION) | (kind::NATIVE_FUNCTION, kind::NATIVE_FUNCTION) => {
             a.meta == b.meta && a.payload == b.payload
         }
+        // A class is a reference to one object, equal to itself without a
+        // walk and to no other class (AZ-0158), as a list box is.
+        (kind::CLASS, kind::CLASS) => a.reference.bits() == b.reference.bits(),
+        // An instance met inside the walk is refused as an operand is: two
+        // containers holding instances never compare equal by a silent
+        // fallback (the decision (454)). The check is an arm of the match,
+        // not a call, so the recursion of the walk grows no deeper.
+        (kind::INSTANCE, _) | (_, kind::INSTANCE) => {
+            return Err(unsupported_operands(a, b));
+        }
         _ => false,
     })
 }
 
-/// Whether the lists whose containers are the references `a` and `b` hold
-/// equal elements in the same order: the counts first, then each pair
-/// through [`equal_within`].
+/// Whether the lists, or the tuples, whose containers are the references `a`
+/// and `b` hold equal elements in the same order: the counts first, then each
+/// pair through [`equal_within`]. The two containers are of one kind, a list
+/// or a tuple, since a list beside a tuple was answered `false` before the
+/// walk; the kind of each is read from its header, admitting 6 and 8 alike
+/// (the layouts are the same, AZ-0159).
 fn lists_equal(
     ctx: &AzroThread,
     a: ManagedRef,
     b: ManagedRef,
     depth: usize,
 ) -> Result<bool, HeapError> {
-    let a = container_of_kind(a, kind::LIST, "an element of kind list")?;
-    let b = container_of_kind(b, kind::LIST, "an element of kind list")?;
+    let a = sequence_of_kind(a, "an element of kind list or tuple")?;
+    let b = sequence_of_kind(b, "an element of kind list or tuple")?;
     let count = count_of(a)?;
     if count != count_of(b)? {
         return Ok(false);
@@ -1414,6 +1480,20 @@ fn container_of_kind(
 ) -> Result<ManagedRef, HeapError> {
     let address = address_of(reference)?;
     if object::header_kind(header_at(address)) != expected {
+        return Err(HeapError::Runtime(format!("{what} names another kind")));
+    }
+    Ok(reference)
+}
+
+/// The container `reference` names when its header carries the kind of a list
+/// (6) or of a tuple (8), the two kinds the walk of [`lists_equal`] reads
+/// alike; otherwise an internal error of the runtime naming `what`.
+fn sequence_of_kind(reference: ManagedRef, what: &str) -> Result<ManagedRef, HeapError> {
+    let address = address_of(reference)?;
+    if !matches!(
+        object::header_kind(header_at(address)),
+        kind::LIST | kind::TUPLE
+    ) {
         return Err(HeapError::Runtime(format!("{what} names another kind")));
     }
     Ok(reference)
@@ -2466,6 +2546,320 @@ fn environment_address(
     if object::header_kind(header_at(address)) != kind::ENVIRONMENT {
         return Err(HeapError::Runtime(
             "a handle to the environment of a closure names an object of another kind".to_owned(),
+        ));
+    }
+    Ok(address)
+}
+
+/// Creates a class object (AZ-0158, R46; the decision (448)) over the static
+/// class descriptor at `descriptor`, with the reference of its base class
+/// object in its base slot (`base` names a class box, or is `None` for a class
+/// without a base), and roots it in a new handle slot of `ctx`. The word that
+/// names the descriptor is an immediate, written before the object is rooted;
+/// the base slot is a reference word, stored through the barrier of LXR once
+/// the object is rooted, from the reference the base box names **after** the
+/// allocation, which may run a pause that moved the base (M1, M2). A base box
+/// that is no class box is an internal error of the runtime, and the creation
+/// then roots nothing (A4). An exhausted heap is [`HeapError::OutOfMemory`].
+pub fn new_class(
+    ctx: &mut AzroThread,
+    descriptor: u64,
+    base: Option<&AzroValue>,
+) -> Result<Rooted<ManagedClass>, HeapError> {
+    let address = alloc_object(ctx, kind::CLASS, 0, object::CLASS_BYTES, |address| {
+        // SAFETY: the allocation covers the header word, the descriptor word
+        // and the base slot.
+        unsafe {
+            (address + object::CLASS_DESCRIPTOR_OFFSET).store(descriptor);
+            (address + object::CLASS_BASE_OFFSET).store(0u64);
+        }
+    })?;
+    let rooted = root_new_object::<ManagedClass>(ctx, address);
+    if let Some(base) = base {
+        // Resolved again right before the store: the allocation above may
+        // have run a pause that moved the base class object (M1, M2).
+        let named = element_of_box_unrecorded(ctx, base).and_then(|element| {
+            if element.reference.bits() == 0 || element.meta as u8 != kind::CLASS {
+                return Err(HeapError::Runtime(
+                    "the base of a class is not a class box".to_owned(),
+                ));
+            }
+            store_reference_word(
+                ctx,
+                address,
+                object::CLASS_BASE_OFFSET,
+                element.reference.bits(),
+            )
+        });
+        if let Err(error) = named {
+            // A4: a class that was not created roots nothing.
+            let _ = rooted.remove(ctx);
+            return Err(error);
+        }
+    }
+    Ok(rooted)
+}
+
+/// The class the handle `handle` names (the `payload` of a box of kind
+/// `AZVK_CLASS`): a view on the slot of the caller, which keeps owning it.
+/// The handle names a slot of the root structure of the calling thread or, for
+/// a class held by a module-level binding, a slot of the global root table
+/// (AZ-0149), through [`reference_of_handle`]. The handle must name a live
+/// slot holding a class object; any other is an internal error of the
+/// runtime. Allocates nothing, never collects (M3).
+pub fn class_of_handle(
+    ctx: &mut AzroThread,
+    handle: u64,
+) -> Result<Rooted<ManagedClass>, HeapError> {
+    let class = Rooted::<ManagedClass>::from_handle(RootHandle::from_bits(handle));
+    class_address(ctx, &class).map_err(|error| fail(ctx, error))?;
+    Ok(class)
+}
+
+/// The instance the handle `handle` names (the `payload` of a box of kind
+/// `AZVK_INSTANCE`), checked as [`class_of_handle`] checks a class. The
+/// handle may name a slot of the global root table (AZ-0149). Allocates
+/// nothing, never collects (M3).
+pub fn instance_of_handle(
+    ctx: &mut AzroThread,
+    handle: u64,
+) -> Result<Rooted<ManagedInstance>, HeapError> {
+    let instance = Rooted::<ManagedInstance>::from_handle(RootHandle::from_bits(handle));
+    instance_address(ctx, &instance).map_err(|error| fail(ctx, error))?;
+    Ok(instance)
+}
+
+/// The address of the static class descriptor the class object `class` names,
+/// read through its handle: an immediate that never moves. Allocates nothing,
+/// never collects (M3).
+pub fn class_descriptor(
+    ctx: &mut AzroThread,
+    class: &Rooted<ManagedClass>,
+) -> Result<u64, HeapError> {
+    let address = class_address(ctx, class).map_err(|error| fail(ctx, error))?;
+    // SAFETY: the object is a live class object; its second word names the
+    // static descriptor.
+    Ok(unsafe { (address + object::CLASS_DESCRIPTOR_OFFSET).load::<u64>() })
+}
+
+/// The address of the static class descriptor of the class object `reference`
+/// names; for the print of an instance an element holds. Allocates nothing,
+/// never collects.
+pub fn class_descriptor_of(ctx: &mut AzroThread, reference: ManagedRef) -> Result<u64, HeapError> {
+    let address = address_of(reference).map_err(|error| fail(ctx, error))?;
+    if object::header_kind(header_at(address)) != kind::CLASS {
+        return Err(fail(
+            ctx,
+            HeapError::Runtime("a reference to a class names an object of another kind".to_owned()),
+        ));
+    }
+    // SAFETY: the object is a live class object; its second word names the
+    // static descriptor.
+    Ok(unsafe { (address + object::CLASS_DESCRIPTOR_OFFSET).load::<u64>() })
+}
+
+/// The reference of the base class object of the class `class`, or `None`
+/// when the class has no base: its one reference slot, read through the
+/// handle. The reference is valid until the next collection-capable call
+/// (M2). Allocates nothing, never collects (M3).
+pub fn class_base(
+    ctx: &mut AzroThread,
+    class: &Rooted<ManagedClass>,
+) -> Result<Option<ManagedRef>, HeapError> {
+    let address = class_address(ctx, class).map_err(|error| fail(ctx, error))?;
+    // SAFETY: the base slot is the third word of a live class object; it is
+    // loaded atomically, as its store is.
+    let word = unsafe { atomic_word(address + object::CLASS_BASE_OFFSET).load(Ordering::Relaxed) };
+    Ok((word != 0).then(|| ManagedRef::from_bits(word)))
+}
+
+/// Creates an instance (AZ-0158, R47) of the class the box `class` names,
+/// holding `fields` fields that all read unassigned, and roots it in a new
+/// handle slot of `ctx`. The object is the environment layout over the class
+/// reference: the word at offset 8 holds the reference of the class object, a
+/// slot stored through the barrier of LXR once the object is rooted, from the
+/// reference the class box names **after** the allocation, which may run a
+/// pause that moved the class object (M1, M2); the field words are zero over
+/// their whole extent, so a field reads `AZVK_INVALID` until its first store.
+/// A count over [`COLLECTION_LIMIT`] is the error 13, tested before anything
+/// is allocated. A class box that names no class object is an internal error
+/// of the runtime, and the creation then roots nothing (A4). An exhausted
+/// heap is [`HeapError::OutOfMemory`].
+pub fn new_instance(
+    ctx: &mut AzroThread,
+    class: &AzroValue,
+    fields: usize,
+) -> Result<Rooted<ManagedInstance>, HeapError> {
+    if fields > COLLECTION_LIMIT {
+        return Err(fail(
+            ctx,
+            HeapError::SizeLimit {
+                limit: COLLECTION_LIMIT,
+            },
+        ));
+    }
+    let address = alloc_object(
+        ctx,
+        kind::INSTANCE,
+        fields as u64,
+        object::instance_bytes(fields),
+        |address| {
+            // SAFETY: the allocation covers the header word, the class word
+            // and the three arrays, which are zeroed over their extent.
+            unsafe {
+                (address + object::INSTANCE_CLASS_OFFSET).store(0u64);
+                let first = address + HEADER_BYTES + object::OBJECT_ALIGN;
+                std::ptr::write_bytes(
+                    first.to_mut_ptr::<u64>(),
+                    0,
+                    object::LIST_ENTRY_WORDS * fields,
+                );
+            }
+        },
+    )?;
+    let rooted = root_new_object::<ManagedInstance>(ctx, address);
+    // Resolved again right before the store: the allocation above may have
+    // run a pause that moved the class object (M1, M2).
+    let named = element_of_box_unrecorded(ctx, class).and_then(|element| {
+        if element.reference.bits() == 0 || element.meta as u8 != kind::CLASS {
+            return Err(HeapError::Runtime(
+                "the class of an instance is not a class box".to_owned(),
+            ));
+        }
+        store_reference_word(
+            ctx,
+            address,
+            object::INSTANCE_CLASS_OFFSET,
+            element.reference.bits(),
+        )
+    });
+    if let Err(error) = named {
+        // A4: an instance that was not created roots nothing.
+        let _ = rooted.remove(ctx);
+        return Err(fail(ctx, error));
+    }
+    Ok(rooted)
+}
+
+/// The reference of the class object of the instance `instance`: the word at
+/// offset 8, read through the handle of the instance. The reference is valid
+/// until the next collection-capable call (M2): the class object lives as
+/// long as the instance, which names it from a slot the collector rewrites.
+/// Allocates nothing, never collects (M3).
+pub fn instance_class(
+    ctx: &mut AzroThread,
+    instance: &Rooted<ManagedInstance>,
+) -> Result<ManagedRef, HeapError> {
+    let address = instance_address(ctx, instance).map_err(|error| fail(ctx, error))?;
+    // SAFETY: the class word is the second word of a live instance; it is
+    // loaded atomically, as its store is.
+    let word =
+        unsafe { atomic_word(address + object::INSTANCE_CLASS_OFFSET).load(Ordering::Relaxed) };
+    if word == 0 {
+        return Err(fail(
+            ctx,
+            HeapError::Runtime("an instance names no class object".to_owned()),
+        ));
+    }
+    Ok(ManagedRef::from_bits(word))
+}
+
+/// The number of fields of the instance `instance`: the data bits of its
+/// header word, through its handle. Allocates nothing, never collects (M3).
+pub fn instance_field_count(
+    ctx: &mut AzroThread,
+    instance: &Rooted<ManagedInstance>,
+) -> Result<usize, HeapError> {
+    let address = instance_address(ctx, instance).map_err(|error| fail(ctx, error))?;
+    Ok(object::header_data(header_at(address)) as usize)
+}
+
+/// Reads the field at `index` of the instance `instance`: its two words and
+/// the reference of its object, as [`environment_get`] reads a captured value;
+/// a field not yet assigned reads `AZVK_INVALID` in `meta`. An index out of
+/// range is an internal error of the runtime. Allocates nothing on the
+/// managed heap and never collects (M3): a reference the field carries is
+/// valid until the next collection-capable call.
+pub fn instance_get(
+    ctx: &mut AzroThread,
+    instance: &Rooted<ManagedInstance>,
+    index: usize,
+) -> Result<Element, HeapError> {
+    let address = instance_address(ctx, instance).map_err(|error| fail(ctx, error))?;
+    let count = object::header_data(header_at(address)) as usize;
+    if index >= count {
+        return Err(fail(ctx, out_of_range(index, count)));
+    }
+    let [meta, payload, reference] = object::instance_field_offsets(count, index);
+    // SAFETY: the index is below the count, so the three words are within the
+    // object; the reference word is loaded atomically, as its stores are.
+    Ok(unsafe {
+        Element {
+            meta: (address + meta).load::<u64>(),
+            payload: (address + payload).load::<u64>(),
+            reference: ManagedRef::from_bits(
+                atomic_word(address + reference).load(Ordering::Relaxed),
+            ),
+        }
+    })
+}
+
+/// Stores `element` into the field at `index` of the instance `instance`
+/// (R49 in the heap): the two words of the box as plain words, and the
+/// reference word through the barrier of LXR before its atomic store
+/// ([`store_words_at`] gives the rule). An index out of range is an internal
+/// error of the runtime and changes nothing. Allocates nothing, never
+/// collects (M3).
+pub fn instance_set(
+    ctx: &mut AzroThread,
+    instance: &Rooted<ManagedInstance>,
+    index: usize,
+    element: Element,
+) -> Result<(), HeapError> {
+    let address = instance_address(ctx, instance).map_err(|error| fail(ctx, error))?;
+    let count = object::header_data(header_at(address)) as usize;
+    if index >= count {
+        return Err(fail(ctx, out_of_range(index, count)));
+    }
+    store_words_at(
+        ctx,
+        address,
+        object::instance_field_offsets(count, index),
+        element.meta,
+        element.payload,
+        element.reference.bits(),
+    )
+    .map_err(|error| fail(ctx, error))
+}
+
+/// The address of the class object `class` names through its handle, which
+/// must name a live object of the kind. The handle names a slot of the root
+/// structure of the calling thread or a slot of the global root table, for a
+/// class held by a module-level binding (AZ-0149): the services of a class
+/// resolve it through [`reference_of_handle`], as those of a closure do.
+fn class_address(ctx: &mut AzroThread, class: &Rooted<ManagedClass>) -> Result<Address, HeapError> {
+    let reference = reference_of_handle(ctx, class.handle().bits())?;
+    let address = address_of(reference)?;
+    if object::header_kind(header_at(address)) != kind::CLASS {
+        return Err(HeapError::Runtime(
+            "a handle to a class names an object of another kind".to_owned(),
+        ));
+    }
+    Ok(address)
+}
+
+/// The address of the instance `instance` names through its handle, which
+/// must name a live object of the kind; the handle may be a global one
+/// (AZ-0149), as for [`class_address`].
+fn instance_address(
+    ctx: &mut AzroThread,
+    instance: &Rooted<ManagedInstance>,
+) -> Result<Address, HeapError> {
+    let reference = reference_of_handle(ctx, instance.handle().bits())?;
+    let address = address_of(reference)?;
+    if object::header_kind(header_at(address)) != kind::INSTANCE {
+        return Err(HeapError::Runtime(
+            "a handle to an instance names an object of another kind".to_owned(),
         ));
     }
     Ok(address)

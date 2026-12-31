@@ -733,7 +733,14 @@ impl<'a> Recognizer<'a> {
             | Op::ListFilter { .. }
             | Op::FnClosure { .. }
             | Op::ClosureGet { .. }
-            | Op::FnRef { .. } => Err(at!(Unsupported)),
+            | Op::FnRef { .. }
+            // The class forms (AZ-0158): refused as Unsupported, as every form
+            // outside the subset the loop nest models is.
+            | Op::ClassNew { .. }
+            | Op::InstanceNew { .. }
+            | Op::InstanceGet { .. }
+            | Op::InstanceSet { .. }
+            | Op::InstanceCall { .. } => Err(at!(Unsupported)),
         }
     }
 

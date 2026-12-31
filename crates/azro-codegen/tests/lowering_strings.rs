@@ -1584,6 +1584,7 @@ fn errors_module() -> Module {
         blocks,
     };
     Module {
+        classes: vec![],
         name: "errors".to_owned(),
         slots: vec![],
         functions: vec![

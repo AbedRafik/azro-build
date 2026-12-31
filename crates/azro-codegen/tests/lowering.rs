@@ -902,6 +902,7 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
         loc: azro_ir::SourceLoc::new(1, 1),
     });
     let slotted = azro_ir::Module {
+        classes: Vec::new(),
         name: "m".to_owned(),
         slots: vec![SlotDecl {
             name: slot,
@@ -991,7 +992,8 @@ fn the_backend_emits_the_abi_numbers() {
         };
         assert_eq!(abi::error_code(code), expected, "{code}");
     }
-    assert_eq!(abi::ABI_VERSION_1, 65_536);
+    // The marker of ABI 1: the minor version 1 since the class (AZ-0158).
+    assert_eq!(abi::ABI_VERSION_1, 65_537);
     assert_eq!(abi::kind_code(azro_ir::Kind::Int), 1);
     assert_eq!(abi::kind_code(azro_ir::Kind::Bool), 3);
     assert_eq!(abi::AZ_OK, 0);
