@@ -5,6 +5,9 @@
 //! is a loop over the list, an `int` or a `float` by its elements; a list the
 //! sum cannot decide, another number of arguments, an unknown name and a
 //! pipeline whose right side is not a call are refused by name, before LLVM.
+//! A store by index follows the elements the sum reads: a literal index
+//! replaces the element, any other store, and a list a call or a lambda
+//! receives, makes the sum refuse by name.
 
 use azro_ir::verify::verify_module;
 use azro_ir::{Block, Function, Module, Op, Type};
@@ -56,6 +59,7 @@ fn shape(source: &str) -> Vec<String> {
             Op::ListLen { .. } => "list.len".to_owned(),
             Op::ListGet { .. } => "list.get".to_owned(),
             Op::ListAppend { .. } => "list.append".to_owned(),
+            Op::ListSet { .. } => "list.set".to_owned(),
             Op::ConstNone => "const.none".to_owned(),
             Op::ListMap { .. } => "list.map".to_owned(),
             Op::ListFilter { .. } => "list.filter".to_owned(),
@@ -323,4 +327,146 @@ fn the_left_operand_becomes_the_first_argument_of_the_call() {
     let shape = shape("fn add(a, b)\n    a + b\n? 5 |> add(2)\n? 5 |> add(1) |> add(1)\n");
     let calls = shape.iter().filter(|op| op.starts_with("call ")).count();
     assert_eq!(calls, 3, "{shape:?}");
+}
+
+/// A store by a literal index replaces the element the sum reads: a `float`
+/// stored makes the sum a `float`, an `int` stored over a `float` an `int`,
+/// a number stored over a `str` admits the sum; the append and the store
+/// agree on a list holding a `float` and an `int` in either order. Under a
+/// condition or in a loop the store joins the element: the list may keep
+/// the one it held.
+#[test]
+fn a_store_by_a_literal_index_follows_the_elements_the_sum_reads() {
+    let float = [
+        "list.new",
+        "list.set",
+        "list.len",
+        "binary ilt",
+        "list.get",
+        "kind.test AZVK_INT",
+        "unary i2f",
+        "binary fadd",
+        "box",
+        "print",
+    ];
+    let int = [
+        "list.new",
+        "list.set",
+        "list.len",
+        "binary ilt",
+        "list.get",
+        "unbox",
+        "binary iadd",
+        "box",
+        "print",
+    ];
+    assert_shape(
+        "import list\nxs = [1, 2]\nxs[0] = 2.5\n? list.sum(xs)\n",
+        &float,
+        &[],
+    );
+    assert_shape(
+        "import list\nxs = [1, 2.5]\nxs[1] = 7\n? list.sum(xs)\n",
+        &int,
+        &["kind.test", "binary fadd"],
+    );
+    assert_shape(
+        "import list\nxs = [1, \"a\"]\nxs[1] = 7\n? list.sum(xs)\n",
+        &int,
+        &["kind.test", "binary fadd"],
+    );
+    // The two writers agree, whatever the order of the `float` and the `int`.
+    assert_shape(
+        "import list\nxs = [1, 2]\nxs[0] = 2.5\nxs.append(3)\n? list.sum(xs)\n",
+        &float,
+        &[],
+    );
+    assert_shape(
+        "import list\nxs = [1, 2]\nxs.append(2.5)\nxs[0] = 3\n? list.sum(xs)\n",
+        &float,
+        &[],
+    );
+    assert_shape(
+        "import list\nxs = [1, 2]\nxs.append(3)\nxs[1] = 2.5\n? list.sum(xs)\n",
+        &float,
+        &[],
+    );
+    // The program of the conditional append, verified as a whole.
+    assert_shape(
+        "import list\nxs = [1, 2]\nn = 0\nif n > 1\n    xs.append(2.5)\n? list.sum(xs)\n",
+        &float,
+        &[],
+    );
+    // A store no path has to run keeps the `float` the list may still hold.
+    assert_shape(
+        "import list\nxs = [1, 2.5]\nn = 0\nif n > 1\n    xs[1] = 7\n? list.sum(xs)\n",
+        &float,
+        &[],
+    );
+    assert_shape(
+        "import list\nxs = [1, 2]\nfor x in [1]\n    xs[1] = 2.5\n? list.sum(xs)\n",
+        &float,
+        &[],
+    );
+}
+
+/// The stores the sum cannot follow are refused by name: a `str` stored by
+/// a literal index (the element is no number), an index that is not a
+/// literal, a literal that names no element, and a list a call or a lambda
+/// receives, since the callee may change its elements. A call that receives
+/// no list of the file changes nothing the sum reads.
+#[test]
+fn a_store_or_a_call_the_sum_cannot_follow_is_refused_by_name() {
+    assert_refused(
+        "import list\nxs = [1, 2]\nxs[0] = \"a\"\n? list.sum(xs)\n",
+        "on a list whose element is a `str`, where the sum takes numbers",
+        4,
+        12,
+    );
+    assert_refused(
+        "import list\nxs = [1, 2]\ni = 0\nxs[i] = 2.5\n? list.sum(xs)\n",
+        "on a list whose elements the translation does not know",
+        5,
+        12,
+    );
+    assert_refused(
+        "import list\nxs = [1, 2]\nxs[5] = 2.5\n? list.sum(xs)\n",
+        "on a list whose elements the translation does not know",
+        4,
+        12,
+    );
+    assert_refused(
+        "import list\nxs = [1, 2]\nxs[0] = 2.5\nxs[i] = 1\n? list.sum(xs)\n",
+        "which is neither a parameter nor a local",
+        4,
+        6,
+    );
+    assert_refused(
+        "import list\nfn f(ys: list)\n    ys.append(2.5)\nxs = [1, 2]\nf(xs)\n? list.sum(xs)\n",
+        "on a list whose elements the translation does not know",
+        6,
+        12,
+    );
+    assert_refused(
+        "import list\nfn f(zs: list)\n    zs.append(2.5)\nfn g()\n    ys = [1, 2]\n    ? list.map([1], x => f(ys))\n    ? list.sum(ys)\ng()\n",
+        "on a list whose elements the translation does not know",
+        7,
+        16,
+    );
+    assert_refused(
+        "import list\nxs = [1, \"a\"]\nn = 0\nif n > 1\n    xs[1] = 7\n? list.sum(xs)\n",
+        "on a list whose elements the translation does not know",
+        6,
+        12,
+    );
+    assert_shape(
+        "import list\nfn one()\n    return 1\nxs = [1, 2]\n? one()\n? list.sum(xs)\n",
+        &["call @one", "list.new", "list.get", "unbox", "binary iadd"],
+        &["kind.test"],
+    );
+    assert_shape(
+        "import list\nxs = [1, 2]\n? list.map(xs, x => x * 2)\n? list.sum(xs)\n",
+        &["list.map", "list.get", "unbox", "binary iadd"],
+        &["kind.test"],
+    );
 }
