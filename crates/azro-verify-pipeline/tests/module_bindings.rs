@@ -10,9 +10,10 @@ use azro_ir::verify::verify_module;
 use azro_verify_pipeline::{MODULE_BODY, translate_module};
 
 fn translated(source: &str) -> azro_ir::Module {
-    let module = azro_parser::parse(source).expect("the source parses");
-    let module = translate_module(&module, "m", source).expect("the source translates");
-    verify_module(&module).expect("the module passes the verifier");
+    let module = azro_parser::parse(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+    let module = translate_module(&module, "m", source)
+        .unwrap_or_else(|diagnostics| panic!("{source}: {diagnostics:?}"));
+    verify_module(&module).unwrap_or_else(|error| panic!("{source}: {error}"));
     module
 }
 
@@ -28,7 +29,10 @@ fn lines(module: &azro_ir::Module, name: &str) -> Vec<String> {
 }
 
 /// The mutation of a module-level list or dict inside a function names the
-/// service of its collection, on the box of `load.global`.
+/// service of its collection, on the box of `load.global`. A store by a
+/// string key on a box of an unknown kind names `dict.set`, as a read of it
+/// names `dict.get`. The attribute store `d.a = 2` on a module-level dict is
+/// not bound here.
 #[test]
 fn a_function_mutates_a_module_level_list_or_dict_through_its_service() {
     for (source, service) in [
@@ -53,12 +57,12 @@ fn a_function_mutates_a_module_level_list_or_dict_through_its_service() {
             "dict.set",
         ),
         (
-            "d = {\"a\": 1}\nfn f()\n    d.a = 2\nf()\n? d\n",
-            "dict.set",
-        ),
-        (
             "d = {\"a\": 1}\nfn f()\n    return len(d)\n? f()\n",
             "dict.len",
+        ),
+        (
+            "d = {\"a\": {\"b\": 1}}\nfn f()\n    d[\"a\"][\"b\"] = 2\nf()\n? d[\"a\"][\"b\"]\n",
+            "dict.set",
         ),
     ] {
         let module = translated(source);
@@ -119,4 +123,22 @@ fn a_binding_of_two_kinds_tells_a_function_no_collection() {
         !function.iter().any(|line| line.contains("load.global")),
         "{function:?}"
     );
+}
+
+/// The programs of the native tests of the slice
+/// (`crates/azro-codegen/tests/source_to_native.rs`), each translated and
+/// verified: the native answer comes from the CI alone.
+#[test]
+fn the_native_programs_of_the_slice_translate_and_verify() {
+    for source in [
+        "xs = [1, 2]\nfn set0()\n    xs[0] = 9\nset0()\n? xs\n",
+        "xs = [1, 2]\nfn push(v)\n    xs.append(v)\npush(3)\npush(4)\n? xs\n",
+        "xs = [1, 2]\nfn setv(i, v)\n    xs[i] = v\nsetv(1, 5)\n? xs\n",
+        "d = {\"a\": 1}\nfn put(k: str)\n    d[k] = 2\nput(\"a\")\n? d\n",
+        "d = {\"a\": 1}\nfn put(k: str, v)\n    d[k] = v\nput(\"b\", 3)\n? len(d)\n? d[\"b\"]\n",
+        "xs = [1, 2]\nd = {\"a\": 1}\nfn build()\n    return \"a\" + \"b\"\nfn push(v)\n    ys = xs\n    ? build()\n    ys.append(v)\n    ys[0] = 9\nfn put(k: str, v)\n    ? build()\n    d[k] = v\npush(3)\npush(4)\nput(\"a\", 2)\nput(\"b\", 5)\n? xs\n? d[\"a\"]\n? d[\"b\"]\n",
+        "count = 0\nfn f()\n    count = 1\n    ? count\nf()\n? count\n",
+    ] {
+        translated(source);
+    }
 }

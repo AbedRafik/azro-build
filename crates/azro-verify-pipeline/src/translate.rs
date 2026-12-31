@@ -4892,17 +4892,6 @@ impl<'a> Builder<'a> {
         Ok(list.clone())
     }
 
-    /// The index of a read or of a store: an `int` as it is; any other
-    /// value as a box, which the lowering checks through R16 before the
-    /// service, so that a float index fails with the recorded text.
-    fn list_index_value(&mut self, index: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
-        let value = self.expr(index, script)?;
-        if self.type_of(&value) == Type::Int || self.is_box(&value) {
-            return Ok(value);
-        }
-        Ok(self.boxed(&value, index.span))
-    }
-
     /// `[a, b, ...]`: `list.new` of the boxes of the elements; the result is
     /// a value the translation knows to be a list.
     fn list_literal(
@@ -5075,7 +5064,9 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// `xs[i] = v` or `d[k] = v`: `list.set` or `dict.set`.
+    /// `xs[i] = v` or `d[k] = v`: `list.set` or `dict.set`. A `str` key on a
+    /// box of an unknown kind goes to `dict.set`, as a read of it goes to
+    /// `dict.get` (`collection_index`).
     fn collection_index_assign(
         &mut self,
         object: &Expr,
@@ -5092,7 +5083,33 @@ impl<'a> Builder<'a> {
         // first, then the checks of the operand on the value read above.
         self.list_domain("a store to an element of a list", span)?;
         let list = self.list_value(&operand, object.span)?;
-        let index = self.list_index_value(index, script)?;
+        let read = self.expr(index, script)?;
+        // A `str` key on a box of an unknown kind (a dict read from a dict, a
+        // value of a callee annotated `-> dict`) is `dict.set`, as it is
+        // `dict.get` for a read (`collection_index`): a string indexes a dict
+        // alone in the language, and R31 refuses a box that is no dict at run
+        // time. The object and the key are each evaluated once.
+        if (self.is_string(&read) || self.type_of(&read) == Type::Str) && !self.is_list(&list) {
+            self.dict_domain("a store to an entry of a dict by a key", span)?;
+            let key = self.boxed(&read, index.span);
+            let value = self.element_box(value, script)?;
+            self.emit(
+                None,
+                None,
+                Op::DictSet {
+                    dict: list,
+                    key,
+                    value,
+                },
+                span,
+            );
+            return Ok(());
+        }
+        let index = if self.type_of(&read) == Type::Int || self.is_box(&read) {
+            read
+        } else {
+            self.boxed(&read, index.span)
+        };
         let value = self.element_box(value, script)?;
         self.emit(None, None, Op::ListSet { list, index, value }, span);
         Ok(())
