@@ -300,14 +300,20 @@ fn a_lambda_that_captures_a_module_level_binding_is_refused_by_name() {
 }
 
 #[test]
-fn a_lambda_with_a_default_value_or_an_annotation_is_refused_by_name() {
-    let diagnostic = refused("let f = (a, b = 10) => a + b\n");
+fn a_lambda_with_a_default_value_is_admitted_and_another_annotation_is_refused_by_name() {
+    // A default value is admitted (AZ-0167): the lambda has its helper of
+    // default, which the call that omits the argument evaluates, and R13
+    // receives the full positional list. `default_arguments.rs` binds it.
+    let text = text("let f = (a, b = 10) => a + b\n? f(1)\n");
     assert!(
-        diagnostic
-            .message
-            .contains("a lambda whose parameter `b` has a default value"),
-        "{diagnostic:?}"
+        text.contains("fn @<default of b in <lambda 1:9>>() -> int {"),
+        "{text}"
     );
+    assert!(
+        text.contains(" = call @<default of b in <lambda 1:9>>() -> int"),
+        "{text}"
+    );
+    assert!(text.contains(" = dyn.call %f1, ["), "{text}");
     let diagnostic = refused("let f = (a: foo) => a\n");
     assert!(
         diagnostic
