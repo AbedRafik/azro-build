@@ -175,6 +175,7 @@ fn op_text(op: &Op) -> String {
         Op::MemBlockRead { pointer } => format!("mem.block.read {pointer}"),
         Op::MemBlockRelease { owner } => format!("mem.block.release {owner}"),
         Op::ListNew { elements } => format!("list.new [{}]", values(elements)),
+        Op::TupleNew { elements } => format!("tuple.new [{}]", values(elements)),
         Op::ListLen { list } => format!("list.len {list}"),
         Op::ListGet { list, index } => format!("list.get {list}, {index}"),
         Op::ListSet { list, index, value } => {

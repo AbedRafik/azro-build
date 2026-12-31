@@ -568,7 +568,7 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         // The list forms (AZ-0099, slice 4b): their true operands, although
         // `recognize.rs` refuses the five forms as Unsupported before anything
         // is emitted, so no pass reaches this arm today.
-        ListNew { elements } => elements.iter().collect(),
+        ListNew { elements } | TupleNew { elements } => elements.iter().collect(),
         ListLen { list } => vec![list],
         ListGet { list, index } => vec![list, index],
         ListSet { list, index, value } => vec![list, index, value],

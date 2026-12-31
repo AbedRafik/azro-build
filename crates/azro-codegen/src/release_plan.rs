@@ -1039,6 +1039,7 @@ fn raises(op: &azro_ir::Op) -> bool {
             | Op::DynUnop { .. }
             | Op::MemBlockAlloc { .. }
             | Op::ListNew { .. }
+            | Op::TupleNew { .. }
             | Op::ListLen { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
@@ -1321,7 +1322,7 @@ fn reads(op: &Op) -> Vec<&ValueId> {
             .chain(args.iter())
             .chain(kwargs.iter().map(|kwarg| &kwarg.value))
             .collect(),
-        Op::ListNew { elements } => elements.iter().collect(),
+        Op::ListNew { elements } | Op::TupleNew { elements } => elements.iter().collect(),
         Op::DictNew { keys, values } => keys.iter().chain(values).collect(),
         Op::FnClosure { captured, .. } => captured.iter().collect(),
     }
@@ -1534,6 +1535,7 @@ fn handle_store(
         (Op::DynCall { .. }, _) => Some(true),
         (
             Op::ListNew { .. }
+            | Op::TupleNew { .. }
             | Op::ListGet { .. }
             | Op::ListMap { .. }
             | Op::ListFilter { .. }

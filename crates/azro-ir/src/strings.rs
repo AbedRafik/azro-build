@@ -330,6 +330,7 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                         // that created the lambda, unless the function value
                         // leaves with a returned box.
                         Op::ListNew { .. }
+                        | Op::TupleNew { .. }
                         | Op::ListGet { .. }
                         | Op::ListMap { .. }
                         | Op::ListFilter { .. }

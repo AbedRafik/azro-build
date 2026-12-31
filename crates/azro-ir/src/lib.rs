@@ -451,6 +451,13 @@ pub enum Op {
     /// the result is the box `AZVK_LIST` of a handle the function releases
     /// on every exit. Raises: the error edge of a failed creation.
     ListNew { elements: Vec<ValueId> },
+    /// `tuple.new [%a, ...] -> dynamic`: builds a tuple whose elements are the
+    /// boxes `%a`, ... on the managed heap through R45 (AZ-0159); the result is
+    /// the box `AZVK_TUPLE` of a handle the function releases on every exit.
+    /// A tuple is never stored into: the list forms that change a list refuse
+    /// its box, and `list.len` and `list.get` read it as they read a list.
+    /// Raises: the error edge of a failed creation.
+    TupleNew { elements: Vec<ValueId> },
     /// `list.len %l -> int`: the number of elements of the list `%l`, a box,
     /// through R24. Raises.
     ListLen { list: ValueId },

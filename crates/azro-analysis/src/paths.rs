@@ -704,6 +704,9 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         // The list forms (AZ-0099, slice 4b): opaque here, as `mem.*` is; the
         // analysis decides nothing about a list of the managed heap.
         Op::ListNew { .. } | Op::ListGet { .. } => Some(Sym::Tainted("list.*".to_owned())),
+        // A tuple (AZ-0159) is opaque here, as a list is: a value the services
+        // of the runtime answer, which may raise and may collect.
+        Op::TupleNew { .. } => Some(Sym::Tainted("tuple.*".to_owned())),
         Op::ListLen { .. } => Some(Sym::Tainted("list.len".to_owned())),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
         // The dict forms (AZ-0099, slice 4d) decide nothing more: a read

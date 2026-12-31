@@ -139,6 +139,7 @@ mod scenarios {
     use super::super::ManagedString;
     use super::*;
     use crate::err;
+    use crate::explicit::rooted::Rooted;
     use crate::heap;
 
     const HEAP_BYTES: usize = 8 * 1024 * 1024;
@@ -2595,6 +2596,142 @@ mod scenarios {
         assert_eq!(release(&mut ctx, list.payload), err::OK);
     }
 
+    /// R45 on `boxes`: the status and the box it wrote.
+    fn tuple_new(ctx: &mut AzroThread, boxes: &[crate::AzroValue]) -> (i32, crate::AzroValue) {
+        let mut out = crate::AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; `boxes` is live
+        // for the call and `out` is its own slot.
+        let status =
+            unsafe { crate::azro_tuple_new(ctx, boxes.len() as u64, boxes.as_ptr(), &mut out) };
+        (status, out)
+    }
+
+    /// AZ-0159: R45 builds a tuple behind one handle with a storage of
+    /// exactly its count; R24, R25 and R33 read it as they read a list; R3
+    /// formats it as the retired interpreter did (`(1, 2, 3)`, `(5,)`, `()`,
+    /// a nested tuple, a tuple in a list); R26, R27 and R35 refuse it with
+    /// their texts; a tuple and the string it keeps by reference survive a
+    /// pause after their own handles are released, and go together once the
+    /// tuple is released.
+    fn the_tuple_services_build_read_and_print() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, tuple) = tuple_new(&mut ctx, &[int_box(1), int_box(2), int_box(3)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(tuple.kind(), crate::kind::TUPLE);
+        assert_eq!(
+            tuple.meta,
+            u64::from(crate::kind::TUPLE),
+            "nothing above the kind byte"
+        );
+        assert_eq!(ctx.roots().live_slots(), 1, "the handle of the container");
+        assert_eq!(list_len(&mut ctx, &tuple), (err::OK, 3));
+        assert_eq!(list_get(&mut ctx, &tuple, 0).1, int_box(1));
+        assert_eq!(list_get(&mut ctx, &tuple, -1).1, int_box(3));
+        let (status, out) = list_get(&mut ctx, &tuple, 3);
+        assert_eq!(status, err::INDEX);
+        assert_eq!(ctx.text, "index out of range: 3, length 3");
+        assert_eq!((out.meta, out.payload), (7, 9), "written only on AZ_OK");
+        assert_eq!(list_has(&mut ctx, &tuple, &int_box(2)), (err::OK, 1));
+        assert_eq!(list_has(&mut ctx, &tuple, &int_box(9)), (err::OK, 0));
+        assert_eq!(list_set(&mut ctx, &tuple, 0, &int_box(9)), err::TYPE);
+        assert_eq!(ctx.text, "type error: expected list, got tuple");
+        assert_eq!(list_append(&mut ctx, &tuple, &int_box(9)), err::TYPE);
+        assert_eq!(value_eq(&mut ctx, &tuple, &tuple), (err::TYPE, 5));
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: tuple and tuple"
+        );
+        assert_eq!(is_same(&mut ctx, &tuple, &tuple), (err::OK, 1));
+        // The storage holds exactly the count (the decision (445)).
+        let rooted = crate::explicit::rooted::Rooted::<heap::ManagedList>::from_handle(
+            RootHandle::from_bits(tuple.payload),
+        );
+        let storage = heap::load_slot(reference_of(&mut ctx, &rooted))
+            .expect("the slot reads")
+            .expect("the storage");
+        assert_eq!(word_at(storage, 0) >> 10, 3);
+        let print = |ctx: &mut AzroThread, value: &crate::AzroValue| {
+            crate::format_tuple_box(ctx, value).expect("the tuple formats")
+        };
+        assert_eq!(print(&mut ctx, &tuple), b"(1, 2, 3)".to_vec());
+        // A string kept by reference, a nested tuple, and a tuple in a list.
+        let text = b"a";
+        let managed = built_string(&mut ctx, b"", text);
+        let (status, nested) = tuple_new(&mut ctx, &[int_box(5)]);
+        assert_eq!(status, err::OK);
+        let mixed = [
+            int_box(1),
+            managed,
+            static_box_of(text),
+            bool_box(true),
+            none_box(),
+            nested,
+        ];
+        let (status, outer) = tuple_new(&mut ctx, &mixed);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(release(&mut ctx, managed.payload), err::OK);
+        assert_eq!(release(&mut ctx, nested.payload), err::OK);
+        assert_eq!(ctx.roots().live_slots(), 2, "the two tuples alone");
+        heap::collect(&mut ctx).expect("the pause");
+        heap::collect(&mut ctx).expect("a second pause");
+        assert_eq!(
+            print(&mut ctx, &outer),
+            b"(1, 'a', 'a', true, null, (5,))".to_vec()
+        );
+        let (status, read) = list_get(&mut ctx, &outer, 1);
+        assert_eq!(status, err::OK);
+        assert_eq!(string_bytes(&mut ctx, &read), b"a");
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        let (status, read) = list_get(&mut ctx, &outer, 5);
+        assert_eq!(status, err::OK);
+        assert_eq!(read.kind(), crate::kind::TUPLE);
+        assert_eq!(list_len(&mut ctx, &read), (err::OK, 1));
+        assert_eq!(release(&mut ctx, read.payload), err::OK);
+        let (status, holder) = list_new(&mut ctx, &[outer]);
+        assert_eq!(status, err::OK);
+        assert_eq!(
+            crate::format_list_box(&mut ctx, &holder).expect("the list formats"),
+            b"[(1, 'a', 'a', true, null, (5,))]".to_vec()
+        );
+        let (status, empty) = tuple_new(&mut ctx, &[]);
+        assert_eq!(status, err::OK);
+        assert_eq!(print(&mut ctx, &empty), b"()".to_vec());
+        assert_eq!(list_len(&mut ctx, &empty), (err::OK, 0));
+        let (status, one) = tuple_new(&mut ctx, &[int_box(5)]);
+        assert_eq!(status, err::OK);
+        assert_eq!(print(&mut ctx, &one), b"(5,)".to_vec());
+        // A tuple kept by nothing is reclaimed with the string it holds.
+        let outer_address = reference_of(
+            &mut ctx,
+            &Rooted::<heap::ManagedList>::from_handle(RootHandle::from_bits(outer.payload)),
+        );
+        let string_address = reference_at(&mut ctx, &rooted_of(outer.payload), 1);
+        for handle in [
+            tuple.payload,
+            holder.payload,
+            empty.payload,
+            one.payload,
+            outer.payload,
+        ] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+        heap::collect(&mut ctx).expect("the pause");
+        assert!(!heap::is_live(outer_address));
+        assert!(!heap::is_live(string_address));
+        assert_eq!(ctx.pending_error, err::TYPE);
+    }
+
+    /// The handle `handle` of a tuple as a rooted view, for the heap entries.
+    fn rooted_of(handle: u64) -> crate::explicit::rooted::Rooted<heap::ManagedList> {
+        crate::explicit::rooted::Rooted::<heap::ManagedList>::from_handle(RootHandle::from_bits(
+            handle,
+        ))
+    }
+
     // The services of a dict (slice 4d): R28 to R32 and R3 on a dict, each
     // in a process of its own with a heap.
 
@@ -4525,6 +4662,7 @@ mod scenarios {
         the_comparison_services_refuse => the_comparison_services_refuse_by_kind_and_for_a_dead_handle_under_the_hook,
         the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_under_the_hook,
         a_self_containing_list_is_equal_to_itself_alone => a_self_containing_list_is_equal_to_itself_alone_under_the_hook,
+        the_tuple_services_build_read_and_print => the_tuple_services_build_read_and_print_under_the_hook,
     }
     without_the_hook! {
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_without_the_hook,
@@ -4569,6 +4707,7 @@ mod scenarios {
         the_comparison_services_refuse => the_comparison_services_refuse_by_kind_and_for_a_dead_handle_without_the_hook,
         the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_without_the_hook,
         a_self_containing_list_is_equal_to_itself_alone => a_self_containing_list_is_equal_to_itself_alone_without_the_hook,
+        the_tuple_services_build_read_and_print => the_tuple_services_build_read_and_print_without_the_hook,
     }
 }
 

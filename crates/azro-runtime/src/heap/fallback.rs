@@ -114,6 +114,14 @@ pub fn new_list(ctx: &mut AzroThread, _capacity: usize) -> Result<Rooted<Managed
 }
 
 /// Refuses: there is no collector on this target.
+pub fn new_tuple(
+    ctx: &mut AzroThread,
+    _boxes: &[AzroValue],
+) -> Result<Rooted<ManagedList>, HeapError> {
+    Err(fail(ctx))
+}
+
+/// Refuses: there is no collector on this target.
 pub fn list_len(ctx: &mut AzroThread, _list: &Rooted<ManagedList>) -> Result<usize, HeapError> {
     Err(fail(ctx))
 }

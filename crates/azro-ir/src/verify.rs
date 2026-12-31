@@ -302,7 +302,7 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::MemBlockRelease { owner: operand } => {
             vec![Use::numbered(operand, "operand", 1)]
         }
-        Op::ListNew { elements } => elements
+        Op::ListNew { elements } | Op::TupleNew { elements } => elements
             .iter()
             .enumerate()
             .map(|(n, value)| Use::numbered(value, "element", n + 1))
@@ -453,6 +453,7 @@ fn op_name(op: &Op) -> String {
         Op::MemBlockRead { .. } => "mem.block.read",
         Op::MemBlockRelease { .. } => "mem.block.release",
         Op::ListNew { .. } => "list.new",
+        Op::TupleNew { .. } => "tuple.new",
         Op::ListLen { .. } => "list.len",
         Op::ListGet { .. } => "list.get",
         Op::ListSet { .. } => "list.set",
@@ -588,7 +589,7 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. } => None,
         // The list forms (V13): a new list and a read element are boxes, the
         // length is an `int`, a store and an append define nothing.
-        Op::ListNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
+        Op::ListNew { .. } | Op::TupleNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
         // A function value is a box of kind `AZVK_FUNCTION` (AZ-0066); the
         // new list of `list.map` and `list.filter` is a box, as `list.new`.
         Op::FnRef { .. } | Op::FnClosure { .. } => Some(Type::Function),
@@ -1310,8 +1311,10 @@ fn raises(op: &Op) -> bool {
         | Op::DynUnop { .. } => true,
         // R20 returns a status: a failed allocation takes the error edge.
         Op::MemBlockAlloc { .. } => true,
-        // The list services return a status (R23 to R27) and may fail.
+        // The list services return a status (R23 to R27) and may fail; R45
+        // returns one for a tuple (AZ-0159).
         Op::ListNew { .. }
+        | Op::TupleNew { .. }
         | Op::ListLen { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
@@ -2467,7 +2470,7 @@ fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
             let position = at(&facts.function.name, block.label.as_str(), index);
             let name = op_name(&instr.op);
             match &instr.op {
-                Op::ListNew { elements } => {
+                Op::ListNew { elements } | Op::TupleNew { elements } => {
                     for (n, element) in elements.iter().enumerate() {
                         takes_box(
                             facts,
@@ -2577,17 +2580,20 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
             let position = at(&facts.function.name, block.label.as_str(), index);
             let name = op_name(&instr.op);
             let (object, wants) = match &instr.op {
-                Op::ListNew { .. } | Op::DictNew { .. } => continue,
-                Op::ListLen { list }
-                | Op::ListGet { list, .. }
-                | Op::ListAppend { list, .. }
-                | Op::ListMap { list, .. }
-                | Op::ListFilter { list, .. } => (list, Kind::List),
-                Op::ListSet { list, .. } => (list, Kind::List),
-                Op::DictLen { dict } | Op::DictGet { dict, .. } | Op::DictHas { dict, .. } => {
-                    (dict, Kind::Dict)
+                Op::ListNew { .. } | Op::TupleNew { .. } | Op::DictNew { .. } => continue,
+                // A tuple box is read as a list is (AZ-0159): `list.len` and
+                // `list.get` admit it; the forms that change a list refuse it.
+                Op::ListLen { list } | Op::ListGet { list, .. } => {
+                    (list, &[Kind::List, Kind::Tuple][..])
                 }
-                Op::DictSet { dict, .. } => (dict, Kind::Dict),
+                Op::ListAppend { list, .. }
+                | Op::ListMap { list, .. }
+                | Op::ListFilter { list, .. } => (list, &[Kind::List][..]),
+                Op::ListSet { list, .. } => (list, &[Kind::List][..]),
+                Op::DictLen { dict } | Op::DictGet { dict, .. } | Op::DictHas { dict, .. } => {
+                    (dict, &[Kind::Dict][..])
+                }
+                Op::DictSet { dict, .. } => (dict, &[Kind::Dict][..]),
                 _ => continue,
             };
             let Some(definition) = facts.defs.get(object.as_str()) else {
@@ -2602,14 +2608,14 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
             let Some(kind) = crate::kinds::produced_kind(&produced.op) else {
                 continue;
             };
-            if kind != wants {
+            if !wants.contains(&kind) {
                 return Err(failure(
                     V14,
                     position,
                     format!(
                         "{name} takes a {} for {} and got a {} box: {object} is defined by {}",
-                        crate::kinds::kind_name(wants),
-                        if wants == Kind::List {
+                        crate::kinds::kind_name(wants[0]),
+                        if wants[0] == Kind::List {
                             "the list"
                         } else {
                             "the dict"
