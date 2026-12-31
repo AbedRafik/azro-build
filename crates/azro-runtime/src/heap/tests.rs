@@ -147,7 +147,7 @@ mod scenarios {
     fn az0173_sizes(name: &str, sizes: &[usize], drop_previous: bool) {
         let started = std::time::Instant::now();
         let mut ctx = bound(heap::MIN_HEAP_BYTES);
-        let mut kept: Vec<_> = Vec::new();
+        let mut kept: Vec<crate::explicit::rooted::Rooted<ManagedString>> = Vec::new();
         let mut log = Vec::new();
         for (round, len) in sizes.iter().enumerate() {
             let t = std::time::Instant::now();
