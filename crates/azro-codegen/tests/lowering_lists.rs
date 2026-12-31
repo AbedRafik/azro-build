@@ -225,6 +225,30 @@ fn list_append_calls_r27_once() {
     every_exit_releases(&text, 1, 2);
 }
 
+/// The lowered text of `tuples` (AZ-0159): R45 once per tuple literal of the
+/// case (six), R24 once for `len`, R25 for each read by an index, and the
+/// declaration of R45 in the module.
+#[test]
+fn the_lowered_text_of_tuples_names_r45_and_the_list_services() {
+    let _guard = lock();
+    let text = lowered("tuples", "tuples", line!());
+    assert!(text.contains(abi::R45_DECLARE), "{text}");
+    assert_eq!(
+        count_text(&text, &format!("call i32 @{}", abi::R45_TUPLE_NEW)),
+        6,
+        "{text}"
+    );
+    assert_eq!(
+        count_text(&text, &format!("call i32 @{}", abi::R24_LIST_LEN)),
+        1,
+        "{text}"
+    );
+    assert!(
+        count_text(&text, &format!("call i32 @{}", abi::R25_LIST_GET)) >= 4,
+        "{text}"
+    );
+}
+
 /// The lowered text of `for_list` (AZ-0099, slice 4c): R24 once, before the
 /// header of the loop, R25 once, at the start of its body, and R16 once, for
 /// the element unboxed to an `int` by the addition; the two handles of the
