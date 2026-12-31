@@ -144,6 +144,13 @@ mod scenarios {
     /// as without it. Each scenario writes what it saw to
     /// `/tmp/az0173-<name>`, since the harness captures the output of the
     /// child.
+    /// The scenarios run in the child of the harness (`AZRO_HEAP_SCENARIO` is
+    /// set) or when `AZ0173_EXPERIMENT` is set on the parent; otherwise the
+    /// test returns at once, as an ignored test would.
+    fn az0173_enabled() -> bool {
+        std::env::var_os(SCENARIO).is_some() || std::env::var_os("AZ0173_EXPERIMENT").is_some()
+    }
+
     fn az0173_sizes(name: &str, sizes: &[usize], drop_previous: bool) {
         let started = std::time::Instant::now();
         let mut ctx = bound(heap::MIN_HEAP_BYTES);
@@ -182,48 +189,59 @@ mod scenarios {
     }
 
     #[test]
-    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
     fn az0173_a_string_of_128_kib_on_the_smallest_heap_under_the_hook() {
+        if !az0173_enabled() {
+            return;
+        }
         in_child_process_with(
-            "az0173_direct_128k",
+            "az0173_a_string_of_128_kib_on_the_smallest_heap_under_the_hook",
             &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
             || az0173_sizes("direct_128k_hook", &[128 * 1024], false),
         );
     }
 
     #[test]
-    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
     fn az0173_the_doubling_of_a_string_to_256_kib_under_the_hook() {
+        if !az0173_enabled() {
+            return;
+        }
         in_child_process_with(
-            "az0173_double_hook",
+            "az0173_the_doubling_of_a_string_to_256_kib_under_the_hook",
             &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
             || az0173_sizes("double_hook", &[64 * 1024, 128 * 1024, 256 * 1024], true),
         );
     }
 
     #[test]
-    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
     fn az0173_the_doubling_of_a_string_to_256_kib_without_the_hook() {
-        in_child_process("az0173_double_plain", || {
-            az0173_sizes("double_plain", &[64 * 1024, 128 * 1024, 256 * 1024], true)
-        });
+        if !az0173_enabled() {
+            return;
+        }
+        in_child_process(
+            "az0173_the_doubling_of_a_string_to_256_kib_without_the_hook",
+            || az0173_sizes("double_plain", &[64 * 1024, 128 * 1024, 256 * 1024], true),
+        );
     }
 
     #[test]
-    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
     fn az0173_large_strings_kept_live_fill_the_smallest_heap_under_the_hook() {
+        if !az0173_enabled() {
+            return;
+        }
         in_child_process_with(
-            "az0173_fill_large_hook",
+            "az0173_large_strings_kept_live_fill_the_smallest_heap_under_the_hook",
             &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
             || az0173_sizes("fill_large_hook", &[100 * 1024; 6], false),
         );
     }
 
     #[test]
-    #[ignore = "AZ-0173: one scenario at a time under a timeout"]
     fn az0173_small_strings_kept_live_fill_the_smallest_heap_under_the_hook() {
+        if !az0173_enabled() {
+            return;
+        }
         in_child_process_with(
-            "az0173_fill_small_hook",
+            "az0173_small_strings_kept_live_fill_the_smallest_heap_under_the_hook",
             &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
             || az0173_sizes("fill_small_hook", &[16 * 1024; 40], false),
         );
