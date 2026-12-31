@@ -6,7 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use azro_cli::native::{
-    parse_for_verification, print_report, read_source, refusal, refused, run_file, verify_parsed,
+    NO_ARTIFACT_PERMITTED, parse_for_verification, print_report, read_source, refusal, refused,
+    run_file, static_answer, translate, verify_parsed,
 };
 use azro_diagnostics::AzroError;
 use report::Failure;
@@ -172,42 +173,67 @@ fn cmd_build(path: &Path, output: Option<&Path>, streams: &Streams) -> Result<()
 fn cmd_check(path: &Path, streams: &Streams) -> Result<(), Failure> {
     let src = read_source(path)?;
     let module = parse_for_verification(&src, path, "azroc", "check")?;
-    // An ordinary file is untouched. A verified file must permit an artifact:
-    // an obligation that fails or stays unknown, or a translation diagnostic
-    // (decision D0026), fails its check, as it refuses its execution by `run`.
+    // A verified file must permit an artifact: an obligation that fails or
+    // stays unknown, or a translation diagnostic (decision D0026), fails its
+    // check, as it refuses its execution by `run`.
     let report = verify_parsed(&module, &src);
     if refused(&report) {
         print_report(&report, true);
-        return Err(refusal(path, &report, "no artifact is permitted"));
+        return Err(refusal(path, &report, NO_ARTIFACT_PERMITTED));
     }
-    println!("{} {}", streams.results.success("OK"), path.display());
+    // The static answer of `run`, short of codegen and execution (the decision
+    // (536)), for every file the gate admits: the translation of the native
+    // entry, then the verifier of the Typed IR. A file they refuse permits no
+    // artifact, and `check` refuses it as `run` does.
+    match static_answer(path, translate(path, &module, &src, Some(&report))) {
+        Ok(_) => println!("{} {}", streams.results.success("OK"), path.display()),
+        Err(refusal) => {
+            refusal.print_lines();
+            return Err(refusal.failure);
+        }
+    }
     Ok(())
 }
 
-/// `azroc verify <file>`: the verdict of a file. An ordinary file carries no
-/// obligation (exit 0). A verified file prints one line per translation
-/// diagnostic and per finding, then `PASS` (exit 0) or `FAIL` (exit 1). A file
-/// that carries a contract clause without the directive is the error
+/// `azroc verify <file>`: the verdict of a file. A verified file prints one
+/// line per translation diagnostic and per finding, then `PASS` (exit 0) or
+/// `FAIL` (exit 1); an ordinary file carries no obligation (exit 0). Every
+/// file the gate admits gets the static answer of `run` short of codegen and
+/// execution (the decision (536)): a file the translation or the verifier of
+/// the Typed IR refuses prints the lines of its refusal, then `FAIL` (exit 1).
+/// A file that carries a contract clause without the directive is the error
 /// E-VFY-DIRECTIVE (exit 1).
 fn cmd_verify(path: &Path, streams: &Streams) -> Result<(), Failure> {
     let src = read_source(path)?;
     let module = parse_for_verification(&src, path, "azroc", "verify")?;
     let report = verify_parsed(&module, &src);
-    if !report.is_verified() {
-        println!(
+    let verified = report.is_verified();
+    if verified {
+        print_report(&report, true);
+        // A verified file the gate refuses fails closed, before any
+        // translation.
+        if refused(&report) {
+            println!("{}", streams.results.error("FAIL"));
+            std::process::exit(report::EXIT_FAILURE);
+        }
+    }
+    // The static answer of `run`, short of codegen and execution (the decision
+    // (536)): the translation of the native entry, then the verifier of the
+    // Typed IR. A refusal prints its lines, then FAIL.
+    match static_answer(path, translate(path, &module, &src, Some(&report))) {
+        Ok(_) if verified => println!("{}", streams.results.success("PASS")),
+        Ok(_) => println!(
             "{} {} carries no verification obligation",
             streams.results.success("OK"),
             path.display()
-        );
-        return Ok(());
+        ),
+        Err(refusal) => {
+            refusal.print_lines();
+            println!("{}", streams.results.error("FAIL"));
+            std::process::exit(report::EXIT_FAILURE);
+        }
     }
-    print_report(&report, true);
-    if !refused(&report) {
-        println!("{}", streams.results.success("PASS"));
-        return Ok(());
-    }
-    println!("{}", streams.results.error("FAIL"));
-    std::process::exit(report::EXIT_FAILURE);
+    Ok(())
 }
 
 fn cmd_lex(path: &Path) -> Result<(), Failure> {

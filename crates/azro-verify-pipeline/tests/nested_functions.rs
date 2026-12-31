@@ -436,7 +436,7 @@ fn a_nested_function_that_reads_its_own_name_is_refused_by_name() {
 /// environments; a lambda written beside it captures from the function too.
 #[test]
 fn the_captures_pass_through_a_nested_function_inside_a_nested_one() {
-    let source = "fn outer(a)\n    b = 2\n    fn mid()\n        fn deep(c)\n            return a + b + c\n        return deep(3)\n    return mid() + (() => a + b)(1)\n? outer(1)\n";
+    let source = "fn outer(a)\n    b = 2\n    fn mid()\n        fn deep(c)\n            return a + b + c\n        return deep(3)\n    return mid() + (() => a + b)()\n? outer(1)\n";
     let module = translated(source);
     let names: Vec<&str> = module
         .functions
@@ -640,27 +640,39 @@ fn the_body_of_a_nested_function_translates_as_the_body_of_a_function() {
 }
 
 /// A call of a nested function defined before, inside a nested function
-/// defined after: the function value is captured as the box it is, which
-/// comes back from the environment typed `dynamic`, and a call of a local
-/// that is not a `function` value is refused by name — the rule a lambda that
-/// captures a function value meets today.
+/// defined after: the function value is captured as the box it is and comes
+/// back from the environment typed `function` (AZ-0185, the decision (540)),
+/// so the call of `a` is one `dyn.call` of that read, as the call of a
+/// function value held by a local is.
 #[test]
-fn a_nested_function_that_calls_a_nested_function_defined_before_is_refused_by_name() {
-    refused_at(
+fn a_nested_function_that_calls_a_nested_function_defined_before_translates() {
+    let module = translated(
         "fn outer(n)\n    fn a(x)\n        return x + n\n    fn b(x)\n        return a(x) * 2\n    return b(1)\n? outer(1)\n",
-        "outer",
-        "a call of `a`, which is a local of the function",
-        5,
-        16,
     );
+    let b = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<fn b 4:5>")
+        .expect("`b` is a function of the module");
+    let printed = print_function(b);
+    assert!(
+        printed.contains(" = closure.get %<fn b 4:5>.env, 0 -> function @4:5"),
+        "{printed}"
+    );
+    let calls: Vec<String> = printed
+        .lines()
+        .filter(|line| line.contains("dyn.call %n1, "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls.len(), 1, "{printed}");
     // Given as a value, the captured function crosses as the box it is: the
-    // environment holds the function value, and a read of it is a box of
-    // `dynamic` type inside the lifted function.
+    // environment holds the function value, and a read of it is typed
+    // `function` inside the lifted function, which returns it as such.
     let source = "fn outer()\n    fn a(x)\n        return x + 1\n    fn hand()\n        return a\n    ? hand()\n? outer()\n";
     let (hand, printed) = function(source, "<fn hand 4:5>");
-    assert_eq!(hand.result, Type::Dynamic, "{hand:?}");
+    assert_eq!(hand.result, Type::Function, "{hand:?}");
     assert!(
-        printed.contains(" = closure.get %<fn hand 4:5>.env, 0 -> dynamic @4:5"),
+        printed.contains(" = closure.get %<fn hand 4:5>.env, 0 -> function @4:5"),
         "{printed}"
     );
     assert!(printed.contains("ret %n1 @5:9"), "{printed}");
@@ -692,10 +704,8 @@ fn the_forms_that_wait_are_refused_by_name_at_the_definition() {
             "fn outer(x)\n    fn inner(y)\n        ensures result > 0\n        return y\n    return inner(x)\nouter(1)\n",
             "a contract clause without the directive `@verify`",
         ),
-        (
-            "fn outer()\n    fn inner(y = 1)\n        return y\n    return inner()\nouter()\n",
-            "the parameter `y`, which has a default value",
-        ),
+        // A parameter with a default value binds the calls of the nested
+        // function since AZ-0167 (`tests/default_arguments.rs`).
         (
             "fn outer()\n    fn inner(y: string)\n        return y\n    return inner(\"a\")\nouter()\n",
             "the parameter `y`, which is annotated with a type other than `int`, `str`, `list` and `dict`",
