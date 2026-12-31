@@ -694,11 +694,13 @@ impl Parser {
 
     /// The value of a `return` that carries one. A comma after a value starts
     /// the list of a tuple, built as the parentheses build it (the decision
-    /// (519)): a trailing comma makes a tuple of one value (`return a,` is
-    /// `return (a,)`), a tuple between the commas stays nested, and the list
-    /// ends the line. Without a comma the value is the expression it is. A
-    /// comma with no value before it, or written right after another comma,
-    /// is refused by name at the comma.
+    /// (519)): a comma alone after one value makes a tuple of one value
+    /// (`return a,` is `return (a,)`), a comma after the last value stays as
+    /// it does between the parentheses (`return a, b,` is `return (a, b,)`),
+    /// a tuple between the commas stays nested, and the list ends the line.
+    /// Without a comma the value is the expression it is. A comma with no
+    /// value before it, or written right after another comma, is refused by
+    /// name at the comma.
     fn returned_value(&mut self) -> Result<Expr, ParseError> {
         const NO_VALUE_BEFORE: &str =
             "a value before the comma after `return` (`return a, b` returns `(a, b)`)";
