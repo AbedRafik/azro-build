@@ -124,7 +124,7 @@ mod with_llvm {
     /// a tuple as a key of a dict. Nothing runs, from either binary.
     #[test]
     fn a_construct_on_a_tuple_is_refused_by_name() {
-        for (name, program, expected) in [
+        for (name, source, expected) in [
             (
                 "tuple_store",
                 "t = (1, 2)\nt[0] = 3\n",
@@ -153,7 +153,7 @@ mod with_llvm {
         ] {
             let dir = temp_dir(name);
             let program = dir.join("main.az");
-            fs::write(&program, program).expect("the program is written");
+            fs::write(&program, source).expect("the program is written");
             for output in both_run(&program) {
                 assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
                 assert!(output.stdout.is_empty(), "{name}: {output:?}");
