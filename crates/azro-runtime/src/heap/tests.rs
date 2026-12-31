@@ -5076,6 +5076,43 @@ mod scenarios {
         super::classes::survival_scenario();
     }
 
+    /// R44 raises a built string as the type error with the text of R3
+    /// (AZ-0157).
+    fn raised_string() {
+        super::raised_values::string_scenario();
+    }
+
+    /// R44 raises a list as the type error with the text of R3 (AZ-0157).
+    fn raised_list() {
+        super::raised_values::list_scenario();
+    }
+
+    /// R44 raises a dict as the type error with the text of R3 (AZ-0157).
+    fn raised_dict() {
+        super::raised_values::dict_scenario();
+    }
+
+    /// R44 raises a tuple as the type error with the text of R3 (AZ-0157).
+    fn raised_tuple() {
+        super::raised_values::tuple_scenario();
+    }
+
+    /// R44 raises an instance as the type error with the text of R3
+    /// (AZ-0157).
+    fn raised_instance() {
+        super::raised_values::instance_scenario();
+    }
+
+    /// R44 raises a class as the type error with the text of R3 (AZ-0157).
+    fn raised_class() {
+        super::raised_values::class_scenario();
+    }
+
+    /// R44 raises a closure as the type error with the text of R3 (AZ-0157).
+    fn raised_closure() {
+        super::raised_values::closure_scenario();
+    }
+
     without_the_hook! {
         class_services => the_class_services_build_read_write_and_call,
         class_refusals => the_class_services_refuse_with_their_codes_and_texts,
@@ -5144,6 +5181,13 @@ mod scenarios {
         a_tuple_in_a_global_slot_survives_a_moving_collection => a_tuple_in_a_global_slot_survives_a_moving_collection_under_the_hook,
         a_map_whose_callback_answers_a_tuple_releases_its_handle => a_map_whose_callback_answers_a_tuple_releases_its_handle_under_the_hook,
         the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container => the_storage_of_a_tuple_is_evacuated_through_the_slot_of_its_container_under_the_hook,
+        raised_string => a_raised_managed_string_is_the_type_error_with_the_text_of_the_print_under_the_hook,
+        raised_list => a_raised_list_is_the_type_error_with_the_text_of_the_print_under_the_hook,
+        raised_dict => a_raised_dict_is_the_type_error_with_the_text_of_the_print_under_the_hook,
+        raised_tuple => a_raised_tuple_is_the_type_error_with_the_text_of_the_print_under_the_hook,
+        raised_instance => a_raised_instance_is_the_type_error_with_the_text_of_the_print_under_the_hook,
+        raised_class => a_raised_class_is_the_type_error_with_the_text_of_the_print_under_the_hook,
+        raised_closure => a_raised_closure_is_the_type_error_with_the_text_of_the_print_under_the_hook,
     }
     without_the_hook! {
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_without_the_hook,
@@ -5192,6 +5236,13 @@ mod scenarios {
         the_tuple_compares_by_its_elements_inside_a_list => the_tuple_compares_by_its_elements_inside_a_list_without_the_hook,
         a_tuple_in_a_global_slot_survives_a_moving_collection => a_tuple_in_a_global_slot_survives_a_moving_collection_without_the_hook,
         a_map_whose_callback_answers_a_tuple_releases_its_handle => a_map_whose_callback_answers_a_tuple_releases_its_handle_without_the_hook,
+        raised_string => a_raised_managed_string_is_the_type_error_with_the_text_of_the_print_without_the_hook,
+        raised_list => a_raised_list_is_the_type_error_with_the_text_of_the_print_without_the_hook,
+        raised_dict => a_raised_dict_is_the_type_error_with_the_text_of_the_print_without_the_hook,
+        raised_tuple => a_raised_tuple_is_the_type_error_with_the_text_of_the_print_without_the_hook,
+        raised_instance => a_raised_instance_is_the_type_error_with_the_text_of_the_print_without_the_hook,
+        raised_class => a_raised_class_is_the_type_error_with_the_text_of_the_print_without_the_hook,
+        raised_closure => a_raised_closure_is_the_type_error_with_the_text_of_the_print_without_the_hook,
     }
 }
 
@@ -6768,7 +6819,7 @@ mod classes {
 
     /// What `read` prints on the standard output, captured through a
     /// temporary file on descriptor 1.
-    fn printed(read: impl FnOnce()) -> String {
+    pub(super) fn printed(read: impl FnOnce()) -> String {
         let path =
             std::env::temp_dir().join(format!("azro-class-print-{}.txt", std::process::id()));
         let path = CString::new(path.as_os_str().to_string_lossy().as_bytes()).expect("a path");
@@ -7298,5 +7349,277 @@ mod classes {
         assert_eq!(ctx.pending_error, err::OK);
         heap::global_release(&mut ctx, handle).expect("the release");
         assert_eq!(heap::global_live_slots(), 0);
+    }
+}
+
+/// The `raise` of a value of every kind that is spelled through a handle
+/// (R44 on the one text of a value, AZ-0157): the code 8 and `type error: `
+/// followed by exactly what R3 prints for the same box. A process holds one
+/// heap, so each scenario runs in a process of its own.
+#[cfg(all(unix, feature = "managed-heap"))]
+mod raised_values {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    use crate::err;
+    use crate::heap;
+    use crate::{
+        AzroClassDesc, AzroEntry, AzroFnDesc, AzroKwarg, AzroThread, AzroValue,
+        DEFAULT_MAX_CALL_DEPTH, azro_class_new, azro_closure_new, azro_dict_new,
+        azro_err_raise_value, azro_instance_new, azro_io_print_value, azro_list_new,
+        azro_rt_release_handle, azro_str_concat, azro_tuple_new, kind,
+    };
+
+    const HEAP_BYTES: usize = 8 * 1024 * 1024;
+
+    fn thread() -> Box<AzroThread> {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        assert!(
+            *STARTED.get_or_init(|| heap::initialize(HEAP_BYTES).is_ok()),
+            "the heap starts"
+        );
+        let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+        heap::bind(&mut ctx).expect("the thread binds");
+        ctx
+    }
+
+    fn int_box(value: i64) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::INT),
+            payload: value as u64,
+        }
+    }
+
+    fn static_box(text: &'static [u8]) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::STR_STATIC) | ((text.len() as u64) << 8),
+            payload: text.as_ptr() as u64,
+        }
+    }
+
+    fn release(ctx: &mut AzroThread, value: &AzroValue) {
+        // SAFETY: `ctx` is live and owned by the scenario; the payload of the
+        // box is the handle its service rooted.
+        assert_eq!(
+            unsafe { azro_rt_release_handle(&mut *ctx, value.payload) },
+            err::OK
+        );
+    }
+
+    /// The entry of the lifted function of the lambda below; R44 never
+    /// calls it.
+    unsafe extern "C" fn never_called(
+        _ctx: *mut AzroThread,
+        _argc: u64,
+        _argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        unreachable!("the entry of the raised closure is never called")
+    }
+
+    /// The static descriptor of the lifted function `<lambda 1:2>`, as the
+    /// lowering emits one for a lambda.
+    fn lambda() -> &'static AzroFnDesc {
+        Box::leak(Box::new(AzroFnDesc {
+            name: b"<lambda 1:2>".as_ptr(),
+            name_len: 12,
+            param_count: 0,
+            params: std::ptr::null(),
+            entry: Some(never_called as AzroEntry),
+            env: std::ptr::null_mut::<c_void>(),
+        }))
+    }
+
+    /// The static descriptor of `Point`, a class with no field and no method.
+    fn point() -> &'static AzroClassDesc {
+        Box::leak(Box::new(AzroClassDesc {
+            name: b"Point".as_ptr(),
+            name_len: 5,
+            field_count: 0,
+            fields: std::ptr::null(),
+            method_count: 0,
+            methods: std::ptr::null(),
+        }))
+    }
+
+    /// R3 prints `value` as `printed` and one line; R44 then raises the same
+    /// box as the type error, whose text is `type error: ` and that line: before
+    /// any collection, and again after one that moved the object the handle
+    /// names, since both services read the box through its handle at the
+    /// call. The raise allocates nothing on the managed heap and takes no
+    /// root: the live slots are those of before the print.
+    fn raises_as_it_prints(what: &str, value: &AzroValue, printed: &str, ctx: &mut AzroThread) {
+        let roots = ctx.roots().live_slots();
+        let text = super::classes::printed(|| {
+            // SAFETY: `ctx` is live and owned by the scenario; the box is live.
+            unsafe {
+                assert_eq!(
+                    azro_io_print_value(&mut *ctx, value),
+                    err::OK,
+                    "{}",
+                    ctx.text
+                );
+            }
+        });
+        assert_eq!(text, format!("{printed}\n"), "R3 on a {what}");
+        let line = &text[..text.len() - 1];
+        for pause in [false, true] {
+            if pause {
+                heap::collect(ctx).expect("the collection runs");
+            }
+            // SAFETY: `ctx` is live and owned by the scenario; the box is live.
+            let status = unsafe { azro_err_raise_value(&mut *ctx, value) };
+            assert_eq!(status, err::TYPE, "R44 on a {what}: {}", ctx.text);
+            assert_eq!(ctx.pending_error, err::TYPE, "R44 on a {what}");
+            assert_eq!(ctx.text, format!("type error: {line}"), "R44 on a {what}");
+            assert_eq!(ctx.text, format!("type error: {printed}"));
+            assert_eq!(
+                ctx.roots().live_slots(),
+                roots,
+                "R44 on a {what} takes no root"
+            );
+        }
+    }
+
+    /// `raise "a" + "b"`: the string R18 builds on the managed heap.
+    pub(super) fn string_scenario() {
+        let mut ctx = thread();
+        let mut string = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the operands are
+        // static and `string` is the caller's slot.
+        let status = unsafe {
+            azro_str_concat(&mut *ctx, &static_box(b"a"), &static_box(b"b"), &mut string)
+        };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(string.kind(), kind::STR);
+        raises_as_it_prints("a managed string", &string, "ab", &mut ctx);
+        release(&mut ctx, &string);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// `raise [1, 2]`: the list R23 builds.
+    pub(super) fn list_scenario() {
+        let mut ctx = thread();
+        let elements = [int_box(1), int_box(2)];
+        let mut list = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the elements are
+        // live and `list` is the caller's slot.
+        let status = unsafe { azro_list_new(&mut *ctx, 2, elements.as_ptr(), &mut list) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(list.kind(), kind::LIST);
+        raises_as_it_prints("a list", &list, "[1, 2]", &mut ctx);
+        release(&mut ctx, &list);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// `raise {"a": 1}`: the dict R28 builds.
+    pub(super) fn dict_scenario() {
+        let mut ctx = thread();
+        let (key, value) = (static_box(b"a"), int_box(1));
+        let mut dict = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the key and the
+        // value are live and `dict` is the caller's slot.
+        let status = unsafe { azro_dict_new(&mut *ctx, 1, &key, &value, &mut dict) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(dict.kind(), kind::DICT);
+        raises_as_it_prints("a dict", &dict, "{'a': 1}", &mut ctx);
+        release(&mut ctx, &dict);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// `raise (1, 2)`: the tuple R45 builds.
+    pub(super) fn tuple_scenario() {
+        let mut ctx = thread();
+        let elements = [int_box(1), int_box(2)];
+        let mut tuple = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the elements are
+        // live and `tuple` is the caller's slot.
+        let status = unsafe { azro_tuple_new(&mut *ctx, 2, elements.as_ptr(), &mut tuple) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(tuple.kind(), kind::TUPLE);
+        raises_as_it_prints("a tuple", &tuple, "(1, 2)", &mut ctx);
+        release(&mut ctx, &tuple);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// `raise` of an instance of `Point`, which R47 builds over the class
+    /// object R46 builds; the instance names its class after the handle of
+    /// the class is released.
+    pub(super) fn instance_scenario() {
+        let mut ctx = thread();
+        let mut class = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the descriptor is
+        // static, there is no base and `class` is the caller's slot.
+        let status = unsafe { azro_class_new(&mut *ctx, point(), std::ptr::null(), &mut class) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(class.kind(), kind::CLASS);
+        let mut instance = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the class box is
+        // live, there is no argument and `instance` is the caller's slot.
+        let status =
+            unsafe { azro_instance_new(&mut *ctx, &class, 0, std::ptr::null(), &mut instance) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(instance.kind(), kind::INSTANCE);
+        release(&mut ctx, &class);
+        raises_as_it_prints("an instance", &instance, "<Point instance>", &mut ctx);
+        release(&mut ctx, &instance);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// `raise` of the class `Point`, which R46 builds.
+    pub(super) fn class_scenario() {
+        let mut ctx = thread();
+        let mut class = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the descriptor is
+        // static, there is no base and `class` is the caller's slot.
+        let status = unsafe { azro_class_new(&mut *ctx, point(), std::ptr::null(), &mut class) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(class.kind(), kind::CLASS);
+        raises_as_it_prints("a class", &class, "<class Point>", &mut ctx);
+        release(&mut ctx, &class);
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// `raise` of a lambda: the closure R39 builds over an environment that
+    /// names the descriptor of its lifted function.
+    pub(super) fn closure_scenario() {
+        let mut ctx = thread();
+        let mut closure = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the descriptor is
+        // static, the lambda captures nothing and `closure` is the caller's
+        // slot.
+        let status =
+            unsafe { azro_closure_new(&mut *ctx, lambda(), 0, std::ptr::null(), &mut closure) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(closure.kind(), kind::FUNCTION);
+        assert_ne!(closure.meta & kind::FUNCTION_CLOSURE, 0);
+        raises_as_it_prints("a closure", &closure, "<function <lambda 1:2>>", &mut ctx);
+        release(&mut ctx, &closure);
+        assert_eq!(ctx.roots().live_slots(), 0);
     }
 }
