@@ -674,7 +674,8 @@ case!(
 /// AZ-0155 and AZ-0159: the destructuring of a list whose length is known at
 /// run time alone binds its names, a rest takes the rest, and a count that
 /// differs stops the program with the text of the retired interpreter and the
-/// status 1; `return a, b` returns a tuple the caller destructures.
+/// status 1; a tuple returned between parentheses is destructured by the
+/// caller (the parser refuses `return a, b` itself).
 #[test]
 fn the_destructuring_of_a_run_time_length_and_a_returned_tuple_run_natively() {
     assert_eq!(
@@ -712,7 +713,7 @@ fn the_destructuring_of_a_run_time_length_and_a_returned_tuple_run_natively() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         closure_output(
-            "fn two()\n    return 1, 2\n\nlet [a, b] = two()\n? a + b\n",
+            "fn two()\n    return (1, 2)\n\nlet [a, b] = two()\n? a + b\n",
             "return_tuple"
         ),
         "3\n"
