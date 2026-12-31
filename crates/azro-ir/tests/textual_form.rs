@@ -14,10 +14,10 @@ use azro_ir::{
 const AT: SourceLoc = SourceLoc::new(1, 1);
 
 /// The number of instruction cases built by `instruction_cases`.
-const INSTRUCTION_CASES: usize = 71;
+const INSTRUCTION_CASES: usize = 74;
 
 /// The number of terminator cases built by `terminator_cases`.
-const TERMINATOR_CASES: usize = 10;
+const TERMINATOR_CASES: usize = 12;
 
 fn v(name: &str) -> ValueId {
     ValueId::from(name)
@@ -87,6 +87,18 @@ fn performs(op: Op, expected: &str) -> (Instruction, String) {
 
 fn instruction_cases() -> Vec<(Instruction, String)> {
     let mut cases = vec![
+        // The forms of the error text (AZ-0157)
+        defines(Op::ErrTake, "  %r = err.take @1:1"),
+        defines(Op::ErrCode, "  %r = err.code @1:1"),
+        defines_typed(
+            Type::None,
+            Op::Call {
+                callee: FnName::from("f"),
+                args: vec![],
+                catch: Some(Label::from("c")),
+            },
+            "  %r = call @f() -> none catch c @1:1",
+        ),
         // 4.1 Constants
         defines(Op::ConstInt(2), "  %r = const.int 2 @1:1"),
         defines(
@@ -205,6 +217,7 @@ fn instruction_cases() -> Vec<(Instruction, String)> {
             Op::Call {
                 callee: FnName::from("f"),
                 args: vec![v("a"), v("b")],
+                catch: None,
             },
             "  %r = call @f(%a, %b) -> int @1:1",
         ),
@@ -213,6 +226,7 @@ fn instruction_cases() -> Vec<(Instruction, String)> {
             Op::Call {
                 callee: FnName::from("f"),
                 args: vec![],
+                catch: None,
             },
             "  %r = call @f() -> none @1:1",
         ),
@@ -387,6 +401,21 @@ fn terminator_cases() -> Vec<(Terminator, String)> {
                 loc: AT,
             },
             "  raise.undefined \"x\" => err() @1:1".to_owned(),
+        ),
+        (
+            Terminator::RaiseErr {
+                code: v("c"),
+                text: v("e"),
+                loc: AT,
+            },
+            "  raise.err %c, %e => err() @1:1".to_owned(),
+        ),
+        (
+            Terminator::RaiseValue {
+                value: v("v"),
+                loc: AT,
+            },
+            "  raise.value %v => err() @1:1".to_owned(),
         ),
     ]
 }

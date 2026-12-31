@@ -286,6 +286,7 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
             .map(|(n, value)| Use::numbered(value, "captured value", n + 1))
             .collect(),
         Op::ClosureGet { env, .. } => vec![Use::new(env, "the closure")],
+        Op::ErrTake | Op::ErrCode => Vec::new(),
         Op::Box { operand }
         | Op::Unbox { operand }
         | Op::KindTest { operand, .. }
@@ -419,6 +420,10 @@ fn term_uses(term: &Terminator) -> Vec<Use<'_>> {
         | Terminator::RetErr
         | Terminator::Raise { .. }
         | Terminator::RaiseUndefined { .. } => Vec::new(),
+        Terminator::RaiseErr { code, text, .. } => {
+            vec![Use::new(code, "the code"), Use::new(text, "the text")]
+        }
+        Terminator::RaiseValue { value, .. } => vec![Use::new(value, "the raised value")],
     }
 }
 
@@ -460,6 +465,8 @@ fn op_name(op: &Op) -> String {
         Op::FnRef { .. } => "fn.ref",
         Op::FnClosure { .. } => "fn.closure",
         Op::ClosureGet { .. } => "closure.get",
+        Op::ErrTake => "err.take",
+        Op::ErrCode => "err.code",
         Op::ListMap { .. } => "list.map",
         Op::ListFilter { .. } => "list.filter",
         Op::Unary { op, .. } => return op.to_string(),
@@ -478,6 +485,8 @@ fn term_name(term: &Terminator) -> &'static str {
         Terminator::Raise { .. } => "raise",
         Terminator::RaiseType { .. } => "raise.type",
         Terminator::RaiseUndefined { .. } => "raise.undefined",
+        Terminator::RaiseErr { .. } => "raise.err",
+        Terminator::RaiseValue { .. } => "raise.value",
     }
 }
 
@@ -585,7 +594,8 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::FnRef { .. } | Op::FnClosure { .. } => Some(Type::Function),
         // A captured value read from an environment is a box whose kind the
         // frontend does not know (AZ-0066, slice 2).
-        Op::ClosureGet { .. } => Some(Type::Dynamic),
+        Op::ClosureGet { .. } | Op::ErrTake => Some(Type::Dynamic),
+        Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
@@ -924,7 +934,7 @@ fn operand_types(
                         want(Use::numbered(rhs, "operand", 2), &expected)?;
                     }
                 }
-                Op::Call { callee, args } => {
+                Op::Call { callee, args, .. } => {
                     let message = call_types(module, facts, callee, args, &instr.ty, plan);
                     if let Err(message) = message {
                         return Err(failure(V2, position, message));
@@ -1191,6 +1201,39 @@ fn valid_control_flow(facts: &FnFacts) -> Result<(), VerifierError> {
             }
             _ => {}
         }
+        // The catch target of a call (AZ-0157): a block of the same function
+        // other than `entry` and `err`, without parameters.
+        for (i, instr) in block.instrs.iter().enumerate() {
+            if let Op::Call {
+                catch: Some(target),
+                ..
+            } = &instr.op
+            {
+                let position = at(&facts.function.name, block.label.as_str(), i);
+                let Some(&t) = facts.labels.get(target.as_str()) else {
+                    let message = format!(
+                        "the catch target {target} of the call is not a block of {}",
+                        facts.function.name
+                    );
+                    return Err(failure(V5, position, message));
+                };
+                if t == 0 || target.as_str() == "err" {
+                    let which = if t == 0 { "entry" } else { "err" };
+                    let message = format!(
+                        "the catch target {target} of the call is the {which} block of {}",
+                        facts.function.name
+                    );
+                    return Err(failure(V5, position, message));
+                }
+                let params = facts.function.blocks[t].params.len();
+                if params != 0 {
+                    let message = format!(
+                        "the catch target {target} of the call takes {params} parameter(s) and must take none"
+                    );
+                    return Err(failure(V5, position, message));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1259,7 +1302,8 @@ fn raises(op: &Op) -> bool {
         | Op::LoadGlobal { .. }
         | Op::LoadLocal { .. }
         | Op::DynTruthy { .. }
-        | Op::Call { .. }
+        | Op::ErrTake
+        | Op::Call { catch: None, .. }
         | Op::DynCall { .. }
         | Op::Print { .. }
         | Op::DynBinop { .. }
@@ -1303,7 +1347,11 @@ fn raises(op: &Op) -> bool {
 fn is_raise(term: &Terminator) -> bool {
     matches!(
         term,
-        Terminator::Raise { .. } | Terminator::RaiseType { .. } | Terminator::RaiseUndefined { .. }
+        Terminator::Raise { .. }
+            | Terminator::RaiseType { .. }
+            | Terminator::RaiseUndefined { .. }
+            | Terminator::RaiseErr { .. }
+            | Terminator::RaiseValue { .. }
     )
 }
 
@@ -1332,6 +1380,37 @@ fn error_block_is_bare(err: &Block) -> bool {
     err.params.is_empty() && err.instrs.is_empty() && err.term == Terminator::RetErr
 }
 
+/// V6, the target of a guarded call (AZ-0157): the block a `call` names as
+/// its catch target starts with `err.take`, optionally preceded by `err.code`
+/// — the error stays pending there until one of the two reads it. A target
+/// that is no block of the function is reported by V5.
+fn catch_targets_start_with_a_take(function: &Function) -> Result<(), VerifierError> {
+    for block in &function.blocks {
+        for (i, instr) in block.instrs.iter().enumerate() {
+            if let Op::Call {
+                catch: Some(target),
+                ..
+            } = &instr.op
+                && let Some(dest) = function.blocks.iter().find(|b| b.label == *target)
+            {
+                let op_at = |n: usize| dest.instrs.get(n).map(|instr| &instr.op);
+                let starts = matches!(op_at(0), Some(Op::ErrTake))
+                    || (matches!(op_at(0), Some(Op::ErrCode))
+                        && matches!(op_at(1), Some(Op::ErrTake)));
+                if !starts {
+                    let position = at(&function.name, block.label.as_str(), i);
+                    let message = format!(
+                        "the catch target {target} of the call in {} must start with err.take, optionally preceded by err.code",
+                        function.name
+                    );
+                    return Err(failure(V6, position, message));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// V6: a function has at most one block named `err` (V4 reports two, since
 /// labels are unique); a function with a raising instruction or a `raise`
 /// terminator has one; the `err` block has no parameters and holds only
@@ -1346,11 +1425,12 @@ fn error_block(function: &Function) -> Result<(), VerifierError> {
             let message = format!("{} has {what} and no err block", function.name);
             return Err(failure(V6, position, message));
         }
-        return Ok(());
+        return catch_targets_start_with_a_take(function);
     };
     if error_block_is_bare(err) {
-        return Ok(());
+        return catch_targets_start_with_a_take(function);
     }
+    catch_targets_start_with_a_take(function)?;
     let message = if !err.params.is_empty() {
         format!(
             "the err block of {} declares {} parameter(s) and must hold only ret_err",
@@ -1780,7 +1860,9 @@ fn source_locations(module: &Module) -> Result<(), VerifierError> {
                 | Terminator::Ret { loc, .. }
                 | Terminator::Raise { loc, .. }
                 | Terminator::RaiseType { loc, .. }
-                | Terminator::RaiseUndefined { loc, .. } => check_location(loc, position)?,
+                | Terminator::RaiseUndefined { loc, .. }
+                | Terminator::RaiseErr { loc, .. }
+                | Terminator::RaiseValue { loc, .. } => check_location(loc, position)?,
                 Terminator::RetErr => {}
             }
         }
@@ -2005,6 +2087,18 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                     boxed(rhs, "operand 2")?;
                 }
             }
+            // `raise.err %c, %e`: the code is an `int`, the text a box.
+            Terminator::RaiseErr { code, text, .. } => {
+                if let Some(actual) = facts.type_of(code)
+                    && !matches!(actual, Type::Int)
+                {
+                    let message = format!("raise.err takes int for the code and got {actual}");
+                    return Err(failure(R5, position, message));
+                }
+                boxed(text, "the text")?;
+            }
+            // `raise.value %v`: the raised value is a box.
+            Terminator::RaiseValue { value, .. } => boxed(value, "the value")?,
             _ => {}
         }
     }

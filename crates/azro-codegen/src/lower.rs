@@ -273,6 +273,12 @@ const MODULE_BODY: &str = "module";
 const GLOBAL_REGISTER: &str = "azro_rt_global_register";
 /// R41: `azro_status_t azro_err_undefined_name(azro_thread_t* ctx, const uint8_t* name, uint64_t name_len)`.
 const UNDEFINED_NAME: &str = "azro_err_undefined_name";
+/// R42: `azro_status_t azro_err_take(azro_thread_t* ctx, azro_value_t* out)`.
+const ERR_TAKE: &str = "azro_err_take";
+/// R43: `azro_status_t azro_err_restore(azro_thread_t* ctx, int32_t code, const azro_value_t* text)`.
+const ERR_RESTORE: &str = "azro_err_restore";
+/// R44: `azro_status_t azro_err_raise_value(azro_thread_t* ctx, const azro_value_t* v)`.
+const ERR_RAISE_VALUE: &str = "azro_err_raise_value";
 /// The prefix of the private constant of the name of a module-level binding,
 /// the text R41 names (AZ-0149): `azro.name.<n>`, numbered from 1.
 const GLOBAL_NAME_PREFIX: &str = "azro.name.";
@@ -426,6 +432,11 @@ struct Abi<'ctx> {
     /// module-level slot alone: the read of a binding the module body has
     /// not stored yet raises the error 10 with its name (AZ-0149).
     undefined_name: Option<FunctionValue<'ctx>>,
+    /// R42 to R44 (AZ-0157): the take of a pending error, its restore and
+    /// the raise of a value; declared for every module.
+    err_take: Option<FunctionValue<'ctx>>,
+    err_restore: Option<FunctionValue<'ctx>>,
+    err_raise_value: Option<FunctionValue<'ctx>>,
     /// R16, the annotation check (AZ-0099, slice 4b).
     type_check: FunctionValue<'ctx>,
     /// R23 to R27, the services of the list (AZ-0099, slice 4b).
@@ -866,6 +877,9 @@ impl<'ctx> Abi<'ctx> {
             not_indexable,
             global_register: None,
             undefined_name: None,
+            err_take: None,
+            err_restore: None,
+            err_raise_value: None,
             list_has,
             is_same,
             value_eq,
@@ -928,6 +942,7 @@ fn raises(op: &Op) -> bool {
                 ..
             }
             | Op::Call { .. }
+            | Op::ErrTake
             | Op::DynCall { .. }
             | Op::Print { .. }
             | Op::DynBinop { .. }
@@ -978,6 +993,16 @@ fn reachable_blocks(function: &Function) -> HashSet<&str> {
             .instrs
             .iter()
             .any(|instruction| raises(&instruction.op));
+        // The catch target of a call is an edge of its block (AZ-0157).
+        for instruction in &block.instrs {
+            if let Op::Call {
+                catch: Some(target),
+                ..
+            } = &instruction.op
+            {
+                pending.push(target.as_str());
+            }
+        }
         match &block.term {
             Terminator::Jump { target, .. } => pending.push(target.as_str()),
             Terminator::Br {
@@ -991,7 +1016,9 @@ fn reachable_blocks(function: &Function) -> HashSet<&str> {
             Terminator::Ret { .. } | Terminator::RetErr => {}
             Terminator::Raise { .. }
             | Terminator::RaiseType { .. }
-            | Terminator::RaiseUndefined { .. } => {
+            | Terminator::RaiseUndefined { .. }
+            | Terminator::RaiseErr { .. }
+            | Terminator::RaiseValue { .. } => {
                 raises_somewhere = true;
                 pending.push("err");
             }
@@ -1159,6 +1186,34 @@ pub fn lower_module_with_releases<'ctx>(
             None,
         ));
     }
+    // R42 to R44 (AZ-0157), declared for every module.
+    abi.err_take = Some(module.add_function(
+        ERR_TAKE,
+        Abi::fn_type(
+            &abi.void,
+            &[ptr, ptr],
+            Some(BasicTypeEnum::IntType(abi.i32)),
+        ),
+        None,
+    ));
+    abi.err_restore = Some(module.add_function(
+        ERR_RESTORE,
+        Abi::fn_type(
+            &abi.void,
+            &[ptr, BasicTypeEnum::IntType(abi.i32), ptr],
+            Some(BasicTypeEnum::IntType(abi.i32)),
+        ),
+        None,
+    ));
+    abi.err_raise_value = Some(module.add_function(
+        ERR_RAISE_VALUE,
+        Abi::fn_type(
+            &abi.void,
+            &[ptr, ptr],
+            Some(BasicTypeEnum::IntType(abi.i32)),
+        ),
+        None,
+    ));
     let builder = context.create_builder();
     let mut functions: HashMap<&str, FunctionValue<'_>> = HashMap::new();
     for function in &ir.functions {
@@ -2180,6 +2235,78 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// The error edge after a service or a call (5.4): `br` to `err` when the
     /// status is not `AZ_OK`, otherwise to a fresh continuation block where
     /// the builder continues.
+    /// The error edge of a guarded call (AZ-0157): when `pending_error` is
+    /// set after the call, the block goes to the catch target of the call
+    /// with the error left pending; otherwise to a fresh continuation.
+    fn branch_on_error_to_target(
+        &mut self,
+        target: &str,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let dest = *self.blocks.get(target).ok_or_else(|| {
+            self.internal(position, "a call names a catch target that is not lowered")
+        })?;
+        let pending_slot = self.thread_field(abi::THREAD_PENDING_ERROR, position)?;
+        let pending = self
+            .builder
+            .build_load(self.abi.i32, pending_slot, "pending_error")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let failed = self
+            .builder
+            .build_int_compare(IntPredicate::NE, pending, self.abi.i32.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        let continuation = self
+            .context
+            .append_basic_block(self.value, &self.fresh_name("ok"));
+        self.builder
+            .build_conditional_branch(failed, dest, continuation)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(continuation);
+        Ok(())
+    }
+
+    /// R42 on an `err.take` (AZ-0157): the box `AZVK_STR` of the text of the
+    /// pending error, its handle stored in the slot of the result as the
+    /// concatenation stores the handle of the string it builds.
+    fn err_take(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let out = self.entry_alloca(self.abi.value, "err.take.out.")?;
+        let service = self
+            .abi
+            .err_take
+            .ok_or_else(|| self.internal(position, "R42 is not declared"))?;
+        let call = self
+            .builder
+            .build_call(service, &[self.ctx().into(), out.into()], "")
+            .map_err(|error| self.llvm(position, error))?;
+        // R42 returns AZ_ERR_INTERNAL with nothing pending, the error 14 on
+        // a target without a managed heap, and the errors 13 and 15 of the
+        // string it builds.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let handle_slot = self.handle_slot(defined, position)?;
+        self.release_before_store(defined, handle_slot, position)?;
+        self.builder
+            .build_store(handle_slot, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
+    }
+
     fn branch_on_error(
         &mut self,
         status: IntValue<'ctx>,
@@ -2428,6 +2555,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     (Op::Call { .. }, Some(Type::Dynamic | Type::Union(_) | Type::Function)) => {
                         true
                     }
+                    // The text of a pending error is a managed string whose handle the function releases (AZ-0157).
+                    (Op::ErrTake, _) => true,
                     (Op::Call { .. }, Some(Type::Str)) => self.plan.built.contains(result.as_str()),
                     // The box a call through a value returns may carry a
                     // handle (AZ-0066).
@@ -5272,6 +5401,26 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let value = self.string_concat(result, lhs, rhs, &name, position)?;
                 define(self, value);
             }
+            // The two reads of the pending error (AZ-0157): the code is a load
+            // at offset 0 of the thread state; the text is the managed string
+            // R42 builds, which clears the slot.
+            Op::ErrCode => {
+                let slot = self.thread_field(abi::THREAD_PENDING_ERROR, position)?;
+                let code = self
+                    .builder
+                    .build_load(self.abi.i32, slot, &name)
+                    .map_err(|error| self.llvm(position, error))?
+                    .into_int_value();
+                let code = self
+                    .builder
+                    .build_int_s_extend(code, self.abi.i64, &name)
+                    .map_err(|error| self.llvm(position, error))?;
+                define(self, Val::Int(code));
+            }
+            Op::ErrTake => {
+                let value = self.err_take(result, &name, position)?;
+                define(self, value);
+            }
             // The list forms (AZ-0099, slice 4b): the calls of R23 to R27.
             // A function value (AZ-0066): the constant box of the descriptor.
             Op::FnRef { callee } => {
@@ -5787,7 +5936,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 };
                 define(self, value);
             }
-            Op::Call { callee, args } => {
+            Op::Call {
+                callee,
+                args,
+                catch,
+            } => {
                 let callee_value = self.functions.get(callee.as_str()).ok_or_else(|| {
                     self.internal(
                         position,
@@ -5846,7 +5999,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .build_call(*callee_value, &arguments, &name)
                     .map_err(|error| self.llvm(position, error))?;
                 // A call can always fail while recursion is possible (5.4).
-                self.branch_on_pending_error(position)?;
+                if let Some(target) = catch {
+                    self.branch_on_error_to_target(target.as_str(), position)?;
+                } else {
+                    self.branch_on_pending_error(position)?;
+                }
                 let callee_result = instruction
                     .ty
                     .clone()
@@ -6631,6 +6788,47 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .map_err(|error| self.llvm(position, error))?;
                 self.raising_terminator_return(position, "raise", label)?
             }
+            // `raise.err %c, %e` calls R43, `raise.value %v` calls R44 (AZ-0157):
+            // the service stores the error, then the error edge follows.
+            Terminator::RaiseErr { code, text, .. } => {
+                let (Val::Int(code), Val::Box(text)) = (self.value(code)?, self.value(text)?)
+                else {
+                    return Err(self.internal(position, "raise.err takes an int and a box"));
+                };
+                let code = self
+                    .builder
+                    .build_int_truncate(code, self.abi.i32, "code")
+                    .map_err(|error| self.llvm(position, error))?;
+                let slot = self.entry_alloca(self.abi.value, "raise.err.text.")?;
+                self.builder
+                    .build_store(slot, text)
+                    .map_err(|error| self.llvm(position, error))?;
+                let service = self
+                    .abi
+                    .err_restore
+                    .ok_or_else(|| self.internal(position, "R43 is not declared"))?;
+                self.builder
+                    .build_call(service, &[self.ctx().into(), code.into(), slot.into()], "")
+                    .map_err(|error| self.llvm(position, error))?;
+                self.raising_terminator_return(position, "raise.err", label)?
+            }
+            Terminator::RaiseValue { value, .. } => {
+                let Val::Box(value) = self.value(value)? else {
+                    return Err(self.internal(position, "raise.value takes a box"));
+                };
+                let slot = self.entry_alloca(self.abi.value, "raise.value.")?;
+                self.builder
+                    .build_store(slot, value)
+                    .map_err(|error| self.llvm(position, error))?;
+                let service = self
+                    .abi
+                    .err_raise_value
+                    .ok_or_else(|| self.internal(position, "R44 is not declared"))?;
+                self.builder
+                    .build_call(service, &[self.ctx().into(), slot.into()], "")
+                    .map_err(|error| self.llvm(position, error))?;
+                self.raising_terminator_return(position, "raise.value", label)?
+            }
             Terminator::RaiseType { .. } | Terminator::RaiseUndefined { .. } => {
                 return Err(unsupported(
                     position,
@@ -6868,6 +7066,7 @@ mod reachable_tests {
             function(vec![Op::Call {
                 callee: azro_ir::FnName::from("g"),
                 args: Vec::new(),
+                catch: None,
             }]),
             function(vec![Op::MemBlockAlloc {
                 value: value.clone(),

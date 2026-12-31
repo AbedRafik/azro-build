@@ -101,6 +101,25 @@ fn store(slot: &str, operand: &str) -> Instruction {
     )
 }
 
+/// The callee of a guarded call: a function of the module.
+fn callee() -> Function {
+    plain("g", Type::None, vec![], ret(None))
+}
+
+/// A call of `@g` whose catch target is `catch` (AZ-0157).
+fn guarded(catch: &str) -> Instruction {
+    ins(
+        Some("r"),
+        Some(Type::None),
+        Op::Call {
+            callee: FnName::from("g"),
+            args: vec![],
+            catch: Some(Label::from(catch)),
+            catch: None,
+        },
+    )
+}
+
 fn print(operand: &str) -> Instruction {
     ins(
         None,
@@ -118,6 +137,7 @@ fn call(result: &str, callee: &str, args: &[&str], ty: Type) -> Instruction {
         Op::Call {
             callee: FnName::from(callee),
             args: args.iter().map(|arg| v(arg)).collect(),
+            catch: None,
         },
     )
 }
@@ -552,6 +572,167 @@ fn failing_cases() -> Vec<(&'static str, Module, &'static str, &'static str)> {
             "error block",
         ),
         (
+            "V6: err.take without an err block",
+            no_err(vec![ins(Some("e"), None, Op::ErrTake)], ret(None)),
+            "V6",
+            "error block",
+        ),
+        (
+            "V6: raise.err without an err block",
+            no_err(
+                vec![ci("c", 1), boxed("e", "c", Type::Dynamic)],
+                Terminator::RaiseErr {
+                    code: v("c"),
+                    text: v("e"),
+                    loc: at(1, 1),
+                },
+            ),
+            "V6",
+            "error block",
+        ),
+        (
+            "V6: raise.value without an err block",
+            no_err(
+                vec![ci("a", 1), boxed("ab", "a", Type::Dynamic)],
+                Terminator::RaiseValue {
+                    value: v("ab"),
+                    loc: at(1, 1),
+                },
+            ),
+            "V6",
+            "error block",
+        ),
+        (
+            "V6: err block that holds err.code",
+            module_of(vec![Function {
+                blocks: vec![
+                    block("entry", vec![], vec![ci("a", 1)], ret(Some("a"))),
+                    block(
+                        "err",
+                        vec![],
+                        vec![ins(Some("c"), None, Op::ErrCode)],
+                        Terminator::RetErr,
+                    ),
+                ],
+                ..plain("f", Type::Int, vec![], ret(None))
+            }]),
+            "V6",
+            "error block",
+        ),
+        (
+            "R5: raise.err whose code is a box",
+            module_of(vec![simple(
+                "f",
+                Type::Int,
+                vec![
+                    ci("c", 1),
+                    boxed("cb", "c", Type::Dynamic),
+                    boxed("e", "c", Type::Dynamic),
+                ],
+                Terminator::RaiseErr {
+                    code: v("cb"),
+                    text: v("e"),
+                    loc: at(1, 1),
+                },
+            )]),
+            "R5",
+            "operand kinds",
+        ),
+        (
+            "R5: raise.value of a scalar",
+            module_of(vec![simple(
+                "f",
+                Type::Int,
+                vec![ci("a", 1)],
+                Terminator::RaiseValue {
+                    value: v("a"),
+                    loc: at(1, 1),
+                },
+            )]),
+            "R5",
+            "operand kinds",
+        ),
+        // The guarded call (AZ-0157): V5 on its target, V6 on the start of the target.
+        (
+            "V5: catch target that is the entry block",
+            module_of(vec![
+                callee(),
+                Function {
+                    blocks: vec![
+                        block("entry", vec![], vec![guarded("entry")], ret(None)),
+                        block(
+                            "c",
+                            vec![],
+                            vec![ins(Some("e"), None, Op::ErrTake)],
+                            ret(None),
+                        ),
+                    ],
+                    ..plain("f", Type::None, vec![], ret(None))
+                },
+            ]),
+            "V5",
+            "valid control flow",
+        ),
+        (
+            "V5: catch target that takes a parameter",
+            module_of(vec![
+                callee(),
+                Function {
+                    blocks: vec![
+                        block("entry", vec![], vec![guarded("c")], ret(None)),
+                        block(
+                            "c",
+                            vec![Param {
+                                name: v("x"),
+                                ty: Type::Int,
+                            }],
+                            vec![ins(Some("e"), None, Op::ErrTake)],
+                            ret(None),
+                        ),
+                    ],
+                    ..plain("f", Type::None, vec![], ret(None))
+                },
+            ]),
+            "V5",
+            "valid control flow",
+        ),
+        (
+            "V5: catch target that is the err block",
+            module_of(vec![
+                callee(),
+                Function {
+                    blocks: vec![
+                        block("entry", vec![], vec![guarded("err")], ret(None)),
+                        block(
+                            "c",
+                            vec![],
+                            vec![ins(Some("e"), None, Op::ErrTake)],
+                            ret(None),
+                        ),
+                        err(),
+                    ],
+                    ..plain("f", Type::None, vec![], ret(None))
+                },
+            ]),
+            "V5",
+            "valid control flow",
+        ),
+        (
+            "V6: catch target that does not start with err.take",
+            module_of(vec![
+                callee(),
+                Function {
+                    blocks: vec![
+                        block("entry", vec![], vec![guarded("c")], ret(None)),
+                        block("c", vec![], vec![ci("a", 1)], ret(None)),
+                    ],
+                    ..plain("f", Type::None, vec![], ret(None))
+                },
+            ]),
+            "V6",
+            "error block",
+        ),
+        (
             "V6: err block with an instruction",
             module_of(vec![function(
                 "f",
@@ -776,6 +957,7 @@ fn failing_cases() -> Vec<(&'static str, Module, &'static str, &'static str)> {
                             Op::Call {
                                 callee: FnName::from("g"),
                                 args: vec![],
+                                catch: None,
                             },
                         ),
                     ],
@@ -1885,5 +2067,34 @@ fn positions_are_function_block_index() {
     assert_eq!(
         verify_module(&module_of(vec![power])).unwrap_err().position,
         "@f/entry/2"
+    );
+}
+
+/// A guarded call is no raising instruction for the error block (V6,
+/// AZ-0157): with the two reads alone in its target, the function needs no
+/// `err` block, and the verifier admits it.
+#[test]
+fn a_function_whose_only_raising_instruction_is_a_guarded_call_needs_no_err_block() {
+    let module = module_of(vec![
+        callee(),
+        Function {
+            blocks: vec![
+                block("entry", vec![], vec![guarded("c")], ret(None)),
+                block(
+                    "c",
+                    vec![],
+                    vec![
+                        ins(Some("k"), None, Op::ErrCode),
+                        ins(Some("e"), None, Op::ErrTake),
+                    ],
+                    ret(None),
+                ),
+            ],
+            ..plain("f", Type::None, vec![], ret(None))
+        },
+    ]);
+    assert!(
+        azro_ir::verify::verify_module(&module).is_ok(),
+        "{module:?}"
     );
 }

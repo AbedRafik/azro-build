@@ -204,6 +204,7 @@ fn a_function_value_verifies_as_a_box() {
         Op::Call {
             callee: FnName::from("g"),
             args: vec![v("f")],
+            catch: None,
         },
     ));
     verify_module(&module).expect("the module verifies");
@@ -538,6 +539,7 @@ fn a_function_value_crosses_a_boundary_as_its_own_type() {
         Op::Call {
             callee: FnName::from("g"),
             args: vec![v("f")],
+            catch: None,
         },
     ));
     let mut module = module_of(instrs, true);

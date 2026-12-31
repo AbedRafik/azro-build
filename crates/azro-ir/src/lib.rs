@@ -400,8 +400,18 @@ pub enum Op {
         lhs: ValueId,
         rhs: ValueId,
     },
-    /// `call @f(%a, ...) -> T`, with `T` in [`Instruction::ty`] (4.10).
-    Call { callee: FnName, args: Vec<ValueId> },
+    /// `call @f(%a, ...) -> T`, with `T` in [`Instruction::ty`] (4.10). With a
+    /// catch target, `call @f(%a, ...) -> T catch c` (AZ-0157): the error of
+    /// the call goes to the block `c` of the same function and stays pending
+    /// there, where `err.code` reads its code or `err.take` takes its text;
+    /// the lowering branches to `c` instead of `err`. Such a call is no
+    /// raising instruction for the error block (V6); a call without a target
+    /// raises.
+    Call {
+        callee: FnName,
+        args: Vec<ValueId>,
+        catch: Option<Label>,
+    },
     /// `dyn.call %f, [%a, ...], [k = %v, ...] -> dynamic` (4.10).
     DynCall {
         callee: ValueId,
@@ -532,6 +542,15 @@ pub enum Op {
     /// reading frame, which releases it on every exit, as a `dict.get` does.
     /// Raises: the error edge of a failed read.
     ClosureGet { env: ValueId, index: u32 },
+    /// `err.take -> dynamic`: the text of the pending error, the error a
+    /// guarded call left pending, as a managed string box `AZVK_STR` built
+    /// through R42, which clears the slot; the handle is released on every
+    /// exit of the function, as the result of a concatenation is. Raises: the
+    /// error edge when no error is pending or the string cannot be built.
+    ErrTake,
+    /// `err.code -> int`: the code of the pending error, a load at offset 0
+    /// of the thread state. Raises nothing.
+    ErrCode,
 }
 
 impl Op {
@@ -769,6 +788,25 @@ pub enum Terminator {
     RaiseUndefined {
         /// The undefined name.
         name: String,
+        /// The source location.
+        loc: SourceLoc,
+    },
+    /// `raise.err %c, %e => err()`: restores the error of the code `%c`, an
+    /// `int`, and of the text `%e`, a string box, through R43, then takes the
+    /// error edge: the re-raise of an error `err.take` took.
+    RaiseErr {
+        /// The code of the error, an `int`.
+        code: ValueId,
+        /// The text of the error, a string box.
+        text: ValueId,
+        /// The source location.
+        loc: SourceLoc,
+    },
+    /// `raise.value %v => err()`: the `raise` of the box `%v` through R44,
+    /// which stores the code 8 and `type error: <v>`, then the error edge.
+    RaiseValue {
+        /// The raised value, a box.
+        value: ValueId,
         /// The source location.
         loc: SourceLoc,
     },

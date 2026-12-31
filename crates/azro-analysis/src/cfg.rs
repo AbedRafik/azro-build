@@ -67,7 +67,9 @@ impl Cfg {
                 Terminator::RetErr
                 | Terminator::Raise { .. }
                 | Terminator::RaiseType { .. }
-                | Terminator::RaiseUndefined { .. } => Vec::new(),
+                | Terminator::RaiseUndefined { .. }
+                | Terminator::RaiseErr { .. }
+                | Terminator::RaiseValue { .. } => Vec::new(),
             };
             let mut list = Vec::new();
             for (label, args) in targets {

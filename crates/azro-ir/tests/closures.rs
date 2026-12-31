@@ -382,6 +382,7 @@ fn a_call_of_a_lifted_function_is_refused() {
         Op::Call {
             callee: FnName::from("<lambda L:C>"),
             args: vec![v("c"), v("q")],
+            catch: None,
         },
     ));
     let module = module_of(vec![lifted(true), body(instrs, true)]);
@@ -512,6 +513,7 @@ fn a_box_argument_of_a_call_for_a_scalar_parameter_is_admitted() {
                     Op::Call {
                         callee: FnName::from("double"),
                         args: vec![v("x.p")],
+                        catch: None,
                     },
                 )],
                 term: Terminator::Ret {

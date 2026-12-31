@@ -112,6 +112,13 @@ fn instruction_line(instruction: &Instruction) -> String {
     if let Some(ty) = &instruction.ty {
         line.push_str(&format!(" -> {ty}"));
     }
+    // The catch target of a call follows its result type (AZ-0157).
+    if let Op::Call {
+        catch: Some(catch), ..
+    } = &instruction.op
+    {
+        line.push_str(&format!(" catch {catch}"));
+    }
     line.push_str(&format!(" {}\n", instruction.loc));
     line
 }
@@ -143,7 +150,7 @@ fn op_text(op: &Op) -> String {
         Op::DynTruthy { operand } => format!("dyn.truthy {operand}"),
         Op::Unary { op, operand } => format!("{op} {operand}"),
         Op::Binary { op, lhs, rhs } => format!("{op} {lhs}, {rhs}"),
-        Op::Call { callee, args } => format!("call {callee}({})", values(args)),
+        Op::Call { callee, args, .. } => format!("call {callee}({})", values(args)),
         Op::DynCall {
             callee,
             args,
@@ -188,6 +195,8 @@ fn op_text(op: &Op) -> String {
             format!("fn.closure {callee}, [{}]", values(captured))
         }
         Op::ClosureGet { env, index } => format!("closure.get {env}, {index}"),
+        Op::ErrTake => "err.take".to_owned(),
+        Op::ErrCode => "err.code".to_owned(),
     }
 }
 
@@ -235,6 +244,14 @@ fn terminator_line(terminator: &Terminator) -> String {
                 "raise.undefined {} => err()",
                 string_literal(name)
             ));
+            loc
+        }
+        Terminator::RaiseErr { code, text, loc } => {
+            line.push_str(&format!("raise.err {code}, {text} => err()"));
+            loc
+        }
+        Terminator::RaiseValue { value, loc } => {
+            line.push_str(&format!("raise.value {value} => err()"));
             loc
         }
         Terminator::RetErr => {
