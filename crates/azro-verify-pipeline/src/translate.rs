@@ -2938,6 +2938,10 @@ struct Builder<'a> {
     dead: bool,
     /// The names of the parameters, in order: a `let` never shadows one.
     parameters: Vec<String>,
+    /// The parameters written without an annotation, which the body treats as
+    /// integers (D0025): the refusal of a `for` loop over one names the two
+    /// annotations that translate (the decision (550)).
+    unannotated: HashSet<String>,
     /// The final value of every parameter at each return (decision D0024),
     /// by the index of the block that returns.
     at_return: BTreeMap<usize, Vec<ValueId>>,
@@ -3151,6 +3155,12 @@ impl<'a> Builder<'a> {
             returned_none: false,
             dead: false,
             parameters: def.params.iter().map(|param| param.name.clone()).collect(),
+            unannotated: def
+                .params
+                .iter()
+                .filter(|param| param.ty.is_none())
+                .map(|param| param.name.clone())
+                .collect(),
             at_return: BTreeMap::new(),
             result_required: def
                 .contracts
@@ -3803,7 +3813,8 @@ impl<'a> Builder<'a> {
     /// The list a `for` loop iterates, when the translation knows one
     /// (AZ-0099, slice 4c): a list literal, or a name the translation knows
     /// to be a list (a literal, a parameter annotated `list`). `None` for any
-    /// other iterable, which keeps the refusal by name of the loop.
+    /// other iterable: a name is refused by [`Self::for_refused`] with its
+    /// kind, and any other iterable keeps the refusal by name of the loop.
     fn for_list(&mut self, iter: &Expr, script: &mut Script) -> Result<Option<ValueId>, Outside> {
         // The iteration of a dict stays outside the slice (AZ-0099, slice 4d):
         // a rank-based iteration is not stable under an insertion. Refused by
@@ -3879,13 +3890,20 @@ impl<'a> Builder<'a> {
                 }
                 _ => false,
             },
-            // A name bound to a box of another kind than a string: a list
-            // the callee returned, which the service refuses at run time if
-            // it is no list; a module-level binding the module body knows to
-            // be a list is that list inside the function too.
+            // A name bound to a list, or to a box whose kind the translation
+            // does not know: a list the callee returned, which the service
+            // refuses at run time if it is no list. A box whose kind the
+            // translation knows and that is no list (an instance, a class box,
+            // a function value) is never one: [`Self::for_refused`] names it.
+            // A module-level binding the module body knows to be a list is
+            // that list inside the function too.
             ExprKind::Name(name) => {
                 self.env.get(name).is_some_and(|value| {
-                    self.lists.contains(value) || (self.is_box(value) && !self.is_string(value))
+                    self.lists.contains(value)
+                        || (self.is_box(value)
+                            && self.type_of(value) != Type::Function
+                            && !self.instances.contains_key(value)
+                            && !self.class_boxes.contains_key(value))
                 }) || self
                     .module_binding(name)
                     .is_some_and(|binding| binding.collection == Some(Collection::List))
@@ -3897,6 +3915,52 @@ impl<'a> Builder<'a> {
         }
         self.list_domain("a `for` loop over a list", iter.span)?;
         Ok(Some(self.list_operand(iter, script)?))
+    }
+
+    /// The refusal of a `for` loop whose iterable [`Self::for_list`] took for
+    /// none (the decision (550)): over a name, the name and the kind of its
+    /// value when the translation knows it, with the form the loop needs. A
+    /// parameter written without an annotation is an integer (D0025): the
+    /// refusal names the two annotations that translate, and no call site
+    /// decides the kind of its argument. A name whose kind the translation
+    /// cannot tell says so. `None` for any other iterable, which keeps the
+    /// name of the statement.
+    fn for_refused(&self, iter: &Expr) -> Option<String> {
+        const NEEDS: &str = "the loop needs a list, a dict or a string the compiler knows";
+        let ExprKind::Name(name) = &iter.node else {
+            return None;
+        };
+        let untold =
+            || format!("a `for` loop over `{name}`, whose kind the compiler cannot tell: {NEEDS}");
+        let of_kind =
+            |kind: String| format!("a `for` loop over `{name}`, which is {kind}: {NEEDS}");
+        if let Some(value) = self.env.get(name) {
+            // While the body left it its integer (D0025); assigned a value of
+            // another kind, the parameter is named as any local is.
+            if self.unannotated.contains(name) && self.type_of(value) == Type::Int {
+                return Some(format!(
+                    "a `for` loop over `{name}`, a parameter without an annotation, which is an integer: \
+                     annotate it `{name}: str` to loop over its characters, or `{name}: list` to loop \
+                     over its elements"
+                ));
+            }
+            return Some(of_kind(match self.collection_of(value) {
+                Some(Collection::Instance) => "an instance".to_owned(),
+                Some(Collection::Class) => "a class".to_owned(),
+                _ => describe_type(&self.type_of(value)),
+            }));
+        }
+        let Some(binding) = self.module_binding(name) else {
+            return Some(untold());
+        };
+        Some(match (&binding.ty, binding.collection) {
+            (_, Some(Collection::Instance)) => of_kind("an instance".to_owned()),
+            (_, Some(Collection::Class)) => of_kind("a class".to_owned()),
+            (Type::Int | Type::Float | Type::Bool | Type::Str | Type::Function, _) => {
+                of_kind(describe_type(&binding.ty))
+            }
+            _ => untold(),
+        })
     }
 
     /// `break` or `continue` of the innermost loop.
@@ -5076,38 +5140,44 @@ impl<'a> Builder<'a> {
             // R24 and the element read through R25 at the start of the body.
             // The loop variable lives in the body alone, so one that already
             // names a local is refused: a read after the loop would find the
-            // old value. Any other iterable keeps the refusal by name.
+            // old value. Any other iterable keeps the refusal by name, which
+            // names a name it could not take and its kind (`for_refused`).
             StmtKind::For { name, iter, body } if self.executable() => {
                 match self.for_list(iter, script)? {
                     Some(list) => {
+                        // The head the loop takes, which the refusal of the
+                        // loop variable names (the decision (550)).
+                        let string = self.is_string(&list);
                         if self.env.contains_key(name) {
                             return Err(Outside::new(
                                 &format!(
-                                    "the loop variable `{name}` of a `for` loop over a list, which is \
+                                    "the loop variable `{name}` of a `for` loop over {}, which is \
                                      already a local of the function: the loop variable lives in the \
-                                     body of the loop alone in this slice"
+                                     body of the loop alone in this slice",
+                                    if string { "a string" } else { "a list" }
                                 ),
                                 span,
                             ));
                         }
-                        self.loop_shape(
-                            if self.is_string(&list) {
-                                Head::String {
-                                    string: list.clone(),
-                                    name: name.clone(),
-                                }
-                            } else {
-                                Head::List {
-                                    list,
-                                    name: name.clone(),
-                                }
-                            },
-                            body,
-                            span,
-                            script,
-                        )
+                        let given = if string {
+                            Head::String {
+                                string: list.clone(),
+                                name: name.clone(),
+                            }
+                        } else {
+                            Head::List {
+                                list,
+                                name: name.clone(),
+                            }
+                        };
+                        self.loop_shape(given, body, span, script)
                     }
-                    None => Err(Outside::new(&describe_stmt(stmt), span)),
+                    None => Err(Outside::new(
+                        &self
+                            .for_refused(iter)
+                            .unwrap_or_else(|| describe_stmt(stmt)),
+                        span,
+                    )),
                 }
             }
             // `unless cond: body else: other` is an `if` whose edges are swapped.

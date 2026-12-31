@@ -793,3 +793,77 @@ fn an_ordinary_file_the_ownership_analysis_refuses_is_refused_by_check_and_fails
     assert!(out.contains("no verification obligation"), "{out}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// An ordinary file whose function loops over a parameter without an
+/// annotation (AZ-0188, the decision (550)): the translation refuses the loop
+/// by a text that names the parameter, its integer kind and the annotation
+/// that translates; the call that passes a string decides nothing (D0025).
+/// `check` and `verify` give the file the same static answer, and `run` the
+/// same refusal, without LLVM.
+const FOR_NAME: &str = "fn f(s)\n    for c in s\n        ? c\nf(\"abc\")\n";
+
+/// What the translation names the loop over the parameter `s`.
+const FOR_NAME_CONSTRUCT: &str = "a `for` loop over `s`, a parameter without an annotation, which is an integer: annotate it `s: str` to loop over its characters, or `s: list` to loop over its elements";
+
+#[test]
+fn a_loop_over_a_parameter_without_an_annotation_is_refused_by_name_by_the_three_commands() {
+    let dir = temp_dir("for-name");
+    let file = write(&dir, "for_name.az", FOR_NAME);
+    let line = line_number(FOR_NAME, "for c in s");
+    // The loop is indented by four spaces on its own line of the file.
+    let column = 5;
+    let diagnostic = format!("{line}:{column} f: translation: UNKNOWN ({FOR_NAME_CONSTRUCT})");
+    // The string argument of a parameter the signature types `int`: refused
+    // on its own, as the call decides nothing.
+    let argument = format!(
+        "{}:3 module: translation: UNKNOWN (argument 1 of `f`, a str for a parameter of type int: expected int, got str)",
+        line + 2
+    );
+    let refused = format!(
+        "error: {FOR_NAME_CONSTRUCT} in the function `f`, which is outside the subset the native \
+         compiler builds"
+    );
+
+    let (ok, out, err) = azroc(&["check", &file]);
+    assert!(!ok, "`check` exits 1: {out}{err}");
+    assert!(
+        out.lines().any(|line| line == diagnostic),
+        "the diagnostic line: {out}"
+    );
+    assert!(
+        out.lines().any(|line| line == argument),
+        "the argument is refused on its own: {out}"
+    );
+    assert!(
+        err.starts_with(&format!(
+            "{refused}; no artifact is permitted\n  in {file}:{line}:{column}\n"
+        )),
+        "`check` refuses as `run` does: {err}"
+    );
+    assert!(
+        err.contains("remove the construct, then rerun the command"),
+        "{err}"
+    );
+
+    let (ok, out, err) = azroc(&["verify", &file]);
+    assert!(!ok, "`verify` exits 1: {out}{err}");
+    assert!(
+        out.lines().any(|line| line == diagnostic),
+        "the diagnostic line: {out}"
+    );
+    assert!(out.trim_end().ends_with("FAIL"), "{out}");
+    assert!(err.is_empty(), "{err}");
+
+    // With LLVM in the binary, `run` names the same construct at the same
+    // position, and nothing runs.
+    if NATIVE {
+        let (ok, out, err) = azroc(&["run", &file]);
+        assert!(!ok, "`run` exits 1: {out}{err}");
+        assert!(out.is_empty(), "the program is not executed: {out}");
+        assert!(
+            err.starts_with(&format!("{refused}\n  in {file}:{line}:{column}\n")),
+            "{err}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
