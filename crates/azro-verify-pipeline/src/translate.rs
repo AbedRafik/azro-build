@@ -1110,6 +1110,19 @@ impl Classes {
         }];
         params
             .extend(check_signature(&reduced, span).map_err(|outside| (outside.construct, span))?);
+        // The constructor receives its arguments as boxes and stores them
+        // into fields, which hold boxes: a parameter of `__init__` without
+        // annotation is a box of any kind (TYPES-23), as a lambda's is. The
+        // arguments of `instance.new` reach it at run time, where no call
+        // site compares them to the signature, so `Point(1, 2)` and
+        // `Dog("Rex")` both store what they receive.
+        if def.name == "__init__" {
+            for (param, declared) in params.iter_mut().skip(1).zip(&reduced.params) {
+                if declared.ty.is_none() && param.ty == Type::Int {
+                    param.ty = Type::Dynamic;
+                }
+            }
+        }
         assigned_through_self(&def.body, shape);
         let function = FnName::new(format!("<class {}>.{}", class.name, def.name));
         methods.retain(|(name, _)| name != &def.name);

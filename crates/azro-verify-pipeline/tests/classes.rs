@@ -93,8 +93,10 @@ fn every_method_is_a_function_of_the_module_whose_first_parameter_is_a_box() {
         params,
         [
             ("self.p", Type::Dynamic),
-            ("x.p", Type::Int),
-            ("y.p", Type::Int)
+            // The parameters of the constructor are boxes of any kind
+            // (TYPES-23): the arguments reach it at run time.
+            ("x.p", Type::Dynamic),
+            ("y.p", Type::Dynamic)
         ]
     );
     // The constructor returns nothing; `sum` returns the int of its sum.
@@ -115,9 +117,7 @@ fn the_methods_read_assign_and_call_through_the_instance_forms() {
         matches!(
             init.as_slice(),
             [
-                Op::Box { .. },
                 Op::InstanceSet { name: first, .. },
-                Op::Box { .. },
                 Op::InstanceSet { name, .. }
             ] if first == "x" && name == "y"
         ),
