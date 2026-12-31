@@ -296,8 +296,8 @@ fn module() -> Module {
                 "<class Point>.__init__",
                 vec![
                     ("self.p", Type::Dynamic),
-                    ("x", Type::Dynamic),
-                    ("y", Type::Dynamic),
+                    ("x.p", Type::Dynamic),
+                    ("y.p", Type::Dynamic),
                 ],
             ),
             method("<class Point>.sum", vec![("self.p", Type::Dynamic)]),
@@ -408,7 +408,16 @@ fn the_lowered_text_names_the_five_services_and_the_class_descriptor() {
         .collect::<Vec<_>>()
         .join("\n");
     let initializer = format!("{}}}", initializer);
-    for needle in ["@azro.fn_desc.", "x", "y", "sum", "__init__", "i64 2"] {
+    // The name, the fields and the methods name their private constants.
+    for needle in [
+        "@azro.class_desc.Point.name",
+        "@azro.class_desc.Point.field.x",
+        "@azro.class_desc.Point.field.y",
+        "@azro.class_desc.Point.method.sum",
+        "@azro.class_desc.Point.method.__init__",
+        "@azro.fn_desc.",
+        "i64 2",
+    ] {
         assert!(
             initializer.contains(needle),
             "the descriptor names {needle}:\n{initializer}"

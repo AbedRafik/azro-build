@@ -1689,8 +1689,15 @@ fn initialise_class_descriptor<'ctx>(
     descriptors: &HashMap<&str, PointerValue<'ctx>>,
     descriptor: GlobalValue<'ctx>,
 ) -> Result<(), LoweringError> {
-    let bytes_of = |text: &str| -> (PointerValue<'ctx>, IntValue<'ctx>) {
-        let global = module.add_global(abi.i8.array_type(text.len() as u32), None, "");
+    // Each name is a private constant named after what it holds, under the
+    // name of the descriptor: the lowered text reads the class.
+    let escaped = abi::escape_name(class.name.as_str());
+    let mut bytes_of = |text: &str, what: &str| -> (PointerValue<'ctx>, IntValue<'ctx>) {
+        let global = module.add_global(
+            abi.i8.array_type(text.len() as u32),
+            None,
+            &format!("{CLASS_DESCRIPTOR_PREFIX}{escaped}.{what}"),
+        );
         if text.is_empty() {
             global.set_initializer(&abi.i8.array_type(0).const_zero());
         } else {
@@ -1704,7 +1711,7 @@ fn initialise_class_descriptor<'ctx>(
             abi.i64.const_int(text.len() as u64, false),
         )
     };
-    let (name, name_len) = bytes_of(class.name.as_str());
+    let (name, name_len) = bytes_of(class.name.as_str(), "name");
     // The fields, in shape order: a struct of `n` fields
     // `azro_class_field_t`, the layout of `[n x azro_class_field_t]`.
     let fields = if class.fields.is_empty() {
@@ -1712,7 +1719,7 @@ fn initialise_class_descriptor<'ctx>(
     } else {
         let mut entries: Vec<StructValue<'ctx>> = Vec::with_capacity(class.fields.len());
         for field in &class.fields {
-            let (pointer, len) = bytes_of(field);
+            let (pointer, len) = bytes_of(field, &format!("field.{field}"));
             entries.push(
                 abi.class_field
                     .const_named_struct(&[pointer.into(), len.into()]),
@@ -1744,7 +1751,7 @@ fn initialise_class_descriptor<'ctx>(
                     class.name
                 ))
             })?;
-            let (pointer, len) = bytes_of(method);
+            let (pointer, len) = bytes_of(method, &format!("method.{method}"));
             entries.push(abi.class_method.const_named_struct(&[
                 pointer.into(),
                 len.into(),
