@@ -316,10 +316,10 @@
 //! program with `error: type error: <v>` and the status 1. The `catch` and
 //! `finally` bodies stay inline in the enclosing function, so their own
 //! errors propagate; the name of the clause lives in the clause alone.
-//! A `try` written in a `finally` is translated on both paths of the `try`
-//! of the `finally` and lifted once: the two paths call the function the
-//! first path lifted (AZ-0175), as long as they give its body the same
-//! names of the same types.
+//! A `try` or a lambda written in a `finally` is translated on both paths
+//! of the `try` of the `finally` and lifted once: the two paths call, or
+//! close over, the function the first path lifted (AZ-0175, AZ-0182), as long
+//! as they give its body the same names of the same types.
 //!
 //! Refused by name: a `try` or a `raise` inside a `mem explicit` function
 //! (E-MEM-MANAGED: the take builds a managed string); an assignment inside
@@ -328,9 +328,9 @@
 //! `try` (from its body, or from its `catch` clause, whose `finally` the
 //! signal would skip); a `raise`, `return`, `break` or `continue` written in
 //! the body of a `finally`, which runs on the two paths of the `try` (the
-//! merge of the two paths when both die is outside this slice); a `try` in a
-//! `finally` whose body the two paths do not give the same names of the
-//! same types (the module `lifted`).
+//! merge of the two paths when both die is outside this slice); a `try` or a
+//! lambda in a `finally` whose body the two paths do not give the same names
+//! of the same types (the module `lifted`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2917,10 +2917,10 @@ struct Builder<'a> {
     list_returned: bool,
     /// The functions lifted from the lambdas of the body (AZ-0066, slice 1).
     lambdas: Vec<Function>,
-    /// The bodies of `try` statements lifted in this function, with the names
-    /// and the types each captured: a `try` in a `finally` is lifted once and
-    /// called on both paths of the `try` of the `finally` (AZ-0175;
-    /// [`Builder::lift_once`]).
+    /// The bodies of `try` statements and of lambdas lifted in this function,
+    /// with the names and the types each captured: a `try` or a lambda in a
+    /// `finally` is lifted once and called on both paths of the `try` of the
+    /// `finally` (AZ-0175, AZ-0182; [`Builder::lift_once`]).
     lifted: Vec<(String, Vec<(String, Type)>)>,
     /// The module-level bindings a function may read, with the type and the
     /// collection of their value (AZ-0149); `None` for the verification, where
@@ -5146,7 +5146,7 @@ impl<'a> Builder<'a> {
         // first calls the function the first lifted when it gives the body
         // the same names of the same types (AZ-0175; [`Builder::lift_once`]).
         let lift = self
-            .lift_once(&name, &capture_types)
+            .lift_once(lifted::Construct::Try, &name, &capture_types)
             .map_err(|refusal| Outside::new(&refusal, span))?;
         if lift {
             let def = FnDef {
@@ -8674,6 +8674,13 @@ impl<'a> Builder<'a> {
     /// RUNTIME_ABI 4.4: `env` is zero). A parameter with a default value is
     /// refused by name too.
     ///
+    /// A lambda written in a `finally` is translated on both paths of the
+    /// `try` of the `finally` and lifted once: the path after the first
+    /// builds its closure of the function the first lifted
+    /// ([`Self::lift_once`], AZ-0182); when the two paths do not give its
+    /// captures the same names of the same types, the lambda is refused by
+    /// name at its position.
+    ///
     /// The type of a parameter (AZ-0066, TYPES-23; the decision (395)):
     /// a parameter without annotation is `dynamic`, a box of any
     /// kind — the lifted function receives the box its call gives it, and the
@@ -8795,72 +8802,82 @@ impl<'a> Builder<'a> {
             .collect();
         let at = self.lines.loc(span.start);
         let name = format!("<lambda {}:{}>", at.line, at.column);
-        let def = FnDef {
-            name: name.clone(),
-            params: params.to_vec(),
-            return_ty: None,
-            body: vec![Spanned::new(StmtKind::Return(Some(body.clone())), span)],
-            mem_explicit: None,
-            is_async: false,
-            contracts: Vec::new(),
-        };
-        // A parameter without annotation is a box of any kind (TYPES-23), or
-        // a `function` value when the body calls it, as a parameter of a named
-        // function the body calls is (check_signature); a parameter with an
-        // annotation has the type of its annotation, which the loop above
-        // proved admitted.
-        let ir_params: Vec<Param> = params
-            .iter()
-            .map(|param| Param {
-                name: ValueId::new(format!("{}.p", param.name)),
-                ty: param.ty.as_ref().and_then(lambda_parameter).unwrap_or(
-                    if called.contains(&param.name) {
-                        Type::Function
-                    } else {
-                        Type::Dynamic
-                    },
-                ),
-            })
-            .collect();
-        // The environment precedes the parameters of the lambda when it
-        // captures; a lambda without captures keeps the form of slice 1.
-        let environment = (!capture_names.is_empty()).then(|| {
-            let env = Param {
-                name: ValueId::new(format!("{name}.env")),
-                ty: Type::Function,
+        // The lambda is lifted once: a lambda written in a `finally` is
+        // translated on both paths of the `try` of the `finally`, and the
+        // path after the first builds its closure of the function the first
+        // lifted when it gives it the same names of the same types (AZ-0182;
+        // [`Builder::lift_once`]).
+        let lift = self
+            .lift_once(lifted::Construct::Lambda, &name, &capture_types)
+            .map_err(|refusal| Outside::new(&refusal, span))?;
+        if lift {
+            let def = FnDef {
+                name: name.clone(),
+                params: params.to_vec(),
+                return_ty: None,
+                body: vec![Spanned::new(StmtKind::Return(Some(body.clone())), span)],
+                mem_explicit: None,
+                is_async: false,
+                contracts: Vec::new(),
             };
-            // `translate_in` makes the environment the first parameter of the
-            // lifted function once the lambda's own are bound.
-            (env, capture_types.clone())
-        });
-        let callees = self.callees.clone();
-        let dict_callees = self.dict_callees.clone();
-        let translated = translate_in(
-            &def,
-            span,
-            ir_params,
-            &callees,
-            self.results,
-            self.provisional,
-            self.lines,
-            false,
-            &dict_callees,
-            // A lifted lambda declares no parameter of a dict domain and
-            // reads the imports of its file (AZ-0121).
-            &HashMap::new(),
-            self.imports,
-            // A lifted lambda reads the module-level bindings its enclosing
-            // function reads (AZ-0149), and knows the classes of its file.
-            self.module_bindings,
-            environment,
-            self.classes,
-        )
-        .map_err(|refusal| match refusal {
-            Refusal::Outside(outside) => outside,
-            Refusal::Ownership(_) => unreachable!("a lambda is never under the modifier"),
-        })?;
-        self.lambdas.extend(translated.lambdas);
-        self.lambdas.push(translated.function);
+            // A parameter without annotation is a box of any kind (TYPES-23), or
+            // a `function` value when the body calls it, as a parameter of a named
+            // function the body calls is (check_signature); a parameter with an
+            // annotation has the type of its annotation, which the loop above
+            // proved admitted.
+            let ir_params: Vec<Param> = params
+                .iter()
+                .map(|param| Param {
+                    name: ValueId::new(format!("{}.p", param.name)),
+                    ty: param.ty.as_ref().and_then(lambda_parameter).unwrap_or(
+                        if called.contains(&param.name) {
+                            Type::Function
+                        } else {
+                            Type::Dynamic
+                        },
+                    ),
+                })
+                .collect();
+            // The environment precedes the parameters of the lambda when it
+            // captures; a lambda without captures keeps the form of slice 1.
+            let environment = (!capture_names.is_empty()).then(|| {
+                let env = Param {
+                    name: ValueId::new(format!("{name}.env")),
+                    ty: Type::Function,
+                };
+                // `translate_in` makes the environment the first parameter of the
+                // lifted function once the lambda's own are bound.
+                (env, capture_types.clone())
+            });
+            let callees = self.callees.clone();
+            let dict_callees = self.dict_callees.clone();
+            let translated = translate_in(
+                &def,
+                span,
+                ir_params,
+                &callees,
+                self.results,
+                self.provisional,
+                self.lines,
+                false,
+                &dict_callees,
+                // A lifted lambda declares no parameter of a dict domain and
+                // reads the imports of its file (AZ-0121).
+                &HashMap::new(),
+                self.imports,
+                // A lifted lambda reads the module-level bindings its enclosing
+                // function reads (AZ-0149), and knows the classes of its file.
+                self.module_bindings,
+                environment,
+                self.classes,
+            )
+            .map_err(|refusal| match refusal {
+                Refusal::Outside(outside) => outside,
+                Refusal::Ownership(_) => unreachable!("a lambda is never under the modifier"),
+            })?;
+            self.lambdas.extend(translated.lambdas);
+            self.lambdas.push(translated.function);
+        }
         // A lambda without captures is the value of its function (slice 1);
         // a lambda that captures creates its environment where it stands.
         let op = if capture_names.is_empty() {
