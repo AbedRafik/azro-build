@@ -10,7 +10,6 @@
 //! returned box transfers its release to the receiver, and the programs of
 //! the corpus that pass, return, iterate and discard lists run natively
 //! against the runtime, with and without the collections of the test hook.
-
 #![cfg(feature = "llvm23-1")]
 
 mod common;
@@ -91,48 +90,71 @@ fn count(lines: &[&str], needle: &str) -> usize {
     lines.iter().filter(|line| line.contains(needle)).count()
 }
 
-/// Every block of `text` that returns releases exactly `handles` handles
-/// before its `ret`, and no other block releases any; at least `exits` blocks
+/// The handle slots of the frame in `text`: an `alloca i64` of the entry
+/// block followed by the store of no handle into it. An error return
+/// releases each of them (rule M5).
+fn slot_count(text: &str) -> usize {
+    text.lines()
+        .zip(text.lines().skip(1))
+        .filter(|(alloca, stored)| {
+            alloca.contains("alloca i64") && stored.trim_start().starts_with("store i64 0, ptr %")
+        })
+        .count()
+}
+
+/// The releases among `lines` that empty a slot: each is followed by the
+/// store into the slot it frees, the loop rule (AZ-0154), the store into a
+/// binding (AZ-0177) or the end of the statement of a temporary (AZ-0184).
+fn emptied_pairs(lines: &[&str]) -> usize {
+    lines
+        .windows(2)
+        .filter(|pair| {
+            pair[0].contains(&format!("@{}", abi::R19_RELEASE_HANDLE))
+                && pair[1].starts_with("store i64 ")
+        })
+        .count()
+}
+
+/// Every block of `text` that returns releases exactly the handles still
+/// live at its exit, and no other block releases any; at least `exits` blocks
 /// return (the pipeline may merge blocks, so the count is asserted on the IR
-/// before it alone).
+/// before it alone). `handles` is that number at a return. The error return
+/// (`b_err`, the block of error handling) releases every slot of the frame,
+/// [`slot_count`] of them: an error edge may stop a statement before its
+/// temporary is released (A10). A release that empties a slot
+/// ([`emptied_pairs`]) counts for no exit: a temporary released at the end
+/// of its statement is released there and nowhere else (AZ-0184).
 fn every_exit_releases(text: &str, handles: usize, exits: usize) {
+    let slots = slot_count(text);
     let mut exits_seen = 0;
     for (label, lines) in blocks(text) {
         let releases = count(&lines, &format!("call i32 @{}", abi::R19_RELEASE_HANDLE));
+        let emptied = emptied_pairs(&lines);
         let returns = lines.iter().filter(|line| line.starts_with("ret")).count();
         if returns == 0 {
-            // A block that does not exit releases a handle only right before
-            // it stores one into the slot of an instruction that runs again in
-            // a loop (AZ-0154): each release is followed by its store.
-            let before_stores = lines
-                .windows(2)
-                .filter(|pair| {
-                    pair[0].contains(&format!("@{}", abi::R19_RELEASE_HANDLE))
-                        && pair[1].starts_with("store i64 ")
-                })
-                .count();
             assert_eq!(
-                releases, before_stores,
+                releases, emptied,
                 "{label}: a block that does not exit releases only before a store"
             );
             continue;
         }
         exits_seen += 1;
         assert_eq!(returns, 1, "{label}: one return per exit block");
+        let live = if label == "b_err:" { slots } else { handles };
         assert_eq!(
-            releases, handles,
-            "{label}: every exit releases every handle"
+            releases - emptied,
+            live,
+            "{label}: every exit releases the handles still live at the exit ({slots} slots)"
         );
         let last_release = lines
             .iter()
-            .rposition(|line| line.contains(&format!("@{}", abi::R19_RELEASE_HANDLE)))
-            .expect("a release");
+            .rposition(|line| line.contains(&format!("@{}", abi::R19_RELEASE_HANDLE)));
         let ret_at = lines
             .iter()
             .position(|line| line.starts_with("ret"))
             .expect("the ret");
         assert!(
-            last_release < ret_at,
+            last_release.is_none_or(|at| at < ret_at),
             "{label}: the releases precede the return"
         );
     }
@@ -144,7 +166,7 @@ fn every_exit_releases(text: &str, handles: usize, exits: usize) {
 
 /// The lowered text of `lists` before the pipeline: the calls of R23 to R27
 /// as the plan counts them, the declarations of the six services, no
-/// concatenation, and eleven releases before each return of the body.
+/// concatenation, and the two lists a name reads again released by the normal return of the body and every slot by its error return (AZ-0184).
 #[test]
 fn the_lowered_text_of_lists_names_the_list_services_as_counted() {
     let _guard = lock();
@@ -178,9 +200,11 @@ fn the_lowered_text_of_lists_names_the_list_services_as_counted() {
     ] {
         assert!(text.contains(declaration), "{declaration} in:\n{text}");
     }
-    // Six lists and five reads: eleven handle slots, each released by the
-    // normal return and by the error return before their `ret`.
-    every_exit_releases(&text, 11, 2);
+    // Six lists and five reads: eleven handle slots. Nine of them are
+    // temporaries, released at the end of their statement (AZ-0184); the two
+    // lists a name reads again, `nums` and `nested`, are released by the
+    // normal return, and every slot by the error return, before its `ret`.
+    every_exit_releases(&text, 2, 2);
 }
 
 /// A float index is checked through R16 before the read: the recorded text
