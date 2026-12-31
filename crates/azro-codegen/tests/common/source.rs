@@ -127,6 +127,10 @@ pub const ACCEPTED_L1: &[&str] = &[
     "syntax_destructure_list",
     "syntax_destructure_dict",
     "syntax_rest_destructure",
+    // The error text (AZ-0157).
+    "syntax_raise_try_finally",
+    "try_catch_runtime_error",
+    "try_catch_uncaught_error",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

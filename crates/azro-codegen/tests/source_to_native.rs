@@ -358,10 +358,8 @@ fn an_import_inside_a_function_is_still_refused_by_name() {
 /// that ends has `ok` alone in the status, status 0 and an empty stderr. A
 /// program that fails has one golden line `error <text>` and an empty
 /// `.out`, and its stderr is exactly `error: <text>` with its newline: status
-/// 1 and no stdout. A failing case whose `.out` is not empty is refused
-/// before anything is compiled: this comparison requires an empty stdout and
-/// does not read `.out`, so the lines the retired interpreter printed before
-/// the error would not be compared. The errors of run time follow the retired
+/// 1 and the lines of `.out`, those printed before the error
+/// (`try_catch_uncaught_error`, AZ-0157). The errors of run time follow the retired
 /// interpreter (the decision (266) of the Director), so nothing is compared
 /// by inclusion.
 fn check(case: &str) {
@@ -375,16 +373,6 @@ fn check(case: &str) {
     let mut lines = status.lines();
     let first = lines.next();
     let alone = lines.next().is_none();
-    // The limitation of this comparison: a failing case is compared on an
-    // empty stdout alone, and its `.out` is not read. A case that prints
-    // before it fails is refused here, not admitted with its lines ignored.
-    if alone && first.is_some_and(|line| line.starts_with("error ")) {
-        assert!(
-            expected.is_empty(),
-            "{case}: a failing case whose `.out` is not empty is outside this comparison, which requires an empty stdout and does not read `.out`: the {} bytes recorded before the error would not be compared",
-            expected.len()
-        );
-    }
     let output = native(case);
     let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
     let stderr = String::from_utf8_lossy(&output.stderr).replace('\r', "");
@@ -408,7 +396,7 @@ fn check(case: &str) {
             // the golden line, which carries the kind of the error.
             let line = format!("error: {text}\n");
             assert!(
-                stdout.is_empty() && code == Some(1) && stderr == line,
+                stdout == expected && code == Some(1) && stderr == line,
                 "{case}: expected stderr {line:?} with status 1 and no stdout, got status {code:?}, stdout {stdout:?}, stderr {stderr:?}"
             );
         }
@@ -654,6 +642,87 @@ case!(syntax_closure_compiles_from_source, "syntax_closure");
 // a method call, a store of a field made outside the class and the call that
 // sees it — `1`, `3`, `12` against the recording.
 case!(syntax_class_compiles_from_source, "syntax_class");
+// The error text (AZ-0157): the three cases of the corpus.
+case!(
+    syntax_raise_try_finally_compiles_from_source,
+    "syntax_raise_try_finally"
+);
+case!(
+    try_catch_runtime_error_compiles_from_source,
+    "try_catch_runtime_error"
+);
+case!(
+    try_catch_uncaught_error_compiles_from_source,
+    "try_catch_uncaught_error"
+);
+
+/// AZ-0157, the paths without a case of the corpus: a `try` with `finally`
+/// and no `catch` on a division by zero prints `done` then the original
+/// error, which continues outward with its text; `raise` at the top level
+/// ends the program with `error: type error: <v>` and the status 1; a
+/// `catch` without a name catches; the body of a `try` reads a local of its
+/// function through its environment.
+#[test]
+fn a_finally_without_a_catch_and_a_raise_at_the_top_level_run_natively() {
+    let output = native_source(
+        "? \"start\"\ntry\n    ? 1 // 0\nfinally\n    ? \"done\"\n? \"after\"\n",
+        "try_finally_only",
+    );
+    assert_eq!(stdout_of(&output), "start\ndone\n", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: arithmetic error: division by zero\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let output = native_source("? \"a\"\nraise \"negative\"\n? \"b\"\n", "raise_top");
+    assert_eq!(stdout_of(&output), "a\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "error: type error: negative\n");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        closure_output(
+            "try\n    ? 1 // 0\ncatch\n    ? \"caught\"\n? \"after\"\n",
+            "catch_without_name"
+        ),
+        "caught\nafter\n"
+    );
+    assert_eq!(
+        closure_output(
+            "fn f(n)\n    let k = n * 2\n    try\n        ? k\n        ? 1 // 0\n    catch e\n        ? e\n        ? k\n    finally\n        ? \"done\"\n    ? k\nf(3)\n",
+            "try_captures"
+        ),
+        "6\narithmetic error: division by zero\n6\ndone\n6\n"
+    );
+}
+
+/// AZ-0157: the refusals by name of the statements, without LLVM.
+#[test]
+fn the_statements_of_the_error_text_are_refused_by_name() {
+    for (tag, source, construct, line, column) in [
+        (
+            "try_explicit_native",
+            "fn f() mem explicit\n    try\n        ? 1\n    catch e\n        ? e\nf()\n",
+            "a `try` statement inside a `mem explicit` function",
+            2,
+            5,
+        ),
+        (
+            "raise_explicit_native",
+            "fn f() mem explicit\n    raise \"negative\"\nf()\n",
+            "a `raise` statement inside a `mem explicit` function",
+            2,
+            5,
+        ),
+        (
+            "try_continue",
+            "while 1\n    try\n        continue\n    catch e\n        ? e\n",
+            "a `continue` inside the body of a `try`",
+            3,
+            9,
+        ),
+    ] {
+        source::refused_by_the_translation(source, tag, construct, line, column);
+    }
+}
 
 /// The closure tests of AZ-0066, slice 2: a program run natively, whose
 /// stdout is returned when it ends with status 0.
@@ -857,7 +926,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 42);
-    assert_eq!(source::ACCEPTED_L1.len(), 65);
+    assert_eq!(source::ACCEPTED_L1.len(), 68);
 }
 
 macro_rules! refused {

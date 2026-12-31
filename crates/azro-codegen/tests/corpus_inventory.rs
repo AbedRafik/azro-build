@@ -371,6 +371,21 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "syntax_rest_destructure",
         "accepted from source by the native entry (AZ-0156): the rest of a list pattern is a new list built at run time by `list.new`, the length read through `list.len`, and a walk of `list.get` and `list.append`; the driver waits for its hand-built fixture",
     ),
+    // The error text (AZ-0157): the body of a `try` is a lifted function
+    // called through a guarded call; `catch` reads the text of the error
+    // through R42 and a `raise` goes through R44.
+    (
+        "syntax_raise_try_finally",
+        "accepted from source by the native entry (AZ-0157): the body of the `try` is lifted into a function the statement calls through a guarded call, `catch` takes the text of the error through R42 and `finally` runs on both paths; the driver waits for its hand-built fixture",
+    ),
+    (
+        "try_catch_runtime_error",
+        "accepted from source by the native entry (AZ-0157): an error of the lifted body reaches the `catch` block, which reads the code and takes the text of the error through R42; the driver waits for its hand-built fixture",
+    ),
+    (
+        "try_catch_uncaught_error",
+        "accepted from source by the native entry (AZ-0157): a `try` without an error skips its `catch` block, and the error raised after the statement ends the program with its recorded text and status; the driver waits for its hand-built fixture",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -555,10 +570,6 @@ pub const BUILT_IN: Reason = Reason::translated(
     "a call of a built-in function (`int`, `ord`, `len`) that is no function of the file: no service of the runtime answers it (`float(x)` of an int or of a string literal translates); it waits for the built-in services of the runtime; no slice lifts it",
     "which is not a function of the file",
 );
-pub const TRY: Reason = Reason::translated(
-    "a `try` statement and a `raise` statement: they need the error services R10 and R14 of the runtime, not part of the minimal runtime; no slice lifts it",
-    "a `try` statement",
-);
 pub const EQ_ON_BOOL: Reason = Reason::translated(
     "the operator `==` (and `!=`) on two `bool` values: the translation lowers the comparison operators on two `int` values only; no slice lifts it (the case then prints a list, which the native path builds)",
     "the operator `==` on a `bool`",
@@ -647,11 +658,8 @@ const REFUSED_L1: &[Refused] = &[
     refused("string_index", &STRING_INDEX, 3, 3),
     refused("string_interpolation", &STRING_INTERPOLATION, 5, 3),
     refused("syntax_multiline_string", &BUILT_IN, 6, 3),
-    refused("syntax_raise_try_finally", &TRY, 6, 1),
     refused("syntax_string_methods", &METHOD_CALL, 2, 3),
     refused("syntax_type_and_conversion", &BUILT_IN, 2, 3),
-    refused("try_catch_runtime_error", &TRY, 3, 1),
-    refused("try_catch_uncaught_error", &TRY, 3, 1),
 ];
 
 /// `crates/azro-cli/tests/compat/L1`, the next to the directory of L0.
@@ -986,7 +994,6 @@ reason! {
     an_interpolated_string_is_refused => STRING_INTERPOLATION, "interpolation", ["name = \"x\"\n? $\"a $name\"\n", 2, 3];
     a_call_of_a_method_is_refused => METHOD_CALL, "method_call", ["? \"abc\".upper()\n", 1, 3];
     a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? int(\"12\")\n", 1, 3, "? ord(\"a\")\n", 1, 3, "? len(\"abc\")\n", 1, 3];
-    a_try_statement_is_refused => TRY, "try", ["try\n    ? 1 // 0\ncatch e\n    ? \"caught\"\n", 1, 1];
 }
 
 /// The refusals inside a case of the corpus that no case is refused for
@@ -1000,12 +1007,51 @@ fn the_other_constructs_of_a_case_are_refused_with_their_position() {
         2,
         13,
     );
+    // The statements of the error text translate (AZ-0157); refused by name:
+    // a `try` and a `raise` inside a `mem explicit` function, an assignment
+    // inside the body of a `try` to a local of the enclosing function, and a
+    // signal that crosses the `try` or its `catch` clause.
     source::refused_by_the_translation(
-        "fn check(n)\n    raise \"negative\"\n",
-        "raise",
-        "a `raise` statement",
+        "fn f() mem explicit\n    try\n        ? 1\n    catch e\n        ? e\nf()\n",
+        "try_explicit",
+        "a `try` statement inside a `mem explicit` function",
         2,
         5,
+    );
+    source::refused_by_the_translation(
+        "fn f() mem explicit\n    raise \"negative\"\nf()\n",
+        "raise_explicit",
+        "a `raise` statement inside a `mem explicit` function",
+        2,
+        5,
+    );
+    source::refused_by_the_translation(
+        "x = 1\ntry\n    x = 2\ncatch e\n    ? e\n",
+        "try_outer_assignment",
+        "an assignment to `x` inside the body of a `try`",
+        3,
+        5,
+    );
+    source::refused_by_the_translation(
+        "fn f()\n    try\n        return 1\n    catch e\n        ? e\nf()\n",
+        "try_return",
+        "a `return` inside the body of a `try`",
+        3,
+        9,
+    );
+    source::refused_by_the_translation(
+        "while 1\n    try\n        break\n    catch e\n        ? e\n",
+        "try_break",
+        "a `break` inside the body of a `try`",
+        3,
+        9,
+    );
+    source::refused_by_the_translation(
+        "fn f()\n    try\n        ? 1\n    catch e\n        return 1\nf()\n",
+        "catch_return",
+        "a `return` inside the body of a `catch`",
+        5,
+        9,
     );
     source::refused_by_the_translation(
         "fn greet(name)\n    return name\n? greet(name = \"Ann\")\n",

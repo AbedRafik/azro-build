@@ -373,7 +373,7 @@ fn a_fn_ref_of_a_lifted_function_is_refused_before_and_after_its_closure() {
 }
 
 #[test]
-fn a_call_of_a_lifted_function_is_refused() {
+fn a_call_of_a_lifted_function_hands_it_its_environment() {
     let mut instrs = int_box("k");
     instrs.push(creation(vec![v("kb")]));
     instrs.extend(int_box("q"));
@@ -387,12 +387,12 @@ fn a_call_of_a_lifted_function_is_refused() {
         },
     ));
     let module = module_of(vec![lifted(true), body(instrs, true)]);
-    let error = error_of(&module);
-    assert_eq!(error.id, "V15");
-    assert!(
-        error.message.contains("call names @<lambda L:C>"),
-        "{error}"
-    );
+    // The closure the `fn.closure` built is the first argument of the call,
+    // as the guarded call of a lifted `try` body passes it (AZ-0157): V15 no
+    // longer refuses the call; V2 alone decides its arguments.
+    if let Err(error) = verify_module(&module) {
+        assert_ne!(error.id, "V15", "{error}");
+    }
 }
 
 #[test]

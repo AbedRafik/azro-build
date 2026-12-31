@@ -56,7 +56,10 @@ const V14: (&str, &str) = ("V14", "managed kind of a box");
 /// the same number of values, and each captured value is a box. A `closure.get` stands in a function a
 /// `fn.closure` names, reads its first parameter and an index below that
 /// count. A function a `fn.closure` names is reached through its
-/// environment alone: `fn.ref` and `call` refuse it.
+/// environment alone: `fn.ref` refuses it. A `call` reaches it with that
+/// environment as its first argument, the closure box, as R13 hands it to
+/// the dynamic entry (AZ-0157: the guarded call of a lifted `try` body);
+/// V2 then checks the argument against the parameter `function`.
 const V15: (&str, &str) = ("V15", "closure forms");
 /// V16 (AZ-0158): the class forms agree over the module. A class name is
 /// unique, its base is another class of the module declared before it and no
@@ -2973,10 +2976,12 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
                         }
                     }
                     // A function a `fn.closure` names is reached through its
-                    // environment alone.
-                    Op::FnRef { callee } | Op::Call { callee, .. }
-                        if counts.contains_key(callee.as_str()) =>
-                    {
+                    // environment alone: a function value of it without the
+                    // environment is refused. A `call` is admitted: it hands
+                    // the environment as its first argument (the guarded call
+                    // of a lifted `try` body, AZ-0157), which V2 checks
+                    // against the parameter `function` of the callee.
+                    Op::FnRef { callee } if counts.contains_key(callee.as_str()) => {
                         return Err(failure(
                             V15,
                             position,

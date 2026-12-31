@@ -164,6 +164,46 @@ mod with_llvm {
         }
     }
 
+    /// The statements of the error text are refused by name (AZ-0157): a
+    /// `try` and a `raise` inside a `mem explicit` function, an assignment
+    /// inside the body of a `try` to a local of the enclosing function, and a
+    /// `return` that crosses a `try`. Nothing runs, from either binary.
+    #[test]
+    fn the_statements_of_the_error_text_are_refused_by_name() {
+        for (name, source, expected) in [
+            (
+                "try_explicit",
+                "fn f() mem explicit\n    try\n        ? 1\n    catch e\n        ? e\nf()\n",
+                "a `try` statement inside a `mem explicit` function",
+            ),
+            (
+                "raise_explicit",
+                "fn f() mem explicit\n    raise \"negative\"\nf()\n",
+                "a `raise` statement inside a `mem explicit` function",
+            ),
+            (
+                "try_assignment",
+                "x = 1\ntry\n    x = 2\ncatch e\n    ? e\n",
+                "an assignment to `x` inside the body of a `try`",
+            ),
+            (
+                "try_return",
+                "fn f()\n    try\n        return 1\n    catch e\n        ? e\nf()\n",
+                "a `return` inside the body of a `try`",
+            ),
+        ] {
+            let dir = temp_dir(name);
+            let program = dir.join("main.az");
+            fs::write(&program, source).expect("the program is written");
+            for output in both_run(&program) {
+                assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+                assert!(output.stdout.is_empty(), "{name}: {output:?}");
+                assert!(text(&output.stderr).contains(expected), "{name}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A file outside the subset is refused with the construct and its
     /// position, from either binary: nothing runs.
     #[test]

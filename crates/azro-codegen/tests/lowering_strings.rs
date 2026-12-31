@@ -1874,6 +1874,44 @@ fn a_guarded_call_branches_to_its_catch_target_instead_of_the_error_block() {
     assert!(!branch.contains("err"), "{branch}");
 }
 
+/// AZ-0157: the lowered text of a `try` translated from source. With a
+/// `catch` clause the call of the lifted body branches to its catch target,
+/// which takes the error through R42; with `finally` alone the catch target
+/// restores the error through R43; `raise` calls R44.
+#[test]
+fn a_try_from_source_lowers_to_a_guarded_call_a_take_and_a_restore() {
+    let _guard = lock();
+    let lowered = |tag: &str, source: &str| {
+        let options = source::options(tag);
+        let compiled = compile_source(source, tag, &options)
+            .unwrap_or_else(|error| panic!("{tag}: the source does not compile: {error}"));
+        let _ = std::fs::remove_dir_all(&options.out_dir);
+        compiled.ir_before
+    };
+    let caught = lowered("try_source_caught", "try\n    ? 1 // 0\ncatch e\n    ? e\n");
+    let branch = caught
+        .lines()
+        .map(str::trim_start)
+        .skip_while(|line| !line.starts_with("call void @azro_fn_") || !line.contains("_try_"))
+        .find(|line| line.starts_with("br i1 "))
+        .expect("the branch after the guarded call");
+    assert!(!branch.contains("err"), "{branch}");
+    assert_eq!(
+        count_text(&caught, "call i32 @azro_err_take(ptr"),
+        1,
+        "{caught}"
+    );
+    assert_eq!(count_text(&caught, "call i32 @azro_err_restore(ptr"), 0);
+    let restored = lowered(
+        "try_source_finally",
+        "try\n    ? 1 // 0\nfinally\n    ? \"done\"\n",
+    );
+    assert_eq!(count_text(&restored, "call i32 @azro_err_take(ptr"), 1);
+    assert_eq!(count_text(&restored, "call i32 @azro_err_restore(ptr"), 1);
+    let raised = lowered("raise_source", "raise \"negative\"\n");
+    assert_eq!(count_text(&raised, "call i32 @azro_err_raise_value(ptr"), 1);
+}
+
 #[test]
 fn the_forms_of_the_error_text_call_their_services_with_the_right_arguments() {
     let text = lowered_errors_text();

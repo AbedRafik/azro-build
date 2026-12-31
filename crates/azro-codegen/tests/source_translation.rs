@@ -43,6 +43,60 @@ fn every_refused_case_is_refused_with_its_construct_and_its_position() {
     }
 }
 
+/// AZ-0157: the three cases of the error text translate to a module the
+/// verifier accepts; the module body holds a guarded call whose target
+/// starts with the two reads of the pending error, and the lifted body is a
+/// function of the module.
+#[test]
+fn the_cases_of_the_error_text_translate_to_a_module_the_verifier_accepts() {
+    for case in [
+        "syntax_raise_try_finally",
+        "try_catch_runtime_error",
+        "try_catch_uncaught_error",
+    ] {
+        let module =
+            translated(case).unwrap_or_else(|diagnostics| panic!("{case}: {diagnostics:?}"));
+        assert!(verify_module(&module).is_ok(), "{case}");
+        let body = module
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == "module")
+            .expect("the module body");
+        let (call, target) = body
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .find_map(|instruction| match &instruction.op {
+                Op::Call {
+                    callee,
+                    catch: Some(target),
+                    ..
+                } if callee.as_str().starts_with("<try ") => {
+                    Some((callee.as_str(), target.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{case}: no guarded call"));
+        assert!(
+            module
+                .functions
+                .iter()
+                .any(|function| function.name.as_str() == call),
+            "{case}: the lifted body is a function of the module"
+        );
+        let block = body
+            .blocks
+            .iter()
+            .find(|block| block.label == target)
+            .unwrap_or_else(|| panic!("{case}: the catch target is a block"));
+        assert!(
+            matches!(block.instrs.first().map(|i| &i.op), Some(Op::ErrCode))
+                && matches!(block.instrs.get(1).map(|i| &i.op), Some(Op::ErrTake)),
+            "{case}: the catch target starts with err.code and err.take"
+        );
+    }
+}
+
 #[test]
 fn a_for_loop_is_refused_with_its_construct_and_its_position() {
     source::for_loop_is_refused();
