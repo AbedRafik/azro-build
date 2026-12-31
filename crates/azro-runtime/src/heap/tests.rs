@@ -145,6 +145,143 @@ mod scenarios {
     const HEAP_BYTES: usize = 8 * 1024 * 1024;
     const TINY_HEAP_BYTES: usize = 1024 * 1024;
 
+    /// AZ-0173: a large object (above 16 KiB, the large-object space) that
+    /// the heap cannot hold while it keeps live data is refused with the
+    /// error 15 at once, by the guard of the runtime before MMTk is asked
+    /// (`imp::large_object_fits`): asked of MMTk on a full heap, the request
+    /// never returns at the pinned revision, for the collector collects
+    /// again and again. A regression of the guard hangs these tests instead
+    /// of failing them. `expected` says per round whether a request is
+    /// served.
+    fn large_requests(
+        name: &str,
+        heap_bytes: usize,
+        sizes: &[usize],
+        expected: &[bool],
+        drop_previous: bool,
+    ) {
+        let started = std::time::Instant::now();
+        let mut ctx = bound(heap_bytes);
+        let mut kept: Vec<crate::explicit::rooted::Rooted<ManagedString>> = Vec::new();
+        assert_eq!(sizes.len(), expected.len(), "{name}");
+        for (round, (len, served)) in sizes.iter().zip(expected).enumerate() {
+            let t = std::time::Instant::now();
+            let result = heap::new_string(&mut ctx, &vec![b'x'; *len]);
+            if *served {
+                let string = result.unwrap_or_else(|error| {
+                    panic!("{name}, round {round}: {len} bytes: {error:?}")
+                });
+                if drop_previous {
+                    for previous in kept.drain(..) {
+                        assert_eq!(previous.remove(&mut ctx), Status::Ok);
+                    }
+                }
+                kept.push(string);
+                assert_eq!(ctx.pending_error, err::OK, "{name}, round {round}");
+            } else {
+                let error =
+                    result.expect_err(&format!("{name}, round {round}: {len} bytes were served"));
+                assert_eq!(error, HeapError::OutOfMemory, "{name}, round {round}");
+                assert_eq!(
+                    ctx.pending_error,
+                    err::OUT_OF_MEMORY,
+                    "{name}, round {round}"
+                );
+            }
+            println!("{name}, round {round}: {len} bytes in {t:?}");
+        }
+        // The heap still serves what fits.
+        let small = heap::new_string(&mut ctx, b"still served")
+            .expect("the heap still serves a small string");
+        assert_eq!(
+            heap::with_string_bytes(&mut ctx, &small, |bytes| bytes == b"still served"),
+            Ok(true)
+        );
+        println!("{name}: ended in {:?}", started.elapsed());
+    }
+
+    /// AZ-0173: a string of 128 KiB alone is served on the smallest heap.
+    #[test]
+    fn a_string_of_128_kib_is_served_on_the_smallest_heap() {
+        in_child_process("a_string_of_128_kib_is_served_on_the_smallest_heap", || {
+            large_requests("alone", heap::MIN_HEAP_BYTES, &[128 * 1024], &[true], false);
+        });
+    }
+
+    /// AZ-0173: a large object asked while the smallest heap keeps live
+    /// data the collection cannot reclaim is refused at once: the shape that
+    /// hung, a string of 128 KiB live and then a request of 256 KiB.
+    #[test]
+    fn a_large_object_the_smallest_heap_cannot_hold_is_refused_at_once() {
+        in_child_process(
+            "a_large_object_the_smallest_heap_cannot_hold_is_refused_at_once",
+            || {
+                large_requests(
+                    "doubling",
+                    heap::MIN_HEAP_BYTES,
+                    &[64 * 1024, 128 * 1024, 256 * 1024],
+                    &[true, true, false],
+                    true,
+                );
+            },
+        );
+    }
+
+    /// AZ-0173: the same under the hook, which collects before every
+    /// allocation.
+    #[test]
+    fn a_large_object_the_smallest_heap_cannot_hold_is_refused_at_once_under_the_hook() {
+        in_child_process_with(
+            "a_large_object_the_smallest_heap_cannot_hold_is_refused_at_once_under_the_hook",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            || {
+                large_requests(
+                    "doubling under the hook",
+                    heap::MIN_HEAP_BYTES,
+                    &[64 * 1024, 128 * 1024, 256 * 1024],
+                    &[true, true, false],
+                    true,
+                );
+            },
+        );
+    }
+
+    /// AZ-0173: the same on a heap of 1 MiB, a string of 512 KiB live and
+    /// a request of 1 MiB: the refusal is not a matter of the smallest heap.
+    #[test]
+    fn a_large_object_a_full_heap_of_any_size_cannot_hold_is_refused_at_once() {
+        in_child_process(
+            "a_large_object_a_full_heap_of_any_size_cannot_hold_is_refused_at_once",
+            || {
+                large_requests(
+                    "a mebibyte",
+                    1024 * 1024,
+                    &[512 * 1024, 1024 * 1024],
+                    &[true, false],
+                    true,
+                );
+            },
+        );
+    }
+
+    /// AZ-0173: large strings kept live until the heap is over, under the
+    /// hook: each request over the heap is refused at once.
+    #[test]
+    fn large_strings_kept_live_are_refused_once_the_heap_is_full_under_the_hook() {
+        in_child_process_with(
+            "large_strings_kept_live_are_refused_once_the_heap_is_full_under_the_hook",
+            &[(heap::COLLECT_BEFORE_ALLOC_ENV, "1")],
+            || {
+                large_requests(
+                    "kept live under the hook",
+                    heap::MIN_HEAP_BYTES,
+                    &[100 * 1024; 4],
+                    &[true, true, false, false],
+                    false,
+                );
+            },
+        );
+    }
     /// A thread bound as the mutator of a heap of `heap_bytes`.
     fn bound(heap_bytes: usize) -> Box<AzroThread> {
         heap::initialize(heap_bytes).expect("the heap starts");
