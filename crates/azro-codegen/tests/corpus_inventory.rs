@@ -447,6 +447,7 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
     (
         "syntax_string_methods",
         "accepted from source by the native entry (AZ-0171): `upper` is `str.upper` through R60, `split` on a separator `str.split` through R61, `find` `str.find` through R62 in scalar values, `contains` the membership `dyn.binop AZOP_IN` of the part in the string, which R36 answers, and `repeat` the `str.repeat` of R55",
+    ),
     (
         "syntax_fn_default_and_named_arguments",
         "accepted from source by the native entry (AZ-0194): a default value of a parameter and keyword arguments at a call (AZ-0167) on parameters annotated `str`; a parameter without annotation is typed `int` (D0025), which refused the case; the recording is the run of the same program",
