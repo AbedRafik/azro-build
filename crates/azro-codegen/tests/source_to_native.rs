@@ -2353,7 +2353,7 @@ fn a_nested_function_calls_its_sibling_and_a_lambda_calls_what_it_captures_nativ
 fn the_methods_of_a_string_run_natively() {
     let output = native_source(
         "s = \"héllo\"\n? s.upper()\n? s.find(\"l\")\n? s.find(\"z\")\n? s.contains(\"llo\")\n\
-         ? s.contains(\"z\")\n?\"straße\".upper()\n?\"a,b,c\".split(\",\")\n?,\".split(\",\")\n\
+         ? s.contains(\"z\")\n?\"straße\".upper()\n?\"a,b,c\".split(\",\")\n? \",\".split(\",\")\n\
          ?\"a,\".split(\",\")\n?\"abc\".split(\",\")\n?\"\".split(\",\")\n?\"a,,b\".split(\",\")\n\
          parts = \"a,b\".split(\",\")\n? len(parts)\n? parts[0]\n? parts[1]\n\
          for p in parts\n    ? p\n? (\"a\" + \"bc\").upper()\n? (\"x\" * 2).repeat(2)\n\

@@ -2236,9 +2236,15 @@ fn the_methods_of_a_string_call_their_entry_once_after_their_operands() {
             "{service} is declared once:\n{text}"
         );
     }
-    assert_eq!(count_text(text, &format!("@{R33_LIST_HAS}")), 0, "{text}");
+    // The membership in a list and the call of a method of an instance are
+    // declared with every service and never called.
     assert_eq!(
-        count_text(text, &format!("@{R50_INSTANCE_CALL}")),
+        count_text(text, &format!("call i32 @{R33_LIST_HAS}")),
+        0,
+        "{text}"
+    );
+    assert_eq!(
+        count_text(text, &format!("call i32 @{R50_INSTANCE_CALL}")),
         0,
         "{text}"
     );
@@ -2283,8 +2289,15 @@ fn the_upper_and_the_split_of_a_string_release_their_handle_at_each_exit() {
     .expect("the source compiles");
     let text = &compiled.ir_before;
     let f = function_text(text, "f");
-    // Two handle slots, one for `upper` and one for `split`: each of the two
-    // exits, the return and the error edge, releases both.
-    every_exit_releases(f, 2, 2);
+    // Two handle slots, one for `upper` and one for `split`: the return and
+    // the error edge release both; the exit of the check of the depth of the
+    // call at the entry, before a slot holds a handle, releases none; no exit
+    // releases one alone.
+    let exits = exits_of(f);
+    let early = exits.iter().filter(|(releases, ..)| *releases == 0).count();
+    let full = exits.iter().filter(|(releases, ..)| *releases == 2).count();
+    assert_eq!(early, 1, "one exit releases none:\n{f}");
+    assert!(full >= 2, "the return and the error edge:\n{f}");
+    assert_eq!(exits.len(), early + full, "never one alone:\n{f}");
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
