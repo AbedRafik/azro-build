@@ -847,8 +847,9 @@ fn the_verification_refuses_a_nested_function_by_name() {
     );
 
     // The corpus case under the directive: the enclosing function is
-    // refused on its assignment first, and the nested function, translated
-    // as a function of the file, on its read of the enclosing local.
+    // refused on its assignment first, by a text that names the form
+    // (AZ-0190), and the nested function, translated as a function of the
+    // file, on its read of the enclosing local.
     let source = format!("@verify contracts\n{CASE}");
     let module = azro_parser::parse(&source).expect("the source parses");
     let report = gate(&module, &Edition::open_default(), &source);
@@ -869,7 +870,8 @@ fn the_verification_refuses_a_nested_function_by_name() {
         vec![
             (
                 "outer",
-                "an assignment to `base`, which is not a local of the function",
+                "an assignment to `base`, which is not a local of the function (a name of a \
+                 verified file is declared by `let` before its first assignment: `let base = …`)",
                 4,
                 5
             ),

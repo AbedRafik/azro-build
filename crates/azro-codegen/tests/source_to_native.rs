@@ -790,6 +790,12 @@ case!(
     slice_string_step_zero_compiles_from_source,
     "slice_string_step_zero"
 );
+// A nested function that mutates the list its enclosing function holds
+// (AZ-0186): the three calls of the counter print the next integer.
+case!(
+    fn_closure_counter_compiles_from_source,
+    "fn_closure_counter"
+);
 // A default value and keyword arguments on parameters annotated `str`, the
 // run of the same program the retired interpreter recorded (AZ-0167, AZ-0194).
 case!(
@@ -1037,6 +1043,7 @@ fn one_environment_per_iteration_and_a_closure_outlives_its_frame() {
     );
     assert_eq!(output.status.code(), Some(0));
 }
+
 case!(
     list_method_identity_compiles_from_source,
     "list_method_identity"
@@ -1151,7 +1158,9 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// L1 (AZ-0156: `syntax_destructure_list`, `syntax_destructure_dict` and
 /// `syntax_rest_destructure`), `tuple_membership`, the `in` on a tuple and
 /// the tuple inside a list (AZ-0159); `for_string` joined L1 (AZ-0178: the
-/// loop over a string at the top level of a file); `syntax_class` joined L0
+/// loop over a string at the top level of a file); `fn_closure_counter` joined
+/// L1 (AZ-0186: a nested function that mutates the list its enclosing
+/// function holds); `syntax_class` joined L0
 /// (AZ-0158: a class of the top level, its constructor, its methods and the
 /// attributes of its instances); `syntax_string_methods` joined L1 (AZ-0171:
 /// the five methods of a string value, and its reason `METHOD_CALL` left the
@@ -1162,7 +1171,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 80);
+    assert_eq!(source::ACCEPTED_L1.len(), 81);
 }
 
 macro_rules! refused {
@@ -2405,6 +2414,7 @@ fn the_limits_of_upper_and_split_stop_the_program_with_the_size_limit() {
     );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
+
 /// AZ-0184 (the decision (539)): a module body that prints four lists of
 /// 4,000 zeros one after the other runs on the smallest heap the collector
 /// serves (`AZRO_HEAP_BYTES=312k`). Each list is a temporary, a value no name

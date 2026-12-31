@@ -157,6 +157,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     "slice_step_zero",
     // The rule of a step of zero for a string, the rule of a list (AZ-0180).
     "slice_string_step_zero",
+    // A nested function that mutates the list its enclosing function holds
+    // (AZ-0186): the state shared with a nested function lives in a list.
+    "fn_closure_counter",
     // The five methods of a string value (AZ-0171).
     "syntax_string_methods",
     // A default value and keyword arguments on parameters annotated `str`
