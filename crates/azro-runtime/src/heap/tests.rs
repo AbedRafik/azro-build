@@ -4405,7 +4405,44 @@ mod scenarios {
         super::closures::global_handle_scenario();
     }
 
+    /// The services of a class (AZ-0158) build, read, write and call.
+    fn class_services() {
+        super::classes::services_scenario();
+    }
+
+    /// The refusals of the services of a class (AZ-0158).
+    fn class_refusals() {
+        super::classes::refusals_scenario();
+    }
+
+    /// `==` on an instance is refused (AZ-0158, the decision (454)).
+    fn class_equality() {
+        super::classes::equality_scenario();
+    }
+
+    /// R3 prints an instance and a class (AZ-0158, the decision (453)).
+    fn class_print() {
+        super::classes::print_scenario();
+    }
+
+    /// A class with a base (AZ-0158).
+    fn class_inheritance() {
+        super::classes::inheritance_scenario();
+    }
+
+    /// An instance, a field that holds a list and the class object survive a
+    /// pause (AZ-0158).
+    fn class_survival() {
+        super::classes::survival_scenario();
+    }
+
     without_the_hook! {
+        class_services => the_class_services_build_read_write_and_call,
+        class_refusals => the_class_services_refuse_with_their_codes_and_texts,
+        class_equality => the_equality_service_refuses_an_instance_operand_before_any_walk,
+        class_print => the_print_service_prints_an_instance_and_a_class,
+        class_inheritance => a_class_with_a_base_names_it_and_inherits_its_shape,
+        class_survival => an_instance_a_field_and_its_class_survive_a_collection,
         closure_references => the_references_of_a_closure_survive_a_collection,
         closure_stale_probe => probe_the_environment_names_the_live_capture_without_the_hook,
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_without_the_hook,
@@ -4414,6 +4451,12 @@ mod scenarios {
     }
 
     under_the_hook! {
+        class_services => the_class_services_build_read_write_and_call_under_the_hook,
+        class_refusals => the_class_services_refuse_with_their_codes_and_texts_under_the_hook,
+        class_equality => the_equality_service_refuses_an_instance_operand_under_the_hook,
+        class_print => the_print_service_prints_an_instance_and_a_class_under_the_hook,
+        class_inheritance => a_class_with_a_base_names_it_and_inherits_its_shape_under_the_hook,
+        class_survival => an_instance_a_field_and_its_class_survive_a_collection_under_the_hook,
         closure_stale_probe => probe_the_environment_names_the_live_capture_under_the_hook,
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_under_the_hook,
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_under_the_hook,
@@ -5666,4 +5709,945 @@ mod closures {
     // The scenario forces a collection, which needs every mutator of the
     // process parked: it runs in a child process of its own, through the
     // `scenarios` module, with and without the hook of the heap.
+}
+
+/// The class of AZ-0158 (the decisions (448) to (457)): R46 creates a class
+/// object over a static class descriptor, R47 an instance whose constructor
+/// runs through the body of R13 with the instance first, R48 reads a field or
+/// the function value of a method, R49 stores a field through the barrier and
+/// R50 calls a method. The scenarios bind the texts of the code 19 and of the
+/// other refusals, the print of an instance and of a class, the refusal of
+/// `==` on an instance, and the survival of an instance, of a field that
+/// holds a list and of the class object its instances name across a pause.
+#[cfg(all(unix, feature = "managed-heap"))]
+mod classes {
+    use std::ffi::{CString, c_void};
+    use std::sync::OnceLock;
+
+    use crate::err;
+    use crate::heap;
+    use crate::{
+        AzroClassDesc, AzroClassField, AzroClassMethod, AzroEntry, AzroFnDesc, AzroKwarg,
+        AzroParam, AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH, azro_class_new, azro_dy_call,
+        azro_instance_call, azro_instance_get, azro_instance_new, azro_instance_set,
+        azro_io_print_value, azro_is_same, azro_list_len, azro_list_new, azro_rt_release_handle,
+        azro_value_eq, kind,
+    };
+
+    const HEAP_BYTES: usize = 8 * 1024 * 1024;
+
+    fn heap_started() -> bool {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        *STARTED.get_or_init(|| heap::initialize(HEAP_BYTES).is_ok())
+    }
+
+    fn thread() -> Box<AzroThread> {
+        assert!(heap_started(), "the heap starts");
+        let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+        heap::bind(&mut ctx).expect("the thread binds");
+        ctx
+    }
+
+    fn int_box(value: i64) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::INT),
+            payload: value as u64,
+        }
+    }
+
+    fn none_box() -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::NONE),
+            payload: 0,
+        }
+    }
+
+    fn static_box(text: &'static [u8]) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::STR_STATIC) | ((text.len() as u64) << 8),
+            payload: text.as_ptr() as u64,
+        }
+    }
+
+    /// R49 through the service, as the body of a method stores a field.
+    fn set(
+        ctx: &mut AzroThread,
+        instance: &AzroValue,
+        name: &'static [u8],
+        value: &AzroValue,
+    ) -> i32 {
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are
+        // live; the name is static.
+        unsafe { azro_instance_set(ctx, instance, name.as_ptr(), name.len() as u64, value) }
+    }
+
+    /// R48 through the service, as the body of a method reads a field.
+    fn get(ctx: &mut AzroThread, instance: &AzroValue, name: &'static [u8]) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live;
+        // the name is static.
+        let status =
+            unsafe { azro_instance_get(ctx, instance, name.as_ptr(), name.len() as u64, &mut out) };
+        (status, out)
+    }
+
+    /// The entry of `__init__(self, x, y)`: stores the two arguments into the
+    /// fields `x` and `y` of `self` through R49, and returns the null value.
+    unsafe extern "C" fn init_point(
+        ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(
+            argc, 3,
+            "R47 hands the instance and two arguments to __init__"
+        );
+        // SAFETY: R47 hands three positional arguments to the entry.
+        let (instance, x, y) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
+        assert_eq!(
+            instance.kind(),
+            kind::INSTANCE,
+            "the first argument is the instance"
+        );
+        // SAFETY: `ctx` is a live thread state handed by R13; the boxes and
+        // the names are live.
+        unsafe {
+            assert_eq!(set(&mut *ctx, &instance, b"x", &x), 0);
+            assert_eq!(set(&mut *ctx, &instance, b"y", &y), 0);
+        }
+        none_box()
+    }
+
+    /// The entry of `sum(self)`: reads the two fields through R48 and
+    /// returns their sum.
+    unsafe extern "C" fn sum(
+        ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(argc, 1, "R50 hands the instance alone to sum");
+        // SAFETY: R50 hands one positional argument to the entry.
+        let instance = unsafe { *argv };
+        // SAFETY: `ctx` is a live thread state handed by R13.
+        unsafe {
+            let (status, x) = get(&mut *ctx, &instance, b"x");
+            assert_eq!(status, 0);
+            let (status, y) = get(&mut *ctx, &instance, b"y");
+            assert_eq!(status, 0);
+            int_box(x.payload as i64 + y.payload as i64)
+        }
+    }
+
+    /// The entry of a method that returns the instance it received: `self`.
+    unsafe extern "C" fn identity(
+        _ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(argc, 1);
+        // SAFETY: R13 hands one positional argument to the entry.
+        unsafe { *argv }
+    }
+
+    fn function(
+        name: &'static [u8],
+        params: &[&'static [u8]],
+        entry: AzroEntry,
+    ) -> &'static AzroFnDesc {
+        let params: Vec<AzroParam> = params
+            .iter()
+            .map(|name| AzroParam {
+                name: name.as_ptr(),
+                name_len: name.len() as u64,
+                has_default: 0,
+                reserved: [0; 7],
+            })
+            .collect();
+        let leaked: &'static [AzroParam] = Box::leak(params.into_boxed_slice());
+        Box::leak(Box::new(AzroFnDesc {
+            name: name.as_ptr(),
+            name_len: name.len() as u64,
+            param_count: leaked.len() as u64,
+            params: leaked.as_ptr(),
+            entry: Some(entry),
+            env: std::ptr::null_mut::<c_void>(),
+        }))
+    }
+
+    /// The static descriptor of `Point`: the fields `x` and `y` in shape
+    /// order, and the methods `__init__` and `sum`.
+    fn point() -> &'static AzroClassDesc {
+        Box::leak(Box::new({
+            let fields: &'static [AzroClassField] = Box::leak(
+                [b"x".as_slice(), b"y"]
+                    .into_iter()
+                    .map(|name| AzroClassField {
+                        name: name.as_ptr(),
+                        name_len: name.len() as u64,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let methods: &'static [AzroClassMethod] = Box::leak(
+                [
+                    (
+                        "__init__",
+                        function(
+                            b"<class Point>.__init__",
+                            &[b"self", b"x", b"y"],
+                            init_point,
+                        ),
+                    ),
+                    ("sum", function(b"<class Point>.sum", &[b"self"], sum)),
+                    (
+                        "self",
+                        function(b"<class Point>.self", &[b"self"], identity),
+                    ),
+                ]
+                .into_iter()
+                .map(|(name, descriptor)| AzroClassMethod {
+                    name: name.as_ptr(),
+                    name_len: name.len() as u64,
+                    descriptor,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            );
+            AzroClassDesc {
+                name: b"Point".as_ptr(),
+                name_len: 5,
+                field_count: fields.len() as u64,
+                fields: fields.as_ptr(),
+                method_count: methods.len() as u64,
+                methods: methods.as_ptr(),
+            }
+        }))
+    }
+
+    /// The static descriptor of `Empty`: no field, no method.
+    fn empty() -> &'static AzroClassDesc {
+        Box::leak(Box::new(AzroClassDesc {
+            name: b"Empty".as_ptr(),
+            name_len: 5,
+            field_count: 0,
+            fields: std::ptr::null(),
+            method_count: 0,
+            methods: std::ptr::null(),
+        }))
+    }
+
+    /// The static descriptor of `Animal`, the base of `Dog` (AZ-0158): one
+    /// field `name`, the constructor that stores it, and `speak`.
+    fn animal() -> &'static AzroClassDesc {
+        Box::leak(Box::new({
+            let fields: &'static [AzroClassField] = Box::leak(Box::new([AzroClassField {
+                name: b"name".as_ptr(),
+                name_len: 4,
+            }]));
+            let methods: &'static [AzroClassMethod] = Box::leak(Box::new([AzroClassMethod {
+                name: b"__init__".as_ptr(),
+                name_len: 8,
+                descriptor: function(b"<class Animal>.__init__", &[b"self", b"name"], init_animal),
+            }]));
+            AzroClassDesc {
+                name: b"Animal".as_ptr(),
+                name_len: 6,
+                field_count: 1,
+                fields: fields.as_ptr(),
+                method_count: 1,
+                methods: methods.as_ptr(),
+            }
+        }))
+    }
+
+    /// The entry of `Animal.__init__(self, name)`.
+    unsafe extern "C" fn init_animal(
+        ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(argc, 2);
+        // SAFETY: R47 hands two positional arguments to the entry.
+        let (instance, name) = unsafe { (*argv, *argv.add(1)) };
+        // SAFETY: `ctx` is a live thread state handed by R13.
+        unsafe {
+            assert_eq!(set(&mut *ctx, &instance, b"name", &name), 0);
+        }
+        none_box()
+    }
+
+    /// The static descriptor of `Dog`, whose base is `Animal`: the shape of
+    /// its base, and the table of its base with its own method `speak` added.
+    fn dog() -> &'static AzroClassDesc {
+        Box::leak(Box::new({
+            let methods: &'static [AzroClassMethod] = Box::leak(Box::new([
+                AzroClassMethod {
+                    name: b"__init__".as_ptr(),
+                    name_len: 8,
+                    descriptor: function(
+                        b"<class Animal>.__init__",
+                        &[b"self", b"name"],
+                        init_animal,
+                    ),
+                },
+                AzroClassMethod {
+                    name: b"speak".as_ptr(),
+                    name_len: 5,
+                    descriptor: function(b"<class Dog>.speak", &[b"self"], speak),
+                },
+            ]));
+            AzroClassDesc {
+                name: b"Dog".as_ptr(),
+                name_len: 3,
+                field_count: animal().field_count,
+                fields: animal().fields,
+                method_count: methods.len() as u64,
+                methods: methods.as_ptr(),
+            }
+        }))
+    }
+
+    /// The entry of `Dog.speak(self)`: the field `name` of the base shape.
+    unsafe extern "C" fn speak(
+        ctx: *mut AzroThread,
+        argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        assert_eq!(argc, 1);
+        // SAFETY: R50 hands one positional argument to the entry.
+        let instance = unsafe { *argv };
+        // SAFETY: `ctx` is a live thread state handed by R13.
+        unsafe {
+            let (status, name) = get(&mut *ctx, &instance, b"name");
+            assert_eq!(status, 0);
+            let _ = name;
+        }
+        static_box(b"woof")
+    }
+
+    /// R46 through the service, with an optional base.
+    fn class(
+        ctx: &mut AzroThread,
+        descriptor: &'static AzroClassDesc,
+        base: Option<&AzroValue>,
+    ) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the descriptor is
+        // static; the base, if any, is live.
+        let status = unsafe {
+            azro_class_new(
+                ctx,
+                descriptor,
+                base.map_or(std::ptr::null(), |base| base as *const AzroValue),
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+
+    /// R47 through the service.
+    fn instance(
+        ctx: &mut AzroThread,
+        class: &AzroValue,
+        arguments: &[AzroValue],
+    ) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe {
+            azro_instance_new(
+                ctx,
+                class,
+                arguments.len() as u64,
+                arguments.as_ptr(),
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+
+    /// R50 through the service, without arguments.
+    fn call(ctx: &mut AzroThread, instance: &AzroValue, name: &'static [u8]) -> (i32, AzroValue) {
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live;
+        // the name is static.
+        let status = unsafe {
+            azro_instance_call(
+                ctx,
+                instance,
+                name.as_ptr(),
+                name.len() as u64,
+                0,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+
+    fn list(ctx: &mut AzroThread, values: &[AzroValue]) -> AzroValue {
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; `values` is live.
+        let status = unsafe { azro_list_new(ctx, values.len() as u64, values.as_ptr(), &mut out) };
+        assert_eq!(status, 0);
+        out
+    }
+
+    /// What `read` prints on the standard output, captured through a
+    /// temporary file on descriptor 1.
+    fn printed(read: impl FnOnce()) -> String {
+        let path =
+            std::env::temp_dir().join(format!("azro-class-print-{}.txt", std::process::id()));
+        let path = CString::new(path.as_os_str().to_string_lossy().as_bytes()).expect("a path");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        // SAFETY: the descriptor is duplicated and restored around the read;
+        // the file is created for the call alone.
+        unsafe {
+            let saved = libc::dup(1);
+            assert!(saved >= 0);
+            let file = libc::open(
+                path.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o600,
+            );
+            assert!(file >= 0);
+            libc::dup2(file, 1);
+            read();
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            libc::dup2(saved, 1);
+            libc::close(saved);
+            libc::close(file);
+        }
+        std::fs::read_to_string(path.to_str().expect("a path")).expect("the captured text")
+    }
+
+    /// The services build a class and an instance, read and write a field,
+    /// call a method, and refuse as their contracts say: a class is not
+    /// callable (R13), a value that is no class is not callable (R47), the
+    /// arity of the constructor is that of R13, and a class without a
+    /// constructor takes no argument.
+    pub(super) fn services_scenario() {
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(point.kind(), kind::CLASS);
+        assert_eq!(
+            point.meta,
+            u64::from(kind::CLASS),
+            "nothing above the kind byte"
+        );
+        // R13 on a class box: not callable (the decision (452)).
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe {
+            azro_dy_call(
+                &mut *ctx,
+                &point,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        assert_eq!(status, err::NOT_CALLABLE);
+        assert_eq!(ctx.text, "`class` is not callable");
+        ctx.pending_error = 0;
+        // R47 on a box that is no class.
+        let (status, _) = instance(&mut ctx, &int_box(1), &[]);
+        assert_eq!(status, err::NOT_CALLABLE);
+        assert_eq!(ctx.text, "`int` is not callable");
+        let (status, _) = instance(&mut ctx, &none_box(), &[]);
+        assert_eq!(status, err::NOT_CALLABLE);
+        assert_eq!(ctx.text, "`none` is not callable");
+        ctx.pending_error = 0;
+        // The constructor runs with the instance first.
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(p.kind(), kind::INSTANCE);
+        assert_eq!(p.meta, u64::from(kind::INSTANCE));
+        assert_eq!(ctx.call_depth, 0, "the bracket of R13 is closed");
+        assert_eq!(get(&mut ctx, &p, b"x"), (0, int_box(1)));
+        assert_eq!(get(&mut ctx, &p, b"y"), (0, int_box(2)));
+        let (status, sum) = call(&mut ctx, &p, b"sum");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(sum, int_box(3));
+        assert_eq!(set(&mut ctx, &p, b"x", &int_box(10)), 0);
+        let (status, sum) = call(&mut ctx, &p, b"sum");
+        assert_eq!((status, sum), (0, int_box(12)));
+        // The arity of the constructor: three parameters, the instance
+        // counted, as R13 checks it.
+        let (status, _) = instance(&mut ctx, &point, &[int_box(1)]);
+        assert_eq!(status, err::WRONG_ARG_COUNT);
+        assert_eq!(ctx.text, "wrong number of arguments: expected 3, got 2");
+        let (status, _) = instance(&mut ctx, &point, &[int_box(1), int_box(2), int_box(3)]);
+        assert_eq!(status, err::WRONG_ARG_COUNT);
+        assert_eq!(ctx.text, "wrong number of arguments: expected 3, got 4");
+        // The arity of a method call: one parameter, the instance counted.
+        let one = int_box(1);
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status =
+            unsafe { azro_instance_call(&mut *ctx, &p, b"sum".as_ptr(), 3, 1, &one, &mut out) };
+        assert_eq!(status, err::WRONG_ARG_COUNT);
+        assert_eq!(ctx.text, "wrong number of arguments: expected 1, got 2");
+        ctx.pending_error = 0;
+        // A method that returns the instance it received answers the box of
+        // the caller: the callee borrows the handle and never releases it.
+        let (status, same) = call(&mut ctx, &p, b"self");
+        assert_eq!((status, same), (0, p));
+        // A class without a constructor takes no argument.
+        let (status, empty) = class(&mut ctx, empty(), None);
+        assert_eq!(status, 0);
+        let (status, e) = instance(&mut ctx, &empty, &[]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(e.kind(), kind::INSTANCE);
+        let (status, _) = instance(&mut ctx, &empty, &[int_box(1)]);
+        assert_eq!(status, err::WRONG_ARG_COUNT);
+        assert_eq!(ctx.text, "wrong number of arguments: expected 0, got 1");
+        ctx.pending_error = 0;
+        // A failed creation roots nothing (A4), and a method that answers
+        // the instance it received roots nothing: the live slots are those
+        // of the two classes and of the two instances.
+        assert_eq!(same.payload, p.payload);
+        assert_eq!(ctx.roots().live_slots(), 4);
+        for handle in [point.payload, p.payload, empty.payload, e.payload] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(ctx.pending_error, err::OK);
+    }
+
+    /// The refusals of the class services: the code 19 and its texts on an
+    /// instance, on a field not yet assigned, on another kind, and on a
+    /// method call; the error 8 of a store into another kind; the error 7 of
+    /// the all-zero box and of a dead handle.
+    pub(super) fn refusals_scenario() {
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0);
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0);
+        // A name that is no field and no method.
+        let (status, _) = get(&mut ctx, &p, b"z");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `z` not found on `Point`");
+        // A store of a name outside the shape.
+        assert_eq!(set(&mut ctx, &p, b"z", &int_box(1)), err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `z` not found on `Point`");
+        // A method call of a name that is no method.
+        let (status, _) = call(&mut ctx, &p, b"z");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `z` not found on `Point`");
+        // The method `sum` read as a value: a function box naming its
+        // descriptor.
+        let (status, method) = get(&mut ctx, &p, b"sum");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(method.kind(), kind::FUNCTION);
+        assert_eq!(
+            method.meta,
+            u64::from(kind::FUNCTION),
+            "a plain function, not a closure"
+        );
+        assert_ne!(method.payload, 0);
+        // A field not yet assigned is a missing attribute.
+        let (status, empty) = class(&mut ctx, empty(), None);
+        assert_eq!(status, 0);
+        let (status, e) = instance(&mut ctx, &empty, &[]);
+        assert_eq!(status, 0);
+        let (status, _) = get(&mut ctx, &e, b"x");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `x` not found on `Empty`");
+        let (status, _) = call(&mut ctx, &e, b"sum");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `sum` not found on `Empty`");
+        // On a box of another kind the text names the kind.
+        let five = int_box(5);
+        let (status, _) = get(&mut ctx, &five, b"x");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `x` not found on `int`");
+        let (status, _) = call(&mut ctx, &five, b"sum");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `sum` not found on `int`");
+        let text = static_box(b"hello");
+        let (status, _) = get(&mut ctx, &text, b"upper");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `upper` not found on `str`");
+        // A store into a box of another kind: the text of the interpreter.
+        assert_eq!(set(&mut ctx, &five, b"x", &int_box(1)), err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: int does not support attribute assignment"
+        );
+        assert_eq!(set(&mut ctx, &text, b"x", &int_box(1)), err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: str does not support attribute assignment"
+        );
+        // A class box holds no instance attribute either.
+        let (status, _) = get(&mut ctx, &point, b"x");
+        assert_eq!(status, err::ATTRIBUTE);
+        assert_eq!(ctx.text, "attribute `x` not found on `class`");
+        // The all-zero box and a dead handle are internal errors.
+        let zero = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        let (status, _) = get(&mut ctx, &zero, b"x");
+        assert_eq!(status, err::INTERNAL);
+        assert_eq!(set(&mut ctx, &zero, b"x", &int_box(1)), err::INTERNAL);
+        let (status, _) = call(&mut ctx, &zero, b"sum");
+        assert_eq!(status, err::INTERNAL);
+        let (status, _) = instance(&mut ctx, &zero, &[]);
+        assert_eq!(status, err::INTERNAL);
+        ctx.pending_error = 0;
+        // SAFETY: `ctx` is live and owned by the scenario.
+        assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, p.payload) }, 0);
+        let (status, _) = get(&mut ctx, &p, b"x");
+        assert_eq!(status, err::INTERNAL);
+        let (status, _) = call(&mut ctx, &p, b"sum");
+        assert_eq!(status, err::INTERNAL);
+        ctx.pending_error = 0;
+        // The errors stay recorded until the next service answers.
+        assert_eq!(set(&mut ctx, &e, b"z", &int_box(1)), err::ATTRIBUTE);
+        assert_eq!(ctx.pending_error, err::ATTRIBUTE);
+        ctx.pending_error = 0;
+        for handle in [point.payload, empty.payload, e.payload] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// `==` on an instance is refused before any walk with the interpreter's
+    /// text, naming the kinds (the decision (454)); `is` compares two handles
+    /// to one instance as R34 compares two handles to one object.
+    pub(super) fn equality_scenario() {
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0);
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0);
+        let (status, q) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0);
+        let mut equal = 9u8;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &p, &q, &mut equal) };
+        assert_eq!(
+            (status, equal),
+            (err::TYPE, 9),
+            "nothing is written on a refusal"
+        );
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: instance and instance"
+        );
+        let five = int_box(5);
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &p, &five, &mut equal) };
+        assert_eq!(status, err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: instance and int"
+        );
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &five, &q, &mut equal) };
+        assert_eq!(status, err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: int and instance"
+        );
+        ctx.pending_error = 0;
+        // Two classes compare by their kinds' fallback, as two lists of
+        // different objects do: the decision names the instance alone.
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &point, &point, &mut equal) };
+        assert_eq!((status, equal), (0, 1), "a class is equal to itself");
+        // The identity: the same instance through two boxes.
+        let mut same = 9u8;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_is_same(&mut *ctx, &p, &p, &mut same) };
+        assert_eq!((status, same), (0, 1));
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_is_same(&mut *ctx, &p, &q, &mut same) };
+        assert_eq!((status, same), (0, 0));
+        // A list of instances compares by the identity of its elements, and
+        // two distinct instances inside are refused, never silently unequal.
+        let one = list(&mut ctx, &[p]);
+        let other = list(&mut ctx, &[q]);
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &one, &other, &mut equal) };
+        assert_eq!(status, err::TYPE);
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: instance and instance"
+        );
+        // The retired interpreter refused the same instance under `==` too
+        // (`apply_binop` has no instance arm), so two lists holding one
+        // instance are refused, never silently equal or unequal.
+        let again = list(&mut ctx, &[p]);
+        equal = 9;
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &one, &again, &mut equal) };
+        assert_eq!(
+            (status, equal),
+            (err::TYPE, 9),
+            "the same instance in two lists"
+        );
+        assert_eq!(
+            ctx.text,
+            "type error: unsupported operand types for Eq: instance and instance"
+        );
+        ctx.pending_error = 0;
+        for handle in [
+            point.payload,
+            p.payload,
+            q.payload,
+            one.payload,
+            other.payload,
+            again.payload,
+        ] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// R3 prints an instance as `<K instance>` and a class as `<class K>`
+    /// (the decision (453)), and an instance inside a list the same way.
+    pub(super) fn print_scenario() {
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0);
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0);
+        let holder = list(&mut ctx, &[p]);
+        let text = printed(|| {
+            // SAFETY: `ctx` is live and owned by the scenario; the boxes are
+            // live.
+            unsafe {
+                assert_eq!(azro_io_print_value(&mut *ctx, &p), 0, "{}", ctx.text);
+                assert_eq!(azro_io_print_value(&mut *ctx, &point), 0, "{}", ctx.text);
+                assert_eq!(azro_io_print_value(&mut *ctx, &holder), 0, "{}", ctx.text);
+            }
+        });
+        assert_eq!(
+            text,
+            "<Point instance>\n<class Point>\n[<Point instance>]\n"
+        );
+        for handle in [point.payload, p.payload, holder.payload] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// A class with a base (AZ-0158): the base slot of the subclass names
+    /// the base class object, the shape of the subclass is that of its base,
+    /// the constructor of the base runs for an instance of the subclass, the
+    /// method of the subclass reads the field the base constructor stored,
+    /// and the print names the subclass.
+    pub(super) fn inheritance_scenario() {
+        let mut ctx = thread();
+        let (status, animal) = class(&mut ctx, animal(), None);
+        assert_eq!(status, 0);
+        let (status, dog) = class(&mut ctx, dog(), Some(&animal));
+        assert_eq!(status, 0, "{}", ctx.text);
+        let base = heap::class_of_handle(&mut ctx, animal.payload).expect("the base class");
+        let base_reference = base.load(&mut ctx).expect("the base is live");
+        let derived = heap::class_of_handle(&mut ctx, dog.payload).expect("the derived class");
+        assert_eq!(
+            heap::class_base(&mut ctx, &derived).expect("the base slot"),
+            Some(base_reference),
+            "the base slot names the base class object"
+        );
+        assert_eq!(
+            heap::class_base(&mut ctx, &base).expect("the base slot"),
+            None,
+            "a class without a base holds zero in its slot"
+        );
+        assert_ne!(
+            heap::class_descriptor(&mut ctx, &base).expect("the descriptor"),
+            heap::class_descriptor(&mut ctx, &derived).expect("the descriptor")
+        );
+        // The inherited constructor stores the field of the base shape.
+        let (status, rex) = instance(&mut ctx, &dog, &[static_box(b"Rex")]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        let (status, name) = get(&mut ctx, &rex, b"name");
+        assert_eq!((status, name), (0, static_box(b"Rex")));
+        let (status, spoken) = call(&mut ctx, &rex, b"speak");
+        assert_eq!((status, spoken), (0, static_box(b"woof")));
+        // A store into the base shape through an instance of the subclass.
+        assert_eq!(set(&mut ctx, &rex, b"name", &static_box(b"King")), 0);
+        assert_eq!(get(&mut ctx, &rex, b"name"), (0, static_box(b"King")));
+        // The method read as a value is the function of the base.
+        let (status, init) = get(&mut ctx, &rex, b"__init__");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(init.kind(), kind::FUNCTION);
+        let text = printed(|| {
+            // SAFETY: `ctx` is live and owned by the scenario; the boxes are
+            // live.
+            unsafe {
+                assert_eq!(azro_io_print_value(&mut *ctx, &rex), 0, "{}", ctx.text);
+                assert_eq!(azro_io_print_value(&mut *ctx, &dog), 0, "{}", ctx.text);
+            }
+        });
+        assert_eq!(text, "<Dog instance>\n<class Dog>\n");
+        for handle in [animal.payload, dog.payload, rex.payload] {
+            // SAFETY: `ctx` is live and owned by the scenario.
+            assert_eq!(unsafe { azro_rt_release_handle(&mut *ctx, handle) }, 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// An instance held by a module-level binding alone survives a moving
+    /// pause with its fields; a field that holds a list keeps the list alive
+    /// after the handle of the frame that built it is released; the class
+    /// object lives through its instances after the handle of the frame that
+    /// created it is released, so a method call and the print still read its
+    /// descriptor; a store into a field goes through the barrier: the
+    /// reference the field holds is the live address of the list after the
+    /// pause, and a value a field no longer names is reclaimed.
+    pub(super) fn survival_scenario() {
+        use crate::explicit::rooted::{RootHandle, Rooted};
+        let mut ctx = thread();
+        let (status, point) = class(&mut ctx, point(), None);
+        assert_eq!(status, 0);
+        let (status, p) = instance(&mut ctx, &point, &[int_box(1), int_box(2)]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        let (status, sum) = call(&mut ctx, &p, b"sum");
+        assert_eq!((status, sum), (0, int_box(3)));
+        // The frame stores a list into the field `y`, then lets its handles
+        // go: the class is named by the instance, the list by the field.
+        let items = list(&mut ctx, &[int_box(7), int_box(8)]);
+        assert_eq!(set(&mut ctx, &p, b"y", &items), 0);
+        // SAFETY: `ctx` is live and owned by the scenario.
+        unsafe {
+            assert_eq!(azro_rt_release_handle(&mut *ctx, point.payload), 0);
+            assert_eq!(azro_rt_release_handle(&mut *ctx, items.payload), 0);
+        }
+        assert_eq!(
+            ctx.roots().live_slots(),
+            1,
+            "the frame holds the instance alone"
+        );
+        // The module body stores the instance into a binding, then the frame
+        // ends: the global slot roots the instance alone.
+        let handle = heap::global_register(&mut ctx, p.payload).expect("the global slot");
+        // SAFETY: `ctx` is live and owned by the scenario.
+        unsafe {
+            assert_eq!(azro_rt_release_handle(&mut *ctx, p.payload), 0);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0, "no frame holds the instance");
+        let binding = AzroValue {
+            meta: p.meta,
+            payload: handle,
+        };
+        let before = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let after = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert_ne!(
+            before, after,
+            "the instance rooted by the global slot alone is evacuated"
+        );
+        assert!(heap::is_live(after));
+        // The fields survived, the list through the reference word of the
+        // field alone.
+        assert_eq!(get(&mut ctx, &binding, b"x"), (0, int_box(1)));
+        let (status, items_again) = get(&mut ctx, &binding, b"y");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_ne!(
+            items_again.payload, items.payload,
+            "a new handle for the read"
+        );
+        assert_eq!(items_again.kind(), kind::LIST);
+        let mut len = 0;
+        // SAFETY: `ctx` is live and owned by the scenario; the box is live.
+        assert_eq!(
+            unsafe { azro_list_len(&mut *ctx, &items_again, &mut len) },
+            0
+        );
+        assert_eq!(len, 2, "the list the field names is intact");
+        // The store went through the barrier: the reference the field holds
+        // is the live address of the list, the one the pause left in the
+        // slot of the new handle.
+        let instance = heap::instance_of_handle(&mut ctx, binding.payload).expect("the instance");
+        let field = heap::instance_get(&mut ctx, &instance, 1).expect("the field y");
+        assert_eq!(field.meta as u8, kind::LIST);
+        assert!(heap::is_live(field.reference));
+        let rooted =
+            Rooted::<heap::ManagedList>::from_handle(RootHandle::from_bits(items_again.payload));
+        assert_eq!(
+            field.reference,
+            heap::list_reference(&mut ctx, &rooted).expect("the list"),
+            "the field names the live list"
+        );
+        // The class object lives through the instance: the call and the
+        // print read its descriptor after the handle of the frame ended.
+        let (status, method) = get(&mut ctx, &binding, b"sum");
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(method.kind(), kind::FUNCTION);
+        let text = printed(|| {
+            // SAFETY: `ctx` is live and owned by the scenario; the box is live.
+            unsafe {
+                assert_eq!(azro_io_print_value(&mut *ctx, &binding), 0, "{}", ctx.text);
+            }
+        });
+        assert_eq!(text, "<Point instance>\n");
+        // A store through the global handle, then a pause, then a read: the
+        // method sees the change.
+        let list_address = heap::list_reference(&mut ctx, &rooted).expect("the list");
+        assert_eq!(set(&mut ctx, &binding, b"y", &int_box(5)), 0);
+        // SAFETY: `ctx` is live and owned by the scenario.
+        unsafe {
+            assert_eq!(azro_rt_release_handle(&mut *ctx, items_again.payload), 0);
+        }
+        heap::collect(&mut ctx).expect("a second collection runs");
+        assert_eq!(get(&mut ctx, &binding, b"y"), (0, int_box(5)));
+        let (status, sum) = call(&mut ctx, &binding, b"sum");
+        assert_eq!((status, sum), (0, int_box(6)));
+        assert!(
+            !heap::is_live(list_address),
+            "the list the field no longer names is reclaimed"
+        );
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "the reads left no handle behind"
+        );
+        assert_eq!(ctx.pending_error, err::OK);
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
+    }
 }

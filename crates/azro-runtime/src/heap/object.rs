@@ -20,6 +20,8 @@
 //! | `AZVK_DICT` (7) | the header word, then one word naming the storage object | one, at offset 8 |
 //! | 24, the storage of a list | the header word (the capacity in its data bits), then the arrays `meta`, `pay` and `ref` of `capacity` words each | `capacity`: `ref[0 .. capacity]`, the unused ones included (zero) |
 //! | 26, the environment of a closure (AZ-0066, slice 2) | the header word (the count of captured values in its data bits), one word naming the static descriptor, then the arrays `meta`, `pay` and `ref` of `count` words each | `count`: `ref[0 .. count]` |
+//! | 11, a class (AZ-0158, the decision (448)) | the header word, one word naming the static class descriptor (an immediate), one word holding the reference of the base class object or zero | one, at offset 16 |
+//! | 12, an instance (AZ-0158) | the layout of the environment: the header word (the field count in its data bits), one word at offset 8 holding the reference of the class object, then one element slot (`meta`, `pay`, `ref`) per field | the class word, then `count`: `ref[0 .. count]` |
 //! | 25, the storage of a dict | the header word, then the arrays `kmeta`, `kpay`, `kref`, `vmeta`, `vpay`, `vref` and `hash` of `capacity` words each, then `capacity` bytes `used`, then zero padding to a word | `2 × capacity`: `kref[0 .. capacity]` and `vref[0 .. capacity]` |
 //!
 //! A storage object holds an element as the triple (`meta[i]`, `pay[i]`,
@@ -57,6 +59,19 @@ pub const DICT_ENTRY_BYTES: usize = 7 * 8 + DICT_ENTRY_USED_BYTES;
 /// The byte offset of the word of an environment that names the static
 /// descriptor of its lifted function (AZ-0066, slice 2).
 pub const ENVIRONMENT_DESCRIPTOR_OFFSET: usize = 8;
+
+/// The size of a class object: the header word, the word naming the static
+/// class descriptor and the slot holding the base class (AZ-0158).
+pub const CLASS_BYTES: usize = 24;
+/// The byte offset of the word of a class object that names its static class
+/// descriptor: an immediate, never a slot.
+pub const CLASS_DESCRIPTOR_OFFSET: usize = 8;
+/// The byte offset of the slot of a class object that holds the reference of
+/// the base class object, or zero.
+pub const CLASS_BASE_OFFSET: usize = 16;
+/// The byte offset of the word of an instance that holds the reference of its
+/// class object: a slot, where the environment holds a descriptor.
+pub const INSTANCE_CLASS_OFFSET: usize = 8;
 
 const KIND_SHIFT: u32 = 2;
 const DATA_SHIFT: u32 = 10;
@@ -140,6 +155,32 @@ pub const fn environment_reference_offsets(count: usize) -> (usize, usize) {
     )
 }
 
+/// The byte size of an instance holding `count` fields: the layout of the
+/// environment, whose second word names the class object instead of a static
+/// descriptor, then one element (`meta`, `pay`, `ref`) per field. A field not
+/// yet assigned reads `AZVK_INVALID` in `meta`, the zero fill of the creation.
+#[must_use]
+pub const fn instance_bytes(count: usize) -> usize {
+    environment_bytes(count)
+}
+
+/// The byte offsets of the reference words of an instance of `count` fields:
+/// the class word alone, then `ref[0 .. count]`, each half open.
+#[must_use]
+pub const fn instance_reference_offsets(count: usize) -> [(usize, usize); 2] {
+    [
+        (INSTANCE_CLASS_OFFSET, INSTANCE_CLASS_OFFSET + OBJECT_ALIGN),
+        environment_reference_offsets(count),
+    ]
+}
+
+/// The byte offsets of the three words of the field `index` of an instance of
+/// `count` fields: `meta`, `pay` and `ref`, as the elements of an environment.
+#[must_use]
+pub const fn instance_field_offsets(count: usize, index: usize) -> [usize; 3] {
+    environment_offsets(count, index)
+}
+
 /// The byte offset of `meta[i]` in a list storage of `capacity`.
 #[must_use]
 pub const fn list_meta_offset(_capacity: usize, index: usize) -> usize {
@@ -203,21 +244,26 @@ pub const fn object_bytes(word: u64) -> Option<usize> {
         kind::LIST_STORAGE => Some(list_storage_bytes(header_data(word) as usize)),
         kind::DICT_STORAGE => Some(dict_storage_bytes(header_data(word) as usize)),
         kind::ENVIRONMENT => Some(environment_bytes(header_data(word) as usize)),
+        kind::CLASS => Some(CLASS_BYTES),
+        kind::INSTANCE => Some(instance_bytes(header_data(word) as usize)),
         _ => None,
     }
 }
 
 /// The byte offsets of the reference slots of a kind with a fixed layout,
 /// and only those: the slots [`super`] hands to the collector when it scans
-/// an object. The storage objects and the environment of a closure have a
-/// layout that follows their count; their reference words are enumerated by
-/// [`list_reference_offsets`], [`dict_reference_offsets`] and
-/// [`environment_reference_offsets`].
+/// an object. The storage objects, the environment of a closure and an
+/// instance have a layout that follows their count; their reference words are
+/// enumerated by [`list_reference_offsets`], [`dict_reference_offsets`],
+/// [`environment_reference_offsets`] and [`instance_reference_offsets`].
 #[must_use]
 pub const fn reference_slot_offsets(kind: u8) -> &'static [usize] {
     match kind {
         kind::LIST => &[LIST_SLOT_OFFSET],
         kind::DICT => &[DICT_SLOT_OFFSET],
+        // The word of a class object that names the base class alone: the
+        // one that names the static descriptor is an immediate.
+        kind::CLASS => &[CLASS_BASE_OFFSET],
         _ => &[],
     }
 }
@@ -312,6 +358,55 @@ mod tests {
         assert_eq!(object_bytes(header_word(26, 0)), Some(environment_bytes(0)));
         assert_eq!(object_bytes(header_word(27, 0)), None);
         assert_eq!(round_up_to_word(usize::MAX - 8), usize::MAX - 7);
+    }
+
+    /// The layout of a class object (AZ-0158, the decision (448)): the header
+    /// word, the word naming the static descriptor and the base slot, 24
+    /// bytes; the base slot alone is scanned, the descriptor word is an
+    /// immediate.
+    #[test]
+    fn a_class_object_is_a_header_word_a_descriptor_word_and_one_reference_slot() {
+        assert_eq!(CLASS_BYTES, 24);
+        assert_eq!(CLASS_DESCRIPTOR_OFFSET, 8);
+        assert_eq!(CLASS_BASE_OFFSET, 16);
+        assert_eq!(object_bytes(header_word(kind::CLASS, 0)), Some(CLASS_BYTES));
+        assert_eq!(reference_slot_offsets(kind::CLASS), &[CLASS_BASE_OFFSET]);
+        assert_eq!(kind::CLASS, 11);
+    }
+
+    /// The layout of an instance: that of the environment, whose second word
+    /// is the class reference (a slot) instead of a descriptor; one element
+    /// slot per field. The scan visits the class word and the `ref` words of
+    /// the fields alone, and the size is the size of an environment of as
+    /// many values, a whole number of words for every count.
+    #[test]
+    fn an_instance_is_laid_out_as_the_environment_over_its_class_reference() {
+        assert_eq!(kind::INSTANCE, 12);
+        for count in [0usize, 1, 2, 7] {
+            let size = 16 + 24 * count;
+            assert_eq!(instance_bytes(count), size, "count {count}");
+            assert_eq!(instance_bytes(count), environment_bytes(count));
+            assert_eq!(size % OBJECT_ALIGN, 0);
+            assert_eq!(
+                object_bytes(header_word(kind::INSTANCE, count as u64)),
+                Some(size)
+            );
+            let [class, fields] = instance_reference_offsets(count);
+            assert_eq!(class, (INSTANCE_CLASS_OFFSET, INSTANCE_CLASS_OFFSET + 8));
+            assert_eq!(fields, environment_reference_offsets(count));
+            // The class word precedes the fields, and the `ref` array ends at
+            // the size of the object.
+            assert!(class.1 <= fields.0);
+            assert_eq!(fields.1, size);
+            assert_eq!(reference_slot_offsets(kind::INSTANCE), &[] as &[usize]);
+            if count > 0 {
+                assert_eq!(
+                    instance_field_offsets(count, count - 1),
+                    environment_offsets(count, count - 1)
+                );
+                assert_eq!(instance_field_offsets(count, count - 1)[2], size - 8);
+            }
+        }
     }
 
     /// The layout of a list storage: the header word carries the capacity,

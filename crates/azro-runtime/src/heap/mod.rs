@@ -81,12 +81,14 @@ mod state;
 pub use error::HeapError;
 #[cfg(not(all(unix, feature = "managed-heap")))]
 pub use fallback::{
-    bind, box_of_element, collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle,
-    dict_reference, dict_set, element_of_box, environment_descriptor, environment_descriptor_of,
-    environment_get, environment_of_handle, global_live_slots, global_load, global_register,
-    global_release, global_store, hash_of_key, initialize, is_live, key_text, list_append,
-    list_get, list_has, list_len, list_map, list_of_handle, list_reference, list_set, load_slot,
-    new_dict, new_environment, new_list, new_string, release, same_object, shutdown, unbind,
+    bind, box_of_element, class_base, class_descriptor, class_descriptor_of, class_of_handle,
+    collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle, dict_reference,
+    dict_set, element_of_box, environment_descriptor, environment_descriptor_of, environment_get,
+    environment_of_handle, global_live_slots, global_load, global_register, global_release,
+    global_store, hash_of_key, initialize, instance_class, instance_field_count, instance_get,
+    instance_of_handle, instance_set, is_live, key_text, list_append, list_get, list_has, list_len,
+    list_map, list_of_handle, list_reference, list_set, load_slot, new_class, new_dict,
+    new_environment, new_instance, new_list, new_string, release, same_object, shutdown, unbind,
     values_equal, with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
     with_string_reference, with_two_string_handles,
 };
@@ -94,12 +96,14 @@ pub use fallback::{
 pub use globals::GlobalHandle;
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use imp::{
-    bind, box_of_element, collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle,
-    dict_reference, dict_set, element_of_box, environment_descriptor, environment_descriptor_of,
-    environment_get, environment_of_handle, global_live_slots, global_load, global_register,
-    global_release, global_store, hash_of_key, initialize, is_live, key_text, list_append,
-    list_get, list_has, list_len, list_map, list_of_handle, list_reference, list_set, load_slot,
-    new_dict, new_environment, new_list, new_string, release, same_object, shutdown, unbind,
+    bind, box_of_element, class_base, class_descriptor, class_descriptor_of, class_of_handle,
+    collect, concat, dict_at, dict_get, dict_has, dict_len, dict_of_handle, dict_reference,
+    dict_set, element_of_box, environment_descriptor, environment_descriptor_of, environment_get,
+    environment_of_handle, global_live_slots, global_load, global_register, global_release,
+    global_store, hash_of_key, initialize, instance_class, instance_field_count, instance_get,
+    instance_of_handle, instance_set, is_live, key_text, list_append, list_get, list_has, list_len,
+    list_map, list_of_handle, list_reference, list_set, load_slot, new_class, new_dict,
+    new_environment, new_instance, new_list, new_string, release, same_object, shutdown, unbind,
     values_equal, with_dict_reference, with_list_reference, with_string_bytes, with_string_handle,
     with_string_reference, with_two_string_handles,
 };
@@ -212,10 +216,10 @@ pub const NO_HANDLE: u64 = 0;
 /// A box of a kind that carries no handle (`int`, `float`, `bool`, `none`,
 /// `str` static, `function`, native function) is stored as its two words,
 /// with `reference` zero. A box of a kind that carries a handle (`str`,
-/// `list`, `dict`, later the tuple, the class and the instance) is stored as
-/// its kind alone in `meta`, `payload` zero, and the **reference** of its
-/// object in `reference`, never its handle: the collector rewrites the
-/// reference word when the object moves, which it could not do for a handle.
+/// `list`, `dict`, `class`, `instance`, a closure) is stored as its kind
+/// alone in `meta`, `payload` zero, and the **reference** of its object in
+/// `reference`, never its handle: the collector rewrites the reference word
+/// when the object moves, which it could not do for a handle.
 ///
 /// The entries trust the caller for the consistency of the three words, as
 /// they trust a [`ManagedRef`]: the services of the ABI build an element from
@@ -295,6 +299,19 @@ pub struct ManagedDict;
 /// value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedEnvironment;
+
+/// The type a handle to a class object names ([`crate::kind::CLASS`], 11):
+/// the class of AZ-0158, a managed object over a static class descriptor. A
+/// `Rooted<ManagedClass>` carries the handle; the type itself has no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedClass;
+
+/// The type a handle to an instance names ([`crate::kind::INSTANCE`], 12): an
+/// object of AZ-0158 laid out as the environment, over the reference of its
+/// class object and one element slot per field. A `Rooted<ManagedInstance>`
+/// carries the handle; the type itself has no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedInstance;
 
 /// The reference of a managed object as the collector sees it: the address of
 /// its header word, or zero for no object. It rides in the slot of a handle.
