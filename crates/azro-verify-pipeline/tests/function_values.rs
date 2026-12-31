@@ -254,19 +254,49 @@ fn the_closure_case_translates() {
     assert_eq!(text.matches(" = dyn.call ").count(), 2, "{text}");
 }
 
-/// A lambda at the top level captures a module-level binding: refused by
-/// name, since the module-level bindings wait for a later slice.
+/// F81-4 (C4 of the review VERIFY-77): a lambda of the module body that
+/// reads a module-level binding is refused by name with its whole text —
+/// the binding it captures named, the rule (a parameter or a local of the
+/// enclosing function alone) and the reason (the module-level bindings wait
+/// for a later slice) — in the module body, at the arrow of the lambda. The
+/// module body holds a binding of a scalar and a binding of a list; the
+/// lambda reads either.
 #[test]
 fn a_lambda_that_captures_a_module_level_binding_is_refused_by_name() {
-    let diagnostic = refused("n = 3\nlet f = x => x + n\n");
-    assert!(
-        diagnostic.message.contains(
-            "a lambda that captures `n`, a module-level binding: a lambda may capture a parameter or a \
-             local of its enclosing function alone"
+    for (source, name, line, column) in [
+        ("n = 3\nlet f = x => x + n\n", "n", 2, 9),
+        ("xs = [1, 2]\nlet g = () => xs\n", "xs", 2, 9),
+        (
+            "n = 3\nfn h()\n    return 1\nlet f = y => h() + n\n",
+            "n",
+            4,
+            9,
         ),
-        "{diagnostic:?}"
-    );
-    assert_eq!((diagnostic.line, diagnostic.column), (2, 9));
+    ] {
+        let diagnostics = translate_module(
+            &azro_parser::parse(source).expect("the source parses"),
+            "program",
+            source,
+        )
+        .expect_err("the program is refused");
+        assert_eq!(diagnostics.len(), 1, "{source:?}: {diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.function, "module", "{source:?}: {diagnostic:?}");
+        assert_eq!(
+            diagnostic.message,
+            format!(
+                "a lambda that captures `{name}`, a module-level binding: a lambda may capture a \
+                 parameter or a local of its enclosing function alone (the module-level bindings \
+                 wait for a later slice)"
+            ),
+            "{source:?}"
+        );
+        assert_eq!(
+            (diagnostic.line, diagnostic.column),
+            (line, column),
+            "{source:?}: {diagnostic:?}"
+        );
+    }
 }
 
 #[test]

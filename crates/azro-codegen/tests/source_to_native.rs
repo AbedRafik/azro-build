@@ -1445,11 +1445,11 @@ fn a_closure_held_by_a_module_level_binding_keeps_its_environment_under_the_hook
 /// that handle (R13 and R40); the print of the closure inside a function
 /// reads the descriptor of its environment through it. The binding is
 /// assigned a second closure: the top level and the function both answer the
-/// second one. Which of the two environments a pause reclaims is not
-/// observable here: the second store registers the second environment in a
-/// slot of its own, and the slot of the first stays to the end of the
-/// process, as the slot of a list the binding is assigned again does. Under
-/// the hook a pause precedes every allocation of the run.
+/// second one; since AZ-0160 the second store takes the slot the first
+/// registered, and the environment of the first closure is reclaimed by the
+/// next pause (the heap scenario of `azro-runtime` binds the slot; which
+/// environment a pause reclaims is not observable here). Under the hook a
+/// pause precedes every allocation of the run.
 #[test]
 fn a_closure_held_by_a_module_level_binding_is_registered_and_called_through_its_global_handle() {
     for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
@@ -1483,6 +1483,153 @@ fn a_closure_held_by_a_module_level_binding_is_registered_and_called_through_its
                     );
                 }
             }
+            assert_eq!(stderr_of(&output), "", "{tag}");
+            assert_eq!(output.status.code(), Some(0), "{tag}");
+        }
+    }
+}
+
+/// AZ-0160 (C1 of the review VERIFY-77): the shapes through which the module
+/// body stores a closure into a binding a function reads, each called from a
+/// function under the hook and without it. A `let` of the result of a call, a
+/// binding of each arm of an `if`, a destructuring (a closure per name), a
+/// binding of a file that imports a module, and a store inside a function,
+/// which binds a local of the function and leaves the binding to the module
+/// body (`h` reads the binding, `f` its own local). A loop that assigns a
+/// binding holding a closure is refused by the translation, and is bound by
+/// the translation test; the loop of a built string is the native case of a
+/// store in a loop.
+#[test]
+fn a_closure_stored_into_a_binding_by_each_shape_is_called_from_a_function_under_the_hook() {
+    let make = "fn make(n)\n    return x => x + n\n";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let hook = if env.is_empty() { "" } else { "_hook" };
+        for (name, source, expected) in [
+            (
+                "let_call",
+                format!("{make}let g = make(2)\nfn f()\n    return g(1)\n? f()\n"),
+                "3\n",
+            ),
+            (
+                "conditional",
+                format!(
+                    "{make}if true\n    g = make(2)\nelse\n    g = make(3)\nfn f()\n    return g(1)\n? f()\n"
+                ),
+                "3\n",
+            ),
+            (
+                "destructuring",
+                format!(
+                    "{make}let [g, h] = [make(2), make(3)]\nfn f()\n    return g(1) + h(1)\n? f()\n"
+                ),
+                "7\n",
+            ),
+            (
+                "import",
+                format!(
+                    "import math\n{make}g = make(2)\nfn f()\n    return g(1)\n? math.sqrt(16)\n? f()\n"
+                ),
+                "4.0\n3\n",
+            ),
+            (
+                "store_in_a_function",
+                format!(
+                    "{make}g = make(2)\nfn f()\n    g = make(3)\n    return g(1)\nfn h()\n    \
+                     return g(1)\n? f()\n? h()\n"
+                ),
+                "4\n3\n",
+            ),
+        ] {
+            let tag = format!("binding_shape_{name}{hook}");
+            let output = native_source_with_env(&source, &tag, &env);
+            assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+            assert_eq!(stderr_of(&output), "", "{tag}");
+            assert_eq!(output.status.code(), Some(0), "{tag}");
+        }
+    }
+}
+
+/// AZ-0160: the value a binding is assigned takes the slot of the binding,
+/// and the value it held is rooted by that slot no longer. A binding that
+/// takes a value without a handle after a list (the slot is emptied and stays
+/// the binding's) and a list again (it takes the slot); a second binding that
+/// received the first closure keeps it when the first binding is assigned
+/// another one: its own slot roots that environment, and a function reads
+/// the two closures through their bindings. Under the hook and without it.
+#[test]
+fn a_binding_that_changes_kind_keeps_its_slot_and_another_binding_keeps_the_old_closure() {
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let hook = if env.is_empty() { "" } else { "_hook" };
+        for (name, source, expected) in [
+            (
+                "kinds",
+                "xs = [1, 2]\nfn f()\n    ? xs\nf()\nxs = 5\nf()\nxs = [3]\nf()\n",
+                "[1, 2]\n5\n[3]\n",
+            ),
+            (
+                "kept",
+                "fn make(n)\n    return x => x + n\ng = make(2)\nh = g\ng = make(3)\nfn f()\n    \
+                 return g(1) + h(1)\n? f()\n",
+                "7\n",
+            ),
+        ] {
+            let tag = format!("binding_slot_{name}{hook}");
+            let output = native_source_with_env(source, &tag, &env);
+            assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+            assert_eq!(stderr_of(&output), "", "{tag}");
+            assert_eq!(output.status.code(), Some(0), "{tag}");
+        }
+    }
+}
+
+/// AZ-0160 (C2 of the review VERIFY-77, F81-3 from a loop): a loop of the
+/// module body assigns a built string again to a binding a function reads, on
+/// the smallest heap the collector serves (`AZRO_HEAP_BYTES=312k`) and under
+/// the hook. Every store takes the slot the first store registered, and the
+/// slot roots the string of the iteration before no longer: the pause before
+/// the next allocation reclaims it, and the loop of 64 strings of 8 KiB ends
+/// on a heap that holds one. Before, every store registered a slot of its
+/// own and nothing released the first: the strings stayed rooted to the end
+/// of the process, and the loop ended with the error 15 once they filled the
+/// heap (a loop of a closure or of a list is refused by the translation; the
+/// store of a built string is the shape through which the loop is reachable).
+/// The same loop assigning a local that no function reads runs the same way:
+/// the handle of a local is released before each store (AZ-0154); it prints
+/// its string, `len` at the top level being outside the native entry.
+#[test]
+fn a_loop_that_assigns_a_module_level_binding_again_keeps_its_slot_on_the_smallest_heap() {
+    let word = "azro".repeat(1024);
+    let text = format!("\"{word}\" + \"{word}\"");
+    let looped = format!("let i = 0\nwhile i < 64\n    s = {text}\n    i = i + 1\n");
+    for (name, source, expected) in [
+        (
+            "binding",
+            format!("s = {text}\n{looped}fn f()\n    return len(s)\n? f()\n"),
+            format!(
+                "{word}{word}
+"
+            ),
+        ),
+        (
+            "local",
+            format!("let s = {text}\n{looped}? s\n"),
+            format!(
+                "{word}{word}
+"
+            ),
+        ),
+    ] {
+        for env in [
+            vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")],
+            vec![
+                ("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1"),
+                ("AZRO_HEAP_BYTES", "312k"),
+            ],
+        ] {
+            let smallest = if env.len() == 2 { "_smallest" } else { "" };
+            let tag = format!("binding_loop_{name}{smallest}");
+            let output = native_source_with_env(&source, &tag, &env);
+            assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
             assert_eq!(stderr_of(&output), "", "{tag}");
             assert_eq!(output.status.code(), Some(0), "{tag}");
         }

@@ -1450,6 +1450,40 @@ pub unsafe extern "C" fn azro_rt_global_register(
     })
 }
 
+/// Stores the value the handle `source` names into the global slot the global
+/// handle `handle` names (AZ-0160): the assignment of a new value to a
+/// module-level binding that owns a slot already, where `azro_rt_global_register`
+/// gave a binding its first slot. `source` names a live slot of the root
+/// structure of the calling thread or of the global table, and its object must
+/// be of a kind that carries a handle; the source zero (`NO_HANDLE`) empties
+/// the slot, the way a binding takes a value of a kind that carries no handle.
+/// The value the slot held is rooted by it no longer, so a later pause reclaims
+/// it unless another slot names it; the slot stays the binding's and the table
+/// counts it still. The value is rooted in the slot of its thread before the
+/// call and in the global slot after it, and nothing between can pause: the
+/// service allocates nothing on the managed heap and never collects. A handle
+/// that is not a global handle or names no live slot, a source of a kind that
+/// carries no handle or that names no live slot, and a thread state that is
+/// not bound raise the error 7 and change nothing.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime, bound as a mutator.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_rt_global_store(
+    ctx: *mut AzroThread,
+    handle: u64,
+    source: u64,
+) -> i32 {
+    guarded(ctx, "azro_rt_global_store", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        match heap::global_store(unsafe { &mut *ctx }, handle, source) {
+            Ok(()) => err::OK,
+            Err(error) => error.code(),
+        }
+    })
+}
+
 /// The name of a kind of box in the texts of the runtime: the type of the
 /// value in lower case, as the annotation check of the ABI writes it. A kind
 /// the runtime lays out under another number is named by that number.

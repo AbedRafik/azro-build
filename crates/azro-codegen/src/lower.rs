@@ -271,6 +271,10 @@ const MODULE_BODY: &str = "module";
 /// The registration of a value in the global root table (AZ-0149):
 /// `azro_status_t azro_rt_global_register(azro_thread_t* ctx, uint64_t handle, uint64_t* out)`.
 const GLOBAL_REGISTER: &str = "azro_rt_global_register";
+/// The store of a value into the slot of the global root table a binding owns
+/// already (AZ-0160): `azro_status_t azro_rt_global_store(azro_thread_t* ctx,
+/// uint64_t handle, uint64_t source)`; a source of zero empties the slot.
+const GLOBAL_STORE: &str = "azro_rt_global_store";
 /// R41: `azro_status_t azro_err_undefined_name(azro_thread_t* ctx, const uint8_t* name, uint64_t name_len)`.
 const UNDEFINED_NAME: &str = "azro_err_undefined_name";
 /// The prefix of the private constant of the name of a module-level binding,
@@ -421,6 +425,9 @@ struct Abi<'ctx> {
     /// uint64_t handle, uint64_t* out)`, declared for a module that has a
     /// module-level slot alone.
     global_register: Option<FunctionValue<'ctx>>,
+    /// AZ-0160: `azro_status_t azro_rt_global_store(azro_thread_t* ctx,
+    /// uint64_t handle, uint64_t source)`, declared beside the registration.
+    global_store: Option<FunctionValue<'ctx>>,
     /// R41: `azro_status_t azro_err_undefined_name(azro_thread_t* ctx, const
     /// uint8_t* name, uint64_t name_len)`, declared for a module that has a
     /// module-level slot alone: the read of a binding the module body has
@@ -878,6 +885,7 @@ impl<'ctx> Abi<'ctx> {
             fn_desc,
             not_indexable,
             global_register: None,
+            global_store: None,
             undefined_name: None,
             list_has,
             is_same,
@@ -1141,17 +1149,33 @@ pub fn lower_module_with_releases<'ctx>(
     // private global of the box type, initialised with the all-zero box
     // `AZVK_INVALID`, which the module body fills before its first call.
     let mut globals: HashMap<&str, PointerValue<'ctx>> = HashMap::new();
+    // The global handle of every module-level binding (AZ-0160): a private
+    // word, zero until the first registration of the binding and the handle of
+    // its slot of the global root table from then on, so a later store finds
+    // the slot instead of registering a second one.
+    let mut global_handles: HashMap<&str, PointerValue<'ctx>> = HashMap::new();
     for slot in &ir.slots {
         let name = format!("azro.global.{}", abi::escape_name(slot.name.as_str()));
         let global = module.add_global(abi.value, None, &name);
         global.set_initializer(&abi.value.const_zero());
         global.set_linkage(Linkage::Private);
         globals.insert(slot.name.as_str(), global.as_pointer_value());
+        let handle = module.add_global(
+            abi.i64,
+            None,
+            &format!(
+                "azro.global.handle.{}",
+                abi::escape_name(slot.name.as_str())
+            ),
+        );
+        handle.set_initializer(&abi.i64.const_zero());
+        handle.set_linkage(Linkage::Private);
+        global_handles.insert(slot.name.as_str(), handle.as_pointer_value());
     }
-    // The registration in the global root table, and the service that names
-    // a binding read before its store, are declared for a module with
-    // module-level slots alone: the LLVM module of a program without them is
-    // unchanged.
+    // The registration in the global root table, the store into the slot of a
+    // binding, and the service that names a binding read before its store,
+    // are declared for a module with module-level slots alone: the LLVM
+    // module of a program without them is unchanged.
     if !ir.slots.is_empty() {
         let ptr = BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default()));
         abi.global_register = Some(module.add_function(
@@ -1159,6 +1183,19 @@ pub fn lower_module_with_releases<'ctx>(
             Abi::fn_type(
                 &abi.void,
                 &[ptr, BasicTypeEnum::IntType(abi.i64), ptr],
+                Some(BasicTypeEnum::IntType(abi.i32)),
+            ),
+            None,
+        ));
+        abi.global_store = Some(module.add_function(
+            GLOBAL_STORE,
+            Abi::fn_type(
+                &abi.void,
+                &[
+                    ptr,
+                    BasicTypeEnum::IntType(abi.i64),
+                    BasicTypeEnum::IntType(abi.i64),
+                ],
                 Some(BasicTypeEnum::IntType(abi.i32)),
             ),
             None,
@@ -1428,6 +1465,7 @@ pub fn lower_module_with_releases<'ctx>(
             functions: &functions,
             strings: &strings,
             globals: &globals,
+            global_handles: &global_handles,
             module: ir,
             ir: function,
             value: functions[function.name.as_str()],
@@ -1496,6 +1534,7 @@ pub fn lower_module_with_releases<'ctx>(
             shape: Shape::Dynamic,
             descriptors: &descriptors,
             globals: &globals,
+            global_handles: &global_handles,
         }
         .lower()
         .map_err(|error| match error {
@@ -1633,6 +1672,9 @@ struct FunctionLowerer<'f, 'ctx> {
     /// The LLVM global of every module-level slot of the module, by slot
     /// (AZ-0149).
     globals: &'f HashMap<&'f str, PointerValue<'ctx>>,
+    /// The word of the global handle of every module-level binding, by slot
+    /// (AZ-0160): zero until the first registration of the binding.
+    global_handles: &'f HashMap<&'f str, PointerValue<'ctx>>,
     /// The module lowered, for the signatures of the callees.
     module: &'f IrModule,
     ir: &'f Function,
@@ -4152,29 +4194,125 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(())
     }
 
-    /// A module-level binding written by the module body (AZ-0149): the box
-    /// of the value goes to the LLVM global of its slot. A value whose box
-    /// carries a handle of the thread (a list, a dict, a built string or a
-    /// function box flagged as a closure, whose handle names its environment)
-    /// is registered in the global root table first, through
-    /// `azro_rt_global_register`: the value is rooted in the slot of the
-    /// frame before the call and in the global slot after it, and the box
-    /// stored carries the global handle. The frame releases its own handle at
-    /// its exit, as it releases every handle it registered; the binding keeps
-    /// the value alive, so a function calls the closure through the binding
-    /// once that frame is gone. The kind of the box decides at run time; a box
-    /// without a handle (a scalar, a static string, a function value that is
-    /// no closure) takes the store without a registration. A function value
-    /// `fn.ref` builds carries no handle by construction (a lambda that
-    /// captures nothing, a function of the file), so its store names no
-    /// registration at all.
+    /// Whether the box whose `meta` word is `meta` carries a handle of the
+    /// heap in its payload (AZ-0149): a list, a dict or a built string by its
+    /// kind, or a function box flagged as a closure, whose handle names its
+    /// environment (AZ-0066, slice 2). The kind decides, never the payload:
+    /// the payload of a scalar box is its value, that of a static string an
+    /// address and that of a lambda that captures nothing a static descriptor,
+    /// which name no slot.
+    fn box_carries_handle(
+        &self,
+        meta: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<IntValue<'ctx>, LoweringError> {
+        let zero = self.abi.i64.const_zero();
+        let kind = self
+            .builder
+            .build_and(meta, self.abi.i64.const_int(0xff, false), "")
+            .map_err(|error| self.llvm(position, error))?;
+        let is = |of_kind: Kind| {
+            self.builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    kind,
+                    self.abi.i64.const_int(abi::kind_code(of_kind), false),
+                    "",
+                )
+                .map_err(|error| self.llvm(position, error))
+        };
+        let mut carries = is(Kind::List)?;
+        for of_kind in [Kind::Dict, Kind::Str] {
+            carries = self
+                .builder
+                .build_or(carries, is(of_kind)?, "")
+                .map_err(|error| self.llvm(position, error))?;
+        }
+        let function = is(Kind::Function)?;
+        let flagged = self
+            .builder
+            .build_and(
+                meta,
+                self.abi.i64.const_int(FUNCTION_CLOSURE_FLAG, false),
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let flagged = self
+            .builder
+            .build_int_compare(IntPredicate::NE, flagged, zero, "")
+            .map_err(|error| self.llvm(position, error))?;
+        let closure = self
+            .builder
+            .build_and(function, flagged, "")
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder
+            .build_or(carries, closure, "")
+            .map_err(|error| self.llvm(position, error))
+    }
+
+    /// The store of a value of a kind that carries no handle into a binding
+    /// that owns a slot of the global root table (AZ-0160): the slot is
+    /// emptied through `azro_rt_global_store` with the source `NO_HANDLE`, so
+    /// the value it held is rooted by it no longer; the slot stays the
+    /// binding's. `owned` is the global handle of the binding, which is not
+    /// zero on every path here.
+    fn empty_module_slot(
+        &mut self,
+        owned: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let service = self.abi.global_store.ok_or_else(|| {
+            self.internal(
+                position,
+                "a module-level slot without the store service of the global root table",
+            )
+        })?;
+        let no_handle = self.abi.i64.const_int(abi::NO_HANDLE, false);
+        let call = self
+            .builder
+            .build_call(
+                service,
+                &[self.ctx().into(), owned.into(), no_handle.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)
+    }
+
+    /// A module-level binding written by the module body (AZ-0149, AZ-0160):
+    /// the box of the value goes to the LLVM global of its slot. A value
+    /// whose box carries a handle of the thread (a list, a dict, a built
+    /// string or a function box flagged as a closure, whose handle names its
+    /// environment) is rooted in the global root table first: the value is
+    /// rooted in the slot of the frame before the call and in the global slot
+    /// after it, and the box stored carries the global handle. The frame
+    /// releases its own handle at its exit, as it releases every handle it
+    /// registered; the binding keeps the value alive, so a function calls the
+    /// closure through the binding once that frame is gone. The binding owns
+    /// at most one slot of the table, whatever the number of its assignments
+    /// (AZ-0160): the word of its global handle is zero until its first store
+    /// of a value that carries a handle, which registers a slot as before and
+    /// keeps the handle; a later store writes into that slot through
+    /// `azro_rt_global_store`, so the slot roots the value it held no longer
+    /// and a pause reclaims it, where a registration per store kept one slot
+    /// per assignment to the end of the process (F81-3, unbounded from a loop
+    /// of the module body). A store of a value that carries no handle (a
+    /// scalar, a static string, a function value built by `fn.ref`, which
+    /// carries none by construction) into a binding that owns a slot empties
+    /// the slot the same way; the slot stays the binding's and the next value
+    /// that carries a handle takes it. The kind of every other box decides at
+    /// run time.
     fn store_module_binding(
         &mut self,
         slot: &str,
         operand: &ValueId,
         position: &str,
     ) -> Result<(), LoweringError> {
-        let Some(global) = self.globals.get(slot).copied() else {
+        let (Some(global), Some(owned_slot)) = (
+            self.globals.get(slot).copied(),
+            self.global_handles.get(slot).copied(),
+        ) else {
             return Err(unsupported(
                 position,
                 format!("store.box ${slot}"),
@@ -4189,148 +4327,125 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             ));
         }
         let boxed = self.boxed_operand(operand, position)?;
-        if self
+        let plain_value = self
             .definition(operand.as_str())
-            .is_some_and(|instruction| matches!(instruction.op, Op::FnRef { .. }))
-        {
-            return self
-                .builder
-                .build_store(global, boxed)
-                .map(|_| ())
-                .map_err(|error| self.llvm(position, error));
-        }
+            .is_some_and(|instruction| matches!(instruction.op, Op::FnRef { .. }));
         let out = self.entry_alloca(self.abi.value, "global.out.")?;
-        let out_handle = self.entry_alloca(self.abi.i64, "global.handle.")?;
-        let register = self
-            .context
-            .append_basic_block(self.value, "global.register");
-        let plain = self.context.append_basic_block(self.value, "global.plain");
-        let done = self.context.append_basic_block(self.value, "global.done");
+        // The global handle of the binding: zero while it owns no slot.
+        let owned = self
+            .builder
+            .build_load(self.abi.i64, owned_slot, "global.owned")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let owns = self
+            .builder
+            .build_int_compare(IntPredicate::NE, owned, self.abi.i64.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
         let meta = self
             .builder
             .build_extract_value(boxed, 0, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        let kind = self
-            .builder
-            .build_and(meta, self.abi.i64.const_int(0xff, false), "")
-            .map_err(|error| self.llvm(position, error))?;
-        // A box of a kind that carries a handle is registered: a list, a dict
-        // or a built string. The kind decides, never the payload: the payload
-        // of a scalar box is its value and that of a static string an
-        // address, which name no slot.
-        let mut carries = self
-            .builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                kind,
-                self.abi.i64.const_int(abi::kind_code(Kind::List), false),
-                "",
-            )
-            .map_err(|error| self.llvm(position, error))?;
-        for of_kind in [Kind::Dict, Kind::Str] {
-            let is = self
-                .builder
-                .build_int_compare(
-                    IntPredicate::EQ,
-                    kind,
-                    self.abi.i64.const_int(abi::kind_code(of_kind), false),
-                    "",
-                )
-                .map_err(|error| self.llvm(position, error))?;
-            carries = self
-                .builder
-                .build_or(carries, is, "")
-                .map_err(|error| self.llvm(position, error))?;
-        }
-        // A function box flagged as a closure carries the handle of its
-        // environment (AZ-0066, slice 2): the environment is registered as
-        // the other kinds are. The flag decides with the kind: the payload of
-        // a lambda that captures nothing is the address of a static
-        // descriptor, which names no slot.
-        let function = self
-            .builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                kind,
-                self.abi
-                    .i64
-                    .const_int(abi::kind_code(Kind::Function), false),
-                "",
-            )
-            .map_err(|error| self.llvm(position, error))?;
-        let flagged = self
-            .builder
-            .build_and(
-                meta,
-                self.abi.i64.const_int(FUNCTION_CLOSURE_FLAG, false),
-                "",
-            )
-            .map_err(|error| self.llvm(position, error))?;
-        let flagged = self
-            .builder
-            .build_int_compare(IntPredicate::NE, flagged, self.abi.i64.const_zero(), "")
-            .map_err(|error| self.llvm(position, error))?;
-        let closure = self
-            .builder
-            .build_and(function, flagged, "")
-            .map_err(|error| self.llvm(position, error))?;
-        let carries = self
-            .builder
-            .build_or(carries, closure, "")
-            .map_err(|error| self.llvm(position, error))?;
         let payload = self
             .builder
             .build_extract_value(boxed, 1, "")
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        self.builder
-            .build_conditional_branch(carries, register, plain)
-            .map_err(|error| self.llvm(position, error))?;
+        let plain = self.context.append_basic_block(self.value, "global.plain");
+        let done = self.context.append_basic_block(self.value, "global.done");
+        if plain_value {
+            // A function value built by `fn.ref` carries no handle by
+            // construction: nothing is registered and the kind test is left
+            // out; a slot the binding owns is emptied below, as for every
+            // box that carries no handle.
+            self.builder
+                .build_unconditional_branch(plain)
+                .map_err(|error| self.llvm(position, error))?;
+        } else {
+            let carry = self.context.append_basic_block(self.value, "global.carry");
+            self.builder
+                .build_conditional_branch(self.box_carries_handle(meta, position)?, carry, plain)
+                .map_err(|error| self.llvm(position, error))?;
+            // The binding owns a slot: the value takes it. It owns none: the
+            // first value that carries a handle registers one.
+            self.builder.position_at_end(carry);
+            let store = self.context.append_basic_block(self.value, "global.store");
+            let register = self
+                .context
+                .append_basic_block(self.value, "global.register");
+            self.builder
+                .build_conditional_branch(owns, store, register)
+                .map_err(|error| self.llvm(position, error))?;
+            self.builder.position_at_end(store);
+            let service = self.abi.global_store.ok_or_else(|| {
+                self.internal(
+                    position,
+                    "a module-level slot without the store service of the global root table",
+                )
+            })?;
+            let call = self
+                .builder
+                .build_call(
+                    service,
+                    &[self.ctx().into(), owned.into(), payload.into()],
+                    "",
+                )
+                .map_err(|error| self.llvm(position, error))?;
+            let status = self.status(call, position)?;
+            self.branch_on_error(status, position)?;
+            self.build_boxed_handle(out, meta, owned, position)?;
+            self.builder
+                .build_unconditional_branch(done)
+                .map_err(|error| self.llvm(position, error))?;
+            self.builder.position_at_end(register);
+            let out_handle = self.entry_alloca(self.abi.i64, "global.handle.")?;
+            let service = self.abi.global_register.ok_or_else(|| {
+                self.internal(
+                    position,
+                    "a module-level slot without the registration service",
+                )
+            })?;
+            let call = self
+                .builder
+                .build_call(
+                    service,
+                    &[self.ctx().into(), payload.into(), out_handle.into()],
+                    "",
+                )
+                .map_err(|error| self.llvm(position, error))?;
+            let status = self.status(call, position)?;
+            self.branch_on_error(status, position)?;
+            let handle = self
+                .builder
+                .build_load(self.abi.i64, out_handle, "")
+                .map_err(|error| self.llvm(position, error))?
+                .into_int_value();
+            // The binding owns the slot from now on: a later store finds it.
+            self.builder
+                .build_store(owned_slot, handle)
+                .map_err(|error| self.llvm(position, error))?;
+            self.build_boxed_handle(out, meta, handle, position)?;
+            self.builder
+                .build_unconditional_branch(done)
+                .map_err(|error| self.llvm(position, error))?;
+        }
+        // A box that carries no handle is stored as it is; a slot the binding
+        // owns is emptied, since the binding takes a value of a kind that
+        // carries none.
         self.builder.position_at_end(plain);
+        let empty = self.context.append_basic_block(self.value, "global.empty");
+        let store_plain = self.context.append_basic_block(self.value, "global.as.is");
+        self.builder
+            .build_conditional_branch(owns, empty, store_plain)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(empty);
+        self.empty_module_slot(owned, position)?;
+        self.builder
+            .build_unconditional_branch(store_plain)
+            .map_err(|error| self.llvm(position, error))?;
+        self.builder.position_at_end(store_plain);
         self.builder
             .build_store(out, boxed)
-            .map_err(|error| self.llvm(position, error))?;
-        self.builder
-            .build_unconditional_branch(done)
-            .map_err(|error| self.llvm(position, error))?;
-        self.builder.position_at_end(register);
-        let service = self.abi.global_register.ok_or_else(|| {
-            self.internal(
-                position,
-                "a module-level slot without the registration service",
-            )
-        })?;
-        let call = self
-            .builder
-            .build_call(
-                service,
-                &[self.ctx().into(), payload.into(), out_handle.into()],
-                "",
-            )
-            .map_err(|error| self.llvm(position, error))?;
-        let status = self.status(call, position)?;
-        self.branch_on_error(status, position)?;
-        let handle = self
-            .builder
-            .build_load(self.abi.i64, out_handle, "")
-            .map_err(|error| self.llvm(position, error))?
-            .into_int_value();
-        let zero = self.abi.value.const_zero();
-        // The box is built from two values of this block: a constant struct
-        // may not hold an instruction (the LLVM verifier refuses it).
-        let registered = self
-            .builder
-            .build_insert_value(zero, meta, 0, "")
-            .map_err(|error| self.llvm(position, error))?
-            .into_struct_value();
-        let registered = self
-            .builder
-            .build_insert_value(registered, handle, 1, "")
-            .map_err(|error| self.llvm(position, error))?
-            .into_struct_value();
-        self.builder
-            .build_store(out, registered)
             .map_err(|error| self.llvm(position, error))?;
         self.builder
             .build_unconditional_branch(done)
@@ -4343,6 +4458,34 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .into_struct_value();
         self.builder
             .build_store(global, stored)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(())
+    }
+
+    /// The box `out` receives: the two words `meta` and `handle`, a box of
+    /// the kind of the value whose payload is the global handle of its slot.
+    /// The box is built from two values of the current block: a constant
+    /// struct may not hold an instruction (the LLVM verifier refuses it).
+    fn build_boxed_handle(
+        &mut self,
+        out: PointerValue<'ctx>,
+        meta: IntValue<'ctx>,
+        handle: IntValue<'ctx>,
+        position: &str,
+    ) -> Result<(), LoweringError> {
+        let zero = self.abi.value.const_zero();
+        let registered = self
+            .builder
+            .build_insert_value(zero, meta, 0, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let registered = self
+            .builder
+            .build_insert_value(registered, handle, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        self.builder
+            .build_store(out, registered)
             .map_err(|error| self.llvm(position, error))?;
         Ok(())
     }
@@ -6794,6 +6937,7 @@ mod owner_parameter_tests {
             functions: &functions,
             strings: &strings,
             globals: &HashMap::new(),
+            global_handles: &HashMap::new(),
             module: &ir_module,
             ir: &ir,
             value,

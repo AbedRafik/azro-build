@@ -270,3 +270,113 @@ fn a_module_level_binding_returned_through_a_function_value_translates() {
         azro_ir::verify::verify_module(&module).expect("the module verifies");
     }
 }
+
+/// AZ-0160 (C1 of the review VERIFY-77): the shapes through which the module
+/// body stores a closure into a binding a function reads. Every assignment
+/// of the body is one `store.box` into the slot of the binding, whatever its
+/// shape: a `let` of the result of a call, a binding of one arm of an `if`
+/// (one store per arm), a destructuring (one store per name), a binding of a
+/// file that imports a module, a store in a loop (one site, executed once per
+/// iteration) and a rebinding. A store inside a function binds a local of the
+/// function: the function holds no `store.box`. The lowering gives the first
+/// value that carries a handle the slot of the binding in the global root
+/// table and stores each later one into it (`lowering_strings.rs` counts the
+/// services; `source_to_native.rs` runs the programs under the hook).
+#[test]
+fn every_shape_of_a_store_into_a_binding_is_one_store_box_per_site() {
+    for (shape, source, stores) in [
+        (
+            "a `let` of a call result a function reads",
+            "fn make(n)\n    return x => x + n\nlet g = make(2)\nfn f()\n    return g(1)\n? f()\n",
+            1,
+        ),
+        (
+            "a binding of each arm of an `if`",
+            "fn make(n)\n    return x => x + n\nif true\n    g = make(2)\nelse\n    g = make(3)\nfn f()\n    \
+             return g(1)\n? f()\n",
+            2,
+        ),
+        (
+            "a destructuring",
+            "fn make(n)\n    return x => x + n\nlet [g, h] = [make(2), make(3)]\nfn f()\n    \
+             return g(1) + h(1)\n? f()\n",
+            2,
+        ),
+        (
+            "a binding of a file that imports a module",
+            "import math\nfn make(n)\n    return x => x + n\ng = make(2)\nfn f()\n    return g(1)\n\
+             ? math.sqrt(16)\n? f()\n",
+            1,
+        ),
+        (
+            "a store in a loop (a built string; a closure or a list is refused: below)",
+            "s = \"a\" + \"b\"\nlet i = 0\nwhile i < 3\n    s = \"c\" + \"d\"\n    i = i + 1\nfn f()\n    \
+             return len(s)\n? f()\n",
+            2,
+        ),
+        (
+            "a rebinding",
+            "fn make(n)\n    return x => x + n\ng = make(2)\ng = make(3)\nfn f()\n    return g(1)\n? f()\n",
+            2,
+        ),
+        (
+            "the same loop assigning a local no function reads",
+            "let s = \"a\" + \"b\"\nlet i = 0\nwhile i < 3\n    s = \"c\" + \"d\"\n    i = i + 1\n? s\n",
+            0,
+        ),
+        (
+            "a store inside a function, which binds a local",
+            "fn make(n)\n    return x => x + n\ng = make(2)\nfn f()\n    g = make(3)\n    return g(1)\n\
+             fn h()\n    return g(1)\n? f()\n? h()\n",
+            1,
+        ),
+    ] {
+        let module = translated(source);
+        let body = lines(&module, MODULE_BODY);
+        let sites = body
+            .iter()
+            .filter(|line| line.contains("store.box $global."))
+            .count();
+        assert_eq!(sites, stores, "{shape}: {source}\n{body:?}");
+        for function in &module.functions {
+            if function.name.as_str() != MODULE_BODY {
+                assert!(
+                    !lines(&module, function.name.as_str())
+                        .iter()
+                        .any(|line| line.contains("store.box")),
+                    "{shape}: {} stores into a slot",
+                    function.name.as_str()
+                );
+            }
+        }
+        azro_ir::verify::verify_module(&module).expect("the module verifies");
+    }
+    // A loop that assigns a binding holding a closure or a list is refused by
+    // the translation, before any store: the loop carries the local as a
+    // parameter of its header, and a function or a boxed value crosses no
+    // edge. The loop of a built string above is the shape through which the
+    // growth of the global table from a loop is reachable (F81-3).
+    for (source, name, held) in [
+        (
+            "fn make(n)\n    return x => x + n\ng = make(0)\nlet i = 0\nwhile i < 3\n    g = make(i)\n    \
+             i = i + 1\nfn f()\n    return g(1)\n? f()\n",
+            "g",
+            "a function",
+        ),
+        (
+            "xs = [0]\nlet i = 0\nwhile i < 3\n    xs = [i]\n    i = i + 1\nfn f()\n    return xs\n? f()\n",
+            "xs",
+            "a boxed value",
+        ),
+    ] {
+        let parsed = azro_parser::parse(source).expect("the source parses");
+        let diagnostics = translate_module(&parsed, "m", source).expect_err("refused");
+        let refusal = format!("the local `{name}`, which the loop assigns and which holds {held}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message == refusal),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
