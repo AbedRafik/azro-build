@@ -4399,11 +4399,18 @@ mod scenarios {
         super::closures::equality_probe();
     }
 
+    /// AZ-0149: the environment of a closure held by a module-level binding
+    /// resolves through its global handle once the frame released its own.
+    fn closure_global_handle() {
+        super::closures::global_handle_scenario();
+    }
+
     without_the_hook! {
         closure_references => the_references_of_a_closure_survive_a_collection,
         closure_stale_probe => probe_the_environment_names_the_live_capture_without_the_hook,
         closure_read_probe => probe_a_captured_list_reads_right_after_r39_without_the_hook,
         closure_equality_probe => probe_two_closures_are_not_equal,
+        closure_global_handle => the_environment_of_a_registered_closure_resolves_through_its_global_handle,
     }
 
     under_the_hook! {
@@ -4426,6 +4433,7 @@ mod scenarios {
         the_list_services_build_read_and_release => the_list_services_build_read_and_release_under_the_hook,
         closure_environment => the_environment_of_a_closure_survives_the_hook,
         closure_references => the_references_of_a_closure_survive_the_hook,
+        closure_global_handle => the_environment_of_a_registered_closure_resolves_through_its_global_handle_under_the_hook,
         the_list_service_refuses_before_it_allocates => the_list_service_refuses_before_it_allocates_under_the_hook,
         the_list_service_reads_and_raises_the_error_17 => the_list_service_reads_and_raises_17_under_the_hook,
         the_list_service_writes_and_raises_its_errors => the_list_service_writes_and_raises_its_errors_under_the_hook,
@@ -5576,6 +5584,83 @@ mod closures {
                 assert_eq!(azro_rt_release_handle(&mut *ctx, handle), 0);
             }
         }
+    }
+
+    /// AZ-0149: a closure held by a module-level binding. Its environment is
+    /// registered in the global root table as a list is, the frame that built
+    /// it releases its own handle, a pause moves the environment, and the
+    /// resolution path of R13 and R40 reads it through the global handle: the
+    /// captured values come back, the call answers and the descriptor the
+    /// print of a closure reads is there. The handle the frame released
+    /// names no environment any more: the binding roots the closure alone.
+    /// Before, both services ended with the error 7, since the environment
+    /// of a closure was read through the root structure of the thread alone.
+    pub(super) fn global_handle_scenario() {
+        let mut ctx = thread();
+        let closure = closure(&mut ctx, &[int_box(7), int_box(5)]);
+        // The module body stores the closure into a binding: the environment
+        // is rooted by a slot of the global table, then the frame releases
+        // the handle R39 registered.
+        let handle = heap::global_register(&mut ctx, closure.payload).expect("the global slot");
+        assert!(heap::GlobalHandle::is_global(handle));
+        // SAFETY: `ctx` is live and owned by the test; the handle is the one
+        // R39 registered.
+        assert_eq!(
+            unsafe { azro_rt_release_handle(&mut *ctx, closure.payload) },
+            0
+        );
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "no frame holds the environment"
+        );
+        assert_eq!(heap::global_live_slots(), 1);
+        let binding = AzroValue {
+            meta: closure.meta,
+            payload: handle,
+        };
+        let before = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert!(heap::collect(&mut ctx).expect("the collection runs"));
+        let after = heap::global_load(&mut ctx, handle).expect("the reference");
+        assert_ne!(before, after, "the environment of the binding is evacuated");
+        assert!(heap::is_live(after));
+        // R40 reads the captured values through the global handle.
+        let (status, first) = captured(&mut ctx, &binding, 0);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(first.payload, 7);
+        let (status, second) = captured(&mut ctx, &binding, 1);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(second.payload, 5);
+        // R13 calls the closure through the global handle; its entry reads
+        // the environment the same way.
+        let (status, result) = call(&mut ctx, &binding, &[int_box(4)]);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(result.payload, 11);
+        assert_eq!(ctx.call_depth, 0);
+        assert_eq!(
+            ctx.roots().live_slots(),
+            0,
+            "the call left no handle behind"
+        );
+        // The static descriptor the print of the closure reads (R3).
+        assert_ne!(
+            heap::environment_descriptor(&mut ctx, handle).expect("the descriptor"),
+            0
+        );
+        // The handle of the frame, released, names no environment: the
+        // services refuse the box that carries it.
+        let (status, _) = captured(&mut ctx, &closure, 0);
+        assert_eq!(status, err::INTERNAL);
+        ctx.pending_error = 0;
+        let (status, _) = call(&mut ctx, &closure, &[int_box(4)]);
+        assert_eq!(status, err::INTERNAL);
+        assert_eq!(
+            ctx.text,
+            "internal error: azro_dy_call received a function box whose descriptor or entry is null"
+        );
+        ctx.pending_error = 0;
+        heap::global_release(&mut ctx, handle).expect("the release");
+        assert_eq!(heap::global_live_slots(), 0);
     }
 
     // The scenario forces a collection, which needs every mutator of the

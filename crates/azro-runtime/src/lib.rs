@@ -2821,10 +2821,13 @@ unsafe fn descriptor_name(descriptor: &AzroFnDesc) -> Option<&'static [u8]> {
 /// argument and without default is the error 12 with `expected <param_count>,
 /// got <argc + kwargc>`. The entry of the descriptor is then called with
 /// `(ctx, argc, argv, kwargc, kwargv)`; it binds the arguments, checks an
-/// annotated parameter through R16 and runs the body (4.1). On the return of
-/// a function of the program `call_depth` is restored, and the box the entry
-/// returned is written to `*out` when no error is pending; an error the
-/// called code raised is returned as the status. The service allocates
+/// annotated parameter through R16 and runs the body (4.1). A closure held by
+/// a module-level binding carries the global handle of its environment
+/// (AZ-0149): the descriptor is read through that handle as through a handle
+/// of the calling thread. On the return of a function of the program
+/// `call_depth` is restored, and the box the entry returned is written to
+/// `*out` when no error is pending; an error the called code raised is
+/// returned as the status. The service allocates
 /// nothing itself and collects only through the code it calls (M3).
 ///
 /// # Safety
@@ -3251,7 +3254,9 @@ pub unsafe extern "C" fn azro_closure_new(
 /// R40: `azro_status_t azro_closure_get(azro_thread_t* ctx, const azro_value_t* closure, uint64_t index, azro_value_t* out)`.
 ///
 /// Reads the captured value at `index` of the environment of the closure
-/// box `*closure` (AZ-0066, slice 2), through its handle, and writes its box
+/// box `*closure` (AZ-0066, slice 2), through its handle (a slot of the
+/// calling thread, or of the global root table for a closure held by a
+/// module-level binding: AZ-0149), and writes its box
 /// to `*out` on `AZ_OK`. A captured value that carries a reference comes
 /// back as a box with a **new** handle of the calling thread (the rule of
 /// the handle), which the frame releases through R19 on every exit, as a
