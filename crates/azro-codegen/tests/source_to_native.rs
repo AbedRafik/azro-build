@@ -1307,3 +1307,36 @@ fn in_on_a_module_level_collection_inside_a_function_runs_natively() {
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0));
 }
+
+/// A store by a literal index followed by `list.sum`: the `float` stored makes
+/// the sum a `float`, the `int` stored over a `float` an `int`. A `float`
+/// appended under a condition that does not run still makes the sum a
+/// `float`: the executable prints `3.0` where the retired interpreter prints
+/// `3` (a recorded divergence: the translation decides the loop from the
+/// elements it knows on every path; a service that decides at run time
+/// resolves it).
+#[test]
+fn the_sum_follows_a_store_by_index_and_a_conditional_append() {
+    for (source, tag, stdout) in [
+        (
+            "import list\nxs = [1, 2]\nxs[0] = 2.5\n? list.sum(xs)\n",
+            "list_sum_store_float",
+            "4.5\n",
+        ),
+        (
+            "import list\nxs = [1, 2.5]\nxs[1] = 7\n? list.sum(xs)\n",
+            "list_sum_store_int",
+            "8\n",
+        ),
+        (
+            "import list\nxs = [1, 2]\nn = 0\nif n > 1\n    xs.append(2.5)\n? list.sum(xs)\n",
+            "list_sum_conditional_append",
+            "3.0\n",
+        ),
+    ] {
+        let output = native_source(source, tag);
+        assert_eq!(stdout_of(&output), stdout, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}: {output:?}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
