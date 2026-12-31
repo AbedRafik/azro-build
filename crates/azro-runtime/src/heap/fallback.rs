@@ -153,7 +153,7 @@ pub fn list_append(
 pub fn new_environment(
     ctx: &mut AzroThread,
     _descriptor: u64,
-    _values: &[Element],
+    _values: &[AzroValue],
 ) -> Result<Rooted<ManagedEnvironment>, HeapError> {
     Err(fail(ctx))
 }
