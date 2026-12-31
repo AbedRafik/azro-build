@@ -2282,3 +2282,23 @@ fn a_nested_function_in_a_loop_and_in_the_two_arms_of_an_if_run_natively() {
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
+
+/// AZ-0167 with AZ-0168: a nested function with a default value binds the
+/// calls through its value: the default is evaluated at each call, with the
+/// capture it reads, and a keyword argument binds by name.
+#[test]
+fn a_nested_function_with_a_default_value_binds_its_calls_natively() {
+    let output = native_source(
+        "fn outer(n)\n    fn inner(y = n + 1)\n        return y\n    return inner() + \
+         inner(y = 2)\n? outer(1)\nfn plain()\n    fn pick(y = 1)\n        return y\n    \
+         return pick() + pick(y = 5)\n? plain()\n",
+        "nested_default",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "4\n6\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}

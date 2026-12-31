@@ -385,10 +385,16 @@ impl<'s> Callee<'s> {
 
 /// The name the interpreter wrote for the function `function`: the method
 /// alone for a lifted method (`m` for `<class K>.m`), `<lambda>` for a
-/// lifted lambda, the name of any other function.
+/// lifted lambda, the name alone for a nested function lifted (`inner` for
+/// `<fn inner 2:5>`), the name of any other function.
 pub(super) fn plain_name(function: &str) -> String {
     if function.starts_with("<lambda") {
         return "<lambda>".to_owned();
+    }
+    if let Some(rest) = function.strip_prefix("<fn ")
+        && let Some(at) = rest.rfind(' ')
+    {
+        return rest[..at].to_owned();
     }
     if let Some(at) = function.rfind('.')
         && function.starts_with("<class ")

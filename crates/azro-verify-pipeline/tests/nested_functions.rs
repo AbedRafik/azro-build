@@ -436,7 +436,7 @@ fn a_nested_function_that_reads_its_own_name_is_refused_by_name() {
 /// environments; a lambda written beside it captures from the function too.
 #[test]
 fn the_captures_pass_through_a_nested_function_inside_a_nested_one() {
-    let source = "fn outer(a)\n    b = 2\n    fn mid()\n        fn deep(c)\n            return a + b + c\n        return deep(3)\n    return mid() + (() => a + b)(1)\n? outer(1)\n";
+    let source = "fn outer(a)\n    b = 2\n    fn mid()\n        fn deep(c)\n            return a + b + c\n        return deep(3)\n    return mid() + (() => a + b)()\n? outer(1)\n";
     let module = translated(source);
     let names: Vec<&str> = module
         .functions
@@ -692,10 +692,8 @@ fn the_forms_that_wait_are_refused_by_name_at_the_definition() {
             "fn outer(x)\n    fn inner(y)\n        ensures result > 0\n        return y\n    return inner(x)\nouter(1)\n",
             "a contract clause without the directive `@verify`",
         ),
-        (
-            "fn outer()\n    fn inner(y = 1)\n        return y\n    return inner()\nouter()\n",
-            "the parameter `y`, which has a default value",
-        ),
+        // A parameter with a default value binds the calls of the nested
+        // function since AZ-0167 (`tests/default_arguments.rs`).
         (
             "fn outer()\n    fn inner(y: string)\n        return y\n    return inner(\"a\")\nouter()\n",
             "the parameter `y`, which is annotated with a type other than `int`, `str`, `list` and `dict`",

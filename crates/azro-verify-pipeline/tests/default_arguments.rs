@@ -603,3 +603,36 @@ fn a_lambda_with_a_default_written_in_a_finally_is_lifted_once_and_binds() {
     );
     assert_eq!(dyn_calls(f), [(2, 0), (2, 0)]);
 }
+
+/// A nested function with a default value binds its calls as a function of
+/// the file does (AZ-0167 with AZ-0168): the call through its value takes
+/// the default, evaluated at the call with the capture the default reads,
+/// and a keyword argument binds by name.
+#[test]
+fn a_nested_function_with_a_default_value_binds_its_calls() {
+    let source = "fn outer(n)\n    fn inner(y = n + 1)\n        return y\n    return inner() + \
+                  inner(y = 2)\n? outer(1)\n";
+    let module = translated(source);
+    // The default is one function of the module; it reads the capture of
+    // the nested function, which the call site hands it as a parameter.
+    let helper = function(&module, "<default of y in <fn inner 2:5>>");
+    assert_eq!(helper.params.len(), 1);
+    assert_eq!(helper.params[0].name.as_str(), "n.p");
+    let outer = function(&module, "outer");
+    assert_eq!(
+        calls(outer),
+        [("<default of y in <fn inner 2:5>>".to_owned(), 1)]
+    );
+    // Each call through the value carries the complete positional list.
+    assert_eq!(dyn_calls(outer), [(1, 0), (1, 0)]);
+    let diagnostic = refused(
+        "fn outer()\n    fn inner(y = 1)\n        return y\n    return inner(z = 2)\nouter()\n",
+    );
+    // The refusal stands at the value of the keyword argument.
+    assert_eq!((diagnostic.line, diagnostic.column), (4, 22));
+    assert_eq!(
+        diagnostic.message,
+        "a call of `inner` whose keyword argument `z` names no parameter: inner() got an \
+         unexpected keyword argument 'z'"
+    );
+}
