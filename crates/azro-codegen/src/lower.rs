@@ -1727,7 +1727,11 @@ fn initialise_class_descriptor<'ctx>(
         }
         let layout: Vec<BasicTypeEnum<'ctx>> =
             std::iter::repeat_n(abi.class_field.into(), entries.len()).collect();
-        let table = module.add_global(context.struct_type(&layout, false), None, "");
+        let table = module.add_global(
+            context.struct_type(&layout, false),
+            None,
+            &format!("{CLASS_DESCRIPTOR_PREFIX}{escaped}.fields"),
+        );
         let elements: Vec<BasicValueEnum<'ctx>> = entries
             .iter()
             .copied()
@@ -1760,7 +1764,11 @@ fn initialise_class_descriptor<'ctx>(
         }
         let layout: Vec<BasicTypeEnum<'ctx>> =
             std::iter::repeat_n(abi.class_method.into(), entries.len()).collect();
-        let table = module.add_global(context.struct_type(&layout, false), None, "");
+        let table = module.add_global(
+            context.struct_type(&layout, false),
+            None,
+            &format!("{CLASS_DESCRIPTOR_PREFIX}{escaped}.methods"),
+        );
         let elements: Vec<BasicValueEnum<'ctx>> = entries
             .iter()
             .copied()

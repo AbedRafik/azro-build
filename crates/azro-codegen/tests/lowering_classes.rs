@@ -336,6 +336,30 @@ fn function_text(text: &str, name: &str) -> String {
     lines[at..end].join("\n")
 }
 
+/// The initialiser of the global `name` of `text`: from the line that
+/// defines it to the line that closes its braces, on one line or on several.
+fn initializer_of(text: &str, global: &str) -> String {
+    let at = text
+        .lines()
+        .position(|line| line.starts_with(global))
+        .unwrap_or_else(|| panic!("no global {global} in:\n{text}"));
+    let mut lines = Vec::new();
+    let mut depth = 0usize;
+    for line in text.lines().skip(at) {
+        lines.push(line);
+        depth += line.matches('{').count();
+        depth -= line.matches('}').count();
+        if depth == 0 {
+            break;
+        }
+    }
+    assert!(
+        depth == 0,
+        "{global}: its initialiser does not close:\n{text}"
+    );
+    lines.join("\n")
+}
+
 /// The lines of the blocks of a function text that return: each returns
 /// after releasing `handles` handles through R19.
 fn every_exit_releases(text: &str, handles: usize, exits: usize) {
@@ -397,36 +421,36 @@ fn the_lowered_text_names_the_five_services_and_the_class_descriptor() {
     // The static descriptor: the name, two fields, two methods over the
     // descriptors of their functions.
     assert!(text.contains("@azro.class_desc.Point ="), "{text}");
-    let descriptor = text
-        .lines()
-        .position(|line| line.starts_with("@azro.class_desc.Point ="))
-        .expect("the descriptor");
-    // The initialiser, from the line of the global to the line that closes
-    // its braces, on one line or on several.
-    let mut lines = Vec::new();
-    let mut depth = 0usize;
-    for line in text.lines().skip(descriptor) {
-        lines.push(line);
-        depth += line.matches('{').count();
-        depth -= line.matches('}').count();
-        if depth == 0 {
-            break;
-        }
-    }
-    let initializer = lines.join("\n");
-    // The name, the fields and the methods name their private constants.
+    let initializer = initializer_of(&text, "@azro.class_desc.Point =");
+    // The name and the two tables of the descriptor name their constants.
     for needle in [
         "@azro.class_desc.Point.name",
-        "@azro.class_desc.Point.field.x",
-        "@azro.class_desc.Point.field.y",
-        "@azro.class_desc.Point.method.sum",
-        "@azro.class_desc.Point.method.__init__",
-        "@azro.fn_desc.",
+        "@azro.class_desc.Point.fields",
+        "@azro.class_desc.Point.methods",
         "i64 2",
     ] {
         assert!(
             initializer.contains(needle),
             "the descriptor names {needle}:\n{initializer}"
+        );
+    }
+    // Each field names its constant, in shape order; each method names its
+    // constant and the descriptor of its function.
+    let fields = initializer_of(&text, "@azro.class_desc.Point.fields =");
+    assert!(
+        fields.contains("@azro.class_desc.Point.field.x")
+            && fields.contains("@azro.class_desc.Point.field.y"),
+        "{fields}"
+    );
+    let methods = initializer_of(&text, "@azro.class_desc.Point.methods =");
+    for needle in [
+        "@azro.class_desc.Point.method.sum",
+        "@azro.class_desc.Point.method.__init__",
+        "@azro.fn_desc.",
+    ] {
+        assert!(
+            methods.contains(needle),
+            "the table of the methods names {needle}:\n{methods}"
         );
     }
     // Every method has a dynamic entry (4.1): the descriptor of each method
