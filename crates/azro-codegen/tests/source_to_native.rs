@@ -2062,6 +2062,8 @@ fn a_module_that_builds_and_drops_a_few_values_in_a_row_runs_on_the_smallest_hea
         assert_eq!(stderr_of(&output), "", "{tag}");
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }
+}
+
 /// AZ-0182: a lambda written in a `finally` is lifted into one function, and
 /// each path of the `try` of the `finally` builds its own closure of that
 /// function from the local it binds. The loop calls `step` with `1` (the
