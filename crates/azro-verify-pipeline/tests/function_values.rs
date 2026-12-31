@@ -7,7 +7,7 @@
 //! type `function`; `xs.map(f)` and `xs.filter(f)` are `list.map` and
 //! `list.filter` on the list with the callback. A lambda that captures a
 //! parameter or a local of its enclosing function, a lambda with a default
-//! value or an annotation other than `int`, `map` on a value that is not a known list, and every form
+//! value or an annotation other than `int`, `float`, `bool`, `str`, `list`, `dict` and `function`, `map` on a value that is not a known list, and every form
 //! inside a `mem explicit` function stay refused by name; a callback that is not a function value is boxed for R38,
 //! which refuses it at run time with the error 11 (AZ-0121, slice 2).
 

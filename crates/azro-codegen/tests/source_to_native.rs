@@ -588,6 +588,7 @@ case!(
     "syntax_first_class_functions"
 );
 case!(list_map_compiles_from_source, "list_map");
+case!(list_filter_compiles_from_source, "list_filter");
 case!(
     list_map_not_callable_compiles_from_source,
     "list_map_not_callable"
@@ -1066,7 +1067,8 @@ fn a_box_argument_of_a_direct_call_is_unboxed_at_the_call_site() {
         "fn double(x)\n    return x * 2\n? [double].map(f => f(1))\n",
         "lambda_called_parameter",
     );
-    assert_eq!(stdout_of(&output), "[2, 2]\n", "{output:?}");
+    // The list holds one function value: one call, one result.
+    assert_eq!(stdout_of(&output), "[2]\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0));
 }
