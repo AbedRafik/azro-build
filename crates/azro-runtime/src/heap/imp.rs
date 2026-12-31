@@ -1286,12 +1286,21 @@ pub fn values_equal(ctx: &AzroThread, a: &Element, b: &Element) -> Result<bool, 
 /// kinds of the two, left first, as the retired interpreter named them.
 fn refuse_instance_operands(a: &Element, b: &Element) -> Result<(), HeapError> {
     if a.meta as u8 == kind::INSTANCE || b.meta as u8 == kind::INSTANCE {
-        return Err(HeapError::UnsupportedOperands {
-            left: crate::kind_name(a.meta as u8).to_owned(),
-            right: crate::kind_name(b.meta as u8).to_owned(),
-        });
+        // Built out of line: the walk of R35 recurses to its depth limit,
+        // and the strings of the error must not widen its frames.
+        return Err(unsupported_operands(a, b));
     }
     Ok(())
+}
+
+/// The refusal of two elements one of which is an instance, with the kinds of
+/// the two as the retired interpreter named them.
+#[inline(never)]
+fn unsupported_operands(a: &Element, b: &Element) -> HeapError {
+    HeapError::instance_operands(
+        crate::kind_name(a.meta as u8),
+        crate::kind_name(b.meta as u8),
+    )
 }
 
 /// [`values_equal`] at the depth `depth` left to walk.
@@ -1350,10 +1359,7 @@ fn equal_within(
         // fallback (the decision (454)). The check is an arm of the match,
         // not a call, so the recursion of the walk grows no deeper.
         (kind::INSTANCE, _) | (_, kind::INSTANCE) => {
-            return Err(HeapError::UnsupportedOperands {
-                left: crate::kind_name(a.meta as u8).to_owned(),
-                right: crate::kind_name(b.meta as u8).to_owned(),
-            });
+            return Err(unsupported_operands(a, b));
         }
         _ => false,
     })
