@@ -488,6 +488,39 @@ fn a_construct_outside_the_fragment_is_refused_by_the_three_commands() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A plain first assignment of a new name in a verified file (AZ-0190, the
+/// decision (547)): the gate refuses it by a text that names the form, and
+/// `check` and `verify` print it as they print the report of the gate.
+#[test]
+fn a_first_assignment_of_a_new_name_in_a_verified_file_is_refused_by_name_with_the_form() {
+    let dir = temp_dir("first-assignment");
+    let file = write(
+        &dir,
+        "first.az",
+        "@verify contracts\n\nfn f(x: int) -> int\n    y = x + 1\n    y\n\n? f(1)\n",
+    );
+    let diagnostic = "4:5 f: translation: UNKNOWN (an assignment to `y`, which is not a local of \
+                      the function (a name of a verified file is declared by `let` before its \
+                      first assignment: `let y = …`))";
+
+    let (ok, out, err) = azroc(&["check", &file]);
+    assert!(!ok, "`check` exits 1: {out}{err}");
+    assert!(out.lines().any(|line| line == diagnostic), "the diagnostic line: {out}");
+    assert!(
+        err.contains("a verified file that the verification refuses")
+            && err.contains("no artifact is permitted"),
+        "the refusal of the gate: {err}"
+    );
+
+    let (ok, out, _) = azroc(&["verify", &file]);
+    assert!(!ok, "`verify` exits 1: {out}");
+    assert!(
+        out.lines().any(|line| line == diagnostic) && out.trim_end().ends_with("FAIL"),
+        "the diagnostic line, then FAIL: {out}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_clause_without_the_directive_is_the_error_e_vfy_directive() {
     let dir = temp_dir("directive");
