@@ -959,6 +959,18 @@ fn format_element(
             })
             .map_err(|error| error.text())
             .and_then(|formatted| formatted),
+            // A closure (AZ-0066, slice 2): its name is read from the
+            // static descriptor its environment names.
+            kind::FUNCTION => heap::environment_descriptor_of(ctx, element.reference)
+                .map_err(|error| error.text())
+                .and_then(|address| {
+                    let formatted = format_box(&AzroValue {
+                        meta: u64::from(kind::FUNCTION),
+                        payload: address,
+                    })?;
+                    out.extend_from_slice(&formatted);
+                    Ok(())
+                }),
             other => Err(format!("an element of kind {other} carries a handle")),
         };
     }
@@ -3210,17 +3222,17 @@ pub unsafe extern "C" fn azro_closure_new(
                 std::slice::from_raw_parts(values, count as usize)
             }
         };
-        // A9: every value is resolved before the first allocation.
-        let mut elements = Vec::with_capacity(count as usize);
+        // A9: every value is validated before the first allocation; the heap
+        // resolves each box again right before its store, since the
+        // allocation may run a pause that moves the captured objects.
         for value in boxes {
-            match heap::element_of_box(thread, value) {
-                Ok(element) => elements.push(element),
-                Err(error) => return error.code(),
+            if let Err(error) = heap::element_of_box(thread, value) {
+                return error.code();
             }
         }
         // The address of the static descriptor, which is not null.
         let address = descriptor as u64;
-        match heap::new_environment(thread, address, &elements) {
+        match heap::new_environment(thread, address, boxes) {
             Ok(environment) => {
                 // SAFETY: `out` is the caller's 16-byte slot.
                 unsafe {

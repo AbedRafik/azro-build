@@ -4299,11 +4299,32 @@ mod scenarios {
         super::closures::references_scenario();
     }
 
+    /// AZ-0066 slice 2, repair (V72-1): the reference the environment names against the live
+    /// captured object.
+    fn closure_stale_probe() {
+        super::closures::stale_probe();
+    }
+
+    /// AZ-0066 slice 2, repair (V72-1): a captured list read right after R39.
+    fn closure_read_probe() {
+        super::closures::read_before_the_next_pause();
+    }
+
+    /// VERIFY-72 probe 3: the equality of two closures.
+    fn closure_equality_probe() {
+        super::closures::equality_probe();
+    }
+
     without_the_hook! {
         closure_references => the_references_of_a_closure_survive_a_collection,
+        closure_stale_probe => probe_the_environment_names_the_live_capture_without_the_hook,
+        closure_read_probe => probe_a_captured_list_reads_right_after_r39_without_the_hook,
+        closure_equality_probe => probe_two_closures_are_not_equal,
     }
 
     under_the_hook! {
+        closure_stale_probe => probe_the_environment_names_the_live_capture_under_the_hook,
+        closure_read_probe => probe_a_captured_list_reads_right_after_r39_under_the_hook,
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_under_the_hook,
         an_overwritten_global_slot_reclaims_its_old_value => an_overwritten_global_slot_reclaims_its_old_value_under_the_hook,
         a_string_in_a_global_slot_reads_back_after_a_collection => a_string_in_a_global_slot_reads_back_under_the_hook,
@@ -5153,8 +5174,8 @@ mod closures {
     use crate::heap;
     use crate::{
         AzroEntry, AzroFnDesc, AzroKwarg, AzroParam, AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH,
-        azro_closure_get, azro_closure_new, azro_dy_call, azro_list_get, azro_list_len,
-        azro_list_new, azro_rt_release_handle, kind,
+        azro_closure_get, azro_closure_new, azro_dy_call, azro_is_same, azro_list_get,
+        azro_list_has, azro_list_len, azro_list_new, azro_rt_release_handle, azro_value_eq, kind,
     };
 
     const HEAP_BYTES: usize = 8 * 1024 * 1024;
@@ -5385,9 +5406,92 @@ mod closures {
         assert_eq!(ctx.roots().live_slots(), 0);
     }
 
+    /// AZ-0066 slice 2, repair (V72-1): a captured list read through R40
+    /// right after R39, before any other pause, under the hook. The read
+    /// must give the list the lambda captured (two elements).
+    pub(super) fn read_before_the_next_pause() {
+        let mut ctx = thread();
+        let captured_list = list(&mut ctx, &[int_box(1), int_box(2)]);
+        let closure = closure(&mut ctx, &[captured_list]);
+        let (status, read) = captured(&mut ctx, &closure, 0);
+        assert_eq!(status, 0, "{}", ctx.text);
+        let mut len = 0;
+        let len_status = unsafe { azro_list_len(&mut *ctx, &read, &mut len) };
+        for handle in [captured_list.payload, closure.payload, read.payload] {
+            unsafe {
+                let _ = azro_rt_release_handle(&mut *ctx, handle);
+            }
+        }
+        assert_eq!(len_status, 0, "{}", "the captured list is read as a list");
+        assert_eq!(len, 2, "the captured list keeps its two elements");
+    }
+
+    /// AZ-0066 slice 2, repair (V72-3): two closures with different
+    /// environments are not equal under `==` (R35) and `f in [g]` (R33).
+    pub(super) fn equality_probe() {
+        let mut ctx = thread();
+        let f = closure(&mut ctx, &[int_box(1)]);
+        let g = closure(&mut ctx, &[int_box(2)]);
+        let mut eq = 9u8;
+        let _status = unsafe { azro_value_eq(&mut *ctx, &f, &g, &mut eq) };
+        let mut same = 9u8;
+        let _status = unsafe { azro_is_same(&mut *ctx, &f, &g, &mut same) };
+        let holder = list(&mut ctx, &[g]);
+        let mut has = 9u8;
+        let status = unsafe { azro_list_has(&mut *ctx, &holder, &f, &mut has) };
+        for handle in [f.payload, g.payload, holder.payload] {
+            unsafe {
+                let _ = azro_rt_release_handle(&mut *ctx, handle);
+            }
+        }
+        assert_eq!(
+            (status, eq, same, has),
+            (0, 0, 0, 0),
+            "two closures of two environments are equal"
+        );
+    }
+
     #[test]
     fn the_environment_holds_the_captures_and_r13_hands_it_to_the_entry() {
         environment_scenario();
+    }
+
+    /// AZ-0066 slice 2, repair (V72-1): R39 resolves every captured value
+    /// BEFORE the allocation of the environment, and that allocation may run
+    /// a pause. The probe compares the reference the environment stored
+    /// with the live address of the captured list, read again through the
+    /// handle of the frame after R39 returned.
+    pub(super) fn stale_probe() {
+        use crate::explicit::rooted::{ManagedRef, RootHandle, Rooted};
+        use mmtk::util::Address;
+        let mut ctx = thread();
+        let captured_list = list(&mut ctx, &[int_box(1), int_box(2)]);
+        let rooted =
+            Rooted::<heap::ManagedList>::from_handle(RootHandle::from_bits(captured_list.payload));
+        let _before = heap::list_reference(&mut ctx, &rooted).expect("the list is live");
+        let closure = closure(&mut ctx, &[captured_list]);
+        let after = heap::list_reference(&mut ctx, &rooted).expect("the list is live");
+        let environment = heap::environment_of_handle(&mut ctx, closure.payload)
+            .expect("the environment is live");
+        let element = heap::environment_get(&mut ctx, &environment, 0).expect("the value 0");
+        // The header word at the address the environment names.
+        let named = ManagedRef::from_bits(element.reference.bits());
+        let _named_header = if named.bits() == 0 {
+            0
+        } else {
+            unsafe { Address::from_usize(named.bits() as usize).load::<u64>() }
+        };
+        let _live_header = unsafe { Address::from_usize(after.bits() as usize).load::<u64>() };
+        assert_eq!(
+            element.reference.bits(),
+            after.bits(),
+            "the environment names an address that is not the live captured list"
+        );
+        for handle in [captured_list.payload, closure.payload] {
+            unsafe {
+                assert_eq!(azro_rt_release_handle(&mut *ctx, handle), 0);
+            }
+        }
     }
 
     // The scenario forces a collection, which needs every mutator of the
