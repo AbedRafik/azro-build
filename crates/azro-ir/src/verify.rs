@@ -314,6 +314,9 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::DynUnop { operand, .. }
         | Op::Print { operand }
         | Op::ValueText { operand }
+        | Op::TypeName { operand }
+        | Op::StrParseInt { operand }
+        | Op::StrParseFloat { operand }
         | Op::MemBlockAlloc { value: operand, .. }
         | Op::MemBlockBorrow { owner: operand }
         | Op::MemBlockRead { pointer: operand }
@@ -374,7 +377,7 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
             Use::new(list, "the list"),
             Use::new(callback, "the callback"),
         ],
-        Op::DictLen { dict } => vec![Use::new(dict, "the dict")],
+        Op::DictLen { dict } | Op::DictKeys { dict } => vec![Use::new(dict, "the dict")],
         Op::DictGet { dict, key } | Op::DictHas { dict, key } => {
             vec![Use::new(dict, "the dict"), Use::numbered(key, "key", 1)]
         }
@@ -535,6 +538,10 @@ fn op_name(op: &Op) -> String {
         Op::StrSlice { .. } => "str.slice",
         Op::StrLen { .. } => "str.len",
         Op::StrRepeat { .. } => "str.repeat",
+        Op::DictKeys { .. } => "dict.keys",
+        Op::TypeName { .. } => "type.name",
+        Op::StrParseInt { .. } => "str.parse_int",
+        Op::StrParseFloat { .. } => "str.parse_float",
         Op::ListMap { .. } => "list.map",
         Op::ListFilter { .. } => "list.filter",
         Op::ClassNew { .. } => "class.new",
@@ -675,6 +682,12 @@ fn row_result(op: &Op) -> Option<Type> {
         // repetition are string boxes; the length is an `int`.
         Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. } => Some(Type::Dynamic),
         Op::StrLen { .. } => Some(Type::Int),
+        // The conversions of the built-ins (AZ-0165): the keys of a dict, the
+        // name of a kind, an `int` box and a `float` box are boxes.
+        Op::DictKeys { .. }
+        | Op::TypeName { .. }
+        | Op::StrParseInt { .. }
+        | Op::StrParseFloat { .. } => Some(Type::Dynamic),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
@@ -1390,7 +1403,7 @@ fn raises(op: &Op) -> bool {
         | Op::LoadLocal { .. }
         | Op::DynTruthy { .. }
         | Op::ErrTake
-        // R51 returns a status (AZ-0161).
+        // R51 returns a status (AZ-0161); R56 to R59 return one too (AZ-0165).
         | Op::ValueText { .. }
         // R52 to R55 return a status (AZ-0164): the refusal of another kind
         // and the errors of R18 take the error edge.
@@ -1398,6 +1411,10 @@ fn raises(op: &Op) -> bool {
         | Op::StrSlice { .. }
         | Op::StrLen { .. }
         | Op::StrRepeat { .. }
+        | Op::DictKeys { .. }
+        | Op::TypeName { .. }
+        | Op::StrParseInt { .. }
+        | Op::StrParseFloat { .. }
         | Op::Call { catch: None, .. }
         | Op::DynCall { .. }
         | Op::Print { .. }
@@ -2133,6 +2150,10 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                 Op::KindTest { operand: value, .. }
                 | Op::Print { operand: value }
                 | Op::ValueText { operand: value }
+                | Op::DictKeys { dict: value }
+                | Op::TypeName { operand: value }
+                | Op::StrParseInt { operand: value }
+                | Op::StrParseFloat { operand: value }
                 | Op::DynUnop { operand: value, .. } => takes(operand(value, 1), A_BOX, is_box)?,
                 // The services of a string (AZ-0164) take a box for the
                 // string; a stated kind of another managed kind is V14.

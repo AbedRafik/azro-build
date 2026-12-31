@@ -18,11 +18,12 @@ use azro_ir::{ErrorCode, Kind};
 pub const PROGRAM_ENTRY: &str = "azro_program_main";
 /// The version marker of Section 7, referenced by the link step.
 pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
-/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.1
-/// since the services R46 to R50 and the code 19 of the class (AZ-0158), an
-/// addition the marker takes a minor version for; 1.2 since the services of a
-/// string, R52 to R55 (AZ-0164; the decision (495)).
-pub const ABI_VERSION_1: i32 = 65538;
+/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.3
+/// since the services of a string R52 to R55 (AZ-0164; the decisions (495)
+/// and (521)), after 1.2 for R56 to R59 (AZ-0165) and 1.1 for the services
+/// R46 to R50 and the code 19 of the class (AZ-0158): each addition takes a
+/// minor version.
+pub const ABI_VERSION_1: i32 = 65539;
 
 /// R3, `print` of one value; also the print of a managed string, whose box
 /// of kind `AZVK_STR` the service reads through its handle (rule M7).
@@ -83,6 +84,35 @@ pub const R54_STR_LEN: &str = "azro_str_len";
 pub const R54_DECLARE: &str = "declare i32 @azro_str_len(ptr, ptr, ptr)";
 pub const R55_STR_REPEAT: &str = "azro_str_repeat";
 pub const R55_DECLARE: &str = "declare i32 @azro_str_repeat(ptr, ptr, i64, ptr)";
+/// R56, the keys of a dict (AZ-0165): `azro_status_t azro_dict_keys(azro_thread_t*
+/// ctx, const azro_value_t* dict, azro_value_t* out)`. A new list of the keys
+/// of the dict box, a snapshot, rooted in a new handle; the error 8 for a box
+/// of another kind, the errors 13 and 15 of the heap, the 7 for a box it
+/// cannot read and the 14 on a target without a managed heap.
+pub const R56_DICT_KEYS: &str = "azro_dict_keys";
+/// The LLVM declaration of R56, as the lowering emits it (6.2).
+pub const R56_DECLARE: &str = "declare i32 @azro_dict_keys(ptr, ptr, ptr)";
+/// R57, the name of a kind (AZ-0165): `azro_status_t azro_type_name(azro_thread_t*
+/// ctx, const azro_value_t* v, azro_value_t* out)`. The managed string of the
+/// name of the kind of `*v`, as the retired interpreter spelled it; the errors
+/// 15 and 14 of the heap.
+pub const R57_TYPE_NAME: &str = "azro_type_name";
+/// The LLVM declaration of R57, as the lowering emits it (6.2).
+pub const R57_DECLARE: &str = "declare i32 @azro_type_name(ptr, ptr, ptr)";
+/// R58, the conversion to an `int` (AZ-0165): `azro_status_t
+/// azro_str_parse_int(azro_thread_t* ctx, const azro_value_t* s, azro_value_t* out)`.
+/// A string by its parse, a `float` by its truncation; the error 8 with the
+/// text of the retired interpreter otherwise. Allocates nothing.
+pub const R58_STR_PARSE_INT: &str = "azro_str_parse_int";
+/// The LLVM declaration of R58, as the lowering emits it (6.2).
+pub const R58_DECLARE: &str = "declare i32 @azro_str_parse_int(ptr, ptr, ptr)";
+/// R59, the conversion to a `float` (AZ-0165): `azro_status_t
+/// azro_str_parse_float(azro_thread_t* ctx, const azro_value_t* s, azro_value_t* out)`.
+/// A string by its parse, an `int` by its `float`; the error 8 with the text
+/// of the retired interpreter otherwise. Allocates nothing.
+pub const R59_STR_PARSE_FLOAT: &str = "azro_str_parse_float";
+/// The LLVM declaration of R59, as the lowering emits it (6.2).
+pub const R59_DECLARE: &str = "declare i32 @azro_str_parse_float(ptr, ptr, ptr)";
 /// R43, the restore of an error (AZ-0157): `azro_status_t
 /// azro_err_restore(azro_thread_t* ctx, int32_t code, const azro_value_t* text)`.
 pub const R43_ERR_RESTORE: &str = "azro_err_restore";
@@ -592,7 +622,22 @@ mod tests {
             R55_DECLARE,
             "declare i32 @azro_str_repeat(ptr, ptr, i64, ptr)"
         );
-        assert_eq!(ABI_VERSION_1, 65538);
+        assert_eq!(ABI_VERSION_1, 65539);
+        // The conversions of the built-ins (AZ-0165): R56 to R59.
+        assert_eq!(R56_DICT_KEYS, "azro_dict_keys");
+        assert_eq!(R56_DECLARE, "declare i32 @azro_dict_keys(ptr, ptr, ptr)");
+        assert_eq!(R57_TYPE_NAME, "azro_type_name");
+        assert_eq!(R57_DECLARE, "declare i32 @azro_type_name(ptr, ptr, ptr)");
+        assert_eq!(R58_STR_PARSE_INT, "azro_str_parse_int");
+        assert_eq!(
+            R58_DECLARE,
+            "declare i32 @azro_str_parse_int(ptr, ptr, ptr)"
+        );
+        assert_eq!(R59_STR_PARSE_FLOAT, "azro_str_parse_float");
+        assert_eq!(
+            R59_DECLARE,
+            "declare i32 @azro_str_parse_float(ptr, ptr, ptr)"
+        );
         assert_eq!(R19_RELEASE_HANDLE, "azro_rt_release_handle");
         assert_eq!(
             R18_DECLARE,

@@ -44,6 +44,8 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
             | Op::StrSlice { .. }
             | Op::StrLen { .. }
             | Op::StrRepeat { .. }
+            | Op::DictKeys { .. }
+            | Op::TypeName { .. }
             | Op::ListNew { .. }
             | Op::TupleNew { .. }
             | Op::ListLen { .. }

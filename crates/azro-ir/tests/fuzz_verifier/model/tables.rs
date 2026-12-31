@@ -171,6 +171,10 @@ pub fn row_result(op: &Op) -> Option<Type> {
         | Op::StrGet { .. }
         | Op::StrSlice { .. }
         | Op::StrRepeat { .. } => Some(Type::Dynamic),
+        Op::DictKeys { .. }
+        | Op::TypeName { .. }
+        | Op::StrParseInt { .. }
+        | Op::StrParseFloat { .. } => Some(Type::Dynamic),
         Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } | Op::StrLen { .. } => Some(Type::Int),
@@ -217,6 +221,10 @@ pub fn raises(op: &Op) -> bool {
         | Op::StrSlice { .. }
         | Op::StrLen { .. }
         | Op::StrRepeat { .. }
+        | Op::DictKeys { .. }
+        | Op::TypeName { .. }
+        | Op::StrParseInt { .. }
+        | Op::StrParseFloat { .. }
         | Op::Call { catch: None, .. }
         | Op::DynCall { .. }
         | Op::Print { .. }
@@ -280,9 +288,11 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
         Op::DictNew { .. } => Some(Kind::Dict),
         Op::ClassNew { .. } => Some(Kind::Class),
         Op::InstanceNew { .. } => Some(Kind::Instance),
-        Op::ValueText { .. } | Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. } => {
-            Some(Kind::Str)
-        }
+        Op::ValueText { .. }
+        | Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrRepeat { .. }
+        | Op::TypeName { .. } => Some(Kind::Str),
         _ => None,
     }
 }
@@ -358,6 +368,10 @@ pub fn operands(op: &Op) -> Vec<&ValueId> {
             step,
         } => vec![string, start, stop, step],
         Op::StrLen { string } => vec![string],
+        Op::DictKeys { dict: operand }
+        | Op::TypeName { operand }
+        | Op::StrParseInt { operand }
+        | Op::StrParseFloat { operand } => vec![operand],
         Op::DictGet { dict, key } | Op::DictHas { dict, key } => vec![dict, key],
         Op::ClassNew { base, .. } => base.iter().collect(),
         Op::InstanceNew { class, args } => std::iter::once(class).chain(args.iter()).collect(),

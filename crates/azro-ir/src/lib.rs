@@ -650,6 +650,36 @@ pub enum Op {
     /// string is tested before any allocation (the error 13). Raises: the
     /// error edge of the errors of R18.
     StrRepeat { string: ValueId, count: ValueId },
+    /// `dict.keys %d -> dynamic` (AZ-0165): the new list of the keys of the
+    /// dict box `%d`, built on the managed heap through R56 before a `for`
+    /// loop reads it, the snapshot the loop iterates; a key that carries a
+    /// handle comes back, through `list.get`, under a new handle of the
+    /// reading frame. The result is a list box `AZVK_LIST` whose handle the
+    /// function releases on every exit, as `list.new` does. Raises: the error
+    /// edge of a box of another kind, of an exhausted heap or of a target
+    /// without a heap.
+    DictKeys { dict: ValueId },
+    /// `type.name %v -> dynamic` (AZ-0165): the name of the kind of the box
+    /// `%v`, as the retired interpreter spelled it, built on the managed
+    /// heap through R57 as a managed string box `AZVK_STR`, whose handle the
+    /// function releases on every exit, as `value.text` does. The operand is
+    /// any box. Raises: the error edge of an exhausted heap or of a target
+    /// without a heap.
+    TypeName { operand: ValueId },
+    /// `str.parse_int %s -> dynamic` (AZ-0165): the conversion of the box
+    /// `%s` to an `int` through R58, as the built-in `int` of the retired
+    /// interpreter converts a value: a string by its parse, a `float` by its
+    /// truncation. The result is a box `AZVK_INT` that carries no handle.
+    /// Allocates nothing. Raises: the error edge of the error 8 for a text
+    /// that names no number or a box of a kind the conversion refuses.
+    StrParseInt { operand: ValueId },
+    /// `str.parse_float %s -> dynamic` (AZ-0165): the conversion of the box
+    /// `%s` to a `float` through R59, as the built-in `float` of the retired
+    /// interpreter converts a value: a string by its parse, an `int` by its
+    /// `float`. The result is a box `AZVK_FLOAT` that carries no handle.
+    /// Allocates nothing. Raises: the error edge of the error 8 for a text
+    /// that names no number or a box of a kind the conversion refuses.
+    StrParseFloat { operand: ValueId },
 }
 
 impl Op {

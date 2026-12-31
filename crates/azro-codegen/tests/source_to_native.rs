@@ -539,6 +539,12 @@ case!(
     float_nan_comparisons_compiles_from_source,
     "float_nan_comparisons"
 );
+// AZ-0165: the loop over a dict and the built-in conversions, against their recordings.
+case!(for_dict_compiles_from_source, "for_dict");
+case!(
+    syntax_type_and_conversion_compiles_from_source,
+    "syntax_type_and_conversion"
+);
 case!(
     string_comparisons_compiles_from_source,
     "string_comparisons"
@@ -1000,7 +1006,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 44);
-    assert_eq!(source::ACCEPTED_L1.len(), 74);
+    assert_eq!(source::ACCEPTED_L1.len(), 76);
 }
 
 macro_rules! refused {

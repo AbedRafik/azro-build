@@ -33,10 +33,16 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
         Op::DictNew { .. } => Some(Kind::Dict),
         Op::ClassNew { .. } => Some(Kind::Class),
         Op::InstanceNew { .. } => Some(Kind::Instance),
-        // The text of a value is a managed string box (AZ-0161).
-        Op::ValueText { .. } | Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. } => {
-            Some(Kind::Str)
-        }
+        // The text of a value (AZ-0161), the name of a kind (AZ-0165) and
+        // the index, the slice and the repetition of a string (AZ-0164) are
+        // managed string boxes; the snapshot of the keys of a dict is a
+        // list box (AZ-0165).
+        Op::ValueText { .. }
+        | Op::StrGet { .. }
+        | Op::StrSlice { .. }
+        | Op::StrRepeat { .. }
+        | Op::TypeName { .. } => Some(Kind::Str),
+        Op::DictKeys { .. } => Some(Kind::List),
         _ => None,
     }
 }

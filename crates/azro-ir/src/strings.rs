@@ -316,9 +316,12 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                             changed |= plan.managed.insert(id);
                             changed |= plan.concatenations.insert(id);
                         }
-                        // Rule 8: the text of a value (AZ-0161) is a string
-                        // box that carries a handle.
+                        // Rule 8: the text of a value (AZ-0161), the name
+                        // of a kind (AZ-0165) and the index, the slice and
+                        // the repetition of a string (AZ-0164) are string
+                        // boxes that carry a handle.
                         Op::ValueText { .. }
+                        | Op::TypeName { .. }
                         | Op::StrGet { .. }
                         | Op::StrSlice { .. }
                         | Op::StrRepeat { .. } => {
@@ -343,6 +346,7 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                         // that created the lambda, unless the function value
                         // leaves with a returned box.
                         Op::ListNew { .. }
+                        | Op::DictKeys { .. }
                         | Op::TupleNew { .. }
                         | Op::ListGet { .. }
                         | Op::ListMap { .. }

@@ -387,16 +387,6 @@ mod interpolation {
     }
 
     #[test]
-    fn test_an_index_of_an_interpolated_string_is_refused() {
-        refused_with("?$\"a $\"[0]\n", "an index", 1, 2);
-    }
-
-    #[test]
-    fn test_a_slice_of_an_interpolated_string_is_refused() {
-        refused_with("? $\"a $\"[0:1]\n", "a slice", 1, 3);
-    }
-
-    #[test]
     fn test_a_for_over_an_interpolated_string_is_refused() {
         refused_with("for c in $\"a $\"\n    ? c\n", "`for` loop", 1, 1);
     }
@@ -414,6 +404,18 @@ mod interpolated_strings_run {
         let (_, out, err, ok) = run_src(src);
         assert!(ok, "{src}\n{err}");
         assert_eq!(out, expected, "{src}");
+    }
+
+    /// AZ-0164: the index and the slice of an interpolated string are the
+    /// services of a string, `str.get` and `str.slice`.
+    #[test]
+    fn test_an_index_of_an_interpolated_string_runs() {
+        runs("?$\"a $\"[0]\n", "a\n");
+    }
+
+    #[test]
+    fn test_a_slice_of_an_interpolated_string_runs() {
+        runs("? $\"a $\"[0:1]\n", "a\n");
     }
 
     #[test]
@@ -492,6 +494,47 @@ mod interpolated_strings_run {
                 ? "rep"
         "#,
             "small\ni=0\ni=1\ni=2\nrep\nrep\n",
+        );
+    }
+}
+
+/// The conversions of the built-ins (AZ-0165): the refusals by name.
+mod the_conversions {
+    use super::*;
+
+    /// `int` with two arguments: the conversion takes one.
+    #[test]
+    fn test_int_with_two_arguments() {
+        refused(
+            "? int(1, 2)\n",
+            "the top level of the file",
+            "a call of `int` with 2 arguments, where the conversion takes one",
+            1,
+            3,
+        );
+    }
+
+    /// `int` of the null value: the value `none` stays outside the subset.
+    #[test]
+    fn test_int_of_null() {
+        refused(
+            "? int(null)\n",
+            "the top level of the file",
+            "the value `none`",
+            1,
+            7,
+        );
+    }
+
+    /// `type` with two arguments: it takes one.
+    #[test]
+    fn test_type_with_two_arguments() {
+        refused(
+            "? type(1, 2)\n",
+            "the top level of the file",
+            "a call of `type` with 2 arguments, where it takes one",
+            1,
+            3,
         );
     }
 }

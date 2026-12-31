@@ -261,6 +261,10 @@ fn op_text(op: &Op) -> String {
         }
         Op::StrLen { string } => format!("str.len {string}"),
         Op::StrRepeat { string, count } => format!("str.repeat {string}, {count}"),
+        Op::DictKeys { dict } => format!("dict.keys {dict}"),
+        Op::TypeName { operand } => format!("type.name {operand}"),
+        Op::StrParseInt { operand } => format!("str.parse_int {operand}"),
+        Op::StrParseFloat { operand } => format!("str.parse_float {operand}"),
     }
 }
 

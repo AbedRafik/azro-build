@@ -461,6 +461,12 @@ struct Abi<'ctx> {
     str_slice: FunctionValue<'ctx>,
     str_len: FunctionValue<'ctx>,
     str_repeat: FunctionValue<'ctx>,
+    /// R56 to R59 (AZ-0165): the keys of a dict, the name of a kind, the
+    /// conversions to an `int` and to a `float`.
+    dict_keys: Option<FunctionValue<'ctx>>,
+    type_name: Option<FunctionValue<'ctx>>,
+    str_parse_int: Option<FunctionValue<'ctx>>,
+    str_parse_float: Option<FunctionValue<'ctx>>,
     err_restore: Option<FunctionValue<'ctx>>,
     err_raise_value: Option<FunctionValue<'ctx>>,
     /// R16, the annotation check (AZ-0099, slice 4b).
@@ -1057,6 +1063,10 @@ impl<'ctx> Abi<'ctx> {
             str_slice,
             str_len,
             str_repeat,
+            dict_keys: None,
+            type_name: None,
+            str_parse_int: None,
+            str_parse_float: None,
             err_restore: None,
             err_raise_value: None,
             list_has,
@@ -1122,13 +1132,17 @@ fn raises(op: &Op) -> bool {
             }
             | Op::Call { .. }
             | Op::ErrTake
-            // R51 returns a status (AZ-0161).
+            // R51 returns a status (AZ-0161); R56 to R59 return one too (AZ-0165).
             | Op::ValueText { .. }
             // R52 to R55 return a status (AZ-0164).
             | Op::StrGet { .. }
             | Op::StrSlice { .. }
             | Op::StrLen { .. }
             | Op::StrRepeat { .. }
+            | Op::DictKeys { .. }
+            | Op::TypeName { .. }
+            | Op::StrParseInt { .. }
+            | Op::StrParseFloat { .. }
             | Op::DynCall { .. }
             | Op::Print { .. }
             | Op::DynBinop { .. }
@@ -1422,6 +1436,31 @@ pub fn lower_module_with_releases<'ctx>(
         ),
         None,
     ));
+    // R56 to R59 (AZ-0165): the conversions of the built-ins.
+    {
+        let ptr = BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default()));
+        let status = Some(BasicTypeEnum::IntType(abi.i32));
+        abi.dict_keys = Some(module.add_function(
+            abi::R56_DICT_KEYS,
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
+            None,
+        ));
+        abi.type_name = Some(module.add_function(
+            abi::R57_TYPE_NAME,
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
+            None,
+        ));
+        abi.str_parse_int = Some(module.add_function(
+            abi::R58_STR_PARSE_INT,
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
+            None,
+        ));
+        abi.str_parse_float = Some(module.add_function(
+            abi::R59_STR_PARSE_FLOAT,
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
+            None,
+        ));
+    }
     // R51 (AZ-0161): the text of a value as a managed string.
     abi.value_text = Some(module.add_function(
         abi::R51_VALUE_TEXT,
@@ -2806,6 +2845,79 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(Val::Box(result))
     }
 
+    /// R56 to R59 on a box: the operand box is stored to a slot of the entry
+    /// block so that its address can be passed (4.3), the service is called
+    /// with `prefix` naming its slots, and the status is tested before the
+    /// result is read. The result carries a handle of the frame (`dict.keys`
+    /// and `type.name`: stored in the slot of the result as the concatenation
+    /// stores it); a parse answers a box that carries none.
+    fn boxed_service(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        operand: &ValueId,
+        prefix: &str,
+        service: Option<FunctionValue<'ctx>>,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        self.service_on_box(defined, operand, prefix, service, position, true)
+    }
+
+    /// R58 or R59 on a box: the conversion answers an `int` or a `float` box
+    /// that carries no handle.
+    fn parsed_box(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        operand: &ValueId,
+        service: Option<FunctionValue<'ctx>>,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        self.service_on_box(defined, operand, "str.parse", service, position, false)
+    }
+
+    /// The body shared by the services of a box (R56 to R59); `handle` says
+    /// whether the result carries a handle of the frame. The loaded result is
+    /// named after the value it defines.
+    fn service_on_box(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        operand: &ValueId,
+        prefix: &str,
+        service: Option<FunctionValue<'ctx>>,
+        position: &str,
+        handle: bool,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let boxed = self.boxed_operand(operand, position)?;
+        let source = self.box_slot(boxed, &format!("{prefix}.in."), position)?;
+        let out = self.entry_alloca(self.abi.value, &format!("{prefix}.out."))?;
+        let service =
+            service.ok_or_else(|| self.internal(position, "the service is not declared"))?;
+        let call = self
+            .builder
+            .build_call(service, &[self.ctx().into(), source.into(), out.into()], "")
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let name = defined.map_or("converted", ValueId::as_str);
+        let result = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        if handle {
+            let handle = self
+                .builder
+                .build_extract_value(result, 1, "")
+                .map_err(|error| self.llvm(position, error))?
+                .into_int_value();
+            let handle_slot = self.handle_slot(defined, position)?;
+            self.release_before_store(defined, handle_slot, position)?;
+            self.builder
+                .build_store(handle_slot, handle)
+                .map_err(|error| self.llvm(position, error))?;
+        }
+        Ok(Val::Box(result))
+    }
+
     fn branch_on_error(
         &mut self,
         status: IntValue<'ctx>,
@@ -3098,6 +3210,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     // A scalar value, a slice and a repetition of a string are
                     // managed strings whose handle the function releases (AZ-0164).
                     (Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. }, _) => true,
+                    // The keys of a dict and the name of a kind carry a handle the function releases (AZ-0165).
+                    (Op::DictKeys { .. }, _) => true,
+                    (Op::TypeName { .. }, _) => true,
                     (Op::Call { .. }, Some(Type::Str)) => self.plan.built.contains(result.as_str()),
                     // The box a call through a value returns may carry a
                     // handle (AZ-0066).
@@ -6577,6 +6692,25 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     "str.repeat.out.",
                     position,
                 )?;
+                define(self, value);
+            }
+            // The conversions of the built-ins (AZ-0165): R56 to R59.
+            Op::DictKeys { dict } => {
+                let value =
+                    self.boxed_service(result, dict, "dict.keys", self.abi.dict_keys, position)?;
+                define(self, value);
+            }
+            Op::TypeName { operand } => {
+                let value =
+                    self.boxed_service(result, operand, "type.name", self.abi.type_name, position)?;
+                define(self, value);
+            }
+            Op::StrParseInt { operand } => {
+                let value = self.parsed_box(result, operand, self.abi.str_parse_int, position)?;
+                define(self, value);
+            }
+            Op::StrParseFloat { operand } => {
+                let value = self.parsed_box(result, operand, self.abi.str_parse_float, position)?;
                 define(self, value);
             }
             // The list forms (AZ-0099, slice 4b): the calls of R23 to R27.

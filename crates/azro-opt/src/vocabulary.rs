@@ -144,6 +144,10 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         | Op::StrSlice { .. }
         | Op::StrLen { .. }
         | Op::StrRepeat { .. }
+        | Op::DictKeys { .. }
+        | Op::TypeName { .. }
+        | Op::StrParseInt { .. }
+        | Op::StrParseFloat { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. }

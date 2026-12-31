@@ -631,6 +631,11 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
             Some(Sym::Tainted("str.*".to_owned()))
         }
         Op::StrLen { .. } => Some(Sym::Tainted("str.len".to_owned())),
+        // The conversions of the built-ins (AZ-0165): boxes the analysis does not model.
+        Op::DictKeys { .. } => Some(Sym::Tainted("dict.keys".to_owned())),
+        Op::TypeName { .. } => Some(Sym::Tainted("type.name".to_owned())),
+        Op::StrParseInt { .. } => Some(Sym::Tainted("str.parse_int".to_owned())),
+        Op::StrParseFloat { .. } => Some(Sym::Tainted("str.parse_float".to_owned())),
         Op::ConstNone => Some(Sym::Tainted("const.none".to_owned())),
         Op::Box { .. } => Some(Sym::Tainted("box".to_owned())),
         Op::Unbox { .. } => Some(Sym::Tainted("unbox".to_owned())),

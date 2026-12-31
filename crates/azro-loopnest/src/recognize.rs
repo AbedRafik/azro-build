@@ -679,6 +679,10 @@ impl<'a> Recognizer<'a> {
             | Op::StrSlice { .. }
             | Op::StrLen { .. }
             | Op::StrRepeat { .. } => Err(at!(Unsupported)),
+            | Op::DictKeys { .. }
+            | Op::TypeName { .. }
+            | Op::StrParseInt { .. }
+            | Op::StrParseFloat { .. } => Err(at!(Unsupported)),
             Op::Unary {
                 op: UnaryOp::INeg, ..
             } => Ok(()),
