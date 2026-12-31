@@ -1308,3 +1308,162 @@ fn a_ret_of_a_merge_of_two_built_strings_releases_the_handle_the_box_does_not_ca
     }
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
+
+/// The stores of a handle into a slot whose name starts with `slot`.
+fn stores_into(text: &str, slot: &str) -> usize {
+    text.lines()
+        .filter(|line| line.starts_with("store i64 ") && line.contains(&format!("ptr %{slot}")))
+        .count()
+}
+
+/// The stores of [`stores_into`] whose previous line is a call of R19: the
+/// handle of the execution before, released right before the store (AZ-0154).
+/// The call is matched anywhere in its line, named or not.
+fn stores_after_a_release(text: &str, slot: &str) -> usize {
+    text.lines()
+        .zip(text.lines().skip(1))
+        .filter(|(previous, store)| {
+            previous.contains(&format!("@{}", R19_RELEASE_HANDLE))
+                && store.starts_with("store i64 ")
+                && store.contains(&format!("ptr %{slot}"))
+        })
+        .count()
+}
+
+/// AZ-0154 (C2 of the review VERIFY-73, the program of V73-3): a list
+/// literal built again in a loop releases the handle of the iteration before
+/// right before its store. Before, the one slot of the literal kept every
+/// list of the loop reachable until the end of the thread.
+#[test]
+fn a_list_literal_built_again_in_a_loop_releases_the_handle_of_the_iteration_before() {
+    let _guard = lock();
+    let source = "let i = 0\nwhile i < 3\n    let xs = [i, i]\n    ? xs\n    i = i + 1\n";
+    let options = source::options("loop_list_release");
+    let compiled =
+        compile_source(source, "loop_list_release", &options).expect("the source compiles");
+    let body = function_text(&compiled.ir_before, "module");
+    let stores = stores_into(&body, "list.handle.");
+    assert_eq!(stores, 1, "{body}");
+    assert_eq!(
+        stores_after_a_release(&body, "list.handle."),
+        stores,
+        "{body}"
+    );
+    for env in RUNS {
+        let output = run_program_with_env(
+            &link_hooked(&compiled, &options),
+            PROGRAM_LIMIT_SECONDS,
+            env,
+        )
+        .expect("the program runs");
+        assert_eq!(
+            stdout_of(&output),
+            "[0, 0]\n[1, 1]\n[2, 2]\n",
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        let stderr = stderr_of(&output);
+        // One release per iteration, three, and the two of the exits.
+        assert_eq!(stderr.matches("handle-release\n").count(), 5, "{stderr}");
+        assert_eq!(stderr.replace("handle-release\n", ""), "", "{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// AZ-0154 (C1 of the review VERIFY-73, the binding test of V72-2): a direct
+/// call whose result is a function value, run again in a loop, has one slot
+/// `call.handle.`, one store of the handle it takes over, and that store is
+/// preceded by a release of the handle of the iteration before.
+#[test]
+fn a_call_whose_result_is_overwritten_in_a_loop_releases_the_handle_before_its_take_over() {
+    let _guard = lock();
+    let source = "fn make(n)\n    return () => n\nfn run()\n    let i = 0\n    while i < 3\n        \
+                  let g = make(i)\n        ? g()\n        i = i + 1\nrun()\n";
+    let options = source::options("loop_call_release");
+    let compiled =
+        compile_source(source, "loop_call_release", &options).expect("the source compiles");
+    let run = function_text(&compiled.ir_before, "run");
+    assert_eq!(
+        run.lines()
+            .filter(|line| line.contains("alloca i64") && line.contains("call.handle."))
+            .count(),
+        1,
+        "{run}"
+    );
+    let stores = stores_into(&run, "call.handle.");
+    assert_eq!(stores, 1, "{run}");
+    assert_eq!(stores_after_a_release(&run, "call.handle."), 1, "{run}");
+    for env in RUNS {
+        let output = run_program_with_env(
+            &link_hooked(&compiled, &options),
+            PROGRAM_LIMIT_SECONDS,
+            env,
+        )
+        .expect("the program runs");
+        assert_eq!(
+            stdout_of(&output),
+            "0\n1\n2\n",
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        let stderr = stderr_of(&output);
+        // One release per iteration in the loop and one at the exit of `run`.
+        assert_eq!(stderr.matches("handle-release\n").count(), 4, "{stderr}");
+        assert_eq!(stderr.replace("handle-release\n", ""), "", "{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// AZ-0154: a `for` body inside a function holding a list literal and a
+/// read by a key: each store into the slot of its instruction is preceded by
+/// the release of the handle of the iteration before.
+#[test]
+fn a_for_body_holding_a_list_literal_and_a_dict_read_releases_before_each_store() {
+    let _guard = lock();
+    let source = "fn run(d)\n    total = 0\n    for x in [1, 2, 3]\n        let xs = [x]\n        \
+                  let v = d[x]\n        total = total + v\n    return total\nd = {1: 10, 2: 20, 3: 30}\n\
+                  ? run(d)\n";
+    let options = source::options("for_body_release");
+    let compiled =
+        compile_source(source, "for_body_release", &options).expect("the source compiles");
+    let run = function_text(&compiled.ir_before, "run");
+    assert!(stores_after_a_release(&run, "list.handle.") >= 2, "{run}");
+    assert!(
+        stores_after_a_release(&run, "dict.handle.") >= 1 || stores_into(&run, "dict.handle.") == 0,
+        "{run}"
+    );
+    for env in RUNS {
+        let output = run_program_with_env(
+            &link_hooked(&compiled, &options),
+            PROGRAM_LIMIT_SECONDS,
+            env,
+        )
+        .expect("the program runs");
+        assert_eq!(stdout_of(&output), "60\n", "stderr: {}", stderr_of(&output));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(
+            stderr_of(&output).replace("handle-release\n", ""),
+            "",
+            "{}",
+            stderr_of(&output)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}

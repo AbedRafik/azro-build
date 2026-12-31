@@ -1221,3 +1221,25 @@ fn a_list_holding_a_closure_prints_and_two_closures_compare_not_equal() {
     );
     assert_eq!(&lines[1..], &["false", "true", "false"]);
 }
+
+/// AZ-0154: a loop of a thousand iterations that builds a list, a closure
+/// and the result of a `map` again on each iteration releases the handle of
+/// the iteration before each store, so the live slots stay bounded; under
+/// the hook of the collector a pause precedes every allocation and reclaims
+/// the objects of the iterations before. The last values print.
+#[test]
+fn a_long_loop_holding_a_list_a_closure_and_a_map_result_runs_natively() {
+    let source = "fn run()\n    let i = 0\n    let xs = [0, 0]\n    let g = 0\n    let ys = [0]\n    \
+                  while i < 1000\n        xs = [i, i]\n        let add = (x) => x + i\n        g = add(1)\n        \
+                  ys = xs.map(x => x + 1)\n        i = i + 1\n    ? xs\n    ? g\n    ? ys\nrun()\n";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let output = native_source_with_env(source, "loop_handles_bounded", &env);
+        assert_eq!(
+            stdout_of(&output),
+            "[999, 999]\n1000\n[1000, 1000]\n",
+            "{output:?}"
+        );
+        assert_eq!(stderr_of(&output), "", "{output:?}");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    }
+}
