@@ -341,10 +341,10 @@ use crate::lines::Lines;
 
 mod destructure_count;
 mod interpolation;
+mod leaving;
 mod pipeline;
 mod raise_text;
 mod slice_step;
-mod leaving;
 
 /// Why the translation of a function stops: a construct outside the subset,
 /// or, for a `mem explicit` function only, a diagnostic of the ownership
