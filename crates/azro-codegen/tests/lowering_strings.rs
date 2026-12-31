@@ -1506,18 +1506,6 @@ fn a_for_body_holding_a_list_literal_and_a_dict_read_releases_before_each_store(
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
-/// The text of one function of a module: from its `define` to the next one.
-fn function_text<'a>(text: &'a str, name: &str) -> &'a str {
-    let at = text
-        .find(&format!("@{name}("))
-        .unwrap_or_else(|| panic!("no function {name}"));
-    let start = text[..at].rfind("define ").expect("the definition");
-    let end = text[start..]
-        .find("\ndefine ")
-        .map_or(text.len(), |end| start + end);
-    text[start..end].trim()
-}
-
 /// The calls of `service` in the blocks of `text` whose label starts with
 /// `prefix` (AZ-0160): the IR counts them per block, since a store site
 /// names one call of the store with the payload of the value and one with
@@ -1625,7 +1613,8 @@ fn a_module_level_binding_registers_once_and_stores_into_its_slot_afterwards() {
         (
             "binding_store_in_a_loop",
             "s = \"a\" + \"b\"\nlet i = 0\nwhile i < 3\n    s = \"c\" + \"d\"\n    i = i + 1\n\
-             fn f()\n    return len(s)\n? f()\n",
+             fn f()\n    return len(s)\n? f()\n"
+                .to_owned(),
             2,
             2,
             2,
@@ -1650,7 +1639,7 @@ fn a_module_level_binding_registers_once_and_stores_into_its_slot_afterwards() {
         // slot, for a binding that owned one before.
         (
             "binding_lambda_not_registered",
-            "h = x => x * 2\nfn f()\n    return h(1)\n? f()\n",
+            "h = x => x * 2\nfn f()\n    return h(1)\n? f()\n".to_owned(),
             0,
             0,
             1,
@@ -1660,7 +1649,7 @@ fn a_module_level_binding_registers_once_and_stores_into_its_slot_afterwards() {
         // handle: the second site empties the slot at run time.
         (
             "binding_list_then_scalar",
-            "xs = [1, 2]\nxs = 5\nfn f()\n    ? xs\nf()\n? xs\n",
+            "xs = [1, 2]\nxs = 5\nfn f()\n    ? xs\nf()\n? xs\n".to_owned(),
             2,
             2,
             2,
