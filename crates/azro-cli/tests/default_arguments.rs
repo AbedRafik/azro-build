@@ -13,14 +13,21 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::NEXT_STEP;
 
 /// `azroc run` of `source`: the file, its output, its error and whether it
-/// succeeded.
+/// succeeded. The file is a new one at each call: the tests of this binary
+/// run in parallel, and one source must not overwrite another before its
+/// command is spawned.
 fn run(source: &str) -> (PathBuf, String, String, bool) {
-    let file =
-        std::env::temp_dir().join(format!("azro_default_arguments_{}.az", std::process::id()));
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+    let file = std::env::temp_dir().join(format!(
+        "azro_default_arguments_{}_{}.az",
+        std::process::id(),
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&file, source).expect("the source is written");
     let output = Command::new(env!("CARGO_BIN_EXE_azroc"))
         .arg("run")
