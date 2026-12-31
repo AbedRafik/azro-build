@@ -35,7 +35,9 @@ use azro_ir::{Function, Op, SlotDecl, Type, ValueId};
 use azro_ownership::Analysis;
 
 use lines::Lines;
-use translate::{Imports, Refusal, check_signature, implicit_parameters, stub, translate_function};
+use translate::{
+    Imports, ModuleBinding, Refusal, check_signature, implicit_parameters, stub, translate_function,
+};
 
 /// How many times the gate ([`verify_module`]) ran in this process. The tests
 /// of the single verification read it: a route that verified a file twice
@@ -893,7 +895,7 @@ fn translate_plain(
     // them, and a function reads them through `load.global`.
     let bindings = module_binding_types(module, source, lines);
     let mut slots: Vec<SlotDecl> = Vec::new();
-    let mut read: HashMap<String, Type>;
+    let mut read: HashMap<String, ModuleBinding>;
     for pass in 0..=defs.len() + 1 {
         let settled = pass == defs.len() + 1;
         let mut next = HashMap::new();
@@ -1054,13 +1056,22 @@ fn translate_plain(
 }
 
 /// The module-level bindings a function may read (AZ-0149), with the type of
-/// their value: the locals of the module body, which every top-level
-/// assignment binds. The body is translated once before the functions, with
-/// the results of the callees open; a body the translation refuses gives no
-/// binding, and a function that reads one of its names is refused as before.
-/// A value of the explicit domain or a function names no binding a function
-/// reads.
-fn module_binding_types(module: &Module, source: &str, lines: &Lines) -> HashMap<String, Type> {
+/// their value and the collection of a `dynamic` one: the locals of the
+/// module body, which every top-level assignment binds. The body is
+/// translated once before the functions, with the results of the callees
+/// open; a body the translation refuses gives no binding, and a function
+/// that reads one of its names is refused as before. A value of the explicit
+/// domain or a function names no binding a function reads. A binding whose
+/// every value in the body is a list, or is a dict, carries that collection
+/// ([`translate::Collection`]), so a function that mutates it names the
+/// right service; the functions of the file annotated `-> dict` are known to
+/// this pass as to the last one, so a dict a callee gives a binding is a dict
+/// here too.
+fn module_binding_types(
+    module: &Module,
+    source: &str,
+    lines: &Lines,
+) -> HashMap<String, ModuleBinding> {
     let (mut module_def, module_span) = module_body(module, source);
     // The import statements are not statements of the body (LANG-25).
     module_def.body.retain(|stmt| {
@@ -1074,7 +1085,15 @@ fn module_binding_types(module: &Module, source: &str, lines: &Lines) -> HashMap
         .iter()
         .map(|function| (function.def.name.clone(), function.def.params.len()))
         .collect();
-    let empty = HashMap::new();
+    let dict_callees: std::collections::HashSet<String> = module
+        .functions()
+        .iter()
+        .filter(
+            |function| matches!(&function.def.return_ty, Some(azro_ast::TypeExpr::Name(name)) if name == "dict"),
+        )
+        .map(|function| function.def.name.clone())
+        .collect();
+    let empty: HashMap<String, Type> = HashMap::new();
     let Ok(translated) = translate::translate_entry_annotated(
         &module_def,
         module_span,
@@ -1084,10 +1103,10 @@ fn module_binding_types(module: &Module, source: &str, lines: &Lines) -> HashMap
         true,
         lines,
         false,
-        &std::collections::HashSet::new(),
+        &dict_callees,
         &HashMap::new(),
         &Imports::new(),
-        &empty,
+        &HashMap::new(),
     ) else {
         return HashMap::new();
     };
@@ -1105,6 +1124,12 @@ fn module_binding_types(module: &Module, source: &str, lines: &Lines) -> HashMap
                     | Type::Dynamic
                     | Type::Union(_)
             )
+        })
+        .map(|(name, ty)| {
+            let collection = (ty == Type::Dynamic)
+                .then(|| translated.collections.get(&name).copied())
+                .flatten();
+            (name, ModuleBinding { ty, collection })
         })
         .collect()
 }
