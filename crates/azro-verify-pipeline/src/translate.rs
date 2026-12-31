@@ -385,8 +385,10 @@ fn raises(op: &Op) -> bool {
         // lowering takes the error edge, and the verifier counts `dyn.binop`
         // as raising (V6); a function that holds one has its `err` block.
         Op::DynBinop { .. } | Op::DynUnop { .. } => true,
-        // The list services return a status (R23 to R27; AZ-0099, slice 4b).
+        // The list services return a status (R23 to R27; AZ-0099, slice 4b),
+        // and R45 returns one for a tuple (AZ-0159).
         Op::ListNew { .. }
+        | Op::TupleNew { .. }
         | Op::ListLen { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
@@ -1409,7 +1411,7 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
         // refused here, before the body translates, so that the refusal names
         // the loop where it stands.
         StmtKind::For { iter, .. } => match &iter.node {
-            ExprKind::List(_) | ExprKind::Range { .. } => None,
+            ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Range { .. } => None,
             // A loop over `range(..)` (AZ-0066): the translation of the body
             // decides, as for the literal.
             ExprKind::Call { callee, args, kwargs } => match &callee.node {
@@ -2271,6 +2273,11 @@ struct Builder<'a> {
     /// their type is `dynamic`: the results of a list literal (AZ-0099,
     /// slice 4b). A name bound to one of them is the same value.
     lists: HashSet<ValueId>,
+    /// The values the translation knows to be tuples at run time although
+    /// their type is `dynamic`: the results of a tuple literal (AZ-0159). The
+    /// rules of the design refuse by name a construct that changes or slices
+    /// a tuple the translation knows.
+    tuples: HashSet<ValueId>,
     /// The values of the elements of each list literal, in order, with the
     /// values appended to it since (AZ-0121, slice 2): what `list.sum` reads
     /// to know that every element is a number. A list the translation knows
@@ -2426,6 +2433,7 @@ impl<'a> Builder<'a> {
             unknown: HashSet::new(),
             built_strings: HashSet::new(),
             lists,
+            tuples: HashSet::new(),
             dicts,
             dict_callees: dict_callees.clone(),
             list_elements: HashMap::new(),
@@ -3008,7 +3016,7 @@ impl<'a> Builder<'a> {
             ));
         }
         let known = match &iter.node {
-            ExprKind::List(_) | ExprKind::Range { .. } => true,
+            ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Range { .. } => true,
             ExprKind::Call {
                 callee,
                 args,
@@ -5838,6 +5846,39 @@ impl<'a> Builder<'a> {
         Ok(list)
     }
 
+    /// `(a, b, ...)`: `tuple.new` of the boxes of the elements (AZ-0159); the
+    /// result is a value the translation knows to be a tuple. The literal
+    /// takes the domain of a list: inside `mem explicit` it is refused under
+    /// E-MEM-MANAGED, as a list literal is.
+    fn tuple_literal(
+        &mut self,
+        items: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.list_domain("a tuple literal", span)?;
+        let mut elements = Vec::with_capacity(items.len());
+        for item in items {
+            elements.push(self.element_box(item, script)?);
+        }
+        let tuple = self.compute_typed("t", Op::TupleNew { elements }, Type::Dynamic, span);
+        self.tuples.insert(tuple.clone());
+        Ok(tuple)
+    }
+
+    /// Whether `object` is a tuple the translation knows: a literal, or a
+    /// name bound to one (AZ-0159, the refusals by name of the design).
+    fn is_tuple(&self, object: &Expr) -> bool {
+        match &object.node {
+            ExprKind::Tuple(_) => true,
+            ExprKind::Name(name) => self
+                .env
+                .get(name)
+                .is_some_and(|value| self.tuples.contains(value)),
+            _ => false,
+        }
+    }
+
     /// `xs.append(v)`: `list.append` on a list the translation knows; the
     /// value of the call is the null value, as the interpreter gives (PRN-1).
     /// The value appended joins the elements the list is known to hold.
@@ -5905,7 +5946,15 @@ impl<'a> Builder<'a> {
         let mut keys = Vec::with_capacity(entries.len());
         let mut values = Vec::with_capacity(entries.len());
         for (key, value) in entries {
-            keys.push(self.element_box(key, script)?);
+            let key_box = self.element_box(key, script)?;
+            // A tuple is unhashable (AZ-0159): refused by name.
+            if self.tuples.contains(&key_box) {
+                return Err(Outside::new(
+                    "a tuple as a key of a dict: a tuple is unhashable",
+                    key.span,
+                ));
+            }
+            keys.push(key_box);
             values.push(self.element_box(value, script)?);
         }
         let dict = self.compute_typed("t", Op::DictNew { keys, values }, Type::Dynamic, span);
@@ -5958,7 +6007,7 @@ impl<'a> Builder<'a> {
         let list = self.list_value(&value, object.span)?;
         let read = self.expr(index, script)?;
         let string_key = self.is_string(&read) || self.type_of(&read) == Type::Str;
-        if string_key && !self.is_list(&list) {
+        if string_key && !self.is_list(&list) && !self.tuples.contains(&list) {
             self.dict_domain("an index of a dict by a key", span)?;
             let key = self.boxed(&read, index.span);
             return Ok(self.compute_typed(
@@ -5987,6 +6036,13 @@ impl<'a> Builder<'a> {
     ) -> Result<(), Outside> {
         self.dict_domain("a store to an entry of a dict", span)?;
         let key = self.element_box(key, script)?;
+        // A tuple is unhashable (AZ-0159): refused by name.
+        if self.tuples.contains(&key) {
+            return Err(Outside::new(
+                "a tuple as a key of a dict: a tuple is unhashable",
+                span,
+            ));
+        }
         let value = self.element_box(value, script)?;
         self.emit(
             None,
@@ -6022,6 +6078,13 @@ impl<'a> Builder<'a> {
         // first, then the checks of the operand on the value read above.
         self.list_domain("a store to an element of a list", span)?;
         let list = self.list_value(&operand, object.span)?;
+        // A tuple is immutable (AZ-0159): the store is refused by name.
+        if self.tuples.contains(&list) {
+            return Err(Outside::new(
+                "an item assignment to a tuple: a tuple is immutable",
+                object.span,
+            ));
+        }
         let literal = match &index.node {
             ExprKind::Int(literal) => Some(*literal),
             _ => None,
@@ -6686,6 +6749,11 @@ impl<'a> Builder<'a> {
         // element; any other call whose callee is not a name stays outside the
         // subset.
         if let ExprKind::Attr { object, field } = &callee.node {
+            // A tuple has no method in the subset (AZ-0159): refused by name
+            // before the object is evaluated.
+            if self.executable() && self.is_tuple(object) {
+                return Err(Outside::new("a method call on a tuple", object.span));
+            }
             if self.executable() && field == "append" && kwargs.is_empty() && args.len() == 1 {
                 return self.list_append(object, &args[0], expr.span, script);
             }
@@ -7967,6 +8035,9 @@ impl<'a> Builder<'a> {
             // A list literal (AZ-0099, slice 4b): the boxes of its elements,
             // then `list.new`, which builds the list on the managed heap.
             ExprKind::List(items) if self.executable() => self.list_literal(items, span, script),
+            // A tuple literal (AZ-0159): the boxes of its elements, then
+            // `tuple.new`, which builds the tuple once on the managed heap.
+            ExprKind::Tuple(items) if self.executable() => self.tuple_literal(items, span, script),
             // A dict literal (AZ-0099, slice 4d): the boxes of its keys and of
             // its values, then `dict.new`.
             ExprKind::Dict(entries) if self.executable() => {
@@ -8014,6 +8085,11 @@ impl<'a> Builder<'a> {
                 // fragment, with the refusal of today.
                 match fold_str_slice(object, start.as_deref(), end.as_deref(), step.as_deref()) {
                     Some(text) => Ok(self.compute("k", Op::ConstStr(text), span)),
+                    // A tuple does not support slicing (AZ-0159): refused by
+                    // name before the object is evaluated.
+                    None if self.executable() && self.is_tuple(object) => {
+                        Err(Outside::new("a slice of a tuple", object.span))
+                    }
                     None if self.executable() => self.list_slice(
                         object,
                         start.as_deref(),

@@ -715,6 +715,7 @@ impl<'a> Recognizer<'a> {
             | Op::MemBlockRead { .. }
             | Op::MemBlockRelease { .. }
             | Op::ListNew { .. }
+            | Op::TupleNew { .. }
             | Op::ListLen { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }

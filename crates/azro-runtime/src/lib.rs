@@ -95,6 +95,14 @@ pub mod kind {
     /// kind is produced; the number is reserved for the dict container, an
     /// object of the managed heap ([`heap`]), whose layout the heap defines.
     pub const DICT: u8 = 7;
+    /// `AZVK_TUPLE` (3.3): a rooted handle to a managed tuple, in `payload`,
+    /// with nothing above the kind byte. R45 produces it (AZ-0159), R24, R25
+    /// and R33 read it as they read a list, R3 prints it through its handle,
+    /// R35 refuses it with a type error, and R19 releases its handle on every
+    /// exit of the function that built it. The number is also the kind of the
+    /// tuple container, an object of the managed heap ([`heap`]) with the
+    /// layout of a list container (the decision (440)).
+    pub const TUPLE: u8 = 8;
     /// The kind of the storage object of a list: an internal kind of the
     /// managed heap ([`heap::object`]), which no box carries. The capacity is
     /// in the data bits of its header word.
@@ -687,6 +695,10 @@ pub unsafe extern "C" fn azro_io_print_value(ctx: *mut AzroThread, value: *const
         if box_.kind() == kind::DICT {
             return print_managed_dict(ctx, box_);
         }
+        // A tuple is read through its handle as a list is (AZ-0159).
+        if box_.kind() == kind::TUPLE {
+            return print_managed_tuple(ctx, box_);
+        }
         // A closure names its descriptor through its environment (AZ-0066,
         // slice 2): the handle of the box is read by the runtime alone (M7).
         if box_.kind() == kind::FUNCTION && box_.meta & kind::FUNCTION_CLOSURE != 0 {
@@ -884,6 +896,80 @@ fn format_dict(
     formatted
 }
 
+/// R3 on a box of kind `AZVK_TUPLE` (AZ-0159): the tuple through its handle,
+/// formatted as the retired interpreter printed it, then the line. A handle
+/// that names no live tuple is an internal error.
+fn print_managed_tuple(ctx: *mut AzroThread, value: &AzroValue) -> i32 {
+    // SAFETY: `ctx` is a live thread state of this runtime (the contract of
+    // R3).
+    let text = format_tuple_box(unsafe { &mut *ctx }, value);
+    match text {
+        Ok(mut text) => {
+            // PRN-3: the value and a line.
+            text.push(b'\n');
+            write_stdout(ctx, &text)
+        }
+        Err(error) => set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "azro_io_print_value received a box of kind {} it cannot read: {}",
+                kind::TUPLE,
+                error
+            )),
+        ),
+    }
+}
+
+/// The text of the tuple the handle of `value` names, without the line.
+fn format_tuple_box(ctx: &mut AzroThread, value: &AzroValue) -> Result<Vec<u8>, String> {
+    let tuple = heap::list_of_handle(ctx, value.payload).map_err(|error| error.text())?;
+    let mut text = Vec::new();
+    format_tuple(ctx, &tuple, &mut Vec::new(), 0, &mut text)?;
+    Ok(text)
+}
+
+/// Writes the tuple `tuple` as the retired interpreter formatted it (AZ-0159):
+/// `(` and `)` around its elements joined by `, `, each formatted as a nested
+/// value; one element prints as `(item,)` and none as `()`; a tuple that is
+/// being formatted already, because a container holds it twice on one path, is
+/// `(...)`; a value nested deeper than [`MAX_FORMAT_DEPTH`] is `<...>`.
+fn format_tuple(
+    ctx: &mut AzroThread,
+    tuple: &Rooted<heap::ManagedList>,
+    active: &mut Vec<u64>,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if depth > MAX_FORMAT_DEPTH {
+        out.extend_from_slice(b"<...>");
+        return Ok(());
+    }
+    let identity = heap::list_reference(ctx, tuple)
+        .map_err(|error| error.text())?
+        .bits();
+    if active.contains(&identity) {
+        out.extend_from_slice(b"(...)");
+        return Ok(());
+    }
+    active.push(identity);
+    let count = heap::list_len(ctx, tuple).map_err(|error| error.text())?;
+    out.push(b'(');
+    let formatted = (0..count).try_for_each(|index| {
+        if index > 0 {
+            out.extend_from_slice(b", ");
+        }
+        let element = heap::list_get(ctx, tuple, index).map_err(|error| error.text())?;
+        format_element(ctx, element, active, depth + 1, out)
+    });
+    if count == 1 {
+        out.push(b',');
+    }
+    out.push(b')');
+    active.pop();
+    formatted
+}
+
 /// The depth above which the retired interpreter prints `<...>` for a value
 /// inside a container.
 const MAX_FORMAT_DEPTH: usize = 128;
@@ -956,6 +1042,12 @@ fn format_element(
             .and_then(|formatted| formatted),
             kind::DICT => heap::with_dict_reference(ctx, element.reference, |ctx, nested| {
                 format_dict(ctx, nested, active, depth, out)
+            })
+            .map_err(|error| error.text())
+            .and_then(|formatted| formatted),
+            // A tuple inside a container (AZ-0159): with its parentheses.
+            kind::TUPLE => heap::with_list_reference(ctx, element.reference, |ctx, nested| {
+                format_tuple(ctx, nested, active, depth, out)
             })
             .map_err(|error| error.text())
             .and_then(|formatted| formatted),
@@ -1370,7 +1462,7 @@ pub(crate) fn kind_name(kind: u8) -> &'static str {
         kind::NONE => "none",
         kind::LIST => "list",
         kind::DICT => "dict",
-        8 => "tuple",
+        kind::TUPLE => "tuple",
         kind::FUNCTION => "function",
         kind::NATIVE_FUNCTION => "builtin_function",
         11 => "class",
@@ -1533,6 +1625,7 @@ unsafe fn list_box(
     ctx: *mut AzroThread,
     list: *const AzroValue,
     service: &str,
+    tuple: bool,
 ) -> Result<Rooted<heap::ManagedList>, i32> {
     // SAFETY: `list` points to a box borrowed for the call.
     let Some(value) = (unsafe { list.as_ref() }) else {
@@ -1543,7 +1636,7 @@ unsafe fn list_box(
         ));
     };
     let kind = value.kind();
-    if kind != kind::LIST {
+    if kind != kind::LIST && !(tuple && kind == kind::TUPLE) {
         if kind == kind::INVALID || kind >= kind::LIST_STORAGE {
             return Err(set_error(
                 ctx,
@@ -1683,6 +1776,80 @@ pub unsafe extern "C" fn azro_list_new(
     })
 }
 
+/// R45: `azro_status_t azro_tuple_new(azro_thread_t* ctx, uint64_t count, const azro_value_t* elements, azro_value_t* out)`.
+///
+/// Builds a tuple of the `count` element boxes at `elements`, on the managed
+/// heap, and roots its container in a new handle slot of the calling thread;
+/// on `AZ_OK` it writes to `*out` the box of kind `AZVK_TUPLE` (8) whose
+/// `payload` is that handle, with nothing above the kind byte (AZ-0159). The
+/// contract is that of R23: every element is validated before anything is
+/// allocated (A9), a count above 1,000,000 is `AZ_ERR_SIZE_LIMIT` (13),
+/// an exhausted heap is `AZ_ERR_OUT_OF_MEMORY` (15) with nothing rooted
+/// (A4), an element it cannot store is `AZ_ERR_INTERNAL` and a target without
+/// a managed heap raises the error 14. The storage holds exactly `count`
+/// elements (the decision (445)): a tuple is never stored into after its
+/// creation. On a failure nothing is written to `out` and no handle stays
+/// registered. The handle of the container belongs to the frame that called,
+/// which releases it through R19 on every exit (the rule of the handle).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `elements` points to
+/// `count` boxes borrowed for the call; `out` is a caller-owned 16-byte slot,
+/// written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_tuple_new(
+    ctx: *mut AzroThread,
+    count: u64,
+    elements: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_tuple_new", || {
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        // 13 before anything is allocated.
+        if count as usize > heap::COLLECTION_LIMIT {
+            return set_error(
+                ctx,
+                err::SIZE_LIMIT,
+                heap::HeapError::SizeLimit {
+                    limit: heap::COLLECTION_LIMIT,
+                }
+                .text(),
+            );
+        }
+        if count > 0 && elements.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_tuple_new received a null element array")),
+            );
+        }
+        // SAFETY: `elements` points to `count` boxes borrowed for the call;
+        // a null pointer with no element is the empty slice.
+        let boxes = unsafe {
+            if count == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(elements, count as usize)
+            }
+        };
+        match heap::new_tuple(thread, boxes) {
+            Ok(tuple) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe {
+                    *out = AzroValue {
+                        meta: u64::from(kind::TUPLE),
+                        payload: tuple.handle().bits(),
+                    }
+                };
+                err::OK
+            }
+            Err(error) => error.code(),
+        }
+    })
+}
+
 /// R24: `azro_status_t azro_list_len(azro_thread_t* ctx, const azro_value_t* list, uint64_t* out)`.
 ///
 /// Writes the number of elements of the list to `*out` on `AZ_OK`: the count
@@ -1706,7 +1873,7 @@ pub unsafe extern "C" fn azro_list_len(
 ) -> i32 {
     guarded(ctx, "azro_list_len", || {
         // SAFETY: `ctx` is live and `list` points to a box, per the contract.
-        let list = match unsafe { list_box(ctx, list, "azro_list_len") } {
+        let list = match unsafe { list_box(ctx, list, "azro_list_len", true) } {
             Ok(list) => list,
             Err(code) => return code,
         };
@@ -1766,7 +1933,7 @@ pub unsafe extern "C" fn azro_list_get(
 ) -> i32 {
     guarded(ctx, "azro_list_get", || {
         // SAFETY: `ctx` is live and `list` points to a box, per the contract.
-        let list = match unsafe { list_box(ctx, list, "azro_list_get") } {
+        let list = match unsafe { list_box(ctx, list, "azro_list_get", true) } {
             Ok(list) => list,
             Err(code) => return code,
         };
@@ -1826,7 +1993,7 @@ pub unsafe extern "C" fn azro_list_set(
 ) -> i32 {
     guarded(ctx, "azro_list_set", || {
         // SAFETY: `ctx` is live and `list` points to a box, per the contract.
-        let list = match unsafe { list_box(ctx, list, "azro_list_set") } {
+        let list = match unsafe { list_box(ctx, list, "azro_list_set", false) } {
             Ok(list) => list,
             Err(code) => return code,
         };
@@ -1885,7 +2052,7 @@ pub unsafe extern "C" fn azro_list_append(
 ) -> i32 {
     guarded(ctx, "azro_list_append", || {
         // SAFETY: `ctx` is live and `list` points to a box, per the contract.
-        let list = match unsafe { list_box(ctx, list, "azro_list_append") } {
+        let list = match unsafe { list_box(ctx, list, "azro_list_append", false) } {
             Ok(list) => list,
             Err(code) => return code,
         };
@@ -2409,7 +2576,7 @@ pub unsafe extern "C" fn azro_list_has(
 ) -> i32 {
     guarded(ctx, "azro_list_has", || {
         // SAFETY: `ctx` is live and `list` points to a box, per the contract.
-        let list = match unsafe { list_box(ctx, list, "azro_list_has") } {
+        let list = match unsafe { list_box(ctx, list, "azro_list_has", true) } {
             Ok(list) => list,
             Err(code) => return code,
         };
@@ -2545,6 +2712,23 @@ pub unsafe extern "C" fn azro_value_eq(
                 internal(format_args!("azro_value_eq received no box")),
             );
         };
+        // A tuple operand is refused before any walk (AZ-0159, the decision
+        // (439)): the text of the retired interpreter, naming the operator
+        // and the kinds of the two operands.
+        if a.kind() == kind::TUPLE || b.kind() == kind::TUPLE {
+            return set_error(
+                ctx,
+                err::TYPE,
+                RuntimeError::TypeError {
+                    msg: format!(
+                        "unsupported operand types for Eq: {} and {}",
+                        kind_name(a.kind()),
+                        kind_name(b.kind())
+                    ),
+                }
+                .to_string(),
+            );
+        }
         let equal = element_of(ctx, a).and_then(|a| {
             element_of(ctx, b).and_then(|b| {
                 heap::values_equal(unsafe { &*ctx }, &a, &b).map_err(|error| record(ctx, error))
@@ -3099,7 +3283,7 @@ pub unsafe extern "C" fn azro_list_map(
 ) -> i32 {
     guarded(ctx, "azro_list_map", || {
         // SAFETY: `ctx` is live and `list` points to a box, per the contract.
-        let list = match unsafe { list_box(ctx, list, "azro_list_map") } {
+        let list = match unsafe { list_box(ctx, list, "azro_list_map", false) } {
             Ok(list) => list,
             Err(code) => return code,
         };
@@ -4485,5 +4669,63 @@ mod tests {
         out.clear();
         write_repr_string(b"", &mut out);
         assert_eq!(out, b"''");
+    }
+
+    /// AZ-0159: R35 refuses a tuple operand before any walk with the text of
+    /// the retired interpreter, naming the operator and the kinds of the two
+    /// operands (the decision (439)); R26 and R27 stay strict on a tuple box
+    /// (`expected list, got tuple`); nothing is written to a slot of a result.
+    /// These refusals need no heap.
+    #[test]
+    fn the_equality_refuses_a_tuple_and_the_store_services_stay_strict() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let tuple = boxed(kind::TUPLE, 0, 8);
+        let list = boxed(kind::LIST, 0, 8);
+        let int = boxed(kind::INT, 0, 1);
+        let mut byte = 5u8;
+        let mut out = AzroValue {
+            meta: 7,
+            payload: 9,
+        };
+        let stale = if heap::HEAP_SUPPORTED {
+            err::INTERNAL
+        } else {
+            err::UNSUPPORTED
+        };
+        // SAFETY: `ctx` is live and owned by this test; the boxes are local.
+        unsafe {
+            assert_eq!(
+                azro_value_eq(&mut *ctx, &tuple, &tuple, &mut byte),
+                err::TYPE
+            );
+            assert_eq!(
+                ctx.text,
+                "type error: unsupported operand types for Eq: tuple and tuple"
+            );
+            assert_eq!(byte, 5, "written only on AZ_OK");
+            assert_eq!(
+                azro_value_eq(&mut *ctx, &list, &tuple, &mut byte),
+                err::TYPE
+            );
+            assert_eq!(
+                ctx.text,
+                "type error: unsupported operand types for Eq: list and tuple"
+            );
+            assert_eq!(azro_value_eq(&mut *ctx, &tuple, &int, &mut byte), err::TYPE);
+            assert_eq!(
+                ctx.text,
+                "type error: unsupported operand types for Eq: tuple and int"
+            );
+            assert_eq!(azro_list_set(&mut *ctx, &tuple, 0, &int), err::TYPE);
+            assert_eq!(ctx.text, "type error: expected list, got tuple");
+            assert_eq!(azro_list_append(&mut *ctx, &tuple, &int), err::TYPE);
+            assert_eq!(ctx.text, "type error: expected list, got tuple");
+            // R24, R25 and R33 admit the tuple box: the stale handle is
+            // refused by the heap alone.
+            assert_eq!(azro_list_get(&mut *ctx, &tuple, 0, &mut out), stale);
+            assert_eq!((out.meta, out.payload), (7, 9));
+        }
+        assert_eq!(kind_name(kind::TUPLE), "tuple");
     }
 }

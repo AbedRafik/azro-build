@@ -379,6 +379,20 @@ impl FnBuilder {
         )
     }
 
+    /// `%t = tuple.new [%a, ...] -> dynamic` (AZ-0159): the function raises
+    /// (V6). The result is the box `AZVK_TUPLE` of a handle the function
+    /// releases on every exit.
+    pub fn tuple_new(&mut self, elements: &[&ValueId]) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::TupleNew {
+                elements: elements.iter().map(|element| (*element).clone()).collect(),
+            },
+            None,
+            Some(Type::Dynamic),
+        )
+    }
+
     /// `%e = list.get %l, %i -> dynamic`: the function raises (V6). The
     /// result is the box of the element, which may carry a handle.
     pub fn list_get(&mut self, list: &ValueId, index: &ValueId) -> ValueId {
