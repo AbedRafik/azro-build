@@ -152,6 +152,8 @@ pub const ACCEPTED_L1: &[&str] = &[
     // A step of zero: the first case that prints before a recorded error
     // (AZ-0155).
     "slice_step_zero",
+    // The rule of a step of zero for a string, the rule of a list (AZ-0180).
+    "slice_string_step_zero",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

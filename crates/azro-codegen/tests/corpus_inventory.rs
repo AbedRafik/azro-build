@@ -434,6 +434,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "slice_step_zero",
         "accepted from source by the native entry (AZ-0155): a step of zero ends the path with `raise.err` of the code 9 and `value error: slice step cannot be zero`, restored through R43 after the bounds were read; the driver waits for its hand-built fixture",
     ),
+    (
+        "slice_string_step_zero",
+        "accepted from source by the native entry (AZ-0180): a step of zero of a slice of a string is no longer refused by name; the slice translates to one `str.slice` and R53 raises the code 9, `value error: slice step cannot be zero`, at run time, after the bounds were evaluated, as the slice of a list does",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another

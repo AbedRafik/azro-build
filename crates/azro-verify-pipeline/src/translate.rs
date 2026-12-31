@@ -267,10 +267,12 @@
 //! through R25 and appends it through R27. The step is a non-zero integer
 //! literal. A bound is an `int` value, 0 or 1 for a `bool`, and a value of
 //! another kind is unboxed through R16, which raises the recorded type
-//! error. A step of zero raises at run time, after the bounds, through
-//! `raise.err` of the code 9 and `value error: slice step cannot be zero`
-//! (AZ-0155, the decision (500)) for a list; a slice of a string keeps the
-//! refusal by name until a card aligns the two (AZ-0164, the decision (493)).
+//! error. A step of zero raises at run time, after the bounds, with the code
+//! 9 and `value error: slice step cannot be zero` (AZ-0155, the decision
+//! (500)): for a list through the `raise.err` the translation emits, for a
+//! string through R53 once the bounds were evaluated (AZ-0180, the decision
+//! (537)): the slice of a string follows the slice of a list, and the step
+//! of zero is refused by name for neither.
 //! A slice of a value the translation does not know to be a list and a step
 //! that is not an integer literal are refused by name. The index, the slice,
 //! the repetition with `*` and `len` of a string the translation knows build
@@ -2390,9 +2392,12 @@ fn slice_bounds(n: i64, start: Option<i64>, end: Option<i64>, step: i64) -> (i64
 /// Folds `object[start:end:step]` to the bytes of its result when `object`
 /// is a `str` literal and the written bounds and the step are integer
 /// literals: the unit is the Unicode scalar value. `None` when the
-/// interpreter raises, which for such a slice is a step of 0 (`value error:
-/// slice step cannot be zero`), and when the operand, a bound or the step is
-/// not a literal: the slice then stays outside the fragment. The walk is
+/// interpreter raises, which for such a slice is a step of 0, and when the
+/// operand, a bound or the step is not a literal: the slice then stays
+/// outside the fragment. The step of zero is the rule of both slices
+/// (AZ-0180): on the native path the slice is translated and R53 raises the
+/// error 9, `value error: slice step cannot be zero`, at run time, as the
+/// slice of a list does. The walk is
 /// that of the string branch of `do_slice` (interp:2968-3024): `object[i]`,
 /// `object[i + step]`, ... while `i` has not passed the stop, and it ends
 /// when `i + step` overflows. The loop runs at most once per scalar value of
