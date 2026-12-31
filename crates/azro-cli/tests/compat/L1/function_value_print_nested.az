@@ -1,0 +1,7 @@
+# Freezes the print of a nested function used as a value: the reference writes its name.
+fn outer()
+    fn inner(n)
+        return n + 1
+    ? inner
+    ? inner(1)
+outer()

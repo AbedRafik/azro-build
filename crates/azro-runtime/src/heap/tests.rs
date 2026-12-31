@@ -5963,6 +5963,8 @@ mod function_values {
             params: param as *const AzroParam,
             entry: Some(entry),
             env: std::ptr::null_mut::<c_void>(),
+            print_name: std::ptr::null(),
+            print_name_len: 0,
         }))
     }
 
@@ -6486,6 +6488,8 @@ mod closures {
             params: param as *const AzroParam,
             entry: Some(entry),
             env: std::ptr::null_mut::<c_void>(),
+            print_name: std::ptr::null(),
+            print_name_len: 0,
         }))
     }
 
@@ -7052,6 +7056,8 @@ mod classes {
             params: leaked.as_ptr(),
             entry: Some(entry),
             env: std::ptr::null_mut::<c_void>(),
+            print_name: std::ptr::null(),
+            print_name_len: 0,
         }))
     }
 
@@ -8048,6 +8054,8 @@ mod raised_values {
             params: std::ptr::null(),
             entry: Some(never_called as AzroEntry),
             env: std::ptr::null_mut::<c_void>(),
+            print_name: std::ptr::null(),
+            print_name_len: 0,
         }))
     }
 

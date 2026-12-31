@@ -181,6 +181,8 @@ pub(super) fn names_scenario() {
         params: std::ptr::null(),
         entry: None,
         env: std::ptr::null_mut(),
+        print_name: std::ptr::null(),
+        print_name_len: 0,
     };
     let address = (&descriptor as *const AzroFnDesc) as u64;
     let function = AzroValue {

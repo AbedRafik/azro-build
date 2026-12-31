@@ -340,6 +340,31 @@ const DYNAMIC_ENTRY_PREFIX: &str = "azro_dy_";
 /// the module (4.4).
 const DESCRIPTOR_PREFIX: &str = "azro.fn_desc.";
 
+/// The name the print of a function value writes (AZ-0187): the source name
+/// of a `fn`, a function of the file under its name and a nested one under
+/// the name the translation lifts it to, `<fn inner L:C>`; `None` for a
+/// lambda, `<lambda L:C>`, which prints the name of its lifted function.
+fn print_name(name: &str) -> Option<&str> {
+    let nested = name.strip_prefix("<fn ")?;
+    let (source, _) = nested.rsplit_once(' ')?;
+    Some(source)
+}
+
+#[cfg(test)]
+mod print_name_tests {
+    use super::print_name;
+
+    /// A function of the file prints its name, a nested function the source
+    /// name its module name carries, and a lambda has no print name.
+    #[test]
+    fn the_print_name_is_the_source_name_of_a_fn() {
+        assert_eq!(print_name("f"), Some("f"));
+        assert_eq!(print_name("<fn inner 3:5>"), Some("inner"));
+        assert_eq!(print_name("<lambda 3:5>"), None);
+        assert_eq!(print_name("<fn "), None);
+    }
+}
+
 /// The one-line textual form of an instruction, without its location, for
 /// diagnostics.
 fn instruction_text(instruction: &Instruction) -> String {
@@ -601,6 +626,9 @@ impl<'ctx> Abi<'ctx> {
                 ptr.into(),
                 ptr.into(),
                 ptr.into(),
+                // The print name and its byte length (AZ-0187).
+                ptr.into(),
+                i64.into(),
             ],
         );
         // The static class descriptor of a class of the module and its tables
@@ -2127,6 +2155,22 @@ fn initialise_descriptor<'ctx>(
         table.set_constant(true);
         table.as_pointer_value()
     };
+    // The name the print of the function value writes (AZ-0187): the source
+    // name of a `fn`, none for a lambda.
+    let (print_name, print_name_len) = match print_name(name) {
+        Some(source) => {
+            let bytes = source.as_bytes();
+            let global = module.add_global(abi.i8.array_type(bytes.len() as u32), None, "");
+            global.set_initializer(&context.const_string(bytes, false));
+            global.set_linkage(Linkage::Private);
+            global.set_constant(true);
+            (
+                global.as_pointer_value().into(),
+                abi.i64.const_int(bytes.len() as u64, false).into(),
+            )
+        }
+        None => (abi.ptr.const_null().into(), abi.i64.const_zero().into()),
+    };
     descriptor.set_initializer(&abi.fn_desc.const_named_struct(&[
         name_global.as_pointer_value().into(),
         abi.i64.const_int(bytes.len() as u64, false).into(),
@@ -2134,6 +2178,8 @@ fn initialise_descriptor<'ctx>(
         params.into(),
         entry.as_global_value().as_pointer_value().into(),
         abi.ptr.const_null().into(),
+        print_name,
+        print_name_len,
     ]));
     descriptor.set_linkage(Linkage::Private);
     descriptor.set_constant(true);

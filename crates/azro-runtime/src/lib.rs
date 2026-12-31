@@ -84,8 +84,10 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// the marker takes a minor version (the decision (456)). The services R56
 /// to R59 (AZ-0165) are additions too: the marker takes a second one, and
 /// the services R52 to R55 of a string (AZ-0164; the decisions (495) and
-/// (521)) a third.
-pub const ABI_MINOR_VERSION: i32 = 3;
+/// (521)) a third. The print name of a descriptor of a function (AZ-0187;
+/// the decision (551)) is an optional field at its end that R3 alone reads:
+/// the marker takes a fourth one.
+pub const ABI_MINOR_VERSION: i32 = 4;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -337,6 +339,13 @@ pub struct AzroFnDesc {
     pub entry: Option<AzroEntry>,
     /// Zero in version 1.
     pub env: *mut c_void,
+    /// The name the print of a function value writes (R3) when the definition
+    /// has a source name, a `fn` of the file or a nested one (AZ-0187);
+    /// null when it has none, a lambda or a native function, whose print
+    /// reads `name`.
+    pub print_name: *const u8,
+    /// The byte length of the print name; zero when it is absent.
+    pub print_name_len: u64,
 }
 
 /// `azro_class_field_t`: the name of one field of a class, in static storage.
@@ -5240,6 +5249,8 @@ mod error_entries {
             params: std::ptr::null(),
             entry: None,
             env: std::ptr::null_mut(),
+            print_name: std::ptr::null(),
+            print_name_len: 0,
         }))
     }
 
@@ -5307,6 +5318,56 @@ mod error_entries {
             assert_eq!(
                 ctx.text,
                 format!("type error: {}", String::from_utf8_lossy(&text))
+            );
+        }
+    }
+
+    /// The static descriptor of a lifted nested function, as the lowering
+    /// emits one: its `name` is the module name of the function and its
+    /// print name the source name of the `fn` (AZ-0187).
+    fn inner() -> &'static AzroFnDesc {
+        Box::leak(Box::new(AzroFnDesc {
+            name: b"<fn inner 3:5>".as_ptr(),
+            name_len: 14,
+            param_count: 0,
+            params: std::ptr::null(),
+            entry: None,
+            env: std::ptr::null_mut(),
+            print_name: b"inner".as_ptr(),
+            print_name_len: 5,
+        }))
+    }
+
+    /// The print of a function value (R3) reads the print name of its
+    /// descriptor when it carries one, the source name of a `fn`: a nested
+    /// function prints `<function inner>`. A lambda, whose descriptor carries
+    /// none, prints the name of its lifted function, `<function <lambda
+    /// L:C>>`, and a function of the file its name (AZ-0187).
+    #[test]
+    fn a_function_value_prints_the_print_name_of_its_descriptor_or_its_name() {
+        let lambda = AzroFnDesc {
+            name: b"<lambda 1:2>".as_ptr(),
+            name_len: 12,
+            param_count: 0,
+            params: std::ptr::null(),
+            entry: None,
+            env: std::ptr::null_mut(),
+            print_name: std::ptr::null(),
+            print_name_len: 0,
+        };
+        for (descriptor, printed) in [
+            (inner(), "<function inner>"),
+            (twice(), "<function twice>"),
+            (&lambda, "<function <lambda 1:2>>"),
+        ] {
+            let value = AzroValue {
+                meta: u64::from(kind::FUNCTION),
+                payload: descriptor as *const AzroFnDesc as u64,
+            };
+            let mut ctx = context();
+            assert_eq!(
+                value_text(&mut ctx, &value).expect("the function is spelled"),
+                printed.as_bytes()
             );
         }
     }
@@ -5486,15 +5547,15 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_1_3() {
+    fn abi_version_is_1_4() {
         // The services R46 to R50 and the code 19 are additions (AZ-0158):
         // the marker takes a minor version (the decision (456)). The services
         // R52 to R55 of a string are additions (AZ-0164; the decisions (495)
         // and (521)): the marker takes the minor version 3, after 2 for R56
         // to R59 (AZ-0165): the order of the merges decided the number.
-        assert_eq!(ABI_VERSION_1, 65539);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 3));
-        assert_eq!(azro_abi_version_1, 65539);
+        assert_eq!(ABI_VERSION_1, 65540);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 4));
+        assert_eq!(azro_abi_version_1, 65540);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 
