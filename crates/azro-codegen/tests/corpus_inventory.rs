@@ -640,7 +640,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("for_dict", &FOR_COLLECTION, 5, 1),
     refused("for_string", &FOR_COLLECTION, 2, 1),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
-    refused("for_string", &FOR_COLLECTION, 2, 1),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
     refused("null_value", &NONE_VALUE, 3, 3),
     refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
@@ -661,7 +660,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("string_escape_non_hex_digit", &STRING_ESCAPE, 3, 4),
     refused("string_escape_short_digits", &STRING_ESCAPE, 3, 4),
     refused("string_escape_surrogate", &STRING_ESCAPE, 3, 4),
-    refused("syntax_multiline_string", &BUILT_IN, 6, 3),
     refused("syntax_string_methods", &METHOD_CALL, 2, 3),
     refused("syntax_type_and_conversion", &BUILT_IN, 2, 3),
 ];

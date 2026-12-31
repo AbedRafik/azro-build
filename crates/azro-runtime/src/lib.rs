@@ -5420,12 +5420,14 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_1_1() {
+    fn abi_version_is_1_2() {
         // The services R46 to R50 and the code 19 are additions (AZ-0158):
-        // the marker takes a minor version (the decision (456)).
-        assert_eq!(ABI_VERSION_1, 65537);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 1));
-        assert_eq!(azro_abi_version_1, 65537);
+        // the marker takes a minor version (the decision (456)); the
+        // services R52 to R55 of a string are additions (AZ-0164; the
+        // decision (495)): the marker takes the minor version 2.
+        assert_eq!(ABI_VERSION_1, 65538);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 2));
+        assert_eq!(azro_abi_version_1, 65538);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 

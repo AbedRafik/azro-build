@@ -4306,7 +4306,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let slot = self.box_slot(self.string_box(string, position)?, "str.a.", position)?;
+        let boxed = self.string_box(string, position)?;
+        let slot = self.box_slot(boxed, "str.a.", position)?;
         let out = self.entry_alloca(self.abi.value, "str.len.")?;
         let call = self
             .builder
@@ -4345,10 +4346,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         string: &ValueId,
         rest: &[ValueId],
         tag: &str,
-        name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let slot = self.box_slot(self.string_box(string, position)?, "str.a.", position)?;
+        let boxed = self.string_box(string, position)?;
+        let slot = self.box_slot(boxed, "str.a.", position)?;
         let mut operands: Vec<IntValue<'ctx>> = Vec::with_capacity(rest.len());
         for operand in rest {
             operands.push(self.list_index(operand, position)?);
@@ -4356,7 +4357,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         let out = self.entry_alloca(self.abi.value, tag)?;
         let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
             vec![self.ctx().into(), slot.into()];
-        arguments.extend(operands.into_iter().map(IntValue::into));
+        arguments.extend(
+            operands
+                .into_iter()
+                .map(|value: IntValue<'ctx>| inkwell::values::BasicMetadataValueEnum::from(value)),
+        );
         arguments.push(out.into());
         let call = self
             .builder
@@ -4369,7 +4374,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         self.branch_on_error(status, position)?;
         let boxed = self
             .builder
-            .build_load(self.abi.value, out, name)
+            .build_load(self.abi.value, out, tag)
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
         let handle = self.carried_handle(boxed, position)?;
@@ -6539,7 +6544,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     string,
                     &[index.clone()],
                     "str.get.out.",
-                    &name,
                     position,
                 )?;
                 define(self, value);
@@ -6556,7 +6560,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     string,
                     &[start.clone(), stop.clone(), step.clone()],
                     "str.slice.out.",
-                    &name,
                     position,
                 )?;
                 define(self, value);
@@ -6572,7 +6575,6 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     string,
                     &[count.clone()],
                     "str.repeat.out.",
-                    &name,
                     position,
                 )?;
                 define(self, value);

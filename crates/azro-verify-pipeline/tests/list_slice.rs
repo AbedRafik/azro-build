@@ -168,10 +168,10 @@ fn an_operand_the_translation_does_not_know_to_be_a_list_is_refused_by_name() {
     refused("? 5[0:1]\n", "a slice of an `int`");
     refused("? 1.5[0:1]\n", "a slice of a `float`");
     refused("d = {}\n? d[0:1]\n", "a slice of a dict");
-    refused("s = \"abc\"\n? s[1:3]\n", "a slice of a `str` value");
+    // The slice of a `str` value translates since AZ-0164 (`string_services.rs`).
     refused(
         "fn f(x)\n    return \"abc\"[::x]\n\n? f(1)\n",
-        "a slice of a `str` value",
+        "a slice whose step is not an integer literal",
     );
     // A box of an unknown kind: a value read from a dict, the parameter of
     // a lambda without annotation, the result of a callee (which `len`

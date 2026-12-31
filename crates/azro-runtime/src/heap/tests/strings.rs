@@ -123,6 +123,7 @@ pub(super) fn services_scenario() {
 
     /// R52 on `s`, then the release of its handle.
     fn get(ctx: &mut AzroThread, s: &AzroValue, index: i64) -> (i32, Vec<u8>) {
+        let before = ctx.roots().live_slots();
         let mut out = out_slot();
         // SAFETY: `ctx` is live and bound; `s` is a box and `out` the caller's slot.
         let status = unsafe { azro_str_get(ctx, s, index, &mut out) };
@@ -132,9 +133,9 @@ pub(super) fn services_scenario() {
         }
         assert_eq!(out.kind(), kind::STR);
         assert_eq!((out.meta >> 8) as usize, bytes_of(ctx, &out).len());
-        assert_eq!(ctx.roots().live_slots(), 1, "R52 roots one handle");
+        assert_eq!(ctx.roots().live_slots(), before + 1, "R52 roots one handle");
         release(ctx, &out);
-        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(ctx.roots().live_slots(), before);
         (status, {
             let mut again = out_slot();
             // SAFETY: as above.
@@ -147,6 +148,7 @@ pub(super) fn services_scenario() {
 
     /// R53 on `s`, then the release of its handle.
     fn slice(ctx: &mut AzroThread, s: &AzroValue, start: i64, stop: i64, step: i64) -> Vec<u8> {
+        let before = ctx.roots().live_slots();
         let mut out = out_slot();
         // SAFETY: as above.
         let status = unsafe { azro_str_slice(ctx, s, start, stop, step, &mut out) };
@@ -154,32 +156,34 @@ pub(super) fn services_scenario() {
         assert_eq!(out.kind(), kind::STR);
         let bytes = bytes_of(ctx, &out);
         assert_eq!((out.meta >> 8) as usize, bytes.len());
-        assert_eq!(ctx.roots().live_slots(), 1, "R53 roots one handle");
+        assert_eq!(ctx.roots().live_slots(), before + 1, "R53 roots one handle");
         release(ctx, &out);
-        assert_eq!(ctx.roots().live_slots(), 0);
+        assert_eq!(ctx.roots().live_slots(), before);
         bytes
     }
 
     /// R55 on `s`, its box kept: the caller releases it.
     fn repeat(ctx: &mut AzroThread, s: &AzroValue, count: i64) -> AzroValue {
+        let before = ctx.roots().live_slots();
         let mut out = out_slot();
         // SAFETY: as above.
         let status = unsafe { azro_str_repeat(ctx, s, count, &mut out) };
         assert_eq!(status, err::OK, "{}", ctx.text);
         assert_eq!(out.kind(), kind::STR);
-        assert_eq!(ctx.roots().live_slots(), 1, "R55 roots one handle");
+        assert_eq!(ctx.roots().live_slots(), before + 1, "R55 roots one handle");
         out
     }
 
     let mut ctx = thread();
     let text = static_box(b"h\xc3\xa9llo");
     let length = |ctx: &mut AzroThread, s: &AzroValue| {
+        let before = ctx.roots().live_slots();
         let mut out = out_slot();
         // SAFETY: as above.
         let status = unsafe { azro_str_len(ctx, s, &mut out) };
         assert_eq!(status, err::OK, "{}", ctx.text);
         assert_eq!(out.kind(), kind::INT);
-        assert_eq!(ctx.roots().live_slots(), 0, "R54 roots nothing");
+        assert_eq!(ctx.roots().live_slots(), before, "R54 roots nothing");
         out.payload as i64
     };
     assert_eq!(length(&mut ctx, &text), 5);
@@ -211,19 +215,23 @@ pub(super) fn services_scenario() {
     // backwards walk from 4 down to 2 included, and bounds out of range.
     assert_eq!(slice(&mut ctx, &text, 0, 5, 1), b"h\xc3\xa9llo");
     assert_eq!(slice(&mut ctx, &text, 0, 5, 2), b"hlo");
-    assert_eq!(slice(&mut ctx, &text, 4, 1, -1), b"oll\xc3\xa9");
+    assert_eq!(slice(&mut ctx, &text, 4, 1, -1), b"oll");
     assert_eq!(slice(&mut ctx, &text, 10, 20, 1), b"");
     assert_eq!(slice(&mut ctx, &text, -1, -1, -1), b"");
     assert_eq!(slice(&mut ctx, &text, 0, 0, 1), b"");
     // A step of zero is refused, never looped on.
     let mut out = out_slot();
-    // SAFETY: as above.
+    // SAFETY: `ctx` is live and bound; `text` is a box and `out` the caller's slot.
     assert_eq!(
         unsafe { azro_str_slice(&mut *ctx, &text, 0, 5, 0, &mut out) },
         err::VALUE
     );
     assert_eq!(ctx.text, "value error: slice step cannot be zero");
-    assert_eq!(ctx.roots().live_slots(), 0);
+    assert_eq!(
+        ctx.roots().live_slots(),
+        0,
+        "the step of zero roots nothing"
+    );
     // The repetition, with a negative count and an empty operand.
     let twice = repeat(&mut ctx, &static_box(b"\xc3\xa9"), 2);
     assert_eq!(bytes_of(&mut ctx, &twice), b"\xc3\xa9\xc3\xa9");
@@ -265,38 +273,47 @@ pub(super) fn services_scenario() {
         );
         out
     };
-    let mut global = 0u64;
-    for built in [&reversed, &thrice] {
-        // SAFETY: `ctx` is live and bound; the handle names a live slot.
-        assert_eq!(
-            unsafe { azro_rt_global_register(&mut *ctx, built.payload, &mut global) },
-            err::OK,
-            "{}",
-            ctx.text
-        );
-        release(&mut ctx, built);
-    }
+    let mut reversed_global = 0u64;
+    let mut thrice_global = 0u64;
+    // SAFETY: `ctx` is live and bound; the handle names a live slot.
+    assert_eq!(
+        unsafe { azro_rt_global_register(&mut *ctx, reversed.payload, &mut reversed_global) },
+        err::OK,
+        "{}",
+        ctx.text
+    );
+    release(&mut ctx, &reversed);
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { azro_rt_global_register(&mut *ctx, thrice.payload, &mut thrice_global) },
+        err::OK,
+        "{}",
+        ctx.text
+    );
+    release(&mut ctx, &thrice);
     assert_eq!(ctx.roots().live_slots(), 0);
     let binding = AzroValue {
         meta: reversed.meta,
-        payload: global,
+        payload: reversed_global,
     };
-    let before = heap::global_load(&mut ctx, global).expect("the reference");
+    let repeated = AzroValue {
+        meta: thrice.meta,
+        payload: thrice_global,
+    };
+    let before = heap::global_load(&mut ctx, reversed_global).expect("the reference");
     assert!(heap::collect(&mut ctx).expect("the collection runs"));
-    let after = heap::global_load(&mut ctx, global).expect("the reference");
+    let after = heap::global_load(&mut ctx, reversed_global).expect("the reference");
     assert_ne!(before, after, "the string is moved by the pause");
     assert!(heap::is_live(after));
     assert_eq!(bytes_of(&mut ctx, &binding), b"oll\xc3\xa9h");
     assert_eq!(length(&mut ctx, &binding), 5);
     let (status, bytes) = get(&mut ctx, &binding, 1);
-    assert_eq!((status, bytes.as_slice()), (err::OK, &b"ll"[..]));
-    assert_eq!(ctx.pending_error, err::OK);
-    heap::global_release(&mut ctx, global).expect("the release");
-    // The repetition under the global slot of the second register: a
-    // binding alone roots it.
-    let again = AzroValue {
-        meta: thrice.meta,
-        payload: global,
-    };
-    let _ = again;
+    assert_eq!((status, bytes.as_slice()), (err::OK, &b"l"[..]));
+    assert_eq!(bytes_of(&mut ctx, &repeated), b"ababab");
+    assert_eq!(length(&mut ctx, &repeated), 6);
+    // The slot of the pending error keeps the error 13 of the refusal above:
+    // a successful service clears nothing.
+    assert_eq!(ctx.pending_error, err::SIZE_LIMIT);
+    heap::global_release(&mut ctx, reversed_global).expect("the release");
+    heap::global_release(&mut ctx, thrice_global).expect("the release");
 }

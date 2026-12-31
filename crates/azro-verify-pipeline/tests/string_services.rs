@@ -121,6 +121,19 @@ fn a_str_parameter_a_concatenation_and_a_slice_chain_the_forms() {
     no_list_form(&ops);
 }
 
+/// Inside a function, `for c in "abc"` is an index loop over `str.len` with
+/// `str.get`, never a list built from the characters (at the top level the
+/// loop over a string stays refused, a recorded limit of AZ-0164).
+#[test]
+fn a_for_over_a_string_inside_a_function_is_an_index_loop() {
+    let ops = ops(&accepted(
+        "fn f()\n    for c in \"abc\"\n        ? c\n    return 0\nf()\n",
+    ));
+    assert_eq!(count(&ops, is_str_len), 1, "{ops:?}");
+    assert_eq!(count(&ops, is_str_get), 1, "{ops:?}");
+    no_list_form(&ops);
+}
+
 /// An index of a box of unstated kind keeps the rule of a list: `list.get`,
 /// dispatched on the kind byte at run time.
 #[test]

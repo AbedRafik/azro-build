@@ -197,11 +197,17 @@ fn scalar_at(bytes: &[u8], index: i64) -> Option<usize> {
 /// start otherwise; `None` when the string ends first. The walk costs one
 /// read per scalar value it crosses, so a slice costs the length of its walk.
 fn moved(bytes: &[u8], from: usize, by: i64) -> Option<usize> {
+    let mut at = Some(from);
     if by >= 0 {
-        (0..by as usize).try_fold(from + 1, |at, _| next_lead(bytes, at))
+        for _ in 0..by as usize {
+            at = at.and_then(|at| next_lead(bytes, at + 1));
+        }
     } else {
-        (0..by.unsigned_abs()).try_fold(from, |at, _| previous_lead(bytes, at))
+        for _ in 0..by.unsigned_abs() {
+            at = at.and_then(|at| previous_lead(bytes, at));
+        }
     }
+    at
 }
 
 /// The bytes of the scalar value whose leading byte is at `at` of `bytes`;
@@ -228,8 +234,9 @@ fn scalar_bytes(bytes: &[u8], at: usize) -> Result<&[u8], Stop> {
 
 /// The bytes of `bytes[start..stop:step]` in scalar values, for the bounds
 /// the caller settled as the translation settles them for a list
-/// (`slice_bounds`): `start` is the first index included and `stop` the one
-/// excluded for a positive step and included for a negative one. A bound past
+/// (`slice_bounds`): /// `start` is the first index included and `stop` is excluded (an omitted stop
+/// is `n` for a positive step and `-1` for a negative one, so the index 0 is
+/// reached then). A bound past
 /// the string ends the walk and a slice never raises the error 17; an
 /// increment that overflows ends the walk too.
 fn slice_bytes(bytes: &[u8], start: i64, stop: i64, step: i64) -> Result<Vec<u8>, Stop> {
@@ -385,7 +392,10 @@ pub unsafe extern "C" fn azro_str_get(
                 let Some(position) = element_index(index, len) else {
                     return Err(Stop::Index { index, len });
                 };
-                Ok(scalar_bytes(bytes, position)?.to_vec())
+                // The index is settled in scalar values; the leading byte of that
+                // scalar value is where its bytes start.
+                let at = scalar_at(bytes, position as i64).ok_or(Stop::NotUtf8)?;
+                Ok(scalar_bytes(bytes, at)?.to_vec())
             },
         )
     })
@@ -396,8 +406,8 @@ pub unsafe extern "C" fn azro_str_get(
 /// Writes to `*out`, on `AZ_OK` alone, the box `AZVK_STR` of a new managed
 /// string holding the scalar values of `s` from `start` to `stop` by `step`,
 /// for the bounds the translation settles as it settles a slice of a list
-/// (`slice_bounds`): `start` is the first index included and `stop` the one
-/// excluded for a positive step and included for a negative one. A slice
+/// (`slice_bounds`): /// `start` is the first index included and `stop` is excluded (an omitted stop
+/// is `n` for a positive step and `-1` for a negative one). A slice
 /// never raises the error 17: a bound past the string ends the walk. A step
 /// of zero is `AZ_ERR_VALUE` (9), `value error: slice step cannot be zero`,
 /// which generated code never meets since the translation refuses it by name.
