@@ -59,8 +59,13 @@
 //! memory, never of the managed heap. The Rust services of the domain live
 //! in [`explicit`]; these two alone cross the boundary of generated code.
 
+mod conversions;
+mod dict_keys;
 pub mod explicit;
 pub mod heap;
+
+pub use conversions::{azro_str_parse_float, azro_str_parse_int, azro_type_name};
+pub use dict_keys::azro_dict_keys;
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -74,8 +79,9 @@ use heap::HeapError;
 pub const ABI_MAJOR_VERSION: i32 = 1;
 /// Minor number of the ABI (`azro_abi_version_1 & 0xffff`), section 7. The
 /// services R46 to R50 and the code 19 of the class (AZ-0158) are additions:
-/// the marker takes a minor version (the decision (456)).
-pub const ABI_MINOR_VERSION: i32 = 1;
+/// the marker takes a minor version (the decision (456)). The services R56
+/// to R59 (AZ-0165) are additions too: the marker takes a second one.
+pub const ABI_MINOR_VERSION: i32 = 2;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -4035,12 +4041,14 @@ unsafe fn class_name_of(descriptor: &AzroClassDesc) -> String {
         .unwrap_or_default()
 }
 
-/// The name of the box `value` in the error 19 on a box that is no instance
-/// (the decision (481)): the name of its class for a class box, as the
-/// `type_name` of the retired interpreter read it; the name of its kind
-/// otherwise.
+/// The name of the kind of the box `value`, as the `type_name` of the retired
+/// interpreter spelled it: the name of its class for a class box or an
+/// instance, `function <name>` and `builtin_function <name>` for a function
+/// box, and otherwise the name of its kind, `NoneType` for the null value.
+/// The error 19 (the decision (481)) and R57 name a box through it.
 fn type_name_of(ctx: &mut AzroThread, value: &AzroValue) -> String {
-    if value.kind() == kind::CLASS
+    let kind_ = value.kind();
+    if kind_ == kind::CLASS
         && let Ok(class) = heap::class_of_handle(ctx, value.payload)
         && let Ok(descriptor) = heap::class_descriptor(ctx, &class)
     {
@@ -4048,7 +4056,42 @@ fn type_name_of(ctx: &mut AzroThread, value: &AzroValue) -> String {
         // executable, as the lowering emits one per class.
         return unsafe { class_name_of(&*(descriptor as *const AzroClassDesc)) };
     }
-    kind_name(value.kind()).to_owned()
+    if kind_ == kind::INSTANCE
+        && let Ok(instance) = heap::instance_of_handle(ctx, value.payload)
+        && let Ok(class) = heap::instance_class(ctx, &instance)
+        && let Ok(descriptor) = heap::class_descriptor_of(ctx, class)
+    {
+        // SAFETY: the class word of an instance names a static class
+        // descriptor of the executable.
+        return unsafe { class_name_of(&*(descriptor as *const AzroClassDesc)) };
+    }
+    if matches!(kind_, kind::FUNCTION | kind::NATIVE_FUNCTION) {
+        // The static descriptor a function box names: the one the environment
+        // of a closure names, or the address in the payload of a plain box.
+        let descriptor = if kind_ == kind::FUNCTION && value.meta & kind::FUNCTION_CLOSURE != 0 {
+            heap::environment_descriptor(ctx, value.payload).ok()
+        } else {
+            Some(value.payload)
+        };
+        let Some(address) = descriptor.filter(|address| *address != 0) else {
+            return kind_name(kind_).to_owned();
+        };
+        // SAFETY: the payload of a function box is the address of a static
+        // descriptor (4.4), as the environment of a closure names one; the
+        // address was tested to be non-zero.
+        if let Some(name) = unsafe { descriptor_name(&*(address as *const AzroFnDesc)) } {
+            let prefix = if kind_ == kind::FUNCTION {
+                "function"
+            } else {
+                "builtin_function"
+            };
+            return format!("{prefix} {}", String::from_utf8_lossy(name));
+        }
+    }
+    if kind_ == kind::NONE {
+        return "NoneType".to_owned();
+    }
+    kind_name(kind_).to_owned()
 }
 
 /// Records the error 19 for the attribute `name` on `ty` and returns the code
@@ -5420,9 +5463,9 @@ mod tests {
     fn abi_version_is_1_1() {
         // The services R46 to R50 and the code 19 are additions (AZ-0158):
         // the marker takes a minor version (the decision (456)).
-        assert_eq!(ABI_VERSION_1, 65537);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 1));
-        assert_eq!(azro_abi_version_1, 65537);
+        assert_eq!(ABI_VERSION_1, 65538);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 2));
+        assert_eq!(azro_abi_version_1, 65538);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 

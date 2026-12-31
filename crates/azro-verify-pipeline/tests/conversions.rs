@@ -1,0 +1,141 @@
+//! The conversions of the built-ins and the loop over a dict (AZ-0165): the
+//! translation of `int`, `str`, `type` and of the string case of `float`
+//! through the forms `str.parse_int`, `str.parse_float`, `value.text` and
+//! `type.name`; a `for` over a dict iterates the snapshot of its keys,
+//! `dict.keys`, as a list; the refusals by name.
+
+use azro_ir::verify::verify_module;
+use azro_ir::{Instruction, Module, Op};
+use azro_verify_pipeline::translate_module;
+
+fn translated(source: &str) -> Result<Module, Vec<azro_verify_pipeline::TranslationDiagnostic>> {
+    let ast = azro_parser::parse(source).expect("the source parses");
+    translate_module(&ast, "conversions", source)
+}
+
+/// The ops of every function and block of the module, by row name.
+fn ops(module: &Module) -> Vec<String> {
+    module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instrs)
+        .map(|instruction: &Instruction| match &instruction.op {
+            Op::ValueText { .. } => "value.text".to_owned(),
+            Op::TypeName { .. } => "type.name".to_owned(),
+            Op::StrParseInt { .. } => "str.parse_int".to_owned(),
+            Op::StrParseFloat { .. } => "str.parse_float".to_owned(),
+            Op::DictKeys { .. } => "dict.keys".to_owned(),
+            Op::DictGet { .. } => "dict.get".to_owned(),
+            Op::ListGet { .. } => "list.get".to_owned(),
+            Op::ListLen { .. } => "list.len".to_owned(),
+            Op::ConstFloat(value) => format!("const.float {value}"),
+            other => format!("{other:?}")
+                .split(' ')
+                .next()
+                .unwrap_or("")
+                .to_owned(),
+        })
+        .collect()
+}
+
+fn count(module: &Module, op: &str) -> usize {
+    ops(module)
+        .iter()
+        .filter(|other| other.as_str() == op)
+        .count()
+}
+
+/// The refusal of `source`, as its debug text.
+fn refusal(source: &str) -> String {
+    let diagnostics = translate_module(
+        &azro_parser::parse(source).expect("the source parses"),
+        "conversions",
+        source,
+    )
+    .expect_err("the program is refused");
+    format!("{diagnostics:?}")
+}
+
+/// `for k in d` over a dict literal and over a name the translation knows
+/// to be a dict: `dict.keys` once, then the loop over a list, `list.len`
+/// and `list.get`, the body reading `d[k]` through `dict.get`.
+#[test]
+fn a_loop_over_a_dict_iterates_the_snapshot_of_its_keys() {
+    let module =
+        translated("d = {\"key\": 1}\nfor k in d\n    ? k\n    ? d[k]\n").expect("translates");
+    verify_module(&module).expect("the verifier admits it");
+    assert_eq!(count(&module, "dict.keys"), 1);
+    assert_eq!(count(&module, "list.len"), 1);
+    assert_eq!(count(&module, "list.get"), 1);
+    assert_eq!(count(&module, "dict.get"), 1);
+    let literal = translated("for k in {\"key\": 1}\n    ? k\n").expect("translates");
+    verify_module(&literal).expect("the verifier admits it");
+    assert_eq!(count(&literal, "dict.keys"), 1);
+}
+
+/// `int("12")` is `str.parse_int` of the box of the literal; `str(12)` is
+/// `value.text`; `type(1)` and `type("a")` are `type.name` of the box;
+/// `float("1.5")` keeps its constant, `float(s)` of a string value is
+/// `str.parse_float`.
+#[test]
+fn the_built_ins_translate_through_their_forms() {
+    let module =
+        translated("? int(\"12\")\n? str(12)\n? type(1)\n? type(\"a\")\n").expect("translates");
+    verify_module(&module).expect("the verifier admits it");
+    assert_eq!(count(&module, "str.parse_int"), 1);
+    assert_eq!(count(&module, "value.text"), 1);
+    assert_eq!(count(&module, "type.name"), 2);
+    let folded = translated("? float(\"1.5\")\ns = \"2.5\"\n? float(s)\n").expect("translates");
+    verify_module(&folded).expect("the verifier admits it");
+    assert_eq!(count(&folded, "const.float 1.5"), 1);
+    assert_eq!(count(&folded, "str.parse_float"), 1);
+    let numbers = translated("n = 1.9\n? int(n)\n").expect("translates");
+    verify_module(&numbers).expect("the verifier admits it");
+    assert_eq!(count(&numbers, "str.parse_int"), 1);
+}
+
+/// The refusals by name: the arity of each conversion, and `int` of a value
+/// of a kind it does not take.
+#[test]
+fn the_conversions_refuse_by_name() {
+    assert!(refusal("? int(1, 2)\n").contains("a call of `int` with 2 arguments"));
+    assert!(refusal("? str(1, 2)\n").contains("a call of `str` with 2 arguments"));
+    assert!(refusal("? type(1, 2)\n").contains("a call of `type` with 2 arguments"));
+    assert!(refusal("? int(null)\n").contains("the value `none`"));
+}
+
+/// A function of the file named as a built-in wins over the conversion.
+#[test]
+fn a_function_of_the_file_named_as_a_built_in_wins() {
+    let module = translated("fn int(x)\n    return x + 1\n? int(1)\n").expect("translates");
+    verify_module(&module).expect("the verifier admits it");
+    assert_eq!(count(&module, "str.parse_int"), 0);
+}
+
+/// The two corpus cases translate as they are written, without the colon of
+/// a block head, and pass the verifier.
+#[test]
+fn the_corpus_cases_translate() {
+    let r#loop = r#"d = {"key": 1}
+for k in d
+    ? k
+    ? d[k]
+
+scores = {"a": 1, "b": 2, "c": 3}
+count = 0
+total = 0
+for k in scores
+    count += 1
+    total += scores[k]
+? count
+? total
+"#;
+    let module = translated(r#loop).unwrap_or_else(|diagnostics| panic!("{diagnostics:?}"));
+    verify_module(&module).expect("the verifier admits it");
+    assert_eq!(count(&module, "dict.keys"), 2);
+    let built_ins =
+        translated("? int(\"12\")\n? float(\"1.5\")\n? str(12)\n? type(1)\n? type(\"a\")\n")
+            .expect("translates");
+    verify_module(&built_ins).expect("the verifier admits it");
+}

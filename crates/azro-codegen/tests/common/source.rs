@@ -69,6 +69,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     "float_int_comparisons",
     "float_literals",
     "float_nan_comparisons",
+    // The loop over a dict and the built-in conversions (AZ-0165).
+    "for_dict",
+    "syntax_type_and_conversion",
     "string_comparisons",
     "string_literals",
     "syntax_string_escapes",

@@ -165,7 +165,13 @@ pub fn row_result(op: &Op) -> Option<Type> {
         Op::StoreBox { .. } | Op::Print { .. } | Op::MemBlockRelease { .. } => None,
         Op::ListNew { .. } | Op::TupleNew { .. } | Op::ListGet { .. } => Some(Type::Dynamic),
         Op::FnRef { .. } | Op::FnClosure { .. } => Some(Type::Function),
-        Op::ClosureGet { .. } | Op::ErrTake | Op::ValueText { .. } => Some(Type::Dynamic),
+        Op::ClosureGet { .. }
+        | Op::ErrTake
+        | Op::ValueText { .. }
+        | Op::DictKeys { .. }
+        | Op::TypeName { .. }
+        | Op::StrParseInt { .. }
+        | Op::StrParseFloat { .. } => Some(Type::Dynamic),
         Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } => Some(Type::Int),
@@ -208,6 +214,10 @@ pub fn raises(op: &Op) -> bool {
         | Op::DynTruthy { .. }
         | Op::ErrTake
         | Op::ValueText { .. }
+        | Op::DictKeys { .. }
+        | Op::TypeName { .. }
+        | Op::StrParseInt { .. }
+        | Op::StrParseFloat { .. }
         | Op::Call { catch: None, .. }
         | Op::DynCall { .. }
         | Op::Print { .. }
@@ -331,7 +341,11 @@ pub fn operands(op: &Op) -> Vec<&ValueId> {
         Op::ListMap { list, callback } | Op::ListFilter { list, callback } => vec![list, callback],
         Op::DictNew { keys, values } => keys.iter().chain(values.iter()).collect(),
         Op::DictLen { dict } => vec![dict],
-        Op::ValueText { operand } => vec![operand],
+        Op::ValueText { operand }
+        | Op::DictKeys { dict: operand }
+        | Op::TypeName { operand }
+        | Op::StrParseInt { operand }
+        | Op::StrParseFloat { operand } => vec![operand],
         Op::DictGet { dict, key } | Op::DictHas { dict, key } => vec![dict, key],
         Op::ClassNew { base, .. } => base.iter().collect(),
         Op::InstanceNew { class, args } => std::iter::once(class).chain(args.iter()).collect(),

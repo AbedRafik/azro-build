@@ -1280,6 +1280,10 @@ fn reads(op: &Op) -> Vec<&ValueId> {
         | Op::Unary { operand, .. }
         | Op::Print { operand }
         | Op::ValueText { operand }
+        | Op::DictKeys { dict: operand }
+        | Op::TypeName { operand }
+        | Op::StrParseInt { operand }
+        | Op::StrParseFloat { operand }
         | Op::DynUnop { operand, .. }
         | Op::MemBlockRead { pointer: operand }
         | Op::MemBlockAlloc { value: operand, .. }
@@ -1552,8 +1556,11 @@ fn handle_store(
         (Op::Call { .. }, Some(Type::Str)) if built.contains(result) => Some(true),
         // The text of a pending error is a managed string whose handle the function releases (AZ-0157).
         (Op::ErrTake, _) => Some(true),
-        // The text of a value registers a new handle at each of its executions (AZ-0161).
+        // The text of a value registers a new handle at each of its executions (AZ-0161);
+        // the keys of a dict and the name of a kind do too (AZ-0165).
         (Op::ValueText { .. }, _) => Some(false),
+        (Op::DictKeys { .. }, _) => Some(false),
+        (Op::TypeName { .. }, _) => Some(false),
         (Op::DynCall { .. }, _) => Some(true),
         (
             Op::ListNew { .. }
