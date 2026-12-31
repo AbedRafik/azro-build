@@ -916,6 +916,62 @@ fn a_filter_whose_callback_answers_a_managed_value_runs_natively() {
     }
 }
 
+/// AZ-0066, TYPES-23: the parameter of a lambda without annotation receives a
+/// value of any kind. `x => x` gives each box back as it is: the identity
+/// prints an int, a str and the null value as the case `lists` prints them,
+/// and a filter keeps the truthy elements of the case `list_filter`; `x % 2`
+/// unboxes the element through R16, so a filter on ints keeps the even ones
+/// and a str element stops the map with the text of the interpreter; a
+/// parameter annotated `str` keeps its box; a callback that receives lists
+/// reads their length through R24 and their first element through R25.
+#[test]
+fn a_lambda_parameter_without_annotation_receives_a_value_of_any_kind() {
+    for (source, tag, expected) in [
+        (
+            "? [1, \"a\", null].map(x => x)\n",
+            "lambda_identity_map",
+            "[1, 'a', null]\n",
+        ),
+        (
+            "? [0, \"\", \"a\", null, 7].filter(x => x)\n",
+            "lambda_identity_filter",
+            "['a', 7]\n",
+        ),
+        (
+            "? [1, 2, 3, 4].filter(x => x % 2 == 0)\n",
+            "lambda_mod_filter",
+            "[2, 4]\n",
+        ),
+        (
+            "? [\"ab\", \"c\"].map((s: str) => s)\n",
+            "lambda_str_annotation",
+            "['ab', 'c']\n",
+        ),
+        (
+            "? [[1, 2], [3]].map(xs => len(xs))\n",
+            "lambda_list_length",
+            "[2, 1]\n",
+        ),
+        (
+            "? [[1, 2], [3]].map(xs => xs[0])\n",
+            "lambda_list_index",
+            "[1, 3]\n",
+        ),
+    ] {
+        let output = native_source(source, tag);
+        assert_eq!(stdout_of(&output), expected, "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+    let output = native_source("? [1, \"a\"].map(x => x % 2)\n", "lambda_mod_str");
+    assert_eq!(stdout_of(&output), "", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: type error: expected int, got str\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
 /// AZ-0149 (F-4 of the review of BACKEND-77): a list given as an argument
 /// of a call through a function value. The argument is a box already and
 /// crosses to R13 as it is; before, the translation boxed it a second time
