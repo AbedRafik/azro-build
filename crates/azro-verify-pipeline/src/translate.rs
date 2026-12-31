@@ -317,7 +317,9 @@
 //! the body to a local of the enclosing function, which the lifted function
 //! receives by value; a `return`, `break` or `continue` that crosses a
 //! `try` (from its body, or from its `catch` clause, whose `finally` the
-//! signal would skip).
+//! signal would skip); a `raise`, `return`, `break` or `continue` written in
+//! the body of a `finally`, which runs on the two paths of the `try` (the
+//! merge of the two paths when both die is outside this slice).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -337,6 +339,7 @@ use crate::lines::Lines;
 
 mod conversions;
 mod interpolation;
+mod leaving;
 
 /// Why the translation of a function stops: a construct outside the subset,
 /// or, for a `mem explicit` function only, a diagnostic of the ownership
@@ -2194,76 +2197,6 @@ fn bindings_of(list: &[Stmt]) -> Vec<(String, Span)> {
     let mut names = Vec::new();
     walk(list, &mut names);
     names
-}
-
-/// The first `return`, `break` or `continue` of `list` that leaves `list`
-/// (AZ-0157), with its span: a `return` at any depth, and a `break` or a
-/// `continue` outside a loop of `list`. The body of a `try` is lifted into a
-/// function of its own, so a signal of the body would end that function and
-/// skip the `finally`; a signal of its `catch` clause would skip the
-/// `finally` the interpreter runs after the clause.
-fn signal_leaving(list: &[Stmt], in_loop: bool) -> Option<(&'static str, Span)> {
-    list.iter().find_map(|stmt| {
-        let span = stmt.span;
-        match &stmt.node {
-            StmtKind::Return(_) => Some(("a `return`", span)),
-            StmtKind::Break if !in_loop => Some(("a `break`", span)),
-            StmtKind::Continue if !in_loop => Some(("a `continue`", span)),
-            StmtKind::If {
-                then_body,
-                elif_clauses,
-                else_body,
-                ..
-            } => signal_leaving(then_body, in_loop)
-                .or_else(|| {
-                    elif_clauses
-                        .iter()
-                        .find_map(|(_, body)| signal_leaving(body, in_loop))
-                })
-                .or_else(|| {
-                    else_body
-                        .as_deref()
-                        .and_then(|body| signal_leaving(body, in_loop))
-                }),
-            StmtKind::Unless {
-                body, else_body, ..
-            } => signal_leaving(body, in_loop).or_else(|| {
-                else_body
-                    .as_deref()
-                    .and_then(|body| signal_leaving(body, in_loop))
-            }),
-            StmtKind::While { body, .. }
-            | StmtKind::Until { body, .. }
-            | StmtKind::Repeat { body, .. }
-            | StmtKind::For { body, .. } => signal_leaving(body, true),
-            StmtKind::Match {
-                arms, else_body, ..
-            } => arms
-                .iter()
-                .find_map(|arm| signal_leaving(&arm.body, in_loop))
-                .or_else(|| {
-                    else_body
-                        .as_deref()
-                        .and_then(|body| signal_leaving(body, in_loop))
-                }),
-            StmtKind::Try {
-                body,
-                catch_clause,
-                finally_body,
-            } => signal_leaving(body, in_loop)
-                .or_else(|| {
-                    catch_clause
-                        .as_ref()
-                        .and_then(|catch| signal_leaving(&catch.body, in_loop))
-                })
-                .or_else(|| {
-                    finally_body
-                        .as_deref()
-                        .and_then(|body| signal_leaving(body, in_loop))
-                }),
-            _ => None,
-        }
-    })
 }
 
 /// The statements a loop of the native entry is translating: its edges, the
@@ -5004,8 +4937,10 @@ impl<'a> Builder<'a> {
     /// Refused by name: the statement inside a `mem explicit` function
     /// (E-MEM-MANAGED: the take builds a managed string on the managed
     /// heap); an assignment inside the body to a local of the enclosing
-    /// function; a `return`, `break` or `continue` that crosses the `try`
-    /// ([`signal_leaving`]).
+    /// function; a `return`, `break` or `continue` that crosses the `try`,
+    /// from its body or from its `catch` clause, and a `raise`, `return`,
+    /// `break` or `continue` written in the body of its `finally`, which
+    /// runs on the two paths of the `try` ([`leaving::signal_leaving`]).
     fn try_statement(
         &mut self,
         body: &[Stmt],
@@ -5024,35 +4959,21 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        // The refusal of a signal that leaves a block lifted or followed by a
-        // `finally`: what the signal would skip, by the block it stands in.
-        let crossing = |signal: &str, block: &str| {
-            let (keyword, outside) = if signal == "a `return`" {
-                (signal, "")
-            } else {
-                (signal, ", outside a loop of the block")
-            };
-            match block {
-                "try" => format!(
-                    "{keyword} inside the body of a `try`{outside}: the body is lifted into a function \
-                     of its own, so the `return` would end that function and a `break` or a `continue` \
-                     would name no loop of it, and the `finally` would be skipped; a signal that \
-                     crosses a `try` is outside this slice"
-                ),
-                _ => format!(
-                    "{keyword} inside the body of a `catch`{outside}: the `finally` of the `try` runs \
-                     after the clause, and the signal would skip it; a signal that crosses a `catch` \
-                     clause is outside this slice"
-                ),
-            }
-        };
-        if let Some((signal, at)) = signal_leaving(body, false) {
-            return Err(Outside::new(&crossing(signal, "try"), at));
-        }
-        if let Some(catch) = catch_clause
-            && let Some((signal, at)) = signal_leaving(&catch.body, false)
+        // A signal that leaves one of the three blocks, each in its order:
+        // the refusal names the signal, the block it stands in and its
+        // position.
+        let clauses = catch_clause.map(|catch| catch.body.as_slice());
+        for (list, block) in [
+            (Some(body), leaving::Block::Body),
+            (clauses, leaving::Block::Catch),
+            (finally_body, leaving::Block::Finally),
+        ]
+        .into_iter()
+        .filter_map(|(list, block)| list.map(|list| (list, block)))
         {
-            return Err(Outside::new(&crossing(signal, "catch"), at));
+            if let Some(leaving) = leaving::signal_leaving(list, false, block) {
+                return Err(Outside::new(&leaving.refusal(), leaving.at));
+            }
         }
         for (name, at) in bindings_of(body) {
             if self.env.contains_key(&name) {

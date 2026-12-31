@@ -191,6 +191,27 @@ mod with_llvm {
                 "fn f()\n    try\n        return 1\n    catch e\n        ? e\nf()\n",
                 "a `return` inside the body of a `try`",
             ),
+            (
+                "finally_raise",
+                "? \"a\"\ntry\n    ? 1 // 0\ncatch e\n    ? \"caught\"\nfinally\n    raise \"in \
+                 finally\"\n",
+                "a `raise` inside the body of a `finally`",
+            ),
+            (
+                "finally_return",
+                "fn f()\n    try\n        ? 1 // 0\n    finally\n        return 7\nf()\n",
+                "a `return` inside the body of a `finally`",
+            ),
+            (
+                "finally_break",
+                "while 1\n    try\n        ? \"a\"\n    finally\n        break\n",
+                "a `break` inside the body of a `finally`, outside a loop of the block",
+            ),
+            (
+                "finally_continue",
+                "while 1\n    try\n        ? \"a\"\n    finally\n        continue\n",
+                "a `continue` inside the body of a `finally`, outside a loop of the block",
+            ),
         ] {
             let dir = temp_dir(name);
             let program = dir.join("main.az");
