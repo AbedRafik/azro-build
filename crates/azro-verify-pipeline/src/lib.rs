@@ -889,11 +889,16 @@ fn translate_plain(
     let mut functions: Vec<Function> = Vec::new();
     let mut explicit: BTreeMap<String, ExplicitFunction> = BTreeMap::new();
     // The module-level bindings a function may read (AZ-0149), with the type
-    // of their value: those of the module body, translated once here before
-    // the functions, open results allowed. The names the functions load are
-    // kept, each declared as a module-level slot; the module body stores
-    // them, and a function reads them through `load.global`.
-    let bindings = module_binding_types(module, source, lines);
+    // of their value: those of the module body, translated as the native
+    // entry translates it, with the results of the callees the former pass
+    // settled (open in the first pass). They are learned again before each
+    // pass: the kind of a value a call gives a binding follows the result of
+    // its callee, which the functions state as the passes go, so a function
+    // of the last pass reads the bindings the settled results give. The names
+    // the functions load are kept, each declared as a module-level slot; the
+    // module body stores them, and a function reads them through
+    // `load.global`.
+    let mut bindings: HashMap<String, ModuleBinding> = HashMap::new();
     let mut slots: Vec<SlotDecl> = Vec::new();
     let mut read: HashMap<String, ModuleBinding>;
     for pass in 0..=defs.len() + 1 {
@@ -901,6 +906,7 @@ fn translate_plain(
         let mut next = HashMap::new();
         functions.clear();
         explicit.clear();
+        bindings = module_binding_types(module, source, lines, &imports, &results);
         for (index, def) in defs.iter().enumerate() {
             // Every function of the file is a callee: a function calls itself
             // and the functions defined after it (mutual recursion).
@@ -1058,19 +1064,25 @@ fn translate_plain(
 /// The module-level bindings a function may read (AZ-0149), with the type of
 /// their value and the collection of a `dynamic` one: the locals of the
 /// module body, which every top-level assignment binds. The body is
-/// translated once before the functions, with the results of the callees
-/// open; a body the translation refuses gives no binding, and a function
-/// that reads one of its names is refused as before. A value of the explicit
-/// domain or a function names no binding a function reads. A binding whose
-/// every value in the body is a list, or is a dict, carries that collection
-/// ([`translate::Collection`]), so a function that mutates it names the
-/// right service; the functions of the file annotated `-> dict` are known to
-/// this pass as to the last one, so a dict a callee gives a binding is a dict
-/// here too.
+/// translated as the native entry translates it, with the imports of the
+/// file ([`translate::imported`]) and with `results`, the results of the
+/// callees the former pass settled: a name an import bound is a binding of
+/// the translation and never an instruction, so a body that uses one at the
+/// top level gives its bindings as any other body does, and a binding that
+/// takes the value of a call has the kind that call gives. A body the
+/// translation refuses gives no binding, and a function that reads one of its
+/// names is refused as before. A value of the explicit domain names no
+/// binding a function reads. A binding whose every value in the body is a
+/// list, or is a dict, carries that collection ([`translate::Collection`]),
+/// so a function that mutates it names the right service; the functions of
+/// the file annotated `-> dict` are known to this pass as to the last one, so
+/// a dict a callee gives a binding is a dict here too.
 fn module_binding_types(
     module: &Module,
     source: &str,
     lines: &Lines,
+    imports: &Imports,
+    results: &HashMap<String, Type>,
 ) -> HashMap<String, ModuleBinding> {
     let (mut module_def, module_span) = module_body(module, source);
     // The import statements are not statements of the body (LANG-25).
@@ -1093,23 +1105,24 @@ fn module_binding_types(
         )
         .map(|function| function.def.name.clone())
         .collect();
-    let empty: HashMap<String, Type> = HashMap::new();
     let Ok(translated) = translate::translate_entry_annotated(
         &module_def,
         module_span,
         Vec::new(),
         &callees,
-        &empty,
+        results,
         true,
         lines,
         false,
         &dict_callees,
         &HashMap::new(),
-        &Imports::new(),
+        imports,
         &HashMap::new(),
     ) else {
         return HashMap::new();
     };
+    // A function value is a binding a function reads and calls through its
+    // value (`dyn.call`), as the top level calls it.
     translated
         .locals
         .into_iter()
@@ -1123,6 +1136,7 @@ fn module_binding_types(
                     | Type::None
                     | Type::Dynamic
                     | Type::Union(_)
+                    | Type::Function
             )
         })
         .map(|(name, ty)| {

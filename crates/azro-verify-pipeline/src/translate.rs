@@ -3546,11 +3546,14 @@ impl<'a> Builder<'a> {
     }
 
     /// The one argument of `expr` when it is the explicit release
-    /// `release(o)`: a call of the name `release` that no parameter, no local
-    /// and no function of the file binds, with one positional argument
-    /// (AZ-0145, section 1.4: the release is recognised by its name, as
-    /// `print` is). `None` in an ordinary function, where the name is a call,
-    /// and for a call of any other name or with another number of
+    /// `release(o)`: a call of the name `release` that no parameter, no local,
+    /// no function of the file and no module-level binding binds, with one
+    /// positional argument (AZ-0145, section 1.4: the release is recognised
+    /// by its name, as `print` is; BIND-7: a module-level binding of the name
+    /// wins inside a function, and the call is then a call of that binding,
+    /// refused by name in a `mem explicit` function as every call through a
+    /// function value is). `None` in an ordinary function, where the name is a
+    /// call, and for a call of any other name or with another number of
     /// arguments: that call is decided by the rules of every call
     /// ([`Builder::call`]). The argument is read only once the
     /// conditions hold (`then`, not `then_some`: the closure runs after the
@@ -3575,6 +3578,7 @@ impl<'a> Builder<'a> {
             && name == RELEASE
             && !self.env.contains_key(name)
             && !self.is_function_of_file(name)
+            && self.module_binding(name).is_none()
             && args.len() == 1)
             .then(|| &args[0])
     }
@@ -6376,28 +6380,42 @@ impl<'a> Builder<'a> {
                 expr.span,
             ));
         }
-        // A module-level binding named `range`, `len` or `float` wins over
-        // the built-in inside a function (BIND-7: a built-in is an ordinary
-        // binding; the decision on F3 of the review of LANG-28), as it does
-        // at the top level, where the body reads its own binding: a function
-        // value is called through its value, and any other value is refused
-        // by name, as a local that holds no function is.
-        if matches!(name.as_str(), RANGE | LEN | FLOAT_CONVERSION)
-            && let Some(binding) = self.module_binding(name)
-        {
-            if binding.ty == Type::Function {
-                let callee = self.module_load(name, &binding, expr.span);
-                return self.call_of_value(&callee, &format!("`{name}`"), args, expr.span, script);
-            }
-            let held = match binding.collection {
-                Some(Collection::List) => "a list".to_owned(),
-                Some(Collection::Dict) => "a dict".to_owned(),
-                None => describe_type(&binding.ty),
+        // A module-level binding wins over the built-in inside a function
+        // (BIND-7: a built-in is an ordinary binding; the decision on F3 of
+        // the review of LANG-28), as it does at the top level, where the body
+        // reads its own binding: a function value is called through its
+        // value, and so is a value whose kind the module body does not know,
+        // which R13 refuses at run time when it is not callable (the body
+        // leaves that to the run time, never inventing a kind). A value the
+        // body knows to hold no function is refused by name, as a local that
+        // holds no function is.
+        if let Some(binding) = self.module_binding(name) {
+            let held = match (&binding.ty, binding.collection) {
+                (Type::Function, _) | (Type::Dynamic, None) => None,
+                (_, Some(Collection::List)) => Some("a list".to_owned()),
+                (_, Some(Collection::Dict)) => Some("a dict".to_owned()),
+                (ty, _) => Some(describe_type(ty)),
             };
-            return Err(Outside::new(
-                &format!("a call of `{name}`, which is a module-level binding holding {held}"),
-                expr.span,
-            ));
+            match held {
+                None => {
+                    let callee = self.module_load(name, &binding, expr.span);
+                    return self.call_of_value(
+                        &callee,
+                        &format!("`{name}`"),
+                        args,
+                        expr.span,
+                        script,
+                    );
+                }
+                Some(held) => {
+                    return Err(Outside::new(
+                        &format!(
+                            "a call of `{name}`, which is a module-level binding holding {held}"
+                        ),
+                        expr.span,
+                    ));
+                }
+            }
         }
         // `sqrt(x)`, `root(x)`: a name an import bound to a function of a
         // module (AZ-0121), when no function of the file carries the name.
@@ -7342,10 +7360,12 @@ impl<'a> Builder<'a> {
 
     /// The arguments of `expr` when it is a call of the built-in `print`
     /// (T27, step 6): the callee is the name, no keyword argument is given,
-    /// and no parameter or local of the function and no function of the file
-    /// binds the name. Such a call is the print service; a call that a
-    /// binding of the name precedes is a call of that binding, which the
-    /// fragment decides elsewhere.
+    /// and no parameter or local of the function, no function of the file and
+    /// no module-level binding binds the name. Such a call is the print
+    /// service; a call that a binding of the name precedes is a call of that
+    /// binding, which [`Builder::call`] decides: through its value when it
+    /// holds a function, refused by name otherwise (BIND-7, inside a function
+    /// as at the top level).
     fn print_call<'e>(&self, expr: &'e Expr) -> Option<&'e [Expr]> {
         let ExprKind::Call {
             callee,
@@ -7361,7 +7381,8 @@ impl<'a> Builder<'a> {
         (kwargs.is_empty()
             && name == PRINT
             && !self.env.contains_key(name)
-            && !self.is_function_of_file(name))
+            && !self.is_function_of_file(name)
+            && self.module_binding(name).is_none())
         .then_some(args.as_slice())
     }
 

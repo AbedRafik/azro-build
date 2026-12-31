@@ -4,7 +4,10 @@
 //! function knows: the append, the index store, the store by a key, `len`
 //! and the attribute store name the service of that collection. A binding
 //! the body fills with two kinds stays a plain box, and an assignment inside
-//! a function binds a local.
+//! a function binds a local. The bindings a function may read are those of
+//! the module body translated as the native entry translates it, with the
+//! imports of the file; a binding that holds a function value is one of them,
+//! and a function calls it through its value.
 
 use azro_ir::verify::verify_module;
 use azro_verify_pipeline::{MODULE_BODY, translate_module};
@@ -26,6 +29,123 @@ fn lines(module: &azro_ir::Module, name: &str) -> Vec<String> {
         .flat_map(|block| block.instrs.iter())
         .map(azro_ir::printer::print_instruction)
         .collect()
+}
+
+/// The lines of the function `name` of `module`, as one text.
+fn text_of(module: &azro_ir::Module, name: &str) -> String {
+    lines(module, name).join("\n")
+}
+
+/// A file that imports a module publishes its module-level bindings to its
+/// functions: the pre-pass of the bindings translates the module body with
+/// the imports of the file, as the native entry does. Before, a use of an
+/// imported name at the top level refused the body of that pre-pass, its map
+/// of the bindings was empty and every function of the file that read a
+/// binding was refused ("`x`, which is neither a parameter nor a local of
+/// the function").
+#[test]
+fn a_file_that_imports_a_module_publishes_its_bindings_to_its_functions() {
+    for (source, binding, imported) in [
+        (
+            "import math\nx = 1\nfn f()\n    return x\n? math.sqrt(16)\n? f()\n",
+            "x",
+            "fsqrt",
+        ),
+        (
+            "from math import sqrt as root\ny = 2\nfn f()\n    ? root(y)\n? root(y)\nf()\n",
+            "y",
+            "fsqrt",
+        ),
+        // A file that calls `list.sum` at the top level, a walk of the list
+        // in the module body: the sum refuses a module-level list inside a
+        // function by name (its elements are not known there), so the
+        // function reads an element instead.
+        (
+            "import list\nxs = [1, 2]\nfn f()\n    return xs[0]\n? list.sum(xs)\n? f()\n",
+            "xs",
+            "list.get",
+        ),
+    ] {
+        let module = translated(source);
+        let function = text_of(&module, "f");
+        assert!(
+            function.contains(&format!("load.global $global.{binding}")),
+            "{source}: {function}"
+        );
+        let body = text_of(&module, MODULE_BODY);
+        assert!(
+            body.contains(&format!("store.box $global.{binding}")),
+            "{source}: {body}"
+        );
+        assert!(body.contains(imported), "{source}: {body}");
+    }
+}
+
+/// A module-level binding that holds a function value is published to the
+/// functions, whatever its name: a call of it inside a function is a call
+/// through its value (`dyn.call`, which R13 runs), never a built-in and never
+/// a refusal by name. A lambda returned by a function of the file is one too:
+/// the body of the last pass knows the kind the call gives the binding, as
+/// the native entry does, and a binding whose kind stays unknown is called
+/// through its value all the same, as the run time decides. A binding the
+/// body knows to hold no function is refused by name.
+#[test]
+fn a_module_level_binding_that_holds_a_function_is_called_through_its_value() {
+    for (source, binding, printed) in [
+        (
+            "double = x => x * 2\nfn f()\n    return double(3)\n? f()\n",
+            "double",
+            false,
+        ),
+        (
+            "fn make(n)\n    return x => x + n\ng = make(2)\nfn f()\n    return g(1)\n? f()\n",
+            "g",
+            false,
+        ),
+        (
+            "fn make(n)\n    return x => x + n\ng = make(2)\nfn f()\n    ? g(1)\nf()\n",
+            "g",
+            true,
+        ),
+        // A binding the body fills with a function and with a list: its kind
+        // is not one, and the call goes through the value, which R13 decides.
+        (
+            "pick = x => x\npick = [1]\nfn f()\n    return pick(1)\n",
+            "pick",
+            false,
+        ),
+    ] {
+        let module = translated(source);
+        let function = text_of(&module, "f");
+        assert!(
+            function.contains(&format!("load.global $global.{binding}"))
+                && function.contains("dyn.call"),
+            "{source}: {function}"
+        );
+        assert!(
+            function.contains("print") == printed,
+            "{source}: {function}"
+        );
+        let body = text_of(&module, MODULE_BODY);
+        assert!(
+            body.contains(&format!("store.box $global.{binding}")),
+            "{source}: {body}"
+        );
+    }
+    for (source, held) in [
+        ("x = 5\nfn f()\n    return x(1)\n", "an `int`"),
+        ("xs = [1]\nfn f()\n    return xs(0)\n", "a list"),
+        ("d = {\"a\": 1}\nfn f()\n    return d(0)\n", "a dict"),
+    ] {
+        let module = azro_parser::parse(source).expect("the source parses");
+        let diagnostics = translate_module(&module, "m", source).expect_err("refused");
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic
+                .message
+                .contains(&format!(", which is a module-level binding holding {held}"))),
+            "{source}: {diagnostics:?}"
+        );
+    }
 }
 
 /// The mutation of a module-level list or dict inside a function names the
@@ -132,6 +252,22 @@ fn a_binding_of_two_kinds_tells_a_function_no_collection() {
         !function.iter().any(|line| line.contains("load.global")),
         "{function:?}"
     );
+}
+
+/// The programs of the native tests
+/// (`crates/azro-codegen/tests/source_to_native.rs`) that read a binding
+/// under an import or call a function value a binding holds, each translated
+/// and verified: the native answer comes from the CI alone.
+#[test]
+fn the_native_programs_of_an_import_and_of_a_function_value_binding_translate_and_verify() {
+    for source in [
+        "import math\nx = 1\nfn f()\n    return x\n? math.sqrt(16)\n? f()\n",
+        "range = x => x * 2\nfn f()\n    return range(3)\n? f()\n",
+        "fn make(n)\n    return x => x + n\ng = make(2)\nfn churn()\n    s = \"a\" + \"b\"\n    \
+         xs = [1, 2]\n    return s\nfn f()\n    return g(1)\nchurn()\nchurn()\n? g(1)\n? f()\n",
+    ] {
+        translated(source);
+    }
 }
 
 /// The programs of the native tests of the slice

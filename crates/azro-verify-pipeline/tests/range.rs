@@ -157,3 +157,93 @@ fn a_module_level_binding_named_like_a_built_in_wins_inside_a_function() {
     // Without a binding of that name the built-in answers, as before.
     verified("fn f()\n    return range(1, 2)\n? f()\n");
 }
+
+/// A module-level binding that holds a function value is called through its
+/// value inside a function (the lambda case of F-3 of the review of
+/// VERIFY-74): `range = x => x * 2` / `fn f()` / `return range(3)` holds a
+/// `dyn.call` in `fn @f`, on the box of `load.global`, and builds no list: the
+/// built-in `range` does not answer. Before, the binding was not published to
+/// the functions and the call built the list `[0, 1, 2]`.
+#[test]
+fn a_module_level_binding_that_holds_a_lambda_is_called_inside_a_function() {
+    let text = azro_ir::printer::print_module(&verified(
+        "range = x => x * 2\nfn f()\n    return range(3)\n? f()\n",
+    ));
+    let f = text
+        .split("fn @f()")
+        .nth(1)
+        .unwrap_or_default()
+        .split("fn @module")
+        .next()
+        .unwrap_or_default();
+    assert!(f.contains("load.global $global.range"), "{text}");
+    assert!(f.contains("dyn.call"), "{text}");
+    assert!(!f.contains("list.new"), "{text}");
+    // The statement form and the import of an alias of a built-in name
+    // change nothing: the binding is called through its value.
+    verified("len = xs => xs[0]\nfn f()\n    ? len([7, 8])\nf()\n");
+    verified("float = x => x\nfn f()\n    return float(3)\n? f()\n");
+}
+
+/// A module-level binding named `print` wins over the print service inside a
+/// function, as a statement and as a value (BIND-7: `print` is the print
+/// service only when no statement binds the name): a binding that holds no
+/// function is refused by name, as a call of a non-function value, and one
+/// that holds a function is called through its value. The top level refuses
+/// a `?` statement of its own after such a binding, as before. `release` is
+/// recognised by its name as `print` is, inside a `mem explicit` function
+/// alone, and a module-level binding of that name wins there too.
+#[test]
+fn a_module_level_binding_named_print_wins_over_the_print_service_inside_a_function() {
+    for source in [
+        "print = 5\nfn f()\n    print(3)\nf()\n",
+        "print = 5\nfn f()\n    return print(3)\nf()\n",
+        "print = [3]\nfn f()\n    ? print(3)\nf()\n",
+    ] {
+        let diagnostics = translated(source).expect_err("the program is refused");
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("a call of `print`, which is a module-level binding"),
+            "{source:?}: {:?}",
+            diagnostics[0].message
+        );
+        assert_eq!(diagnostics[0].function, "f", "{source:?}");
+    }
+    // Neither form is the print service: the statement drops the value of
+    // the call and the `return` hands it to the caller; the only `print` in
+    // the function is the name of the slot of the binding.
+    for source in [
+        "print = x => x * 2\nfn f()\n    print(3)\nf()\n",
+        "print = x => x * 2\nfn f()\n    return print(3)\n? f()\n",
+    ] {
+        let text = azro_ir::printer::print_module(&verified(source));
+        let f = text
+            .split("fn @f()")
+            .nth(1)
+            .unwrap_or_default()
+            .split("fn @module")
+            .next()
+            .unwrap_or_default();
+        assert!(f.contains("dyn.call"), "{source:?}: {text}");
+        assert!(
+            !f.lines()
+                .any(|line| line.trim_start().starts_with("print ")),
+            "{source:?}: {text}"
+        );
+    }
+    // Without a binding of the name the print service answers, as before.
+    verified("fn f()\n    print(3)\nf()\n");
+    // `release` in a `mem explicit` function: the statement without a
+    // binding of the name, a call of the binding with one.
+    verified("fn f() mem explicit:\n    own o = alloc int(1)\n    release(o)\n    return 0\n");
+    let diagnostics =
+        translated("release = 5\nfn f() mem explicit:\n    own o = alloc int(1)\n    release(o)\n    return 0\n")
+            .expect_err("the program is refused");
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("a call of `release`, which is a module-level binding holding an `int`"),
+        "{diagnostics:?}"
+    );
+}
