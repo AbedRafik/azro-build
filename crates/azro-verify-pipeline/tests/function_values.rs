@@ -346,26 +346,19 @@ fn the_first_class_functions_case_translates() {
 }
 
 /// The lambda reads a function of the file: no capture. Its parameter is a
-/// box of any kind (AZ-0066, TYPES-23), unboxed beside a scalar: the call
-/// of the function is on the value of the lambda alone.
+/// box of any kind (AZ-0066, TYPES-23): given to the `int` parameter of a
+/// direct call, the verifier admits the box and the lowering unboxes it
+/// through R16 at the call site (the decision of the Director on F7).
 #[test]
 fn a_lambda_may_call_a_function_of_the_file() {
-    let module = translated("fn double(x)\n    return x * 2\n? [1, 2].map(x => double(2) + x)\n");
-    assert!(
-        module
-            .functions
-            .iter()
-            .any(|function| function.name.as_str() == "<lambda 3:14>")
-    );
-    // A box given to a direct call for an `int` parameter: the verifier
-    // refuses the call (the unboxing of an argument waits for a decision).
-    let source = "fn double(x)\n    return x * 2\n? [1, 2].map(x => double(x))\n";
-    let ast = azro_parser::parse(source).expect("the source parses");
-    let module = translate_module(&ast, "program", source).expect("the lambda translates");
-    assert!(
-        azro_ir::verify::verify_module(&module).is_err(),
-        "{module:?}"
-    );
+    let module = translated("fn double(x)\n    return x * 2\n? [1, 2].map(x => double(x) + 1)\n");
+    let lambda = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<lambda 3:14>")
+        .expect("the lifted lambda");
+    let text = print_function(lambda);
+    assert!(text.contains(" = call @double(%x.p) -> int"), "{text}");
 }
 
 /// F4 of VERIFY-69: a function value is a box: the print and the list

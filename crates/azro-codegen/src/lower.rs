@@ -4381,23 +4381,38 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_load(self.abi.value, slot, "")
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
+        match ty {
+            Type::Dynamic | Type::Union(_) | Type::Str | Type::Function => Ok(Val::Box(boxed)),
+            Type::Int | Type::Float | Type::Bool => self.checked_unbox(boxed, ty, position),
+            other => Err(unsupported(
+                position,
+                format!("a parameter of type {other} of a dynamic entry"),
+                "a parameter of `none` or of the explicit memory domain has no form in a dynamic entry: \
+                 the translation refuses it first",
+            )),
+        }
+    }
+
+    /// A box bound to a scalar parameter `ty` (`int`, `float` or `bool`):
+    /// R16 checks its kind, then the payload is read as that kind (4.1). The
+    /// binding of a scalar parameter of a dynamic entry, and of an argument
+    /// of a `call` that is a box for a scalar parameter of the callee
+    /// (AZ-0066, TYPES-23): the check stands at the call site, so a value of
+    /// another kind fails with the recorded type error. A failed check enters
+    /// the `err` block of the function when it has one, and otherwise makes
+    /// the error return of the entry there.
+    fn checked_unbox(
+        &mut self,
+        boxed: StructValue<'ctx>,
+        ty: &Type,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
         let kind = match ty {
-            Type::Int => Some(Kind::Int),
-            Type::Float => Some(Kind::Float),
-            Type::Bool => Some(Kind::Bool),
-            Type::Dynamic | Type::Union(_) | Type::Str | Type::Function => {
-                return Ok(Val::Box(boxed));
-            }
-            other => {
-                return Err(unsupported(
-                    position,
-                    format!("a parameter of type {other} of a dynamic entry"),
-                    "a parameter of `none` or of the explicit memory domain has no form in a dynamic entry: \
-                     the translation refuses it first",
-                ));
-            }
+            Type::Int => Kind::Int,
+            Type::Float => Kind::Float,
+            Type::Bool => Kind::Bool,
+            _ => unreachable!("a scalar parameter is `int`, `float` or `bool`"),
         };
-        let kind = kind.expect("a scalar parameter has a kind");
         let slot = self.box_slot(boxed, "arg.", position)?;
         let kinds = self.abi.i32.const_int(1 << abi::kind_code(kind), false);
         let call = self
@@ -5702,8 +5717,25 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                             UNPROVED_STRING_ARGUMENT,
                         ));
                     }
+                    // A box given to a scalar parameter of the callee
+                    // (AZ-0066, TYPES-23): R16 checks its kind at the call
+                    // site and the payload is read, as the dynamic entry of
+                    // the callee binds a scalar parameter; a box of another
+                    // kind stops the program with the type error of R16.
+                    let lowered = self.value(arg)?;
+                    let lowered = match callee_ir.and_then(|function| function.params.get(index)) {
+                        Some(param) if matches!(param.ty, Type::Int | Type::Float | Type::Bool) => {
+                            match lowered {
+                                Val::Box(boxed) => {
+                                    self.checked_unbox(boxed, &param.ty, position)?
+                                }
+                                other => other,
+                            }
+                        }
+                        _ => lowered,
+                    };
                     let value =
-                        self.argument_value(self.value(arg)?, parameters.get(index + 1), position)?;
+                        self.argument_value(lowered, parameters.get(index + 1), position)?;
                     arguments.push(value.into());
                 }
                 let call = self

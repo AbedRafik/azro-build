@@ -5547,7 +5547,9 @@ impl<'a> Builder<'a> {
     /// unstated kind (an arithmetic operation unboxes it through R16, an
     /// index goes to the service by the kind of the box, a return gives the
     /// box as it is), so a predicate such as `x => x` filters a list of mixed
-    /// kinds. A parameter with an annotation has the type of its annotation
+    /// kinds; a parameter without annotation that the body calls is a
+    /// `function` value (`f => f(1)`), as for a named function. A parameter
+    /// with an annotation has the type of its annotation
     /// when that names a kind the translation admits ([`lambda_parameter`]);
     /// another annotation is refused by name. A parameter without annotation
     /// of a named function stays `int` (D0025, [`check_signature`]).
@@ -5601,7 +5603,7 @@ impl<'a> Builder<'a> {
         // function of the file resolves to its value, anything else is
         // refused there by name.
         let own: BTreeSet<&str> = params.iter().map(|param| param.name.as_str()).collect();
-        let (read, _) = uses_of_expression(body);
+        let (read, called) = uses_of_expression(body);
         let mut captured: Vec<(String, ValueId)> = Vec::new();
         for name in &read {
             if own.contains(name.as_str()) {
@@ -5661,18 +5663,22 @@ impl<'a> Builder<'a> {
             is_async: false,
             contracts: Vec::new(),
         };
-        // A parameter without annotation is a box of any kind (TYPES-23); a
-        // parameter with an annotation has the type of its annotation, which
-        // the loop above proved admitted.
+        // A parameter without annotation is a box of any kind (TYPES-23), or
+        // a `function` value when the body calls it, as a parameter of a named
+        // function the body calls is (check_signature); a parameter with an
+        // annotation has the type of its annotation, which the loop above
+        // proved admitted.
         let ir_params: Vec<Param> = params
             .iter()
             .map(|param| Param {
                 name: ValueId::new(format!("{}.p", param.name)),
-                ty: param
-                    .ty
-                    .as_ref()
-                    .and_then(lambda_parameter)
-                    .unwrap_or(Type::Dynamic),
+                ty: param.ty.as_ref().and_then(lambda_parameter).unwrap_or(
+                    if called.contains(&param.name) {
+                        Type::Function
+                    } else {
+                        Type::Dynamic
+                    },
+                ),
             })
             .collect();
         // The environment precedes the parameters of the lambda when it

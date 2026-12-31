@@ -972,6 +972,42 @@ fn a_lambda_parameter_without_annotation_receives_a_value_of_any_kind() {
     assert_eq!(output.status.code(), Some(1));
 }
 
+/// AZ-0066, TYPES-23 (the decision of the Director on F7): a box given to a
+/// scalar parameter of a function of the file at a direct call is unboxed
+/// through R16 at the call site, as the dynamic entry of the callee binds a
+/// scalar parameter: `[1, 2].map(x => double(x))` prints the doubled ints,
+/// and a str element stops the program with the type error the corpus
+/// records for R16 (`list_element_type_error`). A parameter of a lambda
+/// that the body calls is `function`: `[double].map(f => f(1))` calls each
+/// function value of the list.
+#[test]
+fn a_box_argument_of_a_direct_call_is_unboxed_at_the_call_site() {
+    let output = native_source(
+        "fn double(x)\n    return x * 2\n? [1, 2].map(x => double(x))\n",
+        "lambda_direct_call",
+    );
+    assert_eq!(stdout_of(&output), "[2, 4]\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+    let output = native_source(
+        "fn double(x)\n    return x * 2\n? [1, \"a\"].map(x => double(x))\n",
+        "lambda_direct_call_str",
+    );
+    assert_eq!(stdout_of(&output), "", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: type error: expected int, got str\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let output = native_source(
+        "fn double(x)\n    return x * 2\n? [double].map(f => f(1))\n",
+        "lambda_called_parameter",
+    );
+    assert_eq!(stdout_of(&output), "[2, 2]\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
 /// AZ-0149 (F-4 of the review of BACKEND-77): a list given as an argument
 /// of a call through a function value. The argument is a box already and
 /// crosses to R13 as it is; before, the translation boxed it a second time

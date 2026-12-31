@@ -1019,7 +1019,14 @@ fn call_types(
             // argument proved a string box on every edge of this function.
             let built_string =
                 *actual == Type::Dynamic && param.ty == Type::Str && plan.is_string_box(arg);
-            if !compatible(actual, &param.ty) && !built_string {
+            // A box given to a scalar parameter (AZ-0066, TYPES-23): the
+            // lowering of the call unboxes it through R16 at the call site, as
+            // the dynamic entry of the callee binds a scalar parameter, so an
+            // argument of another kind stops the program with the type error
+            // of R16. A `str` parameter keeps the rule of the string analysis.
+            let unboxed = *actual == Type::Dynamic
+                && matches!(param.ty, Type::Int | Type::Float | Type::Bool);
+            if !compatible(actual, &param.ty) && !built_string && !unboxed {
                 if *actual == Type::Dynamic && param.ty == Type::Str {
                     return Err(format!(
                         "call needs str for argument {} and got dynamic: {} is dynamic, {}; a \

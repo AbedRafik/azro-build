@@ -6,8 +6,10 @@
 //! of the box, a return gives the box as it is); a parameter with an
 //! annotation has the type of its annotation when the annotation names a kind
 //! the translation admits (`int`, `float`, `bool`, `str`, `list`, `dict`,
-//! `function`). A parameter with a default value stays refused, as does an
-//! annotation of another type. A parameter without annotation of a named
+//! `function`), and one that the body calls is `function`. A box given to a
+//! scalar parameter of a function of the file at a direct call is admitted.
+//! A parameter with a default value stays refused, as does an annotation of
+//! another type. A parameter without annotation of a named
 //! function stays `int` (D0025): the asymmetry is recorded, not lifted here.
 
 use azro_ir::Type;
@@ -235,6 +237,36 @@ fn a_named_function_parameter_without_annotation_stays_int() {
     assert!(printed.contains(" = dict.get %d.p, %t"), "{printed}");
 }
 
+/// A parameter without annotation that the body calls is a `function` value,
+/// as a parameter of a named function the body calls is: `f => f(1)` is a
+/// call through the value; an annotated parameter keeps its annotation.
+#[test]
+fn a_lambda_parameter_that_the_body_calls_is_a_function() {
+    let (lambda, printed) =
+        &lambdas("fn double(x)\n    return x * 2\n? [double].map(f => f(1))\n")[0];
+    assert_eq!(lambda.params[0].ty, Type::Function);
+    assert_eq!(lambda.result, Type::Dynamic);
+    assert!(printed.contains(" = dyn.call %f.p, ["), "{printed}");
+    let (lambda, _) = &lambdas("fn double(x)\n    return x * 2\n? [1].map((f: int) => f)\n")[0];
+    assert_eq!(lambda.params[0].ty, Type::Int);
+}
+
+/// A box given to a scalar parameter of a function of the file at a direct
+/// call is admitted: the verifier accepts the box and the lowering unboxes it
+/// through R16 at the call site (the decision of the Director on F7); a
+/// `list` parameter receives the box as it is.
+#[test]
+fn a_box_argument_of_a_direct_call_for_a_scalar_parameter_is_admitted() {
+    let (_, printed) =
+        &lambdas("fn double(x)\n    return x * 2\n? [1, 2].map(x => double(x))\n")[0];
+    assert!(
+        printed.contains(" = call @double(%x.p) -> int"),
+        "{printed}"
+    );
+    assert!(!printed.contains("unbox"), "{printed}");
+    translated("fn total(xs: list) -> int\n    return len(xs)\n? [[1]].map(xs => total(xs))\n");
+}
+
 /// The programs of the native tests of `azro-codegen`
 /// (`source_to_native.rs`, the parameter of a lambda) translate and pass the
 /// verifier of the Typed IR: a lowered program is admitted only once its
@@ -250,6 +282,9 @@ fn the_programs_of_the_native_tests_translate_and_verify() {
         "? [1, \"a\"].map(x => x % 2)\n",
         "? [1, \"a\", null].filter(x => x)\n",
         "? [0, \"\", \"a\", null, 7].filter(x => x)\n",
+        "fn double(x)\n    return x * 2\n? [1, 2].map(x => double(x))\n",
+        "fn double(x)\n    return x * 2\n? [1, \"a\"].map(x => double(x))\n",
+        "fn double(x)\n    return x * 2\n? [double].map(f => f(1))\n",
     ] {
         translated(source);
     }
