@@ -4615,7 +4615,8 @@ mod function_values {
     use crate::heap;
     use crate::{
         AzroEntry, AzroFnDesc, AzroKwarg, AzroParam, AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH,
-        azro_dy_call, azro_list_get, azro_list_len, azro_list_map, azro_list_new, kind,
+        azro_dy_call, azro_list_get, azro_list_len, azro_list_map, azro_list_new,
+        azro_rt_release_handle, kind,
     };
 
     const HEAP_BYTES: usize = 8 * 1024 * 1024;
@@ -4987,6 +4988,174 @@ mod function_values {
             ctx.call_depth, ctx.max_call_depth,
             "the refused call does not count"
         );
+    }
+
+    /// The global handle of the list the entry `binding` answers: the box of
+    /// a module-level binding, which the test roots before the map.
+    static BINDING: AtomicU64 = AtomicU64::new(0);
+
+    /// The entry of a function of the test that answers the box of a
+    /// module-level binding whatever its argument: the way `fn same(x)` with
+    /// `return xs` answers the list of the binding `xs`, the global handle
+    /// of its slot in the payload.
+    unsafe extern "C" fn binding(
+        _ctx: *mut AzroThread,
+        _argc: u64,
+        _argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        AzroValue {
+            meta: u64::from(kind::LIST),
+            payload: BINDING.load(Ordering::SeqCst),
+        }
+    }
+
+    /// AZ-0149 (F-3 of the review of BACKEND-77): a callback that answers a
+    /// box carrying a global handle, the value of a module-level binding.
+    /// That handle belongs to the binding, which a frame releases never
+    /// (R19 refuses it and records the error 7 on the thread): the map
+    /// stores the result through the reference of the global slot and leaves
+    /// the handle to the binding, which releases it exactly once. Before the
+    /// guard, the map succeeded and the thread carried the error 7.
+    #[test]
+    fn a_map_whose_callback_answers_a_module_level_binding_keeps_its_global_handle() {
+        let (mut ctx, list) = setup();
+        let global_slots = heap::global_live_slots();
+        let elements = [int_box(1), int_box(2)];
+        let mut bound = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned here; `elements` is live for the call.
+        let status = unsafe {
+            azro_list_new(
+                &mut *ctx,
+                elements.len() as u64,
+                elements.as_ptr(),
+                &mut bound,
+            )
+        };
+        assert_eq!(status, 0);
+        // The module body stored the list into a binding: the global slot
+        // roots it alone, the frame that built it having ended.
+        let global = heap::global_register(&mut ctx, bound.payload).expect("the global slot");
+        assert!(heap::GlobalHandle::is_global(global));
+        assert_eq!(heap::release(&mut ctx, bound.payload), Ok(()));
+        // The slot of the list `[1, 2, 3]` of `setup` alone remains.
+        assert_eq!(ctx.roots().live_slots(), 1);
+        BINDING.store(global, Ordering::SeqCst);
+        let callback = function_box(descriptor(binding));
+        let (status, built) = map(&mut ctx, &list, &callback, 0);
+        assert_eq!(status, 0, "{}", ctx.text);
+        assert_eq!(ctx.pending_error, 0, "{}", ctx.text);
+        let built = built.expect("a list is built");
+        // Each result is the bound list itself, read back intact through the
+        // handle of the read; the handle of each read ends with the read.
+        let mut kinds = Vec::new();
+        for index in 0..3 {
+            let mut element = AzroValue {
+                meta: 0,
+                payload: 0,
+            };
+            // SAFETY: `ctx` is live and owned by the test; the index is below
+            // the length of the list.
+            let status = unsafe { azro_list_get(&mut *ctx, &built, index, &mut element) };
+            assert_eq!(status, 0, "{}", ctx.text);
+            kinds.push(element.kind());
+            let mut len = 0;
+            // SAFETY: `ctx` is live and owned by the test; `element` is live.
+            assert_eq!(unsafe { azro_list_len(&mut *ctx, &element, &mut len) }, 0);
+            assert_eq!(len, 2);
+            // SAFETY: `ctx` is live and owned by the test; the handle is the
+            // one the read registered.
+            assert_eq!(
+                unsafe { azro_rt_release_handle(&mut *ctx, element.payload) },
+                0
+            );
+        }
+        assert_eq!(kinds, vec![kind::LIST; 3]);
+        assert_eq!(ctx.pending_error, 0, "{}", ctx.text);
+        // The binding is the one root of its value: the map released the
+        // handle of the new list alone, and the binding ends its own. The
+        // slot of the list of `setup` remains, as before the map.
+        assert_eq!(heap::global_live_slots(), global_slots + 1);
+        assert_eq!(heap::release(&mut ctx, built.payload), Ok(()));
+        assert_eq!(heap::global_release(&mut ctx, global), Ok(()));
+        assert_eq!(heap::global_live_slots(), global_slots);
+        assert_eq!(ctx.roots().live_slots(), 1);
+    }
+
+    /// The entry of a function of the test that answers a new list holding
+    /// its argument: a managed value a filter reads as truthy.
+    unsafe extern "C" fn wrapped(
+        ctx: *mut AzroThread,
+        _argc: u64,
+        argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        // SAFETY: R13 hands one positional argument to an entry of one parameter.
+        let argument = unsafe { *argv };
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is a live thread state handed by R13; `argument` is
+        // live for the call.
+        assert_eq!(
+            unsafe { azro_list_new(&mut *ctx, 1, &argument, &mut out) },
+            0
+        );
+        out
+    }
+
+    /// The entry of a function of the test that answers a new empty list: a
+    /// managed value a filter reads as falsy.
+    unsafe extern "C" fn empty(
+        ctx: *mut AzroThread,
+        _argc: u64,
+        _argv: *const AzroValue,
+        _kwargc: u64,
+        _kwargv: *const AzroKwarg,
+    ) -> AzroValue {
+        let mut out = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is a live thread state handed by R13; a null pointer
+        // with no element is the empty slice for R23.
+        assert_eq!(
+            unsafe { azro_list_new(&mut *ctx, 0, std::ptr::null(), &mut out) },
+            0
+        );
+        out
+    }
+
+    /// A filter reads the result of each call and keeps nothing of it: the
+    /// handle a result carries ends with its test, kept or dropped, as the
+    /// handle of a result of a map ends with its store. Before, a filter
+    /// whose callback answered a managed value left one root slot per call,
+    /// and each object it named stayed reachable until the thread ended.
+    #[test]
+    fn a_filter_releases_the_handle_of_each_result_it_reads() {
+        for (entry, kept) in [(wrapped as AzroEntry, 3), (empty as AzroEntry, 0)] {
+            let (mut ctx, list) = setup();
+            let before = ctx.roots().live_slots();
+            let callback = function_box(descriptor(entry));
+            let (status, built) = map(&mut ctx, &list, &callback, 1);
+            assert_eq!(status, 0, "{}", ctx.text);
+            assert_eq!(ctx.pending_error, 0, "{}", ctx.text);
+            let built = built.expect("a list is built");
+            // The slot of the new list alone joins the slots of the thread.
+            assert_eq!(ctx.roots().live_slots(), before + 1);
+            let mut len = 0;
+            // SAFETY: `ctx` is live and owned by the test; `built` is live.
+            assert_eq!(unsafe { azro_list_len(&mut *ctx, &built, &mut len) }, 0);
+            assert_eq!(len, kept);
+            assert_eq!(heap::release(&mut ctx, built.payload), Ok(()));
+            assert_eq!(ctx.roots().live_slots(), before);
+        }
     }
 }
 

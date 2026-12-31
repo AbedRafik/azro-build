@@ -2,7 +2,8 @@
 //! the file used as a value is `fn.ref` of it; a lambda without captures is
 //! lifted into a function of the module named by the position of its arrow,
 //! and its value is `fn.ref` of that function; a call through a value is
-//! `dyn.call` with the argument boxes, and a parameter the body calls is of
+//! `dyn.call` with the argument boxes (an argument that is a box already
+//! crosses as it is), and a parameter the body calls is of
 //! type `function`; `xs.map(f)` and `xs.filter(f)` are `list.map` and
 //! `list.filter` on the list with the callback. A lambda that captures a
 //! parameter or a local of its enclosing function, a lambda with a default
@@ -378,59 +379,55 @@ fn the_programs_of_the_native_closure_tests_translate_and_verify() {
     }
 }
 
-// VERIFY-72 probes (scratch only): the Typed IR of programs that move a
-// closure across a function boundary, a list and a module-level binding.
+/// AZ-0149 (F-4 of the review of BACKEND-77): an argument of a call through
+/// a function value that is a box already crosses as it is, a list, a dict
+/// or a function value, the way `store.box` stores one. Before, the
+/// translation boxed it a second time and the verifier refused the module:
+/// `box takes int, float, bool, str or none for operand 1 and got dynamic`
+/// (R5). A scalar argument is boxed as before.
 #[test]
-fn probe_print_ir() {
-    let programs: &[(&str, &str)] = &[
-        (
-            "Q1 annotated list param captured and returned",
-            "fn make(xs: list)\n    return x => xs\nlet ys = [1, 2]\nlet f = make(ys)\n? f(0)\n",
-        ),
-        (
-            "Q2 annotated list param captured, mutated after the arrow",
-            "fn make(xs: list)\n    return x => xs\nlet ys = [1, 2]\nlet f = make(ys)\nys.append(3)\n? f(0)\n",
-        ),
-        (
-            "Q3 two closures compared",
-            "fn make(n)\n    return x => x + n\nlet f = make(1)\nlet g = make(2)\n? f == g\n? f == f\n",
-        ),
-        (
-            "Q4 closure in a list membership",
-            "fn make(n)\n    return x => x + n\nlet f = make(1)\nlet g = make(2)\nlet fs = [g]\n? f in fs\n? g in fs\n",
-        ),
-        (
-            "Q5 print a list of closures",
-            "fn make(n)\n    return x => x + n\nlet f = make(1)\nlet fs = [f]\n? fs\n",
-        ),
-        (
-            "Q6 capture an annotated dict param",
-            "fn make(d: dict)\n    return x => d\nlet d = {1: 2}\nlet f = make(d)\n? f(0)\n",
-        ),
-        (
-            "Q7 lambda inside a mem explicit function",
-            "fn make() mem explicit\n    return x => x + 1\nlet f = make()\n? f(1)\n",
-        ),
-        (
-            "Q8 capture an owner",
-            "fn make() mem explicit\n    let p = alloc[int](3)\n    let q = x => x + p.read()\n    return 1\n? make()\n",
-        ),
-        (
-            "Q9 loop of closures by a direct call in a function",
-            "fn make(n)\n    return x => x + n\nfn run(k)\n    let t = 0\n    let i = 0\n    while i < k\n        let f = make(i)\n        t = t + f(1)\n        i = i + 1\n    return t\n? run(3)\n",
-        ),
-    ];
-    for (name, source) in programs {
-        println!("===== {name} =====");
-        match translate_module(
-            &azro_parser::parse(source).expect("parses"),
-            "program",
-            source,
-        ) {
-            Ok(module) => {
-                println!("{}", print_module(&module));
-            }
-            Err(diagnostics) => println!("REFUSED: {diagnostics:?}"),
-        }
-    }
+fn an_argument_that_is_a_box_already_crosses_a_call_through_a_value_as_it_is() {
+    let printed = text("fn f(ys: list)\n    return len(ys)\ng = f\n? g([3, 4])\n");
+    assert!(
+        printed.contains(" = list.new [%t3, %t5] -> dynamic"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(" = dyn.call %f1, [%t6] -> dynamic"),
+        "{printed}"
+    );
+    assert!(!printed.contains("box %t6"), "{printed}");
+    // The two elements of the literal are scalars: boxed for the list alone.
+    assert_eq!(printed.matches(" = box ").count(), 2, "{printed}");
+
+    let printed = text("fn f(d: dict)\n    return len(d)\nlet g = f\n? g({1: 2})\n");
+    assert!(
+        printed.contains(" = dict.new [%t3], [%t5] -> dynamic"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(" = dyn.call %f1, [%t6] -> dynamic"),
+        "{printed}"
+    );
+    assert!(!printed.contains("box %t6"), "{printed}");
+
+    let printed =
+        text("fn f(h)\n    return h(1)\nfn double(x)\n    return x * 2\nlet g = f\n? g(double)\n");
+    assert!(
+        printed.contains(" = fn.ref @double -> function"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(" = dyn.call %f1, [%f2] -> dynamic"),
+        "{printed}"
+    );
+    assert!(!printed.contains("box %f2"), "{printed}");
+
+    // A scalar argument is boxed for the call, as before.
+    let printed = text("fn f(x)\n    return x\nlet g = f\n? g(1)\n");
+    assert!(printed.contains(" = box %k2 -> dynamic"), "{printed}");
+    assert!(
+        printed.contains(" = dyn.call %f1, [%t3] -> dynamic"),
+        "{printed}"
+    );
 }

@@ -867,6 +867,71 @@ fn a_read_of_a_module_level_binding_before_its_store_names_the_binding() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+/// AZ-0149 (F-3 of the review of BACKEND-77): a callback of `map` that
+/// returns a module-level binding. The box each call returns carries the
+/// global handle of the binding: R38 stores the reference the handle names
+/// and leaves the handle to the binding, which a frame releases never (R19
+/// refuses it). Before, R38 released the handle of every result, the
+/// refusal stayed recorded on the thread, and the program ended with the
+/// error 7. Under the hook of the collector a pause precedes every
+/// allocation of the run.
+#[test]
+fn a_map_whose_callback_returns_a_module_level_binding_runs_natively() {
+    let source = "xs = [1, 2]\nys = [3, 4]\nfn same(x)\n    return xs\n? ys.map(same)\n";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let tag = if env.is_empty() {
+            "map_global_binding"
+        } else {
+            "map_global_binding_hook"
+        };
+        let output = native_source_with_env(source, tag, &env);
+        assert_eq!(
+            stdout_of(&output),
+            "[[1, 2], [1, 2]]\n",
+            "{tag}: {output:?}"
+        );
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
+
+/// A filter whose callback answers a managed value: R38 releases the handle
+/// of each result once it has read its truthiness, as a map does once the
+/// new list stores the result (before, one root slot stayed per call). The
+/// elements kept are the elements themselves. Under the hook of the
+/// collector a pause precedes every allocation of the run.
+#[test]
+fn a_filter_whose_callback_answers_a_managed_value_runs_natively() {
+    let source = "ys = [3, 4]\n? ys.filter(x => [x])\n";
+    for env in [Vec::new(), vec![("AZRO_HEAP_COLLECT_BEFORE_ALLOC", "1")]] {
+        let tag = if env.is_empty() {
+            "filter_managed_result"
+        } else {
+            "filter_managed_result_hook"
+        };
+        let output = native_source_with_env(source, tag, &env);
+        assert_eq!(stdout_of(&output), "[3, 4]\n", "{tag}: {output:?}");
+        assert_eq!(stderr_of(&output), "", "{tag}");
+        assert_eq!(output.status.code(), Some(0), "{tag}");
+    }
+}
+
+/// AZ-0149 (F-4 of the review of BACKEND-77): a list given as an argument
+/// of a call through a function value. The argument is a box already and
+/// crosses to R13 as it is; before, the translation boxed it a second time
+/// and the verifier of the Typed IR refused the program (`box takes int,
+/// float, bool, str or none for operand 1 and got dynamic`).
+#[test]
+fn a_list_as_an_argument_of_a_call_through_a_value_runs_natively() {
+    let output = native_source(
+        "fn f(ys: list)\n    return len(ys)\ng = f\n? g([3, 4])\n",
+        "dyn_call_list_argument",
+    );
+    assert_eq!(stdout_of(&output), "2\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
 #[test]
 fn a_captured_list_is_read_after_the_allocation_of_its_environment_under_the_hook() {
     // AZ-0066 slice 2, repair (V72-1): R39 resolves each captured box again
