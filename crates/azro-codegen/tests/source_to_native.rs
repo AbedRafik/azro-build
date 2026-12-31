@@ -846,11 +846,12 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// is refused by name, since no entry of the runtime raises its error)
 /// joined L1, and the three cases of the destructuring assignment joined
 /// L1 (AZ-0156: `syntax_destructure_list`, `syntax_destructure_dict` and
-/// `syntax_rest_destructure`).
+/// `syntax_rest_destructure`), and `tuple_membership`, the `in` on a tuple
+/// and the tuple inside a list (AZ-0159).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 41);
-    assert_eq!(source::ACCEPTED_L1.len(), 64);
+    assert_eq!(source::ACCEPTED_L1.len(), 65);
 }
 
 macro_rules! refused {
