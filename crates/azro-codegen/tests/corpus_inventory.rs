@@ -446,6 +446,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "fn_closure_counter",
         "accepted from source by the native entry (AZ-0186): a nested function mutates the list its enclosing function holds; a store of a name in a nested function binds a local of its own call",
     ),
+    (
+        "syntax_fn_default_and_named_arguments",
+        "accepted from source by the native entry (AZ-0194): a default value of a parameter and keyword arguments at a call (AZ-0167) on parameters annotated `str`; a parameter without annotation is typed `int` (D0025), which refused the case; the recording is the run of the same program",
+    ),
 ];
 
 /// The L0 cases the translation admits although the corpus records another
@@ -567,7 +571,7 @@ pub const CLASS: Reason = Reason::translated(
     "a class definition",
 );
 pub const STR_FOR_AN_UNANNOTATED_PARAMETER: Reason = Reason::translated(
-    "a `str` given to a parameter without annotation, as an argument or as its default value: D0025 types the parameter as an integer and the call refuses every value of another type; the default and the keyword arguments translate since AZ-0167, annotating the parameters `str` admits the case of the corpus, and no slice lifts it otherwise",
+    "a `str` given to a parameter without annotation, as an argument or as its default value: D0025 types the parameter as an integer and the call refuses every value of another type; the default and the keyword arguments translate since AZ-0167, annotating the parameters `str` admits it (AZ-0194 moved the case of the corpus to L1), and no slice lifts it otherwise",
     "a str for a parameter of type int",
 );
 pub const IMPORT: Reason = Reason::translated(
@@ -640,12 +644,6 @@ const REFUSED_L0: &[Refused] = &[
         4,
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
-    refused(
-        "syntax_fn_default_and_named_arguments",
-        &STR_FOR_AN_UNANNOTATED_PARAMETER,
-        4,
-        9,
-    ),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
     refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
@@ -844,6 +842,63 @@ fn the_counter_of_the_reference_counts_to_three() {
     assert_eq!(status, "ok\n");
 }
 
+/// The case `syntax_fn_default_and_named_arguments` (AZ-0194, the decision
+/// (543)): D0025 types a parameter without annotation as an integer, so its
+/// refusal at the call was right; its two parameters annotated `str`, the
+/// case is a case of L1 the native entry compiles from source, accepted once
+/// and refused by no list, and its recording stays the run of the same
+/// program by the retired interpreter. [`STR_FOR_AN_UNANNOTATED_PARAMETER`]
+/// stays bound by the written programs of its test alone.
+#[test]
+fn the_case_of_a_default_and_named_arguments_is_a_case_of_l1_accepted_once() {
+    let case = "syntax_fn_default_and_named_arguments";
+    assert!(!cases(&corpus_dir()).contains(case), "{case} left L0");
+    let l1 = l1_dir();
+    assert!(cases(&l1).contains(case), "{case} is a case of L1");
+    assert!(
+        source::ACCEPTED_L1.contains(&case),
+        "{case} is in `ACCEPTED_L1`"
+    );
+    assert_eq!(
+        SOURCE_ONLY_L1
+            .iter()
+            .filter(|(name, _)| *name == case)
+            .count(),
+        1,
+        "{case} is accepted from source once"
+    );
+    for refused in [REFUSED_L0, REFUSED_L1] {
+        assert!(
+            !refused.iter().any(|entry| entry.name == case),
+            "{case} is refused by no list"
+        );
+    }
+    for (list, name) in [
+        (SOURCE_ONLY_L0, "SOURCE_ONLY_L0"),
+        (ADMITTED_L0, "ADMITTED_L0"),
+    ] {
+        assert!(
+            !list.iter().any(|(entry, _)| *entry == case),
+            "{case} is in no list of L0: {name}"
+        );
+    }
+    let read = |extension: &str| {
+        std::fs::read_to_string(l1.join(format!("{case}{extension}")))
+            .unwrap_or_else(|error| panic!("{case}{extension}: {error}"))
+            .replace('\r', "")
+    };
+    // The recording stays: `? greet("Bob")`, `? greet(name = "Ann",
+    // greeting = "Hi")` and `? greet("Cy", greeting = "Hey")`.
+    assert_eq!(read(".out"), "Hello, Bob\nHi, Ann\nHey, Cy\n");
+    assert_eq!(read(".status"), "ok\n");
+    // The decision: the two parameters annotated `str`.
+    let source = read(".az");
+    assert!(
+        source.contains("fn greet(name: str, greeting: str = \"Hello\")\n"),
+        "{source}"
+    );
+}
+
 /// The reasons of the inventory, with the cases they cover: the summary the
 /// handoff of AZ-0107 gives to AZ-0066.
 #[test]
@@ -887,11 +942,14 @@ fn every_reason_of_the_inventory_is_bound_by_a_test() {
     // on a value the native entry refuses since AZ-0156, and no case declares
     // a class inside a block since AZ-0158 translates the class of the top
     // level, and no case defines a function inside a block of the top level
-    // since AZ-0168 translates a function defined inside a function.
+    // since AZ-0168 translates a function defined inside a function, and no
+    // case gives a `str` to a parameter without annotation since AZ-0194
+    // annotated the parameters of its case.
     used.insert(IMPORT.text);
     used.insert(DESTRUCTURING.text);
     used.insert(CLASS.text);
     used.insert(NESTED_FUNCTION.text);
+    used.insert(STR_FOR_AN_UNANNOTATED_PARAMETER.text);
     let bound: BTreeSet<&str> = BOUND.iter().map(|reason| reason.text).collect();
     assert_eq!(
         used, bound,
@@ -949,13 +1007,16 @@ fn every_case_of_the_class_is_refused_as_recorded(reason: &Reason) {
     // programs alone: since `list` joined `math` (AZ-0121, slice 2), no case
     // of the corpus imports such a module, and since AZ-0156 none
     // destructures as the entry refuses; since AZ-0158 no case declares a
-    // class inside a block of the top level.
+    // class inside a block of the top level; since AZ-0194 no case gives a
+    // `str` to a parameter without annotation, the parameters of its case
+    // being annotated `str`.
     assert!(
         count > 0
             || *reason == IMPORT
             || *reason == DESTRUCTURING
             || *reason == CLASS
-            || *reason == NESTED_FUNCTION,
+            || *reason == NESTED_FUNCTION
+            || *reason == STR_FOR_AN_UNANNOTATED_PARAMETER,
         "no case of the inventory carries this reason: {}",
         reason.text
     );
