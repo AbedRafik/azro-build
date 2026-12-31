@@ -356,10 +356,10 @@ fn an_import_inside_a_function_is_still_refused_by_name() {
 /// Compiles and runs `case`, then compares with its recording: every line
 /// of the golden status, the exact stdout and the whole of stderr. A program
 /// that ends has `ok` alone in the status, status 0 and an empty stderr. A
-/// program that fails has one golden line `error <text>` and an empty
-/// `.out`, and its stderr is exactly `error: <text>` with its newline: status
-/// 1 and the lines of `.out`, those printed before the error
-/// (`try_catch_uncaught_error`, AZ-0157). The errors of run time follow the retired
+/// program that fails has one golden line `error <text>`, its stdout is
+/// exactly the lines of `.out`, those printed before the error
+/// (`slice_step_zero`, AZ-0155), and its stderr is exactly `error: <text>`
+/// with its newline, with status 1. The errors of run time follow the retired
 /// interpreter (the decision (266) of the Director), so nothing is compared
 /// by inclusion.
 fn check(case: &str) {
@@ -397,7 +397,7 @@ fn check(case: &str) {
             let line = format!("error: {text}\n");
             assert!(
                 stdout == expected && code == Some(1) && stderr == line,
-                "{case}: expected stderr {line:?} with status 1 and no stdout, got status {code:?}, stdout {stdout:?}, stderr {stderr:?}"
+                "{case}: expected stderr {line:?} with status 1 and the stdout of `.out`, got status {code:?}, stdout {stdout:?}, stderr {stderr:?}"
             );
         }
         _ => {
@@ -641,6 +641,9 @@ case!(
     slice_bound_type_error_compiles_from_source,
     "slice_bound_type_error"
 );
+// A step of zero prints before it fails: the first corpus case that prints
+// before a recorded error (AZ-0155).
+case!(slice_step_zero_compiles_from_source, "slice_step_zero");
 case!(
     syntax_destructure_list_compiles_from_source,
     "syntax_destructure_list"
@@ -658,6 +661,8 @@ case!(syntax_closure_compiles_from_source, "syntax_closure");
 // a method call, a store of a field made outside the class and the call that
 // sees it — `1`, `3`, `12` against the recording.
 case!(syntax_class_compiles_from_source, "syntax_class");
+// The bare right side of a pipeline (AZ-0166).
+case!(syntax_pipeline_compiles_from_source, "syntax_pipeline");
 // The error text (AZ-0157): the three cases of the corpus.
 case!(
     syntax_raise_try_finally_compiles_from_source,
@@ -671,6 +676,55 @@ case!(
     try_catch_uncaught_error_compiles_from_source,
     "try_catch_uncaught_error"
 );
+
+/// AZ-0155 and AZ-0159: the destructuring of a list whose length is known at
+/// run time alone binds its names, a rest takes the rest, and a count that
+/// differs stops the program with the text of the retired interpreter and the
+/// status 1; a tuple returned between parentheses is destructured by the
+/// caller (the parser refuses `return a, b` itself).
+#[test]
+fn the_destructuring_of_a_run_time_length_and_a_returned_tuple_run_natively() {
+    assert_eq!(
+        closure_output(
+            "fn pair()\n    return [1, 2]\n\nlet [a, b] = pair()\n? a + b\n",
+            "destructure_call"
+        ),
+        "3\n"
+    );
+    assert_eq!(
+        closure_output(
+            "xs = [1, 2, 3]\nlet [a, *rest] = xs\n? a\n? rest\n",
+            "destructure_rest"
+        ),
+        "1\n[2, 3]\n"
+    );
+    let output = native_source(
+        "xs = [1, 2, 3]\n? \"before\"\nlet [a, b] = xs\n",
+        "destructure_count",
+    );
+    assert_eq!(stdout_of(&output), "before\n", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: value error: list destructuring expected 2 value(s), got 3\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let output = native_source(
+        "xs = [1]\nlet [a, b, *rest] = xs\n",
+        "destructure_rest_count",
+    );
+    assert_eq!(
+        stderr_of(&output),
+        "error: value error: list destructuring expected at least 2 value(s), got 1\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        closure_output(
+            "fn two()\n    return (1, 2)\n\nlet [a, b] = two()\n? a + b\n",
+            "return_tuple"
+        ),
+        "3\n"
+    );
+}
 
 /// AZ-0157, the paths without a case of the corpus: a `try` with `finally`
 /// and no `catch` on a division by zero prints `done` then the original
@@ -931,9 +985,8 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// (AZ-0066: `range_literal` and its four variants, `for_range` and
 /// `syntax_range_step`) and the three cases of the slice of a list that
 /// translate (AZ-0066: `slice_list`, `slice_empty` and
-/// `slice_bound_type_error`; `slice_step_zero` prints before it fails and
-/// is refused by name, since no entry of the runtime raises its error)
-/// joined L1, and the three cases of the destructuring assignment joined
+/// `slice_bound_type_error`; the fourth, `slice_step_zero`, prints before it
+/// fails and reproduces its recording, AZ-0155) joined L1, and the three cases of the destructuring assignment joined
 /// L1 (AZ-0156: `syntax_destructure_list`, `syntax_destructure_dict` and
 /// `syntax_rest_destructure`), `tuple_membership`, the `in` on a tuple and
 /// the tuple inside a list (AZ-0159); `syntax_class` joined L0 (AZ-0158: a
@@ -941,8 +994,8 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// its instances).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 43);
-    assert_eq!(source::ACCEPTED_L1.len(), 71);
+    assert_eq!(ACCEPTED.len(), 44);
+    assert_eq!(source::ACCEPTED_L1.len(), 72);
 }
 
 macro_rules! refused {
@@ -1800,7 +1853,7 @@ fn every_refusal_of_an_interpolated_string_names_its_construct() {
     source::refused_by_the_translation(
         "? $\"${1 |> twice}\"\n",
         "interp_part_outside",
-        "a pipeline whose right side is not a call",
+        "which is not a function of the file",
         1,
         3,
     );

@@ -3,9 +3,10 @@
 //! IR already holds: one `list.new` of no element, the bounds settled on the
 //! length of the list through `list.len`, then a walk of `list.get` and
 //! `list.append`. Every program translates and its Typed IR passes the
-//! verifier. A step of zero, a step that is not an integer literal, an
-//! operand the translation does not know to be a list and a bound of another
-//! kind than `int` are refused by name.
+//! verifier. A step that is not an integer literal, an operand the translation
+//! does not know to be a list and a bound of another kind than `int` are
+//! refused by name; a step of zero raises at run time (AZ-0155,
+//! `run_time_errors.rs`).
 
 use azro_ir::Module;
 use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
@@ -146,13 +147,14 @@ fn only_a_step_of_more_than_one_guards_the_wrap() {
 }
 
 #[test]
-fn a_zero_step_and_a_step_that_is_not_a_literal_are_refused_by_name() {
+fn a_step_of_zero_translates_and_a_step_that_is_not_a_literal_is_refused_by_name() {
     for source in [
         "xs = [1, 2]\n? xs[1:2:0]\n",
         "xs = [1, 2]\n? xs[::0]\n",
         "xs = [1, 2]\n? xs[::-0]\n",
     ] {
-        refused(source, "a slice whose step is zero");
+        // A step of zero raises at run time (AZ-0155, `run_time_errors.rs`).
+        verified(source);
     }
     for source in [
         "fn f(xs: list, s)\n    return xs[::s]\n\n? f([1, 2], 2)\n",
@@ -205,11 +207,12 @@ fn a_loop_over_a_slice_written_as_the_iterated_expression_is_refused_by_name() {
     refused("xs = [1, 2]\nfor x in xs[::-1]\n    ? x\n", "a `for` loop");
 }
 
-/// The refusal names its position: the step for a step refused, the operand
+/// The refusal names its position: the step for a step refused (one that is
+/// not an integer literal; a step of zero raises at run time), the operand
 /// for an operand refused.
 #[test]
 fn a_refusal_names_its_position() {
-    let diagnostic = refusal("xs = [1, 2]\n? xs[1:2:0]\n");
+    let diagnostic = refusal("xs = [1, 2]\n? xs[1:2:s]\n");
     assert_eq!(
         (diagnostic.line, diagnostic.column),
         (2, 10),
@@ -223,16 +226,18 @@ fn a_refusal_names_its_position() {
     );
 }
 
-/// The three cases of the corpus that the native entry translates: each
-/// translates and its Typed IR verifies (the fourth, `slice_step_zero`, is
-/// refused by name: a step of zero is a run-time error no entry of the
-/// runtime raises).
+/// The four cases of the corpus that the native entry translates: each
+/// translates and its Typed IR verifies; a step of zero raises at run time
+/// (`run_time_errors.rs` binds the raise).
 #[test]
-fn the_cases_of_the_corpus_translate_and_verify_or_are_refused_by_name() {
+fn the_cases_of_the_corpus_translate_and_verify() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../azro-cli/tests/compat/L1/");
-    for case in ["slice_list", "slice_empty", "slice_bound_type_error"] {
+    for case in [
+        "slice_list",
+        "slice_empty",
+        "slice_bound_type_error",
+        "slice_step_zero",
+    ] {
         verified(&std::fs::read_to_string(format!("{dir}{case}.az")).expect("the case"));
     }
-    let step_zero = std::fs::read_to_string(format!("{dir}slice_step_zero.az")).expect("the case");
-    refused(&step_zero, "a slice whose step is zero");
 }
