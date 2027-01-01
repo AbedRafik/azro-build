@@ -88,6 +88,8 @@ fn the_forms_translate_and_verify() {
         "fn g(xs: list, n)\n    return xs[:n - 1]\n\n? g([0, 1, 2], 3)\n",
         // A list the function received as a parameter.
         "fn f(xs: list)\n    return xs[1:]\n\n? f([0, 1, 2])\n",
+        // The result of a callee annotated `-> list` (AZ-0320).
+        "fn make() -> list:\n    return [0, 1, 2]\n\n? make()[1:]\n",
         // The result is a list the translation knows.
         "xs = [0, 1, 2]\n? xs[1:][::-1]\n",
         "xs = [0, 1, 2]\n? len(xs[1:])\n",
@@ -176,15 +178,13 @@ fn an_operand_the_translation_does_not_know_to_be_a_list_is_refused_by_name() {
         "a slice whose step is not an integer literal",
     );
     // A box of an unknown kind: a value read from a dict, the parameter of
-    // a lambda without annotation, the result of a callee (which `len`
-    // refuses as well).
+    // a lambda without annotation, the result of a callee without annotation
+    // (which `len` refuses as well). A callee annotated `-> list` gives a
+    // list the translation knows (AZ-0320), sliced by the test above.
     let unknown = "a slice of a value the translation does not know to be a list";
     refused("d = {\"a\": [1, 2]}\n? d[\"a\"][0:1]\n", unknown);
     refused("? [1, 2].map(x => x[0:1])\n", unknown);
-    refused(
-        "fn make() -> list:\n    return [0, 1]\n\n? make()[0:1]\n",
-        unknown,
-    );
+    refused("fn make():\n    return [0, 1]\n\n? make()[0:1]\n", unknown);
 }
 
 #[test]

@@ -44,8 +44,10 @@ fn translated(source: &str) -> Module {
 
 /// q8 of the review: before, the call was admitted and the compiled `f` held
 /// a slot of handle for the list `build` creates on its call path. The text
-/// names a boxed value and no kind (VERIFY-63, R4): the translation does not
-/// read the annotation `-> list` of the callee at the call.
+/// names a list, the collection the annotation `-> list` of the callee
+/// declares (AZ-0320): the translation reads that annotation at the call as
+/// it reads `-> dict`. A callee without an annotation is named by the test
+/// below, with no kind (VERIFY-63, R4).
 #[test]
 fn a_call_returning_a_list_inside_a_mem_explicit_function_is_refused_with_e_mem_managed() {
     let diagnostic = refused(
@@ -54,8 +56,8 @@ fn a_call_returning_a_list_inside_a_mem_explicit_function_is_refused_with_e_mem_
         "f",
         &[
             MEM_MANAGED,
-            "a call of `build` returning a boxed value inside a `mem explicit` function",
-            "the callee puts on the call path of its caller",
+            "a call of `build` returning a list inside a `mem explicit` function",
+            "a list is a managed object",
             "a `mem explicit` function creates no managed object",
         ],
     );
