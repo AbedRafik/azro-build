@@ -53,7 +53,7 @@ impl<'p> FunctionGen<'p> {
             plan,
             spec,
             noise,
-            name: FnName::from(spec.name),
+            name: FnName::from(spec.name.as_str()),
             params: Vec::new(),
             result: spec.result.clone(),
             local_slots: Vec::new(),
@@ -77,6 +77,9 @@ impl<'p> FunctionGen<'p> {
                 ty: ty.clone(),
             })
             .collect();
+        if self.spec.declaration {
+            return self.declaration(rng);
+        }
         let taken: Vec<&str> = self
             .plan
             .module_slots
@@ -165,16 +168,47 @@ impl<'p> FunctionGen<'p> {
         self.noise > 0.0 && rng.chance(self.noise)
     }
 
+    /// The function of the plan as a declaration (AZ-0303): its parameters,
+    /// its result, a location or none, no block and no slot. A declaration
+    /// may carry a location; under noise it carries a slot, or a location
+    /// below 1, which V17 and R3 refuse.
+    fn declaration(self, rng: &mut Rng) -> Function {
+        let slots = if self.noisy(rng) {
+            vec![SlotDecl {
+                name: SlotId::from("d"),
+                comment: None,
+            }]
+        } else {
+            Vec::new()
+        };
+        Function {
+            name: self.name.clone(),
+            params: self.params.clone(),
+            result: self.result.clone(),
+            loc: rng.chance(0.7).then(|| self.loc(rng)),
+            slots,
+            blocks: Vec::new(),
+        }
+    }
+
     pub(super) fn any_value(&self, rng: &mut Rng) -> ValueId {
         ValueId::from(*rng.pick(&POOL))
     }
 
-    /// The name of a function of the plan, or under noise any name.
+    /// The name of a function of the plan, or under noise any name: one no
+    /// plan holds, or the declaration of the plan, which a `fn.ref`, a
+    /// `fn.closure` or a method must not name (V17).
     pub(super) fn any_function(&self, rng: &mut Rng) -> FnName {
         if self.noisy(rng) {
-            return FnName::from(*rng.pick(&["module", "f", "g", "h", "nowhere", ""]));
+            let mut names: Vec<&str> = vec!["module", "f", "g", "h", "nowhere", ""];
+            names.extend(self.plan.declaration().map(|spec| spec.name.as_str()));
+            return FnName::from(*rng.pick(&names));
         }
-        FnName::from(self.plan.functions[rng.below(self.plan.functions.len())].name)
+        FnName::from(
+            self.plan.functions[rng.below(self.plan.functions.len())]
+                .name
+                .as_str(),
+        )
     }
 
     /// A slot of the module, or under noise any name.
@@ -580,6 +614,17 @@ impl<'p> FunctionGen<'p> {
         if closure_first && index == 0 {
             let closure = self.fn_closure(rng, &mut available);
             instrs.extend(self.emitted(rng, &mut available, closure));
+        }
+        // The declaration of the plan is reached by a call: the entry block
+        // of the first function of the plan starts with one, under noise as
+        // arbitrary as any other.
+        if index == 0
+            && self.index == 0
+            && let Some(spec) = self.plan.declaration()
+        {
+            let callee = FnName::from(spec.name.as_str());
+            let call = self.call_of(rng, &mut available, &mut instrs, callee);
+            instrs.extend(self.emitted(rng, &mut available, call));
         }
         for _ in 0..rng.between(0, 6) {
             instrs.extend(self.instructions(rng, &mut available));
