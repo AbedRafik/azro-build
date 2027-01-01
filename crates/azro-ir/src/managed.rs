@@ -44,6 +44,10 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
             | Op::StrSlice { .. }
             | Op::StrLen { .. }
             | Op::StrRepeat { .. }
+            // R60 to R62 return a status (AZ-0171) and read through handles.
+            | Op::StrUpper { .. }
+            | Op::StrSplit { .. }
+            | Op::StrFind { .. }
             | Op::DictKeys { .. }
             | Op::TypeName { .. }
             | Op::ListNew { .. }

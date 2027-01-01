@@ -24,23 +24,28 @@ use crate::{Kind, Op};
 /// The managed kind of the box an instruction produces, when it states one:
 /// `AZVK_LIST` for `list.new` and for the new list of `list.map` and
 /// `list.filter` (AZ-0066), `AZVK_DICT` for `dict.new`, `AZVK_CLASS` for
-/// `class.new` and `AZVK_INSTANCE` for `instance.new` (AZ-0158).
+/// `class.new`, `AZVK_INSTANCE` for `instance.new` (AZ-0158) and `AZVK_STR`
+/// for `str.upper` (AZ-0171).
 #[must_use]
 pub fn produced_kind(op: &Op) -> Option<Kind> {
     match op {
-        Op::ListNew { .. } | Op::ListMap { .. } | Op::ListFilter { .. } => Some(Kind::List),
+        Op::ListNew { .. } | Op::ListMap { .. } | Op::ListFilter { .. } | Op::StrSplit { .. } => {
+            Some(Kind::List)
+        }
         Op::TupleNew { .. } => Some(Kind::Tuple),
         Op::DictNew { .. } => Some(Kind::Dict),
         Op::ClassNew { .. } => Some(Kind::Class),
         Op::InstanceNew { .. } => Some(Kind::Instance),
         // The text of a value (AZ-0161), the name of a kind (AZ-0165) and
-        // the index, the slice and the repetition of a string (AZ-0164) are
-        // managed string boxes; the snapshot of the keys of a dict is a
-        // list box (AZ-0165).
+        // the index, the slice and the repetition of a string (AZ-0164) and
+        // its `upper` (AZ-0171) are managed string boxes; the snapshot of
+        // the keys of a dict and the parts of a `split` are list boxes
+        // (AZ-0165, AZ-0171).
         Op::ValueText { .. }
         | Op::StrGet { .. }
         | Op::StrSlice { .. }
         | Op::StrRepeat { .. }
+        | Op::StrUpper { .. }
         | Op::TypeName { .. } => Some(Kind::Str),
         Op::DictKeys { .. } => Some(Kind::List),
         _ => None,

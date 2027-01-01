@@ -1,0 +1,10 @@
+# Freezes that a default is bound by the compiler at a call of a function it
+# can name alone: called by its name, g takes the default of b and prints its
+# sum; called through a parameter, its arguments go as written to the run
+# time, which refuses the missing one. The line printed before is kept.
+fn g(a, b = 2)
+    return a + b
+fn apply(f, x)
+    return f(x)
+? g(1)
+? apply(g, 1)

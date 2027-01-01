@@ -161,10 +161,15 @@ pub const ACCEPTED_L1: &[&str] = &[
     // A nested function that mutates the list its enclosing function holds
     // (AZ-0186): the state shared with a nested function lives in a list.
     "fn_closure_counter",
+    // The five methods of a string value (AZ-0171).
+    "syntax_string_methods",
     // A default value and keyword arguments on parameters annotated `str`
     // (AZ-0167; AZ-0194: a parameter without annotation is typed `int` by
     // D0025, which refused the case).
     "syntax_fn_default_and_named_arguments",
+    // A default through a callee the translation cannot name: the call is
+    // admitted and R13 refuses the missing argument at run time (AZ-0193).
+    "default_value_unnamed_callee",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -178,6 +183,7 @@ pub const REFUSED: &[(&str, &str)] = &[
         "which is neither a parameter nor a local",
     ),
     ("syntax_async_await", "`async`"),
+    ("fn_defined_after_binding", "is defined after a binding of"),
     ("syntax_match_literal", "`match`"),
     (
         "syntax_type_annotations",

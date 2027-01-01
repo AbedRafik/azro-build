@@ -170,14 +170,16 @@ pub fn row_result(op: &Op) -> Option<Type> {
         | Op::ValueText { .. }
         | Op::StrGet { .. }
         | Op::StrSlice { .. }
-        | Op::StrRepeat { .. } => Some(Type::Dynamic),
+        | Op::StrRepeat { .. }
+        | Op::StrUpper { .. }
+        | Op::StrSplit { .. } => Some(Type::Dynamic),
         Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
         | Op::StrParseFloat { .. } => Some(Type::Dynamic),
         Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
-        Op::ListLen { .. } | Op::StrLen { .. } => Some(Type::Int),
+        Op::ListLen { .. } | Op::StrLen { .. } | Op::StrFind { .. } => Some(Type::Int),
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
         Op::DictNew { .. } | Op::DictGet { .. } => Some(Type::Dynamic),
         Op::DictLen { .. } => Some(Type::Int),
@@ -221,6 +223,9 @@ pub fn raises(op: &Op) -> bool {
         | Op::StrSlice { .. }
         | Op::StrLen { .. }
         | Op::StrRepeat { .. }
+        | Op::StrUpper { .. }
+        | Op::StrSplit { .. }
+        | Op::StrFind { .. }
         | Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
@@ -283,7 +288,9 @@ pub fn is_raise(term: &Terminator) -> bool {
 #[must_use]
 pub fn produced_kind(op: &Op) -> Option<Kind> {
     match op {
-        Op::ListNew { .. } | Op::ListMap { .. } | Op::ListFilter { .. } => Some(Kind::List),
+        Op::ListNew { .. } | Op::ListMap { .. } | Op::ListFilter { .. } | Op::StrSplit { .. } => {
+            Some(Kind::List)
+        }
         Op::TupleNew { .. } => Some(Kind::Tuple),
         Op::DictNew { .. } => Some(Kind::Dict),
         Op::ClassNew { .. } => Some(Kind::Class),
@@ -292,6 +299,7 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
         | Op::StrGet { .. }
         | Op::StrSlice { .. }
         | Op::StrRepeat { .. }
+        | Op::StrUpper { .. }
         | Op::TypeName { .. } => Some(Kind::Str),
         _ => None,
     }
@@ -367,7 +375,14 @@ pub fn operands(op: &Op) -> Vec<&ValueId> {
             stop,
             step,
         } => vec![string, start, stop, step],
-        Op::StrLen { string } => vec![string],
+        Op::StrLen { string } | Op::StrUpper { string } => vec![string],
+        Op::StrSplit { string, separator }
+        | Op::StrFind {
+            string,
+            needle: separator,
+        } => {
+            vec![string, separator]
+        }
         Op::DictKeys { dict: operand }
         | Op::TypeName { operand }
         | Op::StrParseInt { operand }

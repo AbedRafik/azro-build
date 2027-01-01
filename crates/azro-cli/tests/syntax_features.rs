@@ -119,6 +119,22 @@ mod in_the_subset {
         runs("? \"hello\"", "hello\n");
     }
 
+    /// AZ-0171: the five methods of a string value run natively, as the
+    /// recording of the corpus case `syntax_string_methods`; on a binding
+    /// typed `str`, with a non-ASCII string counted in scalar values and the
+    /// parts read as a list.
+    #[test]
+    fn test_the_methods_of_a_string() {
+        runs(
+            "? \"abc\".upper()\n? \"a,b,c\".split(\",\")\n? \"abc\".contains(\"b\")\n? \"abc\".find(\"b\")\n? \"ab\".repeat(3)\n",
+            "ABC\n['a', 'b', 'c']\ntrue\n1\nababab\n",
+        );
+        runs(
+            "s = \"héllo\"\n? s.upper()\n? s.find(\"l\")\n? s.contains(\"llo\")\n? s.split(\"l\")[2]\n",
+            "HÉLLO\n2\ntrue\no\n",
+        );
+    }
+
     #[test]
     fn test_implicit_return() {
         runs(
@@ -305,10 +321,13 @@ mod the_class {
             2,
             3,
         );
+        // A method a string does not have is refused by name, with the five
+        // the native entry answers (AZ-0171); `upper` runs natively.
         refused(
-            "? \"abc\".upper()\n",
+            "? \"abc\".lower()\n",
             "the top level of the file",
-            "a call whose callee is not a name",
+            "the method `lower` of a string: the native subset answers `upper`, `split`, \
+         `contains`, `find` and `repeat` alone",
             1,
             3,
         );

@@ -193,12 +193,8 @@ fn a_nested_function_that_reads_nothing_of_its_enclosing_function_is_fn_ref() {
     assert!(printed.contains("%s.p: str"), "{printed}");
     let (_, printed) = function(source, "<fn tail 6:5>");
     assert!(printed.contains("ret %xs.p @7:9"), "{printed}");
-    refused_at(
+    translated(
         "fn outer()\n    fn label(s: str) -> str\n        return s\n    return label(\"a\")\nouter()\n",
-        "outer",
-        "a return type other than `int`, `list` and `dict`",
-        2,
-        5,
     );
 }
 
@@ -711,8 +707,8 @@ fn the_forms_that_wait_are_refused_by_name_at_the_definition() {
             "the parameter `y`, which is annotated with a type other than `int`, `str`, `list` and `dict`",
         ),
         (
-            "fn outer()\n    fn inner(y) -> str\n        return \"a\"\n    return inner()\nouter()\n",
-            "a return type other than `int`, `list` and `dict`",
+            "fn outer()\n    fn inner(y) -> float\n        return \"a\"\n    return inner()\nouter()\n",
+            "a return type other than `int`, `list`, `dict` and `str`",
         ),
         (
             "fn outer(inner)\n    fn inner()\n        return 1\n    return inner()\nouter(1)\n",
