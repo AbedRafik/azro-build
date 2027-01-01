@@ -5,6 +5,9 @@
 //! temporary as for one file; a file alone keeps its output path and its
 //! message; a program refused by the discovery or by the translation of one
 //! of its units builds nothing and runs nothing, naming the file at fault.
+//! The result a unit declares `-> list` or `-> dict` reaches its importers
+//! as that collection (AZ-0314): a program whose entry calls
+//! `make().append(1)` on an imported function builds and runs.
 //! A VERIFIED entry that imports a unit of its program is gated by the driver
 //! once, with its units (AZ-0319): the commands build and run it, and a
 //! verified entry the gate refuses keeps the refusal of the commands.
@@ -28,6 +31,29 @@ const MAIN: &str = "import util\n\n? util.greet(\"world\")\n";
 
 /// What the program of the three files prints.
 const LINES: &str = "Hello, world! 5\n";
+
+/// `mathx.az` of the declared collections: `make`, which the unit exports
+/// and whose result is declared `-> list`.
+const LISTS: &str = "fn make() -> list:\n    [1, 2]\n\nexport make\n";
+
+/// `util.az` of the declared collections: it imports `mathx`, appends to a
+/// list `make` gives, and exports `grown` and `settings`, whose result is
+/// declared `-> dict`.
+const SETTINGS: &str = "import mathx\n\nfn grown() -> int:\n    let xs = mathx.make()\n    \
+                        xs.append(3)\n    len(xs)\n\nfn settings() -> dict:\n    {\"a\": 1}\n\n\
+                        export grown\nexport settings\n";
+
+/// `main.az` of the declared collections: `make().append(1)` on the function
+/// of a `from` import, a list bound then appended to, the function of a unit
+/// that appends to the list another unit gives, and a dict read as one.
+const DECLARED: &str = "import util\nfrom mathx import make\n\nmake().append(1)\nxs = make()\n\
+                        xs.append(5)\n? len(xs)\n? util.grown()\n? len(util.settings())\n\
+                        ? util.settings()[\"a\"]\n";
+
+/// What the program of the declared collections prints: the length of the
+/// list after its append, the length the unit computes, the length of the
+/// dict and the value at its key.
+const DECLARED_LINES: &str = "3\n3\n1\n1\n";
 
 /// `util.az` of the verified entries below: `double`, which the unit exports.
 const DOUBLE: &str = "fn double(x: int) -> int:\n    x + x\n\nexport double\n";
@@ -309,6 +335,38 @@ fn a_construct_outside_the_subset_in_a_unit_refuses_the_program_with_its_file() 
         "{stderr}"
     );
     assert!(!output.exists(), "no executable is produced");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The result a unit declares reaches its importers (AZ-0314): `azroc build`
+/// of a program whose entry calls `make().append(1)` on a function a `from`
+/// import binds, whose unit declares it `-> list`, builds ONE executable,
+/// and running it prints what the declared list and the declared dict give.
+#[test]
+fn build_of_a_program_that_appends_to_an_imported_list_runs() {
+    let dir = temp_dir("declared");
+    fs::write(dir.join("mathx.az"), LISTS).expect("the unit is written");
+    fs::write(dir.join("util.az"), SETTINGS).expect("the unit is written");
+    let entry = dir.join("main.az");
+    fs::write(&entry, DECLARED).expect("the entry is written");
+    let output = dir.join("program");
+    let built = azroc(&[
+        "build",
+        entry.to_str().expect("a UTF-8 path"),
+        "-o",
+        output.to_str().expect("a UTF-8 path"),
+    ]);
+    let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
+    assert!(
+        built.status.success(),
+        "`azroc build` exits 0: {stdout}{stderr}"
+    );
+    assert_eq!(stdout, format!("built {}\n", output.display()));
+    assert!(stderr.is_empty(), "no diagnostic: {stderr}");
+    assert!(output.is_file(), "the executable is written");
+    let outcome = Command::new(&output).output().expect("the executable runs");
+    assert_eq!(text(&outcome.stdout), DECLARED_LINES);
+    assert!(outcome.status.success(), "{outcome:?}");
     let _ = fs::remove_dir_all(&dir);
 }
 

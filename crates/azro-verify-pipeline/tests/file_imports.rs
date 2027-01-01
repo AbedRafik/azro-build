@@ -5,7 +5,9 @@
 //! own Typed IR: `import a.b.c` binds a module and `c.f(args)` calls `f`;
 //! `from a.b.c import f` binds the function and `f(args)` calls it. Each
 //! call is a call of a function of the Typed IR of the caller without block,
-//! named by the mangled symbol of `f` in its unit. A name a unit does not
+//! named by the mangled symbol of `f` in its unit. A result a unit declares
+//! `-> list` or `-> dict` is a collection the translation knows (AZ-0314):
+//! `f().append(1)` is translated. A name a unit does not
 //! export is refused by name where it stands (E-IMPORT-NOT-EXPORTED), a use
 //! of an imported function as a value is refused by name at its position,
 //! and the module body of the entry calls the bodies of the other units
@@ -17,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use azro_ir::verify::verify_module as verify_typed_ir;
 use azro_ir::{FnName, Function, Op, Type};
 use azro_verify_pipeline::{
-    Entry, Imports, Interface, MODULE_BODY, TranslateError, TranslatedModule,
+    Declared, Entry, Imports, Interface, MODULE_BODY, TranslateError, TranslatedModule,
     TranslationDiagnostic, translate_module_with_ownership, translate_unit, verify_translated,
 };
 
@@ -27,13 +29,19 @@ const UTIL: &str = "fn double(x: int) -> int:\n    x * 2\n\nfn hidden():\n    7\
 /// The symbol of `double` in the unit `a/b/c`: `a_2f_b_2f_c` is 11 bytes.
 const DOUBLE: &str = "azro_fn_11_a_2f_b_2f_c_6_double";
 
+/// The symbols of `make` and `settings` in the unit `a/b/c`.
+const MAKE: &str = "azro_fn_11_a_2f_b_2f_c_4_make";
+const SETTINGS: &str = "azro_fn_11_a_2f_b_2f_c_8_settings";
+
 fn parsed(source: &str) -> azro_ast::Module {
     azro_parser::parse(source).expect("the source parses")
 }
 
 /// The interface of the unit `module_name` whose source is `source`: what
 /// an importer reads of it, built as the code generation builds it from
-/// the Typed IR of the unit and the names it exports.
+/// the Typed IR of the unit, the names it exports and the annotations its
+/// translation recorded: a declared collection stands on a `dynamic` result
+/// alone.
 fn interface(module_name: &str, source: &str) -> Interface {
     let translated = translate_module_with_ownership(&parsed(source), module_name, source)
         .expect("the unit translates");
@@ -55,6 +63,11 @@ fn interface(module_name: &str, source: &str) -> Interface {
                     .map(|param| param.ty.clone())
                     .collect(),
                 result: function.result.clone(),
+                declared: translated
+                    .annotations
+                    .get(name)
+                    .copied()
+                    .filter(|_| function.result == Type::Dynamic),
             },
         );
     }
@@ -70,6 +83,7 @@ fn interface(module_name: &str, source: &str) -> Interface {
                 name: MODULE_BODY.to_owned(),
                 params: body.params.iter().map(|param| param.ty.clone()).collect(),
                 result: body.result.clone(),
+                declared: None,
             });
     }
     Interface {
@@ -324,6 +338,153 @@ fn a_module_level_binding_takes_the_result_of_a_call_of_a_unit() {
     let translated = admitted(source, &imports);
     assert_eq!(function(&translated, "read").result, Type::Int);
     verify_typed_ir(&translated.module).expect("the verifier admits the Typed IR");
+}
+
+/// A unit whose file declares `fn make() -> list` and `fn settings() -> dict`
+/// and an importer that calls them through `from` imports (AZ-0314): the
+/// interface of the unit carries the declared collection of each beside the
+/// `dynamic` type of its definition, the declarations of the importer keep
+/// that type, and the result of each call is a collection the translation
+/// knows: `make().append(1)` is an append to a list and `len(settings())` the
+/// length of a dict.
+#[test]
+fn a_result_a_unit_declares_list_or_dict_is_a_collection_the_importer_knows() {
+    let unit = "fn make() -> list:\n    [1, 2]\n\nfn settings() -> dict:\n    {\"a\": 1}\n\n\
+                export make\nexport settings\n";
+    let interface = interface("a/b/c", unit);
+    assert_eq!(
+        interface
+            .entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.result.clone(), entry.declared))
+            .collect::<Vec<_>>(),
+        [
+            ("make", Type::Dynamic, Some(Declared::List)),
+            ("module", Type::None, None),
+            ("settings", Type::Dynamic, Some(Declared::Dict)),
+        ]
+    );
+    let imports = Imports {
+        entry: false,
+        modules: BTreeMap::new(),
+        names: BTreeMap::from([
+            ("make".to_owned(), interface.clone()),
+            ("settings".to_owned(), interface),
+        ]),
+        bodies: Vec::new(),
+    };
+    let (make, settings) = (MAKE, SETTINGS);
+    let translated = admitted(
+        "from a.b.c import make\nfrom a.b.c import settings\n\nmake().append(1)\n? len(settings())\n",
+        &imports,
+    );
+    let declared = declarations(&translated);
+    for name in [make, settings] {
+        let declaration = declared
+            .iter()
+            .find(|function| function.name.as_str() == name)
+            .unwrap_or_else(|| panic!("the declaration of `{name}`"));
+        assert_eq!(
+            declaration.result,
+            Type::Dynamic,
+            "the type of the definition"
+        );
+    }
+    let body = function(&translated, MODULE_BODY);
+    let result_of = |callee: &str| {
+        body.blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .find_map(|instruction| match &instruction.op {
+                Op::Call { callee: called, .. } if called.as_str() == callee => {
+                    instruction.result.clone()
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("a call of `{callee}`"))
+    };
+    let ops: Vec<&Op> = body
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .map(|instruction| &instruction.op)
+        .collect();
+    let list = result_of(make);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Op::ListAppend { list: appended, .. } if *appended == list)),
+        "the append takes the result of the call of `make` as its list: {ops:?}"
+    );
+    let dict = result_of(settings);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Op::DictLen { dict: measured } if *measured == dict)),
+        "the length of a dict the translation knows: {ops:?}"
+    );
+    verify_translated(&translated).expect("the verifier admits the Typed IR");
+}
+
+/// An entry that declares no collection keeps its result unknown to the
+/// translation: the append is refused by name as before, on the `dynamic`
+/// result of the call.
+#[test]
+fn a_result_no_unit_declares_stays_unknown_to_the_importer() {
+    let unit = Interface {
+        module_name: "a/b/c".to_owned(),
+        entries: vec![Entry {
+            name: "make".to_owned(),
+            params: Vec::new(),
+            result: Type::Dynamic,
+            declared: None,
+        }],
+    };
+    let imports = Imports {
+        entry: false,
+        modules: BTreeMap::new(),
+        names: BTreeMap::from([("make".to_owned(), unit)]),
+        bodies: Vec::new(),
+    };
+    let diagnostic = refused_alone("from a.b.c import make\n\nmake().append(1)\n", &imports);
+    assert!(
+        diagnostic
+            .message
+            .contains("a call of `append` on a value the translation does not know to be a list"),
+        "{diagnostic:?}"
+    );
+}
+
+/// The declared collection is read on a `dynamic` result alone: an entry that
+/// declares a list where its result is of another type gives the call
+/// nothing.
+#[test]
+fn a_declared_collection_is_read_on_a_dynamic_result_alone() {
+    let unit = Interface {
+        module_name: "a/b/c".to_owned(),
+        entries: vec![Entry {
+            name: "make".to_owned(),
+            params: Vec::new(),
+            result: Type::Int,
+            declared: Some(Declared::List),
+        }],
+    };
+    let imports = Imports {
+        entry: false,
+        modules: BTreeMap::new(),
+        names: BTreeMap::from([("make".to_owned(), unit)]),
+        bodies: Vec::new(),
+    };
+    let translated = admitted("from a.b.c import make\n\n? make() + 1\n", &imports);
+    assert_eq!(
+        calls(function(&translated, MODULE_BODY)),
+        vec![(MAKE.to_owned(), 0, Some(Type::Int))]
+    );
+    let diagnostic = refused_alone("from a.b.c import make\n\nmake().append(1)\n", &imports);
+    assert!(
+        diagnostic
+            .message
+            .contains("a call of `append` on a value the translation does not know to be a list"),
+        "{diagnostic:?}"
+    );
 }
 
 /// Two units that export one name give two declarations under two symbols

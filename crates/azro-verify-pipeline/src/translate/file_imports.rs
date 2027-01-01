@@ -18,6 +18,13 @@
 //! call of it against that signature. The lowering emits it as an external
 //! declaration and no definition.
 //!
+//! The result a function declares where its Typed IR says `dynamic` (AZ-0314)
+//! stands in the entry ([`Entry::declared`]): the result of a call of a
+//! function declared `-> list` or `-> dict` is a list or a dict the
+//! translation knows, so `make().append(1)` is translated as it is on a
+//! list literal. The declaration keeps the type of the definition, which
+//! decides how the result crosses the boundary of the function.
+//!
 //! What is refused, by name and where it stands: a name a unit does not
 //! export, at the import statement or at the reference
 //! ([`IMPORT_NOT_EXPORTED`]); a use of an imported function as a value,
@@ -36,7 +43,7 @@ use azro_ast::{Expr, ExprKind, Span, Stmt, StmtKind};
 use azro_ir::{FnName, Function, Instruction, Op, Param, SourceLoc, Type, ValueId};
 
 use super::{Builder, Script, describe_type};
-use crate::{MODULE_BODY, Outside};
+use crate::{Declared, MODULE_BODY, Outside};
 
 /// The identifier of the refusal of a function a unit does not export
 /// (R-R2).
@@ -56,8 +63,14 @@ pub struct Entry {
     pub name: String,
     /// The types of its parameters, in order.
     pub params: Vec<Type>,
-    /// The type of its result.
+    /// The type of its result: the one of its definition in the Typed IR,
+    /// which fixes how the result crosses the boundary of the function.
     pub result: Type,
+    /// The collection the function declares as its result (`-> list`,
+    /// `-> dict`) where [`Self::result`] is `dynamic` (AZ-0314): the box the
+    /// call gives is a list or a dict the translation knows. `None` for any
+    /// other result.
+    pub declared: Option<Declared>,
 }
 
 /// The interface of a unit: what its importers read of it.
@@ -331,6 +344,7 @@ fn body_entry() -> Entry {
         name: MODULE_BODY.to_owned(),
         params: Vec::new(),
         result: Type::None,
+        declared: None,
     }
 }
 
@@ -431,7 +445,9 @@ impl<'a> Builder<'a> {
     /// (R-IMP1): `call @<symbol>` with the result type of the entry, and the
     /// declaration of that symbol appended to the Typed IR of the unit. The
     /// arguments are translated as those of a call of a function of the
-    /// file. Refused by name, at the call: the body of a unit, a function
+    /// file. Where the entry declares a collection ([`Entry::declared`],
+    /// AZ-0314), the result of the call is a list or a dict the translation
+    /// knows. Refused by name, at the call: the body of a unit, a function
     /// the unit does not export, a keyword argument (the interface holds the
     /// types of the parameters, not their names), a call inside a `mem
     /// explicit` function and another number of arguments than the entry
@@ -522,6 +538,20 @@ impl<'a> Builder<'a> {
             catch: None,
         };
         let value = self.compute_typed("t", call, entry.result.clone(), span);
+        // The collection the function declares as its result (AZ-0314): the
+        // box the call gives is a list or a dict the translation knows, as
+        // the result of a callee of the file annotated `-> dict` is.
+        if self.type_of(&value) == Type::Dynamic {
+            match entry.declared {
+                Some(Declared::List) => {
+                    self.lists.insert(value.clone());
+                }
+                Some(Declared::Dict) => {
+                    self.dicts.insert(value.clone());
+                }
+                None => {}
+            }
+        }
         self.declarations.push(declaration(&symbol, entry));
         Ok(value)
     }

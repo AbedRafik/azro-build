@@ -21,8 +21,8 @@ use azro_codegen::program::{
 use azro_codegen::units::{E_ENTRY, E_IMPORT_UNRESOLVED, W_IMPORT_CANDIDATES};
 use azro_ir::{Function, Op, Type};
 use azro_verify_pipeline::{
-    Edition, MODULE_BODY, TranslateError, TranslationDiagnostic, gate_runs, verify_module,
-    verify_module_in_program,
+    Declared, Edition, MODULE_BODY, TranslateError, TranslationDiagnostic, gate_runs,
+    verify_module, verify_module_in_program,
 };
 
 /// `mathx.az`: `add`, which the unit exports.
@@ -263,11 +263,13 @@ fn the_interface_of_a_unit_lists_its_exports_and_its_body_and_the_entry_has_none
                     name: "greet".to_owned(),
                     params: vec![Type::Str],
                     result: Type::Str,
+                    declared: None,
                 },
                 Entry {
                     name: MODULE_BODY.to_owned(),
                     params: Vec::new(),
                     result: Type::None,
+                    declared: None,
                 },
             ],
         })
@@ -281,11 +283,13 @@ fn the_interface_of_a_unit_lists_its_exports_and_its_body_and_the_entry_has_none
                     name: "add".to_owned(),
                     params: vec![Type::Int, Type::Int],
                     result: Type::Int,
+                    declared: None,
                 },
                 Entry {
                     name: MODULE_BODY.to_owned(),
                     params: Vec::new(),
                     result: Type::None,
+                    declared: None,
                 },
             ],
         })
@@ -544,11 +548,13 @@ fn a_verified_unit_the_gate_admits_is_translated_and_gated_once() {
                     name: "double".to_owned(),
                     params: vec![Type::Int],
                     result: Type::Int,
+                    declared: None,
                 },
                 Entry {
                     name: MODULE_BODY.to_owned(),
                     params: Vec::new(),
                     result: Type::None,
+                    declared: None,
                 },
             ],
         })
@@ -658,6 +664,7 @@ fn the_gate_binds_the_units_it_is_given_and_refuses_the_import_without_them() {
                 name: "double".to_owned(),
                 params: vec![Type::Int],
                 result: Type::Int,
+                declared: None,
             }],
         },
     );
@@ -773,6 +780,119 @@ fn an_entry_without_a_file_is_the_program_of_its_one_unit() {
     assert_eq!(names(&program), ["flat"]);
 }
 
+/// A unit exports `fn make() -> list` and `fn settings() -> dict`, and its
+/// importer calls `make().append(1)` through a `from` import (AZ-0314): the
+/// interface of the unit lists `make` and `settings` with the collection
+/// their file declares beside the `dynamic` type of their definitions, the
+/// Typed IR of the importer carries the declarations with that type (the
+/// ABI), and the calls are translated as the calls on a list and on a dict
+/// the translation knows. The entry of a function without an annotation is
+/// unchanged.
+#[test]
+fn a_result_annotated_list_or_dict_reaches_the_importer_as_that_collection() {
+    let project = Project::new("declared-list");
+    project.write(
+        "util.az",
+        "fn make() -> list:\n    [1, 2]\n\nfn settings() -> dict:\n    {\"a\": 1}\n\n\
+         fn seven():\n    7\n\nexport make\nexport settings\nexport seven\n",
+    );
+    project.write(
+        "main.az",
+        "from util import make\nfrom util import settings\nfrom util import seven\n\n\
+         make().append(1)\nxs = make()\nxs.append(5)\n? len(xs)\n? len(settings())\n\
+         ? settings()[\"a\"]\n? seven() + 1\n",
+    );
+    let program = translated(&project.entry());
+    assert_eq!(names(&program), ["util", "main"]);
+    let util = unit(&program, "util");
+    let entry = |name: &str, result: Type, declared: Option<Declared>| Entry {
+        name: name.to_owned(),
+        params: Vec::new(),
+        result,
+        declared,
+    };
+    assert_eq!(
+        util.interface,
+        Some(Interface {
+            module_name: "util".to_owned(),
+            entries: vec![
+                entry("make", Type::Dynamic, Some(Declared::List)),
+                entry(MODULE_BODY, Type::None, None),
+                entry("settings", Type::Dynamic, Some(Declared::Dict)),
+                entry("seven", Type::Int, None),
+            ],
+        })
+    );
+    // The importer: one declaration per function, with the type of the
+    // definition; the append and the two lengths on the results of the calls.
+    let main = unit(&program, "main");
+    let make = mangle_function("util", "make");
+    let settings = mangle_function("util", "settings");
+    let seven = mangle_function("util", "seven");
+    assert_eq!(declarations(main).len(), 4, "three functions and the body");
+    for (symbol, result) in [
+        (&make, Type::Dynamic),
+        (&settings, Type::Dynamic),
+        (&seven, Type::Int),
+    ] {
+        let declaration = main
+            .translated
+            .module
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == symbol.as_str())
+            .unwrap_or_else(|| panic!("the declaration of `{symbol}`"));
+        assert_eq!(declaration.result, result, "`{symbol}`");
+    }
+    let body = function(main, MODULE_BODY);
+    let result_of = |callee: &str| {
+        body.blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .find_map(|instruction| match &instruction.op {
+                Op::Call { callee: called, .. } if called.as_str() == callee => {
+                    instruction.result.clone()
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("a call of `{callee}`"))
+    };
+    let ops: Vec<&Op> = body
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .map(|instruction| &instruction.op)
+        .collect();
+    let appends = ops
+        .iter()
+        .filter(|op| matches!(op, Op::ListAppend { .. }))
+        .count();
+    assert_eq!(appends, 2, "make().append(1) and xs.append(5): {ops:?}");
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Op::ListAppend { list, .. } if *list == result_of(&make))),
+        "the first append takes the result of the call of `make` as its list: {ops:?}"
+    );
+    let lengths: Vec<&Op> = ops
+        .iter()
+        .copied()
+        .filter(|op| matches!(op, Op::ListLen { .. } | Op::DictLen { .. }))
+        .collect();
+    assert_eq!(lengths.len(), 2, "len(xs) and len(settings()): {ops:?}");
+    let dict = result_of(&settings);
+    assert!(
+        lengths
+            .iter()
+            .any(|op| matches!(op, Op::DictLen { dict: measured } if *measured == dict)),
+        "the length of a dict the translation knows: {ops:?}"
+    );
+    assert!(
+        calls(body).contains(&seven.as_str()),
+        "the unannotated function is called as before: {:?}",
+        calls(body)
+    );
+}
+
 /// The interface of a unit is read from its Typed IR and the names its
 /// translation exports: the interface of `util` is the one
 /// [`azro_codegen::interface::interface_of`] builds from its translation.
@@ -786,7 +906,8 @@ fn the_interface_of_a_unit_is_the_one_of_its_translation() {
         Some(
             azro_codegen::interface::interface_of(
                 &util.translated.module,
-                &util.translated.exports
+                &util.translated.exports,
+                &util.translated.annotations,
             )
             .expect("the interface is read")
         )

@@ -3,13 +3,15 @@
 //! LLVM: one entry per exported function with the signature the Typed IR
 //! holds after inference, the entry of the module body `module`, the
 //! entries in the sorted order of their names; an exported name the Typed
-//! IR does not hold is an error of the compiler.
+//! IR does not hold is an error of the compiler. A result annotated `-> list`
+//! or `-> dict` is `dynamic` in the Typed IR, and its entry carries the
+//! collection the file declares beside that type (AZ-0314).
 
 use std::collections::BTreeSet;
 
 use azro_codegen::interface::{Entry, Interface, interface_of};
 use azro_ir::Type;
-use azro_verify_pipeline::{TranslatedModule, translate_module_with_ownership};
+use azro_verify_pipeline::{Declared, TranslatedModule, translate_module_with_ownership};
 
 fn translated(source: &str) -> TranslatedModule {
     translate_module_with_ownership(
@@ -29,6 +31,16 @@ fn entry(name: &str, params: &[Type], result: Type) -> Entry {
         name: name.to_owned(),
         params: params.to_vec(),
         result,
+        declared: None,
+    }
+}
+
+/// The entry of a function whose result `result` the file declares to be
+/// the collection `declared`.
+fn declared(name: &str, params: &[Type], result: Type, declared: Declared) -> Entry {
+    Entry {
+        declared: Some(declared),
+        ..entry(name, params, result)
     }
 }
 
@@ -39,8 +51,12 @@ fn body() -> Entry {
 /// The interface of the translation of `source`, read from its own exports.
 fn interface(source: &str) -> Interface {
     let translated = translated(source);
-    interface_of(&translated.module, &translated.exports)
-        .unwrap_or_else(|error| panic!("{source:?}: {error}"))
+    interface_of(
+        &translated.module,
+        &translated.exports,
+        &translated.annotations,
+    )
+    .unwrap_or_else(|error| panic!("{source:?}: {error}"))
 }
 
 /// `export helper` after `fn helper`: the translation records the export,
@@ -97,6 +113,7 @@ fn the_signature_of_an_entry_is_the_one_of_the_typed_ir_after_inference() {
         name: "twice".to_owned(),
         params: params.clone(),
         result: twice.result.clone(),
+        declared: None,
     };
     // The translation decides the types; the interface repeats them.
     assert_eq!(
@@ -122,14 +139,81 @@ fn a_unit_without_an_export_has_the_module_body_alone() {
     );
 }
 
+/// A result annotated `-> list` or `-> dict` is `dynamic` in the Typed IR
+/// of the definition; the entry of the function keeps that type, which
+/// decides how the result crosses the boundary, and carries the collection
+/// the file declares beside it (AZ-0314).
+#[test]
+fn a_result_annotated_list_or_dict_is_declared_beside_its_dynamic_type() {
+    let source = "fn make() -> list:\n    [1, 2]\n\nfn settings() -> dict:\n    {\"a\": 1}\n\n\
+                  ? make()\nexport make\nexport settings\n";
+    let translated = translated(source);
+    for name in ["make", "settings"] {
+        let function = translated
+            .module
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == name)
+            .expect("an exported function of the Typed IR");
+        assert_eq!(function.result, Type::Dynamic, "{name}");
+    }
+    assert_eq!(
+        translated.annotations,
+        [
+            ("make".to_owned(), Declared::List),
+            ("settings".to_owned(), Declared::Dict)
+        ]
+        .into_iter()
+        .collect(),
+        "the translation records the declared result of each function of the top level"
+    );
+    assert_eq!(
+        interface(source),
+        Interface {
+            module_name: "unit".to_owned(),
+            entries: vec![
+                declared("make", &[], Type::Dynamic, Declared::List),
+                body(),
+                declared("settings", &[], Type::Dynamic, Declared::Dict),
+            ],
+        }
+    );
+}
+
+/// The entry of a function without an annotation is unchanged, and so is
+/// the entry of a function annotated `-> int` whose Typed IR says `dynamic`:
+/// a declared `int` is no refinement, since an `int` and a box do not cross
+/// the boundary of a function alike (AZ-0314).
+#[test]
+fn the_entry_of_a_function_without_a_declared_collection_is_unchanged() {
+    let source = "fn seven():\n    7\n\nfn flagged(x: int) -> int:\n    if x > 0\n        return 1\n\n\
+                  ? seven()\nexport seven\nexport flagged\n";
+    let translated = translated(source);
+    assert_eq!(translated.annotations, std::collections::BTreeMap::new());
+    let interface = interface(source);
+    assert_eq!(interface.entries.len(), 3, "{interface:?}");
+    for entry in &interface.entries {
+        assert_eq!(entry.declared, None, "{entry:?}");
+    }
+    assert_eq!(
+        interface.entries[0],
+        entry("flagged", &[Type::Int], Type::Dynamic)
+    );
+    assert_eq!(interface.entries[2], entry("seven", &[], Type::Int));
+}
+
 /// An exported name the Typed IR of the unit does not hold is an error of
 /// the compiler: the message names it and says so.
 #[test]
 fn an_exported_name_the_typed_ir_does_not_hold_is_an_error_of_the_compiler() {
     let translated =
         translated("fn helper(x: int) -> int:\n    x + 1\n\n? helper(2)\nexport helper\n");
-    let error = interface_of(&translated.module, &names(&["ghost", "helper"]))
-        .expect_err("`ghost` is not a function of the unit");
+    let error = interface_of(
+        &translated.module,
+        &names(&["ghost", "helper"]),
+        &translated.annotations,
+    )
+    .expect_err("`ghost` is not a function of the unit");
     assert!(
         error.contains("`ghost`") && error.contains("an error of the compiler"),
         "{error}"
