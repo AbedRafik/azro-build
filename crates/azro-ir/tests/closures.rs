@@ -637,7 +637,7 @@ fn a_lifted_call_given_the_closure_of_another_function_is_refused_by_v15() {
     assert_eq!(error.id, "V15");
     let text = format!("{error:?}");
     assert!(
-        text.contains("call of @<lambda L:C> takes %f, which no fn.closure of the module builds"),
+        text.contains("call of @<lambda L:C> takes %f, which no fn.closure of @module builds"),
         "{text}"
     );
 }

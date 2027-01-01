@@ -139,6 +139,12 @@ fn build_of_three_files_with_two_imports_writes_one_executable_that_runs() {
         "one executable, and no object beside the sources"
     );
     let outcome = Command::new(&output).output().expect("the executable runs");
+    println!(
+        "`azroc build {} -o {}` wrote one executable; it prints:\n{}",
+        entry.display(),
+        output.display(),
+        text(&outcome.stdout)
+    );
     assert_eq!(text(&outcome.stdout), LINES);
     assert!(outcome.status.success(), "{outcome:?}");
     let _ = fs::remove_dir_all(&dir);
@@ -152,6 +158,7 @@ fn run_of_three_files_with_two_imports_prints_what_the_program_prints() {
     let entry = three_files(&dir);
     let run = azroc(&["run", entry.to_str().expect("a UTF-8 path")]);
     let (stdout, stderr) = (text(&run.stdout), text(&run.stderr));
+    println!("`azroc run {}` prints:\n{stdout}", entry.display());
     assert_eq!(stdout, LINES, "{stderr}");
     assert!(stderr.is_empty(), "{stderr}");
     assert_eq!(run.status.code(), Some(0), "{run:?}");
