@@ -8,8 +8,8 @@
 
 use crate::err;
 use crate::{
-    AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH, azro_str_find, azro_str_split, azro_str_upper,
-    kind,
+    AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH, azro_str_find, azro_str_ord, azro_str_split,
+    azro_str_upper, kind,
 };
 
 fn static_box(text: &[u8]) -> AzroValue {
@@ -382,4 +382,54 @@ pub(super) fn methods_scenario() {
     assert_eq!(slots(&ctx), 1, "the limit roots nothing");
     release(&mut ctx, &commas);
     assert_eq!(slots(&ctx), 0);
+}
+
+/// R63 (AZ-0325): the code point of the first scalar value, the calls of the
+/// recording of `string_escape_forms` line by line; an empty string is the
+/// error 17 of `s[0]` on an empty string; a box of another kind is refused by
+/// name; a null `out` is an internal error, and nothing is written then.
+#[test]
+fn the_code_point_of_the_first_scalar_value_is_recorded() {
+    let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+    let mut code = i64::MIN;
+    let ord = |ctx: &mut AzroThread, text: &[u8], code: &mut i64| {
+        // SAFETY: `ctx` is a live thread state; the operand is a borrowed box
+        // and `code` the caller's slot.
+        unsafe { azro_str_ord(ctx, &static_box(text), code) }
+    };
+    for (text, expected) in [
+        (&b"\x08"[..], 8),
+        (&b"\x0c"[..], 12),
+        (&b"\x0b"[..], 11),
+        (&b"\x00"[..], 0),
+        (&b"\x7F"[..], 127),
+        ("\u{FF}".as_bytes(), 255),
+        ("\u{FFFF}".as_bytes(), 65_535),
+        ("\u{10FFFF}".as_bytes(), 1_114_111),
+        ("\u{E9}".as_bytes(), 233),
+        ("A\u{E9}b".as_bytes(), 65),
+        ("\u{41}B".as_bytes(), 65),
+        ("Ada \u{E9}".as_bytes(), 65),
+    ] {
+        assert_eq!(ord(&mut ctx, text, &mut code), err::OK, "{text:?}");
+        assert_eq!(code, expected, "{text:?}");
+    }
+    assert_eq!(ord(&mut ctx, b"", &mut code), err::INDEX);
+    assert!(
+        ctx.text.ends_with("index out of range: 0, length 0"),
+        "{}",
+        ctx.text
+    );
+    let int = int_box(7);
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { azro_str_ord(&mut ctx, &int, &mut code) },
+        err::TYPE
+    );
+    assert_eq!(ctx.text, "type error: expected str, got int");
+    // SAFETY: as above; `out` is null, which the service refuses.
+    assert_eq!(
+        unsafe { azro_str_ord(&mut ctx, &static_box(b"abc"), std::ptr::null_mut()) },
+        err::INTERNAL
+    );
 }

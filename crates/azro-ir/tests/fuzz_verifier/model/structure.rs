@@ -829,6 +829,7 @@ impl<'m> FunctionModel<'m> {
                     // The methods of a string (AZ-0171): a box for the string,
                     // the separator and the part.
                     Op::StrUpper { string } => takes_box(string, &position)?,
+                    Op::StrOrd { string } => takes_box(string, &position)?,
                     Op::StrSplit { string, separator }
                     | Op::StrFind {
                         string,

@@ -48,6 +48,7 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
             | Op::StrUpper { .. }
             | Op::StrSplit { .. }
             | Op::StrFind { .. }
+            | Op::StrOrd { .. }
             | Op::DictKeys { .. }
             | Op::TypeName { .. }
             | Op::ListNew { .. }

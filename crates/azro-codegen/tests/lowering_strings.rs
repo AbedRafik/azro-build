@@ -2354,3 +2354,16 @@ fn the_upper_and_the_split_of_a_string_release_their_handle_at_each_exit() {
     assert_eq!(exits.len(), early + full, "never one alone:\n{f}");
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
+
+/// AZ-0325: `str.ord` is the call of R63; the `int64_t` it answers carries
+/// no handle, so the function releases none for it.
+#[test]
+fn the_code_point_of_a_string_is_the_call_of_r63() {
+    let _guard = lock();
+    let options = source::options("string_ord");
+    let compiled =
+        compile_source("? ord(\"A\")\n", "string_ord", &options).expect("the source compiles");
+    let text = &compiled.ir_before;
+    assert!(text.contains("@azro_str_ord("), "{text}");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}

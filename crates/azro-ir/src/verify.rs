@@ -384,6 +384,7 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         Op::StrFind { string, needle } => {
             vec![Use::new(string, "the string"), Use::new(needle, "the part")]
         }
+        Op::StrOrd { string } => vec![Use::new(string, "the string")],
         Op::ListNew { elements } | Op::TupleNew { elements } => elements
             .iter()
             .enumerate()
@@ -582,6 +583,7 @@ fn op_name(op: &Op) -> String {
         Op::StrUpper { .. } => "str.upper",
         Op::StrSplit { .. } => "str.split",
         Op::StrFind { .. } => "str.find",
+        Op::StrOrd { .. } => "str.ord",
         Op::DictKeys { .. } => "dict.keys",
         Op::TypeName { .. } => "type.name",
         Op::StrParseInt { .. } => "str.parse_int",
@@ -732,6 +734,7 @@ fn row_result(op: &Op) -> Option<Type> {
         // and `split` a list box; `find` answers an `int`.
         Op::StrUpper { .. } | Op::StrSplit { .. } => Some(Type::Dynamic),
         Op::StrFind { .. } => Some(Type::Int),
+        Op::StrOrd { .. } => Some(Type::Int),
         // The conversions of the built-ins (AZ-0165): the keys of a dict, the
         // name of a kind, an `int` box and a `float` box are boxes.
         Op::DictKeys { .. }
@@ -1465,6 +1468,7 @@ fn raises(op: &Op) -> bool {
         | Op::StrUpper { .. }
         | Op::StrSplit { .. }
         | Op::StrFind { .. }
+        | Op::StrOrd { .. }
         | Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
@@ -2253,6 +2257,9 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                     takes(Use::new(string, "the string"), A_BOX, is_box)?;
                     takes(Use::new(separator, "the separator"), A_BOX, is_box)?;
                 }
+                Op::StrOrd { string } => {
+                    takes(Use::new(string, "the string"), A_BOX, is_box)?;
+                }
                 Op::StrFind { string, needle } => {
                     takes(Use::new(string, "the string"), A_BOX, is_box)?;
                     takes(Use::new(needle, "the part"), A_BOX, is_box)?;
@@ -2879,6 +2886,9 @@ fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
                         &position,
                     )?;
                 }
+                Op::StrOrd { string } => {
+                    takes_box(facts, Use::new(string, "the string"), &name, &position)?;
+                }
                 Op::StrFind { string, needle } => {
                     takes_box(facts, Use::new(string, "the string"), &name, &position)?;
                     takes_box(facts, Use::new(needle, "the part"), &name, &position)?;
@@ -3002,6 +3012,7 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                     (string, &[Kind::Str][..], "the string"),
                     (separator, &[Kind::Str][..], "the separator"),
                 ],
+                Op::StrOrd { string } => vec![(string, &[Kind::Str][..], "the string")],
                 Op::StrFind { string, needle } => vec![
                     (string, &[Kind::Str][..], "the string"),
                     (needle, &[Kind::Str][..], "the part"),

@@ -21,7 +21,7 @@ use azro_codegen::program::{
 use azro_codegen::units::{E_ENTRY, E_IMPORT_UNRESOLVED, W_IMPORT_CANDIDATES};
 use azro_ir::{Function, Op, Type};
 use azro_verify_pipeline::{
-    Declared, Edition, MODULE_BODY, TranslateError, TranslationDiagnostic, gate_runs,
+    Declared, Edition, Imports, MODULE_BODY, TranslateError, TranslationDiagnostic, gate_runs,
     verify_module, verify_module_in_program,
 };
 
@@ -372,7 +372,146 @@ fn a_name_a_unit_does_not_export_refuses_the_program_and_names_the_file_of_the_r
                 && text.contains("E-IMPORT-NOT-EXPORTED"),
             "{text}"
         );
+        // The note lists the exported names of the module (R-R2).
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic
+                .message
+                .ends_with("\n  the module `util` exports `double`")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            text.contains("\n  the module `util` exports `double`"),
+            "{text}"
+        );
     }
+}
+
+/// The note of E-IMPORT-NOT-EXPORTED lists the exported names of the module
+/// in the order of its interface, or says that the module exports nothing
+/// (R-R2): one line after the message, indented by two spaces, at the `from`
+/// import and at a reference through a module binding alike. The body of
+/// the unit is not an exported name.
+#[test]
+fn the_note_of_a_name_a_unit_does_not_export_lists_the_exported_names_of_the_module() {
+    for (unit, note) in [
+        (
+            "fn zeta():\n    1\n\nfn alpha():\n    2\n\nfn hidden():\n    3\n\nexport zeta\nexport \
+             alpha\n",
+            "the module `util` exports `alpha` and `zeta`",
+        ),
+        ("fn hidden():\n    7\n", "the module `util` exports nothing"),
+    ] {
+        for main in [
+            "from util import hidden\n\n? hidden(1)\n",
+            "import util\n\n? util.hidden(1)\n",
+        ] {
+            let project = Project::new("not-exported-note");
+            project.write("util.az", unit);
+            project.write("main.az", main);
+            let error = refused(&project.entry());
+            let (_, diagnostics) = translated_unit(&error);
+            let diagnostic = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.message.contains("E-IMPORT-NOT-EXPORTED"))
+                .expect("the refusal of the name");
+            assert_eq!(
+                diagnostic.message,
+                format!(
+                    "the function `hidden` of the module `util`, which does not export it: a module \
+                     exports its functions by `export` (E-IMPORT-NOT-EXPORTED)\n  {note}"
+                ),
+                "{unit:?} / {main:?}"
+            );
+            // The rendered error writes the note on the line after its
+            // message, indented by two spaces.
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("(E-IMPORT-NOT-EXPORTED)\n  {note}")),
+                "{error}"
+            );
+        }
+    }
+}
+
+/// A local of a function that hides a module binding of the unit hides it
+/// in its scope, and the translation warns without refusing (the choice 19
+/// of the design): one warning per parameter and per statement that binds
+/// such a local, whose note names the hidden binding and the import
+/// statement that binds it. A function without such a local, and a local
+/// that hides a name a `from` import binds, give none.
+#[test]
+fn a_local_that_hides_a_module_binding_of_the_unit_warns_and_refuses_nothing() {
+    let project = Project::new("hidden-module-binding");
+    project.write(
+        "util.az",
+        "fn greet(name: str) -> str:\n    name\n\nexport greet\n",
+    );
+    let source = "import util as u\n\nfn f(u: int) -> int:\n    u\n\nfn g():\n    let u = 1\n    \
+                  u\n\nfn h(u2: int) -> int:\n    u2\n\n? f(1)\n? u.greet(\"world\")\n";
+    project.write("main.az", source);
+
+    // No refusal: the local wins in its scope, as before.
+    let program = translated(&project.entry());
+    assert_eq!(names(&program), ["util", "main"]);
+    assert!(program.warnings.is_empty(), "{:?}", program.warnings);
+
+    // The warnings of the entry unit, as its translation reads its imports.
+    let module = azro_parser::parse(source).expect("the entry parses");
+    let imports = Imports {
+        entry: true,
+        modules: std::collections::BTreeMap::from([(
+            "u".to_owned(),
+            azro_verify_pipeline::Interface {
+                module_name: "util".to_owned(),
+                entries: Vec::new(),
+            },
+        )]),
+        names: std::collections::BTreeMap::new(),
+        bodies: vec!["util".to_owned()],
+    };
+    let warnings = imports.hidden_module_warnings(&module, source);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.code.starts_with("W-")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        warnings[0].to_string(),
+        "3:1: warning[W-HIDDEN-MODULE-BINDING]: the parameter `u` of \
+                 `f` hides the module binding `u` in its scope: `u.f(...)` calls no function of the \
+                 unit there\n  `u` is bound to the module `util` by the import statement at 1:1: \
+                 `import util as u`"
+    );
+    assert_eq!(warnings[1].line, 7, "{warnings:?}");
+    assert_eq!(warnings[1].column, 5, "{warnings:?}");
+    assert!(
+        warnings[1].message.starts_with(
+            "the local `u` of `g`, bound here, hides the module \
+                binding `u` in its scope"
+        ),
+        "{warnings:?}"
+    );
+    assert_eq!(warnings[1].notes, warnings[0].notes, "{warnings:?}");
+
+    // A local of another name hides nothing.
+    let imports = Imports {
+        entry: true,
+        modules: std::collections::BTreeMap::new(),
+        names: std::collections::BTreeMap::from([(
+            "greet".to_owned(),
+            azro_verify_pipeline::Interface {
+                module_name: "util".to_owned(),
+                entries: Vec::new(),
+            },
+        )]),
+        bodies: vec!["util".to_owned()],
+    };
+    let source = "from util import greet\n\nfn f(greet: int) -> int:\n    greet\n";
+    let module = azro_parser::parse(source).expect("the entry parses");
+    assert!(imports.hidden_module_warnings(&module, source).is_empty());
 }
 
 /// A construct outside the subset in the second unit refuses the program,
@@ -911,5 +1050,230 @@ fn the_interface_of_a_unit_is_the_one_of_its_translation() {
             )
             .expect("the interface is read")
         )
+    );
+}
+
+/// The typed signature of the declaration `symbol` in the Typed IR of `unit`:
+/// its parameter types and its result.
+fn signature(unit: &TranslatedUnit, symbol: &str) -> (Vec<Type>, Type) {
+    let declaration = unit
+        .translated
+        .module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == symbol)
+        .unwrap_or_else(|| panic!("no declaration `{symbol}` in `{}`", unit.module_name));
+    (
+        declaration
+            .params
+            .iter()
+            .map(|param| param.ty.clone())
+            .collect(),
+        declaration.result.clone(),
+    )
+}
+
+/// R-V3 and R-IMP1: a caller holds the signature of the interface of the unit
+/// it calls, and nothing else of that unit. The declaration of each imported
+/// function in the Typed IR of the caller carries exactly the parameter types
+/// and the result of the entry of the interface of its unit; the declaration
+/// of the body of a unit carries no parameter and no result.
+#[test]
+fn the_declaration_a_caller_holds_carries_the_signature_of_the_interface_of_its_unit() {
+    let project = three_files("signatures");
+    let program = translated(&project.entry());
+    let util = unit(&program, "util");
+    let main = unit(&program, "main");
+
+    let add = mangle_function("mathx", "add");
+    let entry_of_add = unit(&program, "mathx")
+        .interface
+        .as_ref()
+        .and_then(|interface| interface.entries.iter().find(|entry| entry.name == "add"))
+        .expect("the entry of `add`");
+    assert_eq!(
+        signature(util, &add),
+        (vec![Type::Int, Type::Int], Type::Int)
+    );
+    assert_eq!(
+        signature(util, &add),
+        (entry_of_add.params.clone(), entry_of_add.result.clone()),
+        "the caller reads the signature of the interface and nothing else"
+    );
+
+    let greet = mangle_function("util", "greet");
+    assert_eq!(signature(main, &greet), (vec![Type::Str], Type::Str));
+    for body in [
+        mangle_function("mathx", MODULE_BODY),
+        mangle_function("util", MODULE_BODY),
+    ] {
+        assert_eq!(signature(main, &body), (Vec::new(), Type::None));
+    }
+}
+
+/// R-D2 and R-D4 at the driver: a unit in a folder imports from its own
+/// folder. `util/a.az` imports `b` and calls `b.fb()`: the call goes to the
+/// unit `util/b` through its declaration, never to the `b` of the root of the
+/// project, which the entry imports and calls on its own.
+#[test]
+fn a_unit_calls_the_sibling_of_its_folder_and_not_the_unit_of_the_root() {
+    let project = Project::new("sibling");
+    project.write("main.az", "import util.a\nimport b\n\n? a.fa()\n? b.fb()\n");
+    project.write(
+        "util/a.az",
+        "import b\n\nfn fa() -> int:\n    b.fb()\n\nexport fa\n",
+    );
+    project.write("util/b.az", "fn fb() -> int:\n    2\n\nexport fb\n");
+    project.write("b.az", "fn fb() -> int:\n    999\n\nexport fb\n");
+
+    let program = translated(&project.entry());
+
+    assert_eq!(names(&program), ["util/b", "b", "util/a", "main"]);
+    let sibling = mangle_function("util/b", "fb");
+    let of_the_root = mangle_function("b", "fb");
+    assert_ne!(sibling, of_the_root);
+    let a = unit(&program, "util/a");
+    assert_eq!(declarations(a), [sibling.as_str()]);
+    assert_eq!(calls(function(a, "fa")), [sibling.as_str()]);
+    let main = unit(&program, "main");
+    assert!(declarations(main).contains(&of_the_root.as_str()));
+    assert!(calls(function(main, MODULE_BODY)).contains(&of_the_root.as_str()));
+    assert!(
+        !declarations(main).contains(&sibling.as_str()),
+        "the entry does not import `util/b`: {:?}",
+        declarations(main)
+    );
+}
+
+/// R-V4: an export of a name the unit neither declares nor imports
+/// (E-EXPORT-UNKNOWN) and an export of a name an import bound, a re-export
+/// (E-EXPORT-OF-IMPORT), refuse the program at the unit that holds the
+/// statement; the error names that unit and the code. An `import` binds the
+/// name of its module alone: `export add` after `import mathx` names a name
+/// the unit does not hold.
+#[test]
+fn an_export_of_an_unknown_or_of_an_imported_name_refuses_the_program() {
+    for (source, code, name, line) in [
+        (
+            "fn f() -> int:\n    1\n\nexport f\nexport nope\n",
+            "E-EXPORT-UNKNOWN",
+            "nope",
+            5,
+        ),
+        ("import mathx\n\nexport add\n", "E-EXPORT-UNKNOWN", "add", 3),
+        (
+            "from mathx import add\n\nfn g() -> int:\n    add(1, 2)\n\nexport g\nexport add\n",
+            "E-EXPORT-OF-IMPORT",
+            "add",
+            7,
+        ),
+        (
+            "import mathx\n\nfn g() -> int:\n    mathx.add(1, 2)\n\nexport g\nexport mathx\n",
+            "E-EXPORT-OF-IMPORT",
+            "mathx",
+            7,
+        ),
+    ] {
+        let project = Project::new("export-refused");
+        project.write("mathx.az", MATHX);
+        project.write("util.az", source);
+        project.write("main.az", "import util\n\n? util.f()\n");
+        let error = refused(&project.entry());
+        let (file, diagnostics) = translated_unit(&error);
+        assert_eq!(file, &canonical(&project.file("util.az")), "{error}");
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.message.contains(code))
+            .unwrap_or_else(|| panic!("no {code} in {diagnostics:?}"));
+        assert!(
+            diagnostic.message.contains(&format!("`{name}`")),
+            "{diagnostic:?}"
+        );
+        assert_eq!((diagnostic.line, diagnostic.column), (line, 1));
+        assert!(error.to_string().contains(code), "{error}");
+    }
+
+    // In the entry, the same export refuses the program, and the entry is
+    // named as it was given.
+    let project = Project::new("export-refused-entry");
+    project.write("mathx.az", MATHX);
+    project.write("main.az", "import mathx\n\nexport nowhere\n");
+    let error = refused(&project.entry());
+    let (file, diagnostics) = translated_unit(&error);
+    assert_eq!(file, &project.file("main.az"));
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("E-EXPORT-UNKNOWN")),
+        "{diagnostics:?}"
+    );
+}
+
+/// T-6d, R-INT (choice 15): a unit that exports a binding or a class is
+/// refused by name (E-EXPORT-KIND) before any interface is read from it: the
+/// signature of neither is defined, and a module exports its functions alone.
+#[test]
+fn an_export_of_a_binding_or_of_a_class_in_a_unit_refuses_the_program() {
+    for (source, name, line) in [
+        ("let x = 1\nexport x\n", "x", 2),
+        ("class Point:\n    pass\nexport Point\n", "Point", 3),
+    ] {
+        let project = Project::new("export-kind");
+        project.write("util.az", source);
+        project.write("main.az", "import util\n\n? 1\n");
+        let error = refused(&project.entry());
+        let (file, diagnostics) = translated_unit(&error);
+        assert_eq!(file, &canonical(&project.file("util.az")), "{error}");
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.message.contains("E-EXPORT-KIND"))
+            .unwrap_or_else(|| panic!("no E-EXPORT-KIND in {diagnostics:?}"));
+        assert!(
+            diagnostic.message.contains(&format!("`{name}`")),
+            "{diagnostic:?}"
+        );
+        assert_eq!((diagnostic.line, diagnostic.column), (line, 1));
+    }
+}
+
+/// R-I1: a unit reached by two importers runs once. The entry imports `a`
+/// and `b`, and both import `c`: the module body of the entry calls the body
+/// of `c` once, before the bodies of `a` and `b`, in the order of R-D5, and
+/// holds one declaration of the body of `c`.
+#[test]
+fn a_diamond_program_calls_the_body_of_its_base_once() {
+    let project = Project::new("diamond");
+    project.write("main.az", "import a\nimport b\n\n? \"main\"\n");
+    project.write(
+        "a.az",
+        "import c\n\n? \"a\"\n\nfn fa() -> int:\n    1\n\nexport fa\n",
+    );
+    project.write(
+        "b.az",
+        "import c\n\n? \"b\"\n\nfn fb() -> int:\n    2\n\nexport fb\n",
+    );
+    project.write("c.az", "? \"c\"\n\nfn fc() -> int:\n    3\n\nexport fc\n");
+
+    let program = translated(&project.entry());
+
+    assert_eq!(names(&program), ["c", "a", "b", "main"]);
+    let main = unit(&program, "main");
+    let body_of = |name: &str| mangle_function(name, MODULE_BODY);
+    let bodies = [body_of("c"), body_of("a"), body_of("b")];
+    let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    assert_eq!(calls(function(main, MODULE_BODY)), bodies);
+    for name in ["c", "a", "b"] {
+        assert_eq!(
+            declarations(main)
+                .iter()
+                .filter(|symbol| **symbol == body_of(name))
+                .count(),
+            1,
+            "one declaration of the body of `{name}`"
+        );
+    }
+    assert!(
+        unit(&program, "c").interface.is_some(),
+        "`c` is a unit like any other: one unit, one interface"
     );
 }

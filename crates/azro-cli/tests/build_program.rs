@@ -10,9 +10,9 @@
 //! `make().append(1)` on an imported function builds and runs.
 //! The units are lowered in parallel since AZ-0122: `azroc build -j <n>`
 //! with several jobs, more jobs than units, or `-j 0` builds the executable
-//! of one job, with the same objects byte for byte; a unit the lowering
-//! refuses is named with several jobs as with one, and no executable is
-//! written.
+//! of one job, with the same objects byte for byte. A unit the lowering
+//! refuses is named with several jobs as with one: the test of that refusal
+//! lives with the lowering (`azro-codegen/tests/program_parallel.rs`).
 //! A VERIFIED entry that imports a unit of its program is gated by the driver
 //! once, with its units (AZ-0319): the commands build and run it, and a
 //! verified entry the gate refuses keeps the refusal of the commands.
@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard};
 
+use azro_codegen::OBJECT_EXTENSION;
 use azro_codegen::program::{ProgramCodegenError, TranslatedProgram};
-use azro_codegen::{CodegenError, LoweringError, OBJECT_EXTENSION};
 
 /// `mathx.az`: `add`, which the unit exports.
 const MATHX: &str = "fn add(a: int, b: int) -> int:\n    a + b\n\nexport add\n";
@@ -64,21 +64,6 @@ const DECLARED: &str = "import util\nfrom mathx import make\n\nmake().append(1)\
 /// dict and the value at its key.
 const DECLARED_LINES: &str = "3\n3\n1\n1\n";
 
-/// `util.az` of a unit the lowering refuses: `joined` concatenates a string
-/// literal with an element read from a list. On an ordinary file the
-/// translation admits the concatenation of a `str` with a box and builds
-/// `dyn.binop AZOP_ADD`; the string analysis of the Typed IR does not prove
-/// the element a string box on every edge, so the lowering refuses that
-/// operation, where the parallel build decides what to answer.
-const JOINED: &str = "import mathx\n\nfn joined() -> int:\n    xs = [\"a\"]\n    ? \"x\" + xs[0]\n    \
-                      1\n\nexport joined\n";
-
-/// `main.az` that calls `util.joined`: with `JOINED`, the program whose
-/// second unit is refused.
-const JOINING: &str = "import util\n\n? util.joined()\n";
-
-/// `main.az` whose own body the lowering refuses: the same concatenation.
-const JOINING_ENTRY: &str = "import util\n\nxs = [\"a\"]\n? \"x\" + xs[0]\n";
 /// `util.az` of the verified entries below: `double`, which the unit exports.
 const DOUBLE: &str = "fn double(x: int) -> int:\n    x + x\n\nexport double\n";
 
@@ -409,6 +394,81 @@ fn build_of_a_program_that_appends_to_an_imported_list_runs() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// R-D2 through the command: a program of three files whose imports are read
+/// relative to the folder of the unit that writes them. The entry imports
+/// `util.text`, a dotted path, which names `util/text.az`; that unit imports
+/// `mathx`, which names `util/mathx.az` beside it and not a file of the root
+/// (none stands there). `azroc build` writes ONE executable, and running it
+/// prints the result of a call that crosses the two imports.
+#[test]
+fn build_of_three_files_through_a_dotted_import_path_writes_one_executable_that_runs() {
+    let dir = temp_dir("dotted");
+    fs::create_dir_all(dir.join("util")).expect("the folder of the units is created");
+    fs::write(
+        dir.join("util").join("mathx.az"),
+        "fn add(a: int, b: int) -> int:\n    a + b\n\nexport add\n",
+    )
+    .expect("the unit is written");
+    fs::write(
+        dir.join("util").join("text.az"),
+        "import mathx\n\nfn shout(word: str) -> str:\n    let n = mathx.add(2, 3)\n    \
+         $\"$word! $n\"\n\nexport shout\n",
+    )
+    .expect("the unit is written");
+    let entry = dir.join("main.az");
+    fs::write(&entry, "import util.text\n\n? text.shout(\"hi\")\n").expect("the entry is written");
+    let output = dir.join("program");
+    let (built, stdout, stderr) = build(&entry, &output, &[]);
+    assert!(
+        built.status.success(),
+        "`azroc build` exits 0: {stdout}{stderr}"
+    );
+    assert_eq!(stdout, format!("built {}\n", output.display()));
+    assert!(stderr.is_empty(), "no diagnostic: {stderr}");
+    assert!(output.is_file(), "the executable is written");
+    assert_eq!(
+        entries(&dir),
+        ["main.az", "program", "util"],
+        "one executable, and the folder of the units as it was"
+    );
+    println!(
+        "`azroc build {} -o {}` wrote one executable; it prints:\n{}",
+        entry.display(),
+        output.display(),
+        run(&output).1
+    );
+    assert_eq!(run(&output), (Some(0), "hi! 5\n".to_owned()));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// R-D2 through the command, the second candidate: `import util` names
+/// `util/lib.az` when `util.az` does not exist. `azroc build` writes ONE
+/// executable of the two files, without a diagnostic, and running it prints
+/// what the program prints.
+#[test]
+fn build_of_a_program_whose_import_resolves_to_lib_az_writes_one_executable_that_runs() {
+    let dir = temp_dir("lib");
+    fs::create_dir_all(dir.join("util")).expect("the folder of the unit is created");
+    fs::write(
+        dir.join("util").join("lib.az"),
+        "fn greet(name: str) -> str:\n    $\"Hello, $name!\"\n\nexport greet\n",
+    )
+    .expect("the unit is written");
+    let entry = dir.join("main.az");
+    fs::write(&entry, "import util\n\n? util.greet(\"world\")\n").expect("the entry is written");
+    let output = dir.join("program");
+    let (built, stdout, stderr) = build(&entry, &output, &[]);
+    assert!(
+        built.status.success(),
+        "`azroc build` exits 0: {stdout}{stderr}"
+    );
+    assert_eq!(stdout, format!("built {}\n", output.display()));
+    assert!(stderr.is_empty(), "no diagnostic: {stderr}");
+    assert!(output.is_file(), "the executable is written");
+    assert_eq!(run(&output), (Some(0), "Hello, world!\n".to_owned()));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The program of `entry`, translated as `azroc build` translates it.
 fn translated(entry: &Path) -> TranslatedProgram {
     azro_codegen::program::translate_program(entry).expect("the program is translated")
@@ -528,80 +588,6 @@ fn the_units_lowered_by_several_threads_give_the_objects_of_one_thread() {
             .expect("the executable runs");
         assert_eq!(text(&outcome.stdout), LINES, "{tag}");
         assert!(outcome.status.success(), "{tag}: {outcome:?}");
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// A unit the lowering refuses is named with several jobs as with one: the
-/// program of three files whose second unit, `util.az`, concatenates a
-/// string with an element of a list (a construct the translation admits on
-/// an ordinary file and the lowering refuses) built with `-j 3` exits 1 with
-/// the error of that unit, which names it. No executable is written: nothing
-/// is linked once a unit is refused, whatever the objects of the units
-/// lowered at the same time.
-#[test]
-fn a_unit_the_lowering_refuses_is_named_with_several_jobs() {
-    let dir = temp_dir("jobs-refused");
-    let entry = three_files(&dir);
-    fs::write(dir.join("util.az"), JOINED).expect("the unit is written");
-    fs::write(&entry, JOINING).expect("the entry is written");
-    let output = dir.join("program");
-    let built = azroc(&[
-        "build",
-        entry.to_str().expect("a UTF-8 path"),
-        "-o",
-        output.to_str().expect("a UTF-8 path"),
-        "-j",
-        "3",
-    ]);
-    let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
-    assert_eq!(built.status.code(), Some(1), "{stdout}{stderr}");
-    assert!(stdout.is_empty(), "nothing on the output stream: {stdout}");
-    let util = dir.join("util.az");
-    assert!(
-        stderr.contains(&format!("the native compiler refused {}:", util.display()))
-            && stderr.contains("cannot lower dyn.binop AZOP_ADD")
-            && stderr.contains("is not proved a string box on every edge"),
-        "{stderr}"
-    );
-    assert!(!output.exists(), "no executable is produced");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// With several jobs the refusal of the lowest index is returned: the second
-/// unit and the entry are both refused by the lowering, and 3 jobs name the
-/// second unit, `util.az`, as one job does.
-#[test]
-fn with_several_jobs_the_refusal_of_the_lowest_index_is_returned() {
-    let dir = temp_dir("jobs-lowest");
-    let entry = three_files(&dir);
-    fs::write(dir.join("util.az"), JOINED).expect("the unit is written");
-    fs::write(&entry, JOINING_ENTRY).expect("the entry is written");
-    let translated = translated(&entry);
-    let runtime = runtime();
-    for jobs in [1, 3] {
-        let error = compiled(&translated, &runtime, &dir, "lowest", jobs)
-            .expect_err("the lowering refuses two units");
-        let ProgramCodegenError::Codegen { unit, error } = error else {
-            panic!("{jobs} jobs: a unit is refused, got {error:?}");
-        };
-        assert_eq!(
-            unit,
-            Path::new("util.az"),
-            "{jobs} jobs: the unit of the lowest index"
-        );
-        let CodegenError::Lowering(LoweringError::Unsupported { instruction, .. }) = error else {
-            panic!("{jobs} jobs: the lowering refuses the concatenation, got {error:?}");
-        };
-        assert!(
-            instruction.starts_with("dyn.binop AZOP_ADD on ")
-                && instruction.ends_with(" is not proved a string box on every edge"),
-            "{jobs} jobs: {instruction}"
-        );
-        assert!(
-            !dir.join("program-lowest").exists(),
-            "{jobs} jobs: no executable is written"
-        );
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -783,5 +769,342 @@ fn a_refused_verified_entry_that_imports_a_unit_keeps_the_refusal_of_the_command
         before + 1,
         "the gate ran once, on the entry"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `azroc build <entry> -o <output> [more args]`: the output of the command
+/// with its streams as text.
+fn build(entry: &Path, output: &Path, more: &[&str]) -> (std::process::Output, String, String) {
+    let mut args = vec!["build", entry.to_str().expect("a UTF-8 path"), "-o"];
+    args.push(output.to_str().expect("a UTF-8 path"));
+    args.extend_from_slice(more);
+    let built = azroc(&args);
+    let stdout = text(&built.stdout);
+    let stderr = text(&built.stderr);
+    (built, stdout, stderr)
+}
+
+/// The exit code of `output` and what it printed.
+fn run(output: &Path) -> (Option<i32>, String) {
+    let outcome = Command::new(output).output().expect("the executable runs");
+    (outcome.status.code(), text(&outcome.stdout))
+}
+
+/// R-I1 and R-I4 (T-9a): four units with bodies print their names in the
+/// order of R-D5, each once, before the statements of the entry: the entry
+/// imports `a`, `b` and `c`, and both `a` and `b` import `c`, so `c` is at
+/// depth 2 and runs once although two units reach it; then `a` and `b` at
+/// depth 1 by their names; then the body of the entry. The order is the same
+/// with one job and with several.
+#[test]
+fn the_bodies_of_the_units_run_in_the_order_of_the_build_each_once() {
+    let dir = temp_dir("bodies");
+    fs::write(
+        dir.join("main.az"),
+        "import a\nimport b\nimport c\n\n? \"main\"\n",
+    )
+    .expect("the entry is written");
+    fs::write(
+        dir.join("a.az"),
+        "import c\n\n? \"a\"\n\nfn fa() -> int:\n    1\n\nexport fa\n",
+    )
+    .expect("the unit is written");
+    fs::write(
+        dir.join("b.az"),
+        "import c\n\n? \"b\"\n\nfn fb() -> int:\n    2\n\nexport fb\n",
+    )
+    .expect("the unit is written");
+    fs::write(
+        dir.join("c.az"),
+        "? \"c\"\n\nfn fc() -> int:\n    3\n\nexport fc\n",
+    )
+    .expect("the unit is written");
+    let entry = dir.join("main.az");
+    for (index, jobs) in [1, 4].iter().enumerate() {
+        let output = dir.join(format!("program-{index}"));
+        let (built, stdout, stderr) = build(&entry, &output, &["-j", &jobs.to_string()]);
+        assert!(
+            built.status.success(),
+            "`azroc build -j {jobs}` exits 0: {stdout}{stderr}"
+        );
+        assert!(stderr.is_empty(), "`-j {jobs}`: no diagnostic: {stderr}");
+        let (code, printed) = run(&output);
+        assert_eq!(printed, "c\na\nb\nmain\n", "`-j {jobs}`");
+        assert_eq!(code, Some(0), "`-j {jobs}`");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// T-8a, T-8b, T-13a and R-E1: every refusal of the discovery makes
+/// `azroc build` exit 1 with its diagnostics on the error stream alone, under
+/// the code of the design, and write no executable; `azroc run` of the same
+/// entry runs nothing. A dependency cycle, a self-import, two imports binding
+/// one name and a function named `module`.
+#[test]
+fn every_refusal_of_the_discovery_exits_one_prints_its_code_and_builds_nothing() {
+    let leaf = "fn f() -> int:\n    1\n";
+    for (tag, files, code, line) in [
+        (
+            "cycle",
+            vec![
+                ("main.az", "import a\n\n? a.f()\n"),
+                (
+                    "a.az",
+                    "import b\n\nfn f() -> int:\n    b.f()\n\nexport f\n",
+                ),
+                ("b.az", "import a\n"),
+            ],
+            "error[E-IMPORT-CYCLE]: `a` closes a dependency cycle\n",
+            "a.az:1:1: imports b\n  b.az:1:1: imports a\n  the cycle is a -> b -> a",
+        ),
+        (
+            "self",
+            vec![
+                ("main.az", "import a\n\n? a.f()\n"),
+                ("a.az", "import a\n\nfn f() -> int:\n    1\n\nexport f\n"),
+            ],
+            "error[E-IMPORT-CYCLE]: `a` closes a dependency cycle\n",
+            "a.az:1:1: imports a\n  the cycle is a -> a",
+        ),
+        (
+            "duplicate",
+            vec![
+                ("main.az", "import a\nimport b as a\n\n? a.f()\n"),
+                ("a.az", leaf),
+                ("b.az", leaf),
+            ],
+            "error[E-IMPORT-DUPLICATE]: two imports bind `a`\n",
+            "main.az:1:1: import a\n  main.az:2:1: import b as a",
+        ),
+        (
+            "reserved",
+            vec![
+                ("main.az", "import util\n\n? util.f()\n"),
+                (
+                    "util.az",
+                    "fn module() -> int:\n    1\n\nfn f() -> int:\n    2\n\nexport f\n",
+                ),
+            ],
+            "error[E-RESERVED-NAME]: no function can be named `module`",
+            "the name `module`",
+        ),
+    ] {
+        let dir = temp_dir(&format!("refused-{tag}"));
+        for (name, source) in &files {
+            fs::write(dir.join(name), source).expect("the file is written");
+        }
+        let entry = dir.join("main.az");
+        let output = dir.join("program");
+        let (built, stdout, stderr) = build(&entry, &output, &[]);
+        assert_eq!(built.status.code(), Some(1), "{tag}: {stdout}{stderr}");
+        assert!(
+            stdout.is_empty(),
+            "{tag}: nothing on the output stream: {stdout}"
+        );
+        assert!(
+            stderr.contains(code) && stderr.contains(line),
+            "{tag}: the diagnostic of the design:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("error: the units of the program cannot be discovered (1 error)"),
+            "{tag}: {stderr}"
+        );
+        assert!(!output.exists(), "{tag}: no executable is produced");
+
+        let run = azroc(&["run", entry.to_str().expect("a UTF-8 path")]);
+        assert_eq!(run.status.code(), Some(1), "{tag}");
+        assert!(text(&run.stdout).is_empty(), "{tag}: nothing runs");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// T-6d (R-INT, choice 15): a unit that exports a binding or a class makes
+/// `azroc build` exit 1 with `E-EXPORT-KIND`, naming the unit and the
+/// statement; nothing is built.
+#[test]
+fn an_export_of_a_binding_or_of_a_class_in_a_unit_refuses_the_build() {
+    for (tag, unit, name) in [
+        ("binding", "let x = 1\nexport x\n", "x"),
+        ("class", "class Point:\n    pass\nexport Point\n", "Point"),
+    ] {
+        let dir = temp_dir(&format!("export-kind-{tag}"));
+        let util = dir.join("util.az");
+        fs::write(&util, unit).expect("the unit is written");
+        let entry = dir.join("main.az");
+        fs::write(&entry, "import util\n\n? 1\n").expect("the entry is written");
+        let output = dir.join("program");
+        let (built, stdout, stderr) = build(&entry, &output, &[]);
+        assert_eq!(built.status.code(), Some(1), "{stdout}{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(
+            stderr.contains("E-EXPORT-KIND")
+                && stderr.contains(&format!("`{name}`"))
+                && stderr.contains(&format!("{}:", util.display())),
+            "{stderr}"
+        );
+        assert!(!output.exists(), "no executable is produced");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// T-7a (R-R2, R-V3): a function a unit does not export, called from the
+/// entry through a module binding, makes `azroc build` exit 1 with
+/// `E-IMPORT-NOT-EXPORTED`, naming the function and the module; nothing is
+/// built.
+#[test]
+fn a_call_of_a_function_a_unit_does_not_export_refuses_the_build() {
+    let dir = temp_dir("not-exported");
+    fs::write(
+        dir.join("util.az"),
+        "fn double(x: int) -> int:\n    x * 2\n\nfn hidden() -> int:\n    7\n\nexport double\n",
+    )
+    .expect("the unit is written");
+    let entry = dir.join("main.az");
+    fs::write(&entry, "import util\n\n? util.hidden()\n").expect("the entry is written");
+    let output = dir.join("program");
+    let (built, stdout, stderr) = build(&entry, &output, &[]);
+    assert_eq!(built.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("E-IMPORT-NOT-EXPORTED")
+            && stderr.contains("`hidden`")
+            && stderr.contains("`util`")
+            // The place is printed as `in <file>:<line>:<column>`.
+            && stderr.contains(&format!("in {}:3:3", entry.display())),
+        "the code, the name, the module and the position:\n{stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// T-9c (R-R5, R-I3): a failed build replaces nothing. The program of three
+/// files builds once; an import that then names no file makes the next build
+/// exit 1, and the executable of the former build stays as it was, byte for
+/// byte, and still runs the whole program.
+#[test]
+fn a_failed_build_leaves_the_executable_of_the_former_build_unchanged() {
+    let dir = temp_dir("former");
+    let entry = three_files(&dir);
+    let output = dir.join("program");
+    let (built, stdout, stderr) = build(&entry, &output, &[]);
+    assert!(built.status.success(), "{stdout}{stderr}");
+    let former = bytes(&output);
+    assert_eq!(run(&output), (Some(0), LINES.to_owned()));
+
+    fs::write(
+        &entry,
+        "import util\nimport nope\n\n? util.greet(\"world\")\n",
+    )
+    .expect("the entry is written");
+    let (built, stdout, stderr) = build(&entry, &output, &[]);
+    assert_eq!(built.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("error[E-IMPORT-UNRESOLVED]: `nope` names no file"),
+        "{stderr}"
+    );
+    assert_eq!(
+        bytes(&output),
+        former,
+        "the former executable is not replaced"
+    );
+    assert_eq!(run(&output), (Some(0), LINES.to_owned()));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The symbols an object defines with external linkage and that belong to the
+/// units of the program: the exported declarations (`azro_fn_…`), their
+/// dynamic entries (`azro_dy_…`) and `azro_program_main`. `None` when `nm`
+/// is not on the host: the test is skipped, never failed.
+fn unit_symbols(object: &Path) -> Option<Vec<String>> {
+    let listed = Command::new("nm")
+        .args([
+            "-g",
+            "--defined-only",
+            object.to_str().expect("a UTF-8 path"),
+        ])
+        .output()
+        .ok()?;
+    if !listed.status.success() {
+        return None;
+    }
+    let mut symbols: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .filter(|name| {
+            name.starts_with("azro_fn_")
+                || name.starts_with("azro_dy_")
+                || *name == "azro_program_main"
+        })
+        .map(str::to_owned)
+        .collect();
+    symbols.sort();
+    Some(symbols)
+}
+
+/// T-7b, T-5c and T-7c (R-V1, R-V2, R-V5): the objects of a program define
+/// exactly the external symbols of their unit, read with `nm`: the exported
+/// declarations and the body of each unit that is not the entry, under their
+/// mangled names, and `azro_program_main`, which the object of the entry
+/// alone defines. Two units that export one function name give two symbols
+/// in two objects, and the program links and runs.
+#[test]
+fn the_objects_define_exactly_the_external_symbols_of_their_unit() {
+    let dir = temp_dir("symbols");
+    fs::write(
+        dir.join("x.az"),
+        "fn f() -> int:\n    1\n\nfn own() -> int:\n    10\n\nexport f\n",
+    )
+    .expect("the unit is written");
+    fs::write(
+        dir.join("y.az"),
+        "fn f() -> int:\n    2\n\nfn own() -> int:\n    20\n\nexport f\n",
+    )
+    .expect("the unit is written");
+    let entry = dir.join("main.az");
+    fs::write(&entry, "import x\nimport y\n\n? x.f()\n? y.f()\n").expect("the entry is written");
+    let translated = translated(&entry);
+    let runtime = runtime();
+    let one = compiled(&translated, &runtime, &dir, "symbols", 1).expect("the program compiles");
+
+    let Some(first) = unit_symbols(&one.objects[0]) else {
+        println!("skipped: `nm` is not found, the symbols of the objects cannot be read");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    // The objects in the order of the build (R-L1): `x`, `y`, then the entry.
+    assert_eq!(
+        one.objects,
+        [
+            dir.join("work")
+                .join("obj")
+                .join(format!("0-x.{OBJECT_EXTENSION}")),
+            dir.join("work")
+                .join("obj")
+                .join(format!("1-y.{OBJECT_EXTENSION}")),
+            dir.join("work")
+                .join("obj")
+                .join(format!("2-main.{OBJECT_EXTENSION}")),
+        ]
+    );
+    assert_eq!(first, ["azro_fn_1_x_1_f", "azro_fn_1_x_6_module"]);
+    assert_eq!(
+        unit_symbols(&one.objects[1]).expect("`nm` reads the second object"),
+        ["azro_fn_1_y_1_f", "azro_fn_1_y_6_module"]
+    );
+    assert_eq!(
+        unit_symbols(&one.objects[2]).expect("`nm` reads the entry"),
+        ["azro_program_main"]
+    );
+    // `own` is not exported: no object defines it where the linker sees it.
+    for object in &one.objects {
+        let symbols = unit_symbols(object).expect("`nm` reads the object");
+        assert!(
+            !symbols.iter().any(|symbol| symbol.ends_with("_own")),
+            "{}: {symbols:?}",
+            object.display()
+        );
+    }
+    assert_eq!(run(&one.executable), (Some(0), "1\n2\n".to_owned()));
     let _ = fs::remove_dir_all(&dir);
 }

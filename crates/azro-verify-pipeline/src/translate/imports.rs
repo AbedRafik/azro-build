@@ -33,6 +33,10 @@ pub(super) const STR_CONVERSION: &str = "str";
 /// value (R57).
 pub(super) const TYPE_NAME: &str = "type";
 
+/// The built-in `ord` (AZ-0325): `ord(s)` is the code point of the first
+/// scalar value of the string (R63).
+pub(super) const ORD: &str = "ord";
+
 /// The built-in `len` (AZ-0099, slice 4b): the length of a list the
 /// translation knows is the service R24; of any other value it stays a call
 /// of a built-in function, which no service answers.
@@ -54,9 +58,16 @@ const BUILTINS: &[&str] = &[
     INT_CONVERSION,
     STR_CONVERSION,
     TYPE_NAME,
+    ORD,
     RELEASE,
     RANGE,
 ];
+
+/// The identifier of the warning of the translation on a local of a function
+/// that hides a module binding of its unit (the choice 19 of the multi-file
+/// build): the local hides the binding in its scope and the program is
+/// translated; a note names the hidden binding.
+pub const W_HIDDEN_MODULE_BINDING: &str = "W-HIDDEN-MODULE-BINDING";
 
 /// The modules the native path knows and the names an import of them binds
 /// (AZ-0121): `math` holds `pi` and `sqrt` (slice 1); `list` holds `filter`,
