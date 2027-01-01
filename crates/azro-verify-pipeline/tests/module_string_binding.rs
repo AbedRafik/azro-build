@@ -66,15 +66,6 @@ fn kind(op: &Op) -> String {
         .to_owned()
 }
 
-/// The kinds of the instructions of function `name`, in the order of the
-/// blocks.
-fn kinds(module: &Module, name: &str) -> Vec<String> {
-    instructions(module, name)
-        .iter()
-        .map(|instr| kind(&instr.op))
-        .collect()
-}
-
 /// The forms of the strings and of the lists function `name` builds, in the
 /// order of the blocks: every `str.*`, `list.*`, `value.*`, `dyn.*` and
 /// `instance.*` form.
