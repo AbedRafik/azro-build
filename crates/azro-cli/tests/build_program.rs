@@ -64,19 +64,21 @@ const DECLARED: &str = "import util\nfrom mathx import make\n\nmake().append(1)\
 /// dict and the value at its key.
 const DECLARED_LINES: &str = "3\n3\n1\n1\n";
 
-/// `util.az` of a unit the lowering refuses: `shifted` shifts by the count
-/// of its parameter. The translation admits a shift whose count is not a
-/// constant and lowers it to `ishl`; the lowering refuses that shift, whose
-/// error edge the runtime does not implement, so the unit fails in its
-/// lowering, where the parallel build decides what to answer.
-const SHIFTED: &str = "import mathx\n\nfn shifted(n: int) -> int:\n    1 << n\n\nexport shifted\n";
+/// `util.az` of a unit the lowering refuses: `joined` concatenates a string
+/// literal with an element read from a list. On an ordinary file the
+/// translation admits the concatenation of a `str` with a box and builds
+/// `dyn.binop AZOP_ADD`; the string analysis of the Typed IR does not prove
+/// the element a string box on every edge, so the lowering refuses that
+/// operation, where the parallel build decides what to answer.
+const JOINED: &str = "import mathx\n\nfn joined() -> int:\n    xs = [\"a\"]\n    ? \"x\" + xs[0]\n    \
+                      1\n\nexport joined\n";
 
-/// `main.az` that calls `util.shifted`: with `SHIFTED`, the program whose
+/// `main.az` that calls `util.joined`: with `JOINED`, the program whose
 /// second unit is refused.
-const SHIFTING: &str = "import util\n\n? util.shifted(3)\n";
+const JOINING: &str = "import util\n\n? util.joined()\n";
 
-/// `main.az` whose own body the lowering refuses: a shift of 64.
-const SHIFTING_ENTRY: &str = "import util\n\n? 1 << 64\n";
+/// `main.az` whose own body the lowering refuses: the same concatenation.
+const JOINING_ENTRY: &str = "import util\n\nxs = [\"a\"]\n? \"x\" + xs[0]\n";
 /// `util.az` of the verified entries below: `double`, which the unit exports.
 const DOUBLE: &str = "fn double(x: int) -> int:\n    x + x\n\nexport double\n";
 
@@ -531,17 +533,18 @@ fn the_units_lowered_by_several_threads_give_the_objects_of_one_thread() {
 }
 
 /// A unit the lowering refuses is named with several jobs as with one: the
-/// program of three files whose second unit, `util.az`, shifts by a count
-/// that is not a constant (a construct the translation admits and the
-/// lowering refuses) built with `-j 3` exits 1 with the error of that unit,
-/// which names it. No executable is written: nothing is linked once a unit
-/// is refused, whatever the objects of the units lowered at the same time.
+/// program of three files whose second unit, `util.az`, concatenates a
+/// string with an element of a list (a construct the translation admits on
+/// an ordinary file and the lowering refuses) built with `-j 3` exits 1 with
+/// the error of that unit, which names it. No executable is written: nothing
+/// is linked once a unit is refused, whatever the objects of the units
+/// lowered at the same time.
 #[test]
 fn a_unit_the_lowering_refuses_is_named_with_several_jobs() {
     let dir = temp_dir("jobs-refused");
     let entry = three_files(&dir);
-    fs::write(dir.join("util.az"), SHIFTED).expect("the unit is written");
-    fs::write(&entry, SHIFTING).expect("the entry is written");
+    fs::write(dir.join("util.az"), JOINED).expect("the unit is written");
+    fs::write(&entry, JOINING).expect("the entry is written");
     let output = dir.join("program");
     let built = azroc(&[
         "build",
@@ -557,7 +560,8 @@ fn a_unit_the_lowering_refuses_is_named_with_several_jobs() {
     let util = dir.join("util.az");
     assert!(
         stderr.contains(&format!("the native compiler refused {}:", util.display()))
-            && stderr.contains("cannot lower ishl on int and int"),
+            && stderr.contains("cannot lower dyn.binop AZOP_ADD")
+            && stderr.contains("is not proved a string box on every edge"),
         "{stderr}"
     );
     assert!(!output.exists(), "no executable is produced");
@@ -571,8 +575,8 @@ fn a_unit_the_lowering_refuses_is_named_with_several_jobs() {
 fn with_several_jobs_the_refusal_of_the_lowest_index_is_returned() {
     let dir = temp_dir("jobs-lowest");
     let entry = three_files(&dir);
-    fs::write(dir.join("util.az"), SHIFTED).expect("the unit is written");
-    fs::write(&entry, SHIFTING_ENTRY).expect("the entry is written");
+    fs::write(dir.join("util.az"), JOINED).expect("the unit is written");
+    fs::write(&entry, JOINING_ENTRY).expect("the entry is written");
     let translated = translated(&entry);
     let runtime = runtime();
     for jobs in [1, 3] {
@@ -587,9 +591,13 @@ fn with_several_jobs_the_refusal_of_the_lowest_index_is_returned() {
             "{jobs} jobs: the unit of the lowest index"
         );
         let CodegenError::Lowering(LoweringError::Unsupported { instruction, .. }) = error else {
-            panic!("{jobs} jobs: the lowering refuses the shift, got {error:?}");
+            panic!("{jobs} jobs: the lowering refuses the concatenation, got {error:?}");
         };
-        assert_eq!(instruction, "ishl on int and int", "{jobs} jobs");
+        assert!(
+            instruction.starts_with("dyn.binop AZOP_ADD on ")
+                && instruction.ends_with(" is not proved a string box on every edge"),
+            "{jobs} jobs: {instruction}"
+        );
         assert!(
             !dir.join("program-lowest").exists(),
             "{jobs} jobs: no executable is written"

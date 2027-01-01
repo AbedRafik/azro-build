@@ -40,6 +40,10 @@ fn wrapping_pow(base: i64, exponent: u64) -> i64 {
 /// string beside a value of another kind.
 const ARMS_WITHOUT_A_COMMON_TYPE: &str = "a conditional expression whose arms have no common type: one arm is a boxed value (`union` or `dynamic`) and the other is not a string, so the arms are neither two scalars nor a string beside a value of another kind";
 
+/// The refusal of a shift whose count is not a constant in `0..=63`
+/// (AZ-0321): the count of a shift is a literal, or a name that holds one.
+const SHIFT_COUNT: &str = "the count of a shift must be a constant between 0 and 63";
+
 /// The union of the operand types of `and` or `or`, in the table order of
 /// R2, and of the arms of a conditional expression. The operands are scalars
 /// of the slice; a box has no union, and the refusal `boxed` names the
@@ -798,6 +802,22 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
+            }
+            // A shift whose count is not a constant in `0..=63` is refused
+            // by name, at the position of the shift (AZ-0321): a count
+            // outside that range raises a value error whose edge goes
+            // through R12, which the runtime does not implement. The count
+            // is a constant as the lowering reads one: the `const.int` of a
+            // literal, through the names that hold it. An operand whose type
+            // is still open is no constant. The lowering keeps the same
+            // check as a guard.
+            if matches!(op, BinaryOp::IShl | BinaryOp::IShr)
+                && !self
+                    .constants
+                    .get(&rhs)
+                    .is_some_and(|count| (0..=63).contains(count))
+            {
+                return Err(Outside::new(SHIFT_COUNT, span));
             }
         }
         Ok(self.compute("t", Op::Binary { op, lhs, rhs }, span))

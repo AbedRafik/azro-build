@@ -3,8 +3,12 @@
 //! the user hands that report to [`translate_admitted`], which decides on the
 //! report and runs no gate: [`gate_runs`] counts the runs of the gate in this
 //! process. The counter is shared by the tests of a binary, which run in
-//! parallel, so this file holds one test. Every test runs without LLVM: the
-//! translation ends at the Typed IR.
+//! parallel: this file holds one test, and that test holds the lock of the
+//! file ([`gate_lock`]) for its whole run; a test of this file that runs the
+//! gate or reads the counter takes the same lock. Every test runs without
+//! LLVM: the translation ends at the Typed IR.
+
+use std::sync::{Mutex, MutexGuard};
 
 use azro_analysis::Edition;
 use azro_ast::Module;
@@ -32,6 +36,18 @@ fn parse(source: &str) -> Module {
     azro_parser::parse(source).expect("the source parses")
 }
 
+/// The lock of the tests of this file that run the gate or read its counter:
+/// [`gate_runs`] counts the runs of the gate of the whole process, so two
+/// tests that read it at once, or a test that reads it beside a test that
+/// runs the gate, would read each other's work. The tests the lock covers
+/// take it for their whole run.
+static GATE: Mutex<()> = Mutex::new(());
+
+/// Holds [`GATE`] for the test that calls it.
+fn gate_lock() -> MutexGuard<'static, ()> {
+    GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The refusal of the gate at the native entry: one diagnostic, in the module
 /// body at 1:1, naming the verification.
 fn assert_refused_by_the_gate(diagnostics: Vec<TranslationDiagnostic>, why: &str) {
@@ -49,6 +65,7 @@ fn assert_refused_by_the_gate(diagnostics: Vec<TranslationDiagnostic>, why: &str
 
 #[test]
 fn a_verified_file_goes_through_the_gate_once_on_the_native_route() {
+    let _guard = gate_lock();
     // An admitted file. The gate of the command runs once and gives the
     // report of the user; the translation with that report runs no gate and
     // gives the translation of the native entry, which needed its own gate.
