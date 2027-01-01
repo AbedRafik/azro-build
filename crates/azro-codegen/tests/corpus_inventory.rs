@@ -477,6 +477,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "string_module_binding",
         "accepted from source by the native entry (AZ-0201): a module-level binding that holds a string is a string to every function; `len`, the index, the slice, `upper`, `find`, the membership and the loop take the string forms on the box of the binding, as at the top level",
     ),
+    (
+        "string_module_built_binding",
+        "accepted from source by the native entry (AZ-0204): a concatenation, a repetition and an interpolation bound at the top level are strings the module body built and published; a function reads them as strings, its services and its loop against its recording",
+    ),
 ];
 
 /// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a

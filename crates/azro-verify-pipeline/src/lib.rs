@@ -1189,12 +1189,17 @@ fn module_binding_types(
             // The class of a binding that holds a class box or an instance
             // (AZ-0158).
             let class = translated.classes_of.get(&name).cloned();
+            // A string the module body built and the binding holds (the
+            // decision (561)): a string to every function, as a binding typed
+            // `str` is.
+            let built_string = translated.built_strings.contains(&name);
             (
                 name,
                 ModuleBinding {
                     ty,
                     collection,
                     class,
+                    built_string,
                 },
             )
         })

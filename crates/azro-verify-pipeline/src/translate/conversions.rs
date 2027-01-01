@@ -88,8 +88,8 @@ impl<'a> Builder<'a> {
 
     /// `str(x)` (AZ-0165): a string box the string plan of the Typed IR proves
     /// is itself; anything else is the text of its box, `value.text` (R51), the
-    /// read of a module-level binding typed `str` included, whose box the plan
-    /// proves nothing of (the decision (556)).
+    /// read of a module-level binding that holds a string included, whose box
+    /// the plan proves nothing of (the decisions (556) and (561)).
     pub(super) fn str_conversion(
         &mut self,
         args: &[Expr],
