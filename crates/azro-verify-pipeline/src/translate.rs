@@ -6705,6 +6705,22 @@ impl<'a> Builder<'a> {
         // The native entry lowers the integer operators on ints only; the
         // operators on floats went through the rules above.
         if self.executable() {
+            // `==` and `!=` on two `bool`s build the rows `beq` and `bne`, as
+            // `not` builds `beq` on the truthiness of a value (AZ-0209, the
+            // decision (566)(3)): the language compares two `bool`s. A `bool`
+            // beside a value of another kind stays refused by name below, a
+            // static error of the contract.
+            if matches!(op_ast, BinOp::Eq | BinOp::Ne)
+                && self.type_of(&lhs) == Type::Bool
+                && self.type_of(&rhs) == Type::Bool
+            {
+                let op = if op_ast == BinOp::Eq {
+                    BinaryOp::BEq
+                } else {
+                    BinaryOp::BNe
+                };
+                return Ok(self.compute("t", Op::Binary { op, lhs, rhs }, span));
+            }
             for operand in [&lhs, &rhs] {
                 let ty = self.type_of(operand);
                 if ty != Type::Int && !self.unknown.contains(operand) {
