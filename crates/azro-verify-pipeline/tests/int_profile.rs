@@ -42,6 +42,70 @@ fn on_the_path(value: &str) -> String {
     )
 }
 
+/// The report of the gate on `@verify int` for `fn f(x: int, y: int) -> int`:
+/// its `requires` clause (none when empty), its `body`, and a call `? f(1, 1)`.
+fn report_two(requires: &str, body: &str) -> FileReport {
+    let clause = if requires.is_empty() {
+        String::new()
+    } else {
+        format!("    requires {requires}\n")
+    };
+    let source =
+        format!("@verify int\n\nfn f(x: int, y: int) -> int\n{clause}    {body}\n\n? f(1, 1)\n");
+    let module = azro_parser::parse(&source).expect("the source parses");
+    gate(&module, &Edition::open_default(), &source)
+}
+
+/// The representative path of the analysis on the parameters `parts`, each
+/// `(name, index, value)`, as the message of a violation names it (AZ-0202).
+fn path_shown(parts: &[(&str, usize, &str)]) -> String {
+    let shown: Vec<String> = parts
+        .iter()
+        .map(|(name, index, value)| {
+            format!("the parameter `{name}` (index {index}) at the arbitrary value {value}")
+        })
+        .collect();
+    let value = if parts.len() == 1 {
+        "a value"
+    } else {
+        "values"
+    };
+    format!(
+        "a representative path of the analysis ({}, chosen by the analysis to reach the path, not {value} of the program)",
+        shown.join(" and ")
+    )
+}
+
+/// Asserts that the `int` finding of the report is a VIOLATION of `code`,
+/// named `what`, on the path `path`, at `position`; and that no artifact is
+/// permitted.
+fn assert_violation_with(
+    report: &FileReport,
+    position: &str,
+    code: &str,
+    what: &str,
+    path: &str,
+    context: &str,
+) {
+    let line = int_line(report)
+        .unwrap_or_else(|| panic!("the finding of int, {context}: {:?}", report.describe()));
+    assert!(
+        line.starts_with(&format!(
+            "{position} f: int: VIOLATION {code}: {what}: {path} reaches the instruction; certificate "
+        )),
+        "{context}: {line}"
+    );
+    assert!(
+        line.ends_with(") checked by the kernel"),
+        "{context}: {line}"
+    );
+    assert!(
+        !report.artifact_permitted,
+        "{context}: {}",
+        report.describe().join("\n")
+    );
+}
+
 /// Asserts that the `int` finding of the report is a VIOLATION of `code`,
 /// named `what`, on the path of `x` at `value`, that reaches the instruction
 /// under a certificate of the kernel, at `position`; and that no artifact is
@@ -230,4 +294,107 @@ fn the_int_profile_is_an_obligation_only_when_it_is_named() {
             profile,
         );
     }
+}
+
+/// AZ-0214 (a), red on the base (UNKNOWN: the probe pinned one parameter and
+/// set the other at 0): a sum of two parameters no fact bounds is a VIOLATION
+/// at the greatest ints.
+#[test]
+fn a_sum_of_two_unbounded_parameters_is_a_violation_at_the_greatest_ints() {
+    let answer = report_two("", "x + y");
+    assert_violation_with(
+        &answer,
+        "4:5",
+        "AZ-V-INT-OVERFLOW",
+        "integer overflow",
+        &path_shown(&[
+            ("x", 0, "9223372036854775807"),
+            ("y", 1, "9223372036854775807"),
+        ]),
+        "x + y",
+    );
+}
+
+/// AZ-0214 (a), red on the base (UNKNOWN): a difference of two parameters no
+/// fact bounds is a VIOLATION at the greatest and the smallest int.
+#[test]
+fn a_difference_of_two_unbounded_parameters_is_a_violation_at_the_bounds() {
+    let answer = report_two("", "x - y");
+    assert_violation_with(
+        &answer,
+        "4:5",
+        "AZ-V-INT-OVERFLOW",
+        "integer overflow",
+        &path_shown(&[
+            ("x", 0, "9223372036854775807"),
+            ("y", 1, "-9223372036854775808"),
+        ]),
+        "x - y",
+    );
+}
+
+/// AZ-0214 (b), red on the base (UNKNOWN: neither `0 < y` nor `y < 0` follows
+/// from `y != 0` alone): a `requires y != 0` proves a division and a modulo
+/// by `y`, decided under both cases of the hypothesis.
+#[test]
+fn a_requires_of_a_nonzero_divisor_proves_the_division_under_its_two_cases() {
+    for body in ["x // y", "x % y"] {
+        let answer = report_two("y != 0", body);
+        let line = int_line(&answer)
+            .unwrap_or_else(|| panic!("the finding of int, {body}: {:?}", answer.describe()));
+        assert!(
+            line.starts_with("5:5 f: int: PROVEN by 2 certificates: "),
+            "{body}: {line}"
+        );
+        assert!(
+            answer.artifact_permitted,
+            "{body}: {}",
+            answer.describe().join("\n")
+        );
+    }
+}
+
+/// AZ-0214 (b), red on the base (a violation without a case, at the greatest
+/// int): under a `requires x != 0` the sum by the greatest int faults in the
+/// case `0 < x` only, and the message names the case.
+#[test]
+fn a_violation_under_a_disequality_names_its_case() {
+    let answer = report("int", "x != 0", "x + 9223372036854775807");
+    let line =
+        int_line(&answer).unwrap_or_else(|| panic!("the finding of int: {:?}", answer.describe()));
+    assert!(
+        line.starts_with(&format!(
+            "5:5 f: int: VIOLATION AZ-V-INT-OVERFLOW: integer overflow: {} reaches the instruction; certificate ",
+            on_the_path("1")
+        )),
+        "{line}"
+    );
+    assert!(
+        line.ends_with("checked by the kernel, under the case `0 < x`"),
+        "{line}"
+    );
+    assert!(
+        !answer.artifact_permitted,
+        "{}",
+        answer.describe().join("\n")
+    );
+}
+
+/// AZ-0214 (c): `x * 0` stays UNKNOWN by name: the normalisation of a
+/// product by zero belongs to the kernel, the trust root, and a sound
+/// UNKNOWN is the answer of a missing rule.
+#[test]
+fn a_product_by_zero_stays_unknown_by_name() {
+    let answer = report("int", "", "x * 0");
+    let line =
+        int_line(&answer).unwrap_or_else(|| panic!("the finding of int: {:?}", answer.describe()));
+    assert_eq!(
+        line,
+        "4:5 f: int: UNKNOWN: no certificate accepted by the kernel within the strategies"
+    );
+    assert!(
+        !answer.artifact_permitted,
+        "{}",
+        answer.describe().join("\n")
+    );
 }
