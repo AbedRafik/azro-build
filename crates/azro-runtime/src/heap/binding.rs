@@ -423,12 +423,13 @@ impl Collection<AzroVM> for AzroVM {
         state::unpark_all_mutators();
     }
 
-    /// Parks the calling mutator until the pause that requested it is over.
-    /// Nothing may park a thread between the birth of an object and its first
-    /// rooting (the birth rule); the assertion is the check of that rule.
-    fn block_for_gc(tls: VMMutatorThread) {
+    /// Parks the calling mutator until the pause that requested it is over,
+    /// by the binding its thread holds. Nothing may park a thread between the
+    /// birth of an object and its first rooting (the birth rule); the
+    /// assertion is the check of that rule.
+    fn block_for_gc(_tls: VMMutatorThread) {
         state::assert_no_unrooted_birth();
-        state::park_mutator(tls);
+        state::park_mutator();
     }
 
     /// Starts a GC worker on a thread of its own; the thread is joined at

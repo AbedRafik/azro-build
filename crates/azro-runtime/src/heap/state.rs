@@ -15,13 +15,21 @@
 //! refuses a second state on a thread by name, [`unbind`] marks its entry,
 //! and the wait reads the registry through one predicate, [`Bound::unparked`].
 //!
+//! A thread that ends marks the entry of its state the same way (AZ-0205):
+//! the value its thread-local holds is dropped when the thread ends, after
+//! the locals of the thread, the state among them, and its [`Held::drop`]
+//! marks the entry by the registry, never through the state, which may be
+//! freed already. A bound state that is dropped unbinds itself before that
+//! ([`AzroThread::drop`]), so its buffers reach the collector; a state that
+//! is never dropped is marked by its thread alone.
+//!
 //! A mutator thread is known to MMTk by an opaque thread pointer, which for
 //! Azro is the address of the thread state: the mutator context hangs off the
 //! state (rule M6), and so does the root structure the collector scans.
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -45,14 +53,18 @@ const SHUT_DOWN_REFUSAL: &str = "the heap of the process was shut down and start
 const ONE_BOUND_STATE_PER_THREAD: &str =
     "a thread holds a bound state already: one bound state per thread";
 
-/// One thread state bound to the heap, as the registry keeps it.
+/// One thread state bound to the heap, as the registry keeps it. Its key is
+/// the address of the state and the number of its binding: an address can be
+/// that of a later state, the number never names two bindings (AZ-0205).
 struct Bound {
     /// The address of the state, which MMTk knows the mutator thread by.
     address: usize,
+    /// The number of the binding, from [`bind`].
+    serial: u64,
     /// Whether the thread is parked in a pause.
     parked: bool,
     /// Whether its thread still holds this state bound: [`unbind`] clears it,
-    /// and a pause skips the entry from then on (AZ-0197).
+    /// and a pause skips the entry from then on (AZ-0197, AZ-0205).
     held: bool,
 }
 
@@ -61,6 +73,11 @@ impl Bound {
     /// and is not parked. An unbound state holds no pause.
     fn unparked(&self) -> bool {
         self.held && !self.parked
+    }
+
+    /// Whether this is the entry of the binding `key`.
+    fn names(&self, key: Binding) -> bool {
+        self.address == key.address && self.serial == key.serial
     }
 }
 
@@ -97,6 +114,8 @@ struct HeapState {
     /// that a start after the shutdown is refused before any lock, join or
     /// collection (AZ-0179).
     shut_down: AtomicBool,
+    /// The number of the next binding; each binding takes one.
+    bindings: AtomicU64,
 }
 
 static STATE: HeapState = HeapState {
@@ -111,6 +130,7 @@ static STATE: HeapState = HeapState {
     worker_ids: AtomicUsize::new(1),
     failure: Mutex::new(None),
     shut_down: AtomicBool::new(false),
+    bindings: AtomicU64::new(0),
 };
 
 /// The environment variable of the test hook of the heap: when it is set to
@@ -150,15 +170,66 @@ pub fn collect_before_alloc() -> bool {
 }
 
 thread_local! {
-    /// The state this thread holds bound to the heap, as its address, or
-    /// zero: set by `bind`, cleared by `unbind` (AZ-0197).
-    static HELD: Cell<usize> = const { Cell::new(0) };
+    /// The binding this thread holds ([`Held`]): the key of the entry of its
+    /// state in the registry, or no binding. Set by `bind`, cleared by
+    /// `unbind`; dropped when the thread ends, which marks the entry.
+    static HELD: Held = const { Held(Cell::new(Binding::NONE)) };
     /// Set when MMTk reports an allocation it could not satisfy on this
     /// thread, so that the entry which asked can tell it from a refusal.
     static OUT_OF_MEMORY: Cell<bool> = const { Cell::new(false) };
     /// Set between the return of an allocation and the first rooting of the
     /// object it returned: the birth rule forbids a pause in that interval.
     static UNROOTED_BIRTH: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The key of an entry of the registry: the address of the state and the
+/// number of its binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    address: usize,
+    serial: u64,
+}
+
+impl Binding {
+    /// No binding.
+    const NONE: Self = Self {
+        address: 0,
+        serial: 0,
+    };
+}
+
+/// The value a thread holds in its thread-local: the binding it holds, and a
+/// drop that marks the entry of that binding when the thread ends (AZ-0205).
+struct Held(Cell<Binding>);
+
+impl Drop for Held {
+    /// The thread ends with its binding held: its entry is marked as
+    /// [`unbind`] marks it, so that a state dropped without an unbinding, or
+    /// never dropped, holds no pause. The mark goes through the registry
+    /// alone: the state is dropped before this runs, among the locals of the
+    /// thread, and it may be freed. An entry is parked (its thread is
+    /// blocked), unheld (skipped), or held and not parked (the worker waits
+    /// for it and never visits it), so the worker never reaches a freed state.
+    fn drop(&mut self) {
+        let key = self.0.get();
+        if key != Binding::NONE {
+            release(key);
+        }
+    }
+}
+
+/// Marks the entry of the binding `key` unheld, as [`unbind`] does and as the
+/// end of a thread does ([`Held::drop`]): from then on no pause waits for the
+/// state, [`bound_mutators`] and [`number_of_mutators`] skip it, and
+/// [`is_mutator`] answers false for it.
+fn release(key: Binding) {
+    if let Some(entry) = lock(&STATE.mutators)
+        .threads
+        .iter_mut()
+        .find(|entry| entry.names(key))
+    {
+        entry.held = false;
+    }
 }
 
 /// The collector of the process, or the error of an entry that cannot be
@@ -240,53 +311,61 @@ pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
 /// first state stays bound.
 pub(crate) fn bind(ctx: &mut AzroThread) -> Result<(), HeapError> {
     let mmtk = mmtk()?;
-    if held_state() != 0 {
+    if held_state() != Binding::NONE {
         return Err(HeapError::Unavailable {
             cause: Some(ONE_BOUND_STATE_PER_THREAD),
         });
     }
     let tls = tls_of(ctx);
-    let address = tls.0.0.to_address().as_usize();
+    let key = Binding {
+        address: tls.0.0.to_address().as_usize(),
+        serial: STATE.bindings.fetch_add(1, Ordering::Relaxed),
+    };
     let mutator = memory_manager::bind_mutator(mmtk, tls);
     ctx.set_mutator(mutator);
     lock(&STATE.mutators).threads.push(Bound {
-        address,
+        address: key.address,
+        serial: key.serial,
         parked: false,
         held: true,
     });
-    HELD.with(|held| held.set(address));
+    HELD.with(|held| held.0.set(key));
     Ok(())
 }
 
-/// Ends the mutator of `ctx`: its buffers are flushed into the collector, and
-/// its entry is marked unheld (AZ-0197): a pause no longer waits for the
-/// state and no longer counts it, and the state serves nothing more
-/// ([`is_bound_here`]). The entry stays until the workers have joined
-/// ([`shutdown`]), so that a worker that took its address still reaches a
-/// live state. The unbinding of a state that is not bound does nothing.
+/// Ends the mutator of `ctx`: the mutator context is taken off the state and
+/// destroyed, its buffers flushed into the collector, and its entry is marked
+/// unheld (AZ-0197): a pause no longer waits for the state and no longer
+/// counts it, and the state serves nothing more ([`is_bound_here`]) nor binds
+/// again (AZ-0206: [`AzroThread::take_mutator`]). The entry stays until the
+/// workers have joined ([`shutdown`]), so that a worker that took its address
+/// still reaches a live state. The unbinding of a state that is not bound
+/// does nothing.
 pub(crate) fn unbind(ctx: &mut AzroThread) {
-    let Some(mutator) = ctx.mutator_mut() else {
+    let Some(mut mutator) = ctx.take_mutator() else {
         return;
     };
-    memory_manager::destroy_mutator(mutator);
+    memory_manager::destroy_mutator(&mut *mutator);
+    drop(mutator);
+    let held = held_state();
     let address = Address::from_ref(ctx).as_usize();
-    if let Some(entry) = lock(&STATE.mutators)
+    if held.address == address {
+        release(held);
+        HELD.with(|held| held.0.set(Binding::NONE));
+    } else if let Some(entry) = lock(&STATE.mutators)
         .threads
         .iter_mut()
-        .find(|entry| entry.address == address)
+        .find(|entry| entry.held && entry.address == address)
     {
+        // Unbound from a thread other than the one that bound it: the entry
+        // held at the address of the state.
         entry.held = false;
     }
-    HELD.with(|held| {
-        if held.get() == address {
-            held.set(0);
-        }
-    });
 }
 
-/// The state this thread holds bound to the heap, as its address, or zero.
-fn held_state() -> usize {
-    HELD.with(|held| held.get())
+/// The binding this thread holds, or [`Binding::NONE`].
+fn held_state() -> Binding {
+    HELD.with(|held| held.0.get())
 }
 
 /// Whether `ctx` is the state its thread holds bound: the entries serve a
@@ -294,7 +373,7 @@ fn held_state() -> usize {
 /// pause waits for its thread, so nothing of the heap may run on it again
 /// (AZ-0197).
 pub(crate) fn is_bound_here(ctx: &AzroThread) -> bool {
-    held_state() == Address::from_ref(ctx).as_usize()
+    held_state().address == Address::from_ref(ctx).as_usize()
 }
 
 /// Stops the GC workers and joins them, under [`SHUTDOWN_WATCHDOG`]. The
@@ -442,17 +521,17 @@ pub(crate) fn wait_all_mutators_parked() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 }
 
-/// Parks the calling mutator until the pause is over. A thread MMTk asked to
-/// park that was never bound returns at once: nothing waits for it, and
-/// parking it would never end.
-pub(crate) fn park_mutator(tls: VMMutatorThread) {
-    let address = tls.0.0.to_address().as_usize();
+/// Parks the calling mutator until the pause is over: the entry parked is the
+/// one of the binding its thread holds. A thread MMTk asked to park that
+/// holds no binding — never bound, or unbound — returns at once: nothing
+/// waits for it, and parking it would never end.
+pub(crate) fn park_mutator() {
+    let key = held_state();
+    if key == Binding::NONE {
+        return;
+    }
     let mut mutators = lock(&STATE.mutators);
-    let Some(entry) = mutators
-        .threads
-        .iter_mut()
-        .find(|entry| entry.address == address)
-    else {
+    let Some(entry) = mutators.threads.iter_mut().find(|entry| entry.names(key)) else {
         return;
     };
     entry.parked = true;
@@ -463,7 +542,7 @@ pub(crate) fn park_mutator(tls: VMMutatorThread) {
             mutators
                 .threads
                 .iter()
-                .any(|entry| entry.address == address && entry.parked)
+                .any(|entry| entry.names(key) && entry.parked)
         })
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 }
