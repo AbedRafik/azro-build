@@ -919,3 +919,34 @@ fn a_loop_over_a_parameter_without_an_annotation_is_refused_by_name_by_the_three
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A parameter of the fragment may be assigned in the body of a function of
+/// a verified file, by a plain and by an augmented assignment of an integer
+/// expression (AZ-0198; the decision (555)): `check` and `verify` answer the
+/// same, the file admitted and the clause that speaks of the assigned value
+/// proved. The test pins the behaviour as it stands.
+#[test]
+fn a_parameter_assigned_in_the_body_of_a_function_of_a_verified_file_is_admitted_by_both_commands()
+{
+    let dir = temp_dir("parameter-assignment");
+    for (name, assignment) in [("plain", "x = x + 1"), ("augmented", "x += 1")] {
+        let file = write(
+            &dir,
+            &format!("{name}.az"),
+            &format!(
+                "@verify contracts\n\nfn f(x)\n    requires x < 1000\n    ensures result == x\n    \
+                 {assignment}\n    return x\n\n? f(1)\n"
+            ),
+        );
+        let (ok, out, err) = azroc(&["check", &file]);
+        assert!(ok, "`check` of {name} exits 0: {err}");
+        assert!(out.contains("OK"), "{name}: {out}");
+        let (ok, out, _) = azroc(&["verify", &file]);
+        assert!(ok, "`verify` of {name} exits 0: {out}");
+        assert!(
+            out.trim_end().ends_with("PASS"),
+            "then PASS for {name}: {out}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
