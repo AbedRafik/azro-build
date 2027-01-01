@@ -59,7 +59,12 @@ const V14: (&str, &str) = ("V14", "managed kind of a box");
 /// environment alone: `fn.ref` refuses it. A `call` reaches it with that
 /// environment as its first argument, the closure box, as R13 hands it to
 /// the dynamic entry (AZ-0157: the guarded call of a lifted `try` body);
-/// V2 then checks the argument against the parameter `function`.
+/// V2 then checks the argument against the parameter `function`. That first
+/// argument is a closure of the callee built by a `fn.closure` of the calling
+/// function (AZ-0316): the closures are read by the function that builds
+/// them and by the name of their result, since the value names restart in
+/// each function; the closure of another callee, and a value no `fn.closure`
+/// of the calling function builds, are refused.
 const V15: (&str, &str) = ("V15", "closure forms");
 /// V16 (AZ-0158): the class forms agree over the module. A class name is
 /// unique, its base is another class of the module declared before it and no
@@ -3252,8 +3257,11 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
     // in textual order is refused like one that follows it.
     let mut counts: HashMap<&str, usize> = HashMap::new();
     // The closure of each lifted function: the results of the `fn.closure`
-    // that names it, which alone are the environments of its calls.
-    let mut closures: HashMap<&crate::ValueId, &str> = HashMap::new();
+    // that names it, which alone are the environments of its calls. A closure
+    // is known by the function that builds it and by the name of its result:
+    // the value names restart in each function, so a closure one function
+    // builds must not stand for the value of that name in another.
+    let mut closures: HashMap<(&FnName, &ValueId), &str> = HashMap::new();
     for (function, instr) in module.functions.iter().flat_map(|function| {
         function
             .blocks
@@ -3275,7 +3283,7 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
             }
             counts.insert(callee.as_str(), count);
             if let Some(result) = &instr.result {
-                closures.insert(result, callee.as_str());
+                closures.insert((&function.name, result), callee.as_str());
             }
         }
     }
@@ -3343,18 +3351,23 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
                         ));
                     }
                     // A call of a function a `fn.closure` names takes, as its
-                    // environment, the closure that names that function alone
-                    // (AZ-0157): the closure of another lifted function, which
-                    // V2 admits by its type `function` and R40 reads within
-                    // its count, is refused by the callee and the foreign
-                    // environment; so is a first argument no `fn.closure`
-                    // builds.
+                    // environment, a closure of that callee built in the
+                    // calling function (AZ-0157): the closure of another lifted
+                    // function, which V2 admits by its type `function` and R40
+                    // reads within its count, is refused by the callee and the
+                    // foreign environment; so is a first argument no
+                    // `fn.closure` of the calling function builds, whatever a
+                    // function of the module builds under that name.
                     Op::Call { callee, args, .. } if counts.contains_key(callee.as_str()) => {
                         let given = args
                             .first()
                             .map(ToString::to_string)
                             .unwrap_or_else(|| "nothing".to_owned());
-                        match args.first().and_then(|first| closures.get(first).copied()) {
+                        match args
+                            .first()
+                            .and_then(|first| closures.get(&(&function.name, first)))
+                            .copied()
+                        {
                             Some(environment) if environment == callee.as_str() => {}
                             Some(foreign) => {
                                 return Err(failure(
@@ -3372,9 +3385,10 @@ fn closure_forms(module: &Module, facts: &[FnFacts]) -> Result<(), VerifierError
                                     V15,
                                     position,
                                     format!(
-                                        "{name} of {callee} takes {given}, which no fn.closure of the \
-                                         module builds: a function a fn.closure names is called with \
-                                         the closure that names it alone"
+                                        "{name} of {callee} takes {given}, which no fn.closure of {} \
+                                         builds: a function a fn.closure names is called with the \
+                                         closure that names it alone",
+                                        function.name
                                     ),
                                 ));
                             }

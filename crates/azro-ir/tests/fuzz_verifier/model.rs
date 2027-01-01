@@ -450,9 +450,14 @@ fn class_table(module: &Module) -> Checked {
 /// V15: every `fn.closure` of one function captures the same number of
 /// values, and names a function of the module whose first parameter is its
 /// environment; `fn.ref` names no such function; `closure.get` stands in one
-/// and reads its environment below the count.
+/// and reads its environment below the count; a `call` of one takes, as its
+/// first argument, a closure of that callee built in the calling function.
 fn closure_table(module: &Module) -> Checked {
     let mut counts: HashMap<&str, usize> = HashMap::new();
+    // The callee of every closure, by the function that builds it and by the
+    // name of its result: the value names restart in each function, so a
+    // closure one function builds is not a value of another.
+    let mut closures: HashMap<(&str, &str), &str> = HashMap::new();
     for function in &module.functions {
         for instr in function.blocks.iter().flat_map(|block| &block.instrs) {
             let Op::FnClosure { callee, captured } = &instr.op else {
@@ -468,6 +473,9 @@ fn closure_table(module: &Module) -> Checked {
                 ));
             }
             counts.insert(callee.as_str(), captured.len());
+            if let Some(result) = &instr.result {
+                closures.insert((function.name.as_str(), result.as_str()), callee.as_str());
+            }
         }
     }
     for function in &module.functions {
@@ -529,6 +537,37 @@ fn closure_table(module: &Module) -> Checked {
                                 "fn.ref names {callee}, a function reached through an environment"
                             ),
                         ));
+                    }
+                    // A call of a function a `fn.closure` names is called
+                    // with the closure that names it alone, built in the
+                    // calling function: the closure of another callee is a
+                    // foreign environment, and a value no `fn.closure` of the
+                    // calling function builds is no environment, whatever a
+                    // function of the module builds under that name.
+                    Op::Call { callee, args, .. } if counts.contains_key(callee.as_str()) => {
+                        let given = args
+                            .first()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "nothing".to_owned());
+                        let built = args
+                            .first()
+                            .and_then(|first| {
+                                closures.get(&(function.name.as_str(), first.as_str()))
+                            })
+                            .copied();
+                        let message = match built {
+                            Some(environment) if environment == callee.as_str() => None,
+                            Some(foreign) => Some(format!(
+                                "call of {callee} takes {given}, the closure of @{foreign}"
+                            )),
+                            None => Some(format!(
+                                "call of {callee} takes {given}, which no fn.closure of {} builds",
+                                function.name
+                            )),
+                        };
+                        if let Some(message) = message {
+                            return Err(violate("V15", position, message));
+                        }
                     }
                     Op::ClosureGet { env, index } => {
                         let Some(&count) = counts.get(function.name.as_str()) else {
