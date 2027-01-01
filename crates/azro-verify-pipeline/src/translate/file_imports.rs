@@ -521,7 +521,12 @@ impl<'a> Builder<'a> {
             // proved a string box on every edge by the string analysis of the
             // Typed IR when the function is built, as the lowering decides it.
             if entry.params.get(position) == Some(&Type::Str) && self.is_box(&value) {
-                self.note_string_argument(value.clone(), position + 1, &callee.written, arg.span);
+                self.note_string_argument(
+                    value.clone(),
+                    position + 1,
+                    &format!("`{}`", callee.written),
+                    arg.span,
+                );
             }
             values.push(value);
         }

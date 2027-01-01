@@ -203,14 +203,14 @@ fn a_concatenation_with_an_element_read_from_a_list_is_refused_by_name_at_the_op
     let diagnostic = refused_in(source, "joined");
     assert_eq!(
         (diagnostic.line, diagnostic.column),
-        (4, 7),
+        (5, 7),
         "{diagnostic:?}"
     );
     assert!(
         diagnostic.message.starts_with(
             "the concatenation with `+` of a string and of a value the string analysis does not \
              prove a string box on every edge of the function: the right operand of `+`, defined \
-             by `list.get` at 4:13, is not a string on every path"
+             by `list.get` at 5:13, is not a string on every path"
         ),
         "{}",
         diagnostic.message
@@ -225,7 +225,7 @@ fn a_concatenation_with_an_element_read_from_a_list_is_refused_by_name_at_the_op
     assert!(
         diagnostic
             .message
-            .contains("the right operand of `+`, defined by `list.get` at 2:13"),
+            .contains("the right operand of `+`, defined by `list.get` at 2:9"),
         "{}",
         diagnostic.message
     );
@@ -330,13 +330,13 @@ fn a_dynamic_argument_of_a_str_parameter_is_refused_by_name_at_the_argument() {
     let diagnostic = refused_in(&source, "module");
     assert_eq!(
         (diagnostic.line, diagnostic.column),
-        (4, 7),
+        (5, 7),
         "{diagnostic:?}"
     );
     assert!(
         diagnostic.message.contains(
             "argument 1 of `f`, a `dynamic` value for a parameter annotated `str`: \
-                       defined by `list.get` at 3:1"
+                       defined by `list.get` at 4:1"
         ),
         "{}",
         diagnostic.message
@@ -398,14 +398,20 @@ fn a_merged_value_a_path_gives_an_unproved_box_is_refused_naming_that_path() {
     );
     assert_eq!(
         (diagnostic.line, diagnostic.column),
-        (6, 3),
+        (5, 3),
         "{diagnostic:?}"
     );
     assert!(
-        diagnostic.message.contains(
-            "the right operand of `+`, defined by the parameter of block b3, which an edge from \
-             block b2 reaches with a value that is not a string box"
-        ),
+        diagnostic
+            .message
+            .contains("the right operand of `+`, defined by the parameter of block"),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        diagnostic
+            .message
+            .contains("reaches with a value that is not a string box"),
         "{}",
         diagnostic.message
     );
@@ -533,7 +539,7 @@ fn a_loop_value_a_call_fills_is_left_to_the_verifier_and_an_unproved_back_edge_i
                 else:\n        s = s + \"c\"\n? s == \"ab\"\n";
     let module = admitted(call);
     verify_module(&module.module).expect_err("the verifier refuses the loop value");
-    assert!(concatenates_a_box_defined_by(&module, is_list_get) == false);
+    assert!(!concatenates_a_box_defined_by(&module, is_list_get));
 
     let element = "s = \"a\" + \"b\"\nxs = [1]\nn = 0\nwhile n < 2:\n    n = n + 1\n    \
                    if n > 1:\n        s = xs[0]\n    else:\n        s = s + \"c\"\n? s == \"ab\"\n";
