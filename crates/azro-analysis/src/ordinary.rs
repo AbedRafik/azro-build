@@ -219,6 +219,13 @@ fn refine_sites(
     findings: &mut Vec<Finding>,
 ) {
     let types: Vec<IrType> = function.params.iter().map(|p| p.ty.clone()).collect();
+    // The names of the parameters as the analysis knows them: those of the
+    // IR function, which the translation derives from the names of the program.
+    let names: Vec<String> = function
+        .params
+        .iter()
+        .map(|p| p.name.as_str().to_owned())
+        .collect();
     let mut prover = Prover::new(options.steps, None);
     let summary = paths::summarize(function, &[], &mut prover, options.path_steps);
     let loops = after_cycles(&crate::cfg::Cfg::of(function));
@@ -253,7 +260,7 @@ fn refine_sites(
                 .iter()
                 .map(|site| decide_site(site, kind, &types, &mut prover))
                 .collect();
-            combine(decisions)
+            combine(decisions, &names)
         };
         findings.push(Finding::new(name, Property::Int, position, outcome));
     }
@@ -358,8 +365,11 @@ fn first_limit(a: Limit, b: Limit) -> Limit {
 
 /// Combines the decisions of the paths that reach a site: one violation is
 /// a violation, one unknown is an unknown, and every path must be proven
-/// for a proof.
-fn combine(decisions: Vec<Decision>) -> Outcome {
+/// for a proof. A violation names its path as a representative path of the
+/// analysis, by [`Witness::representative_path`] with `names`, the names of
+/// the parameters of the IR function: a number of the path is a choice of
+/// the analysis, never a value of the program.
+fn combine(decisions: Vec<Decision>, names: &[String]) -> Outcome {
     for decision in &decisions {
         if let Decision::Violation(proof, assignment) = decision {
             let (code, what) = match &proof.goal {
@@ -375,8 +385,8 @@ fn combine(decisions: Vec<Decision>) -> Outcome {
                 diagnostic: Diagnostic::new(
                     code,
                     format!(
-                        "{what}: the path with {} reaches the instruction; certificate {digest} ({via}) checked by the kernel",
-                        assignment.describe(),
+                        "{what}: {} reaches the instruction; certificate {digest} ({via}) checked by the kernel",
+                        assignment.representative_path(names),
                     ),
                 ),
             };

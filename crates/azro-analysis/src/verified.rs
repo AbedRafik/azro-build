@@ -430,6 +430,7 @@ fn verify_ensures(
             Decision::Violation(proofs, witness) => {
                 return violation(
                     "the ensures clause does not hold on a normal return",
+                    names,
                     &proofs,
                     &witness,
                 );
@@ -470,6 +471,15 @@ fn verify_call_site(
         return;
     };
     let types = param_types(callee.function);
+    // The names of the parameters of the caller, as the program writes them:
+    // the path is the caller's, and its witness names them. `caller` carries
+    // the sigil of a function name; the name of the file carries none.
+    let caller_names: Vec<String> = file
+        .functions
+        .iter()
+        .find(|f| f.function.name.as_str() == caller.trim_start_matches('@'))
+        .map(|f| f.parameters.names.clone())
+        .unwrap_or_default();
     let args: Vec<Arg> = call
         .args
         .iter()
@@ -528,6 +538,7 @@ fn verify_call_site(
                 Decision::Proven(evidence) => Outcome::Proven { evidence },
                 Decision::Violation(proofs, witness) => violation(
                     "the requires clause of the callee does not hold at the call",
+                    &caller_names,
                     &proofs,
                     &witness_of_caller(&witness, caller_types.len()),
                 ),
@@ -556,7 +567,8 @@ fn verify_call_site(
 /// types of the caller (`verify_call_site`), so the witness it finds has one
 /// value by parameter of the caller already; the truncation keeps the rule
 /// true whatever it returns. A caller without a parameter, as the module body
-/// of a file, has an empty witness, which names none (AZ-0152, V40-6).
+/// of a file, has an empty witness: the message then says that the path is
+/// taken whatever the values of the program (AZ-0152, V40-6; AZ-0202).
 fn witness_of_caller(witness: &Witness, parameters: usize) -> Witness {
     Witness {
         values: witness.values.iter().take(parameters).copied().collect(),
@@ -617,8 +629,12 @@ fn decide(goal: &Prop, path: &Path, types: &[IrType], prover: &mut Prover) -> De
     }
 }
 
-/// The outcome of a clause that does not hold on a reachable path.
-fn violation(what: &str, proofs: &[Proof], witness: &Witness) -> Outcome {
+/// The outcome of a clause that does not hold on a reachable path. The path
+/// is named as a representative path of the analysis, by
+/// [`Witness::representative_path`] with `names`, the names of the parameters
+/// of the function whose path it is, as the program writes them: a number of
+/// the path is a choice of the analysis, never a value of the program.
+fn violation(what: &str, names: &[String], proofs: &[Proof], witness: &Witness) -> Outcome {
     let certificates: Vec<String> = proofs
         .iter()
         .filter_map(|p| match &p.evidence {
@@ -630,8 +646,8 @@ fn violation(what: &str, proofs: &[Proof], witness: &Witness) -> Outcome {
         diagnostic: Diagnostic::new(
             "AZ-V-CONTRACT",
             format!(
-                "{what} on the path with {} (certificates checked by the kernel: {})",
-                witness.describe(),
+                "{what} on {} (certificates checked by the kernel: {})",
+                witness.representative_path(names),
                 certificates.join(", ")
             ),
         ),
