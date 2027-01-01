@@ -427,7 +427,7 @@ fn build_of_three_files_through_a_dotted_import_path_writes_one_executable_that_
     fs::write(
         dir.join("util").join("text.az"),
         "import mathx\n\nfn shout(word: str) -> str:\n    let n = mathx.add(2, 3)\n    \
-         $\"{word}! {n}\"\n\nexport shout\n",
+         $\"$word! $n\"\n\nexport shout\n",
     )
     .expect("the unit is written");
     let entry = dir.join("main.az");
