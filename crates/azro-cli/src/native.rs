@@ -11,8 +11,10 @@
 //! commands hand the entry to the native entry WITHOUT a report, and the
 //! driver over the units gates it once, with the units it imports, refusing
 //! it as the commands refuse a file. Then [`run_file`] compiles the file to
-//! a temporary executable and runs it, and [`build`] writes the executable.
-//! A file outside the subset the native entry translates is refused, with
+//! a temporary executable, runs it and removes it, and [`build`] writes the
+//! executable; a refusal leaves nothing of the command under the temporary
+//! folder of the process. A file outside the subset the native entry
+//! translates is refused, with
 //! the construct and its position; the interpreter is never a route (slice
 //! R5). Every entry the
 //! gate admits is a program ([`azro_codegen::program`], AZ-0307): a file
@@ -682,53 +684,61 @@ fn compile(
         stem: stem(input),
         target_triple: None,
     };
-    let runtime = azro_codegen::link::locate_runtime_staticlib().map_err(|message| {
-        Failure::new(format!(
-            "the runtime library of the native entry is not found: {message}"
-        ))
-        .with_next_step(
-            "set `AZRO_RUNTIME_STATICLIB` to the path of the static library `libazro_runtime.a`"
-                .to_owned(),
-        )
-    })?;
-    azro_codegen::program::compile_program_with_jobs(
-        &translated,
-        &options,
-        &runtime,
-        &output,
-        jobs,
-    )
-    .map_err(|error| match error {
-        azro_codegen::program::ProgramCodegenError::Codegen { unit, error } => {
-            // The entry as the command was given it; a unit the discovery
-            // found, under the root of the program.
-            let file = if translated
-                .units
-                .last()
-                .is_some_and(|last| last.path == unit)
-            {
-                input.to_path_buf()
-            } else {
-                translated.root.join(unit)
-            };
+    // The folder of the work files goes whether the lowering and the link
+    // succeed or refuse: a refusal leaves nothing of the command under the
+    // temporary folder of the process.
+    let built = azro_codegen::link::locate_runtime_staticlib()
+        .map_err(|message| {
             Failure::new(format!(
-                "the native compiler refused {}: {error}",
-                file.display()
+                "the runtime library of the native entry is not found: {message}"
             ))
-        }
-        azro_codegen::program::ProgramCodegenError::Link(error) => {
-            Failure::new(format!("cannot link {}: {error:?}", output.display()))
-        }
-    })?;
+            .with_next_step(
+                "set `AZRO_RUNTIME_STATICLIB` to the path of the static library `libazro_runtime.a`"
+                    .to_owned(),
+            )
+        })
+        .and_then(|runtime| {
+            azro_codegen::program::compile_program_with_jobs(
+                &translated,
+                &options,
+                &runtime,
+                &output,
+                jobs,
+            )
+            .map_err(|error| match error {
+                azro_codegen::program::ProgramCodegenError::Codegen { unit, error } => {
+                    // The entry as the command was given it; a unit the discovery
+                    // found, under the root of the program.
+                    let file = if translated
+                        .units
+                        .last()
+                        .is_some_and(|last| last.path == unit)
+                    {
+                        input.to_path_buf()
+                    } else {
+                        translated.root.join(unit)
+                    };
+                    Failure::new(format!(
+                        "the native compiler refused {}: {error}",
+                        file.display()
+                    ))
+                }
+                azro_codegen::program::ProgramCodegenError::Link(error) => {
+                    Failure::new(format!("cannot link {}: {error:?}", output.display()))
+                }
+            })
+        });
     let _ = std::fs::remove_dir_all(&work);
+    built?;
     Ok(output)
 }
 
 /// Compiles a parsed file to a temporary executable and returns its path;
-/// the caller removes its directory. The caller holds no report of the file:
-/// a verified file goes through the gate inside the translation, unless the
-/// entry imports a unit of a file, which the driver gates once, with its
-/// units ([`compile`]).
+/// the caller removes its folder. A refusal removes it here: nothing of the
+/// command is left under the temporary folder of the process. The caller
+/// holds no report of the file: a verified file goes through the gate inside
+/// the translation, unless the entry imports a unit of a file, which the
+/// driver gates once, with its units ([`compile`]).
 #[cfg(feature = "llvm23-1")]
 pub fn compile_to_temp(input: &Path, source: &str, module: &Module) -> Result<PathBuf, Failure> {
     compile_to_temp_with(input, source, module, None, NOTHING_BUILT_NOTHING_RUNS)
@@ -750,8 +760,13 @@ fn compile_to_temp_with(
     std::fs::create_dir_all(&dir)
         .map_err(|error| Failure::new(format!("cannot create {}: {error}", dir.display())))?;
     let program = dir.join("program");
-    // `azroc run` lowers the units one after the other.
-    compile(input, source, module, gate, Some(&program), on_entry, 1)?;
+    // `azroc run` lowers the units one after the other. The folder goes back
+    // with every refusal, whatever refused the file: nothing of the command
+    // is left under the temporary folder of the process.
+    if let Err(error) = compile(input, source, module, gate, Some(&program), on_entry, 1) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(error);
+    }
     Ok(program)
 }
 
@@ -780,10 +795,13 @@ fn run_with(
     let status = std::process::Command::new(&program)
         .status()
         .map_err(|error| Failure::new(format!("cannot run {}: {error}", program.display())));
+    // The executable and its folder go whether the program ran or could not
+    // be started.
     if let Some(dir) = program.parent() {
         let _ = std::fs::remove_dir_all(dir);
     }
-    Ok(status?.code().unwrap_or(report::EXIT_FAILURE))
+    let status = status?;
+    Ok(status.code().unwrap_or(report::EXIT_FAILURE))
 }
 
 /// The run of a file asked of an `azroc` built without LLVM: refused, and
