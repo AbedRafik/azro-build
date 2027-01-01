@@ -7,8 +7,9 @@
 //!
 //! The operand is a string the translation knows ([`Builder::is_string`]): a
 //! literal, a concatenation, a `value.text`, a slice, a repetition, a
-//! parameter annotated `str`, or the box of a module-level binding typed
-//! `str` that a function reads (the decision (556)). The first ones are
+//! parameter annotated `str`, or the box of a module-level binding that
+//! holds a string, which a function reads (the decisions (556) and (561)).
+//! The first ones are
 //! string boxes the string plan of the Typed IR proves; the last is none
 //! (the read of a slot), so the concatenation, the comparison and the
 //! interpolation join it never ([`Builder::is_proven_string`]) and the

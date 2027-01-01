@@ -815,6 +815,13 @@ case!(
     string_module_binding_compiles_from_source,
     "string_module_binding"
 );
+// A string the module body built, bound at the top level and read by a
+// function: the string forms on the box of the binding, against its recording
+// (AZ-0204).
+case!(
+    string_module_built_binding_compiles_from_source,
+    "string_module_built_binding"
+);
 
 case!(
     syntax_destructure_list_compiles_from_source,
@@ -1190,10 +1197,12 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// fails at run time and reproduces its recording); `string_module_binding`
 /// joined L1 (AZ-0201: a module-level binding that holds a string is a string
 /// to every function, its services and its loop against its recording).
+/// `string_module_built_binding` joined L1 (AZ-0204: a string the module body
+/// built and bound at the top level is a string to every function).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 84);
+    assert_eq!(source::ACCEPTED_L1.len(), 85);
 }
 
 macro_rules! refused {
