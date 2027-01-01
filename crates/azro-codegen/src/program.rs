@@ -20,7 +20,9 @@
 //! module body calls the body of every other unit, in the order of the
 //! discovery. The interface of a unit that is not the entry
 //! ([`TranslatedUnit::interface`]) is what its importers read; the entry has
-//! none.
+//! none. A local of a function of a unit that hides a module binding of the
+//! unit is admitted with a warning (the choice 19 of the multi-file build),
+//! which joins the warnings of the discovery.
 //!
 //! [`compile_program`], behind the `llvm23-1` feature, lowers each unit with
 //! its role ([`lower::UnitRole`]) into one object of `<out-dir>/obj/`, as
@@ -30,6 +32,7 @@
 //! once, each exactly as `compile_program` lowers it (AZ-0122): the lowering
 //! of a unit depends on no other unit.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "llvm23-1")]
@@ -75,8 +78,10 @@ pub struct TranslatedProgram {
     /// The units in the order of the build (R-D5): a unit comes after every
     /// unit it imports, and the entry is last.
     pub units: Vec<TranslatedUnit>,
-    /// The warnings of the discovery, sorted by (file, line, column). The
-    /// program is translated despite them; a command prints them.
+    /// The warnings of the program, sorted by (file, line, column): those of
+    /// the discovery and those on the locals of the units that hide a module
+    /// binding of their unit. The program is translated despite them; a
+    /// command prints them.
     pub warnings: Vec<units::Diagnostic>,
 }
 
@@ -338,15 +343,18 @@ fn one_unit(entry: &Path) -> Program {
     }
 }
 
-/// Translates every unit of `program` in its order. `entry` names the entry
-/// as it was given; `given` is the entry as the caller holds it, when it
-/// does.
+/// Translates every unit of `program` in its order, then gathers the
+/// warnings of the program: those of the discovery and those on the locals of
+/// the units that hide a module binding of their unit, sorted together.
+/// `entry` names the entry as it was given; `given` is the entry as the
+/// caller holds it, when it does.
 fn translate_discovered(
     entry: &Path,
     program: &Program,
     given: Option<&Given<'_>>,
 ) -> Result<TranslatedProgram, ProgramError> {
     let mut units: Vec<TranslatedUnit> = Vec::with_capacity(program.units.len());
+    let mut warnings = program.warnings.clone();
     for (index, unit) in program.units.iter().enumerate() {
         let is_entry = index + 1 == program.units.len();
         let imports = imports_of(&units, unit, is_entry);
@@ -355,24 +363,30 @@ fn translate_discovered(
             file: file.clone(),
             error,
         };
-        let translated = match given.filter(|_| is_entry) {
+        let given = given.filter(|_| is_entry);
+        // The text of the unit and its module: the entry as the caller holds
+        // it, or the file of the unit, read and parsed here.
+        let (source, module) = match given {
+            Some(Given { source, module, .. }) => (Cow::Borrowed(*source), Cow::Borrowed(*module)),
+            None => {
+                let (source, module) = read_unit(&file)?;
+                (Cow::Owned(source), Cow::Owned(module))
+            }
+        };
+        let translated = match given {
             // The gate ran on the entry: its report goes to the translation,
             // which runs no gate.
             Some(Given {
-                source,
-                module,
-                gate: Some(report),
-            }) => translate_unit_admitted(module, &unit.module_name, source, &imports, report)
+                gate: Some(report), ..
+            }) => translate_unit_admitted(&module, &unit.module_name, &source, &imports, report)
                 .map_err(refused),
             // Without the report of a gate, the entry goes through the gate
             // inside its translation, as before: the routes that hold no
             // report keep the refusal of the translation.
-            Some(Given {
-                source,
-                module,
-                gate: None,
-            }) => translate_unit(module, &unit.module_name, source, &imports).map_err(refused),
-            None => read_unit(&file, unit, &imports),
+            Some(Given { gate: None, .. }) => {
+                translate_unit(&module, &unit.module_name, &source, &imports).map_err(refused)
+            }
+            None => gate_and_translate(&module, &unit.module_name, &source, &imports, &file),
         }?;
         let interface = if is_entry {
             None
@@ -395,12 +409,55 @@ fn translate_discovered(
             translated,
             interface,
         });
+        // The locals of the unit that hide a module binding of the unit are
+        // admitted with a warning (the choice 19 of the multi-file build),
+        // which joins the warnings of the discovery.
+        warnings.extend(hidden_module_diagnostics(
+            &imports, &module, &source, &unit.path,
+        ));
     }
     Ok(TranslatedProgram {
         root: program.root.clone(),
         units,
-        warnings: program.warnings.clone(),
+        warnings: sorted(warnings),
     })
+}
+
+/// The warnings by (file, line, column), as the discovery orders its own
+/// (R-R5); two at one position keep the order in which they joined.
+fn sorted(mut diagnostics: Vec<units::Diagnostic>) -> Vec<units::Diagnostic> {
+    diagnostics.sort_by(|first, second| {
+        (&first.file, first.line, first.column).cmp(&(&second.file, second.line, second.column))
+    });
+    diagnostics
+}
+
+/// The diagnostics on the locals of the functions of the unit that hide a
+/// module binding of the unit (the choice 19 of the multi-file build): the
+/// warnings of its translation ([`Imports::hidden_module_warnings`]) at the
+/// boundary of the driver, each with the file of the unit, as a diagnostic of
+/// the discovery is written. Nothing is refused: the local wins in its scope,
+/// the program is translated as before, and a command prints them with the
+/// warnings of the discovery. The type of the warning is the pipeline's
+/// alone: its fields are read here, its code included.
+fn hidden_module_diagnostics(
+    imports: &Imports,
+    module: &Ast,
+    source: &str,
+    file: &Path,
+) -> Vec<units::Diagnostic> {
+    imports
+        .hidden_module_warnings(module, source)
+        .into_iter()
+        .map(|warning| units::Diagnostic {
+            code: warning.code,
+            file: file.to_path_buf(),
+            line: warning.line,
+            column: warning.column,
+            message: warning.message,
+            notes: warning.notes,
+        })
+        .collect()
 }
 
 /// The file of a unit as an error names it: the entry as it was given, any
@@ -413,14 +470,15 @@ fn file_of(entry: &Path, program: &Program, unit: &Unit, is_entry: bool) -> Path
     }
 }
 
-/// Reads, gates and translates the unit `unit` of the file `file`, as
-/// [`translate_program`] does of every unit it reads: a verified file goes
-/// through the gate once, and the translation takes the report of the gate.
-fn read_unit(
-    file: &Path,
-    unit: &Unit,
-    imports: &Imports,
-) -> Result<TranslatedModule, ProgramError> {
+/// Reads the file of a unit as UTF-8 text and parses it: what the driver
+/// holds of a unit it reads, as the caller of [`translate_program_admitted`]
+/// holds the entry it gives.
+///
+/// # Errors
+///
+/// [`ProgramError::Source`] when the file cannot be read as UTF-8 text or
+/// cannot be parsed.
+fn read_unit(file: &Path) -> Result<(String, Ast), ProgramError> {
     let source = std::fs::read_to_string(file).map_err(|error| ProgramError::Source {
         file: file.to_path_buf(),
         message: format!("the unit cannot be read as UTF-8 text: {error}"),
@@ -429,14 +487,14 @@ fn read_unit(
         file: file.to_path_buf(),
         message: error.to_string(),
     })?;
-    gate_and_translate(&module, &unit.module_name, &source, imports, file)
+    Ok((source, module))
 }
 
 /// Gates a verified unit with the units it imports, then translates it, as
-/// [`read_unit`] does once its file is read: the gate runs here, exactly
-/// once, before anything is erased or translated, with the [`Imports`] the
-/// driver resolved for the unit (AZ-0313), and the translation takes the
-/// report of the gate.
+/// the driver does of every unit it reads once its file is read and parsed:
+/// the gate runs here, exactly once, before anything is erased or
+/// translated, with the [`Imports`] the driver resolved for the unit
+/// (AZ-0313), and the translation takes the report of the gate.
 fn gate_and_translate(
     module: &Ast,
     name: &str,

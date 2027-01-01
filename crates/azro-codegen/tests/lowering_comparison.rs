@@ -652,13 +652,15 @@ fn a_built_string_compares_inside_a_condition_of_a_function() {
         "{}",
         compiled.ir_before
     );
-    // Three exits before the pipeline, each releasing the one handle.
+    // Three exits before the pipeline, each releasing the one handle, and
+    // the release at its last use: the built string is dead after the
+    // comparison, so its handle is released before the branch.
     assert_eq!(
         count_text(
             &compiled.ir_before,
             &format!("call i32 @{}", abi::R19_RELEASE_HANDLE)
         ),
-        3,
+        4,
         "{}",
         compiled.ir_before
     );
