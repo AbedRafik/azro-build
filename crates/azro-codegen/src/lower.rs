@@ -1686,11 +1686,6 @@ pub fn lower_module_with_role<'ctx>(
             Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
             None,
         ));
-        abi.str_parse_float = Some(module.add_function(
-            abi::R59_STR_PARSE_FLOAT,
-            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
-            None,
-        ));
     }
     // R64 and R65 (AZ-0342): the string of a code point and the hexadecimal
     // of an `int`.
