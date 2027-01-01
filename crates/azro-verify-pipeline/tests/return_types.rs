@@ -1,15 +1,16 @@
 //! The return types that translate (AZ-0191; the decision (544)): `-> str`
 //! joins `int`, `list` and `dict`. Every `return` of a `-> str` function
 //! gives a `str`: a literal, a parameter typed `str`, a call of a `-> str`
-//! function. A `return` of another type, a computed string (a string box the
-//! Typed IR types `dynamic`, which no `ret` of a result `str` admits) and a
-//! `return` without a value are refused by name. The result of a call of a
+//! function. A computed string (a string box the Typed IR types `dynamic`)
+//! is returned as the result of a `-> str` function: the verifier admits it
+//! at the `ret` when the string analysis proves the box (AZ-0199). A `return`
+//! of another type and a `return` without a value are refused by name. The result of a call of a
 //! `-> str` function is typed `str` for its callers. `-> float` and `-> bool`
 //! stay refused by name.
 
 use azro_ir::printer::print_module;
 use azro_ir::verify::verify_module;
-use azro_ir::{Function, Module, Op, Type};
+use azro_ir::{Function, Instruction, Module, Op, Terminator, Type, ValueId};
 use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
 
 /// A literal, a parameter typed `str`, and a call of a `-> str` function
@@ -98,24 +99,6 @@ fn every_return_of_a_str_function_gives_a_str_or_is_refused_by_name() {
             "{source:?}"
         );
     }
-    // A computed string is a `dynamic` box: refused by name, with its cause.
-    {
-        let source = "fn f(x: str) -> str\n    return x + \"!\"\n";
-        let diagnostic = refused(source);
-        assert!(
-            diagnostic
-                .message
-                .starts_with("`return` of a computed string in `f`")
-                && diagnostic.message.contains(tail),
-            "{source:?}: {}",
-            diagnostic.message
-        );
-        assert_eq!(
-            (diagnostic.line, diagnostic.function.as_str()),
-            (2, "f"),
-            "{source:?}"
-        );
-    }
     // A `return` without a value, and a body that ends without one.
     for source in ["fn f() -> str\n    return\n", "fn f() -> str\n    ? 1\n"] {
         let diagnostic = refused(source);
@@ -143,4 +126,95 @@ fn float_and_bool_stay_refused_by_name_and_a_str_parameter_crosses_as_it_does() 
     // A `str` parameter crosses a function boundary as it did (AZ-0140).
     let module = module("fn echo(s: str) -> str\n    return s\n? echo(\"a\")\n");
     assert_eq!(function(&module, "echo").result, Type::Str);
+}
+
+/// A computed string: each form a string box the Typed IR types `dynamic`,
+/// returned by a function whose result is `str`. The verifier admits it at
+/// the `ret` (AZ-0199, the decision (554)): the module passes, the result is
+/// `str`, the `ret` gives the box itself typed `dynamic`, and no block
+/// parameter typed `str` of the function hands it over.
+#[derive(Clone, Copy)]
+enum Computed {
+    Concat,
+    Slice,
+    Repeat,
+}
+
+fn computed(op: &Op, kind: Computed) -> bool {
+    match kind {
+        Computed::Concat => matches!(op, Op::DynBinop { .. }),
+        Computed::Slice => matches!(op, Op::StrSlice { .. }),
+        Computed::Repeat => matches!(op, Op::StrRepeat { .. }),
+    }
+}
+
+fn returned_computed(name: &str, source: &str, kind: Computed) {
+    let module = module(source);
+    let function = function(&module, name);
+    assert_eq!(function.result, Type::Str, "{source:?}");
+    assert!(
+        ops(&module, name, |op| computed(op, kind)) >= 1,
+        "{source:?}"
+    );
+    assert!(
+        function
+            .blocks
+            .iter()
+            .all(|block| block.params.iter().all(|param| param.ty != Type::Str)),
+        "{source:?}: no block parameter typed `str` hands the value over"
+    );
+    let returned: Vec<&ValueId> = function
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.term {
+            Terminator::Ret {
+                value: Some(value), ..
+            } => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(returned.len(), 1, "{source:?}");
+    let defining = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .find(|instruction| instruction.result.as_ref() == Some(returned[0]))
+        .unwrap_or_else(|| panic!("{source:?}: the returned value is defined"));
+    assert_eq!(defining.ty, Some(Type::Dynamic), "{source:?}");
+}
+
+#[test]
+fn a_concatenation_is_returned_by_a_str_function() {
+    returned_computed(
+        "f",
+        "fn f(x: str) -> str\n    return x + \"!\"\n",
+        Computed::Concat,
+    );
+}
+
+#[test]
+fn an_interpolation_is_returned_by_a_str_function() {
+    returned_computed(
+        "greet",
+        "fn greet(name: str) -> str\n    return$\"Hello, $name\"\n",
+        Computed::Concat,
+    );
+}
+
+#[test]
+fn a_slice_of_a_non_literal_is_returned_by_a_str_function() {
+    returned_computed(
+        "f",
+        "fn f(x: str) -> str\n    return x[1:3]\n",
+        Computed::Slice,
+    );
+}
+
+#[test]
+fn a_repeat_is_returned_by_a_str_function() {
+    returned_computed(
+        "f",
+        "fn f(x: str) -> str\n    return x * 2\n",
+        Computed::Repeat,
+    );
 }
