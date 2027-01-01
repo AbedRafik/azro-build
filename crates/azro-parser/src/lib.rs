@@ -893,11 +893,25 @@ impl Parser {
                 else_body = Some(self.parse_block()?);
                 break;
             }
-            let pattern = self.parse_expr()?;
+            // The head of an arm is its pattern, read at the level below the
+            // conditional expression so that `if` after a pattern starts its
+            // guard (AZ-0217); a bare conditional expression there is a
+            // parse error.
+            let pattern = self.parse_pipeline()?;
+            let guard = if matches!(self.peek(), TokenKind::If) {
+                self.advance();
+                Some(self.parse_pipeline()?)
+            } else {
+                None
+            };
             self.eat_optional_colon();
             self.eat_nl();
             let body = self.parse_block()?;
-            arms.push(MatchArm { pattern, body });
+            arms.push(MatchArm {
+                pattern,
+                guard,
+                body,
+            });
         }
         self.eat(&TokenKind::Dedent);
         let span = self.span_of_block(

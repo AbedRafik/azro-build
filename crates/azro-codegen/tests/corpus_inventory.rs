@@ -140,6 +140,23 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "syntax_logical_operator_values",
         "accepted from source by the native entry (AZ-0213): `and`, `or` and `not` on a `str` take its truthiness, `len != 0`, decided once in the condition of the translation and lowered as one comparison; the driver waits for its hand-built fixture",
     ),
+    // The three forms of a `match` (AZ-0217), recorded from the rule of the reference.
+    (
+        "syntax_match_guard",
+        "accepted from source by the native entry (AZ-0217): a guard on an arm is an `if` nested in the arm, read once its pattern matched; the driver waits for its hand-built fixture",
+    ),
+    (
+        "syntax_match_or_pattern",
+        "accepted from source by the native entry (AZ-0217): several patterns of an arm are a disjunction of comparisons on the one evaluated subject, joined in a block of decision before the body; the driver waits for its hand-built fixture",
+    ),
+    (
+        "syntax_match_wildcard",
+        "accepted from source by the native entry (AZ-0217): the wildcard `_` matches anything and, without a guard, is the last arm and lowers as `else`; the driver waits for its hand-built fixture",
+    ),
+    (
+        "syntax_match_wildcard_guard",
+        "accepted from source by the native entry (AZ-0217): the wildcard with a guard is the join of the guard alone, the arms after it running when the guard is false; the driver waits for its hand-built fixture",
+    ),
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the

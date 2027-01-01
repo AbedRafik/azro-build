@@ -1,0 +1,12 @@
+# Freezes the wildcard with a guard: `_ if b < 0` runs for any subject when its guard is true; the arms after it run when it is false.
+fn f(a, b)
+    match a
+        _ if b < 0
+            return "negative b"
+        1
+            return "one"
+        _
+            return "anything"
+? f(1, -1)
+? f(2, 1)
+? f(5, -1)
