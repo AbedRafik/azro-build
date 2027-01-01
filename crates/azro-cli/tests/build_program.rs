@@ -325,7 +325,7 @@ fn a_program_the_translation_refuses_prints_the_form_of_the_discovery() {
         "{}:3:3: error[E-IMPORT-NOT-EXPORTED]: the function `hidden` of the module `util`, \
          which does not export it: a module exports its functions by `export`\n  in the top level \
          of the file\n  the module `util` exports `greet`\n",
-        entry.display()
+        "main.az"
     );
     // `build` ends its refusal by what it refuses; `run` by what it refuses.
     assert!(stderr.starts_with(&diagnostic), "{stderr}");
@@ -333,7 +333,7 @@ fn a_program_the_translation_refuses_prints_the_form_of_the_discovery() {
         stderr.contains(&format!(
             "error: {}: a construct outside the subset the native compiler builds; no artifact is \
              built\n  → remove the construct, then rerun the command\n",
-            entry.display()
+            "main.az"
         )),
         "{stderr}"
     );
@@ -451,9 +451,9 @@ fn a_construct_outside_the_subset_in_a_unit_refuses_the_program_with_its_file() 
     // with the file of the unit, and its note names the function; the
     // refusal that follows names the unit again.
     assert!(
-        stderr.starts_with(&format!("{}:", util.display()))
+        stderr.starts_with("util.az:")
             && stderr.contains("\n  in the function `show`\n")
-            && stderr.contains(&format!("error: {}: ", util.display()))
+            && stderr.contains("error: util.az: ")
             && stderr.contains(
                 "outside the subset the native compiler builds; nothing is built and nothing runs\n"
             ),
@@ -826,7 +826,7 @@ fn a_refused_verified_entry_that_imports_a_unit_keeps_the_refusal_of_the_command
             "error: {}: a verified file that the verification refuses (a required obligation is \
              not proved); no artifact is built\n  → read the lines of the report, starting with \
              the first: each names a function and a position\n",
-            entry.display()
+            "main.az"
         )),
         "the refusal of `build`, as for a file alone: {stderr}"
     );
@@ -1040,7 +1040,7 @@ fn an_export_of_a_binding_or_of_a_class_in_a_unit_refuses_the_build() {
         assert!(
             stderr.contains("E-EXPORT-KIND")
                 && stderr.contains(&format!("`{name}`"))
-                && stderr.contains(&format!("{}:", util.display())),
+                && stderr.contains("util.az:"),
             "{stderr}"
         );
         assert!(!output.exists(), "no executable is produced");
@@ -1072,10 +1072,7 @@ fn a_call_of_a_function_a_unit_does_not_export_refuses_the_build() {
             && stderr.contains("`util`")
             // The diagnostic opens the error stream at the position of the
             // call, the code in its brackets.
-            && stderr.contains(&format!(
-                "{}:3:3: error[E-IMPORT-NOT-EXPORTED]: ",
-                entry.display()
-            )),
+            && stderr.contains("main.az:3:3: error[E-IMPORT-NOT-EXPORTED]: "),
         "the code, the name, the module and the position:\n{stderr}"
     );
     assert!(!output.exists(), "no executable is produced");
@@ -1268,5 +1265,42 @@ fn build_prints_the_warning_on_a_local_that_hides_a_module_binding_and_builds() 
         "{run:?}"
     );
     assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// One spelling of the file for every diagnostic of a build (B-48): a
+/// program the discovery refuses and one the translation refuses name the
+/// entry under the root of the program, its folder, so by its name alone,
+/// however the command was given the entry; the discovery and the
+/// translation spell it the same way.
+#[test]
+fn a_program_refused_by_the_discovery_and_one_refused_by_the_translation_spell_the_entry_alike() {
+    let dir = temp_dir("same-spelling");
+    let entry = three_files(&dir);
+    let path = entry.to_str().expect("a UTF-8 path");
+    let output = dir.join("program");
+
+    fs::write(
+        &entry,
+        "import util\nimport nope\n\n? util.greet(\"world\")\n",
+    )
+    .expect("the entry is written");
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("main.az:2:1: error[E-IMPORT-UNRESOLVED]: `nope` names no file\n"),
+        "the discovery: {stderr}"
+    );
+
+    fs::write(&entry, "import util\n\n? util.hidden(2)\n").expect("the entry is written");
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("main.az:3:3: error[E-IMPORT-NOT-EXPORTED]: "),
+        "the translation: {stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
     let _ = fs::remove_dir_all(&dir);
 }

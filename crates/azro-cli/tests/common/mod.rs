@@ -7,11 +7,16 @@
 /// The first lines of the error stream when the native entry refuses
 /// `file`: the diagnostic of the translation in the form of the discovery,
 /// `construct` at its position, then the note that names `function`
-/// (`"the top level of the file"` or `"the function `f`"`). Without the
-/// feature, whatever the program holds, the refusal of the build.
+/// (`"the top level of the file"` or `"the function `f`"`). `file` is the
+/// entry as the command was given it; a diagnostic names it under the root
+/// of its program, its folder, so by its name alone. Without the feature,
+/// whatever the program holds, the refusal of the build.
 #[cfg(feature = "llvm23-1")]
 pub fn outside(function: &str, construct: &str, file: &str, line: u32, column: u32) -> String {
-    format!("{file}:{line}:{column}: error: {construct}\n  in {function}\n")
+    let name = std::path::Path::new(file)
+        .file_name()
+        .map_or(file, |name| name.to_str().unwrap_or(file));
+    format!("{name}:{line}:{column}: error: {construct}\n  in {function}\n")
 }
 
 #[cfg(not(feature = "llvm23-1"))]

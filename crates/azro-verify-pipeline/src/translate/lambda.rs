@@ -130,11 +130,15 @@ impl<'a> Builder<'a> {
         // The capture (AZ-0066, slice 2): a name the body reads that is not a
         // parameter of the lambda and is a parameter or a local of the
         // enclosing function is captured by value, read where the arrow
-        // stands. A name of a module-level binding, and an owner or a
-        // reference of the explicit domain, are refused by name. A name the
-        // enclosing function does not bind is left to the lifted function: a
-        // function of the file resolves to its value, anything else is
-        // refused there by name.
+        // stands. An owner or a reference of the explicit domain is refused
+        // by name. A name the enclosing function does not bind is left to
+        // the lifted function: a function of the file resolves to its value,
+        // anything else is refused there by name. In the module body no name
+        // is captured: a module-level binding the body reads (AZ-0344; the
+        // decision (B-52)) is left to the lifted function, which reads the
+        // slot of the binding at its call through `module_bindings`, as a
+        // lambda inside a function does (T23), so a rebinding of the module
+        // body after the creation of the lambda is seen.
         let own: BTreeSet<&str> = params.iter().map(|param| param.name.as_str()).collect();
         let (mut read, called) = uses_of_expression(body);
         // The names the defaults read are captured too (AZ-0167): the helper
@@ -154,14 +158,7 @@ impl<'a> Builder<'a> {
                 continue;
             };
             if self.module_body {
-                return Err(Outside::new(
-                    &format!(
-                        "a lambda that captures `{name}`, a module-level binding: a lambda may \
-                         capture a parameter or a local of its enclosing function alone (the \
-                         module-level bindings wait for a later slice)"
-                    ),
-                    span,
-                ));
+                continue;
             }
             if self.is_explicit_local(name) || self.type_of(value).is_explicit() {
                 return Err(Outside::new(
@@ -263,7 +260,7 @@ impl<'a> Builder<'a> {
             });
             let callees = self.callees.clone();
             let dict_callees = self.dict_callees.clone();
-            let translated = translate_in(
+            let lifted_function = translate_in(
                 &def,
                 span,
                 ir_params,
@@ -283,14 +280,40 @@ impl<'a> Builder<'a> {
                 self.module_bindings,
                 environment,
                 self.classes,
-            )
-            .map_err(|refusal| match refusal {
-                Refusal::Outside(outside) => outside,
-                Refusal::Ownership(_) => unreachable!("a lambda is never under the modifier"),
-            })?;
-            self.declarations.extend(translated.declarations);
-            self.lambdas.extend(translated.lambdas);
-            self.lambdas.push(translated.function);
+            );
+            let lifted_function = match lifted_function {
+                Ok(translated) => Some(translated),
+                // The pass that settles the bindings of the module body
+                // translates the body before it publishes any (AZ-0344;
+                // `crate::module_binding_types`: the module body, its facts
+                // still provisional) and keeps the locals of the body alone.
+                // A lambda of the body that reads a module-level binding is
+                // refused there, since no binding is published yet: the value
+                // of its function stands and the body is not refused, so that
+                // every function of the file reads the bindings the body
+                // states. The translation of the body that names a lambda of
+                // it as a function of the module is not provisional and names
+                // the construct a lifted function refuses.
+                Err(refusal) if self.module_body && self.provisional => match refusal {
+                    Refusal::Outside(_) => None,
+                    Refusal::Ownership(_) => {
+                        unreachable!("a lambda is never under the modifier")
+                    }
+                },
+                Err(refusal) => {
+                    return Err(match refusal {
+                        Refusal::Outside(outside) => outside,
+                        Refusal::Ownership(_) => {
+                            unreachable!("a lambda is never under the modifier")
+                        }
+                    });
+                }
+            };
+            if let Some(translated) = lifted_function {
+                self.declarations.extend(translated.declarations);
+                self.lambdas.extend(translated.lambdas);
+                self.lambdas.push(translated.function);
+            }
         }
         // A lambda without captures is the value of its function (slice 1);
         // a lambda that captures creates its environment where it stands.

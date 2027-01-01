@@ -111,13 +111,6 @@ fn refused(entry: &Path) -> ProgramError {
     translate_program(entry).expect_err("the program is refused")
 }
 
-/// The file `file` as the driver names a unit of the program: under the
-/// canonical root of the program, whatever form the folder of the temporary
-/// files takes on the platform (a short name on Windows).
-fn canonical(file: &Path) -> PathBuf {
-    fs::canonicalize(file).expect("the file of the unit exists")
-}
-
 /// The module names of the units, in the order of the build.
 fn names(program: &TranslatedProgram) -> Vec<&str> {
     program
@@ -356,8 +349,8 @@ fn a_name_a_unit_does_not_export_refuses_the_program_and_names_the_file_of_the_r
         let (file, diagnostics) = translated_unit(&error);
         assert_eq!(
             file,
-            &project.file("main.az"),
-            "the entry as it was given: {error}"
+            Path::new("main.az"),
+            "the entry under the root: {error}"
         );
         assert!(
             diagnostics.iter().any(|diagnostic| {
@@ -368,8 +361,7 @@ fn a_name_a_unit_does_not_export_refuses_the_program_and_names_the_file_of_the_r
         );
         let text = error.to_string();
         assert!(
-            text.starts_with(&format!("{}:", project.file("main.az").display()))
-                && text.contains("E-IMPORT-NOT-EXPORTED"),
+            text.starts_with("main.az:") && text.contains("E-IMPORT-NOT-EXPORTED"),
             "{text}"
         );
         // The note lists the exported names of the module (R-R2).
@@ -650,7 +642,7 @@ fn a_construct_outside_the_subset_in_the_second_unit_names_that_unit() {
     project.write("main.az", "import util\n\n? util.show()\n");
     let error = refused(&project.entry());
     let (file, diagnostics) = translated_unit(&error);
-    assert_eq!(file, &canonical(&project.file("util.az")), "{error}");
+    assert_eq!(file, Path::new("util.az"), "{error}");
     assert_eq!(diagnostics[0].function, "show", "{diagnostics:?}");
     assert!(
         diagnostics[0].message.contains("`for` loop"),
@@ -658,11 +650,8 @@ fn a_construct_outside_the_subset_in_the_second_unit_names_that_unit() {
     );
     let text = error.to_string();
     assert!(
-        text.starts_with(&format!(
-            "{}:{}: error: ",
-            canonical(&project.file("util.az")).display(),
-            diagnostics[0].position()
-        )) && text.contains("`for` loop\n  in the function `show`"),
+        text.starts_with(&format!("util.az:{}: error: ", diagnostics[0].position()))
+            && text.contains("`for` loop\n  in the function `show`"),
         "{text}"
     );
 }
@@ -758,7 +747,7 @@ fn a_verified_unit_the_gate_refuses_refuses_the_program_with_its_report() {
     let ProgramError::Gate { file, report } = &error else {
         panic!("the gate refuses the unit: {error}");
     };
-    assert_eq!(file, &canonical(&project.file("util.az")));
+    assert_eq!(file, Path::new("util.az"));
     assert!(
         report.is_verified() && !report.artifact_permitted,
         "{error}"
@@ -770,7 +759,7 @@ fn a_verified_unit_the_gate_refuses_refuses_the_program_with_its_report() {
     assert!(
         error.to_string().starts_with(&format!(
             "`{}`: a verified file that the verification refuses (a required obligation is not proved)",
-            canonical(&project.file("util.az")).display()
+            "util.az"
         )),
         "{error}"
     );
@@ -1010,7 +999,7 @@ fn an_entry_a_command_admitted_is_not_gated_again() {
     let module = azro_parser::parse(refused).expect("the entry parses");
     let error = translate_program_admitted(&entry, refused, &module, None).expect_err("refused");
     let (file, diagnostics) = translated_unit(&error);
-    assert_eq!(file, &entry);
+    assert_eq!(file, Path::new("main.az"));
     assert!(
         diagnostics[0]
             .message
@@ -1302,7 +1291,7 @@ fn an_export_of_an_unknown_or_of_an_imported_name_refuses_the_program() {
         project.write("main.az", "import util\n\n? util.f()\n");
         let error = refused(&project.entry());
         let (file, diagnostics) = translated_unit(&error);
-        assert_eq!(file, &canonical(&project.file("util.az")), "{error}");
+        assert_eq!(file, Path::new("util.az"), "{error}");
         let diagnostic = diagnostics
             .iter()
             .find(|diagnostic| diagnostic.message.contains(code))
@@ -1316,13 +1305,13 @@ fn an_export_of_an_unknown_or_of_an_imported_name_refuses_the_program() {
     }
 
     // In the entry, the same export refuses the program, and the entry is
-    // named as it was given.
+    // named under the root of the program, as every unit is.
     let project = Project::new("export-refused-entry");
     project.write("mathx.az", MATHX);
     project.write("main.az", "import mathx\n\nexport nowhere\n");
     let error = refused(&project.entry());
     let (file, diagnostics) = translated_unit(&error);
-    assert_eq!(file, &project.file("main.az"));
+    assert_eq!(file, Path::new("main.az"));
     assert!(
         diagnostics
             .iter()
@@ -1345,7 +1334,7 @@ fn an_export_of_a_binding_or_of_a_class_in_a_unit_refuses_the_program() {
         project.write("main.az", "import util\n\n? 1\n");
         let error = refused(&project.entry());
         let (file, diagnostics) = translated_unit(&error);
-        assert_eq!(file, &canonical(&project.file("util.az")), "{error}");
+        assert_eq!(file, Path::new("util.az"), "{error}");
         let diagnostic = diagnostics
             .iter()
             .find(|diagnostic| diagnostic.message.contains("E-EXPORT-KIND"))
