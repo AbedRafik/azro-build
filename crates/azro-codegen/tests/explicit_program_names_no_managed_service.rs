@@ -234,6 +234,9 @@ fn used_names(text: &str) -> Vec<String> {
 fn classified(name: &str) -> bool {
     name == abi::PROGRAM_ENTRY
         || name == abi::ABI_VERSION_SYMBOL
+        // The private constant that holds the address of the version marker
+        // (ABI 7): the reference every module carries, explicit or not.
+        || name == "azro.abi.version"
         || name.starts_with("azro_fn_")
         || name.starts_with(abi::STR_CONSTANT_PREFIX)
         || matches!(name, "azro.value" | "azro.thread")

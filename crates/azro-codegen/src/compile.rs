@@ -99,9 +99,28 @@ pub(crate) fn native_target(target_triple: Option<&str>) -> Result<(String, Stri
 /// the path of the object (`object`). `explicit` is the publication of each
 /// `mem explicit` function of the module (AZ-0145), from which the releases
 /// are lowered.
+///
+/// The module is lowered as the entry unit of a program
+/// ([`lower::UnitRole::entry`]): [`compile_unit_observed`] lowers it with
+/// the role of another unit.
 pub fn compile_slice_observed(
     ir: &azro_ir::Module,
     explicit: &std::collections::BTreeMap<String, crate::ExplicitFunction>,
+    options: &CompileOptions,
+    observer: &mut dyn FnMut(&str, &str),
+) -> Result<CompiledSlice, CodegenError> {
+    compile_unit_observed(ir, explicit, &lower::UnitRole::entry(), options, observer)
+}
+
+/// [`compile_slice_observed`] with `role`, the role of the module in the
+/// program its unit belongs to: the linkage of every function of the LLVM
+/// module follows it ([`lower::UnitRole`]), and nothing else changes. The
+/// compilation of a program lowers each of its units through here
+/// ([`crate::program::compile_program`]).
+pub fn compile_unit_observed(
+    ir: &azro_ir::Module,
+    explicit: &std::collections::BTreeMap<String, crate::ExplicitFunction>,
+    role: &lower::UnitRole,
     options: &CompileOptions,
     observer: &mut dyn FnMut(&str, &str),
 ) -> Result<CompiledSlice, CodegenError> {
@@ -120,7 +139,7 @@ pub fn compile_slice_observed(
     let object_path = out_dir.join(format!("{}.{OBJECT_EXTENSION}", options.stem));
 
     let context = inkwell::context::Context::create();
-    let module = lower::lower_module_with_releases(&context, ir, explicit)
+    let module = lower::lower_module_with_role(&context, ir, explicit, role)
         .map_err(CodegenError::Lowering)?;
     let level = match options.optimization {
         Optimization::Default => OptimizationLevel::Default,
