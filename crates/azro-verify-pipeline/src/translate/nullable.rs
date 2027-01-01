@@ -6,8 +6,11 @@
 //! type lives in the facts of the translation, as a REBINDING of the tested
 //! name in each arm of a null test ([`narrow`]) and on the path that is not
 //! the null of `??` (`Builder::null_coalesce`); a store is a rebinding too,
-//! so it clears a narrowing by itself; a join of two members of a declared
-//! name takes the declared union ([`join_type`]). "No result" is decided by
+//! so it clears a narrowing by itself; a join of two values of a declared
+//! name — two of its members, or a member and the union itself — takes the
+//! declared union ([`join_type`]), and a module-level binding narrowed on
+//! one path alone is read anew after the join ([`read_anew`]): a declared
+//! name never becomes `dynamic` at a join. "No result" is decided by
 //! [`Returned`] and by the declared result, never read from `Type::None`.
 //! This module is the one place that decides.
 
@@ -267,7 +270,9 @@ pub(super) fn null_test(builder: &Builder<'_>, expr: &Expr) -> Option<NullTest> 
 /// any operation on it), and ONE `unbox` to `T` where it does not — a check
 /// R16 makes that the test already decided. Every use in the arm reads the
 /// scalar, typed `T`, without another test. A module-level binding is read
-/// anew where it is not the null.
+/// anew where it is not the null. The value is recorded as a narrowing
+/// ([`Builder::narrowed`]): a join leaves it out where the other path holds
+/// no entry for a module-level binding.
 pub(super) fn narrow(
     builder: &mut Builder<'_>,
     test: &NullTest,
@@ -276,6 +281,7 @@ pub(super) fn narrow(
 ) -> Result<(), Outside> {
     if null_here {
         let none = builder.compute("k", Op::ConstNone, span);
+        builder.narrowed.insert(none.clone());
         builder.env.insert(test.name.clone(), none);
         return Ok(());
     }
@@ -289,22 +295,51 @@ pub(super) fn narrow(
         }
     };
     let unboxed = builder.compute_typed("unbox.", Op::Unbox { operand }, test.member.clone(), span);
+    builder.narrowed.insert(unboxed.clone());
     builder.env.insert(test.name.clone(), unboxed);
     Ok(())
 }
 
 /// The type of the block parameter of a join for a name declared `declared`
-/// (D-U-2): the declared union when the two paths bind two of its members,
-/// the scalar side boxed on its edge by `merge_paths`; `None` keeps the rule
-/// of every join (the common type, else `dynamic`).
+/// (D-U-2; B-9): the declared union when the two paths bind two different
+/// values of it — two of its members, or one of its members and the union
+/// itself, the box the name holds where no test narrowed it (a parameter,
+/// the read of a slot); the scalar side is boxed on its edge by
+/// `merge_paths`. A name no annotation declares takes the nullable union
+/// one of the two values is: the type it holds at the entry of the branches.
+/// A declared name never becomes `dynamic` at such a join. `None` keeps the
+/// rule of every join (the common type, else `dynamic`).
 pub(super) fn join_type(left: &Type, right: &Type, declared: Option<&Type>) -> Option<Type> {
-    let declared = declared?;
-    if matches!(declared, Type::Union(members) if members.contains(left) && members.contains(right))
-        && left != right
-    {
-        return Some(declared.clone());
-    }
-    None
+    let nullable = |ty: &Type| member_of(ty).is_some().then(|| ty.clone());
+    let union = declared
+        .cloned()
+        .or_else(|| nullable(left))
+        .or_else(|| nullable(right))?;
+    let Type::Union(members) = &union else {
+        return None;
+    };
+    let within = |ty: &Type| *ty == union || members.contains(ty);
+    (within(left) && within(right) && left != right).then_some(union)
+}
+
+/// The module-level binding `name` annotated `T?` the function declares
+/// (AZ-0216): `None` for a local, a parameter, and a binding of another type.
+pub(super) fn declared_binding(builder: &Builder<'_>, name: &str) -> Option<ModuleBinding> {
+    let binding = builder.module_binding(name)?;
+    (member_of(&binding.ty).is_some() && builder.declared.get(name) == Some(&binding.ty))
+        .then_some(binding)
+}
+
+/// Whether a join leaves the entry `value` of one live path out because it
+/// narrows the module-level binding annotated `T?` while the other path is
+/// live and holds none (B-9): nothing merges, and the name is read anew
+/// after the join, as its declared union — never `dynamic`, never refused
+/// as a local of one path. Every read of the slot gives the box the test
+/// read, so the narrowing is left out without loss. A store is never left
+/// out that way: it rebinds the name in the function alone, and the slot
+/// does not hold its value.
+pub(super) fn read_anew(builder: &Builder<'_>, value: &ValueId, other_dead: bool) -> bool {
+    !other_dead && builder.narrowed.contains(value)
 }
 
 /// What a function returns (AZ-0208, the decision (568), decision 2): the
