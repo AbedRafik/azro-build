@@ -6,10 +6,15 @@
 //! D0026: a file the verification refuses is neither executed nor built, and
 //! the report of its findings is printed), then every file the gate admits
 //! goes to the native entry with the report of that verification, so that the
-//! file is verified once: [`run_file`] compiles it to a temporary executable
-//! and runs it, and [`build`] writes the executable. A file outside the subset
-//! the native entry translates is refused, with the construct and its
-//! position; the interpreter is never a route (slice R5). Every entry the
+//! file is verified once. An entry that imports a unit of a file is the one
+//! exception (AZ-0319): the gate of a file alone refuses its import, so the
+//! commands hand the entry to the native entry WITHOUT a report, and the
+//! driver over the units gates it once, with the units it imports, refusing
+//! it as the commands refuse a file. Then [`run_file`] compiles the file to
+//! a temporary executable and runs it, and [`build`] writes the executable.
+//! A file outside the subset the native entry translates is refused, with
+//! the construct and its position; the interpreter is never a route (slice
+//! R5). Every entry the
 //! gate admits is a program ([`azro_codegen::program`], AZ-0307): a file
 //! without an import of a file is a program of one unit, and the units an
 //! entry imports are discovered, gated once each and translated with the
@@ -145,9 +150,11 @@ pub fn print_report(report: &FileReport, on_stdout: bool) {
 /// binaries: `input` is read as written, parsed (E-VFY-DIRECTIVE) and
 /// verified; a verified file the verification refuses is not executed; every
 /// other file goes to the native entry with the report of that verification
-/// (the file is verified once), whose exit status is returned: the exit code
-/// of a program that runs is its own. `program` names the program of the next
-/// step of a syntax error.
+/// (the file is verified once), an entry that imports a unit of a file
+/// without one ([`admitted`]: the driver over the units gates it); the exit
+/// status of the native entry is returned: the exit code of a program that
+/// runs is its own. `program` names the program of the next step of a syntax
+/// error.
 pub fn run_file(input: &Path, program: &str) -> Result<i32, Failure> {
     let src = read_source(input)?;
     // The program is parsed once, here. The error of the lexer or of the parser keeps its own
@@ -156,13 +163,10 @@ pub fn run_file(input: &Path, program: &str) -> Result<i32, Failure> {
     // A verified file is verified before it runs (decision D0022): `run` and
     // `check` agree on it. An ordinary file receives no obligation. The
     // report goes to the error stream: the output stream is the program's.
-    let report = verify_parsed(&module, &src);
-    if refused(&report) {
-        print_report(&report, false);
-        return Err(refusal(input, &report, "the file is not executed"));
-    }
-    // The gate ran once: its report goes to the translation, which runs none.
-    run_with(input, &src, &module, Some(&report))
+    let report = admitted(input, &module, &src, NOT_EXECUTED)?;
+    // The gate ran once, or the driver runs it with the units: the report
+    // goes to the translation, which runs none.
+    run_with(input, &src, &module, report.as_ref())
 }
 
 /// Where [`build`] writes the executable of `input` when no path is given:
@@ -289,6 +293,66 @@ fn stem(input: &Path) -> String {
     stem
 }
 
+/// The consequence of the refusal of `build` on a verified entry the gate
+/// refuses, as the commands refuse it and as the driver's refusal of an
+/// entry handed over to it is written ([`compile`]).
+const NO_ARTIFACT_IS_BUILT: &str = "no artifact is built";
+
+/// The consequence of the refusal of `run` on a verified entry the gate
+/// refuses ([`NO_ARTIFACT_IS_BUILT`]).
+const NOT_EXECUTED: &str = "the file is not executed";
+
+/// Whether the entry imports a unit of a file: the discovery of its program
+/// ([`azro_codegen::units::discover`]) answers with units and the unit of
+/// the entry imports one. An import of a built-in module such as `math` is
+/// no unit, and an entry whose program the discovery refuses imports none
+/// here: both keep the gate of the commands. Such an entry is handed to the
+/// driver over the units without a report, and the driver gates it once,
+/// with the units it imports ([`compile`]).
+#[cfg(feature = "llvm23-1")]
+fn in_program(entry: &Path) -> bool {
+    let Ok(program) = azro_codegen::units::discover(entry) else {
+        return false;
+    };
+    // The entry is the last unit of the discovery.
+    program
+        .units
+        .last()
+        .is_some_and(|unit| !unit.imports.is_empty())
+}
+
+/// [`in_program`] without LLVM: never. No driver gates an entry with its
+/// units, so every entry keeps the gate of the commands.
+#[cfg(not(feature = "llvm23-1"))]
+fn in_program(_: &Path) -> bool {
+    false
+}
+
+/// The gate of the commands on the entry of a program ([`build`], [`run_file`]).
+/// The report of the gate when the commands run it on the entry and it admits
+/// the file, for the translation, which runs no gate again; no report when
+/// the entry imports a unit of a file ([`in_program`]), which the commands
+/// hand to the driver as the file it is, to be gated there once, with its
+/// units. The error of the command when a verified entry the commands gate
+/// refuses ([`refused`]): the report on the error stream, then the refusal
+/// ended by `consequence`, what the command refuses.
+fn admitted(
+    input: &Path,
+    module: &Module,
+    source: &str,
+    consequence: &str,
+) -> Result<Option<FileReport>, Failure> {
+    if in_program(input) {
+        return Ok(None);
+    }
+    let report = verify_parsed(module, source);
+    if refused(&report) {
+        print_report(&report, false);
+        return Err(refusal(input, &report, consequence));
+    }
+    Ok(Some(report))
+}
+
 /// Compiles the source of `input` to a native executable and returns its
 /// path: `output`, or next to the source ([`default_output`]). The text is
 /// parsed here; a syntax error is reported as `run` reports it.
@@ -296,7 +360,10 @@ fn stem(input: &Path) -> String {
 /// The verification gate comes first, as it does on [`run_file`] (decision
 /// D0022): a verified file the gate refuses builds nothing, and the report of
 /// its findings goes to the error stream; a file the gate admits is translated
-/// with that report, without a second verification.
+/// with that report, without a second verification. An entry that imports a
+/// unit of a file is handed to the driver without a report ([`admitted`]):
+/// the driver gates it once, with its units, and a verified entry the gate
+/// refuses builds nothing, with the same report and the same refusal.
 ///
 /// The units of the program are lowered one after the other: this is
 /// [`build_with_jobs`] with one job.
@@ -315,13 +382,18 @@ pub fn build_with_jobs(
     jobs: usize,
 ) -> Result<PathBuf, Failure> {
     let module = parse(input, source)?;
-    let report = verify_parsed(&module, source);
-    if refused(&report) {
-        print_report(&report, false);
-        return Err(refusal(input, &report, "no artifact is built"));
-    }
-    // The gate ran once: its report goes to the translation, which runs none.
-    compile(input, source, &module, Some(&report), output, jobs)
+    let report = admitted(input, &module, source, NO_ARTIFACT_IS_BUILT)?;
+    // The gate ran once, or the driver runs it with the units: the report
+    // goes to the translation, which runs none.
+    compile(
+        input,
+        source,
+        &module,
+        report.as_ref(),
+        output,
+        NO_ARTIFACT_IS_BUILT,
+        jobs,
+    )
 }
 
 /// The step that needs LLVM, or its refusal without it.
@@ -332,6 +404,7 @@ fn compile(
     _: &Module,
     _: Option<&FileReport>,
     _: Option<&Path>,
+    _: &str,
     _: usize,
 ) -> Result<PathBuf, Failure> {
     Err(not_compiled_in())
@@ -469,11 +542,16 @@ pub fn static_answer(
 /// of the discovery on the error stream, then the failure; the report of the
 /// gate as `run` and `build` print it, then their refusal; a construct
 /// outside the subset and an ownership refusal as [`outside`] and
-/// [`ownership`] state them, each for the file of its unit. The entry is
-/// refused by the commands before the driver ([`build`], [`run_file`]): the
-/// gate of another unit, or the discovery, refuses the program here.
+/// [`ownership`] state them, each for the file of its unit. The gate refuses
+/// the entry `entry` only when the commands handed it over without a report,
+/// as an entry that imports a unit of a file ([`admitted`]): its report is
+/// printed and its refusal ends by `on_entry`, the consequence of the
+/// command, as the refusal of the commands on a verified file does. The
+/// refusal of any other unit ends by the consequence of the program. A
+/// program the discovery refuses, or the gate of another unit, refuses the
+/// program here.
 #[cfg(feature = "llvm23-1")]
-fn program_refusal(error: &azro_codegen::ProgramError) -> Failure {
+fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &str) -> Failure {
     use azro_codegen::ProgramError;
     let consequence = NOTHING_BUILT_NOTHING_RUNS;
     match error {
@@ -499,7 +577,13 @@ fn program_refusal(error: &azro_codegen::ProgramError) -> Failure {
         .with_next_step("check the file, then rerun the command".to_owned()),
         ProgramError::Gate { file, report } => {
             print_report(report, false);
-            refusal(file, report, consequence)
+            // The entry as the command was given it: the refusal of the
+            // command; any other unit: the refusal of the program.
+            if file.as_path() == entry {
+                refusal(file, report, on_entry)
+            } else {
+                refusal(file, report, consequence)
+            }
         }
         ProgramError::Translate {
             file,
@@ -541,9 +625,14 @@ fn print_discovery_diagnostic(diagnostic: &azro_codegen::units::Diagnostic) {
 /// ([`azro_codegen::program::compile_program_with_jobs`]). `gate` is the
 /// answer of the verification gate on `module` when the caller ran it
 /// ([`run_file`], [`build`]): the entry takes it and goes through the gate no
-/// more; without it, the translation of a verified entry runs the gate itself.
-/// The warnings of the discovery go to the error stream: the output stream is
-/// the program's.
+/// more. Without it, two routes: an entry that imports a unit of a file
+/// ([`in_program`]) is the driver's, as the file `input` is, which reads it
+/// and gates it once with the units it imports
+/// ([`azro_codegen::program::translate_program`]), so that the gate binds
+/// them; any other entry goes as the caller holds it, and the translation of
+/// a verified entry runs the gate itself. `on_entry` ends the refusal of the
+/// gate on the entry ([`program_refusal`]). The warnings of the discovery go
+/// to the error stream: the output stream is the program's.
 #[cfg(feature = "llvm23-1")]
 fn compile(
     input: &Path,
@@ -551,11 +640,16 @@ fn compile(
     module: &Module,
     gate: Option<&FileReport>,
     output: Option<&Path>,
+    on_entry: &str,
     jobs: usize,
 ) -> Result<PathBuf, Failure> {
     let output = output.map_or_else(|| default_output(input), Path::to_path_buf);
-    let translated = azro_codegen::program::translate_program_admitted(input, source, module, gate)
-        .map_err(|error| program_refusal(&error))?;
+    let translated = if gate.is_none() && in_program(input) {
+        azro_codegen::program::translate_program(input)
+    } else {
+        azro_codegen::program::translate_program_admitted(input, source, module, gate)
+    }
+    .map_err(|error| program_refusal(&error, input, on_entry))?;
     for warning in &translated.warnings {
         print_discovery_diagnostic(warning);
     }
@@ -612,35 +706,42 @@ fn compile(
 
 /// Compiles a parsed file to a temporary executable and returns its path;
 /// the caller removes its directory. The caller holds no report of the file:
-/// a verified file goes through the gate inside the translation.
+/// a verified file goes through the gate inside the translation, unless the
+/// entry imports a unit of a file, which the driver gates once, with its
+/// units ([`compile`]).
 #[cfg(feature = "llvm23-1")]
 pub fn compile_to_temp(input: &Path, source: &str, module: &Module) -> Result<PathBuf, Failure> {
-    compile_to_temp_with(input, source, module, None)
+    compile_to_temp_with(input, source, module, None, NOTHING_BUILT_NOTHING_RUNS)
 }
 
-/// [`compile_to_temp`] for a caller that may have verified the file: `gate`
+/// [`compile_to_temp`] for a caller that may have verified the entry: `gate`
 /// is then the answer of the gate, which the translation takes without
-/// running it again.
+/// running it again. `on_entry` ends the refusal of the gate on the entry
+/// when the driver refuses it ([`compile`]).
 #[cfg(feature = "llvm23-1")]
 fn compile_to_temp_with(
     input: &Path,
     source: &str,
     module: &Module,
     gate: Option<&FileReport>,
+    on_entry: &str,
 ) -> Result<PathBuf, Failure> {
     let dir = temp("run");
     std::fs::create_dir_all(&dir)
         .map_err(|error| Failure::new(format!("cannot create {}: {error}", dir.display())))?;
     let program = dir.join("program");
     // `azroc run` lowers the units one after the other.
-    compile(input, source, module, gate, Some(&program), 1)?;
+    compile(input, source, module, gate, Some(&program), on_entry, 1)?;
     Ok(program)
 }
 
 /// Runs the parsed file `input` natively: compiles it to a temporary
 /// executable, which is removed afterwards, runs it with the standard streams
 /// of this process and returns its exit status. A file outside the subset
-/// is refused and nothing runs.
+/// is refused and nothing runs. The caller holds no report of the file: a
+/// verified file goes through the gate inside the translation, unless the
+/// entry imports a unit of a file, which the driver gates once, with its
+/// units ([`compile`]).
 #[cfg(feature = "llvm23-1")]
 pub fn run(input: &Path, source: &str, module: &Module) -> Result<i32, Failure> {
     run_with(input, source, module, None)
@@ -655,7 +756,7 @@ fn run_with(
     module: &Module,
     gate: Option<&FileReport>,
 ) -> Result<i32, Failure> {
-    let program = compile_to_temp_with(input, source, module, gate)?;
+    let program = compile_to_temp_with(input, source, module, gate, NOT_EXECUTED)?;
     let status = std::process::Command::new(&program)
         .status()
         .map_err(|error| Failure::new(format!("cannot run {}: {error}", program.display())));
