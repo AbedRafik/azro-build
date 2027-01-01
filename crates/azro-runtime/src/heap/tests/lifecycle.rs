@@ -1,12 +1,15 @@
 //! The tests of the lifecycle of the managed heap of a process (AZ-0179,
-//! AZ-0197, AZ-0205, AZ-0206).
+//! AZ-0197, AZ-0205, AZ-0206, AZ-0215).
 //!
 //! The heap of a process starts once: a start while it lives is idempotent
 //! (the heap and its size stay as they are), and a start after its shutdown
 //! is refused at once, by name, before any lock, join or collection. One
 //! thread holds one bound state: a second one is refused by name, and a
 //! state that was unbound, or whose thread ended, holds no pause; an unbound
-//! state is refused a rebinding by its real cause. A call that does not return would
+//! state is refused a rebinding by its real cause. A state left during a
+//! pause — unbound, or its thread ended — holds no collection: the mark of
+//! its entry wakes the worker that waited for it, and a thread that unbinds
+//! during the pause parks first. A call that does not return would
 //! hang its process for ever, so every scenario here runs in a child process
 //! under a watchdog the test controls: the child prints each step it enters
 //! and the time the step took, a watchdog of the child ends the process with
@@ -135,6 +138,12 @@ fn watch(name: &'static str, done: Arc<AtomicBool>) {
 /// the status 0 and the marker `scenario <name> ran` on its output; anything
 /// else is reported with all the child wrote.
 fn in_child_under_watchdog(name: &'static str, scenario: fn()) {
+    in_child_under_watchdog_with(name, &[], scenario);
+}
+
+/// The same with `env` in the environment of the child: a scenario of
+/// variants reads it to know which one it runs.
+fn in_child_under_watchdog_with(name: &'static str, env: &[(&str, &str)], scenario: fn()) {
     if std::env::var(SCENARIO).ok().as_deref() == Some(name) {
         let done = Arc::new(AtomicBool::new(false));
         watch(name, Arc::clone(&done));
@@ -143,7 +152,7 @@ fn in_child_under_watchdog(name: &'static str, scenario: fn()) {
         println!("scenario {name} ran");
         std::process::exit(0);
     }
-    let mut command = child_command(name, &format!("heap::tests::lifecycle::{name}"), &[]);
+    let mut command = child_command(name, &format!("heap::tests::lifecycle::{name}"), env);
     let output = run_under_limit(&mut command);
     assert!(
         output.status.success() && stdout(&output).contains(&format!("scenario {name} ran")),
@@ -715,4 +724,185 @@ fn a_state_unbound_is_refused_a_rebinding_by_its_real_cause() {
 /// A string rooted by `ctx`, for the end of a life of the heap.
 fn kept_string(ctx: &mut AzroThread) -> Rooted<ManagedString> {
     heap::new_string(ctx, b"the life of the heap").expect("the string")
+}
+
+/// The environment variables of the variants of a scenario of the pause: the
+/// size of the heap in bytes, and how the second thread leaves its bound
+/// state during the pause.
+const PAUSE_BYTES_ENV: &str = "AZRO_LIFECYCLE_PAUSE_BYTES";
+const LEAVE_ENV: &str = "AZRO_LIFECYCLE_LEAVE";
+
+/// The second thread unbinds its state (R2).
+const UNBINDS: &str = "unbinds";
+/// The second thread ends, its state dropped among its locals.
+const DROPS: &str = "drops";
+/// The second thread ends, its state kept beyond the thread (AZ-0205).
+const KEEPS: &str = "keeps";
+
+/// What the second thread of the scenario gives the collection of the first
+/// thread before it leaves its state: the worker that collects reaches its
+/// wait for the second thread in far less, and the collection cannot end
+/// before that thread parks or leaves.
+const PAUSE_BEGINS: Duration = Duration::from_millis(300);
+
+/// AZ-0215: a second thread that binds a state, allocates through it and
+/// leaves it — unbinds it, or ends its thread with the state dropped or kept
+/// — while the collection of another thread waits for it. The mark of the
+/// entry wakes the worker that waited for it, and a thread that unbinds
+/// during the pause parks first, so the collection ends at every heap size.
+/// Before, the mark never woke the worker and the collection never ended, at
+/// any heap size; the unbind also destroyed its mutator during the pause.
+#[test]
+fn a_state_left_during_a_pause_holds_no_collection() {
+    let variants = [
+        (heap::MIN_HEAP_BYTES, UNBINDS),
+        (512 * 1024, UNBINDS),
+        (1024 * 1024, UNBINDS),
+        (HEAP_BYTES, UNBINDS),
+        (heap::MIN_HEAP_BYTES, DROPS),
+        (HEAP_BYTES, DROPS),
+        (heap::MIN_HEAP_BYTES, KEEPS),
+        (HEAP_BYTES, KEEPS),
+    ];
+    for (bytes, leave) in variants {
+        let text = bytes.to_string();
+        in_child_under_watchdog_with(
+            "a_state_left_during_a_pause_holds_no_collection",
+            &[(PAUSE_BYTES_ENV, text.as_str()), (LEAVE_ENV, leave)],
+            leave_during_the_pause,
+        );
+    }
+}
+
+/// The scenario of a state left during a pause: the second thread binds a
+/// state and allocates through it, then the first thread collects, and while
+/// the worker of the collection waits for the second thread that thread
+/// leaves its state the way its environment names.
+fn leave_during_the_pause() {
+    let bytes: usize = std::env::var(PAUSE_BYTES_ENV)
+        .expect("the heap size of the variant")
+        .parse()
+        .expect("a number of bytes");
+    let leave = std::env::var(LEAVE_ENV).expect("the way the second thread leaves its state");
+    let leave_of_the_thread = leave.clone();
+    let bound_state = Arc::new(AtomicBool::new(false));
+    let collecting = Arc::new(AtomicBool::new(false));
+    let bound_here = Arc::clone(&bound_state);
+    let collecting_here = Arc::clone(&collecting);
+    let second = std::thread::Builder::new()
+        .name("second-thread".to_owned())
+        .spawn(move || {
+            let mut ctx = bound(bytes);
+            let string = heap::new_string(&mut ctx, b"left during the pause").expect("the string");
+            bound_here.store(true, Ordering::SeqCst);
+            while !collecting_here.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(PAUSE_BEGINS);
+            step("the second thread leaves its state during the pause");
+            match leave_of_the_thread.as_str() {
+                // The thread ends: the root, then the state, are dropped.
+                DROPS => {}
+                KEEPS => {
+                    let _kept: &'static mut AzroThread = Box::leak(ctx);
+                }
+                _ => {
+                    assert_eq!(string.remove(&mut ctx), Status::Ok);
+                    heap::unbind(&mut ctx);
+                }
+            }
+            step("the second thread left its state");
+        })
+        .expect("the second thread starts");
+    while !bound_state.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    step("the binding of a state on this thread");
+    let mut ctx = bound(bytes);
+    let string = heap::new_string(&mut ctx, b"collected at last").expect("the string");
+    step("the collection during which the second thread leaves its state");
+    collecting.store(true, Ordering::SeqCst);
+    let collected = heap::collect(&mut ctx);
+    let kept = heap::with_string_bytes(&mut ctx, &string, <[u8]>::to_vec);
+    second.join().expect("the second thread ends");
+    step("the checks");
+    eprintln!("the collection answered {collected:?} at {bytes} bytes, the second thread {leave}");
+    assert_eq!(collected, Ok(true), "the collection ends");
+    assert_eq!(kept, Ok(b"collected at last".to_vec()));
+    assert_eq!(
+        heap::number_of_mutators(),
+        1,
+        "the state of the first thread alone is held"
+    );
+    end_life(&mut ctx, string);
+}
+
+/// AZ-0215: an unbind during a pause parks first. The second thread binds a
+/// state, allocates through it, and unbinds once the worker of the collection
+/// of the first thread announced the pause: its `unbind` returns after a
+/// pause ended, never during it, and the collection ends. Without the parking
+/// the unbind would return at once, and destroy its mutator during the pause.
+#[test]
+fn an_unbind_during_a_pause_parks_until_the_pause_ends() {
+    in_child_under_watchdog(
+        "an_unbind_during_a_pause_parks_until_the_pause_ends",
+        || {
+            let bound_state = Arc::new(AtomicBool::new(false));
+            let collecting = Arc::new(AtomicBool::new(false));
+            let bound_here = Arc::clone(&bound_state);
+            let collecting_here = Arc::clone(&collecting);
+            let second = std::thread::Builder::new()
+                .name("second-thread".to_owned())
+                .spawn(move || {
+                    let mut ctx = bound(HEAP_BYTES);
+                    let string = heap::new_string(&mut ctx, b"unbound during the pause")
+                        .expect("the string");
+                    bound_here.store(true, Ordering::SeqCst);
+                    while !collecting_here.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    step("the second thread waits for the pause of the collection");
+                    while !state::pause_in_progress() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    step("the unbinding of the second thread during the pause");
+                    assert_eq!(string.remove(&mut ctx), Status::Ok);
+                    let began = Instant::now();
+                    heap::unbind(&mut ctx);
+                    let returned = Instant::now();
+                    step("the second thread is unbound: its checks");
+                    let ended = state::resumes();
+                    assert!(
+                        ended.iter().any(|ended| (began..=returned).contains(ended)),
+                        "the unbind returns after a pause ended: it began at {began:?} and \
+                     returned at {returned:?}; the pauses ended at {ended:?}"
+                    );
+                })
+                .expect("the second thread starts");
+            while !bound_state.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            step("the binding of a state on this thread");
+            let mut ctx = bound(HEAP_BYTES);
+            let string =
+                heap::new_string(&mut ctx, b"collected during the unbinding").expect("the string");
+            step("the collection during which the second thread unbinds");
+            collecting.store(true, Ordering::SeqCst);
+            let collected = heap::collect(&mut ctx);
+            let kept = heap::with_string_bytes(&mut ctx, &string, <[u8]>::to_vec);
+            second
+                .join()
+                .expect("the second thread ends, its unbind returned");
+            step("the checks");
+            eprintln!("the collection answered {collected:?}");
+            assert_eq!(collected, Ok(true), "the collection ends");
+            assert_eq!(kept, Ok(b"collected during the unbinding".to_vec()));
+            assert_eq!(
+                heap::number_of_mutators(),
+                1,
+                "the state of the first thread alone is held"
+            );
+            end_life(&mut ctx, string);
+        },
+    )
 }
