@@ -19,7 +19,7 @@
 //! | `@f` without a block (AZ-0303) | `declare <R> @<its name>(ptr, i64, i8)`: a declaration names a function of another unit by its symbol, so its name is taken as it is, with external linkage and no body |
 //! | `@module` (result `none`) | `void azro_program_main(ptr %ctx)`, the entry of the program, which the entry unit alone defines; no depth bracket |
 //! | `@module` of a unit that is not the entry (AZ-0305, R-V5) | `void azro_fn_<module>_<module>(ptr %ctx)`, under the mangling of `module` in the unit, with external linkage; no depth bracket |
-//! | the module, whatever its unit | `@azro_abi_version_1 = external constant i32`, a private constant holding its address, kept by `llvm.compiler.used` (ABI 7): the guard of the major version at the link |
+//! | the module, whatever its unit | `@azro_abi_version_1 = external constant i32`, a private constant holding its address, kept by `llvm.compiler.used` in the `llvm.metadata` section (ABI 7): the guard of the major version at the link |
 //! | every other function entry | the call-depth bracket of 5.2 on `ctx`, exited on both returns |
 //! | `iadd isub imul`, `band bor bxor` | `add sub mul`, `and or xor` on `i64`, no `nsw`, no `nuw` |
 //! | `ineg`, `bnot` | `sub i64 0, %a`, `xor i64 %a, -1` |
@@ -350,6 +350,9 @@ const ABI_VERSION_REFERENCE: &str = "azro.abi.version";
 /// The global of LLVM that lists the globals the pipeline of optimisation
 /// keeps, whatever their uses.
 const COMPILER_USED: &str = "llvm.compiler.used";
+/// The section of LLVM that the code generator emits nothing of: the section
+/// of [`COMPILER_USED`].
+const METADATA_SECTION: &str = "llvm.metadata";
 
 /// The name the descriptor of `name` carries: the source name of a nested
 /// function, lifted under `<fn inner L:C>`, and the name of every other
@@ -1518,10 +1521,12 @@ pub fn lower_module_with_releases<'ctx>(
 /// object keeps an undefined reference to the marker: a linker refuses the
 /// object against a runtime that does not define the marker, on every
 /// linker, before anything runs. The declaration alone would not do: a
-/// declaration nothing reads leaves nothing in the object. A unit that is
-/// not the entry takes the reference as the entry does, since every object
-/// of a program is linked. The check of R1 at run time stands behind the
-/// guard.
+/// declaration nothing reads leaves nothing in the object. The list is in
+/// the `llvm.metadata` section, where the code generator expects it and
+/// emits nothing of it; outside that section it reports the list as an
+/// unknown variable. A unit that is not the entry takes the reference as
+/// the entry does, since every object of a program is linked. The check of
+/// R1 at run time stands behind the guard.
 fn reference_abi_version_marker<'ctx>(context: &'ctx Context, module: &Module<'ctx>) {
     let marker = module.add_global(context.i32_type(), None, abi::ABI_VERSION_SYMBOL);
     marker.set_constant(true);
@@ -1539,6 +1544,7 @@ fn reference_abi_version_marker<'ctx>(context: &'ctx Context, module: &Module<'c
     let used = module.add_global(ptr.array_type(1), None, COMPILER_USED);
     used.set_initializer(&ptr.const_array(&[reference.as_pointer_value()]));
     used.set_linkage(Linkage::Appending);
+    used.set_section(Some(METADATA_SECTION));
 }
 
 /// [`lower_module_with_releases`] with `role`, the role of the module in the

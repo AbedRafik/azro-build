@@ -1605,6 +1605,9 @@ fn a_program_that_releases_nothing_implicitly_gets_the_code_of_today() {
                 && !trimmed.starts_with(';')
                 && !trimmed.starts_with("define")
                 && !trimmed.starts_with("declare")
+                // A global of the module (the reference to the version
+                // marker of the ABI is in every module) is no instruction.
+                && !trimmed.starts_with('@')
                 && !trimmed.starts_with("target")
                 && !trimmed.starts_with("attributes")
                 && !trimmed.starts_with('!')

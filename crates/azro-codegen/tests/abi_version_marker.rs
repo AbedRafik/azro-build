@@ -43,8 +43,10 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 const MARKER: &str = "@azro_abi_version_1 = external constant i32";
 /// The private constant that holds the address of the marker.
 const REFERENCE: &str = "@azro.abi.version = private constant ptr @azro_abi_version_1";
-/// The list that keeps the constant through the pipeline of optimisation.
-const USED: &str = "@llvm.compiler.used = appending global [1 x ptr] [ptr @azro.abi.version]";
+/// The list that keeps the constant through the pipeline of optimisation, in
+/// the section the code generator emits nothing of.
+const USED: &str = "@llvm.compiler.used = appending global [1 x ptr] [ptr @azro.abi.version], \
+                    section \"llvm.metadata\"";
 /// The name of the archive of the stand-in of the runtime.
 const STAND_IN_ARCHIVE: &str = "libazro_runtime_stand_in.a";
 
