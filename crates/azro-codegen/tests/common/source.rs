@@ -163,6 +163,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     "fn_closure_counter",
     // The five methods of a string value (AZ-0171).
     "syntax_string_methods",
+    // The equality of two `bool`s (AZ-0209): the reason `EQ_ON_BOOL` left the
+    // inventory with its last case.
+    "booleans",
     // A default value and keyword arguments on parameters annotated `str`
     // (AZ-0167; AZ-0194: a parameter without annotation is typed `int` by
     // D0025, which refused the case).

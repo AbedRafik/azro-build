@@ -557,6 +557,7 @@ case!(
     syntax_string_methods_compiles_from_source,
     "syntax_string_methods"
 );
+case!(booleans_compiles_from_source, "booleans");
 // AZ-0161: the two inherited methods return an interpolated string.
 case!(
     syntax_inheritance_compiles_from_source,
@@ -1223,7 +1224,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 88);
+    assert_eq!(source::ACCEPTED_L1.len(), 89);
 }
 
 macro_rules! refused {
@@ -2575,4 +2576,23 @@ fn a_module_level_string_read_in_functions_prints_natively() {
         "string_slot_in_functions",
     );
     assert_eq!(stdout_of(&output), "abcd\ntrue\nabc\nabc\n", "{output:?}");
+}
+
+/// AZ-0209: `==` and `!=` on two `bool`s run natively, as the language
+/// compares them: two literals, the result of a comparison, a binding and
+/// the `bool` a call answers.
+#[test]
+fn two_bools_compare_natively() {
+    let output = native_source(
+        "? true == true\n? true != false\n? (1 < 2) == true\nflag = false\n? flag == false\n\
+         ? flag != flag\nfn answer()\n    return true\n? answer() == true\n",
+        "bool_equality_native",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "true\ntrue\ntrue\ntrue\nfalse\ntrue\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
 }

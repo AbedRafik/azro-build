@@ -452,6 +452,12 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "syntax_string_methods",
         "accepted from source by the native entry (AZ-0171): `upper` is `str.upper` through R60, `split` on a separator `str.split` through R61, `find` `str.find` through R62 in scalar values, `contains` the membership `dyn.binop AZOP_IN` of the part in the string, which R36 answers, and `repeat` the `str.repeat` of R55",
     ),
+    // The equality of two `bool`s (AZ-0209): the reason `EQ_ON_BOOL` left the
+    // inventory with its last case.
+    (
+        "booleans",
+        "accepted from source by the native entry (AZ-0209): `==` and `!=` on two `bool`s build the rows `beq` and `bne`, as `not` does; a `bool` beside a value of another kind stays refused by name (`bool_eq_int_type_error`), a static error of the contract",
+    ),
     (
         "fn_closure_counter",
         "accepted from source by the native entry (AZ-0186): a nested function mutates the list its enclosing function holds; a store of a name in a nested function binds a local of its own call",
@@ -698,10 +704,6 @@ pub const BUILT_IN: Reason = Reason::translated(
     "a call of a built-in function (`int`, `ord`) that is no function of the file: no service of the runtime answers it (`float(x)` of an int or of a string literal translates, and `len` since AZ-0099 for a list and a dict and since AZ-0164 for a string); it waits for the built-in services of the runtime; no slice lifts it",
     "which is not a function of the file",
 );
-pub const EQ_ON_BOOL: Reason = Reason::translated(
-    "the operator `==` (and `!=`) on two `bool` values: the translation lowers the comparison operators on two `int` values only; no slice lifts it (the case then prints a list, which the native path builds)",
-    "the operator `==` on a `bool`",
-);
 
 /// A refused case: its name, its reason and the position (line and column,
 /// from 1) of the diagnostic of today.
@@ -746,11 +748,11 @@ const REFUSED_L0: &[Refused] = &[
 /// The L1 cases the driver refuses, with the reason. The loop over a string
 /// left the list when the gate of the top level let it reach the body
 /// (AZ-0178), as the loop over a dict did (AZ-0165), and the methods of a
-/// string when the five of them translate (AZ-0171): all translate from
-/// source, and their reason retired from the inventory.
+/// string when the five of them translate (AZ-0171), and the equality of two `bool`s when its rows
+/// answer (AZ-0209): all translate from source, and their reason retired
+/// from the inventory.
 const REFUSED_L1: &[Refused] = &[
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
-    refused("booleans", &EQ_ON_BOOL, 10, 3),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
     refused("null_eq_type_error", &NONE_VALUE, 2, 3),
     refused("null_value", &NONE_VALUE, 3, 3),
@@ -1188,7 +1190,6 @@ reason! {
     a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];
     the_operator_plus_on_a_str_is_refused => PLUS_ON_STR, "plus_on_str", ["? 1 + \"1\"\n", 1, 3, "? \"a\" + 1\n", 1, 3];
     the_operator_eq_on_a_bool_and_an_int_is_refused => EQ_ON_BOOL_AND_INT, "eq_on_bool_and_int", ["? true == 1\n", 1, 3];
-    the_operator_eq_on_two_bools_is_refused => EQ_ON_BOOL, "eq_on_bool", ["? true == true\n", 1, 3];
     a_for_loop_over_an_int_is_refused => FOR_OVER_INT, "for_over_int", ["for x in 5\n    ? x\n", 1, 1];
     a_slice_of_an_int_is_refused => SLICE_OF_INT, "slice_of_int", ["? 5[0:1]\n", 1, 3];
     an_integer_literal_out_of_range_is_refused_by_the_lexer => INT_LITERAL_OUT_OF_RANGE, "int_out_of_range", ["? 9223372036854775808\n", 1, 3, "? -9223372036854775808\n", 1, 4];

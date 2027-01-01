@@ -135,6 +135,16 @@ mod in_the_subset {
         );
     }
 
+    /// AZ-0209: `==` and `!=` on two `bool`s run natively, as the language
+    /// compares them (the decision (566)(3)).
+    #[test]
+    fn test_the_equality_of_two_bools() {
+        runs(
+            "? true == true\n? true != false\n? (1 < 2) == true\n",
+            "true\ntrue\ntrue\n",
+        );
+    }
+
     #[test]
     fn test_implicit_return() {
         runs(
