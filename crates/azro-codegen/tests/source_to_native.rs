@@ -902,6 +902,28 @@ case!(
     syntax_logical_operator_values_compiles_from_source,
     "syntax_logical_operator_values"
 );
+// The three forms of a `match` (AZ-0217), recorded from the rule of the
+// reference: a guard on an arm runs once its pattern matched — `guarded`,
+// `plain`, `other`; several patterns in an arm — `one or two`, `one or two`,
+// `three or minus four`, `other`; the wildcard as the last arm — `one`,
+// `anything`; the wildcard with a guard — `negative b`, `anything`,
+// `negative b`.
+case!(
+    syntax_match_guard_compiles_from_source,
+    "syntax_match_guard"
+);
+case!(
+    syntax_match_or_pattern_compiles_from_source,
+    "syntax_match_or_pattern"
+);
+case!(
+    syntax_match_wildcard_compiles_from_source,
+    "syntax_match_wildcard"
+);
+case!(
+    syntax_match_wildcard_guard_compiles_from_source,
+    "syntax_match_wildcard_guard"
+);
 // The error text (AZ-0157): the three cases of the corpus.
 case!(
     syntax_raise_try_finally_compiles_from_source,
@@ -1258,10 +1280,14 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// recording, and its reason `MATCH` left the inventory);
 /// `syntax_logical_operator_values` joined L0 (AZ-0213: `and`, `or` and
 /// `not` on a `str` take its truthiness, against its recording, and its
-/// reason `STR_CONDITION` left the inventory).
+/// reason `STR_CONDITION` left the inventory); `syntax_match_guard`,
+/// `syntax_match_or_pattern`, `syntax_match_wildcard` and
+/// `syntax_match_wildcard_guard` joined L0 (AZ-0217: the three missing forms
+/// of a `match` — a guard on an arm, several patterns in an arm and the
+/// wildcard — against recordings written from the rule of the reference).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 50);
+    assert_eq!(ACCEPTED.len(), 54);
     assert_eq!(source::ACCEPTED_L1.len(), 94);
 }
 

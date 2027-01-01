@@ -72,6 +72,13 @@ pub const ACCEPTED: &[&str] = &[
     // `and`, `or` and `not` on a `str` take its truthiness (AZ-0213): `x`,
     // `2`, `d`, `true` against the recording.
     "syntax_logical_operator_values",
+    // The three forms of a `match` (AZ-0217): a guard on an arm, several
+    // patterns in an arm and the wildcard, against recordings written from
+    // the rule of the reference.
+    "syntax_match_guard",
+    "syntax_match_or_pattern",
+    "syntax_match_wildcard",
+    "syntax_match_wildcard_guard",
 ];
 
 /// The L1 cases the native entry compiles from source (slice R1d: the

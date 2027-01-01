@@ -138,9 +138,10 @@ mod tests {
             parse_heap_bytes(&MIN_HEAP_BYTES.to_string()),
             Ok(MIN_HEAP_BYTES)
         );
-        // The default in the format of the variable.
+        // The default in the format of the variable, and the minimum in KiB
+        // (a multiple of the page of MMTk).
         assert_eq!(super::super::DEFAULT_HEAP_BYTES, 256 * 1024 * 1024);
-        assert_eq!(MIN_HEAP_BYTES, 312 * 1024);
+        assert_eq!(MIN_HEAP_BYTES, 304 * 1024);
     }
 
     /// Anything but an integer with an optional `k`, `m` or `g` is refused:
@@ -169,7 +170,7 @@ mod tests {
             ("1", 1),
             ("4096", 4096),
             ("64k", 64 * 1024),
-            ("308k", 308 * 1024),
+            ("300k", 300 * 1024),
         ] {
             assert_eq!(
                 parse_heap_bytes(value),
