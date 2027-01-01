@@ -340,6 +340,31 @@ const DYNAMIC_ENTRY_PREFIX: &str = "azro_dy_";
 /// the module (4.4).
 const DESCRIPTOR_PREFIX: &str = "azro.fn_desc.";
 
+/// The name the descriptor of `name` carries: the source name of a nested
+/// function, lifted under `<fn inner L:C>`, and the name of every other
+/// function unchanged.
+fn source_name(name: &str) -> &str {
+    match name.strip_prefix("<fn ") {
+        Some(nested) => nested.rsplit_once(' ').map_or(name, |(source, _)| source),
+        None => name,
+    }
+}
+
+#[cfg(test)]
+mod source_name_tests {
+    use super::source_name;
+
+    /// A function of the file and a lambda keep their names; a nested
+    /// function takes the source name its module name carries.
+    #[test]
+    fn the_name_of_a_nested_function_is_its_source_name() {
+        assert_eq!(source_name("f"), "f");
+        assert_eq!(source_name("<lambda 3:5>"), "<lambda 3:5>");
+        assert_eq!(source_name("<fn inner 3:5>"), "inner");
+        assert_eq!(source_name("<fn "), "<fn ");
+    }
+}
+
 /// The one-line textual form of an instruction, without its location, for
 /// diagnostics.
 fn instruction_text(instruction: &Instruction) -> String {
@@ -2118,7 +2143,11 @@ fn initialise_descriptor<'ctx>(
     descriptor: GlobalValue<'ctx>,
     closure: bool,
 ) -> Result<(), LoweringError> {
-    let name = function.name.as_str();
+    // The name of the descriptor is the name the print of the function value
+    // writes (AZ-0187; the decision (552)): the source name of a nested
+    // function, which the translation lifts under `<fn inner L:C>`, and the
+    // name of every other function as it is, a lambda's `<lambda L:C>` too.
+    let name = source_name(function.name.as_str());
     // The descriptor of a lifted lambda that captures lists the parameters
     // of the lambda alone (AZ-0066, slice 2): its environment, the first
     // parameter of the function, is not an argument of a call.
