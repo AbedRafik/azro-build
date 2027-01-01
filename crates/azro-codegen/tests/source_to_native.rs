@@ -1051,6 +1051,9 @@ case!(
     "function_value_print"
 );
 case!(
+    function_value_print_nested_compiles_from_source,
+    "function_value_print_nested");
+case!(
     list_method_filter_compiles_from_source,
     "list_method_filter"
 );
@@ -1162,7 +1165,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 80);
+    assert_eq!(source::ACCEPTED_L1.len(), 81);
 }
 
 macro_rules! refused {
