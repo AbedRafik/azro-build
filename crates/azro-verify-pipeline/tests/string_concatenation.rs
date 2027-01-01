@@ -427,23 +427,19 @@ fn a_parameter_annotated_str_is_admitted_with_a_string_box_on_every_edge() {
     }
 }
 
-/// The same parameter receives a `dynamic` argument the string analysis of
-/// the caller does not prove a string box on every edge: the verifier
-/// refuses the call, naming the rule and the definition of the value (a new
-/// list; the result of a call that returns no string box on one exit).
+/// The same parameter receives a `dynamic` argument that is the result of a
+/// call: whether the callee returns a string box on every exit is a fact of
+/// the module, which the translation of a function does not hold, so the
+/// translation admits the call and the verifier refuses it, naming the rule
+/// and the definition of the value. (A new list as the argument is refused
+/// by the translation itself since AZ-0324: `unproven_string_box.rs`.)
 #[test]
 fn a_dynamic_argument_a_str_parameter_is_not_proved_is_refused_by_the_verifier() {
-    for (source, defined_by) in [
-        (
-            "fn f(x: str):\n    return 0\n? f([1])\n",
-            "defined by `list.new`",
-        ),
-        (
-            "fn g(n):\n    if n:\n        return \"a\" + \"b\"\n    return [1]\n\
-             fn f(x: str):\n    return 0\n? f(g(1))\n",
-            "defined by `call`",
-        ),
-    ] {
+    for (source, defined_by) in [(
+        "fn g(n):\n    if n:\n        return \"a\" + \"b\"\n    return [1]\n\
+         fn f(x: str):\n    return 0\n? f(g(1))\n",
+        "defined by `call`",
+    )] {
         let ast = azro_parser::parse(source).expect("the source parses");
         let module = translate_module(&ast, "program", source).expect("the source translates");
         let report = verify_module(&module).expect_err("the verifier refuses the call");

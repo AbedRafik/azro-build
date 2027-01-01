@@ -501,7 +501,7 @@ impl<'a> Builder<'a> {
             ));
         }
         let mut values = Vec::with_capacity(args.len());
-        for arg in args {
+        for (position, arg) in args.iter().enumerate() {
             let value = self.expr(arg, script)?;
             // AZ-0145, section 3.6, rule 4: an owner or a reference is no
             // argument of a call in this slice.
@@ -516,6 +516,12 @@ impl<'a> Builder<'a> {
                     ),
                     arg.span,
                 ));
+            }
+            // A box given to a parameter annotated `str` (AZ-0140, AZ-0324):
+            // proved a string box on every edge by the string analysis of the
+            // Typed IR when the function is built, as the lowering decides it.
+            if entry.params.get(position) == Some(&Type::Str) && self.is_box(&value) {
+                self.note_string_argument(value.clone(), position + 1, &callee.written, arg.span);
             }
             values.push(value);
         }

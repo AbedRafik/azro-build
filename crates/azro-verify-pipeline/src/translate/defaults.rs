@@ -757,6 +757,14 @@ impl<'a> Builder<'a> {
                     expr.span,
                 ));
             }
+            // A box given to a parameter annotated `str` (AZ-0140, AZ-0324):
+            // the callee reads the parameter as a string box, and only the
+            // string analysis of the Typed IR proves the argument one on
+            // every edge. Decided when the function is built, as the
+            // lowering decides it.
+            if expected == &Type::Str && this.is_box(&value) {
+                this.note_string_argument(value.clone(), position + 1, &callee.what, expr.span);
+            }
             // A scalar argument of a parameter annotated `T?` crosses as the
             // box of the union (AZ-0208): the parameter is a box.
             let value = match super::nullable::member_of(expected) {
