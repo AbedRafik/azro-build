@@ -19,6 +19,7 @@
 //! | `@f` without a block (AZ-0303) | `declare <R> @<its name>(ptr, i64, i8)`: a declaration names a function of another unit by its symbol, so its name is taken as it is, with external linkage and no body |
 //! | `@module` (result `none`) | `void azro_program_main(ptr %ctx)`, the entry of the program, which the entry unit alone defines; no depth bracket |
 //! | `@module` of a unit that is not the entry (AZ-0305, R-V5) | `void azro_fn_<module>_<module>(ptr %ctx)`, under the mangling of `module` in the unit, with external linkage; no depth bracket |
+//! | the module, whatever its unit | `@azro_abi_version_1 = external constant i32`, a private constant holding its address, kept by `llvm.compiler.used` (ABI 7): the guard of the major version at the link |
 //! | every other function entry | the call-depth bracket of 5.2 on `ctx`, exited on both returns |
 //! | `iadd isub imul`, `band bor bxor` | `add sub mul`, `and or xor` on `i64`, no `nsw`, no `nuw` |
 //! | `ineg`, `bnot` | `sub i64 0, %a`, `xor i64 %a, -1` |
@@ -342,6 +343,13 @@ const DYNAMIC_ENTRY_PREFIX: &str = "azro_dy_";
 /// The prefix of the private constant of the descriptor of a function of
 /// the module (4.4).
 const DESCRIPTOR_PREFIX: &str = "azro.fn_desc.";
+/// The name of the private constant of a module that holds the address of the
+/// version marker of the ABI ([`abi::ABI_VERSION_SYMBOL`]): the reference
+/// every generated object keeps (ABI 7).
+const ABI_VERSION_REFERENCE: &str = "azro.abi.version";
+/// The global of LLVM that lists the globals the pipeline of optimisation
+/// keeps, whatever their uses.
+const COMPILER_USED: &str = "llvm.compiler.used";
 
 /// The name the descriptor of `name` carries: the source name of a nested
 /// function, lifted under `<fn inner L:C>`, and the name of every other
@@ -1500,6 +1508,39 @@ pub fn lower_module_with_releases<'ctx>(
     lower_module_with_role(context, ir, explicit, &UnitRole::entry())
 }
 
+/// Puts in `module` the reference of every generated object to the version
+/// marker of the ABI (ABI 7; [`abi::ABI_VERSION_SYMBOL`]): the guard of the
+/// major version at the link.
+///
+/// The module declares the marker, as the runtime defines it, and a private
+/// constant holds its address. The constant is in `llvm.compiler.used`, so
+/// the pipeline of optimisation keeps it although nothing reads it, and the
+/// object keeps an undefined reference to the marker: a linker refuses the
+/// object against a runtime that does not define the marker, on every
+/// linker, before anything runs. The declaration alone would not do: a
+/// declaration nothing reads leaves nothing in the object. A unit that is
+/// not the entry takes the reference as the entry does, since every object
+/// of a program is linked. The check of R1 at run time stands behind the
+/// guard.
+fn reference_abi_version_marker<'ctx>(context: &'ctx Context, module: &Module<'ctx>) {
+    let marker = module.add_global(context.i32_type(), None, abi::ABI_VERSION_SYMBOL);
+    marker.set_constant(true);
+    let ptr = context.ptr_type(inkwell::AddressSpace::default());
+    let reference = module.add_global(ptr, None, ABI_VERSION_REFERENCE);
+    reference.set_initializer(&marker.as_pointer_value());
+    reference.set_linkage(Linkage::Private);
+    reference.set_constant(true);
+    // Nothing else of the lowering puts a global in the list: a second global
+    // of that name would be renamed, and nothing would keep its member.
+    assert!(
+        module.get_global(COMPILER_USED).is_none(),
+        "the module already holds `{COMPILER_USED}`"
+    );
+    let used = module.add_global(ptr.array_type(1), None, COMPILER_USED);
+    used.set_initializer(&ptr.const_array(&[reference.as_pointer_value()]));
+    used.set_linkage(Linkage::Appending);
+}
+
 /// [`lower_module_with_releases`] with `role`, the role of the module in the
 /// program its unit belongs to: the linkage of every function of the LLVM
 /// module follows it ([`UnitRole`]).
@@ -1514,6 +1555,9 @@ pub fn lower_module_with_role<'ctx>(
     }
     let module = context.create_module(&ir.name);
     let mut abi = Abi::declare(context, &module);
+    // The reference to the version marker of the ABI, for every module
+    // whatever its role (ABI 7).
+    reference_abi_version_marker(context, &module);
     // The LLVM global of every module-level slot (AZ-0149; TYPED_IR 4.3): a
     // private global of the box type, initialised with the all-zero box
     // `AZVK_INVALID`, which the module body fills before its first call.
