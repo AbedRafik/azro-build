@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard};
 
-use azro_codegen::program::{ProgramCodegenError, TranslatedProgram};
 use azro_codegen::OBJECT_EXTENSION;
+use azro_codegen::program::{ProgramCodegenError, TranslatedProgram};
 
 /// `mathx.az`: `add`, which the unit exports.
 const MATHX: &str = "fn add(a: int, b: int) -> int:\n    a + b\n\nexport add\n";
