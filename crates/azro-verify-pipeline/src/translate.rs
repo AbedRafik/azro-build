@@ -5821,12 +5821,11 @@ impl<'a> Builder<'a> {
     /// the decision (544)): a literal, a parameter or local typed `str`, a
     /// call of a `-> str` function; a value whose type is open is read as a
     /// `str`. A computed string (a concatenation, an interpolation, a slice
-    /// or a repeat) is a string box the Typed IR types `dynamic`, and the
-    /// verifier admits no `dynamic` on a `ret` of a function whose result is
-    /// `str`: refused by name until the verifier proves the box on a `ret`
-    /// as it proves an argument of a `str` parameter (AZ-0140). A value of
-    /// another type, and a `return` without a value, are refused by name at
-    /// their position.
+    /// or a repeat) is a string box the Typed IR types `dynamic`: it is
+    /// returned as a `str`, and the verifier admits the box at the `ret`
+    /// when the string analysis proves it (AZ-0199, the decision (554)).
+    /// A value of another type, and a `return` without a value, are refused
+    /// by name at their position.
     fn string_returned(
         &mut self,
         value: Option<ValueId>,
@@ -5850,17 +5849,12 @@ impl<'a> Builder<'a> {
             return Ok(Some(value));
         }
         if self.is_string(&value) {
-            return Err(Outside::new(
-                &format!(
-                    "`return` of a computed string in `{}`, a function annotated `-> str`: every \
-                     `return` of the function gives a `str`, and a concatenation, an \
-                     interpolation, a slice or a repeat is a string box the Typed IR types \
-                     `dynamic`, which no `ret` of a result `str` admits; a literal, a `str` \
-                     parameter or local, or the result of a `-> str` function do",
-                    self.function
-                ),
-                span,
-            ));
+            // A computed string crosses the boundary as the result of a `-> str`
+            // function (AZ-0199, the decision (554)): the verifier admits the
+            // `dynamic` box at the `ret` when the string analysis proves it,
+            // as it proves an argument of a `str` parameter (AZ-0140).
+            self.types.insert(value.clone(), Type::Str);
+            return Ok(Some(value));
         }
         Err(Outside::new(
             &format!(

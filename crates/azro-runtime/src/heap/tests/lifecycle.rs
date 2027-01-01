@@ -1,15 +1,18 @@
-//! The tests of the start of the managed heap of a process (AZ-0179).
+//! The tests of the lifecycle of the managed heap of a process (AZ-0179,
+//! AZ-0197).
 //!
 //! The heap of a process starts once: a start while it lives is idempotent
 //! (the heap and its size stay as they are), and a start after its shutdown
-//! is refused at once, by name, before any lock, join or collection. A start
-//! that does not return would hang its process for ever, so every scenario
-//! here runs in a child process under a watchdog the test controls: the child
-//! prints each step it enters and the time the step took, a watchdog of the
-//! child ends the process with a line that names the step that did not
-//! return and the threads of the process at that moment, and the test polls
-//! the child under a limit of its own and kills it if the watchdog itself
-//! fails. Nothing here waits on a bare blocking call.
+//! is refused at once, by name, before any lock, join or collection. One
+//! thread holds one bound state: a second one is refused by name, and a
+//! state that was unbound holds no pause. A call that does not return would
+//! hang its process for ever, so every scenario here runs in a child process
+//! under a watchdog the test controls: the child prints each step it enters
+//! and the time the step took, a watchdog of the child ends the process with
+//! a line that names the step that did not return and the threads of the
+//! process at that moment, and the test polls the child under a limit of its
+//! own and kills it if the watchdog itself fails. Nothing here waits on a
+//! bare blocking call.
 
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
@@ -28,6 +31,15 @@ use crate::{ABI_VERSION_1, AzroThread, DEFAULT_MAX_CALL_DEPTH, azro_rt_init, azr
 /// The refusal of a start after the shutdown, as `HeapError::Runtime`
 /// carries it.
 const REFUSAL: &str = "the heap of the process was shut down and starts once";
+
+/// The refusal of a second bound state on a thread, as the cause of
+/// `HeapError::Unavailable`.
+const ONE_BOUND_STATE_PER_THREAD: &str =
+    "a thread holds a bound state already: one bound state per thread";
+
+/// A heap large enough that the few allocations of a scenario never ask
+/// for a collection: the pause of a scenario is the one it requests.
+const HEAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// What a start that returns at once may take: the workers of a heap that
 /// stops are joined in milliseconds, under a watchdog of 10 s of their own.
@@ -267,7 +279,11 @@ fn a_start_after_the_shutdown_is_refused_at_once_by_name() {
                 workers,
                 "no worker was requested again"
             );
-            assert_eq!(bound, Err(HeapError::Unavailable), "nothing binds to it");
+            assert_eq!(
+                bound,
+                Err(HeapError::Unavailable { cause: None }),
+                "nothing binds to it"
+            );
             assert_eq!(late.pending_error, err::INTERNAL);
             assert_eq!(
                 late.text,
@@ -391,5 +407,134 @@ fn the_r1_edge_answers_the_refusal_through_the_thread_state() {
             );
             assert_eq!(heap::number_of_mutators(), 0, "the state was not bound");
         },
+    );
+}
+
+/// AZ-0197: one bound state per thread. A second thread state bound on a
+/// thread that holds one is refused by name (`HeapError::Unavailable`, the
+/// code 7) and the first stays bound; the collection through the first
+/// state ends, and the refused state serves nothing. Before, the second state
+/// bound and the pause waited for it for ever: a thread parks one state and
+/// blocks.
+#[test]
+fn a_second_bound_state_on_one_thread_is_refused_by_name_and_the_pause_ends() {
+    in_child_under_watchdog(
+        "a_second_bound_state_on_one_thread_is_refused_by_name_and_the_pause_ends",
+        || {
+            let (mut first, string) = first_life();
+            step("the binding of a second state on the same thread");
+            let mut second = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+            let refused = heap::bind(&mut second);
+            step("the collection through the first state");
+            let collected = heap::collect(&mut first);
+            let kept = heap::with_string_bytes(&mut first, &string, <[u8]>::to_vec);
+            step("the checks");
+            eprintln!("the second binding answered {refused:?}");
+            eprintln!("the collection answered {collected:?}");
+            assert_eq!(
+                refused,
+                Err(HeapError::Unavailable {
+                    cause: Some(ONE_BOUND_STATE_PER_THREAD)
+                }),
+                "the second state is refused by name"
+            );
+            assert_eq!(second.pending_error, err::INTERNAL);
+            assert_eq!(
+                second.text,
+                format!("internal error: {ONE_BOUND_STATE_PER_THREAD}")
+            );
+            assert_eq!(heap::number_of_mutators(), 1, "the first state stays bound");
+            assert_eq!(
+                collected,
+                Ok(true),
+                "the collection through the first state ends"
+            );
+            assert_eq!(kept, Ok(b"the first life".to_vec()));
+            assert_eq!(
+                heap::new_string(&mut second, b"refused"),
+                Err(HeapError::Unavailable { cause: None }),
+                "the refused state serves nothing"
+            );
+            end_life(&mut first, string);
+        },
+    );
+}
+
+/// AZ-0197: a state that was unbound holds no pause, even when its thread
+/// drops it: `unbind` marks its entry, the wait of the pause skips it, no
+/// longer counts it, and the collection of another thread ends. An unbound
+/// state serves nothing. Before, the entry stayed registered and every later
+/// pause waited for it for ever.
+#[test]
+fn a_state_unbound_and_dropped_by_its_thread_holds_no_pause() {
+    in_child_under_watchdog(
+        "a_state_unbound_and_dropped_by_its_thread_holds_no_pause",
+        || {
+            // Another thread binds a state, unbinds it and ends: the shape
+            // of a host thread after its R2 while another thread still
+            // allocates.
+            let other = std::thread::Builder::new()
+                .name("other-thread".to_owned())
+                .spawn(|| {
+                    let mut ctx = bound(HEAP_BYTES);
+                    let string = heap::new_string(&mut ctx, b"unbound soon").expect("the string");
+                    assert_eq!(string.remove(&mut ctx), Status::Ok);
+                    step("the unbinding of the state by its thread");
+                    heap::unbind(&mut ctx);
+                    let mutators = heap::number_of_mutators();
+                    let late = heap::new_string(&mut ctx, b"after the unbinding");
+                    drop(ctx);
+                    (mutators, late.map(|_| ()))
+                })
+                .expect("the other thread starts");
+            let (after_unbind, late) = other.join().expect("the other thread ends");
+            step("the binding of a state on this thread");
+            let mut ctx = bound(HEAP_BYTES);
+            let string = heap::new_string(&mut ctx, b"collected after").expect("the string");
+            step("a collection after the state of the other thread was dropped");
+            let collected = heap::collect(&mut ctx);
+            let kept = heap::with_string_bytes(&mut ctx, &string, <[u8]>::to_vec);
+            step("the checks");
+            eprintln!(
+                "mutators after the unbinding: {after_unbind}; an allocation through the unbound state: {late:?}"
+            );
+            eprintln!("the collection answered {collected:?}");
+            assert_eq!(after_unbind, 0, "an unbound state is not a mutator");
+            assert_eq!(
+                late,
+                Err(HeapError::Unavailable { cause: None }),
+                "an unbound state serves nothing"
+            );
+            assert_eq!(collected, Ok(true), "the collection ends");
+            assert_eq!(kept, Ok(b"collected after".to_vec()));
+            end_life(&mut ctx, string);
+        },
+    );
+}
+
+/// AZ-0197: the same refusal in the process of the tests, where every test
+/// that binds shares one collector on a thread of its own. The test requests
+/// no pause and no shutdown: a pause there would wait for the states of the
+/// tests running concurrently, and it unbinds its state, so that its entry
+/// holds no pause for them.
+#[test]
+fn a_second_bound_state_on_one_thread_is_refused_in_the_process_of_the_tests() {
+    heap::initialize(HEAP_BYTES).expect("the heap starts");
+    let mut first = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+    heap::bind(&mut first).expect("the first state binds");
+    let mut second = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+    let refused = heap::bind(&mut second);
+    heap::unbind(&mut first);
+    assert_eq!(
+        refused,
+        Err(HeapError::Unavailable {
+            cause: Some(ONE_BOUND_STATE_PER_THREAD)
+        }),
+        "the second state is refused by name"
+    );
+    assert_eq!(second.pending_error, err::INTERNAL);
+    assert_eq!(
+        second.text,
+        format!("internal error: {ONE_BOUND_STATE_PER_THREAD}")
     );
 }

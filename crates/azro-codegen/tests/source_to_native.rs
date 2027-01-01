@@ -835,6 +835,12 @@ case!(
     syntax_rest_destructure_compiles_from_source,
     "syntax_rest_destructure"
 );
+// A function annotated `-> str` returns an interpolation: the string box
+// crosses the boundary as the result of the function (AZ-0199).
+case!(
+    fn_str_result_interpolation_compiles_from_source,
+    "fn_str_result_interpolation"
+);
 case!(syntax_closure_compiles_from_source, "syntax_closure");
 // The class (AZ-0158): the declaration, the constructor, a read of a field,
 // a method call, a store of a field made outside the class and the call that
@@ -1202,7 +1208,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 85);
+    assert_eq!(source::ACCEPTED_L1.len(), 86);
 }
 
 macro_rules! refused {
@@ -2492,4 +2498,16 @@ fn a_function_annotated_str_returns_a_string_and_its_callers_read_a_str_natively
         "return_type_str",
     );
     assert_eq!(stdout_of(&output), "Hello\nHello\n", "{output:?}");
+}
+
+/// A function annotated `-> str` returns an interpolation: the string box
+/// crosses the function boundary as the result of the function (AZ-0199),
+/// and the caller prints it.
+#[test]
+fn a_computed_string_is_returned_by_a_str_function_natively() {
+    let output = native_source(
+        "fn greet(name: str) -> str\n    return$\"Hello, $name\"\n? greet(\"Ann\")\n",
+        "return_type_str_computed",
+    );
+    assert_eq!(stdout_of(&output), "Hello, Ann\n", "{output:?}");
 }
