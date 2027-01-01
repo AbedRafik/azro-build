@@ -915,25 +915,48 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
 
 /// The truthiness of a `str` is `len != 0` (AZ-0213): the `truthy` of a
 /// `str` constant held in the function, the borrowed pair, lowers as one
-/// comparison of its length with zero, and no service. A `str` that crossed
+/// comparison of its length with zero, and no service (the declaration of
+/// R54 is in every module; its call is what counts). A `str` that crossed
 /// a boundary is its box: the translation reads its length through
 /// `str.len`, a raising row (see
 /// `the_shifts_the_null_value_and_a_str_result_lower`).
 #[test]
 fn the_truthiness_of_a_str_constant_is_its_length_against_zero() {
     let _guard = lock();
+    for text in ["x", ""] {
+        // The truthiness of a str: a function returns it, so it is built.
+        let mut f = FnBuilder::new("f", &[], Type::Bool);
+        let constant = f.cstr(text);
+        let condition = f.truthy(&constant);
+        f.ret(Some(&condition));
+        let lowered = text_of(&module("m", vec![f.finish()]));
+        assert!(lowered.contains("icmp ne i64 "), "{text:?}: {lowered}");
+        assert!(lowered.contains(", 0"), "{text:?}: {lowered}");
+        assert!(
+            !lowered.contains("call i64 @azro_str_len("),
+            "{text:?}: {lowered}"
+        );
+    }
+}
 
-    // The truthiness of a str.
-    let mut f = FnBuilder::new("module", &[], Type::None);
-    let text = f.cstr("x");
-    f.truthy(&text);
+/// A `str` that crossed a boundary is its box, and `truthy` raises nothing: a
+/// box at `truthy` stays refused by the lowering, where the translation reads
+/// it through the raising row of `str.len` (AZ-0213).
+#[test]
+fn the_truthiness_of_a_str_box_stays_refused_by_the_lowering() {
+    let _guard = lock();
+    let options = options("refused-str-box", Optimization::None);
+    let mut f = FnBuilder::new("f", &[("s", Type::Str)], Type::None);
+    let s = ValueId::new("s".to_owned());
+    f.truthy(&s);
     f.ret(None);
-    let lowered = text_of(&module("m", vec![f.finish()]));
-    assert!(
-        lowered.contains("icmp ne i64") || lowered.contains("i1 true"),
-        "{lowered}"
+    let mut m = FnBuilder::new("module", &[], Type::None);
+    m.ret(None);
+    assert_refused(
+        refused(&module("m", vec![f.finish(), m.finish()]), &options),
+        "truthy",
+        "@f/entry/0",
     );
-    assert!(!lowered.contains("str_len"), "{lowered}");
 }
 
 /// The structural verifier runs first: an invalid module never reaches LLVM.
