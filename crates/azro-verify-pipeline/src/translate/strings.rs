@@ -480,3 +480,97 @@ impl Builder<'_> {
         }
     }
 }
+
+impl<'a> Builder<'a> {
+    /// Whether `value` is defined by a `str` constant of the function: the
+    /// borrowed pair of the lowering (ABI 3.2). Every other `str` value (a
+    /// parameter, a block parameter, a call result, a built string) is its
+    /// box (ABI 3.3).
+    pub(super) fn is_str_constant(&self, value: &ValueId) -> bool {
+        self.current
+            .instrs
+            .iter()
+            .chain(self.blocks.iter().flat_map(|block| &block.instrs))
+            .any(|instruction| {
+                instruction.result.as_ref() == Some(value)
+                    && matches!(instruction.op, Op::ConstStr(_))
+            })
+    }
+    /// Whether the module-level binding `name` holds a string, as
+    /// [`ModuleBinding::holds_string`] states it: [`Self::module_load`] records
+    /// the box of the binding among the loaded strings, and [`Self::for_list`]
+    /// takes the loop over its characters.
+    pub(super) fn module_binding_is_string(&self, name: &str) -> bool {
+        self.module_binding(name)
+            .is_some_and(|binding| binding.holds_string())
+    }
+    /// A string the translation knows: a `str` value, a built string, or the
+    /// box of a module-level binding that holds a string, which a function
+    /// reads (the decisions (556) and (561)). The services of a string take each: `len`, the
+    /// index, the slice, the methods, the repetition and the loop.
+    pub(super) fn is_string(&self, value: &ValueId) -> bool {
+        self.is_proven_string(value) || self.loaded_strings.contains(value)
+    }
+    /// A string box the string plan of the Typed IR proves on every edge
+    /// (its rules 1, 2 and 8): a `str` value, which its `box` makes a static
+    /// string box, or a built string. The concatenation, the six comparisons
+    /// and the interpolation join one alone: the plan proves nothing of the
+    /// read of a slot, so a box read from a module-level binding stays out.
+    pub(super) fn is_proven_string(&self, value: &ValueId) -> bool {
+        self.type_of(value) == Type::Str || self.built_strings.contains(value)
+    }
+    /// The concatenation of two strings (slice 3): each operand as a box,
+    /// `box -> dynamic` for a `str` value and the box of a `dynamic` one,
+    /// then `dyn.binop AZOP_ADD` on the two boxes (4.11), which the backend
+    /// lowers through R18. The result has the type `dynamic` and is recorded
+    /// as a string, so it prints as a box and concatenates again. It crosses
+    /// a function boundary as the rule of the handle says (AZ-0140): the
+    /// callee releases nothing, the caller owns the handle; a parameter
+    /// annotated `str` receives it when the caller proves it a string box
+    /// on every edge.
+    ///
+    /// Inside a `mem explicit` function the concatenation is refused by name
+    /// (AZ-0145, the decision (226); V39-1 of VERIFY-39; the
+    /// section 1.1 of `HYBRID_MEMORY_AND_AI_VERIFICATION.md`: no collector
+    /// executes on the call path of an explicit program). It creates a
+    /// managed object, a string on the managed heap, and its lowering puts
+    /// the services R18 and R19 on the call path of the function. This is
+    /// the single place the concatenation is built, so a binding, an
+    /// argument of a call and an augmented assignment are all refused here,
+    /// before anything is emitted for it.
+    pub(super) fn string_concatenation(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        span: Span,
+    ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(mem_managed(
+                "the concatenation of two strings with `+` or `+=`",
+                span,
+            ));
+        }
+        let lhs = if self.type_of(&lhs) == Type::Str {
+            self.boxed_as(&lhs, Type::Dynamic, span)
+        } else {
+            lhs
+        };
+        let rhs = if self.type_of(&rhs) == Type::Str {
+            self.boxed_as(&rhs, Type::Dynamic, span)
+        } else {
+            rhs
+        };
+        let result = self.compute_typed(
+            "t",
+            Op::DynBinop {
+                op: OperatorCode::Add,
+                lhs,
+                rhs,
+            },
+            Type::Dynamic,
+            span,
+        );
+        self.built_strings.insert(result.clone());
+        Ok(result)
+    }
+}
