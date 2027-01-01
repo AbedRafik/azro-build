@@ -191,8 +191,10 @@ fn raised_fault(code: ErrorCode) -> (&'static str, &'static str) {
 /// What the path summary decides for a site on one path.
 enum Decision {
     Proven(Vec<Evidence>),
-    /// The fault `what`; its code is read from the goal certified.
-    Violation(Box<Proof>, Witness, &'static str),
+    /// The fault `what`; its code is read from the goal certified. `case`
+    /// names the case of a hypothesis under which the fault was certified,
+    /// when the site was decided under its cases.
+    Violation(Box<Proof>, Witness, &'static str, Option<String>),
     Unknown(Limit),
 }
 
@@ -252,7 +254,7 @@ pub(crate) fn decide(
         } else {
             let decisions: Vec<Decision> = sites
                 .iter()
-                .map(|site| decide_site(site, kind, &types, &mut prover))
+                .map(|site| under_the_cases(site, kind, &types, &mut prover, &names))
                 .collect();
             combine(decisions, &names)
         };
@@ -413,7 +415,7 @@ fn reachable(
     let mut facts = path.facts.clone();
     facts.push(fact);
     match witness(&facts, types) {
-        Some(assignment) => Decision::Violation(Box::new(proof), assignment, what),
+        Some(assignment) => Decision::Violation(Box::new(proof), assignment, what, None),
         None => Decision::Unknown(Limit::Reachability),
     }
 }
@@ -422,13 +424,15 @@ fn reachable(
 /// the smallest, then their neighbours, in the order of the search.
 const BOUNDS: [i64; 4] = [i64::MAX, i64::MIN, i64::MAX - 1, i64::MIN + 1];
 
-/// The fault of an expression at the bounds of `int` (D3): when the facts of
-/// the path bound no parameter, the fault sits at the smallest or the
-/// greatest int, or at their neighbours. Each parameter the expression reads
-/// takes a bound in turn, the others the value 0; when the kernel certifies
-/// the fault of the value so obtained, and an assignment of the parameters
-/// at those values satisfies every fact of the path, the fault is a
-/// violation.
+/// The fault of an expression at the bounds of `int` (D3, completed by the
+/// decision (570)): when the facts of the path bound no parameter, the
+/// fault sits at the smallest or the greatest int, or at their neighbours.
+/// An expression that reads two parameters is grounded at each pair of
+/// bounds of the two, sixteen at most; then each parameter takes a bound in
+/// turn, the others the value 0. When the kernel certifies the fault of the
+/// value so obtained, and an assignment of the parameters at those values
+/// satisfies every fact of the path, the fault is a violation. A parameter
+/// more than two keeps the second rule alone: a limit by name.
 fn at_the_bounds(
     expression: &Expr,
     path: &Path,
@@ -436,35 +440,176 @@ fn at_the_bounds(
     prover: &mut Prover,
 ) -> Option<Decision> {
     let read = levels(expression);
-    if read.is_empty() {
-        return None;
-    }
     let int_params: Vec<bool> = types.iter().map(|t| *t == IrType::Int).collect();
-    let ctx = path.check_ctx();
-    for &level in &read {
-        for bound in BOUNDS {
-            let value_of = |l: Level| if l == level { bound } else { 0 };
-            let grounded = substitute(expression, value_of);
-            for fault in [
-                lt(Expr::Int(i64::MAX), grounded.clone()),
-                lt(grounded.clone(), Expr::Int(i64::MIN)),
-            ] {
-                let Ok(proof) = prover.prove(&fault, &ctx) else {
-                    continue;
-                };
-                let mut pinned = path.clone();
-                for &l in &read {
-                    pinned.add_fact(eq(Expr::Var(l), Expr::Int(value_of(l))), &int_params);
-                }
-                if let violation @ Decision::Violation(..) =
-                    reachable(proof, fault, &pinned, types, "integer overflow")
-                {
+    if let [first, _] = read.as_slice() {
+        for &left in &BOUNDS {
+            for &right in &BOUNDS {
+                let value_of = |l: Level| if l == *first { left } else { right };
+                if let Some(violation) = at_a_grounding(
+                    expression,
+                    &read,
+                    path,
+                    types,
+                    prover,
+                    &int_params,
+                    value_of,
+                ) {
                     return Some(violation);
                 }
             }
         }
     }
+    for &level in &read {
+        for bound in BOUNDS {
+            let value_of = |l: Level| if l == level { bound } else { 0 };
+            if let Some(violation) = at_a_grounding(
+                expression,
+                &read,
+                path,
+                types,
+                prover,
+                &int_params,
+                value_of,
+            ) {
+                return Some(violation);
+            }
+        }
+    }
     None
+}
+
+/// The fault of the expression grounded under `value_of`: the kernel
+/// certifies it, and an assignment of the parameters at those values
+/// satisfies every fact of the path.
+fn at_a_grounding(
+    expression: &Expr,
+    read: &[Level],
+    path: &Path,
+    types: &[IrType],
+    prover: &mut Prover,
+    int_params: &[bool],
+    value_of: impl Fn(Level) -> i64 + Copy,
+) -> Option<Decision> {
+    let grounded = substitute(expression, value_of);
+    let ctx = path.check_ctx();
+    for fault in [
+        lt(Expr::Int(i64::MAX), grounded.clone()),
+        lt(grounded.clone(), Expr::Int(i64::MIN)),
+    ] {
+        let Ok(proof) = prover.prove(&fault, &ctx) else {
+            continue;
+        };
+        let mut pinned = path.clone();
+        for &l in read {
+            pinned.add_fact(eq(Expr::Var(l), Expr::Int(value_of(l))), int_params);
+        }
+        if let violation @ Decision::Violation(..) =
+            reachable(proof, fault, &pinned, types, "integer overflow")
+        {
+            return Some(violation);
+        }
+    }
+    None
+}
+
+/// The two sides of a hypothesis `a != b` over the integers: the encoding
+/// of the elaboration, `a <= b -> a < b`, read back. Its two cases are
+/// `b < a` and `a < b`.
+fn disequality(fact: &Prop) -> Option<(Expr, Expr)> {
+    if let Prop::Implies(low, high) = fact
+        && let Prop::Le(a, b) = low.as_ref()
+        && let Prop::Lt(c, d) = high.as_ref()
+        && a == c
+        && b == d
+    {
+        Some(((**a).clone(), (**b).clone()))
+    } else {
+        None
+    }
+}
+
+/// Decides a site under the cases of a hypothesis of its path (the decision
+/// (570)): a `requires y != 0` is two hypotheses, `0 < y` and `y < 0`, and a
+/// site whose obligation reads a parameter of the disequality is decided
+/// once under each — PROVEN only when both cases are proven, a VIOLATION
+/// when the kernel certifies the fault in either, and the message names the
+/// case. Without such a hypothesis the site is decided as it stands.
+fn under_the_cases(
+    site: &Site,
+    kind: SiteKind,
+    types: &[IrType],
+    prover: &mut Prover,
+    names: &[String],
+) -> Decision {
+    let read_of = |value: &Sym| match value {
+        Sym::Int(e) => levels(e),
+        Sym::Bool(_) | Sym::Tainted(_) => Vec::new(),
+    };
+    let read: Vec<Level> = match kind {
+        SiteKind::Division => read_of(&site.rhs),
+        SiteKind::Arithmetic => [read_of(&site.lhs), read_of(&site.rhs)].concat(),
+    };
+    let sides = |(a, b): &(Expr, Expr)| [levels(a), levels(b)].concat();
+    let Some((a, b)) = site.path.facts.iter().find_map(|fact| {
+        disequality(fact).filter(|pair| sides(pair).iter().any(|l| read.contains(l)))
+    }) else {
+        return decide_site(site, kind, types, prover);
+    };
+    let cases = [
+        (
+            lt(b.clone(), a.clone()),
+            format!("{} < {}", show(&b, names), show(&a, names)),
+        ),
+        (
+            lt(a.clone(), b.clone()),
+            format!("{} < {}", show(&a, names), show(&b, names)),
+        ),
+    ];
+    let int_params: Vec<bool> = types.iter().map(|t| *t == IrType::Int).collect();
+    let mut evidence: Vec<Evidence> = Vec::new();
+    let mut unknown: Option<Limit> = None;
+    for (case, named) in cases {
+        let mut cased = site.clone();
+        cased.path.add_fact(case, &int_params);
+        match in_case(decide_site(&cased, kind, types, prover), Some(named)) {
+            violation @ Decision::Violation(..) => return violation,
+            Decision::Proven(parts) => evidence.extend(parts),
+            Decision::Unknown(limit) => unknown = Some(limit),
+        }
+    }
+    match unknown {
+        Some(limit) => Decision::Unknown(limit),
+        None => Decision::Proven(evidence),
+    }
+}
+
+/// A decision under a case: a violation names it.
+fn in_case(decision: Decision, case: Option<String>) -> Decision {
+    match decision {
+        Decision::Violation(proof, assignment, what, _) => {
+            Decision::Violation(proof, assignment, what, case)
+        }
+        other => other,
+    }
+}
+
+/// An expression as a message reads it, with the names of the parameters.
+fn show(e: &Expr, names: &[String]) -> String {
+    match e {
+        Expr::Int(v) => v.to_string(),
+        Expr::Bool(b) => b.to_string(),
+        Expr::Var(l) => names
+            .get(*l as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("parameter of index {l}")),
+        Expr::Neg(a) => format!("-{}", show(a, names)),
+        Expr::Not(a) => format!("not {}", show(a, names)),
+        Expr::Add(a, b) => format!("{} + {}", show(a, names), show(b, names)),
+        Expr::Sub(a, b) => format!("{} - {}", show(a, names), show(b, names)),
+        Expr::Mul(a, b) => format!("{} * {}", show(a, names), show(b, names)),
+        Expr::And(a, b) => format!("{} and {}", show(a, names), show(b, names)),
+        Expr::Or(a, b) => format!("{} or {}", show(a, names), show(b, names)),
+    }
 }
 
 /// The expression with its parameters replaced by their values under
@@ -555,7 +700,7 @@ fn first_limit(a: Limit, b: Limit) -> Limit {
 /// choice of the analysis, never a value of the program.
 fn combine(decisions: Vec<Decision>, names: &[String]) -> Outcome {
     for decision in &decisions {
-        if let Decision::Violation(proof, assignment, what) = decision {
+        if let Decision::Violation(proof, assignment, what, case) = decision {
             let code = match &proof.goal {
                 Prop::Lt(_, _) => "AZ-V-INT-OVERFLOW",
                 _ => "AZ-V-DIV-ZERO",
@@ -565,11 +710,15 @@ fn combine(decisions: Vec<Decision>, names: &[String]) -> Outcome {
                     limit: Limit::Kernel("the certificate has no digest".to_owned()),
                 };
             };
+            let under = match case {
+                Some(case) => format!(", under the case `{case}`"),
+                None => String::new(),
+            };
             return Outcome::Violation {
                 diagnostic: Diagnostic::new(
                     code,
                     format!(
-                        "{what}: {} reaches the instruction; certificate {digest} ({via}) checked by the kernel",
+                        "{what}: {} reaches the instruction; certificate {digest} ({via}) checked by the kernel{under}",
                         assignment.representative_path(names),
                     ),
                 ),
