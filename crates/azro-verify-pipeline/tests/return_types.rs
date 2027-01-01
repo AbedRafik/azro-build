@@ -10,7 +10,7 @@
 
 use azro_ir::printer::print_module;
 use azro_ir::verify::verify_module;
-use azro_ir::{Function, Instruction, Module, Op, Terminator, Type, ValueId};
+use azro_ir::{Function, Module, Op, Terminator, Type, ValueId};
 use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
 
 /// A literal, a parameter typed `str`, and a call of a `-> str` function
