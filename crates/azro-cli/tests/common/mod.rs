@@ -13,7 +13,7 @@
 /// whatever the program holds, the refusal of the build.
 #[cfg(feature = "llvm23-1")]
 pub fn outside(function: &str, construct: &str, file: &str, line: u32, column: u32) -> String {
-    let name = Path::new(file)
+    let name = std::path::Path::new(file)
         .file_name()
         .map_or(file, |name| name.to_str().unwrap_or(file));
     format!("{name}:{line}:{column}: error: {construct}\n  in {function}\n")
