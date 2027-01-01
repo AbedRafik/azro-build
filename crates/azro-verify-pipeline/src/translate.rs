@@ -360,6 +360,7 @@ mod nested_function;
 mod pipeline;
 mod raise_text;
 mod slice_step;
+mod string_paths;
 mod strings;
 
 /// Why the translation of a function stops: a construct outside the subset,
@@ -1723,6 +1724,12 @@ fn translate_in(
         builder.terminate(Terminator::Ret { value: None, loc });
         script.return_(None, lines.position(span.end));
     }
+    // The proof of the parameters of every loop of the function is settled
+    // now that the function is built; a use of one that waited is answered
+    // (AZ-0200).
+    builder
+        .refuse_unproven_string_uses()
+        .map_err(Refusal::Outside)?;
     let returned = std::mem::take(&mut builder.returned);
     let returned_none = builder.returned_none;
     let returned_unknown = builder.returned_unknown;
@@ -3010,6 +3017,10 @@ struct Builder<'a> {
     /// The values the translation knows to be strings at run time although
     /// their type is `dynamic`: the results of a concatenation (slice 3).
     built_strings: HashSet<ValueId>,
+    /// The proof that a value is a string box on every path reaching a use,
+    /// which admits `len` and an index to the services of a string
+    /// (AZ-0200; `translate/string_paths.rs`).
+    string_paths: string_paths::StringPaths,
     /// The boxes of the module-level bindings typed `str` a function reads
     /// (the decision (556)): strings for the services of a string, which the
     /// string plan of the Typed IR proves nothing of, the read of a slot
@@ -3229,6 +3240,7 @@ impl<'a> Builder<'a> {
             provisional,
             unknown: HashSet::new(),
             built_strings: HashSet::new(),
+            string_paths: string_paths::StringPaths::default(),
             loaded_strings: HashSet::new(),
             lists,
             tuples: HashSet::new(),
@@ -3362,6 +3374,11 @@ impl<'a> Builder<'a> {
                 }
                 _ => read,
             };
+            // A `str` the lambda captures is read as the string box the
+            // environment holds: a string for `len` and an index (AZ-0200).
+            if *ty == Type::Str {
+                self.note_captured_string(value.clone());
+            }
             self.env.insert(name.clone(), value);
         }
     }
@@ -3602,6 +3619,9 @@ impl<'a> Builder<'a> {
         if let Some(counter) = counter {
             args.insert(0, counter);
         }
+        // The back edge passes the carried names their values: the proof of
+        // a loop parameter reads them (AZ-0200).
+        self.note_string_back_edge(args[skip..].to_vec());
         Ok(args)
     }
 
@@ -3774,6 +3794,19 @@ impl<'a> Builder<'a> {
             else_edge,
             loc,
         });
+        // The loop carries names: the proof of its parameters, a string box
+        // on every path, is decided by its entry, its back edges and its
+        // breaks (AZ-0200). The counter of a `repeat` or a `for` is no
+        // carried name.
+        let counter_first = usize::from(total.is_some());
+        self.open_string_loop(
+            head_params[counter_first..]
+                .iter()
+                .map(|param| param.name.clone())
+                .collect(),
+            exit_params.iter().map(|param| param.name.clone()).collect(),
+            carried.iter().map(|name| before[name].clone()).collect(),
+        );
         self.loops.push(Loop {
             head: head.clone(),
             head_params,
@@ -3860,6 +3893,7 @@ impl<'a> Builder<'a> {
             });
         }
         self.loops.pop();
+        self.close_string_loop();
         self.start(exit);
         self.current.params = exit_after;
         self.env = before;
@@ -4047,10 +4081,12 @@ impl<'a> Builder<'a> {
             let carried = loopy.carried.clone();
             let params = loopy.exit_params.clone();
             let keyword = loopy.keyword;
-            (
-                loopy.exit.clone(),
-                self.loop_args(&carried, &params, keyword)?,
-            )
+            let exit = loopy.exit.clone();
+            let args = self.loop_args(&carried, &params, keyword)?;
+            // The break passes its values to the exit parameters: the proof
+            // of an exit parameter reads them (AZ-0200).
+            self.note_string_break(args.clone());
+            (exit, args)
         } else {
             (loopy.head.clone(), self.back_edge_args()?)
         };
@@ -5999,6 +6035,9 @@ impl<'a> Builder<'a> {
                     } else if self.is_string(left_value) || self.is_string(right_value) {
                         self.loaded_strings.insert(value.clone());
                     }
+                    // The two values the edges pass: proved a string box on
+                    // every path when both are (AZ-0200).
+                    self.note_string_join(value.clone(), left_value.clone(), right_value.clone());
                     left_args.push(left_value.clone());
                     right_args.push(right_value.clone());
                     // A2: a binding of an owner local is known to the lowering
@@ -6195,6 +6234,9 @@ impl<'a> Builder<'a> {
         } else if string {
             self.loaded_strings.insert(value.clone());
         }
+        // The values the two edges pass: proved a string box on every path
+        // when both are (AZ-0200).
+        self.note_string_join(value.clone(), then_arg.clone(), else_arg.clone());
         let jump = |args| Terminator::Jump {
             target: end.clone(),
             args,
@@ -7581,8 +7623,10 @@ impl<'a> Builder<'a> {
         // The refusal of the domain comes first, then that of a `str` object
         // or of a scalar, as before.
         // The index of a string the translation knows is `str.get`
-        // (AZ-0164); a box of another kind than a string follows the list.
-        if self.is_string(&value) || self.type_of(&value) == Type::Str {
+        // (AZ-0164): admitted when proved a string box on every path,
+        // refused by name otherwise (AZ-0200); a box of another kind than a
+        // string follows the list.
+        if self.string_service_operand(&value, object, "an index", span)? {
             return self.string_index(&value, index, span, script);
         }
         self.list_domain("an index of a list", span)?;
@@ -8670,8 +8714,9 @@ impl<'a> Builder<'a> {
                 ));
             }
             // A string the translation knows counts its scalar values
-            // through R54 (AZ-0164).
-            if self.is_string(&list) || self.type_of(&list) == Type::Str {
+            // through R54 (AZ-0164): admitted when proved a string box on
+            // every path, refused by name otherwise (AZ-0200).
+            if self.string_service_operand(&list, &args[0], "a `len`", expr.span)? {
                 return self.string_len(&list, expr.span);
             }
             if self.lists.contains(&list) || (self.is_box(&list) && !self.is_string(&list)) {
