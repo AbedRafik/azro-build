@@ -59,6 +59,10 @@
 //!   a start while it lives is idempotent; [`shutdown`] stops its GC workers
 //!   and joins them under a watchdog, and a start after it is refused at
 //!   once, by name, before any lock, join or collection (AZ-0179).
+//! - **One bound state per thread**: a thread parks one state and blocks for
+//!   the pause, so [`bind`] refuses a second state on a thread that holds one
+//!   by name, and [`unbind`] marks its entry, which every pause then skips
+//!   (AZ-0197).
 //!
 //! On a target MMTk does not implement, the heap fails closed: every entry
 //! refuses with [`HeapError::UnsupportedTarget`].
