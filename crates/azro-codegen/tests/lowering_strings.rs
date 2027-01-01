@@ -1507,7 +1507,7 @@ fn a_call_whose_result_is_overwritten_in_a_loop_releases_the_handle_before_its_t
 #[test]
 fn a_str_call_of_a_static_callee_in_a_loop_opens_no_slot_and_names_no_release() {
     let _guard = lock();
-    let source = "fn pick(n)\n    if n\n        return \"zed\"\n    return \"abc\"\nlet i = 0\nwhile i < 3\n\
+    let source = "fn pick(n)\n    if n\n        return \"zed\"\n    return \"abc\"\nlet i = 0\nwhile i < 3\n    \
                   let s = pick(i)\n    ? s\n    i = i + 1\n";
     let options = source::options("loop_str_call_static");
     let compiled =
