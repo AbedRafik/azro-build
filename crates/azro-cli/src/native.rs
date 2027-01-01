@@ -232,37 +232,25 @@ const NOTHING_BUILT_NOTHING_RUNS: &str = "nothing is built and nothing runs";
 
 /// The refusal of a file, or of a unit, of which the translation reports
 /// constructs outside the subset the native compiler builds: a summary,
-/// ended by `consequence` when the command states what it refuses; `None`
-/// for `run` and `build`, whose next step says it. The diagnostics
+/// ended by `consequence`, what the command refuses. The diagnostics
 /// themselves are printed before it ([`translation_lines`]): one per
 /// construct, in the form of the discovery, with the function that holds it
 /// and its position.
 pub fn outside(
     input: &Path,
     diagnostics: &[azro_verify_pipeline::TranslationDiagnostic],
-    consequence: Option<&str>,
+    consequence: &str,
 ) -> Failure {
     let count = diagnostics.len();
-    let constructs = if count == 1 {
-        "a construct".to_owned()
-    } else {
-        format!("{count} constructs")
+    let constructs = match count {
+        1 => "a construct".to_owned(),
+        count => format!("{count} constructs"),
     };
-    let mut what = format!(
-        "{}: {constructs} outside the subset the native compiler builds",
+    Failure::new(format!(
+        "{}: {constructs} outside the subset the native compiler builds; {consequence}",
         input.display()
-    );
-    if let Some(consequence) = consequence {
-        what.push_str("; ");
-        what.push_str(consequence);
-    }
-    Failure {
-        what,
-        place: None,
-        excerpt: None,
-        cause: None,
-        next_step: "remove the construct, then rerun the command".to_owned(),
-    }
+    ))
+    .with_next_step("remove the construct, then rerun the command")
 }
 
 /// The diagnostics of a `mem explicit` function the ownership analysis
@@ -514,7 +502,7 @@ impl StaticRefusal {
         match error {
             TranslateError::Outside(diagnostics) => Self {
                 lines: translation_lines(input, &diagnostics),
-                failure: outside(input, &diagnostics, Some(NO_ARTIFACT_PERMITTED)),
+                failure: outside(input, &diagnostics, NO_ARTIFACT_PERMITTED),
             },
             TranslateError::Ownership(refusal) => Self {
                 lines: Vec::new(),
@@ -612,7 +600,14 @@ fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &
             error: TranslateError::Outside(diagnostics),
         } => {
             print_lines(&translation_lines(file, diagnostics), false);
-            outside(file, diagnostics, None)
+            // The entry as the command was given it: the consequence of the
+            // command; any other unit: the consequence of the program.
+            let on_file = if file.as_path() == entry {
+                on_entry
+            } else {
+                consequence
+            };
+            outside(file, diagnostics, on_file)
         }
         ProgramError::Translate {
             file,

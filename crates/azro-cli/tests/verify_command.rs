@@ -748,7 +748,9 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
         assert!(!ok, "`run` exits 1: {out}{err}");
         assert!(out.is_empty(), "the program is not executed: {out}");
         assert!(
-            err.starts_with(&format!("{diagnostic}{refused}\n")),
+            err.starts_with(&format!(
+                "{diagnostic}{refused}; the file is not executed\n"
+            )),
             "{err}"
         );
     }
