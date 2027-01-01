@@ -23,13 +23,13 @@ pub const PROGRAM_ENTRY: &str = "azro_program_main";
 /// module references it ([`ABI_VERSION_1`]), so a generated object does not
 /// link against a runtime of another major version.
 pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
-/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.4
-/// since the methods of a string R60 to R62 (AZ-0171; the decision (542)),
-/// after 1.3 for the services of a string R52 to R55 (AZ-0164; the decisions
+/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.5
+/// since the code point of a string R63 (AZ-0325), after 1.4 for the methods of
+/// a string R60 to R62 (AZ-0171; the decision (542)), after 1.3 for the services of a string R52 to R55 (AZ-0164; the decisions
 /// (495) and (521)), 1.2 for R56 to R59 (AZ-0165) and 1.1 for the services
 /// R46 to R50 and the code 19 of the class (AZ-0158): each addition takes a
 /// minor version.
-pub const ABI_VERSION_1: i32 = 65540;
+pub const ABI_VERSION_1: i32 = 65541;
 
 /// R3, `print` of one value; also the print of a managed string, whose box
 /// of kind `AZVK_STR` the service reads through its handle (rule M7).
@@ -102,6 +102,14 @@ pub const R61_STR_SPLIT: &str = "azro_str_split";
 pub const R61_DECLARE: &str = "declare i32 @azro_str_split(ptr, ptr, ptr, ptr)";
 pub const R62_STR_FIND: &str = "azro_str_find";
 pub const R62_DECLARE: &str = "declare i32 @azro_str_find(ptr, ptr, ptr, ptr)";
+/// R63, the code point of the first scalar value (AZ-0325): `azro_status_t
+/// azro_str_ord(azro_thread_t* ctx, const azro_value_t* s, int64_t* out)`.
+/// The string box `s` is static or managed; `*out` receives the `int64_t` of
+/// the code point of its first scalar value. An empty string is the error 17
+/// (`index out of range: 0, length 0`); a box of another kind is the error 8
+/// (`expected str, got <type>`). It allocates nothing and never collects.
+pub const R63_STR_ORD: &str = "azro_str_ord";
+pub const R63_DECLARE: &str = "declare i32 @azro_str_ord(ptr, ptr, ptr)";
 /// R56, the keys of a dict (AZ-0165): `azro_status_t azro_dict_keys(azro_thread_t*
 /// ctx, const azro_value_t* dict, azro_value_t* out)`. A new list of the keys
 /// of the dict box, a snapshot, rooted in a new handle; the error 8 for a box
@@ -654,7 +662,11 @@ mod tests {
             R62_DECLARE,
             "declare i32 @azro_str_find(ptr, ptr, ptr, ptr)"
         );
-        assert_eq!(ABI_VERSION_1, 65540);
+        // The code point of a string (AZ-0325): R63, the next free number,
+        // and the marker 1.5.
+        assert_eq!(R63_STR_ORD, "azro_str_ord");
+        assert_eq!(R63_DECLARE, "declare i32 @azro_str_ord(ptr, ptr, ptr)");
+        assert_eq!(ABI_VERSION_1, 65541);
         // The conversions of the built-ins (AZ-0165): R56 to R59.
         assert_eq!(R56_DICT_KEYS, "azro_dict_keys");
         assert_eq!(R56_DECLARE, "declare i32 @azro_dict_keys(ptr, ptr, ptr)");

@@ -96,6 +96,8 @@ pub const ACCEPTED_L1: &[&str] = &[
     "float_nan_comparisons",
     // The loop over a dict and the built-in conversions (AZ-0165).
     "for_dict",
+    // The code point of the first scalar value of a string (AZ-0325).
+    "string_escape_forms",
     "syntax_type_and_conversion",
     "string_comparisons",
     "string_literals",

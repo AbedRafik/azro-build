@@ -504,6 +504,7 @@ struct Abi<'ctx> {
     str_upper: FunctionValue<'ctx>,
     str_split: FunctionValue<'ctx>,
     str_find: FunctionValue<'ctx>,
+    str_ord: FunctionValue<'ctx>,
     /// R56 to R59 (AZ-0165): the keys of a dict, the name of a kind, the
     /// conversions to an `int` and to a `float`.
     dict_keys: Option<FunctionValue<'ctx>>,
@@ -802,6 +803,15 @@ impl<'ctx> Abi<'ctx> {
             Self::fn_type(
                 &void,
                 &[ptr.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let str_ord = module.add_function(
+            abi::R63_STR_ORD,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into()],
                 Some(i32.into()),
             ),
             None,
@@ -1137,6 +1147,7 @@ impl<'ctx> Abi<'ctx> {
             str_upper,
             str_split,
             str_find,
+            str_ord,
             dict_keys: None,
             type_name: None,
             str_parse_int: None,
@@ -1216,6 +1227,7 @@ fn raises(op: &Op) -> bool {
             | Op::StrUpper { .. }
             | Op::StrSplit { .. }
             | Op::StrFind { .. }
+            | Op::StrOrd { .. }
             | Op::DictKeys { .. }
             | Op::TypeName { .. }
             | Op::StrParseInt { .. }
@@ -4838,6 +4850,37 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(Val::Int(found))
     }
 
+    /// `str.ord` (AZ-0325): R63 with the string box in a slot; the status,
+    /// then the `int64_t` of the code point of the first scalar value.
+    fn str_ord(
+        &mut self,
+        string: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let string = self.string_box(string, position)?;
+        let string = self.box_slot(string, "str.a.", position)?;
+        let out = self.entry_alloca(self.abi.i64, "str.ord.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.str_ord,
+                &[self.ctx().into(), string.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R63 returns the error 17 for an empty string and the error 8 for a
+        // box that is no string; it allocates nothing.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let code = self
+            .builder
+            .build_load(self.abi.i64, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        Ok(Val::Int(code))
+    }
+
     /// `str.split` (AZ-0171): R61 with the string box and the separator box
     /// in slots; the status is tested before the box is read, and the handle
     /// of the new list goes to the slot of the result, as `list.new` stores
@@ -7164,6 +7207,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             Op::StrFind { string, needle } => {
                 let value = self.str_find(string, needle, &name, position)?;
+                define(self, value);
+            }
+            // The code point of the first scalar value (AZ-0325): R63.
+            Op::StrOrd { string } => {
+                let value = self.str_ord(string, &name, position)?;
                 define(self, value);
             }
             // The conversions of the built-ins (AZ-0165): R56 to R59.

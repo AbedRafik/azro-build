@@ -560,6 +560,7 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         StrGet { string, index } | StrRepeat { string, count: index } => vec![string, index],
         StrSlice { string, start, stop, step } => vec![string, start, stop, step],
         StrLen { string } | StrUpper { string } => vec![string],
+        StrOrd { string } => vec![string],
         StrSplit { string, separator } | StrFind { string, needle: separator } => {
             vec![string, separator]
         }

@@ -65,8 +65,8 @@ pub mod explicit;
 pub mod heap;
 mod strings;
 pub use strings::{
-    azro_str_find, azro_str_get, azro_str_len, azro_str_repeat, azro_str_slice, azro_str_split,
-    azro_str_upper,
+    azro_str_find, azro_str_get, azro_str_len, azro_str_ord, azro_str_repeat, azro_str_slice,
+    azro_str_split, azro_str_upper,
 };
 
 pub use conversions::{azro_str_parse_float, azro_str_parse_int, azro_type_name};
@@ -88,8 +88,8 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// to R59 (AZ-0165) are additions too: the marker takes a second one, the
 /// services R52 to R55 of a string (AZ-0164; the decisions (495) and (521)) a
 /// third, and the methods of a string R60 to R62 (AZ-0171; the decision
-/// (542)) a fourth.
-pub const ABI_MINOR_VERSION: i32 = 4;
+/// (542)) a fourth, and the code point of a string R63 (AZ-0325) a fifth.
+pub const ABI_MINOR_VERSION: i32 = 5;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -5537,9 +5537,9 @@ mod tests {
         // to R59 (AZ-0165): the order of the merges decided the number. The
         // methods of a string, R60 to R62, are additions (AZ-0171; the
         // decision (542)): the marker takes the minor version 4.
-        assert_eq!(ABI_VERSION_1, 65540);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 4));
-        assert_eq!(azro_abi_version_1, 65540);
+        assert_eq!(ABI_VERSION_1, 65541);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 5));
+        assert_eq!(azro_abi_version_1, 65541);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 

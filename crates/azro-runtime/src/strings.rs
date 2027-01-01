@@ -873,3 +873,67 @@ pub unsafe extern "C" fn azro_str_find(
         err::OK
     })
 }
+
+/// R63: `azro_status_t azro_str_ord(azro_thread_t* ctx, const azro_value_t* s, int64_t* out)`
+/// (AZ-0325).
+///
+/// Writes to `*out`, on `AZ_OK` alone, the code point of the first scalar
+/// value of `s`, as the built-in `ord` of the retired interpreter answers. An
+/// empty string is `AZ_ERR_INDEX` (17) with ``index out of range: 0, length
+/// 0``, the error of `s[0]` on an empty string; a box of another kind is
+/// `AZ_ERR_TYPE` (8) with `expected str, got <type>`. The service allocates
+/// nothing and never collects (M3).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `s` points to a box
+/// borrowed for the call; `out` is the caller's 8-byte slot, written only on
+/// `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_str_ord(
+    ctx: *mut AzroThread,
+    s: *const AzroValue,
+    out: *mut i64,
+) -> i32 {
+    guarded(ctx, "azro_str_ord", || {
+        // SAFETY: `s` is null or points to a box borrowed for the call.
+        let operand = match unsafe { string_box(s) } {
+            Ok(operand) => operand,
+            Err(rejection) => {
+                return refused(ctx, "azro_str_ord", "string", rejection, expected_str);
+            }
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_str_ord received a null out pointer")),
+            );
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let read = match with_bytes(unsafe { &mut *ctx }, operand, first_code_point) {
+            Ok(read) => read,
+            Err(error) => return error.code(),
+        };
+        let code = match read {
+            Ok(code) => code,
+            Err(stop) => return stop.record(ctx),
+        };
+        // SAFETY: `out` is the caller's 8-byte slot.
+        unsafe { *out = code };
+        err::OK
+    })
+}
+
+/// The code point of the first scalar value of `bytes`: the error 17 of an
+/// index that names no scalar value when the string is empty.
+fn first_code_point(bytes: &[u8]) -> Result<i64, Stop> {
+    let len = scalars_of(bytes);
+    if len == 0 {
+        return Err(Stop::Index { index: 0, len: 0 });
+    }
+    let at = scalar_at(bytes, 0).ok_or(Stop::NotUtf8)?;
+    let scalar = scalar_bytes(bytes, at)?;
+    let text = std::str::from_utf8(scalar).map_err(|_| Stop::NotUtf8)?;
+    Ok(text.chars().next().map_or(0, |c| u32::from(c) as i64))
+}

@@ -1,5 +1,5 @@
 //! The conversions of the built-ins of the translation (AZ-0165): `int(x)`,
-//! `str(x)` and `type(x)`, the string case of `float(x)`, and the loop over a
+//! `str(x)`, `type(x)` and `ord(x)`, the string case of `float(x)`, and the loop over a
 //! dict, which iterates the snapshot of the keys of the dict that R56 builds.
 //!
 //! A value the translation knows to be a number converts as it did (`int` of
@@ -12,7 +12,7 @@ use azro_ast::{Expr, ExprKind, Span};
 use azro_ir::{Op, Type, UnaryOp as IrUnaryOp, ValueId};
 
 use super::{
-    Builder, INT_CONVERSION, STR_CONVERSION, Script, TYPE_NAME, describe_type, mem_managed,
+    Builder, INT_CONVERSION, ORD, STR_CONVERSION, Script, TYPE_NAME, describe_type, mem_managed,
 };
 use crate::Outside;
 
@@ -157,6 +157,40 @@ impl<'a> Builder<'a> {
             ));
         }
         Ok(self.compute_typed("t", Op::TypeName { operand: value }, Type::Dynamic, span))
+    }
+
+    /// `ord(s)` (AZ-0325): the code point of the first scalar value of the
+    /// string, `str.ord` (R63), as the retired interpreter answered. A string
+    /// the translation knows takes the service, which raises the error 17 on
+    /// an empty string at run time; anything else is refused by name.
+    pub(super) fn ord_conversion(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let [arg] = args else {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{ORD}` with {} arguments, where it takes one",
+                    args.len()
+                ),
+                span,
+            ));
+        };
+        let value = self.expr(arg, script)?;
+        let ty = self.type_of(&value);
+        let string = match ty {
+            Type::Str => self.boxed(&value, span),
+            Type::Dynamic if self.string_service_operand(&value, arg, "an `ord`", span)? => value,
+            _ => {
+                return Err(Outside::new(
+                    &format!("`ord` of {}", describe_type(&ty)),
+                    span,
+                ));
+            }
+        };
+        Ok(self.compute_typed("t", Op::StrOrd { string }, Type::Int, span))
     }
 
     /// The `str.parse_float` of the box `operand` (R59): the string case of

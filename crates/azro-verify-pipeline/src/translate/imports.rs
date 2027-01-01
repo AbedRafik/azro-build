@@ -33,6 +33,10 @@ pub(super) const STR_CONVERSION: &str = "str";
 /// value (R57).
 pub(super) const TYPE_NAME: &str = "type";
 
+/// The built-in `ord` (AZ-0325): `ord(s)` is the code point of the first
+/// scalar value of the string (R63).
+pub(super) const ORD: &str = "ord";
+
 /// The built-in `len` (AZ-0099, slice 4b): the length of a list the
 /// translation knows is the service R24; of any other value it stays a call
 /// of a built-in function, which no service answers.
@@ -54,6 +58,7 @@ const BUILTINS: &[&str] = &[
     INT_CONVERSION,
     STR_CONVERSION,
     TYPE_NAME,
+    ORD,
     RELEASE,
     RANGE,
 ];
