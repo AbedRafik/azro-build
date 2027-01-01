@@ -1236,7 +1236,7 @@ fn translate_plain(
                     // the clauses of a verified file are erased above, and an
                     // `unsafe contract` clause activates its file.
                     diagnostics.push(at(
-                        "a contract clause without the directive `@verify` (the error E-VFY-DIRECTIVE)",
+                        "a contract clause without the directive `@verify` (E-VFY-DIRECTIVE)",
                     ));
                 }
                 // A `mem explicit` function is translated with its body kept

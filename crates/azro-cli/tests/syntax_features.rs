@@ -380,7 +380,7 @@ mod outside_the_subset {
         if NATIVE {
             // The diagnostic opens the error stream, at the file of the program.
             assert!(
-                err.starts_with(&format!("{}:", file.display()))
+                err.starts_with(&format!("{}:", file.file_name().unwrap().to_string_lossy()))
                     && err.contains(": error: a call whose callee is not a name\n"),
                 "{src}\n{err}"
             );
@@ -561,7 +561,10 @@ mod interpolation {
         assert!(out.is_empty(), "{src}\n{out}");
         assert!(err.contains(construct), "{src}\n{err}");
         assert!(
-            err.contains(&format!("{}:{line}:{column}", file.display())),
+            err.contains(&format!(
+                "{}:{line}:{column}",
+                file.file_name().unwrap().to_string_lossy()
+            )),
             "{src}\n{err}"
         );
         assert!(err.ends_with(NEXT_STEP), "{src}\n{err}");

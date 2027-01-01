@@ -479,10 +479,16 @@ fn a_construct_outside_the_fragment_is_refused_by_the_three_commands() {
     let dir = temp_dir("outside");
     let source = format!("{DIRECTIVE}{OUTSIDE}");
     let file = write(&dir, "outside.az", &source);
+    // The file as a diagnostic names it: under the root of the program.
+    let named = std::path::Path::new(&file)
+        .file_name()
+        .unwrap()
+        .display()
+        .to_string();
     // The `while` loop is indented by four spaces on its own line of the file.
     // The diagnostic takes the form of the discovery: the file, the position,
     // then the message.
-    let at = format!("{file}:{}:5: error: ", line_number(&source, "while n > 0"));
+    let at = format!("{named}:{}:5: error: ", line_number(&source, "while n > 0"));
 
     // The report names the construct and its position.
     let (ok, out, err) = azroc(&["run", &file]);
@@ -530,10 +536,16 @@ fn a_first_assignment_of_a_new_name_in_a_verified_file_is_refused_by_name_with_t
         "first.az",
         "@verify contracts\n\nfn f(x: int) -> int\n    y = x + 1\n    y\n\n? f(1)\n",
     );
+    // The file as a diagnostic names it: under the root of the program.
+    let named = std::path::Path::new(&file)
+        .file_name()
+        .unwrap()
+        .display()
+        .to_string();
     // The diagnostic takes the form of the discovery: the file, the position,
     // the message, then the note that names the function.
     let diagnostic = format!(
-        "{file}:4:5: error: an assignment to `y`, which is not a local of the function (a name of \
+        "{named}:4:5: error: an assignment to `y`, which is not a local of the function (a name of \
          a verified file is declared by `let` before its first assignment: `let y = …`)\n  in the \
          function `f`\n"
     );
@@ -654,8 +666,14 @@ fn an_unsafe_contract_alone_makes_the_file_a_verified_file() {
     // A construct outside the fragment refuses the file: the translation
     // diagnostic, by itself (decision D0026), in the form of the discovery.
     let file = write(&dir, "outside.az", UNSAFE_ALONE_OUTSIDE);
+    // The file as a diagnostic names it: under the root of the program.
+    let named = std::path::Path::new(&file)
+        .file_name()
+        .unwrap()
+        .display()
+        .to_string();
     let at = format!(
-        "{file}:{}:5: error: ",
+        "{named}:{}:5: error: ",
         line_number(UNSAFE_ALONE_OUTSIDE, "n / 2")
     );
     let (ok, out, err) = azroc(&["run", &file]);
@@ -706,6 +724,12 @@ const RELEASED: &str = "fn f() mem explicit -> int:\n    own o = alloc int(1)\n 
 fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
     let dir = temp_dir("ordinary-refused");
     let file = write(&dir, "slice.az", SLICE_STEP);
+    // The file as a diagnostic names it: under the root of the program.
+    let named = std::path::Path::new(&file)
+        .file_name()
+        .unwrap()
+        .display()
+        .to_string();
     let line = line_number(SLICE_STEP, "s[0:2:k]");
     let text = SLICE_STEP
         .lines()
@@ -716,12 +740,12 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
     // The diagnostic takes the form of the discovery: the file, the position,
     // the construct, then the note that names where it stands.
     let diagnostic = format!(
-        "{file}:{line}:{column}: error: {SLICE_CONSTRUCT}\n  in the top level of the file\n"
+        "{named}:{line}:{column}: error: {SLICE_CONSTRUCT}\n  in the top level of the file\n"
     );
     // The refusal of `run`: a summary that ends with what the command
     // refuses; the diagnostic above it names the construct and its position.
     let refused =
-        format!("error: {file}: a construct outside the subset the native compiler builds");
+        format!("error: {named}: a construct outside the subset the native compiler builds");
 
     let (ok, out, err) = azroc(&["check", &file]);
     assert!(!ok, "`check` exits 1: {out}{err}");
@@ -763,7 +787,7 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
     assert!(!ok, "`check` exits 1: {out}{err}");
     assert!(
         out.lines()
-            .any(|line| line.starts_with(&format!("{twin}:")) && line.contains(": error: ")),
+            .any(|line| line.starts_with("verified.az:") && line.contains(": error: ")),
         "the diagnostic line of the gate: {out}"
     );
     assert!(
@@ -776,7 +800,7 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
     assert!(!ok, "`verify` exits 1: {out}");
     assert!(
         out.lines()
-            .any(|line| line.starts_with(&format!("{twin}:")) && line.contains(": error: "))
+            .any(|line| line.starts_with("verified.az:") && line.contains(": error: "))
             && out.trim_end().ends_with("FAIL"),
         "then FAIL: {out}"
     );
@@ -787,6 +811,12 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
 fn an_ordinary_file_the_ownership_analysis_refuses_is_refused_by_check_and_fails_verify() {
     let dir = temp_dir("ordinary-ownership");
     let file = write(&dir, "released.az", RELEASED);
+    // The file as a diagnostic names it: under the root of the program.
+    let named = std::path::Path::new(&file)
+        .file_name()
+        .unwrap()
+        .display()
+        .to_string();
 
     // The diagnostics of the analysis, as `run` prints them, then the
     // refusal with its consequence.
@@ -795,7 +825,7 @@ fn an_ordinary_file_the_ownership_analysis_refuses_is_refused_by_check_and_fails
     assert!(out.is_empty(), "`check` prints no report line: {out}");
     assert!(
         err.contains(&format!(
-            "error E-MEM-MOVED at {file}:4:14: use of moved value `o`"
+            "error E-MEM-MOVED at {named}:4:14: use of moved value `o`"
         )) && err.contains("-->"),
         "the diagnostics of the analysis: {err}"
     );
@@ -813,7 +843,7 @@ fn an_ordinary_file_the_ownership_analysis_refuses_is_refused_by_check_and_fails
     assert_eq!(out, "FAIL\n", "{out}");
     assert!(
         err.contains(&format!(
-            "error E-MEM-MOVED at {file}:4:14: use of moved value `o`"
+            "error E-MEM-MOVED at {named}:4:14: use of moved value `o`"
         )),
         "the diagnostics of the analysis: {err}"
     );
@@ -856,15 +886,20 @@ fn a_default_through_a_callee_the_translation_cannot_name_is_admitted_by_both_co
         "refused.az",
         "fn g(a, b = 2)\n    return a + b\nfn apply(f, x)\n    return f(x, b = 5)\n? apply(g, 1)\n",
     );
+    // The file as a diagnostic names it: under the root of the program.
+    let named = Path::new(&refused)
+        .file_name()
+        .unwrap()
+        .display()
+        .to_string();
     // The diagnostics take the form of the discovery: the file, the
     // position, the construct, then the note that names the function.
-    let diagnostic = format!(
-        "{refused}:4:12: error: a call with keyword arguments\n  in the function `apply`\n"
-    );
+    let diagnostic =
+        format!("{named}:4:12: error: a call with keyword arguments\n  in the function `apply`\n");
     // The body of `apply` is refused, so its result stays open: the report
     // names the call at the top level on a second diagnostic.
     let second = format!(
-        "{refused}:5:3: error: the result of `apply`, which no `return` of the file states\n  in \
+        "{named}:5:3: error: the result of `apply`, which no `return` of the file states\n  in \
          the top level of the file\n"
     );
     let (ok, out, err) = azroc(&["check", &refused]);
@@ -872,7 +907,7 @@ fn a_default_through_a_callee_the_translation_cannot_name_is_admitted_by_both_co
     assert_eq!(out, format!("{diagnostic}{second}"), "{out}");
     assert!(
         err.starts_with(&format!(
-            "error: {refused}: 2 constructs outside the subset the native compiler builds; no \
+            "error: {named}: 2 constructs outside the subset the native compiler builds; no \
              artifact is permitted\n"
         )),
         "{err}"
@@ -899,24 +934,30 @@ const FOR_NAME_CONSTRUCT: &str = "a `for` loop over `s`, a parameter without an 
 fn a_loop_over_a_parameter_without_an_annotation_is_refused_by_name_by_the_three_commands() {
     let dir = temp_dir("for-name");
     let file = write(&dir, "for_name.az", FOR_NAME);
+    // The file as a diagnostic names it: under the root of the program.
+    let named = std::path::Path::new(&file)
+        .file_name()
+        .unwrap()
+        .display()
+        .to_string();
     let line = line_number(FOR_NAME, "for c in s");
     // The loop is indented by four spaces on its own line of the file.
     let column = 5;
     // The diagnostics take the form of the discovery: the file, the
     // position, the construct, then the note that names the function.
     let diagnostic =
-        format!("{file}:{line}:{column}: error: {FOR_NAME_CONSTRUCT}\n  in the function `f`\n");
+        format!("{named}:{line}:{column}: error: {FOR_NAME_CONSTRUCT}\n  in the function `f`\n");
     // The string argument of a parameter the signature types `int`: refused
     // on its own, as the call decides nothing, at the top level of the file.
     let argument = format!(
-        "{file}:{}:3: error: argument 1 of `f`, a str for a parameter of type int: expected int, \
+        "{named}:{}:3: error: argument 1 of `f`, a str for a parameter of type int: expected int, \
          got str\n  in the top level of the file\n",
         line + 2
     );
     // The refusal of `run`: a summary of the two diagnostics above it, ended
     // by what the command refuses.
     let refused =
-        format!("error: {file}: 2 constructs outside the subset the native compiler builds");
+        format!("error: {named}: 2 constructs outside the subset the native compiler builds");
 
     let (ok, out, err) = azroc(&["check", &file]);
     assert!(!ok, "`check` exits 1: {out}{err}");
@@ -1147,4 +1188,51 @@ fn the_int_profile_reports_its_faults_by_every_command() {
         }
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The three messages of the translation on a contract clause without the
+/// directive, in a function of the file, in a method of a class and in a
+/// nested function, end with their code in brackets: the diagnostic takes
+/// the form of the discovery, `error[E-VFY-DIRECTIVE]:`, and the code stays
+/// out of the text. `run`, `check` and `verify` report the clause before the
+/// translation, so the diagnostics are read through the library, as `build`
+/// meets them.
+#[test]
+fn the_three_messages_of_a_clause_without_the_directive_carry_their_code_in_brackets() {
+    let sources = [
+        "fn inc(x: int) -> int\n    requires x > 0\n    x\n\n? inc(1)\n",
+        "class Box:\n    fn get(self) -> int\n        requires true\n        1\n\n? Box().get()\n",
+        "fn outer(x)\n    fn inner(y)\n        ensures result > 0\n        return y\n    return inner(x)\n\nouter(1)\n",
+    ];
+    for source in sources {
+        let dir = temp_dir("directive-translation");
+        let file = write(&dir, "clause.az", source);
+        let module = azro_parser::parse(source).expect("the file parses");
+        let Ok(error) = (match azro_cli::native::translate(Path::new(&file), &module, source, None)
+        {
+            Err(error) => Ok(error),
+            Ok(_) => Err(source),
+        }) else {
+            panic!("the translation admits a clause without the directive: {source:?}")
+        };
+        let azro_verify_pipeline::TranslateError::Outside(diagnostics) = error else {
+            panic!("a construct outside the subset, not an ownership refusal");
+        };
+        let lines = azro_cli::native::translation_lines(Path::new(&file), &diagnostics);
+        let first = lines
+            .iter()
+            .find(|line| line.contains("a contract clause without the directive"))
+            .unwrap_or_else(|| panic!("the diagnostic of the clause: {lines:?}"));
+        assert!(
+            first.ends_with(
+                ": error[E-VFY-DIRECTIVE]: a contract clause without the directive `@verify`"
+            ),
+            "{source:?}: {first}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("the error E-")),
+            "{source:?}: {lines:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

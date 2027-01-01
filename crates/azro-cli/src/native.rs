@@ -134,6 +134,16 @@ pub fn refusal(path: &Path, report: &FileReport, consequence: &str) -> Failure {
     report::verification_refused(path, reason(report), consequence)
 }
 
+/// The file of the entry `entry` as a diagnostic of a command names it: its
+/// path under the root of its program, which is the folder of the entry, so
+/// its name alone; a diagnostic of the discovery names the entry the same
+/// way. An entry without a name is named as it was given.
+pub fn under_root(entry: &Path) -> PathBuf {
+    entry
+        .file_name()
+        .map_or_else(|| entry.to_path_buf(), PathBuf::from)
+}
+
 /// A diagnostic of the translation of `file`, as a command prints it: the
 /// file, then what `azro_verify_pipeline::TranslationDiagnostic` writes,
 /// the form of the discovery of the units of a program, `line:column:
@@ -378,8 +388,9 @@ fn admitted(
     }
     let report = verify_parsed(module, source);
     if refused(&report) {
-        print_report(input, &report, false);
-        return Err(refusal(input, &report, consequence));
+        let named = under_root(input);
+        print_report(&named, &report, false);
+        return Err(refusal(&named, &report, consequence));
     }
     Ok(Some(report))
 }
@@ -501,6 +512,8 @@ impl StaticRefusal {
     /// [`NO_ARTIFACT_PERMITTED`]. The diagnostics of an ownership refusal go
     /// to the error stream with the refusal, as `run` prints them: no line.
     fn of_translation(input: &Path, error: TranslateError) -> Self {
+        // The entry as a diagnostic names it.
+        let input = &under_root(input);
         match error {
             TranslateError::Outside(diagnostics) => Self {
                 lines: translation_lines(input, &diagnostics),
@@ -536,12 +549,14 @@ pub fn static_answer(
 ) -> Result<TranslatedModule, Box<StaticRefusal>> {
     let translated =
         translated.map_err(|error| Box::new(StaticRefusal::of_translation(input, error)))?;
+    // The entry as a diagnostic names it.
+    let named = under_root(input).display().to_string();
     azro_verify_pipeline::verify_translated(&translated).map_err(|report| {
         Box::new(StaticRefusal {
             lines: vec![report.to_string()],
             failure: Failure::new(format!(
                 "the native compiler refused {}: the Typed IR verifier refused the module: {report}; {}",
-                input.display(),
+                named,
                 NO_ARTIFACT_PERMITTED
             )),
         })
@@ -589,9 +604,10 @@ fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &
         .with_next_step("check the file, then rerun the command".to_owned()),
         ProgramError::Gate { file, report } => {
             print_report(file, report, false);
-            // The entry as the command was given it: the refusal of the
-            // command; any other unit: the refusal of the program.
-            if file.as_path() == entry {
+            // The entry is named as every unit is, by its path under the
+            // root of the program: the refusal of the command; any other
+            // unit: the refusal of the program.
+            if file.as_path() == under_root(entry) {
                 refusal(file, report, on_entry)
             } else {
                 refusal(file, report, consequence)
@@ -604,7 +620,7 @@ fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &
             print_lines(&translation_lines(file, diagnostics), false);
             // The entry as the command was given it: the consequence of the
             // command; any other unit: the consequence of the program.
-            let on_file = if file.as_path() == entry {
+            let on_file = if file.as_path() == under_root(entry) {
                 on_entry
             } else {
                 consequence
