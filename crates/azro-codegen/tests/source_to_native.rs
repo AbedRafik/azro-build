@@ -1229,8 +1229,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// attributes of its instances); `syntax_string_methods` joined L1 (AZ-0171:
 /// the five methods of a string value, and its reason `METHOD_CALL` left the
 /// inventory).
-/// attributes of its instances); `syntax_fn_default_and_named_arguments`
-/// moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
+/// `syntax_fn_default_and_named_arguments` moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
 /// refused no longer); `default_value_unnamed_callee` joined L1 (AZ-0193: a
 /// default through a callee the translation cannot name; it prints, then
 /// fails at run time and reproduces its recording); `len_index_captured_string`
