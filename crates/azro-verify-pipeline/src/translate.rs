@@ -349,10 +349,13 @@ use azro_ownership::{Argument, Body, BodyBuilder, LocalId, LocalKind, Operand, P
 
 use crate::Outside;
 use crate::lines::Lines;
+use file_imports::FileImports;
+pub use file_imports::mangle_function;
 
 mod conversions;
 mod defaults;
 mod destructure_count;
+pub(crate) mod file_imports;
 mod interpolation;
 mod leaving;
 mod lifted;
@@ -590,10 +593,20 @@ pub enum Imported {
     },
 }
 
-/// The names the import statements of the top level of a file bind, by name:
-/// the table the native entry hands to every function of the file and to its
-/// module body. A name bound twice keeps its last binding.
-pub type Imports = BTreeMap<String, Imported>;
+/// The names the import statements of the top level of a file bind to the
+/// built-in modules, by name: the table the native entry hands to every
+/// function of the file and to its module body. A name bound twice keeps its
+/// last binding. The bindings of the units of the program are apart, in the
+/// table `file_imports::FileImports` the native entry builds beside this one.
+pub type BoundImports = BTreeMap<String, Imported>;
+
+/// Whether `module` is a built-in module the native path knows, one of
+/// `math` and `list`. A built-in module is not a unit of a program: the
+/// discovery of the units reads no file for an import of one (AZ-0306).
+#[must_use]
+pub fn is_known_module(module: &str) -> bool {
+    KNOWN_MODULES.iter().any(|(known, _)| *known == module)
+}
 
 /// The names an import of the module `module` binds.
 fn names_of(module: &str) -> &'static [&'static str] {
@@ -770,6 +783,11 @@ pub struct Translated {
     /// position, that the body names through `fn.ref` or `fn.closure`; the
     /// body of a `try` is one that the statement calls.
     pub lambdas: Vec<Function>,
+    /// The declarations of the functions of other units the body calls, one
+    /// per call (AZ-0306, R-IMP1): the native entry keeps one per symbol and
+    /// appends them to the Typed IR of the unit. Empty for the verification
+    /// and for a function translated alone.
+    pub declarations: Vec<Function>,
 }
 
 /// Whether a written type is a type of the explicit domain, `own<T, A>` or
@@ -1491,7 +1509,8 @@ pub fn translate_function(
         false,
         &HashSet::new(),
         &HashMap::new(),
-        &Imports::new(),
+        &BoundImports::new(),
+        None,
         None,
         None,
         None,
@@ -1560,7 +1579,8 @@ pub fn translate_entry_with(
         explicit,
         &HashSet::new(),
         &HashMap::new(),
-        &Imports::new(),
+        &BoundImports::new(),
+        None,
         None,
         None,
         None,
@@ -1574,11 +1594,14 @@ pub fn translate_entry_with(
 /// shape in the type model.
 ///
 /// `imports` is the table of the names the import statements of the top
-/// level of the file bind (AZ-0121): the native entry alone builds it.
+/// level bind to the built-in modules (AZ-0121): the native entry alone
+/// builds it. `units` is the table of the names they bind to the units of
+/// the program (AZ-0306; [`file_imports::FileImports`]): the native entry
+/// alone builds it; without it a function of another unit is not called.
 /// `classes` is the pre-scan of the classes of the file (AZ-0158): the
 /// native entry alone builds it; a function translated alone knows no class.
 #[allow(clippy::too_many_arguments)]
-pub fn translate_entry_annotated(
+pub(crate) fn translate_entry_annotated(
     def: &FnDef,
     span: Span,
     params: Vec<Param>,
@@ -1589,7 +1612,8 @@ pub fn translate_entry_annotated(
     explicit: bool,
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
-    imports: &Imports,
+    imports: &BoundImports,
+    units: Option<&FileImports>,
     module_bindings: &HashMap<String, ModuleBinding>,
     classes: Option<&Classes>,
 ) -> Result<Translated, Refusal> {
@@ -1605,6 +1629,7 @@ pub fn translate_entry_annotated(
         dict_callees,
         dict_params,
         imports,
+        units,
         Some(module_bindings),
         None,
         classes,
@@ -1623,7 +1648,8 @@ fn translate_in(
     explicit: bool,
     dict_callees: &HashSet<String>,
     dict_params: &HashMap<String, Vec<bool>>,
-    imports: &Imports,
+    imports: &BoundImports,
+    units: Option<&FileImports>,
     module_bindings: Option<&HashMap<String, ModuleBinding>>,
     environment: Option<(Param, Vec<(String, Type)>)>,
     classes: Option<&Classes>,
@@ -1663,6 +1689,7 @@ fn translate_in(
     // refused there by name, and a default no call needs stops nothing, as in
     // the interpreter.
     let mut helpers = Vec::new();
+    let mut helper_declarations = Vec::new();
     if results.is_some() && def.params.iter().any(|param| param.default.is_some()) {
         let captures = environment
             .as_ref()
@@ -1686,12 +1713,14 @@ fn translate_in(
                 dict_callees,
                 &HashMap::new(),
                 imports,
+                units,
                 module_bindings,
                 None,
                 classes,
             ) {
                 helpers.push(translated.function);
                 helpers.extend(translated.lambdas);
+                helper_declarations.extend(translated.declarations);
             }
         }
     }
@@ -1715,10 +1744,12 @@ fn translate_in(
         dict_callees,
         dict_params,
         imports,
+        units,
         module_bindings,
         classes,
     );
     builder.lambdas.extend(helpers);
+    builder.declarations.extend(helper_declarations);
     if let Some((env, names)) = &environment {
         builder.bind_captures(env, names, span);
         // The environment is the first parameter of the lifted function; the
@@ -1808,6 +1839,7 @@ fn translate_in(
     statements.sort_by_key(|statement| (statement.start, std::cmp::Reverse(statement.end)));
     let owners = std::mem::take(&mut builder.owners);
     let lambdas = std::mem::take(&mut builder.lambdas);
+    let declarations = std::mem::take(&mut builder.declarations);
     let mut function = builder.finish(def, params);
     // What the function returns (AZ-0208): decided by `Returned`, never read
     // from a value of type `none`; the declared result decides a `T?`.
@@ -1859,6 +1891,7 @@ fn translate_in(
         result_open: returned.is_empty() && returned_unknown && !returned_none,
         explicit: published,
         lambdas,
+        declarations,
     })
 }
 
@@ -2087,6 +2120,13 @@ impl ExportNames {
         names
     }
 
+    /// Records `name` as bound by an import statement of the file: the
+    /// bindings of the units of the program are decided by the caller
+    /// (AZ-0306; [`file_imports::binding`]), which hands them here.
+    pub fn bind_import(&mut self, name: &str) {
+        self.imports.insert(name.to_owned());
+    }
+
     /// The decision on `export name` at the top level of the file: `Ok(())`
     /// when `name` is a function of the file; otherwise `Err` is the
     /// construct of the refusal, which names the rule and its identifier.
@@ -2245,6 +2285,34 @@ pub fn describe_import_at(body: &[Stmt], span: Span) -> Option<String> {
             )
         })
         .and_then(describe_top_level)
+}
+
+/// Names the import statement that the translation of the module body
+/// refused at `span` when it names a unit of the program (AZ-0306;
+/// [`file_imports::binding`]): an import inside a block of the top level
+/// binds no unit, as it binds no built-in module, and is named as one; an
+/// import whose binding the units refuse keeps the name of that refusal.
+/// `None` for any other statement, which [`describe_import_at`] names.
+pub fn describe_unit_import_at(
+    body: &[Stmt],
+    span: Span,
+    imports: &file_imports::Imports,
+) -> Option<String> {
+    let stmt = statement_at(body, span)?;
+    if !matches!(
+        stmt.node,
+        StmtKind::Import { .. } | StmtKind::FromImport { .. }
+    ) {
+        return None;
+    }
+    match file_imports::binding(stmt, imports)? {
+        Ok(_) => Some(
+            "an import inside a block of the top level: an import binds at the top \
+             level of the file alone"
+                .to_owned(),
+        ),
+        Err(construct) => Some(construct),
+    }
 }
 
 /// The refusal of the export statement that spans `span` in `body`, decided
@@ -3220,7 +3288,14 @@ struct Builder<'a> {
     /// The names the import statements of the top level of the file bind
     /// (AZ-0121): empty for the verification and for a function translated
     /// alone.
-    imports: &'a Imports,
+    imports: &'a BoundImports,
+    /// The names the import statements of the top level bind to the units of
+    /// the program (AZ-0306): `None` for the verification and for a function
+    /// translated alone.
+    units: Option<&'a FileImports>,
+    /// The declarations of the functions of other units the body calls
+    /// (AZ-0306, R-IMP1), one per call; the caller keeps one per symbol.
+    declarations: Vec<Function>,
     /// The `while` loops being translated, innermost last.
     loops: Vec<Loop>,
     /// The depth of the conditional bodies being translated (an arm of an
@@ -3354,7 +3429,8 @@ impl<'a> Builder<'a> {
         explicit: bool,
         dict_callees: &HashSet<String>,
         dict_params: &HashMap<String, Vec<bool>>,
-        imports: &'a Imports,
+        imports: &'a BoundImports,
+        units: Option<&'a FileImports>,
         module_bindings: Option<&'a HashMap<String, ModuleBinding>>,
         classes: Option<&'a Classes>,
     ) -> Self {
@@ -3432,6 +3508,8 @@ impl<'a> Builder<'a> {
             list_elements: HashMap::new(),
             dict_params: dict_params.clone(),
             imports,
+            units,
+            declarations: Vec::new(),
             loops: Vec::new(),
             conditional: 0,
             returned_unknown: false,
@@ -4685,6 +4763,12 @@ impl<'a> Builder<'a> {
     /// local, or a name an import bound (AZ-0121), which the native path
     /// calls and never gives a value to.
     fn unbound(&self, name: &str) -> String {
+        // A name an import of a unit bound (AZ-0306): a function of another
+        // unit is called and never passed, and a module binding is called
+        // through.
+        if let Some(construct) = self.unit_unbound(name) {
+            return construct;
+        }
         match self.imports.get(name) {
             Some(Imported::Module(module)) => format!(
                 "`{name}`, which an import binds to the module `{module}`: the native path calls \
@@ -5825,6 +5909,7 @@ impl<'a> Builder<'a> {
                 &dict_callees,
                 &HashMap::new(),
                 self.imports,
+                self.units,
                 // The lifted body reads the module-level bindings its enclosing
                 // function reads (AZ-0149), and knows the classes of its file
                 // (AZ-0158), as a lifted lambda does.
@@ -5837,6 +5922,7 @@ impl<'a> Builder<'a> {
                 Refusal::Ownership(_) => unreachable!("a `try` is never under the modifier"),
             })?;
             self.lambdas.extend(translated.lambdas);
+            self.declarations.extend(translated.declarations);
             self.lambdas.push(translated.function);
         }
         // The guarded call: the environment of the lifted body is its one
@@ -9329,6 +9415,22 @@ impl<'a> Builder<'a> {
         {
             return self.module_call(module, field, args, kwargs.is_empty(), expr.span, script);
         }
+        // The same through a module binding of a unit of the program
+        // (AZ-0306): `c.f(args)` calls the declaration of `f` in the Typed IR
+        // of this unit.
+        if let ExprKind::Attr { object, field } = &callee.node
+            && let ExprKind::Name(object) = &object.node
+            && !self.env.contains_key(object)
+            && let Some(unit) = self.unit_module(object.as_str())
+        {
+            let callee = file_imports::Callee {
+                unit,
+                function: field.clone(),
+                written: format!("{object}.{field}"),
+                module: object.to_string(),
+            };
+            return self.unit_call(callee, args, kwargs, expr.span, script);
+        }
         // `xs.append(v)` (AZ-0099, slice 4b): the append service R27 on a
         // list the translation knows; `xs.map(f)` and `xs.filter(f)` (AZ-0066,
         // slice 1): the service R38 on a list the translation knows, once per
@@ -9482,6 +9584,19 @@ impl<'a> Builder<'a> {
             }) = self.imports.get(name.as_str())
         {
             return self.module_call(module, function, args, kwargs.is_empty(), expr.span, script);
+        }
+        // `f(args)`, a name a `from` import of a unit bound (AZ-0306): the
+        // call of the declaration of the function of that unit.
+        if !self.is_function_of_file(name)
+            && let Some(imported) = self.unit_function(name.as_str())
+        {
+            let callee = file_imports::Callee {
+                unit: &imported.unit,
+                function: imported.function.clone(),
+                written: name.clone(),
+                module: imported.unit.module_name.clone(),
+            };
+            return self.unit_call(callee, args, kwargs, expr.span, script);
         }
         if let Some(args) = self.print_call(expr) {
             // The value of `print(...)` is the null value (PRN-1), which the
@@ -10317,6 +10432,7 @@ impl<'a> Builder<'a> {
                 // reads the imports of its file (AZ-0121).
                 &HashMap::new(),
                 self.imports,
+                self.units,
                 // A lifted lambda reads the module-level bindings its enclosing
                 // function reads (AZ-0149), and knows the classes of its file.
                 self.module_bindings,
@@ -10327,6 +10443,7 @@ impl<'a> Builder<'a> {
                 Refusal::Outside(outside) => outside,
                 Refusal::Ownership(_) => unreachable!("a lambda is never under the modifier"),
             })?;
+            self.declarations.extend(translated.declarations);
             self.lambdas.extend(translated.lambdas);
             self.lambdas.push(translated.function);
         }
@@ -11105,6 +11222,14 @@ impl<'a> Builder<'a> {
                         ),
                         span,
                     ));
+                }
+                // The same through a module binding of a unit of the program
+                // (AZ-0306).
+                if let ExprKind::Name(object) = &object.node
+                    && !self.env.contains_key(object)
+                    && let Some(unit) = self.unit_module(object.as_str())
+                {
+                    return Err(self.unit_attribute(unit, object.as_str(), field, span));
                 }
                 self.attribute(object, field, span, script)
             }
