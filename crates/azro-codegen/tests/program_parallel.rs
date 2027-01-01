@@ -134,8 +134,11 @@ fn runtime() -> PathBuf {
 /// executable is written: nothing is linked once a unit is refused.
 #[test]
 fn a_unit_the_lowering_refuses_is_named_with_several_jobs() {
-    let dir = three_files("refused");
-    let entry = dir.join("main.az");
+    let entry = three_files("refused");
+    let dir = entry
+        .parent()
+        .expect("the folder of the program")
+        .to_path_buf();
     let mut translated = translate_program(&entry).expect("the program is translated");
     replace(&mut translated, "util", refusing());
     let output = dir.join("program");
@@ -164,8 +167,11 @@ fn a_unit_the_lowering_refuses_is_named_with_several_jobs() {
 #[test]
 fn with_several_jobs_the_refusal_of_the_lowest_index_is_returned() {
     for jobs in [1, 3] {
-        let dir = three_files("lowest");
-        let entry = dir.join("main.az");
+        let entry = three_files("lowest");
+        let dir = entry
+            .parent()
+            .expect("the folder of the program")
+            .to_path_buf();
         let mut translated = translate_program(&entry).expect("the program is translated");
         replace(&mut translated, "util", refusing());
         replace(&mut translated, "main", refusing_entry());
