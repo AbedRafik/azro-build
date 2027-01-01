@@ -1479,11 +1479,26 @@ fn reaches<'a>(
 /// The values live at the entry and at the exit of each reachable block of
 /// `function`: a value is live at a point when a use of it is reached from
 /// that point. The arguments of an edge are read by the terminator of their
-/// block and a block parameter is defined at the entry of its block.
+/// block and a block parameter is defined at the entry of its block. The
+/// error edge of a guarded call is an edge of its own (AZ-0157): the block
+/// the call catches to is entered from the call alone, through no terminator,
+/// so what that block reads on entry is live before the call ([`Self::step`]).
 struct Liveness<'a> {
     by_label: BTreeMap<&'a str, &'a azro_ir::Block>,
     entry: BTreeMap<&'a str, BTreeSet<&'a str>>,
     exit: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+/// The block a guarded call catches to: the target of the error edge of a
+/// `call` with a catch target (AZ-0157), reached through no terminator.
+fn catch_target(instruction: &azro_ir::Instruction) -> Option<&str> {
+    match &instruction.op {
+        Op::Call {
+            catch: Some(target),
+            ..
+        } => Some(target.as_str()),
+        _ => None,
+    }
 }
 
 impl<'a> Liveness<'a> {
@@ -1533,10 +1548,7 @@ impl<'a> Liveness<'a> {
                 liveness.exit.insert(*label, exit);
                 let mut live = liveness.exit[*label].clone();
                 for instruction in block.instrs.iter().rev() {
-                    if let Some(result) = &instruction.result {
-                        live.remove(result.as_str());
-                    }
-                    live.extend(reads(&instruction.op).into_iter().map(ValueId::as_str));
+                    liveness.step(&mut live, instruction);
                 }
                 for param in &block.params {
                     live.remove(param.name.as_str());
@@ -1548,16 +1560,26 @@ impl<'a> Liveness<'a> {
         liveness
     }
 
+    /// One instruction walked backwards: its result is no longer live, its
+    /// operands are, and the values the block a guarded call catches to reads
+    /// on entry are live before the call, since its error edge leaves there.
+    fn step(&self, live: &mut BTreeSet<&'a str>, instruction: &'a azro_ir::Instruction) {
+        if let Some(result) = &instruction.result {
+            live.remove(result.as_str());
+        }
+        live.extend(reads(&instruction.op).into_iter().map(ValueId::as_str));
+        if let Some(caught) = catch_target(instruction).and_then(|target| self.entry.get(target)) {
+            live.extend(caught.iter().copied());
+        }
+    }
+
     /// The values live right after the instruction `index` of the block
     /// `label`: what the rest of its block and its successors read.
     fn after(&self, label: &str, index: usize) -> BTreeSet<&'a str> {
         let block = self.by_label[label];
         let mut live = self.exit[label].clone();
         for instruction in block.instrs[index + 1..].iter().rev() {
-            if let Some(result) = &instruction.result {
-                live.remove(result.as_str());
-            }
-            live.extend(reads(&instruction.op).into_iter().map(ValueId::as_str));
+            self.step(&mut live, instruction);
         }
         live
     }
@@ -1565,12 +1587,8 @@ impl<'a> Liveness<'a> {
     /// The values live right before the instruction `index` of the block
     /// `label`: what it reads and what is live after it.
     fn before(&self, label: &str, index: usize) -> BTreeSet<&'a str> {
-        let instruction = &self.by_label[label].instrs[index];
         let mut live = self.after(label, index);
-        if let Some(result) = &instruction.result {
-            live.remove(result.as_str());
-        }
-        live.extend(reads(&instruction.op).into_iter().map(ValueId::as_str));
+        self.step(&mut live, &self.by_label[label].instrs[index]);
         live
     }
 }
@@ -2058,6 +2076,175 @@ pub fn temporary_releases(function: &Function) -> TemporaryReleases<'_> {
             plan.makers.push(maker);
             plan.at
                 .entry(format!("@{}/{label}/{end}", function.name.as_str()))
+                .or_default()
+                .push(maker);
+        }
+    }
+    plan
+}
+
+/// The built values of an ordinary function released at their last use on
+/// every path (AZ-0099, slice 4f), as the lowering reads them.
+pub struct LastUseReleases<'a> {
+    /// The makers released before the instruction at a position of the Typed
+    /// IR as the lowering writes it (`@<function>/<block>/<index>`): the
+    /// instruction of that index, or the terminator of the block when the
+    /// index is the number of its instructions. The values are the makers, by
+    /// the value they define.
+    at: BTreeMap<String, Vec<&'a str>>,
+    /// Every maker of `at`, once each, in the order of the blocks and rows.
+    makers: Vec<&'a str>,
+}
+
+impl<'a> LastUseReleases<'a> {
+    /// The makers released before the instruction at `position`, if the plan
+    /// names any.
+    pub fn at(&self, position: &str) -> &[&'a str] {
+        self.at.get(position).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every built value the plan releases at its last use, once each.
+    pub fn makers(&self) -> &[&'a str] {
+        &self.makers
+    }
+
+    /// Every release point with the makers it releases, in the order of the
+    /// positions.
+    pub fn positions(&self) -> impl Iterator<Item = (&str, &[&'a str])> {
+        self.at
+            .iter()
+            .map(|(position, makers)| (position.as_str(), makers.as_slice()))
+    }
+}
+
+/// Whether a terminator ends the function: every path that takes it reaches
+/// an exit, and every exit releases each slot of the frame (rule M5), so a
+/// value that dies in its block is released there already.
+fn ends_function(term: &azro_ir::Terminator) -> bool {
+    !matches!(
+        term,
+        azro_ir::Terminator::Jump { .. } | azro_ir::Terminator::Br { .. }
+    )
+}
+
+/// The built values of an ordinary function released at their last use on
+/// every path (AZ-0099, slice 4f). A maker — an instruction whose lowering
+/// stores a handle into a slot of the frame ([`frame_slot`]) — kept its
+/// handle in that slot from its last use to an exit of the function, which
+/// released it: a root of a value nothing read any more, for the rest of a
+/// conditional, of a loop or of the body of a function that runs long. The
+/// handle is released through R19 at the last use of the value on each path
+/// instead, and the slot takes the handle that names none, so no exit
+/// releases it again and a later execution of the maker finds the slot empty.
+///
+/// A value is dead at a point when no value that may carry the handle of its
+/// slot ([`holders`]) is live there ([`Liveness`], the catch block of a
+/// guarded call included). The value dies in a block when a carrier of it is
+/// live at the entry of the block or made in it, and none is live at its
+/// exit: that block releases the slot right after its last instruction
+/// before which a carrier is live, the maker itself when nothing reads the
+/// value after it. A block where the value is dead at its exit because a
+/// predecessor kept it live for another successor — the arm of a conditional
+/// that does not read it, the edge that leaves a loop — is a death block too:
+/// the release stands at its entry. The block a guarded call catches to is
+/// entered through the error edge of the call alone: a value it reads is
+/// live before the call and dies in it, and the normal path releases the
+/// slot after the call. So every path from the maker to an exit
+/// passes through exactly one release of its slot after the last use on that
+/// path, and a path that never ran the maker finds the slot empty there,
+/// which R19 accepts.
+///
+/// The module body is not served here: its temporaries are released at the
+/// end of their statement ([`temporary_releases`]), its bound values by the
+/// store into their binding ([`binding_releases`]) and its makers of a loop
+/// before their next store ([`store_releases`]). The exits of a function
+/// release what is still live there, a returned box leaving with its handle;
+/// the error return releases every slot. The rule of the loop still runs:
+/// before the next store of a maker in a loop it finds the slot empty where
+/// the last use released it.
+pub fn last_use_releases(function: &Function) -> LastUseReleases<'_> {
+    let mut plan = LastUseReleases {
+        at: BTreeMap::new(),
+        makers: Vec::new(),
+    };
+    if function.name.as_str() == MODULE_BODY {
+        return plan;
+    }
+    let strings = crate::abi::string_plan(function);
+    let concatenations = &strings.concatenations;
+    let built = &strings.built;
+    let reachable = reachable(function);
+    let by_label = blocks_of(function, &reachable);
+    // The makers with their block and index.
+    let makers: Vec<(&str, usize, &str)> = by_label
+        .iter()
+        .flat_map(|(label, block)| {
+            block
+                .instrs
+                .iter()
+                .enumerate()
+                .filter(|(_, instruction)| frame_slot(instruction, concatenations, built).is_some())
+                .filter_map(move |(index, instruction)| {
+                    instruction
+                        .result
+                        .as_ref()
+                        .map(|result| (*label, index, result.as_str()))
+                })
+        })
+        .collect();
+    if makers.is_empty() {
+        return plan;
+    }
+    let liveness = Liveness::of(function);
+    // The blocks an edge enters, the error edge of a guarded call included.
+    let mut predecessors: BTreeMap<&str, Vec<&str>> =
+        by_label.keys().map(|label| (*label, Vec::new())).collect();
+    for (label, block) in &by_label {
+        for (target, _) in edges(block) {
+            if let Some(list) = predecessors.get_mut(target) {
+                list.push(label);
+            }
+        }
+        for target in block.instrs.iter().filter_map(catch_target) {
+            if let Some(list) = predecessors.get_mut(target) {
+                list.push(label);
+            }
+        }
+    }
+    let mut carriers_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (home, index, maker) in makers.iter().copied() {
+        let carriers = carriers_of
+            .entry(maker)
+            .or_insert_with(|| holders(maker, &by_label, concatenations, built));
+        let live = |set: &BTreeSet<&str>| set.iter().any(|value| carriers.contains(value));
+        for (label, block) in &by_label {
+            // An exit releases every slot.
+            if ends_function(&block.term) || live(&liveness.exit[*label]) {
+                continue;
+            }
+            // The value dies here: it is made in this block, read in it, or
+            // a predecessor hands it over live.
+            if *label != home
+                && !live(&liveness.entry[*label])
+                && !predecessors[*label]
+                    .iter()
+                    .any(|before| live(&liveness.exit[*before]))
+            {
+                continue;
+            }
+            // Right after the last instruction before which a carrier is
+            // live; the maker itself when nothing reads the value after it.
+            let mut at = if *label == home { index + 1 } else { 0 };
+            for position in 0..block.instrs.len() {
+                if live(&liveness.before(label, position)) {
+                    at = position + 1;
+                }
+            }
+            if !plan.makers.contains(&maker) {
+                plan.makers.push(maker);
+            }
+            plan.at
+                .entry(format!("@{}/{label}/{at}", function.name.as_str()))
                 .or_default()
                 .push(maker);
         }

@@ -1238,8 +1238,10 @@ fn a_ret_of_a_merge_of_two_built_strings_releases_the_handle_the_box_does_not_ca
     );
     // The error return releases both slots; the `ret` of the merge releases
     // each slot under a comparison with the handle the box carries, in a
-    // block of its own, and the block that returns releases nothing.
-    assert_eq!(count_text(g, &release), 4, "{g}");
+    // block of its own, and the block that returns releases nothing. Since
+    // the slice 4f of AZ-0099 each arm also releases, on entry, the slot of
+    // the string the other arm returns: two calls more.
+    assert_eq!(count_text(g, &release), 6, "{g}");
     let exits = exits_of(g);
     assert!(
         exits
@@ -1301,10 +1303,13 @@ fn a_ret_of_a_merge_of_two_built_strings_releases_the_handle_the_box_does_not_ca
         );
         let stderr = stderr_of(&output);
         assert_eq!(stderr.matches("concat\n").count(), 4, "{stderr}");
+        // One release per concatenation and, since the slice 4f of AZ-0099,
+        // one call of R19 per call on the slot the arm emptied, which the
+        // service accepts.
         assert_eq!(
             stderr.matches("handle-release\n").count(),
-            4,
-            "one release per concatenation: {stderr}"
+            6,
+            "one release per concatenation and one on an empty slot per call: {stderr}"
         );
         assert_eq!(
             stderr
@@ -1460,10 +1465,13 @@ fn a_call_whose_result_is_overwritten_in_a_loop_releases_the_handle_before_its_t
     );
     // The zero of the prologue and the take-over, per slot: four stores, two
     // after a release, one per call of the body; the two exits release the
-    // two slots: six calls of R19 in all.
-    assert_eq!(stores_into(run, "call.handle."), 4, "{run}");
-    assert_eq!(stores_after_a_release(run, "call.handle."), 2, "{run}");
-    assert_eq!(releases(run), 6, "{run}");
+    // two slots: six calls of R19 in all. Since the slice 4f of AZ-0099 the
+    // two slots are also released at their last use after the print of the
+    // body, each followed by the store of no handle: two stores and two
+    // calls more.
+    assert_eq!(stores_into(run, "call.handle."), 6, "{run}");
+    assert_eq!(stores_after_a_release(run, "call.handle."), 4, "{run}");
+    assert_eq!(releases(run), 8, "{run}");
     for env in RUNS {
         let output = run_program_with_env(
             &link_hooked(&compiled, &options),
@@ -1485,10 +1493,11 @@ fn a_call_whose_result_is_overwritten_in_a_loop_releases_the_handle_before_its_t
         );
         let stderr = stderr_of(&output);
         // Observed (the lab run 52886403043): eleven lines, each prescribed:
-        // the two slots of `run` release once per iteration in the loop (six)
+        // the two slots of `run` release once per iteration in the loop (six),
+        // once per iteration at their last use (six, the slice 4f of AZ-0099)
         // and once at its exit (two), and the lifted lambda releases the slot
         // of its read of `n` at each of its three exits (three), as before.
-        assert_eq!(stderr.matches("handle-release\n").count(), 11, "{stderr}");
+        assert_eq!(stderr.matches("handle-release\n").count(), 17, "{stderr}");
         assert_eq!(stderr.replace("handle-release\n", ""), "", "{stderr}");
     }
     let _ = std::fs::remove_dir_all(&options.out_dir);
@@ -1546,9 +1555,11 @@ fn a_for_body_holding_a_list_literal_and_a_dict_read_releases_before_each_store(
     // The element of the `for` and the literal of the body store into a
     // `list.handle.` slot after a release; the read of the dict into a
     // `dict.handle.` slot after one. The list of the `for` and the dict are
-    // built before the loop: their stores release nothing.
-    assert_eq!(stores_after_a_release(run, "list.handle."), 2, "{run}");
-    assert_eq!(stores_after_a_release(run, "dict.handle."), 1, "{run}");
+    // built before the loop: their stores release nothing. Since the slice
+    // 4f of AZ-0099 the element, the literal and the read are also released
+    // at their last use in the body, each followed by the store of no handle.
+    assert_eq!(stores_after_a_release(run, "list.handle."), 4, "{run}");
+    assert_eq!(stores_after_a_release(run, "dict.handle."), 2, "{run}");
     for env in RUNS {
         let output = run_program_with_env(
             &link_hooked(&compiled, &options),
@@ -2365,5 +2376,74 @@ fn the_code_point_of_a_string_is_the_call_of_r63() {
         compile_source("? ord(\"A\")\n", "string_ord", &options).expect("the source compiles");
     let text = &compiled.ir_before;
     assert!(text.contains("@azro_str_ord("), "{text}");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// The releases among the blocks of `text` that do not return and empty a
+/// slot: a call of R19 followed by the store of no handle (the slice 4f).
+fn emptied_outside_exits(text: &str) -> usize {
+    blocks(text)
+        .iter()
+        .filter(|(_, lines)| !lines.iter().any(|line| line.starts_with("ret")))
+        .map(|(_, lines)| emptied_pairs(lines))
+        .sum()
+}
+
+/// AZ-0099, slice 4f: a concatenation and an interpolation built by a
+/// function and read in one arm of a conditional are released after their
+/// last read in that arm and on entry of the other arm, which reads nothing
+/// of them; the exits still release the slots, which then name no handle,
+/// and the program runs as before.
+#[test]
+fn a_concatenation_and_an_interpolation_are_released_at_their_last_use_on_each_arm() {
+    let _guard = lock();
+    let source = "fn f(c) -> int\n    let s = \"a\" + \"b\"\n    let t = $\"c=$c\"\n    if c\n        \
+                  ? s\n        ? t\n    return 0\n? f(1)\n? f(0)\n";
+    let options = source::options("last_use_strings");
+    let compiled =
+        compile_source(source, "last_use_strings", &options).expect("the source compiles");
+    let f = function_text(&compiled.ir_before, "f");
+    assert!(emptied_outside_exits(f) >= 3, "{f}");
+    assert_eq!(releasing_exits(f, slot_count(f)), 2, "{f}");
+    let program = options.out_dir.join("program");
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    link_executable(&compiled.object_path, &runtime, &program).expect("the link");
+    let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+    assert_eq!(
+        stdout_of(&output),
+        "ab\nc=1\n0\n0\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// AZ-0099, slice 4f: a list literal and a dict literal built by a function
+/// follow the same rule (the family of the lists; the helpers of the text
+/// are those of this file).
+#[test]
+fn a_list_literal_and_a_dict_literal_are_released_at_their_last_use_on_each_arm() {
+    let _guard = lock();
+    let source = "fn f(c) -> int\n    let xs = [1, 2]\n    let d = {\"a\": 1}\n    if c\n        \
+                  ? xs\n        ? d\n    return 0\n? f(1)\n? f(0)\n";
+    let options = source::options("last_use_lists");
+    let compiled = compile_source(source, "last_use_lists", &options).expect("the source compiles");
+    let f = function_text(&compiled.ir_before, "f");
+    assert!(emptied_outside_exits(f) >= 4, "{f}");
+    assert_eq!(releasing_exits(f, slot_count(f)), 2, "{f}");
+    let program = options.out_dir.join("program");
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    link_executable(&compiled.object_path, &runtime, &program).expect("the link");
+    let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+    assert_eq!(
+        stdout_of(&output),
+        "[1, 2]\n{'a': 1}\n0\n0\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
