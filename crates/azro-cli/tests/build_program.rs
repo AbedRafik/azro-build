@@ -1213,3 +1213,60 @@ fn the_objects_define_exactly_the_external_symbols_of_their_unit() {
     assert_eq!(run(&one.executable), (Some(0), "1\n2\n".to_owned()));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A local of a function that hides a module binding of its unit is admitted
+/// with a warning, once, at the position of the statement that binds it (the
+/// choice 19 of the multi-file build): `azroc build` prints it on the error
+/// stream, with its note, and writes the executable, which runs; `azroc run`
+/// prints it as well, apart from what the program prints.
+#[test]
+fn build_prints_the_warning_on_a_local_that_hides_a_module_binding_and_builds() {
+    let dir = temp_dir("hidden-binding");
+    fs::write(
+        dir.join("util.az"),
+        "fn greet(name: str) -> str:\n    name\n\nexport greet\n",
+    )
+    .expect("the unit is written");
+    let entry = dir.join("main.az");
+    fs::write(
+        &entry,
+        "import util as u\n\nfn f() -> int:\n    let u = 1\n    u\n\n? f()\n? u.greet(\"world\")\n",
+    )
+    .expect("the entry is written");
+    let warning = "main.az:4:5: warning[W-HIDDEN-MODULE-BINDING]: the local `u` of `f`, bound \
+                   here, hides the module binding `u` in its scope: `u.f(...)` calls no function \
+                   of the unit there\n  `u` is bound to the module `util` by the import statement \
+                   at 1:1: `import util as u`\n";
+
+    let output = dir.join("program");
+    let built = azroc(&[
+        "build",
+        entry.to_str().expect("a UTF-8 path"),
+        "-o",
+        output.to_str().expect("a UTF-8 path"),
+    ]);
+    let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
+    println!(
+        "`azroc build {}` prints on the error stream:\n{stderr}",
+        entry.display()
+    );
+    assert!(
+        built.status.success(),
+        "`azroc build` exits 0: {stdout}{stderr}"
+    );
+    assert_eq!(stderr, warning);
+    assert_eq!(stdout, format!("built {}\n", output.display()));
+    assert!(output.is_file(), "the executable is written");
+    let outcome = Command::new(&output).output().expect("the executable runs");
+    assert_eq!(text(&outcome.stdout), "1\nworld\n");
+    assert!(outcome.status.success(), "{outcome:?}");
+
+    let run = azroc(&["run", entry.to_str().expect("a UTF-8 path")]);
+    assert_eq!(
+        (text(&run.stdout), text(&run.stderr)),
+        ("1\nworld\n".to_owned(), warning.to_owned()),
+        "{run:?}"
+    );
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let _ = fs::remove_dir_all(&dir);
+}

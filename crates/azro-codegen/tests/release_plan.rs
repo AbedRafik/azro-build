@@ -2431,3 +2431,205 @@ fn a_former_block_read_after_the_allocation_stays_refused_while_a_new_block_does
     .expect("the site of the definition stands");
     assert_eq!(plan.sites, vec![released(3)], "{plan:?}");
 }
+
+// The release of a built value at its last use, on every path (AZ-0099,
+// slice 4f): one test per form of the inventory, through the plan alone.
+
+/// The functions of `source`, by name, after the translation.
+fn translated_functions(source: &str) -> Vec<azro_ir::Function> {
+    let module = azro_parser::parse(source).expect("the source parses");
+    let translated =
+        azro_verify_pipeline::translate_module_with_ownership(&module, "program", source)
+            .expect("the source translates");
+    translated.module.functions
+}
+
+/// The release points of the last use in `function` of `source`: `(the
+/// block, the index of the instruction they precede, the operation of each
+/// maker)`, in the order of the positions.
+fn last_use(source: &str, function: &str) -> Vec<(String, usize, Vec<String>)> {
+    let functions = translated_functions(source);
+    let function = functions
+        .iter()
+        .find(|candidate| candidate.name.as_str() == function)
+        .unwrap_or_else(|| panic!("no function {function}"));
+    let plan = release_plan::last_use_releases(function);
+    let name_of = |maker: &str| {
+        let instruction = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .find(|instruction| {
+                instruction
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| result.as_str() == maker)
+            })
+            .unwrap_or_else(|| panic!("{maker} names no instruction"));
+        format!("{:?}", instruction.op)
+            .split([' ', '('])
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    plan.positions()
+        .map(|(position, makers)| {
+            // `@<function>/<block>/<index>`.
+            let mut parts = position.trim_start_matches('@').split('/');
+            let _ = parts.next().unwrap_or_default();
+            let block = parts.next().unwrap_or_default().to_owned();
+            let index: usize = parts.next().unwrap_or_default().parse().expect("an index");
+            (
+                block,
+                index,
+                makers.iter().map(|maker| name_of(maker)).collect(),
+            )
+        })
+        .collect()
+}
+
+/// The function `fn f(c) -> int` holding `value` then reading it in one arm
+/// of a conditional on `c`: its one maker is released after the read in that
+/// arm and on entry of the other arm, which reads nothing of it.
+fn two_arms(value: &str, op: &str) {
+    let source = format!(
+        "fn f(c) -> int\n    let v = {value}\n    if c\n        ? v\n    return 0\n? f(1)\n"
+    );
+    let released = last_use(&source, "f");
+    assert_eq!(released.len(), 2, "{released:?}");
+    assert!(
+        released
+            .iter()
+            .all(|(_, _, makers)| makers == &[op.to_owned()]),
+        "{released:?}"
+    );
+    assert!(
+        released.iter().any(|(_, index, _)| *index == 0)
+            && released.iter().any(|(_, index, _)| *index == 1),
+        "{released:?}"
+    );
+}
+
+#[test]
+fn a_list_literal_is_released_at_its_last_use_on_each_arm() {
+    two_arms("[1, 2]", "ListNew");
+}
+
+#[test]
+fn a_dict_literal_is_released_at_its_last_use_on_each_arm() {
+    two_arms("{'a': 1}", "DictNew");
+}
+
+#[test]
+fn a_concatenation_is_released_at_its_last_use_on_each_arm() {
+    two_arms("\"a\" + \"b\"", "DynBinop");
+}
+
+#[test]
+fn a_call_that_returns_a_built_value_is_released_at_its_last_use_on_each_arm() {
+    let source = "fn make(n)\n    return [n]\nfn f(c) -> int\n    let v = make(1)\n    if c\n        ? v\n    \
+                  return 0\n? f(1)\n";
+    let released = last_use(source, "f");
+    assert_eq!(released.len(), 2, "{released:?}");
+    assert!(
+        released
+            .iter()
+            .all(|(_, _, makers)| makers == &["Call".to_owned()]),
+        "{released:?}"
+    );
+}
+
+#[test]
+fn the_text_of_a_part_of_an_interpolation_is_released_after_its_read_and_the_result_on_each_arm() {
+    let source =
+        "fn f(n) -> int\n    let v = $\"n=$n!\"\n    if n\n        ? v\n    return 0\n? f(1)\n";
+    let released = last_use(source, "f");
+    // The text of the part is released right after the concatenation that
+    // reads it, in the block that made it; the result on entry of the arm
+    // that does not read it.
+    assert!(
+        released
+            .iter()
+            .any(|(block, _, makers)| block == "entry" && makers == &["ValueText".to_owned()])
+            && released.iter().any(|(_, index, _)| *index == 0),
+        "{released:?}"
+    );
+}
+
+#[test]
+fn a_local_of_a_built_kind_read_in_a_loop_is_released_after_its_read_on_every_iteration() {
+    let source = "fn f(xs: list) -> int\n    for s in xs\n        ? s\n    return 0\n? f([1, 2])\n";
+    let released = last_use(source, "f");
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert!(released[0].2 == ["ListGet".to_owned()], "{released:?}");
+    assert!(
+        released[0].1 >= 4,
+        "after the read of the body: {released:?}"
+    );
+}
+
+#[test]
+fn a_value_left_dead_by_a_break_is_released_on_the_path_of_the_break_and_on_the_other() {
+    let source = "fn f(xs: list) -> int\n    let n = 0\n    for x in xs\n        let ys = [x]\n        \
+                  if n > 1\n            break\n        ? ys\n        n = n + 1\n    return 0\n? f([1, 0])\n";
+    let released = last_use(source, "f");
+    let literal: Vec<_> = released
+        .iter()
+        .filter(|(_, _, makers)| makers == &["ListNew".to_owned()])
+        .collect();
+    assert_eq!(literal.len(), 2, "{released:?}");
+    assert!(
+        literal.iter().any(|(_, index, _)| *index == 0),
+        "the block of the break: {released:?}"
+    );
+}
+
+#[test]
+fn a_value_a_catch_block_reads_stays_rooted_until_that_read() {
+    let source = "fn boom()\n    ? 1 // 0\nfn f() -> int\n    let xs = [1, 2]\n    try\n        boom()\n    \
+                  catch e\n        ? xs\n    return 0\n? f()\n";
+    let released = last_use(source, "f");
+    let list: Vec<_> = released
+        .iter()
+        .filter(|(_, _, makers)| makers.contains(&"ListNew".to_owned()))
+        .collect();
+    // Released after the guarded call on the normal path (the call is the
+    // instruction 5 of `entry`) and after the read of the catch block (its
+    // instruction 2), never before either.
+    assert_eq!(list.len(), 2, "{released:?}");
+    assert!(
+        list.iter()
+            .any(|(block, index, _)| block == "entry" && *index >= 6)
+            && list
+                .iter()
+                .any(|(block, index, _)| block == "b1" && *index == 3),
+        "{released:?}"
+    );
+    // The rule of the temporaries of the module body shares the liveness:
+    // the list the catch block reads is no temporary. Before, it was named.
+    let body = "fn boom()\n    ? 1 // 0\nlet xs = [1, 2]\ntry\n    boom()\ncatch e\n    ? xs\n? \"after\"\n";
+    let module = translated_functions(body)
+        .into_iter()
+        .find(|function| function.name.as_str() == "module")
+        .expect("the module body");
+    let temporaries = release_plan::temporary_releases(&module);
+    assert!(
+        !temporaries.makers().contains(&"t5"),
+        "{:?}",
+        temporaries.makers()
+    );
+}
+
+#[test]
+fn the_forms_without_a_handle_name_no_release_and_no_exit_block_is_named() {
+    let source = "fn f(xs: list) -> int\n    xs.append(1)\n    ? \"lit\"\n    return 0\n? f([1])\n";
+    let function = translated_functions(source)
+        .into_iter()
+        .find(|function| function.name.as_str() == "f")
+        .expect("f");
+    let plan = release_plan::last_use_releases(&function);
+    assert!(plan.makers().is_empty(), "{:?}", plan.makers());
+    for (position, _) in plan.positions() {
+        assert!(!position.contains("/err/"), "{position}");
+    }
+}
