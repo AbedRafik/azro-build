@@ -7,8 +7,9 @@
 //!
 //! The operand is a string the translation knows ([`Builder::is_string`]): a
 //! literal, a concatenation, a `value.text`, a slice, a repetition, a
-//! parameter annotated `str`, or the box of a module-level binding typed
-//! `str` that a function reads (the decision (556)). The first ones are
+//! parameter annotated `str`, or the box of a module-level binding that
+//! holds a string, which a function reads (the decisions (556) and (561)).
+//! The first ones are
 //! string boxes the string plan of the Typed IR proves; the last is none
 //! (the read of a slot), so the concatenation, the comparison and the
 //! interpolation join it never ([`Builder::is_proven_string`]) and the
@@ -19,6 +20,11 @@
 //! read at run time by the lowering's dispatch on the kind byte; a slice of
 //! a box of unstated kind is refused by name, as the slice of such a box is
 //! for a list.
+//!
+//! `len` and the index of a value typed `dynamic` are decided by one
+//! predicate, [`Builder::string_service_operand`] (`translate/string_paths.rs`,
+//! AZ-0200): the translation proves the value a string box on every path
+//! reaching the use, or refuses it by name with the cause and the form.
 
 use azro_ast::{Expr, Span};
 use azro_ir::{BinaryOp, Op, OperatorCode, Type, ValueId};
@@ -64,8 +70,9 @@ impl Builder<'_> {
         }
     }
 
-    /// `len(s)` of a string the translation knows: `str.len` through R54,
-    /// the count of scalar values.
+    /// `len(s)` of a string the translation knows and proves a string box on
+    /// every path ([`Builder::string_service_operand`]): `str.len` through
+    /// R54, the count of scalar values.
     pub(super) fn string_len(&mut self, string: &ValueId, span: Span) -> Result<ValueId, Outside> {
         if self.explicit {
             return Err(mem_managed("`len` of a string", span));
@@ -74,10 +81,11 @@ impl Builder<'_> {
         Ok(self.compute_typed("t", Op::StrLen { string }, Type::Int, span))
     }
 
-    /// `s[i]` of a string the translation knows: the index as an `int` (0 or 1
-    /// for a `bool`, any other value unboxed through R16, which raises the
-    /// recorded type error, as the index of a list), then `str.get` through
-    /// R52, whose result is a built string.
+    /// `s[i]` of a string the translation knows and proves a string box on
+    /// every path ([`Builder::string_service_operand`]): the index as an `int`
+    /// (0 or 1 for a `bool`, any other value unboxed through R16, which
+    /// raises the recorded type error, as the index of a list), then
+    /// `str.get` through R52, whose result is a built string.
     pub(super) fn string_index(
         &mut self,
         string: &ValueId,
