@@ -238,13 +238,16 @@ mod with_llvm {
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             assert!(output.stdout.is_empty(), "{output:?}");
             let stderr = text(&output.stderr);
+            // The diagnostic takes the form of the discovery: the construct
+            // at its position, then the note that names the top level of the
+            // file.
             assert!(
-                stderr.contains("a `for` loop in the top level of the file, which is outside the subset the native compiler builds"),
+                stderr.contains(": error: a `for` loop\n  in the top level of the file\n"),
                 "{stderr}"
             );
-            // The place names the path as it was given to the command.
+            // The diagnostic names the path as it was given to the command.
             assert!(
-                stderr.contains(&format!("  in {}:1:1\n", program.display())),
+                stderr.contains(&format!("{}:1:1: error: a `for` loop\n", program.display())),
                 "{stderr}"
             );
             assert_eq!(stderr.matches('→').count(), 1, "{stderr}");

@@ -45,25 +45,22 @@ fn check_and_verify_refuse_a_len_of_a_mixed_join_alike() {
         "mixed",
         "fn f(c)\n    if c\n        x = \"ab\"\n    else\n        x = [1, 2]\n    ? len(x)\nf(1)\n",
     );
+    // The diagnostic takes the form of the discovery: the file, the position,
+    // the construct, then the note that names the function.
+    let diagnostic = format!("{path}:6:7: error: {LEN_OF_X}\n  in the function `f`\n");
     let (ok, stdout, stderr) = azroc(&["check", &path]);
     assert!(!ok, "{stdout}{stderr}");
+    assert!(stdout.starts_with(&diagnostic), "{stdout}");
     assert!(
-        stdout.starts_with(&format!("6:7 f: translation: UNKNOWN ({LEN_OF_X})\n")),
-        "{stdout}"
-    );
-    assert!(
-        stderr.starts_with(&format!(
-            "error: {LEN_OF_X} in the function `f`, which is outside the subset the native \
-             compiler builds; no artifact is permitted\n"
-        )),
+        stderr.starts_with(&format!("error: {path}: "))
+            && stderr.contains(
+                "outside the subset the native compiler builds; no artifact is permitted\n"
+            ),
         "{stderr}"
     );
     let (ok, stdout, stderr) = azroc(&["verify", &path]);
     assert!(!ok, "{stdout}{stderr}");
-    assert!(
-        stdout.starts_with(&format!("6:7 f: translation: UNKNOWN ({LEN_OF_X})\n")),
-        "{stdout}"
-    );
+    assert!(stdout.starts_with(&diagnostic), "{stdout}");
     assert!(stdout.ends_with("FAIL\n"), "{stdout}");
     assert_eq!(stderr, "", "{stderr}");
 }
@@ -73,18 +70,21 @@ fn check_and_verify_refuse_a_len_of_a_mixed_join_alike() {
 #[test]
 fn check_and_verify_refuse_an_index_of_a_loop_carried_string_alike() {
     let path = program("loop", "x = \"ab\"\nwhile 0 < 0\n    ? x[0]\n    x = [1]\n");
+    // The diagnostic takes the form of the discovery: the file, the position,
+    // the construct, then the note that names the top level of the file.
+    let diagnostic = format!(
+        "{path}:3:7: error: an index of `x`, whose value the compiler cannot prove a string on \
+         every path: bind it as a string (a parameter or a local typed `str`, a call of a `-> \
+         str` function)\n  in the top level of the file\n"
+    );
     let (ok, stdout, stderr) = azroc(&["check", &path]);
     assert!(!ok, "{stdout}{stderr}");
-    assert_eq!(
-        stdout,
-        "3:7 module: translation: UNKNOWN (an index of `x`, whose value the compiler cannot \
-         prove a string on every path: bind it as a string (a parameter or a local typed `str`, \
-         a call of a `-> str` function))\n"
-    );
+    assert_eq!(stdout, diagnostic, "{stdout}");
     let (ok, stdout, stderr) = azroc(&["verify", &path]);
     assert!(!ok, "{stdout}{stderr}");
     assert!(stdout.ends_with("FAIL\n"), "{stdout}");
-    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    // The message of the diagnostic, its note, then `FAIL`.
+    assert_eq!(stdout.lines().count(), 3, "{stdout}");
 }
 
 /// A `str` parameter captured by a lambda: `len` and the index inside the

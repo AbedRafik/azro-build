@@ -11,8 +11,10 @@
 //! commands hand the entry to the native entry WITHOUT a report, and the
 //! driver over the units gates it once, with the units it imports, refusing
 //! it as the commands refuse a file. Then [`run_file`] compiles the file to
-//! a temporary executable and runs it, and [`build`] writes the executable.
-//! A file outside the subset the native entry translates is refused, with
+//! a temporary executable, runs it and removes it, and [`build`] writes the
+//! executable; a refusal leaves nothing of the command under the temporary
+//! folder of the process. A file outside the subset the native entry
+//! translates is refused, with
 //! the construct and its position; the interpreter is never a route (slice
 //! R5). Every entry the
 //! gate admits is a program ([`azro_codegen::program`], AZ-0307): a file
@@ -132,18 +134,61 @@ pub fn refusal(path: &Path, report: &FileReport, consequence: &str) -> Failure {
     report::verification_refused(path, reason(report), consequence)
 }
 
-/// The lines of the report of the verification, on the output stream
-/// (`check`, `verify`) or on the error stream (`run`, `build`): the output
-/// stream is the program's.
-pub fn print_report(report: &FileReport, on_stdout: bool) {
-    for line in report.describe() {
-        let line = azro_pkg::sanitize_terminal_text(&line, 4096);
+/// A diagnostic of the translation of `file`, as a command prints it: the
+/// file, then what `azro_verify_pipeline::TranslationDiagnostic` writes,
+/// the form of the discovery of the units of a program, `line:column:
+/// error[CODE]: message` and its notes. The one place a diagnostic of the
+/// translation is written for a command.
+pub fn translation_diagnostic(
+    file: &Path,
+    diagnostic: &azro_verify_pipeline::TranslationDiagnostic,
+) -> String {
+    format!("{}:{diagnostic}", file.display())
+}
+
+/// The diagnostics of the translation of `file`, one element per line
+/// printed: [`translation_diagnostic`] splits them, so that a note never
+/// shares a line with a message.
+pub fn translation_lines(
+    file: &Path,
+    diagnostics: &[azro_verify_pipeline::TranslationDiagnostic],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for diagnostic in diagnostics {
+        lines.extend(
+            translation_diagnostic(file, diagnostic)
+                .lines()
+                .map(str::to_owned),
+        );
+    }
+    lines
+}
+
+/// Lines of a report on a stream, one at a time, each sanitized as a line
+/// of a report is: the output stream when `on_stdout`, the error stream
+/// otherwise. The output stream is the program's.
+fn print_lines(lines: &[String], on_stdout: bool) {
+    for line in lines {
+        let line = azro_pkg::sanitize_terminal_text(line, 4096);
         if on_stdout {
             println!("{line}");
         } else {
             eprintln!("{line}");
         }
     }
+}
+
+/// The report of the verification of `file` on the output stream (`check`,
+/// `verify`) or on the error stream (`run`, `build`): its diagnostics of the
+/// translation in the form of the discovery, each at its file, then one
+/// line per finding of the analysis, as `FileReport::describe` writes the
+/// findings.
+pub fn print_report(file: &Path, report: &FileReport, on_stdout: bool) {
+    let mut lines = translation_lines(file, &report.diagnostics);
+    // `describe` writes its translation diagnostics first, one element
+    // each; the elements that follow are its findings.
+    lines.extend(report.describe().into_iter().skip(report.diagnostics.len()));
+    print_lines(&lines, on_stdout);
 }
 
 /// The route of `azroc run` and of `azro run`, one implementation for the two
@@ -187,41 +232,27 @@ fn parse(input: &Path, source: &str) -> Result<Module, Failure> {
 #[cfg(feature = "llvm23-1")]
 const NOTHING_BUILT_NOTHING_RUNS: &str = "nothing is built and nothing runs";
 
-/// The refusal of a file outside the subset the native entry translates: the
-/// first construct, the function that holds it and its position. `consequence`
-/// ends the first line when the command states what it refuses; `None` for
-/// `run` and `build`, whose next step says it.
+/// The refusal of a file, or of a unit, of which the translation reports
+/// constructs outside the subset the native compiler builds: a summary,
+/// ended by `consequence`, what the command refuses. The diagnostics
+/// themselves are printed before it ([`translation_lines`]): one per
+/// construct, in the form of the discovery, with the function that holds it
+/// and its position.
 pub fn outside(
     input: &Path,
     diagnostics: &[azro_verify_pipeline::TranslationDiagnostic],
-    consequence: Option<&str>,
+    consequence: &str,
 ) -> Failure {
-    let first = &diagnostics[0];
-    let function = if first.function == azro_verify_pipeline::MODULE_BODY {
-        "the top level of the file".to_owned()
-    } else {
-        format!("the function `{}`", first.function)
+    let count = diagnostics.len();
+    let constructs = match count {
+        1 => "a construct".to_owned(),
+        count => format!("{count} constructs"),
     };
-    let mut what = format!(
-        "{} in {function}, which is outside the subset the native compiler builds",
-        first.message
-    );
-    if let Some(consequence) = consequence {
-        what.push_str("; ");
-        what.push_str(consequence);
-    }
-    Failure {
-        what,
-        place: Some(format!(
-            "{}:{}:{}",
-            input.display(),
-            first.line,
-            first.column
-        )),
-        excerpt: None,
-        cause: None,
-        next_step: "remove the construct, then rerun the command".to_owned(),
-    }
+    Failure::new(format!(
+        "{}: {constructs} outside the subset the native compiler builds; {consequence}",
+        input.display()
+    ))
+    .with_next_step("remove the construct, then rerun the command")
 }
 
 /// The diagnostics of a `mem explicit` function the ownership analysis
@@ -347,7 +378,7 @@ fn admitted(
     }
     let report = verify_parsed(module, source);
     if refused(&report) {
-        print_report(&report, false);
+        print_report(input, &report, false);
         return Err(refusal(input, &report, consequence));
     }
     Ok(Some(report))
@@ -454,30 +485,14 @@ pub const NO_ARTIFACT_PERMITTED: &str = "no artifact is permitted";
 /// [`NO_ARTIFACT_PERMITTED`].
 #[derive(Debug)]
 pub struct StaticRefusal {
-    /// One line per translation diagnostic of the file, as the report of the
-    /// gate writes them ([`azro_verify_pipeline::FileReport::describe`]), or
-    /// the report of the verifier of the Typed IR. Empty for an ownership
-    /// refusal, whose diagnostics [`ownership`] prints on the error stream.
+    /// One line per line printed of the translation diagnostics of the
+    /// file ([`translation_lines`]), or the report of the verifier of the
+    /// Typed IR. Empty for an ownership refusal, whose diagnostics
+    /// [`ownership`] prints on the error stream.
     pub lines: Vec<String>,
     /// The refusal of `run`: [`outside`], [`ownership`] or the report of the
     /// Typed IR verifier.
     pub failure: Failure,
-}
-
-/// One line per translation diagnostic, as the report of the gate writes
-/// them: the position, the function, `translation` and the construct.
-fn translation_lines(diagnostics: &[azro_verify_pipeline::TranslationDiagnostic]) -> Vec<String> {
-    diagnostics
-        .iter()
-        .map(|diagnostic| {
-            format!(
-                "{} {}: translation: UNKNOWN ({})",
-                diagnostic.position(),
-                diagnostic.function,
-                diagnostic.message
-            )
-        })
-        .collect()
 }
 
 impl StaticRefusal {
@@ -488,8 +503,8 @@ impl StaticRefusal {
     fn of_translation(input: &Path, error: TranslateError) -> Self {
         match error {
             TranslateError::Outside(diagnostics) => Self {
-                lines: translation_lines(&diagnostics),
-                failure: outside(input, &diagnostics, Some(NO_ARTIFACT_PERMITTED)),
+                lines: translation_lines(input, &diagnostics),
+                failure: outside(input, &diagnostics, NO_ARTIFACT_PERMITTED),
             },
             TranslateError::Ownership(refusal) => Self {
                 lines: Vec::new(),
@@ -501,10 +516,7 @@ impl StaticRefusal {
     /// The lines of the refusal on the output stream, as `check` and `verify`
     /// print the report of the gate.
     pub fn print_lines(&self) {
-        for line in &self.lines {
-            let line = azro_pkg::sanitize_terminal_text(line, 4096);
-            println!("{line}");
-        }
+        print_lines(&self.lines, true);
     }
 }
 
@@ -539,11 +551,11 @@ pub fn static_answer(
 
 /// The refusal of the driver over the units
 /// ([`azro_codegen::program`]), in the form of the commands: the diagnostics
-/// of the discovery on the error stream, then the failure; the report of the
-/// gate as `run` and `build` print it, then their refusal; a construct
-/// outside the subset and an ownership refusal as [`outside`] and
-/// [`ownership`] state them, each for the file of its unit. The gate refuses
-/// the entry `entry` only when the commands handed it over without a report,
+/// of the discovery, or of the translation of a unit, on the error stream in
+/// the form of the discovery, then the failure; the report of the gate as
+/// `run` and `build` print it, then their refusal; an ownership refusal as
+/// [`ownership`] states it, for the file of its unit. The gate refuses the
+/// entry `entry` only when the commands handed it over without a report,
 /// as an entry that imports a unit of a file ([`admitted`]): its report is
 /// printed and its refusal ends by `on_entry`, the consequence of the
 /// command, as the refusal of the commands on a verified file does. The
@@ -576,7 +588,7 @@ fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &
         ))
         .with_next_step("check the file, then rerun the command".to_owned()),
         ProgramError::Gate { file, report } => {
-            print_report(report, false);
+            print_report(file, report, false);
             // The entry as the command was given it: the refusal of the
             // command; any other unit: the refusal of the program.
             if file.as_path() == entry {
@@ -588,7 +600,17 @@ fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &
         ProgramError::Translate {
             file,
             error: TranslateError::Outside(diagnostics),
-        } => outside(file, diagnostics, None),
+        } => {
+            print_lines(&translation_lines(file, diagnostics), false);
+            // The entry as the command was given it: the consequence of the
+            // command; any other unit: the consequence of the program.
+            let on_file = if file.as_path() == entry {
+                on_entry
+            } else {
+                consequence
+            };
+            outside(file, diagnostics, on_file)
+        }
         ProgramError::Translate {
             file,
             error: TranslateError::Ownership(refusal),
@@ -662,53 +684,61 @@ fn compile(
         stem: stem(input),
         target_triple: None,
     };
-    let runtime = azro_codegen::link::locate_runtime_staticlib().map_err(|message| {
-        Failure::new(format!(
-            "the runtime library of the native entry is not found: {message}"
-        ))
-        .with_next_step(
-            "set `AZRO_RUNTIME_STATICLIB` to the path of the static library `libazro_runtime.a`"
-                .to_owned(),
-        )
-    })?;
-    azro_codegen::program::compile_program_with_jobs(
-        &translated,
-        &options,
-        &runtime,
-        &output,
-        jobs,
-    )
-    .map_err(|error| match error {
-        azro_codegen::program::ProgramCodegenError::Codegen { unit, error } => {
-            // The entry as the command was given it; a unit the discovery
-            // found, under the root of the program.
-            let file = if translated
-                .units
-                .last()
-                .is_some_and(|last| last.path == unit)
-            {
-                input.to_path_buf()
-            } else {
-                translated.root.join(unit)
-            };
+    // The folder of the work files goes whether the lowering and the link
+    // succeed or refuse: a refusal leaves nothing of the command under the
+    // temporary folder of the process.
+    let built = azro_codegen::link::locate_runtime_staticlib()
+        .map_err(|message| {
             Failure::new(format!(
-                "the native compiler refused {}: {error}",
-                file.display()
+                "the runtime library of the native entry is not found: {message}"
             ))
-        }
-        azro_codegen::program::ProgramCodegenError::Link(error) => {
-            Failure::new(format!("cannot link {}: {error:?}", output.display()))
-        }
-    })?;
+            .with_next_step(
+                "set `AZRO_RUNTIME_STATICLIB` to the path of the static library `libazro_runtime.a`"
+                    .to_owned(),
+            )
+        })
+        .and_then(|runtime| {
+            azro_codegen::program::compile_program_with_jobs(
+                &translated,
+                &options,
+                &runtime,
+                &output,
+                jobs,
+            )
+            .map_err(|error| match error {
+                azro_codegen::program::ProgramCodegenError::Codegen { unit, error } => {
+                    // The entry as the command was given it; a unit the discovery
+                    // found, under the root of the program.
+                    let file = if translated
+                        .units
+                        .last()
+                        .is_some_and(|last| last.path == unit)
+                    {
+                        input.to_path_buf()
+                    } else {
+                        translated.root.join(unit)
+                    };
+                    Failure::new(format!(
+                        "the native compiler refused {}: {error}",
+                        file.display()
+                    ))
+                }
+                azro_codegen::program::ProgramCodegenError::Link(error) => {
+                    Failure::new(format!("cannot link {}: {error:?}", output.display()))
+                }
+            })
+        });
     let _ = std::fs::remove_dir_all(&work);
+    built?;
     Ok(output)
 }
 
 /// Compiles a parsed file to a temporary executable and returns its path;
-/// the caller removes its directory. The caller holds no report of the file:
-/// a verified file goes through the gate inside the translation, unless the
-/// entry imports a unit of a file, which the driver gates once, with its
-/// units ([`compile`]).
+/// the caller removes its folder. A refusal removes it here: nothing of the
+/// command is left under the temporary folder of the process. The caller
+/// holds no report of the file: a verified file goes through the gate inside
+/// the translation, unless the entry imports a unit of a file, which the
+/// driver gates once, with its units ([`compile`]).
 #[cfg(feature = "llvm23-1")]
 pub fn compile_to_temp(input: &Path, source: &str, module: &Module) -> Result<PathBuf, Failure> {
     compile_to_temp_with(input, source, module, None, NOTHING_BUILT_NOTHING_RUNS)
@@ -730,8 +760,13 @@ fn compile_to_temp_with(
     std::fs::create_dir_all(&dir)
         .map_err(|error| Failure::new(format!("cannot create {}: {error}", dir.display())))?;
     let program = dir.join("program");
-    // `azroc run` lowers the units one after the other.
-    compile(input, source, module, gate, Some(&program), on_entry, 1)?;
+    // `azroc run` lowers the units one after the other. The folder goes back
+    // with every refusal, whatever refused the file: nothing of the command
+    // is left under the temporary folder of the process.
+    if let Err(error) = compile(input, source, module, gate, Some(&program), on_entry, 1) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(error);
+    }
     Ok(program)
 }
 
@@ -760,10 +795,13 @@ fn run_with(
     let status = std::process::Command::new(&program)
         .status()
         .map_err(|error| Failure::new(format!("cannot run {}: {error}", program.display())));
+    // The executable and its folder go whether the program ran or could not
+    // be started.
     if let Some(dir) = program.parent() {
         let _ = std::fs::remove_dir_all(dir);
     }
-    Ok(status?.code().unwrap_or(report::EXIT_FAILURE))
+    let status = status?;
+    Ok(status.code().unwrap_or(report::EXIT_FAILURE))
 }
 
 /// The run of a file asked of an `azroc` built without LLVM: refused, and

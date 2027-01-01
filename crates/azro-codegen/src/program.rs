@@ -161,9 +161,10 @@ impl fmt::Debug for ProgramError {
 }
 
 impl fmt::Display for ProgramError {
-    /// The diagnostics of the discovery as the discovery writes them; any
-    /// other case names the file of its unit first, and a diagnostic of the
-    /// translation or of the gate is written after the file it is at.
+    /// The diagnostics of the discovery as the discovery writes them; a
+    /// diagnostic of the translation the same way, through the `Display` of
+    /// the diagnostic, after the file of its unit; the lines of the gate
+    /// after that file, indented by two spaces.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Discovery(diagnostics) => {
@@ -200,14 +201,7 @@ impl fmt::Display for ProgramError {
                     if index > 0 {
                         writeln!(f)?;
                     }
-                    write!(
-                        f,
-                        "{}:{}: {}: {}",
-                        file.display(),
-                        diagnostic.position(),
-                        diagnostic.function,
-                        diagnostic.message
-                    )?;
+                    write!(f, "{}:{diagnostic}", file.display())?;
                 }
                 Ok(())
             }

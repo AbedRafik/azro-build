@@ -53,24 +53,38 @@
 //! ([`Builder::note_string_concatenation`], [`Builder::note_string_argument`])
 //! and answered with the loop parameters at the end of the function, by the
 //! plan [`azro_ir::strings::string_plan`] computes on the function alone,
-//! under two facts of the module that the analysis of a function alone
-//! cannot know and the translation holds in their place: the box of a
-//! module-level binding that holds a string is a string box, since the module
-//! body stores one into its slot (rule 9;
-//! [`Builder::loaded_strings`]), and the result of a call is left undecided,
-//! since whether its callee returns a string box on every exit is a fact of
-//! the callee (rule 6): the gate and the lowering decide it, as before. A
-//! value the edges of a block give its parameter is decided edge by edge,
-//! as rule 3 does. A value decided unproved is refused by name, with the
-//! operand and what defines it. The two guards of the lowering stay.
+//! under a fact of the module that the analysis of a function alone cannot
+//! know and the translation holds in its place: the box of a module-level
+//! binding that holds a string is a string box, since the module body stores
+//! one into its slot (rule 9; [`Builder::loaded_strings`]). A value the edges
+//! of a block give its parameter is decided edge by edge, as rule 3 does. A
+//! value decided unproved is refused by name, with the operand and what
+//! defines it.
+//!
+//! # The result of a call (AZ-0336)
+//!
+//! The first pass leaves the result of a call undecided: whether its callee
+//! returns a string box on every exit is a fact of the module (rule 6). The
+//! second pass, [`refuse_unproven_call_results`], holds it: `translate_plain`
+//! runs it on the Typed IR of the module once every function of the module is
+//! translated, with the plans of the module
+//! ([`azro_ir::strings::ModuleStrings`]), which the verifier and the lowering
+//! read as well. A form whose box is the result of a call is admitted when the
+//! callee returns a string box on every exit and refused by name otherwise,
+//! at the call, with the text of the first pass naming the call at its
+//! position. The two guards of the lowering stay.
 
 use std::collections::{HashMap, HashSet};
 
 use azro_ast::{Expr, ExprKind, Span};
-use azro_ir::strings::{StringPlan, string_plan};
-use azro_ir::{FnName, Function, Label, Op, OperatorCode, Param, Terminator, Type, ValueId};
+use azro_ir::strings::{ModuleStrings, StringPlan, string_plan};
+use azro_ir::{
+    FnName, Function, Instruction, Label, Module, Op, OperatorCode, Param, Terminator, Type,
+    ValueId,
+};
 
-use crate::Outside;
+use crate::lines::Lines;
+use crate::{Outside, TranslationDiagnostic};
 
 use super::Builder;
 
@@ -81,7 +95,8 @@ use super::Builder;
 const UNPROVEN_OPERAND: &str = "the concatenation with `+` of a string and of a value the string analysis \
     does not prove a string box on every edge of the function: the {side} operand of `+`, {defined}, is \
     not a string on every path; concatenate two strings the analysis proves (a `str` value, a built \
-    string, or a value every path into its block gives a string)";
+    string, or a value every path into its block gives a string, or a call of a function that returns \
+    a string on every exit)";
 
 /// The refusal of a `dynamic` argument of a parameter annotated `str` that
 /// the string analysis does not prove a string box on every edge of the
@@ -90,7 +105,8 @@ const UNPROVEN_OPERAND: &str = "the concatenation with `+` of a string and of a 
 const UNPROVEN_ARGUMENT: &str = "argument {number} of {what}, a `dynamic` value for a parameter annotated `str`: \
     {defined}, which is not a string on every path of the function, and the callee reads the parameter \
     as a string box; pass a string the string analysis proves (a `str` value, a built string, or a \
-    value every path into its block gives a string)";
+    value every path into its block gives a string, or a call of a function that returns a string on \
+    every exit)";
 
 /// Whether a value is a string box on every path reaching here.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -499,8 +515,10 @@ struct Boxes<'f, 'b, 'a> {
     function: &'f Function,
     plan: &'f StringPlan<'f>,
     /// The results of the calls whose result is a box: whether the callee
-    /// returns a string box on every exit is a fact of the callee, which the
-    /// analysis of the function alone does not hold.
+    /// returns a string box on every exit is a fact of the module, which the
+    /// analysis of the function alone does not hold. The first pass leaves
+    /// them undecided ([`Boxes::proof`]); the second pass
+    /// ([`refuse_unproven_call_results`]) decides them.
     calls: HashSet<&'f ValueId>,
 }
 
@@ -695,4 +713,150 @@ fn edges_into<'f>(function: &'f Function, target: &Label) -> Vec<(&'f str, &'f [
             _ => Vec::new(),
         })
         .collect()
+}
+
+/// The two refusals of AZ-0324 decided for the result of a call (AZ-0336):
+/// the second pass, which `translate_plain` runs on the Typed IR of the module
+/// once every function of the module is translated. The first pass, over each
+/// function at its end ([`Builder::refuse_unproven_string_uses`]), decides
+/// every form the function alone decides and leaves a call result undecided,
+/// since whether its callee returns a string box on every exit is a fact of
+/// the module (the rule 6 of `azro_ir::strings`). The plans of the module
+/// ([`ModuleStrings`]) hold that fact, as they do for the verifier and for the
+/// lowering: a form whose box is the result of a call is admitted when the
+/// callee returns a string box on every exit, and refused by name otherwise,
+/// at the call whose result is the box, in the function that holds the form,
+/// with the text of the first pass naming the call at its position. At most
+/// one refusal per function: the first form of the function in the order of
+/// its blocks.
+///
+/// The pass reads the Typed IR alone, as the lowering does, so it decides the
+/// forms of every function of the module, the lifted ones included, and a call
+/// result at its use alone: a call result that reaches its use through a
+/// merge or a loop parameter is left to the verifier and to the lowering. A
+/// callee of another unit is a declaration, whose body is not read: its `str`
+/// result is a `str` value, which the forms take as the lowering boxes it,
+/// and its `dynamic` result is a string box on no exit. `lines` gives the
+/// byte the position of a call names. The two guards of the lowering stay.
+pub(crate) fn refuse_unproven_call_results(
+    module: &Module,
+    lines: &Lines,
+) -> Vec<TranslationDiagnostic> {
+    let plans = ModuleStrings::new(module);
+    module
+        .functions
+        .iter()
+        .filter_map(|function| {
+            let (message, call) = unproved_call_result(module, function, plans.plan(function))?;
+            let loc = call.loc;
+            let offset = lines.offset(loc.line as usize, loc.column as usize);
+            Some(TranslationDiagnostic {
+                function: function.name.as_str().to_owned(),
+                span: Span::new(offset, offset),
+                line: loc.line,
+                column: loc.column,
+                message,
+            })
+        })
+        .collect()
+}
+
+/// The first form of `function` whose box is the result of a call the plan
+/// `plan` of the module does not prove a string box: the text of its refusal
+/// and the call. The forms are read from the Typed IR as the lowering reads
+/// them: a `dyn.binop AZOP_ADD` whose operand is a call result, and a `call`
+/// whose argument, at a parameter annotated `str`, is a call result. A call
+/// whose result is `str` is no box and is no form.
+fn unproved_call_result<'f>(
+    module: &Module,
+    function: &'f Function,
+    plan: &StringPlan<'_>,
+) -> Option<(String, &'f Instruction)> {
+    // The results of the calls whose result is a box, each with the row
+    // that defines it.
+    let calls: HashMap<&ValueId, &Instruction> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter(|instruction| {
+            matches!(&instruction.op, Op::Call { .. })
+                && matches!(instruction.ty, Some(Type::Dynamic | Type::Union(_)))
+        })
+        .filter_map(|instruction| {
+            instruction
+                .result
+                .as_ref()
+                .map(|result| (result, instruction))
+        })
+        .collect();
+    // The call whose result `value` is, when the plan of the module does not
+    // prove it a string box: the callee returns another value on an exit.
+    let unproved = |value: &ValueId| {
+        calls
+            .get(value)
+            .copied()
+            .filter(|_| !plan.is_string_box(value))
+    };
+    for instruction in function.blocks.iter().flat_map(|block| &block.instrs) {
+        match &instruction.op {
+            Op::DynBinop {
+                op: OperatorCode::Add,
+                lhs,
+                rhs,
+            } => {
+                for (side, operand) in [("left", lhs), ("right", rhs)] {
+                    if let Some(call) = unproved(operand) {
+                        let message = UNPROVEN_OPERAND
+                            .replace("{side}", side)
+                            .replace("{defined}", &defined_by_a_call(call));
+                        return Some((message, call));
+                    }
+                }
+            }
+            Op::Call { callee, args, .. } => {
+                let Some(callee) = module
+                    .functions
+                    .iter()
+                    .find(|defined| defined.name.as_str() == callee.as_str())
+                else {
+                    continue;
+                };
+                for (position, argument) in args.iter().enumerate() {
+                    if callee
+                        .params
+                        .get(position)
+                        .is_some_and(|param| param.ty == Type::Str)
+                        && let Some(call) = unproved(argument)
+                    {
+                        let message = UNPROVEN_ARGUMENT
+                            .replace("{number}", &(position + 1).to_string())
+                            .replace("{what}", &call_named(callee))
+                            .replace("{defined}", &defined_by_a_call(call));
+                        return Some((message, call));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What defines a box that is the result of a call and where, as a refusal
+/// names it: the row of the call and the position of that row.
+fn defined_by_a_call(call: &Instruction) -> String {
+    format!("defined by `call` at {}:{}", call.loc.line, call.loc.column)
+}
+
+/// How the refusal of the second pass names the call of `callee`, which reads
+/// the Typed IR alone: a function of the module by the name the IR gives it,
+/// the name the source gives a function of the file; a declaration carries the
+/// symbol of its function in its unit and no name the source gives the call
+/// at this position, so it is named as a function of another unit.
+fn call_named(callee: &Function) -> String {
+    if callee.blocks.is_empty() {
+        "a function of another unit".to_owned()
+    } else {
+        format!("`{}`", callee.name.as_str())
+    }
 }

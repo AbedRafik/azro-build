@@ -189,7 +189,7 @@ fn cmd_check(path: &Path, streams: &Streams) -> Result<(), Failure> {
     // check, as it refuses its execution by `run`.
     let report = verify_parsed(&module, &src);
     if refused(&report) {
-        print_report(&report, true);
+        print_report(path, &report, true);
         return Err(refusal(path, &report, NO_ARTIFACT_PERMITTED));
     }
     // The static answer of `run`, short of codegen and execution (the decision
@@ -220,7 +220,7 @@ fn cmd_verify(path: &Path, streams: &Streams) -> Result<(), Failure> {
     let report = verify_parsed(&module, &src);
     let verified = report.is_verified();
     if verified {
-        print_report(&report, true);
+        print_report(path, &report, true);
         // A verified file the gate refuses fails closed, before any
         // translation.
         if refused(&report) {

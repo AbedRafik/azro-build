@@ -1,8 +1,9 @@
 //! `azroc build` and the native `azroc run` through the library of the
 //! commands (the native entry, slice R1): a build produces a runnable
 //! executable with the output the corpus records, a run exits with the
-//! recorded status and output, a run of a refused file is a refusal and
-//! nothing runs, a file that holds a `mem explicit` function builds and runs
+//! recorded status and output, a run of a refused file is a refusal that
+//! leaves nothing behind but its diagnostic and nothing runs, a file that
+//! holds a `mem explicit` function builds and runs
 //! through the ownership analysis and a function the analysis refuses is
 //! refused with its diagnostics (AZ-0145), and a build or a run asked of an
 //! `azroc` without LLVM is refused.
@@ -193,18 +194,17 @@ mod with_llvm {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The files under `dir`, at any depth.
-    fn files_under(dir: &Path) -> Vec<PathBuf> {
-        let mut files = Vec::new();
+    /// The entries under `dir`, at any depth: the files and the folders.
+    fn entries_under(dir: &Path) -> Vec<PathBuf> {
+        let mut entries = Vec::new();
         for entry in std::fs::read_dir(dir).expect("the folder is read") {
             let path = entry.expect("an entry of the folder").path();
             if path.is_dir() {
-                files.extend(files_under(&path));
-            } else {
-                files.push(path);
+                entries.extend(entries_under(&path));
             }
+            entries.push(path);
         }
-        files
+        entries
     }
 
     /// AZ-0145, slice 3 (R2): `azroc run` of a file whose `mem explicit`
@@ -213,8 +213,9 @@ mod with_llvm {
     /// the file, the line, the column and its message, then the label that
     /// names the release, and the failure names the function; nothing is
     /// executed: no line on the output stream, where the program would print
-    /// its result, and no temporary executable is left in the folder of the
-    /// temporary files of the command, which is this test's alone.
+    /// its result, and nothing is left in the folder of the temporary files
+    /// of the command, which is this test's alone: neither an executable nor
+    /// a folder of the command.
     #[test]
     fn run_of_a_refused_explicit_file_prints_its_diagnostic_once_and_executes_nothing() {
         let dir = temp_dir("explicit-refused-run");
@@ -263,17 +264,57 @@ mod with_llvm {
             "the analysis refused the function once: {stderr}"
         );
         assert!(
-            files_under(&scratch).is_empty(),
-            "no executable is left: {:?}",
-            files_under(&scratch)
+            entries_under(&scratch).is_empty(),
+            "nothing is left in the folder of the temporary files of the command: {:?}",
+            entries_under(&scratch)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A file outside the subset is a refusal from the native entry, with the
-    /// construct and its position: the gate of the top level refuses a `for`
-    /// over a concatenation, a string that is not a literal (over a string
-    /// literal the loop translates since AZ-0178); nothing runs.
+    /// A file outside the subset the native compiler builds refuses the run,
+    /// and the refusal leaves nothing behind but its diagnostic: the exit
+    /// status is 1, nothing is executed, and the folder of the temporary
+    /// files of the command, which is this test's alone, holds neither an
+    /// executable nor a folder of the command: the folder that receives the
+    /// executable goes with the refusal. The form of the diagnostic is not
+    /// read here.
+    #[test]
+    fn run_of_a_file_outside_the_subset_leaves_no_folder_of_the_command_behind() {
+        let dir = temp_dir("outside-subset-run");
+        let file = dir.join("refused.az");
+        std::fs::write(&file, "for x in \"a\" + \"b\"\n    ? x\n").expect("the source is written");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&scratch).expect("the folder of the temporary files");
+        let outcome = std::process::Command::new(env!("CARGO_BIN_EXE_azroc"))
+            .arg("run")
+            .arg(&file)
+            .env("TMPDIR", &scratch)
+            .output()
+            .expect("`azroc` runs");
+        assert_eq!(outcome.status.code(), Some(1), "{outcome:?}");
+        assert!(
+            text(&outcome.stdout).is_empty(),
+            "nothing on the output stream: {outcome:?}"
+        );
+        assert!(
+            !text(&outcome.stderr).is_empty(),
+            "the refusal is printed on the error stream: {outcome:?}"
+        );
+        assert!(
+            entries_under(&scratch).is_empty(),
+            "nothing is left in the folder of the temporary files of the command: {:?}",
+            entries_under(&scratch)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file outside the subset is a refusal from the native entry: the
+    /// diagnostics of the translation, with the construct and its position,
+    /// go to the error stream in the form of the discovery, and the refusal
+    /// that follows names the file and what the command refuses. The gate of
+    /// the top level refuses a `for` over a concatenation, a string that is
+    /// not a literal (over a string literal the loop translates since
+    /// AZ-0178); nothing runs. The refusal counts the diagnostics it follows.
     #[test]
     fn run_of_a_refused_file_is_a_refusal_and_never_runs_the_interpreter() {
         let text = "for x in \"a\" + \"b\"\n    ? x\n";
@@ -281,7 +322,12 @@ mod with_llvm {
         let failure = azro_cli::native::run(Path::new("for.az"), text, &module)
             .expect_err("the file is refused");
         assert!(
-            failure.what.contains("`for` loop") && failure.place.as_deref() == Some("for.az:1:1"),
+            // The loop and the print of its body: two constructs.
+            failure.what
+                == "for.az: 2 constructs outside the subset the native compiler builds; the file \
+                   is not executed"
+                && failure.place.is_none()
+                && failure.next_step == "remove the construct, then rerun the command",
             "{} {:?}",
             failure.what,
             failure.place

@@ -422,12 +422,16 @@ fn the_note_of_a_name_a_unit_does_not_export_lists_the_exported_names_of_the_mod
                 ),
                 "{unit:?} / {main:?}"
             );
-            // The rendered error writes the note on the line after its
-            // message, indented by two spaces.
+            // The rendered error writes the diagnostic in the form of the
+            // discovery: the code in its brackets, then the note that names
+            // where the construct stands, then the note of the message, each
+            // on its own line, indented by two spaces.
             assert!(
-                error
-                    .to_string()
-                    .contains(&format!("(E-IMPORT-NOT-EXPORTED)\n  {note}")),
+                error.to_string().contains(&format!(
+                    "error[E-IMPORT-NOT-EXPORTED]: the function `hidden` of the module `util`, \
+                     which does not export it: a module exports its functions by `export`\n  in \
+                     the top level of the file\n  {note}"
+                )),
                 "{error}"
             );
         }
@@ -633,8 +637,8 @@ fn the_warnings_of_the_discovery_and_of_the_translations_come_sorted_together() 
 }
 
 /// A construct outside the subset in the second unit refuses the program,
-/// and the error names that unit: the file of the unit, the function that
-/// holds the construct and its position.
+/// and the error names that unit: the file of the unit, the position of the
+/// construct, its message, then the function that holds it.
 #[test]
 fn a_construct_outside_the_subset_in_the_second_unit_names_that_unit() {
     let project = Project::new("outside");
@@ -655,10 +659,10 @@ fn a_construct_outside_the_subset_in_the_second_unit_names_that_unit() {
     let text = error.to_string();
     assert!(
         text.starts_with(&format!(
-            "{}:{}: show: ",
+            "{}:{}: error: ",
             canonical(&project.file("util.az")).display(),
             diagnostics[0].position()
-        )),
+        )) && text.contains("`for` loop\n  in the function `show`"),
         "{text}"
     );
 }

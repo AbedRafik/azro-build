@@ -130,6 +130,74 @@ mod in_the_subset {
         );
     }
 
+    /// A `??` on a value read from a dict: with the key in the dict, the
+    /// read answers the entry and `??` gives it. A key missing from the
+    /// dict is not the null but a run-time error, raised by the read before
+    /// `??` is asked: the program stops with its line on the error stream
+    /// and prints nothing.
+    #[test]
+    fn test_a_null_coalesce_on_a_dict_read() {
+        runs(
+            r#"
+            let real_config = {"timeout": 60}
+            let real_timeout = real_config["timeout"] ?? 30
+            ? real_timeout
+        "#,
+            "60\n",
+        );
+        let (_, out, err, ok) = run_src(
+            r#"
+            let config = {"retries": 3}
+            let timeout = config["timeout"] ?? 30
+            ? timeout
+        "#,
+        );
+        assert!(!ok, "{err}");
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("key not found: `timeout`"), "{err}");
+    }
+
+    /// A `try` whose body binds a local with a `let`: the error of the body
+    /// reaches the `catch`, which binds the name of its clause to the text
+    /// of the error, and the `finally` runs after the `catch`. That text
+    /// prints (`? e`) but is not proved a string for an interpolated
+    /// string: with `$"Error: $e"` in the `catch`, the program is refused
+    /// at compile time and nothing runs.
+    #[test]
+    fn test_a_try_with_a_let_in_its_body() {
+        runs(
+            r#"
+            try
+                let result = 10 / 0
+            catch e
+                ? e
+            finally
+                ? "Cleanup always runs"
+        "#,
+            "arithmetic error: division by zero\nCleanup always runs\n",
+        );
+        let (_, out, err, ok) = run_src(
+            r#"
+            try
+                let result = 10 / 0
+            catch e
+                ? $"Error: $e"
+            finally
+                ? "Cleanup always runs"
+        "#,
+        );
+        assert!(!ok, "{err}");
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "the concatenation with `+` of a string and of a value the string analysis \
+                 does not prove a string box on every edge of the function"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("defined by `err.take`"), "{err}");
+    }
+
     /// AZ-0171: the five methods of a string value run natively, as the
     /// recording of the corpus case `syntax_string_methods`; on a binding
     /// typed `str`, with a non-ASCII string counted in scalar values and the
@@ -293,8 +361,11 @@ mod outside_the_subset {
 
     #[test]
     fn test_pipeline_operator() {
-        // A bare right side of the pipeline stays outside the subset; the
-        // form `x |> f(args)` is translated (AZ-0121).
+        // The bare right side of a pipeline translates as the call of that
+        // name: the corpus case `syntax_pipeline` runs `5 |> double` and
+        // `[1, 2, 3] |> list.sum |> double`. The right side `3` of this
+        // program is a literal, neither a name nor a call: the rule of the
+        // call refuses it.
         let src = r#"
             fn double(x)
                 x * 2
@@ -303,12 +374,14 @@ mod outside_the_subset {
             let result = 5 |> 3 |> add_one
             ? result
         "#;
-        let (_file, out, err, ok) = run_src(src);
+        let (file, out, err, ok) = run_src(src);
         assert!(!ok, "{src}\n{err}");
         assert!(out.is_empty(), "{src}\n{out}");
         if NATIVE {
+            // The diagnostic opens the error stream, at the file of the program.
             assert!(
-                err.starts_with("error: a call whose callee is not a name"),
+                err.starts_with(&format!("{}:", file.display()))
+                    && err.contains(": error: a call whose callee is not a name\n"),
                 "{src}\n{err}"
             );
         } else {

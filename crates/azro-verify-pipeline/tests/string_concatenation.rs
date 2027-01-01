@@ -428,32 +428,30 @@ fn a_parameter_annotated_str_is_admitted_with_a_string_box_on_every_edge() {
 }
 
 /// The same parameter receives a `dynamic` argument that is the result of a
-/// call: whether the callee returns a string box on every exit is a fact of
-/// the module, which the translation of a function does not hold, so the
-/// translation admits the call and the verifier refuses it, naming the rule
-/// and the definition of the value. (A new list as the argument is refused
-/// by the translation itself since AZ-0324: `unproven_string_box.rs`.)
+/// call whose callee returns no string box on every exit: whether the callee
+/// does is a fact of the module, which a pass over the function alone does not
+/// hold. The translation refuses the call by name, at the position of the call
+/// whose result is the box, through the pass over the module that runs once
+/// every function is translated (the same refusal and its position are bound
+/// in `unproven_string_box.rs`; before, the translation admitted the call and
+/// the verifier refused it).
 #[test]
-fn a_dynamic_argument_a_str_parameter_is_not_proved_is_refused_by_the_verifier() {
-    let (source, defined_by) = (
-        "fn g(n):\n    if n:\n        return \"a\" + \"b\"\n    return [1]\n\
-         fn f(x: str):\n    return 0\n? f(g(1))\n",
-        "defined by `call`",
+fn a_dynamic_argument_a_str_parameter_that_is_a_call_result_is_refused_by_the_translation() {
+    let source = "fn g(n):\n    if n:\n        return \"a\" + \"b\"\n    return [1]\n\
+                  fn f(x: str):\n    return 0\n? f(g(1))\n";
+    let ast = azro_parser::parse(source).expect("the source parses");
+    let diagnostics = translate_module(&ast, "program", source).expect_err("refused by name");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.starts_with(
+                "argument 1 of `f`, a `dynamic` value for a parameter annotated `str`: \
+                 defined by `call` at 7:5"
+            ) && diagnostic
+                .message
+                .contains("which is not a string on every path of the function")),
+        "{source:?}: {diagnostics:?}"
     );
-    {
-        let ast = azro_parser::parse(source).expect("the source parses");
-        let module = translate_module(&ast, "program", source).expect("the source translates");
-        let report = verify_module(&module).expect_err("the verifier refuses the call");
-        let text = report.to_string();
-        assert!(
-            text.contains("call needs str for argument 1 and got dynamic")
-                && text.contains(defined_by)
-                && text.contains(
-                    "a dynamic argument of a parameter annotated `str` must be a string box on every edge"
-                ),
-            "{source:?}: {text}"
-        );
-    }
 }
 
 /// A parameter annotated `str` stays outside two fragments: a `mem
