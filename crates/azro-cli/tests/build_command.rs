@@ -173,7 +173,7 @@ mod with_llvm {
             text(&outcome.stdout).is_empty(),
             "nothing on the output stream"
         );
-        let file = file.display().to_string();
+        let file = file.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
             stderr.contains(&format!(
                 "error E-MEM-MOVED at {file}:4:14: use of moved value `o`"
@@ -240,7 +240,7 @@ mod with_llvm {
             text(&outcome.stdout).is_empty(),
             "nothing on the output stream: {outcome:?}"
         );
-        let file = file.display().to_string();
+        let file = file.file_name().unwrap().to_string_lossy().into_owned();
         let diagnostic = format!("error E-MEM-MOVED at {file}:4:14: use of moved value `o`");
         assert_eq!(
             stderr.matches(&diagnostic).count(),

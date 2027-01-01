@@ -245,9 +245,12 @@ mod with_llvm {
                 stderr.contains(": error: a `for` loop\n  in the top level of the file\n"),
                 "{stderr}"
             );
-            // The diagnostic names the path as it was given to the command.
+            // The diagnostic names the file under the root of the program.
             assert!(
-                stderr.contains(&format!("{}:1:1: error: a `for` loop\n", program.display())),
+                stderr.contains(&format!(
+                    "{}:1:1: error: a `for` loop\n",
+                    program.file_name().unwrap().to_string_lossy()
+                )),
                 "{stderr}"
             );
             assert_eq!(stderr.matches('→').count(), 1, "{stderr}");

@@ -85,8 +85,9 @@ pub struct TranslatedProgram {
     pub warnings: Vec<units::Diagnostic>,
 }
 
-/// Why a program is refused. Every case names the file it is about: the
-/// entry as it was given, or a unit under the root of the program.
+/// Why a program is refused. Every case names the file it is about as a
+/// diagnostic writes a unit: its path under the root of the program, the
+/// entry included (B-48).
 pub enum ProgramError {
     /// The discovery refuses the program: every diagnostic of the discovery,
     /// sorted by (file, line, column). Their files are relative to the
@@ -271,8 +272,8 @@ pub fn translate_program(entry: &Path) -> Result<TranslatedProgram, ProgramError
 ///
 /// # Errors
 ///
-/// As [`translate_program`]. The entry is named in an error as `entry` was
-/// given.
+/// As [`translate_program`]. The entry is named in an error as every unit
+/// is: by its path under the root of the program, its name alone.
 pub fn translate_program_admitted(
     entry: &Path,
     source: &str,
@@ -311,7 +312,7 @@ fn translate(entry: &Path, given: Option<Given<'_>>) -> Result<TranslatedProgram
     };
     let one_unit = one_unit(entry);
     let program = discovered.as_ref().unwrap_or(&one_unit);
-    translate_discovered(entry, program, given.as_ref())
+    translate_discovered(program, given.as_ref())
 }
 
 /// Whether `diagnostics` is the refusal of the entry alone ([`E_ENTRY`]),
@@ -340,10 +341,9 @@ fn one_unit(entry: &Path) -> Program {
 /// Translates every unit of `program` in its order, then gathers the
 /// warnings of the program: those of the discovery and those on the locals of
 /// the units that hide a module binding of their unit, sorted together.
-/// `entry` names the entry as it was given; `given` is the entry as the
-/// caller holds it, when it does.
+/// `given` is the entry as the caller holds it, when it does; the entry is
+/// read from the root of the program when it does not.
 fn translate_discovered(
-    entry: &Path,
     program: &Program,
     given: Option<&Given<'_>>,
 ) -> Result<TranslatedProgram, ProgramError> {
@@ -352,9 +352,12 @@ fn translate_discovered(
     for (index, unit) in program.units.iter().enumerate() {
         let is_entry = index + 1 == program.units.len();
         let imports = imports_of(&units, unit, is_entry);
-        let file = file_of(entry, program, unit, is_entry);
+        // The file of the unit on disk, and its name in an error: its path
+        // under the root of the program, as the discovery writes a unit.
+        let file = program.root.join(&unit.path);
+        let named = unit.path.clone();
         let refused = |error| ProgramError::Translate {
-            file: file.clone(),
+            file: named.clone(),
             error,
         };
         let given = given.filter(|_| is_entry);
@@ -380,7 +383,7 @@ fn translate_discovered(
             Some(Given { gate: None, .. }) => {
                 translate_unit(&module, &unit.module_name, &source, &imports).map_err(refused)
             }
-            None => gate_and_translate(&module, &unit.module_name, &source, &imports, &file),
+            None => gate_and_translate(&module, &unit.module_name, &source, &imports, &named),
         }?;
         let interface = if is_entry {
             None
@@ -392,7 +395,7 @@ fn translate_discovered(
                     &translated.annotations,
                 )
                 .map_err(|message| ProgramError::Interface {
-                    file: file.clone(),
+                    file: named.clone(),
                     message,
                 })?,
             )
@@ -452,16 +455,6 @@ fn hidden_module_diagnostics(
             notes: warning.notes,
         })
         .collect()
-}
-
-/// The file of a unit as an error names it: the entry as it was given, any
-/// other unit under the root of the program.
-fn file_of(entry: &Path, program: &Program, unit: &Unit, is_entry: bool) -> PathBuf {
-    if is_entry {
-        entry.to_path_buf()
-    } else {
-        program.root.join(&unit.path)
-    }
 }
 
 /// Reads the file of a unit as UTF-8 text and parses it: what the driver
