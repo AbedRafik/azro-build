@@ -6,14 +6,19 @@
 //! scalar value.
 //!
 //! The operand is a string the translation knows ([`Builder::is_string`]): a
-//! literal, a concatenation, a `value.text`, a slice, a repetition, or a
-//! parameter annotated `str`, the set the string plan admits. Each form is
-//! refused by name inside a `mem explicit` function, which creates a managed
-//! object (E-MEM-MANAGED), as the concatenation is. The index of a box of
-//! unstated kind follows the rule of a list today: admitted by the
-//! translation and read at run time by the lowering's dispatch on the kind
-//! byte; a slice of a box of unstated kind is refused by name, as the slice
-//! of such a box is for a list.
+//! literal, a concatenation, a `value.text`, a slice, a repetition, a
+//! parameter annotated `str`, or the box of a module-level binding typed
+//! `str` that a function reads (the decision (556)). The first ones are
+//! string boxes the string plan of the Typed IR proves; the last is none
+//! (the read of a slot), so the concatenation, the comparison and the
+//! interpolation join it never ([`Builder::is_proven_string`]) and the
+//! membership on it answers through `str.find`. Each form is refused by
+//! name inside a `mem explicit` function, which creates a managed object
+//! (E-MEM-MANAGED), as the concatenation is. The index of a box of unstated
+//! kind follows the rule of a list today: admitted by the translation and
+//! read at run time by the lowering's dispatch on the kind byte; a slice of
+//! a box of unstated kind is refused by name, as the slice of such a box is
+//! for a list.
 //!
 //! `len` and the index of a value typed `dynamic` are decided by one
 //! predicate, [`Builder::string_service_operand`] (`translate/string_paths.rs`,
@@ -21,7 +26,7 @@
 //! reaching the use, or refuses it by name with the cause and the form.
 
 use azro_ast::{Expr, Span};
-use azro_ir::{Op, OperatorCode, Type, ValueId};
+use azro_ir::{BinaryOp, Op, OperatorCode, Type, ValueId};
 
 use super::{Builder, Outside, Script, describe_type, mem_managed};
 
@@ -189,6 +194,46 @@ impl Builder<'_> {
         Ok(result)
     }
 
+    /// `part in string` on a string box the string plan of the Typed IR
+    /// proves nothing of, the read of a module-level slot typed `str` (the
+    /// decision (556)), where the lowering would read the membership as that
+    /// of a list: `str.find` (R62) answers the index of the part or `-1`, and
+    /// the comparison of that answer with zero is the membership, a `bool` as
+    /// the `dyn.binop` form is, negated for `not in`. The answer is the one of
+    /// R36 on a string box the plan proves.
+    pub(super) fn string_membership(
+        &mut self,
+        string: &ValueId,
+        part: &ValueId,
+        negated: bool,
+        span: Span,
+    ) -> Result<ValueId, Outside> {
+        let found = self.compute_typed(
+            "t",
+            Op::StrFind {
+                string: string.clone(),
+                needle: part.clone(),
+            },
+            Type::Int,
+            span,
+        );
+        let zero = self.compute("k", Op::ConstInt(0), span);
+        Ok(self.compute_typed(
+            "t",
+            Op::Binary {
+                op: if negated {
+                    BinaryOp::ILt
+                } else {
+                    BinaryOp::IGe
+                },
+                lhs: found,
+                rhs: zero,
+            },
+            Type::Bool,
+            span,
+        ))
+    }
+
     /// The name of the kind of `value` as a refusal of a method of a string
     /// writes it: a collection the translation knows, else the type of the
     /// value.
@@ -283,7 +328,9 @@ impl Builder<'_> {
     /// (R60), `split(sep)` on a non-empty separator `str.split` (R61), and
     /// `find(part)` `str.find` (R62); `contains(part)` is the membership
     /// `dyn.binop AZOP_IN` of `part in s`, which the backend lowers through
-    /// R36, the substring membership of the retired interpreter; and
+    /// R36, the substring membership of the retired interpreter, or, on a
+    /// receiver the string plan proves nothing of, the answer of `find`
+    /// ([`Self::string_membership`], the decision (556)); and
     /// `repeat(n)` is the `str.repeat` of `s * n` (R55). The receiver is
     /// boxed once, before the argument is evaluated. A method a string does
     /// not have, a wrong count of arguments, a keyword argument, an argument
@@ -368,6 +415,16 @@ impl Builder<'_> {
                 }
                 let string = self.string_box(receiver, span);
                 let part = self.string_argument(&args[0], "contains", span, script)?;
+                // A string box the string plan proves: the membership
+                // `dyn.binop AZOP_IN`, which the backend lowers through R36. A
+                // box the plan proves nothing of, the read of a module-level
+                // slot typed `str` (the decision (556)), would be read as a
+                // list there: `str.find` answers the membership.
+                if !self.is_proven_string(receiver) {
+                    return self
+                        .string_membership(&string, &part, false, span)
+                        .map(Some);
+                }
                 Ok(Some(self.compute_typed(
                     "t",
                     Op::DynBinop {

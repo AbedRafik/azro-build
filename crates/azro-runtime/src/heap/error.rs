@@ -19,10 +19,18 @@ pub enum HeapError {
     /// the target: the absence of a collector is a property of the target,
     /// not of a slice.
     UnsupportedTarget,
-    /// The heap is not initialised, is shut down, or the calling thread is not
-    /// bound to it as a mutator: a runtime fault, never a condition of the
-    /// program. Code 7, `AZ_ERR_INTERNAL`.
-    Unavailable,
+    /// The heap cannot serve this thread: it is not initialised, it is shut
+    /// down, or the calling thread does not hold this state bound as a
+    /// mutator — a runtime fault, never a condition of the program. Code 7,
+    /// `AZ_ERR_INTERNAL`. `cause` names the fault when the answer says more
+    /// than the generic text: a thread that holds a bound state already is
+    /// refused a second one with ``a thread holds a bound state already:
+    /// one bound state per thread`` (AZ-0197).
+    Unavailable {
+        /// Why the heap is unavailable on this thread, or `None` for the
+        /// generic answer.
+        cause: Option<&'static str>,
+    },
     /// The size asked for the heap is below [`super::MIN_HEAP_BYTES`]: the
     /// collector would hang at its first allocation, so the heap refuses the
     /// size before the collector exists. R1 refuses it earlier from the value
@@ -146,7 +154,7 @@ impl HeapError {
         match self {
             Self::UnsupportedTarget => err::UNSUPPORTED,
             Self::HeapTooSmall { .. } => err::CONFIG,
-            Self::Unavailable | Self::Runtime(_) => err::INTERNAL,
+            Self::Unavailable { .. } | Self::Runtime(_) => err::INTERNAL,
             Self::OutOfMemory => err::OUT_OF_MEMORY,
             Self::SizeLimit { .. } => err::SIZE_LIMIT,
             Self::Index { .. } => err::INDEX,
@@ -168,8 +176,11 @@ impl HeapError {
             Self::HeapTooSmall { requested, minimum } => format!(
                 "configuration error: a heap of {requested} bytes is below the minimum of {minimum} bytes"
             ),
-            Self::Unavailable => {
+            Self::Unavailable { cause: None } => {
                 "internal error: the managed heap is not available on this thread".to_owned()
+            }
+            Self::Unavailable { cause: Some(cause) } => {
+                format!("internal error: {cause}")
             }
             Self::OutOfMemory => "memory error: out of memory".to_owned(),
             Self::SizeLimit { limit } => {
@@ -296,12 +307,22 @@ mod tests {
             "unsupported on this target: the managed heap has no collector here"
         );
         for error in [
-            HeapError::Unavailable,
+            HeapError::Unavailable { cause: None },
             HeapError::Runtime("worker".to_owned()),
         ] {
             assert_eq!(error.code(), err::INTERNAL);
             assert!(error.text().starts_with("internal error: "));
         }
+        // The refusal of a second bound state on one thread names its cause
+        // in the text (AZ-0197).
+        let twice = HeapError::Unavailable {
+            cause: Some("a thread holds a bound state already: one bound state per thread"),
+        };
+        assert_eq!(twice.code(), err::INTERNAL);
+        assert_eq!(
+            twice.text(),
+            "internal error: a thread holds a bound state already: one bound state per thread"
+        );
         assert_eq!(
             HeapError::Runtime("worker".to_owned()).text(),
             "internal error: the managed heap failed: worker"

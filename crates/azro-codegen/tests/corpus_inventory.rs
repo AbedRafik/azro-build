@@ -468,6 +468,15 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "len_index_captured_string",
         "accepted from source by the native entry (AZ-0200): `len` and the index on a value typed `dynamic` take the string forms when the translation proves it a string box on every path, a join of two string boxes and a `str` parameter captured by a lambda or by a nested function, and are refused by name with the cause otherwise",
     ),
+    // A function annotated `-> str` returns an interpolation (AZ-0199).
+    (
+        "fn_str_result_interpolation",
+        "accepted from source by the native entry (AZ-0199): a computed string is returned by a `-> str` function, the verifier admitting the `dynamic` box at its `ret` when the string analysis proves it; its recording is `Hello, Ann` and its status is `ok`",
+    ),
+    (
+        "string_module_binding",
+        "accepted from source by the native entry (AZ-0201): a module-level binding that holds a string is a string to every function; `len`, the index, the slice, `upper`, `find`, the membership and the loop take the string forms on the box of the binding, as at the top level",
+    ),
 ];
 
 /// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a
@@ -914,6 +923,20 @@ fn the_counter_of_the_reference_counts_to_three() {
     assert_eq!(out, "1\n2\n3\n");
     let status =
         std::fs::read_to_string(dir.join("fn_closure_counter.status")).expect("the status");
+    assert_eq!(status, "ok\n");
+}
+
+/// The case `fn_str_result_interpolation` (AZ-0199, the decision (554)): its
+/// recording is written from the reference — the call prints `Hello, Ann` —
+/// and its status is `ok`; the native run of the feature job is the proof.
+#[test]
+fn an_interpolation_returned_by_a_str_function_is_recorded() {
+    let dir = l1_dir();
+    let out = std::fs::read_to_string(dir.join("fn_str_result_interpolation.out"))
+        .expect("the recording");
+    assert_eq!(out, "Hello, Ann\n");
+    let status = std::fs::read_to_string(dir.join("fn_str_result_interpolation.status"))
+        .expect("the status");
     assert_eq!(status, "ok\n");
 }
 

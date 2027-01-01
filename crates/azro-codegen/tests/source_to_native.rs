@@ -815,6 +815,14 @@ case!(
     len_index_captured_string_compiles_from_source,
     "len_index_captured_string"
 );
+
+// A module-level binding that holds a string, read by a function: the string
+// forms on the box of the binding, against its recording (AZ-0201).
+case!(
+    string_module_binding_compiles_from_source,
+    "string_module_binding"
+);
+
 case!(
     syntax_destructure_list_compiles_from_source,
     "syntax_destructure_list"
@@ -826,6 +834,12 @@ case!(
 case!(
     syntax_rest_destructure_compiles_from_source,
     "syntax_rest_destructure"
+);
+// A function annotated `-> str` returns an interpolation: the string box
+// crosses the boundary as the result of the function (AZ-0199).
+case!(
+    fn_str_result_interpolation_compiles_from_source,
+    "fn_str_result_interpolation"
 );
 case!(syntax_closure_compiles_from_source, "syntax_closure");
 // The class (AZ-0158): the declaration, the constructor, a read of a field,
@@ -1188,11 +1202,13 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// default through a callee the translation cannot name; it prints, then
 /// fails at run time and reproduces its recording); `len_index_captured_string`
 /// joined L1 (AZ-0200: `len` and the index on a `dynamic` proved a string box
-/// on every path take the string forms).
+/// on every path take the string forms); `string_module_binding`
+/// joined L1 (AZ-0201: a module-level binding that holds a string is a string
+/// to every function, its services and its loop against its recording).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 84);
+    assert_eq!(source::ACCEPTED_L1.len(), 86);
 }
 
 macro_rules! refused {
@@ -2518,4 +2534,16 @@ fn a_len_of_a_mixed_join_is_refused_by_name_before_anything_compiles() {
             )),
         "{diagnostics:?}"
     );
+}
+
+/// A function annotated `-> str` returns an interpolation: the string box
+/// crosses the function boundary as the result of the function (AZ-0199),
+/// and the caller prints it.
+#[test]
+fn a_computed_string_is_returned_by_a_str_function_natively() {
+    let output = native_source(
+        "fn greet(name: str) -> str\n    return$\"Hello, $name\"\n? greet(\"Ann\")\n",
+        "return_type_str_computed",
+    );
+    assert_eq!(stdout_of(&output), "Hello, Ann\n", "{output:?}");
 }

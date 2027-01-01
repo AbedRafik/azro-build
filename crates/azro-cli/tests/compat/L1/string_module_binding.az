@@ -1,0 +1,13 @@
+# Freezes a module-level binding that holds a string, read by a function (AZ-0201).
+s = "abc"
+fn describe()
+    ? len(s)
+    ? s[0]
+    ? s[1:3]
+    ? s.upper()
+    ? s.find("b")
+    ? "b" in s
+    ? "z" not in s
+    for c in s
+        ? c
+describe()

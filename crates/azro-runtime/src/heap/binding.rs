@@ -407,7 +407,8 @@ impl Scanning<AzroVM> for AzroVM {
 impl Collection<AzroVM> for AzroVM {
     /// Waits until every bound mutator thread is parked, then hands each of
     /// them to MMTk. A thread parks only in [`Self::block_for_gc`], at a point
-    /// where its root structure is consistent.
+    /// where its root structure is consistent. A state that was unbound holds
+    /// no pause (AZ-0197): the wait skips it, and it is not handed over.
     fn stop_all_mutators<F>(_tls: VMWorkerThread, mut mutator_visitor: F)
     where
         F: FnMut(&'static mut Mutator<Self>),
@@ -490,8 +491,11 @@ impl ActivePlan<AzroVM> for AzroVM {
         state::mutator_of(tls)
     }
 
-    /// The set is fixed for the whole pause: a thread is bound or unbound only
-    /// by R1 and R2, and R2 joins the workers before it unbinds.
+    /// The states held bound at the call, in order of binding. The set is
+    /// fixed for the whole pause: a thread is bound or unbound only by R1 and
+    /// R2, and only while it is not parked, so every state a pause visits is
+    /// parked (its thread is blocked) until the pause ends; a state that was
+    /// unbound is skipped (AZ-0197).
     fn mutators<'a>() -> Box<dyn Iterator<Item = &'a mut Mutator<Self>> + 'a> {
         let mutators: Vec<&'a mut Mutator<Self>> = state::bound_mutators()
             .into_iter()
