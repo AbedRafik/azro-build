@@ -87,7 +87,7 @@ fn the_descriptor_of_a_fn_carries_its_source_name_and_that_of_a_lambda_none() {
             nested.trim_end_matches(',').ends_with("i64 5 }"),
             print.as_deref()
         ),
-        (true, Some("inner\0")),
+        (true, Some("inner\\00")),
         "the nested function `{nested}`:\n{text}"
     );
     let (plain, print) = descriptor(&text, 1);
@@ -96,7 +96,7 @@ fn the_descriptor_of_a_fn_carries_its_source_name_and_that_of_a_lambda_none() {
             plain.trim_end_matches(',').ends_with("i64 1 }"),
             print.as_deref()
         ),
-        (true, Some("f\0")),
+        (true, Some("f\\00")),
         "the function of the file `{plain}`:\n{text}"
     );
     let (lambda, print) = descriptor(&text, 12);

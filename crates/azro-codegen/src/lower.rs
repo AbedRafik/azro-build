@@ -343,11 +343,16 @@ const DESCRIPTOR_PREFIX: &str = "azro.fn_desc.";
 /// The name the print of a function value writes (AZ-0187): the source name
 /// of a `fn`, a function of the file under its name and a nested one under
 /// the name the translation lifts it to, `<fn inner L:C>`; `None` for a
-/// lambda, `<lambda L:C>`, which prints the name of its lifted function.
+/// lambda, `<lambda L:C>`, which prints the name of its lifted function, and
+/// for a name the prefix of a nested function leaves without a source name.
 fn print_name(name: &str) -> Option<&str> {
-    let nested = name.strip_prefix("<fn ")?;
-    let (source, _) = nested.rsplit_once(' ')?;
-    Some(source)
+    if name.starts_with("<lambda ") {
+        return None;
+    }
+    match name.strip_prefix("<fn ") {
+        Some(nested) => nested.rsplit_once(' ').map(|(source, _)| source),
+        None => Some(name),
+    }
 }
 
 #[cfg(test)]
