@@ -229,10 +229,45 @@ impl OwnershipRefusal {
     }
 }
 
+/// The result a function declares where the Typed IR of its definition says
+/// `dynamic` (AZ-0314): the collection the box holds, `-> list` or `-> dict`.
+/// The Typed IR has one type for every box, so the annotation of the file
+/// is the only place the kind of such a result stands; the translation of a
+/// unit records it ([`TranslatedModule::annotations`]) and the interface of
+/// the unit carries it to its importers ([`Entry::declared`]).
+///
+/// The other annotations of a result refine nothing. A declared `int` never
+/// replaces an inferred `dynamic`: a box crosses a function boundary as two
+/// words and an `int` as one, so the declaration an importer writes must keep
+/// the type of the definition; and the translation does not bind a function to
+/// its `-> int` (a `str` returned is typed `str`). A declared `str` is
+/// inferred as `str` already, the translation refusing any other `return`
+/// and a path that falls off the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Declared {
+    /// `-> list`.
+    List,
+    /// `-> dict`.
+    Dict,
+}
+
+impl Declared {
+    /// The declared result the annotation `written` names: `Some` for `list`
+    /// and for `dict`, `None` for no annotation and for any other one.
+    fn of(written: &Option<azro_ast::TypeExpr>) -> Option<Self> {
+        match written {
+            Some(azro_ast::TypeExpr::Name(name)) if name == "list" => Some(Self::List),
+            Some(azro_ast::TypeExpr::Name(name)) if name == "dict" => Some(Self::Dict),
+            _ => None,
+        }
+    }
+}
+
 /// What the translation of a file publishes for the native compiler: its
 /// Typed IR, for each `mem explicit` function, the verdict of the ownership
-/// analysis with the correspondence the lowering reads, and the functions
-/// its `export` statements mark.
+/// analysis with the correspondence the lowering reads, the functions its
+/// `export` statements mark and the result each function declares as a
+/// collection.
 #[derive(Debug)]
 pub struct TranslatedModule {
     /// The Typed IR of the file.
@@ -244,6 +279,15 @@ pub struct TranslatedModule {
     /// `export` of anything else refuses the file
     /// ([`translate_module_with_ownership`]).
     pub exports: BTreeSet<String>,
+    /// The result each function of the top level declares as a collection
+    /// (AZ-0314): the name of the function and the collection its `-> list`
+    /// or `-> dict` annotation gives. The Typed IR types such a result
+    /// `dynamic`, a box; the interface of the unit gives the entry its
+    /// declared collection where the Typed IR says `dynamic` and the
+    /// annotation stands ([`Entry::declared`]). A function whose annotation
+    /// is absent or names another type, the module body and a lifted method
+    /// have no entry.
+    pub annotations: BTreeMap<String, Declared>,
 }
 
 impl TranslatedModule {
@@ -718,6 +762,9 @@ fn admitted_module<'a>(
 /// mangled symbol of `f` in its unit, with the signature of the interface. A
 /// `from` import whose bound name is a key of [`Imports::names`] binds the
 /// function it names in that unit, and `g(args)` calls the same declaration.
+/// Where the interface says that the result of `f` is a `list` or a `dict`
+/// its unit declares ([`Entry::declared`], AZ-0314), the result of the call
+/// is a collection the translation knows: `make().append(1)` is translated.
 /// An import statement that names no unit of `imports` is decided as it is
 /// without the units: a built-in module binds its name, any other module is
 /// refused by name.
@@ -1051,6 +1098,14 @@ fn translate_plain(
     // The result of a function is the type its `return` statements give, and
     // a call writes the result of its callee: the results are settled by
     // iteration, the last pass refusing a result that stayed open.
+    // The result each function of the top level declares as a collection
+    // (AZ-0314): `-> list` or `-> dict`, which the Typed IR of its definition
+    // types `dynamic`. The interface of the unit hands it to the units that
+    // import the function.
+    let annotations: BTreeMap<String, Declared> = defs
+        .iter()
+        .filter_map(|def| Declared::of(&def.return_ty).map(|declared| (def.name.clone(), declared)))
+        .collect();
     // The functions of the file whose return annotation is `dict` (AZ-0099,
     // slice 4d): the result of a call of one of them is a dict the
     // translation knows, as a parameter annotated `dict` is.
@@ -1295,6 +1350,7 @@ fn translate_plain(
         },
         explicit,
         exports,
+        annotations,
     })
 }
 
