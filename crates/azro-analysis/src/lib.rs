@@ -25,6 +25,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arithmetic;
 pub mod cfg;
 pub mod contract;
 pub mod corpus;

@@ -1054,3 +1054,60 @@ fn a_violated_requires_clause_at_a_call_is_reported_on_a_representative_path_of_
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The line of the report of `command` on `file` that carries the `int`
+/// finding of `f`, in the output or in the error stream.
+fn int_line_of(command: &str, file: &str) -> String {
+    let (ok, out, err) = azroc(&[command, file]);
+    assert!(!ok, "`{command}` exits 1: {out}{err}");
+    let text = format!("{out}{err}");
+    text.lines()
+        .find(|line| line.contains(" f: int: "))
+        .unwrap_or_else(|| panic!("the int finding of `{command}`: {text}"))
+        .to_owned()
+}
+
+/// AZ-0207: under `@verify int`, a sum that overflows under the `requires`
+/// of its function and a division by zero are violations on a
+/// representative path of the analysis. `verify`, `check`, `run` and `build`
+/// answer without LLVM: the first two with the report, the last two with
+/// the report and their refusal, since the gate comes before the native
+/// entry.
+#[test]
+fn the_int_profile_reports_its_faults_by_every_command() {
+    let dir = temp_dir("int-profile");
+    for (name, clause, body, position, code, what, value) in [
+        (
+            "overflow",
+            "    requires x > 0\n",
+            "x + 9223372036854775807",
+            "5:5",
+            "AZ-V-INT-OVERFLOW",
+            "integer overflow",
+            "1",
+        ),
+        (
+            "division",
+            "",
+            "x // 0",
+            "4:5",
+            "AZ-V-DIV-ZERO",
+            "division by zero",
+            "-8",
+        ),
+    ] {
+        let file = write(
+            &dir,
+            &format!("{name}.az"),
+            &format!("@verify int\n\nfn f(x: int) -> int\n{clause}    {body}\n\n? f(1)\n"),
+        );
+        let expected = format!(
+            "{position} f: int: VIOLATION {code}: {what}: a representative path of the analysis (the parameter `x` (index 0) at the arbitrary value {value}, chosen by the analysis to reach the path, not a value of the program) reaches the instruction; certificate "
+        );
+        for command in ["verify", "check", "run", "build"] {
+            let line = int_line_of(command, &file);
+            assert!(line.starts_with(&expected), "`{command}` of {name}: {line}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
