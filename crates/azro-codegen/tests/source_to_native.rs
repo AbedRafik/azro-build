@@ -2454,3 +2454,15 @@ fn the_temporaries_of_a_module_body_run_on_the_smallest_heap() {
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }
 }
+
+/// A function annotated `-> str` returns the `str` its `return` gives, and
+/// its callers read its result as a `str`: the literal prints, then crosses
+/// into the `str` parameter of another.
+#[test]
+fn a_function_annotated_str_returns_a_string_and_its_callers_read_a_str_natively() {
+    let output = native_source(
+        "fn greet() -> str\n    return \"Hello\"\nfn shout(g: str) -> str\n    return g\n? greet()\n? shout(greet())\n",
+        "return_type_str",
+    );
+    assert_eq!(stdout_of(&output), "Hello\nHello\n", "{output:?}");
+}
