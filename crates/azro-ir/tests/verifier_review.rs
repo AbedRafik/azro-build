@@ -3914,11 +3914,12 @@ fn r6_block_structure() {
         ),
         // A function without a block is a declaration since AZ-0303 (V17):
         // R6 reads the blocks of a definition alone, and a declaration that
-        // carries a slot is refused by V17.
+        // carries a slot is refused by V17, under the symbol of the ABI it is
+        // admitted (AZ-0310), and under a name of another shape refused.
         probe!(
             "v17_a_declaration_that_carries_a_slot",
             module_of(vec![function(
-                "f",
+                "azro_fn_1_b_1_f",
                 vec![],
                 Type::None,
                 vec![decl("t")],
@@ -3927,9 +3928,30 @@ fn r6_block_structure() {
             reject!(
                 "V17",
                 "declarations",
-                "@f",
-                "the declaration @f carries a slot"
+                "@azro_fn_1_b_1_f",
+                "the declaration @azro_fn_1_b_1_f carries a slot"
             )
+        ),
+        probe!(
+            "v17_a_declaration_under_a_plain_name",
+            module_of(vec![function("f", vec![], Type::None, vec![], vec![])]),
+            reject!(
+                "V17",
+                "declarations",
+                "@f",
+                "the declaration @f: its name is not of the shape of the mangling of the ABI"
+            )
+        ),
+        probe!(
+            "v17_a_declaration_under_the_symbol_of_the_abi",
+            module_of(vec![function(
+                "azro_fn_1_b_1_f",
+                vec![],
+                Type::None,
+                vec![],
+                vec![]
+            )]),
+            accept!()
         ),
         probe!(
             "r6_accepts_the_module_body_and_the_entry_block",

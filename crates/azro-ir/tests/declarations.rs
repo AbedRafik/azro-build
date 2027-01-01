@@ -388,6 +388,96 @@ fn a_declaration_named_module_is_refused() {
     );
 }
 
+/// A function without blocks is a declaration only under the symbol the
+/// mangling of the ABI gives (AZ-0310): a slot-less function without blocks
+/// under a plain name is refused by V17, and is admitted under that symbol.
+#[test]
+fn a_declaration_under_a_plain_name_is_refused() {
+    let plain = function("f", &[], Type::None, None, Vec::new(), Vec::new());
+    assert_eq!(
+        report(vec![plain]),
+        "typed-ir error V17 (declarations) at @f: the declaration @f: its name is not of the shape of the mangling of the ABI, azro_fn_<n>_<module>_<n>_<name>, where each <n> is the byte length in decimal of the escaped name that follows it"
+    );
+    let mangled = function(
+        "azro_fn_1_b_1_f",
+        &[],
+        Type::None,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    verify_module(&module(vec![mangled]))
+        .expect("the same function under a mangled symbol is a declaration");
+}
+
+/// The shape of the name (AZ-0310), as the mangling of the ABI writes it
+/// (`abi::mangle_function`: the unit and the function, each escaped by
+/// `abi::escape_name`, each preceded by its byte length in decimal): what it
+/// writes is admitted, and a name that departs from the shape at one point is
+/// refused by V17.
+#[test]
+fn the_name_of_a_declaration_has_the_shape_of_the_mangling_of_the_abi() {
+    let name_of = |name: &str| {
+        verify_module(&module(vec![function(
+            name,
+            &[],
+            Type::None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )]))
+    };
+    // The unit and the function: `b` and `f`; `arith` and `add`; `a.b` and
+    // `g_h`; `a_` and `f`; `é` and `x`; none and none; a long name.
+    for name in [
+        "azro_fn_1_b_1_f",
+        "azro_fn_5_arith_3_add",
+        "azro_fn_6_a_2e_b_6_g_5f_h",
+        "azro_fn_5_a_5f__1_f",
+        "azro_fn_8__c3__a9__1_x",
+        "azro_fn_0__0_",
+        "azro_fn_13_0123456789abc_1_f",
+    ] {
+        name_of(name).expect("a name of the shape of the mangling is admitted");
+    }
+    for name in [
+        // No prefix of the ABI, or nothing after it.
+        "f",
+        "azro_dy_1_b_1_f",
+        "azro_fn_",
+        // No length for the function.
+        "azro_fn_1_b",
+        "azro_fn_1_b_1",
+        "azro_fn_1_b_1_",
+        // A length that differs from the byte length of its part.
+        "azro_fn_2_b_1_f",
+        "azro_fn_0_b_1_f",
+        "azro_fn_1_b_2_f",
+        "azro_fn_1_b_1_fx",
+        // A length that is not a decimal without a leading zero.
+        "azro_fn_x_b_1_f",
+        "azro_fn_01_b_1_f",
+        // No separator between the unit and the length of the function.
+        "azro_fn_1_b1_f",
+        // A part that is not a name as `escape_name` writes it: a byte not
+        // escaped, a bare `_`, an escape of one hex digit, an uppercase digit.
+        "azro_fn_3_a.b_1_f",
+        "azro_fn_2_b__1_f",
+        "azro_fn_3_a_c_3_add",
+        "azro_fn_5_a_5F__1_f",
+    ] {
+        let error = name_of(name).expect_err("a name of another shape is refused");
+        assert_eq!(error.id, "V17", "{name}");
+        assert_eq!(error.position, format!("@{name}"));
+        assert_eq!(
+            error.message,
+            format!(
+                "the declaration @{name}: its name is not of the shape of the mangling of the ABI, azro_fn_<n>_<module>_<n>_<name>, where each <n> is the byte length in decimal of the escaped name that follows it"
+            )
+        );
+    }
+}
+
 #[test]
 fn a_declaration_beside_a_definition_of_its_name_is_refused_by_v4() {
     let mut declaration = declaration();
@@ -556,8 +646,10 @@ fn a_declaration_is_reached_by_a_call_alone() {
         report(vec![declaration(), reference]),
         "typed-ir error V17 (declarations) at @main/entry/0: fn.ref names the declaration @azro_fn_1_b_1_f: a function of another unit has no dynamic entry in this unit"
     );
+    // The declarations are named by the symbols of the ABI: `lifted` and
+    // `point_get` are functions of the unit `b`.
     let lifted = function(
-        "lifted",
+        "azro_fn_1_b_6_lifted",
         &[("env", Type::Function), ("n", Type::Int)],
         Type::Int,
         None,
@@ -576,7 +668,7 @@ fn a_declaration_is_reached_by_a_call_alone() {
                     Some("c"),
                     Some(Type::Function),
                     Op::FnClosure {
-                        callee: FnName::from("lifted"),
+                        callee: FnName::from("azro_fn_1_b_6_lifted"),
                         captured: vec![],
                     },
                 )],
@@ -588,10 +680,10 @@ fn a_declaration_is_reached_by_a_call_alone() {
     );
     assert_eq!(
         report(vec![lifted, closure]),
-        "typed-ir error V17 (declarations) at @main/entry/0: fn.closure names the declaration @lifted: a function of another unit has no body in this unit"
+        "typed-ir error V17 (declarations) at @main/entry/0: fn.closure names the declaration @azro_fn_1_b_6_lifted: a function of another unit has no body in this unit"
     );
     let method = Function {
-        name: FnName::from("point_get"),
+        name: FnName::from("azro_fn_1_b_12_point_5f_get"),
         ..declaration()
     };
     let mut module = module(vec![method]);
@@ -599,11 +691,14 @@ fn a_declaration_is_reached_by_a_call_alone() {
         name: ClassName::from("Point"),
         base: None,
         fields: Vec::new(),
-        methods: vec![("get".to_owned(), FnName::from("point_get"))],
+        methods: vec![(
+            "get".to_owned(),
+            FnName::from("azro_fn_1_b_12_point_5f_get"),
+        )],
     });
     assert_eq!(
         verify_module(&module).expect_err("refused").to_string(),
-        "typed-ir error V17 (declarations) at @Point: the method get of the class @Point names the declaration @point_get: a function of another unit has no dynamic entry in this unit"
+        "typed-ir error V17 (declarations) at @Point: the method get of the class @Point names the declaration @azro_fn_1_b_12_point_5f_get: a function of another unit has no dynamic entry in this unit"
     );
 }
 
