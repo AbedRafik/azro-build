@@ -451,10 +451,11 @@ fn a_local_that_hides_a_module_binding_of_the_unit_warns_and_refuses_nothing() {
                   u\n\nfn h(u2: int) -> int:\n    u2\n\n? f(1)\n? u.greet(\"world\")\n";
     project.write("main.az", source);
 
-    // No refusal: the local wins in its scope, as before.
+    // No refusal: the local wins in its scope, as before. The program warns
+    // of the two locals, as the tests below read.
     let program = translated(&project.entry());
     assert_eq!(names(&program), ["util", "main"]);
-    assert!(program.warnings.is_empty(), "{:?}", program.warnings);
+    assert_eq!(program.warnings.len(), 2, "{:?}", program.warnings);
 
     // The warnings of the entry unit, as its translation reads its imports.
     let module = azro_parser::parse(source).expect("the entry parses");
@@ -512,6 +513,123 @@ fn a_local_that_hides_a_module_binding_of_the_unit_warns_and_refuses_nothing() {
     let source = "from util import greet\n\nfn f(greet: int) -> int:\n    greet\n";
     let module = azro_parser::parse(source).expect("the entry parses");
     assert!(imports.hidden_module_warnings(&module, source).is_empty());
+}
+
+/// The driver warns of the locals that hide a module binding with the file
+/// of their unit (the choice 19 of the multi-file build): a program whose
+/// functions hide a binding translates, nothing is refused, and its warnings
+/// hold one diagnostic per local at the position of the statement that binds
+/// it, or of the function for a parameter, with the message and the note of
+/// the warning of the translation. The entry is warned of as a unit read
+/// from its file by `translate_program` and as `translate_program_admitted`
+/// holds it.
+#[test]
+fn the_program_warns_of_a_local_that_hides_a_module_binding_at_its_position() {
+    let project = Project::new("hidden-in-program");
+    project.write("mathx.az", MATHX);
+    project.write(
+        "util.az",
+        "import mathx as m\n\nfn show() -> int:\n    let m = 1\n    m\n\nexport show\n",
+    );
+    let entry = "import util as u\n\nfn f(u: int) -> int:\n    u\n\n? f(1)\n? u.show()\n";
+    project.write("main.az", entry);
+    let module = azro_parser::parse(entry).expect("the entry parses");
+
+    let held = translate_program_admitted(&project.entry(), entry, &module, None)
+        .unwrap_or_else(|error| panic!("the program translates: {error}"));
+    for program in [translated(&project.entry()), held] {
+        assert_eq!(names(&program), ["mathx", "util", "main"]);
+        assert_eq!(program.warnings.len(), 2, "{:?}", program.warnings);
+        assert_eq!(
+            program.warnings[0].to_string(),
+            "main.az:3:1: warning[W-HIDDEN-MODULE-BINDING]: the parameter `u` of `f` hides the \
+             module binding `u` in its scope: `u.f(...)` calls no function of the unit there\n  \
+             `u` is bound to the module `util` by the import statement at 1:1: `import util as u`"
+        );
+        let local = &program.warnings[1];
+        assert_eq!(local.code, "W-HIDDEN-MODULE-BINDING");
+        assert_eq!(local.file, Path::new("util.az"));
+        assert_eq!(
+            (local.line, local.column),
+            (4, 5),
+            "the statement, not the function"
+        );
+        assert_eq!(
+            local.to_string(),
+            "util.az:4:5: warning[W-HIDDEN-MODULE-BINDING]: the local `m` of `show`, bound here, \
+             hides the module binding `m` in its scope: `m.f(...)` calls no function of the unit \
+             there\n  `m` is bound to the module `mathx` by the import statement at 1:1: \
+             `import mathx as m`"
+        );
+    }
+}
+
+/// A program without a hidden binding holds no such warning: its units
+/// import modules and bind locals of other names, the name of a unit under
+/// an alias included, which hides nothing.
+#[test]
+fn a_program_without_a_hidden_binding_holds_no_such_warning() {
+    let project = Project::new("no-hidden-binding");
+    project.write("mathx.az", MATHX);
+    project.write(
+        "util.az",
+        "import mathx as m\n\nfn twice(mathx: int) -> int:\n    let x = mathx\n    m.add(x, x)\n\n\
+         export twice\n",
+    );
+    project.write(
+        "main.az",
+        "import util\nfrom mathx import add\n\n? util.twice(add(2, 3))\n",
+    );
+    let program = translated(&project.entry());
+    assert_eq!(names(&program), ["mathx", "util", "main"]);
+    assert!(program.warnings.is_empty(), "{:?}", program.warnings);
+}
+
+/// The warnings of the discovery and those of the translations of the units
+/// come sorted together by (file, line, column) (R-R5): a local of a unit
+/// whose file comes first is warned of before the warning of the discovery
+/// on the entry, and a local of the entry after it.
+#[test]
+fn the_warnings_of_the_discovery_and_of_the_translations_come_sorted_together() {
+    let project = Project::new("warnings-sorted");
+    project.write("mathx.az", MATHX);
+    project.write("util.az", UTIL);
+    project.write(
+        "util/lib.az",
+        "fn greet(name: string) -> string:\n    \"other\"\n\nexport greet\n",
+    );
+    project.write(
+        "alpha.az",
+        "import mathx as b\n\nfn f(b: int) -> int:\n    b\n\nexport f\n",
+    );
+    project.write(
+        "main.az",
+        "import util\nimport alpha as a\n\nfn h(a: int) -> int:\n    a\n\n? h(1)\n? a.f(2)\n\
+         ? util.greet(\"world\")\n",
+    );
+    let program = translated(&project.entry());
+    let at: Vec<(&Path, u32, u32, &str)> = program
+        .warnings
+        .iter()
+        .map(|warning| {
+            (
+                warning.file.as_path(),
+                warning.line,
+                warning.column,
+                warning.code,
+            )
+        })
+        .collect();
+    assert_eq!(
+        at,
+        [
+            (Path::new("alpha.az"), 3, 1, "W-HIDDEN-MODULE-BINDING"),
+            (Path::new("main.az"), 1, 1, W_IMPORT_CANDIDATES),
+            (Path::new("main.az"), 4, 1, "W-HIDDEN-MODULE-BINDING"),
+        ],
+        "{:?}",
+        program.warnings
+    );
 }
 
 /// A construct outside the subset in the second unit refuses the program,
