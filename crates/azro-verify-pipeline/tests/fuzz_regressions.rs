@@ -49,14 +49,16 @@ fn the_unary_minus_of_a_value_of_another_type_is_refused_by_name() {
         );
     }
     // A box is refused by name as well, where `ineg` on it was built
-    // before; the null value is refused before the operator reads it (the
-    // rule of the subset on `none`); an `int` and a `float` keep their
-    // instruction.
+    // before; the null value is refused by the operator by name (AZ-0170);
+    // an `int` and a `float` keep their instruction.
     assert_eq!(
         refused("z = -[1][0]\n").message,
         "the unary operator `-` on a boxed value"
     );
-    assert_eq!(refused("x = -null\n").message, "the value `none`");
+    assert_eq!(
+        refused("x = -null\n").message,
+        "the unary operator `-` on the null value"
+    );
     translated("x = -1\ny = -2.5\n");
 }
 

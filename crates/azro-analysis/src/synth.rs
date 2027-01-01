@@ -841,7 +841,9 @@ type Env = HashMap<Level, (Option<i128>, Option<bool>)>;
 
 /// Searches a small concrete assignment of the parameters that satisfies
 /// every fact; `None` when none is found within the small search (which is
-/// not a proof that the path is unreachable).
+/// not a proof that the path is unreachable). The candidates are the small
+/// values -8 to 8 (-2 to 2 above two `int` parameters), then the bounds of
+/// `int` and their neighbours (AZ-0207).
 pub fn witness(facts: &[Prop], params: &[IrType]) -> Option<Witness> {
     let int_params: Vec<usize> = params
         .iter()
@@ -856,11 +858,15 @@ pub fn witness(facts: &[Prop], params: &[IrType]) -> Option<Witness> {
     if int_params.len() > 4 || bool_params.len() > 3 {
         return None;
     }
-    let values: Vec<i64> = if int_params.len() <= 2 {
+    // The small values first, so that a path a small assignment reaches
+    // keeps its witness; then the bounds of `int` and their neighbours,
+    // where the fault of a parameter no fact bounds sits (AZ-0207).
+    let mut values: Vec<i64> = if int_params.len() <= 2 {
         (-8..=8).collect()
     } else {
         (-2..=2).collect()
     };
+    values.extend([i64::MAX, i64::MIN, i64::MAX - 1, i64::MIN + 1]);
     let int_combos = values.len().pow(int_params.len() as u32);
     let bool_combos = 1usize << bool_params.len();
     for c in 0..int_combos * bool_combos {

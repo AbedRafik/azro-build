@@ -28,6 +28,8 @@ mod strings;
 
 #[cfg(all(unix, feature = "managed-heap"))]
 mod lifecycle;
+#[cfg(all(unix, feature = "managed-heap"))]
+mod null_value;
 
 /// Runs `scenario` in a child process, or runs it here when this is the child
 /// started for `name`.
