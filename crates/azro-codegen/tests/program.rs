@@ -22,6 +22,7 @@ use azro_codegen::units::{E_ENTRY, E_IMPORT_UNRESOLVED, W_IMPORT_CANDIDATES};
 use azro_ir::{Function, Op, Type};
 use azro_verify_pipeline::{
     Edition, MODULE_BODY, TranslateError, TranslationDiagnostic, gate_runs, verify_module,
+    verify_module_in_program,
 };
 
 /// `mathx.az`: `add`, which the unit exports.
@@ -513,8 +514,8 @@ fn a_verified_unit_the_gate_refuses_refuses_the_program_with_its_report() {
 /// A verified unit the gate admits is translated as its ordinary twin: the
 /// gate ran once on it, its export is in its interface with its signature,
 /// and the entry calls it through the declaration of that function. The
-/// verified unit imports no file: the gate knows no unit, and refuses a
-/// verified file that imports one.
+/// verified unit imports no file here; a verified unit that imports one is
+/// gated with it (AZ-0313).
 #[test]
 fn a_verified_unit_the_gate_admits_is_translated_and_gated_once() {
     let _guard = gate_lock();
@@ -558,6 +559,122 @@ fn a_verified_unit_the_gate_admits_is_translated_and_gated_once() {
             mangle_function("util", MODULE_BODY).as_str(),
             mangle_function("util", "double").as_str(),
         ]
+    );
+}
+
+/// A verified entry that imports a unit and calls its export: the file of the
+/// tests below.
+const VERIFIED_ENTRY: &str = "@verify contracts\n\nimport util\n\n? util.double(2)\n";
+
+/// A verified entry that imports a unit and calls its export passes the gate
+/// inside its program: the gate binds the units the driver resolved, so the
+/// import of the unit is no construct outside the fragment and the call of
+/// the exported function is translated and checked. The gate ran once, on
+/// the entry, and the Typed IR of the entry holds the declaration of that
+/// function.
+#[test]
+fn a_verified_entry_that_imports_a_unit_and_calls_its_export_passes_the_gate_once() {
+    let _guard = gate_lock();
+    let project = Project::new("gate-entry-units");
+    project.write(
+        "util.az",
+        "fn double(x: int) -> int:\n    x + x\n\nexport double\n",
+    );
+    project.write("main.az", VERIFIED_ENTRY);
+    let before = gate_runs();
+    let program = translated(&project.entry());
+    assert_eq!(gate_runs(), before + 1, "the gate ran once, on the entry");
+    assert_eq!(names(&program), ["util", "main"]);
+    let main = unit(&program, "main");
+    let double = mangle_function("util", "double");
+    assert!(
+        declarations(main).contains(&double.as_str()),
+        "the entry declares the function of its unit: {:?}",
+        declarations(main)
+    );
+    assert!(
+        calls(function(main, MODULE_BODY)).contains(&double.as_str()),
+        "the module body of the entry calls the function of its unit"
+    );
+}
+
+/// The same verified entry alone, without the unit it imports, is refused by
+/// the discovery of the program (`E-IMPORT-UNRESOLVED`), before any gate
+/// runs.
+#[test]
+fn a_verified_file_alone_that_imports_a_unit_is_refused_by_the_discovery() {
+    let _guard = gate_lock();
+    let project = Project::new("gate-entry-alone");
+    project.write("main.az", VERIFIED_ENTRY);
+    let before = gate_runs();
+    let error = refused(&project.entry());
+    assert_eq!(
+        gate_runs(),
+        before,
+        "no gate ran: the discovery refuses first"
+    );
+    let ProgramError::Discovery(diagnostics) = &error else {
+        panic!("the discovery refuses the entry: {error}");
+    };
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == E_IMPORT_UNRESOLVED),
+        "{error}"
+    );
+}
+
+/// The gate alone on the same verified entry: without the units it refuses
+/// the import as before, with the text of a module outside the subset; with
+/// the units the driver resolved it admits the file, and no line of its
+/// report names an import unknown to the native path or a callee outside the
+/// file.
+#[test]
+fn the_gate_binds_the_units_it_is_given_and_refuses_the_import_without_them() {
+    let _guard = gate_lock();
+    let module = azro_parser::parse(VERIFIED_ENTRY).expect("the entry parses");
+    let edition = Edition::open_default();
+    let alone = verify_module(&module, &edition, VERIFIED_ENTRY);
+    assert!(
+        !alone.artifact_permitted,
+        "a file alone keeps today's refusal"
+    );
+    assert!(
+        alone
+            .describe()
+            .iter()
+            .any(|line| line
+                .contains("an import: the module `util` is not known to the native path")),
+        "{}",
+        alone.describe().join("\n")
+    );
+    let mut imports = azro_verify_pipeline::Imports::none();
+    imports.entry = true;
+    imports.modules.insert(
+        "util".to_owned(),
+        azro_verify_pipeline::Interface {
+            module_name: "util".to_owned(),
+            entries: vec![azro_verify_pipeline::Entry {
+                name: "double".to_owned(),
+                params: vec![Type::Int],
+                result: Type::Int,
+            }],
+        },
+    );
+    let bound = verify_module_in_program(&module, &edition, VERIFIED_ENTRY, &imports);
+    assert!(
+        bound.is_verified() && bound.artifact_permitted && bound.diagnostics.is_empty(),
+        "{}",
+        bound.describe().join("\n")
+    );
+    assert!(
+        bound
+            .describe()
+            .iter()
+            .all(|line| !line.contains("not known to the native path")
+                && !line.contains("not in the file")),
+        "{}",
+        bound.describe().join("\n")
     );
 }
 
