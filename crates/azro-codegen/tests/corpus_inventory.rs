@@ -464,6 +464,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "default_value_unnamed_callee",
         "accepted from source by the native entry (AZ-0193): a default is bound by the compiler at a call of a function it can name alone; through a parameter the arguments go as written to R13, which raises the error 12, `wrong number of arguments: expected 2, got 1`, after the line the call by name printed",
     ),
+    (
+        "string_module_binding",
+        "accepted from source by the native entry (AZ-0201): a module-level binding that holds a string is a string to every function; `len`, the index, the slice, `upper`, `find`, the membership and the loop take the string forms on the box of the binding, as at the top level",
+    ),
 ];
 
 /// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a
