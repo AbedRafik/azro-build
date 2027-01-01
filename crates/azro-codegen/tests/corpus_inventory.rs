@@ -456,7 +456,63 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "syntax_fn_default_and_named_arguments",
         "accepted from source by the native entry (AZ-0194): a default value of a parameter and keyword arguments at a call (AZ-0167) on parameters annotated `str`; a parameter without annotation is typed `int` (D0025), which refused the case; the recording is the run of the same program",
     ),
+    (
+        "default_value_unnamed_callee",
+        "accepted from source by the native entry (AZ-0193): a default is bound by the compiler at a call of a function it can name alone; through a parameter the arguments go as written to R13, which raises the error 12, `wrong number of arguments: expected 2, got 1`, after the line the call by name printed",
+    ),
 ];
+
+/// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a
+/// case of L1 the native entry compiles from source, accepted once and
+/// refused by no list; its recording is written from the error path of R13:
+/// the line printed by the call by name, then the golden line of the error
+/// 12, `error <text>`, which the program prints as `error: <text>` with the
+/// status 1. The native run of `source_to_native.rs` is the proof.
+#[test]
+fn the_case_of_a_default_through_an_unnamed_callee_is_a_case_of_l1_accepted_once() {
+    let case = "default_value_unnamed_callee";
+    let l1 = l1_dir();
+    assert!(cases(&l1).contains(case), "{case} is a case of L1");
+    assert!(
+        !cases(&corpus_dir()).contains(case),
+        "{case} is in no list of L0"
+    );
+    assert!(
+        source::ACCEPTED_L1.contains(&case),
+        "{case} is in `ACCEPTED_L1`"
+    );
+    assert_eq!(
+        SOURCE_ONLY_L1
+            .iter()
+            .filter(|(name, _)| *name == case)
+            .count(),
+        1,
+        "{case} is accepted from source once"
+    );
+    for refused in [REFUSED_L0, REFUSED_L1] {
+        assert!(
+            !refused.iter().any(|entry| entry.name == case),
+            "{case} is refused by no list"
+        );
+    }
+    let read = |extension: &str| {
+        std::fs::read_to_string(l1.join(format!("{case}{extension}")))
+            .unwrap_or_else(|error| panic!("{case}{extension}: {error}"))
+            .replace('\r', "")
+    };
+    // The call by name prints the default bound; the call through the
+    // parameter gives one argument of the two parameters of `g`.
+    assert_eq!(read(".out"), "3\n");
+    assert_eq!(
+        read(".status"),
+        "error wrong number of arguments: expected 2, got 1\n"
+    );
+    let source = read(".az");
+    assert!(
+        source.contains("fn g(a, b = 2)\n") && source.contains("return f(x)\n"),
+        "{source}"
+    );
+}
 
 /// The L0 cases the translation admits although the corpus records another
 /// run: nothing refuses them before LLVM, so they are neither refused nor

@@ -166,6 +166,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     // (AZ-0167; AZ-0194: a parameter without annotation is typed `int` by
     // D0025, which refused the case).
     "syntax_fn_default_and_named_arguments",
+    // A default through a callee the translation cannot name: the call is
+    // admitted and R13 refuses the missing argument at run time (AZ-0193).
+    "default_value_unnamed_callee",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
