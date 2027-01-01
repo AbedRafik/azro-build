@@ -23,6 +23,15 @@
 //! ([`AzroThread::drop`]), so its buffers reach the collector; a state that
 //! is never dropped is marked by its thread alone.
 //!
+//! An unbinding during a pause parks first (AZ-0215): a thread that unbinds
+//! its state while a pause is in progress yields it as every mutator does, the
+//! mutator context on the state, and destroys the context once the pause
+//! ended, for MMTk does not expect a mutator to be destroyed during a pause.
+//! The pause is announced where the GC worker begins to wait for the mutators
+//! ([`wait_all_mutators_parked`]) and ends where it resumes them
+//! ([`unpark_all_mutators`]); MMTk keeps no flag of it. The mark of an entry
+//! wakes the worker that waited for it ([`release`]).
+//!
 //! A mutator thread is known to MMTk by an opaque thread pointer, which for
 //! Azro is the address of the thread state: the mutator context hangs off the
 //! state (rule M6), and so does the root structure the collector scans.
@@ -30,7 +39,7 @@
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use mmtk::util::Address;
@@ -86,6 +95,12 @@ struct Mutators {
     /// The bound thread states, in order of binding. An entry stays until the
     /// workers have joined ([`shutdown`]); [`unbind`] marks it unheld.
     threads: Vec<Bound>,
+    /// Whether a pause is in progress: set where a GC worker begins to wait
+    /// for the mutators ([`wait_all_mutators_parked`]) and cleared where it
+    /// resumes them ([`unpark_all_mutators`]), under this mutex, so that a
+    /// thread which reads it and parks ([`park_through_pause`]) cannot miss
+    /// the resume.
+    pausing: bool,
 }
 
 /// The GC worker threads that have not exited yet.
@@ -123,6 +138,7 @@ static STATE: HeapState = HeapState {
     mmtk: OnceLock::new(),
     mutators: Mutex::new(Mutators {
         threads: Vec::new(),
+        pausing: false,
     }),
     parked: Condvar::new(),
     workers: Mutex::new(Workers { live: 0 }),
@@ -221,15 +237,15 @@ impl Drop for Held {
 /// Marks the entry of the binding `key` unheld, as [`unbind`] does and as the
 /// end of a thread does ([`Held::drop`]): from then on no pause waits for the
 /// state, [`bound_mutators`] and [`number_of_mutators`] skip it, and
-/// [`is_mutator`] answers false for it.
+/// [`is_mutator`] answers false for it. The mark wakes a worker that waits for
+/// the entry (AZ-0215): one function marks, one place notifies.
 fn release(key: Binding) {
-    if let Some(entry) = lock(&STATE.mutators)
-        .threads
-        .iter_mut()
-        .find(|entry| entry.names(key))
-    {
-        entry.held = false;
-    }
+    let mut mutators = lock(&STATE.mutators);
+    let Some(entry) = mutators.threads.iter_mut().find(|entry| entry.names(key)) else {
+        return;
+    };
+    entry.held = false;
+    STATE.parked.notify_all();
 }
 
 /// The collector of the process, or the error of an entry that cannot be
@@ -341,7 +357,16 @@ pub(crate) fn bind(ctx: &mut AzroThread) -> Result<(), HeapError> {
 /// workers have joined ([`shutdown`]), so that a worker that took its address
 /// still reaches a live state. The unbinding of a state that is not bound
 /// does nothing.
+///
+/// An unbinding during a pause parks first (AZ-0215): the thread yields its
+/// state for the pause, the mutator context on it, and takes the context only
+/// once the pause ended ([`park_through_pause`]), so no pause visits a state
+/// whose context is gone.
 pub(crate) fn unbind(ctx: &mut AzroThread) {
+    if ctx.mutator_mut().is_none() {
+        return;
+    }
+    park_through_pause();
     let Some(mut mutator) = ctx.take_mutator() else {
         return;
     };
@@ -349,17 +374,45 @@ pub(crate) fn unbind(ctx: &mut AzroThread) {
     drop(mutator);
     let held = held_state();
     let address = Address::from_ref(ctx).as_usize();
+    let key = lock(&STATE.mutators)
+        .threads
+        .iter()
+        .find(|entry| entry.held && entry.address == address)
+        .map(|entry| Binding {
+            address: entry.address,
+            serial: entry.serial,
+        });
     if held.address == address {
         release(held);
         HELD.with(|held| held.0.set(Binding::NONE));
-    } else if let Some(entry) = lock(&STATE.mutators)
-        .threads
-        .iter_mut()
-        .find(|entry| entry.held && entry.address == address)
-    {
+    } else if let Some(key) = key {
         // Unbound from a thread other than the one that bound it: the entry
         // held at the address of the state.
-        entry.held = false;
+        release(key);
+    }
+}
+
+/// Parks the calling thread for as long as a pause is in progress (AZ-0215).
+/// A thread that unbinds while a GC worker waits for the mutators, or after
+/// they yielded, is a mutator like the others: it yields its state, the
+/// mutator context on it, and the pause scans and flushes it; it goes on once
+/// the pause ended, and destroys its context then. MMTk does not expect a
+/// mutator to be created or destroyed during a pause (`destroy_mutator`). A
+/// thread that holds no binding — the state it unbinds is that of another
+/// thread — waits for the end of the pause instead. With no pause in progress
+/// the thread returns at once.
+fn park_through_pause() {
+    let key = held_state();
+    let mut mutators = lock(&STATE.mutators);
+    while mutators.pausing {
+        if key != Binding::NONE && mutators.threads.iter().any(|entry| entry.names(key)) {
+            mutators = park_entry(mutators, key);
+        } else {
+            mutators = STATE
+                .parked
+                .wait_while(mutators, |mutators| mutators.pausing)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
 }
 
@@ -494,8 +547,10 @@ pub fn number_of_mutators() -> usize {
 /// The mutator context of a bound thread.
 pub(crate) fn mutator_of(tls: VMMutatorThread) -> &'static mut Mutator<AzroVM> {
     // SAFETY: the thread is bound, so its state is alive and unmoved, and it
-    // holds its mutator context until R2; the set of bound threads does not
-    // change during a pause, so no other caller obtains the same context.
+    // holds its mutator context until R2; a thread that unbinds during a pause
+    // parks first and takes its context only after the pause (AZ-0215), so
+    // every state a pause visits holds its context, and no other caller
+    // obtains the same context.
     let ctx = unsafe { &mut *ctx_of(tls.0) };
     ctx.mutator_mut()
         .expect("a bound thread holds its mutator context")
@@ -506,10 +561,14 @@ fn ctx_of(tls: VMThread) -> *mut AzroThread {
 }
 
 /// Blocks the calling thread (a GC worker) until every bound mutator is
-/// parked. A state that was unbound holds no pause (AZ-0197): the wait skips
-/// it. A thread with no bound mutator returns at once.
+/// parked, and announces the pause from here until [`unpark_all_mutators`]:
+/// a thread that unbinds meanwhile parks first (AZ-0215). A state that was
+/// unbound holds no pause (AZ-0197): the wait skips it, and the mark of its
+/// entry wakes the wait ([`release`]). A thread with no bound mutator returns
+/// at once.
 pub(crate) fn wait_all_mutators_parked() {
-    let mutators = lock(&STATE.mutators);
+    let mut mutators = lock(&STATE.mutators);
+    mutators.pausing = true;
     if mutators.threads.iter().all(|entry| !entry.unparked()) {
         return;
     }
@@ -530,13 +589,22 @@ pub(crate) fn park_mutator() {
     if key == Binding::NONE {
         return;
     }
-    let mut mutators = lock(&STATE.mutators);
+    let mutators = lock(&STATE.mutators);
+    if mutators.threads.iter().any(|entry| entry.names(key)) {
+        let _resumed = park_entry(mutators, key);
+    }
+}
+
+/// Parks the entry of `key`, wakes the worker that waits for it, and blocks
+/// the calling thread until [`unpark_all_mutators`] resumes it; `mutators` is
+/// the registry, locked, for the whole call.
+fn park_entry(mut mutators: MutexGuard<'_, Mutators>, key: Binding) -> MutexGuard<'_, Mutators> {
     let Some(entry) = mutators.threads.iter_mut().find(|entry| entry.names(key)) else {
-        return;
+        return mutators;
     };
     entry.parked = true;
     STATE.parked.notify_all();
-    let _resumed = STATE
+    STATE
         .parked
         .wait_while(mutators, |mutators| {
             mutators
@@ -544,15 +612,39 @@ pub(crate) fn park_mutator() {
                 .iter()
                 .any(|entry| entry.names(key) && entry.parked)
         })
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Resumes every parked mutator: the end of a pause. The announcement of the
+/// pause ends here, before the wake-up, so that a thread it resumed finds no
+/// pause in progress (AZ-0215).
 pub(crate) fn unpark_all_mutators() {
     let mut mutators = lock(&STATE.mutators);
     for entry in &mut mutators.threads {
         entry.parked = false;
     }
+    mutators.pausing = false;
+    #[cfg(test)]
+    lock(&RESUMES).push(Instant::now());
     STATE.parked.notify_all();
+}
+
+/// For the tests: the instants at which the pauses of the process ended
+/// ([`unpark_all_mutators`]).
+#[cfg(test)]
+static RESUMES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+/// For the tests: whether a pause is in progress, announced by a GC worker
+/// and not ended yet.
+#[cfg(test)]
+pub(crate) fn pause_in_progress() -> bool {
+    lock(&STATE.mutators).pausing
+}
+
+/// For the tests: the instants at which the pauses of the process ended.
+#[cfg(test)]
+pub(crate) fn resumes() -> Vec<Instant> {
+    lock(&RESUMES).clone()
 }
 
 /// Starts a GC worker on a thread of its own. A panic in a worker would leave
