@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 
-use azro_ast::{Expr, FnDef, Param as AstParam, Span, Spanned, StmtKind};
+use azro_ast::{Expr, FnDef, Param as AstParam, Span, Spanned, StmtKind, TypeExpr};
 use azro_ir::{FnName, Op, Param, Type, ValueId};
 
 use super::{
@@ -155,7 +155,12 @@ impl Signature {
         let def = FnDef {
             name: self.helper_name(function, index).as_str().to_owned(),
             params,
-            return_ty: None,
+            // A default of a parameter annotated `T?` is declared `T?` too
+            // (AZ-0208): `= null` returns the null on purpose.
+            return_ty: match &self.params[index].ty {
+                Some(written @ TypeExpr::Optional(_)) => Some(written.clone()),
+                _ => None,
+            },
             body: vec![Spanned::new(
                 StmtKind::Return(Some(default.clone())),
                 default.span,
@@ -750,6 +755,14 @@ impl<'a> Builder<'a> {
                     expr.span,
                 ));
             }
+            // A scalar argument of a parameter annotated `T?` crosses as the
+            // box of the union (AZ-0208): the parameter is a box.
+            let value = match super::nullable::member_of(expected) {
+                Some(member) if ty == member && !this.unknown.contains(&value) => {
+                    this.boxed_as(&value, expected.clone(), expr.span)
+                }
+                _ => value,
+            };
             if let ExprKind::Name(binding) = &expr.node
                 && this.holds_a_place(binding)
             {
