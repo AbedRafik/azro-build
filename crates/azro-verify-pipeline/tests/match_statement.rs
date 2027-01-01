@@ -588,10 +588,12 @@ fn a_bool_and_a_null_pattern_are_refused_through_the_equality() {
         3,
         9,
     );
+    // The null value is translated since AZ-0170; its pattern is refused by
+    // the equality on the null, by name, until the service refuses the null.
     refused_at(
         "fn f(n)\n    match n:\n        null:\n            ? \"nothing\"\n",
         "f",
-        "the value `none`",
+        "the operator `==` on the null value",
         3,
         9,
     );
