@@ -371,11 +371,14 @@ fn translate_discovered(
             None
         } else {
             Some(
-                interface_of(&translated.module, &translated.exports).map_err(|message| {
-                    ProgramError::Interface {
-                        file: file.clone(),
-                        message,
-                    }
+                interface_of(
+                    &translated.module,
+                    &translated.exports,
+                    &translated.annotations,
+                )
+                .map_err(|message| ProgramError::Interface {
+                    file: file.clone(),
+                    message,
                 })?,
             )
         };
@@ -490,7 +493,8 @@ fn imports_of(before: &[TranslatedUnit], unit: &Unit, entry: bool) -> Imports {
 }
 
 /// The interface of a unit in the type its importers read
-/// ([`azro_verify_pipeline::Interface`]): the same entries.
+/// ([`azro_verify_pipeline::Interface`]): the same entries, the declared
+/// collection of a result included.
 fn as_imported(interface: &Interface) -> azro_verify_pipeline::Interface {
     azro_verify_pipeline::Interface {
         module_name: interface.module_name.clone(),
@@ -501,6 +505,7 @@ fn as_imported(interface: &Interface) -> azro_verify_pipeline::Interface {
                 name: entry.name.clone(),
                 params: entry.params.clone(),
                 result: entry.result.clone(),
+                declared: entry.declared,
             })
             .collect(),
     }
