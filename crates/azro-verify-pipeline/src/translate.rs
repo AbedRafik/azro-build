@@ -69,14 +69,13 @@
 //!   a block edge or a function boundary the backend carries its box
 //!   (`AZVK_STR_STATIC`, ABI 3.3), so a block parameter, a parameter, an
 //!   argument or a returned value of type `str` is admitted by the verifier
-//!   and lowered as a box. The truthiness of a `str` and its operations
-//!   stay outside the subset (its comparisons arrived with slice R1e below):
-//!   a condition still is an `int` or a `bool`.
+//!   and lowered as a box. The truthiness of a `str` is in the subset
+//!   (AZ-0213): a condition is an `int`, a `bool` or a `str`.
 //! - `not x` is the negation of the truthiness of `x`, a `bool`:
 //!   `beq` of the condition of `x` and `false`, where the condition is `x`
-//!   itself when it is a `bool` and its `truthy` when it is an `int` (the
-//!   verifier admits `bnot` on an `int` only, so the negation of a bool is a
-//!   comparison with `false`).
+//!   itself when it is a `bool`, and its `truthy` when it is an `int` or a
+//!   `str` (the verifier admits `bnot` on an `int` only, so the negation of
+//!   a bool is a comparison with `false`).
 //! - `&`, `|` and `^` on two `int` operands are `band`, `bor` and `bxor`;
 //!   `~x` on an `int` is `bnot`; `<<` and `>>` are `ishl` and `ishr`. The
 //!   backend lowers a shift whose count is a constant in `0..=63`, the range
@@ -3565,8 +3564,8 @@ impl<'a> Builder<'a> {
     }
 
     /// The condition of a control-flow construct of the native entry: a
-    /// `bool` as is, an `int` through `truthy`, as the interpreter decides
-    /// truthiness; a value of another type is outside the subset.
+    /// `bool` as is, an `int` or a `str` through `truthy`, as the interpreter
+    /// decides truthiness; a value of another type is outside the subset.
     fn condition(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
         let value = self.expr(expr, script)?;
         // A condition of a nullable type that no test narrowed is refused by
@@ -4299,13 +4298,20 @@ impl<'a> Builder<'a> {
             // The null box is never truthy (R15): its condition is `false`
             // (AZ-0170).
             Type::None => Ok(self.compute("k", Op::ConstBool(false), span)),
+            // The truthiness of a `str` is `len != 0`: an empty string is
+            // false. The lowering decides it once for the `str` value
+            // (AZ-0213, the decision (571)); `not`, `and` and `or` take this
+            // condition, computed here alone.
+            Type::Str => {
+                Ok(self.compute_typed("t", Op::Truthy { operand: value }, Type::Bool, span))
+            }
             Type::Dynamic if self.unknown.contains(&value) => {
                 // Open in a provisional pass; the final pass decides.
                 Ok(self.compute_typed("t", Op::Truthy { operand: value }, Type::Bool, span))
             }
             ty => Err(Outside::new(
                 &format!(
-                    "a condition that is {}, where a condition is an `int` or a `bool`",
+                    "a condition that is {}, where a condition is an `int`, a `bool` or a `str`",
                     describe_type(&ty)
                 ),
                 span,

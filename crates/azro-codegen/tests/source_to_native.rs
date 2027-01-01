@@ -1254,10 +1254,13 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// built and bound at the top level is a string to every function);
 /// `syntax_match_literal` joined L0 (AZ-0169: a `match` with literal arms
 /// lowers as a chain of comparisons on one evaluated subject, against its
-/// recording, and its reason `MATCH` left the inventory).
+/// recording, and its reason `MATCH` left the inventory);
+/// `syntax_logical_operator_values` joined L0 (AZ-0213: `and`, `or` and
+/// `not` on a `str` take its truthiness, against its recording, and its
+/// reason `STR_CONDITION` left the inventory).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 48);
+    assert_eq!(ACCEPTED.len(), 49);
     assert_eq!(source::ACCEPTED_L1.len(), 94);
 }
 

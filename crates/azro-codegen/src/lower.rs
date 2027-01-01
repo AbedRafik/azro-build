@@ -7239,13 +7239,20 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                             "truthiness of a box goes through dyn.truthy, outside the slice",
                         ));
                     }
-                    Val::Str { .. } => {
-                        return Err(unsupported(
-                            position,
-                            instruction_text(instruction),
-                            "truthiness of a str is outside the slice",
-                        ));
-                    }
+                    // The truthiness of a `str` is `len != 0`: an empty
+                    // string is false (AZ-0213, the decision (571)). A `str`
+                    // arrives here as the borrowed pair; a box of a string
+                    // goes through `dyn.truthy`, outside the slice.
+                    Val::Str { len, .. } => Val::Bool(
+                        self.builder
+                            .build_int_compare(
+                                IntPredicate::NE,
+                                len,
+                                self.abi.i64.const_zero(),
+                                &name,
+                            )
+                            .map_err(|error| self.llvm(position, error))?,
+                    ),
                     Val::Float(_) => {
                         return Err(unsupported(
                             position,

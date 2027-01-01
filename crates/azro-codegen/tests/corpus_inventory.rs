@@ -131,6 +131,11 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "syntax_match_literal",
         "accepted from source by the native entry (AZ-0169): a `match` lowers as a chain of comparisons on one evaluated subject, each arm compared with its literal through `==` and joined as an `if` is; the driver waits for its hand-built fixture",
     ),
+    // The truthiness of a `str` (AZ-0213).
+    (
+        "syntax_logical_operator_values",
+        "accepted from source by the native entry (AZ-0213): `and`, `or` and `not` on a `str` take its truthiness, `len != 0`, decided once in the condition of the translation and lowered as one comparison; the driver waits for its hand-built fixture",
+    ),
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the
@@ -713,12 +718,6 @@ pub const NESTED_FUNCTION: Reason = Reason::translated(
     "a function defined inside a block of the top level of the file: a function defined inside a function translates since AZ-0168, and reads the locals of its enclosing function by value where it is defined, but a function of the file is declared at the top level alone or inside a function; no slice lifts a definition inside a block of the top level",
     "a nested function definition",
 );
-/// A condition on a `str` (AZ-0170): the truthiness of a string is outside
-/// the lowering of the native entry (`truthy` on a `str`); no slice lifts it.
-pub const STR_CONDITION: Reason = Reason::translated(
-    "a condition that is a `str`: the truthiness of a string is outside the native entry; no slice lifts it otherwise (AZ-0170)",
-    "a condition that is a `str`",
-);
 pub const ANNOTATION: Reason = Reason::translated(
     "a module-level binding annotated `int?` (AZ-0208): the annotation `string` on a `let` is admitted and a nullable `int?` narrows inside a function; no slice lifts a module-level binding annotated `T?`, since a function reads it without a narrowing",
     "a module-level binding annotated `int?`",
@@ -753,7 +752,6 @@ const fn refused(name: &'static str, reason: &'static Reason, line: u32, column:
 
 /// The L0 cases the driver refuses, with the reason.
 const REFUSED_L0: &[Refused] = &[
-    refused("syntax_logical_operator_values", &STR_CONDITION, 5, 7),
     refused("fn_arity_error", &ARITY, 7, 3),
     refused("fn_defined_after_binding", &DEFINED_AFTER_BINDING, 4, 1),
     refused("fn_call_undefined", &UNDEFINED_FUNCTION, 2, 3),
@@ -1209,7 +1207,6 @@ macro_rules! reason {
 reason! {
     a_call_with_a_wrong_number_of_arguments_is_refused => ARITY, "arity", ["fn add(a, b)\n    a + b\n? add(2)\n", 3, 3];
     a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3];
-    a_condition_on_a_str_is_refused => STR_CONDITION, "str_condition", ["? not \"\"\n", 1, 7];
     a_function_defined_after_a_binding_of_its_name_is_refused => DEFINED_AFTER_BINDING, "defined_after_binding", ["h = 5\nfn h()\n    return 1\n? h()\n", 2, 1];
     a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];
     the_operator_plus_on_a_str_is_refused => PLUS_ON_STR, "plus_on_str", ["? 1 + \"1\"\n", 1, 3, "? \"a\" + 1\n", 1, 3];
