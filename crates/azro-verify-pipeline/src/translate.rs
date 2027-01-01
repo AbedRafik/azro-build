@@ -294,9 +294,9 @@
 //! interpreter, `list destructuring expected N value(s), got M` (AZ-0155,
 //! the decision (502)). A dict pattern takes a dict the
 //! translation knows, or a box of an unknown kind that R30 refuses at run
-//! time when it is no dict. A pattern inside an arm of an `if`, a pattern of
-//! the other kind than its value and a value of another kind are refused by
-//! name.
+//! time when it is no dict. A pattern inside an arm of an `if` or of a
+//! `match`, a pattern of the other kind than its value and a value of
+//! another kind are refused by name.
 //!
 //! # The error text (AZ-0157, the design D-A)
 //!
@@ -338,7 +338,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use azro_ast::{
-    AssignTarget, BinOp, ClassDef, ContractKind, DestructPattern, Expr, ExprKind, FnDef,
+    AssignTarget, BinOp, ClassDef, ContractKind, DestructPattern, Expr, ExprKind, FnDef, MatchArm,
     Param as AstParam, Span, Spanned, Stmt, StmtKind, TryCatch, TypeExpr, UnaryOp,
 };
 use azro_ir::{
@@ -356,6 +356,7 @@ mod destructure_count;
 mod interpolation;
 mod leaving;
 mod lifted;
+mod match_statement;
 mod nested_function;
 mod pipeline;
 mod raise_text;
@@ -1331,6 +1332,18 @@ fn assigned_through_self(stmts: &[Stmt], shape: &mut Vec<String>) {
                     assigned_through_self(body, shape);
                 }
             }
+            // The arms and the `else` of a `match` (AZ-0169) are walked as
+            // the arms of an `if` are.
+            StmtKind::Match {
+                arms, else_body, ..
+            } => {
+                for arm in arms {
+                    assigned_through_self(&arm.body, shape);
+                }
+                if let Some(body) = else_body {
+                    assigned_through_self(body, shape);
+                }
+            }
             StmtKind::While { body, .. }
             | StmtKind::Until { body, .. }
             | StmtKind::For { body, .. }
@@ -2283,6 +2296,18 @@ fn assigned_in(list: &[Stmt]) -> BTreeSet<String> {
                         walk(body, names);
                     }
                 }
+                // The arms and the `else` of a `match` (AZ-0169): a loop
+                // around one carries what its arms assign.
+                StmtKind::Match {
+                    arms, else_body, ..
+                } => {
+                    for arm in arms {
+                        walk(&arm.body, names);
+                    }
+                    if let Some(body) = else_body {
+                        walk(body, names);
+                    }
+                }
                 // The `catch` and `finally` clauses of a `try` stay inline in
                 // the function (AZ-0157): a loop around the `try` carries what
                 // they assign. The body of the `try` is lifted into a function
@@ -3146,8 +3171,9 @@ struct Builder<'a> {
     module_body: bool,
     /// The module-level slots this function reads or writes.
     module_slots: BTreeSet<String>,
-    /// The arms of `if` statements being translated, innermost last counted
-    /// (AZ-0156): a destructuring assignment inside one is refused by name.
+    /// The arms of `if` and `match` statements being translated, innermost
+    /// last counted (AZ-0156): a destructuring assignment inside one is
+    /// refused by name.
     arms: usize,
 }
 
@@ -5171,6 +5197,21 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
             StmtKind::Return(value) => self.return_value(value.as_ref(), script, span),
+            // A `match` with literal arms and an optional `else` (AZ-0169): the
+            // native entry alone, a function alone — the top level keeps the
+            // refusal of the gate, and the verification keeps its refusal by
+            // name. Inside a `mem explicit` function the statement is refused
+            // by name, as a loop is: the ownership facts of its arms wait.
+            StmtKind::Match { .. } if self.explicit => {
+                Err(Outside::new(match_statement::IN_EXPLICIT, span))
+            }
+            StmtKind::Match {
+                expr,
+                arms,
+                else_body,
+            } if self.executable() && !self.module_body => {
+                self.match_statement(expr, arms, else_body.as_deref(), span, script)
+            }
             StmtKind::If {
                 condition,
                 then_body,
@@ -5825,7 +5866,80 @@ impl<'a> Builder<'a> {
             span,
         ))
     }
+}
 
+/// The head of a branch: the expression read to decide — the condition of
+/// an `if` or of an `unless`, the pattern of an arm of a `match` — with the
+/// point of the IR taken before its value was computed, for the ownership
+/// tables of a `mem explicit` function ([`Builder::header`]), and whether the
+/// construct runs its body when the condition is false: an `unless` swaps
+/// the two edges.
+struct Header<'e> {
+    expr: &'e Expr,
+    at: crate::IrPoint,
+    inverted: bool,
+}
+
+/// What the false edge of a branch continues with.
+enum Rest<'e> {
+    /// The `elif` clauses and the optional `else` of an `if`; an `unless`
+    /// holds no clause and its `else`.
+    Elifs {
+        elifs: &'e [(Expr, Vec<Stmt>)],
+        else_body: Option<&'e [Stmt]>,
+    },
+    /// The arm `next` of a `match` on `subject`, then the optional `else`
+    /// when `next` is past the last arm.
+    Arms {
+        subject: &'e ValueId,
+        arms: &'e [MatchArm],
+        next: usize,
+        else_body: Option<&'e [Stmt]>,
+    },
+}
+
+impl<'e> Rest<'e> {
+    /// Translates the continuation in the open block of the false edge.
+    fn translate(
+        self,
+        builder: &mut Builder<'_>,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        match self {
+            Rest::Elifs { elifs, else_body } => match elifs.split_first() {
+                Some((first, rest)) => {
+                    builder.if_chain(&first.0, &first.1, rest, else_body, span, script, false)
+                }
+                None => match else_body {
+                    Some(body) => builder.conditional_body(body, script),
+                    None => Ok(()),
+                },
+            },
+            Rest::Arms {
+                subject,
+                arms,
+                next,
+                else_body,
+            } => {
+                if next < arms.len() {
+                    builder.match_arm(subject, arms, next, else_body, span, script)
+                } else {
+                    match else_body {
+                        Some(body) => builder.conditional_body(body, script),
+                        None => Ok(()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// `if cond: body elif ..: .. else: ..`, and `unless cond: body else: ..`
+    /// whose two edges are swapped: the head reads the condition, then the
+    /// join of the two paths is [`Self::branch_join`], read by an `if`, an
+    /// `unless` and a `match` alike.
     #[allow(clippy::too_many_arguments)]
     fn if_chain(
         &mut self,
@@ -5839,7 +5953,48 @@ impl<'a> Builder<'a> {
     ) -> Result<(), Outside> {
         let header_at = self.point();
         let cond = self.condition(condition, script)?;
-        self.header(condition, header_at);
+        self.branch_join(
+            cond,
+            Header {
+                expr: condition,
+                at: header_at,
+                inverted: unless,
+            },
+            then_body,
+            Rest::Elifs { elifs, else_body },
+            "defined in one arm of an `if` only",
+            span,
+            script,
+        )
+    }
+
+    /// The join of the two paths of a branch, the one skeleton read by the
+    /// `if`, the `unless` and the arms of a `match` (AZ-0169): the edge
+    /// `br cond` ends the open block; the true edge opens `then_body` and the
+    /// false edge the continuation `rest`; each path is translated with the
+    /// names the statement started with, its tail and its events of the
+    /// ownership facts are taken, and the two paths join at `merge` through
+    /// [`Self::merge_paths`], whose refusal of a local of one path only names
+    /// `one_path`. A repair of the join reaches every construct. `header`
+    /// gives the position of the expression read to decide, for the
+    /// ownership tables, and `span` the position of the statement for the
+    /// branch event.
+    fn branch_join(
+        &mut self,
+        cond: ValueId,
+        header: Header<'_>,
+        then_body: &[Stmt],
+        rest: Rest<'_>,
+        one_path: &str,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<(), Outside> {
+        let Header {
+            expr,
+            at: header_at,
+            inverted,
+        } = header;
+        self.header(expr, header_at);
         let at = self.lines.position(span.start);
         let loc = self.lines.loc(span.start);
         let cond_local = self.fresh_name(".cond");
@@ -5847,9 +6002,9 @@ impl<'a> Builder<'a> {
         let then_label = self.fresh_label();
         let else_label = self.fresh_label();
         let merge = self.fresh_label();
-        // `unless` runs its body when the condition is false: the two edges
+        // An `unless` runs its body when the condition is false: the two edges
         // are swapped.
-        let (then_target, else_target) = if unless {
+        let (then_target, else_target) = if inverted {
             (else_label.clone(), then_label.clone())
         } else {
             (then_label.clone(), else_label.clone())
@@ -5879,15 +6034,7 @@ impl<'a> Builder<'a> {
         let then_dead = self.dead;
 
         self.start(else_label);
-        let else_result = match elifs.split_first() {
-            Some((first, rest)) => {
-                self.if_chain(&first.0, &first.1, rest, else_body, span, script, false)
-            }
-            None => match else_body {
-                Some(body) => self.conditional_body(body, script),
-                None => Ok(()),
-            },
-        };
+        let else_result = rest.translate(self, span, script);
         let env_else = std::mem::replace(&mut self.env, before.clone());
         self.arms -= 1;
         let next = self.fresh_label();
@@ -5899,15 +6046,7 @@ impl<'a> Builder<'a> {
         else_result?;
 
         let merged_names = self.merge_paths(
-            env_then,
-            env_else,
-            then_tail,
-            else_tail,
-            then_dead,
-            else_dead,
-            merge,
-            "defined in one arm of an `if` only",
-            span,
+            env_then, env_else, then_tail, else_tail, then_dead, else_dead, merge, one_path, span,
         )?;
         script.branch(&cond_local, then_events, else_events, merged_names, at);
         Ok(())
@@ -8087,9 +8226,9 @@ impl<'a> Builder<'a> {
     /// name is bound, so `[m, n] = [n, m]` swaps the two values. The parser
     /// gives one node to the form with `let` and to the form without, so a
     /// name binds as the target of an assignment binds: a name nothing
-    /// defined yet is defined. A pattern inside an arm of an `if` is refused
-    /// by name: the binding of its names on the two arms of an `if` waits for
-    /// its slice.
+    /// defined yet is defined. A pattern inside an arm of an `if` or of a
+    /// `match` is refused by name: the binding of its names on the arms of a
+    /// conditional waits for its slice.
     fn destructure(
         &mut self,
         pattern: &DestructPattern,
@@ -8099,8 +8238,8 @@ impl<'a> Builder<'a> {
     ) -> Result<(), Outside> {
         if self.arms > 0 {
             return Err(Outside::new(
-                "a destructuring `let` inside an arm of an `if`: the names of a pattern bound on \
-                 the arms of an `if` wait for their slice",
+                "a destructuring `let` inside an arm of an `if` or of a `match`: the names of a \
+                 pattern bound on the arms of a conditional wait for their slice",
                 span,
             ));
         }

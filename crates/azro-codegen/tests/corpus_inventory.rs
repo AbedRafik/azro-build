@@ -122,6 +122,11 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "syntax_nested_functions",
         "accepted from source by the native entry (AZ-0168): a function defined inside a function lifts into a function of the module as a lambda is built; the locals of the enclosing function it reads are captured by value where it is defined, in the environment a `fn.closure` builds, and the call of its name goes through the dynamic call R13; the driver waits for its hand-built fixture",
     ),
+    // A `match` statement with literal arms and an `else` (AZ-0169).
+    (
+        "syntax_match_literal",
+        "accepted from source by the native entry (AZ-0169): a `match` lowers as a chain of comparisons on one evaluated subject, each arm compared with its literal through `==` and joined as an `if` is; the driver waits for its hand-built fixture",
+    ),
 ];
 
 /// The cases of L1 the native entry compiles from source (slice R1d: the
@@ -665,10 +670,6 @@ pub const NONE_VALUE: Reason = Reason::translated(
     "the value `none`, written `null`: it waits for `const.none` and the nullable types; no slice lifts it",
     "the value `none`",
 );
-pub const MATCH: Reason = Reason::translated(
-    "a `match` statement: the translation has no rule for it; no slice lifts it",
-    "a `match` statement",
-);
 pub const NESTED_FUNCTION: Reason = Reason::translated(
     "a function defined inside a block of the top level of the file: a function defined inside a function translates since AZ-0168, and reads the locals of its enclosing function by value where it is defined, but a function of the file is declared at the top level alone or inside a function; no slice lifts a definition inside a block of the top level",
     "a nested function definition",
@@ -725,7 +726,6 @@ const REFUSED_L0: &[Refused] = &[
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
     refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
-    refused("syntax_match_literal", &MATCH, 3, 5),
     refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
     refused("syntax_type_annotations", &ANNOTATION, 3, 1),
 ];
@@ -1176,7 +1176,6 @@ reason! {
     a_str_for_a_parameter_without_annotation_is_refused => STR_FOR_AN_UNANNOTATED_PARAMETER, "str_for_an_int", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n? greet(1)\n", 3, 3, "fn greet(name)\n    return name\n? greet(\"Ann\")\n", 3, 9];
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];
-    a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
     a_function_defined_inside_a_block_of_the_top_level_is_refused => NESTED_FUNCTION, "nested_function", ["let c = 1\nif c != 0:\n    fn inner():\n        return 1\n    inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];

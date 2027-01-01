@@ -147,6 +147,28 @@ mod in_the_subset {
         );
     }
 
+    /// A `match` inside a function (AZ-0169): the first arm whose pattern
+    /// equals the subject runs, `else` when none does — the corpus case.
+    #[test]
+    fn test_match_in_a_function() {
+        runs(
+            r#"
+            fn name(n)
+                match n
+                    1
+                        return "one"
+                    2
+                        return "two"
+                    else
+                        return "many"
+            ? name(1)
+            ? name(2)
+            ? name(9)
+        "#,
+            "one\ntwo\nmany\n",
+        );
+    }
+
     #[test]
     fn test_optional_colons() {
         runs(
