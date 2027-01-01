@@ -199,7 +199,7 @@ mod with_llvm {
     /// that follows names the file and what the command refuses. The gate of
     /// the top level refuses a `for` over a concatenation, a string that is
     /// not a literal (over a string literal the loop translates since
-    /// AZ-0178); nothing runs.
+    /// AZ-0178); nothing runs. The refusal counts the diagnostics it follows.
     #[test]
     fn run_of_a_refused_file_is_a_refusal_and_never_runs_the_interpreter() {
         let text = "for x in \"a\" + \"b\"\n    ? x\n";
@@ -207,8 +207,9 @@ mod with_llvm {
         let failure = azro_cli::native::run(Path::new("for.az"), text, &module)
             .expect_err("the file is refused");
         assert!(
+            // The loop and the print of its body: two constructs.
             failure.what
-                == "for.az: a construct outside the subset the native compiler builds; the file \
+                == "for.az: 2 constructs outside the subset the native compiler builds; the file \
                    is not executed"
                 && failure.place.is_none()
                 && failure.next_step == "remove the construct, then rerun the command",
