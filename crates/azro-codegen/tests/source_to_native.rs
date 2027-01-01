@@ -895,6 +895,13 @@ case!(
     syntax_match_literal_compiles_from_source,
     "syntax_match_literal"
 );
+// The truthiness of a `str` (AZ-0213): `and`, `or` and `not` return one of
+// their operands on an `int` and on a `str`, and the null operand is false:
+// `x`, `2`, `d`, `true` against the recording.
+case!(
+    syntax_logical_operator_values_compiles_from_source,
+    "syntax_logical_operator_values"
+);
 // The error text (AZ-0157): the three cases of the corpus.
 case!(
     syntax_raise_try_finally_compiles_from_source,
@@ -1248,10 +1255,13 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// built and bound at the top level is a string to every function);
 /// `syntax_match_literal` joined L0 (AZ-0169: a `match` with literal arms
 /// lowers as a chain of comparisons on one evaluated subject, against its
-/// recording, and its reason `MATCH` left the inventory).
+/// recording, and its reason `MATCH` left the inventory);
+/// `syntax_logical_operator_values` joined L0 (AZ-0213: `and`, `or` and
+/// `not` on a `str` take its truthiness, against its recording, and its
+/// reason `STR_CONDITION` left the inventory).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 49);
+    assert_eq!(ACCEPTED.len(), 50);
     assert_eq!(source::ACCEPTED_L1.len(), 94);
 }
 
@@ -2807,4 +2817,73 @@ fn a_match_on_a_built_string_runs_natively() {
     assert_eq!(stdout_of(&output), "both\nother\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0213: the truthiness of a `str` runs natively: `not ""` prints `true`
+/// (the recording of the corpus case `syntax_logical_operator_values`) and
+/// `not "a"` prints `false`; `and` and `or` return one of their operands; a
+/// `str` that crosses a function boundary or a block edge keeps its
+/// truthiness: its box reads its length through R54 on the row of
+/// `str.len`.
+#[test]
+fn the_truthiness_of_a_str_runs_natively() {
+    let output = native_source(
+        r#"fn f(s: str)
+    return not s
+? not ""
+? not "a"
+? "" or "x"
+? "a" and "b"
+? "" and 1
+? f("")
+? f("ab")
+fn chosen(c)
+    if c
+        t = ""
+    else
+        t = "x"
+    ? not t
+chosen(1)
+chosen(0)
+"#,
+        "str_truthy",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "true\nfalse\nx\nb\n\ntrue\nfalse\ntrue\nfalse\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0213: a built string (a concatenation, an interpolation with a part)
+/// and a `float` stay refused by name as a condition, and nothing is
+/// compiled.
+#[test]
+fn a_built_string_and_a_float_stay_refused_as_a_condition() {
+    for (source, head) in [
+        ("? not \"\" + \"a\"\n", "a condition that is a boxed value"),
+        (
+            "fn f(n)\n    if $\"a $n\"\n        ? 1\nf(1)\n",
+            "a condition that is a boxed value",
+        ),
+        ("? not 1.0\n", "a condition that is a `float`"),
+    ] {
+        let error = compile_source(
+            source,
+            "str_condition_refused",
+            &source::options("str_condition_refused"),
+        )
+        .expect_err("the program is refused by the translation");
+        let azro_codegen::SourceError::Translate(diagnostics) = &error else {
+            panic!("refused by another stage: {error}");
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.starts_with(head)),
+            "{diagnostics:?}"
+        );
+    }
 }

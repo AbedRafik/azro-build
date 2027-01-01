@@ -109,13 +109,14 @@ fn a_part_of_a_lambda_body_captures_like_a_name() {
 
 /// The refusals by name: inside `mem explicit`, before any part is
 /// evaluated; a text the parser refuses, naming the text; a part outside
-/// the subset, refused as that construct at the string; a condition, an
-/// index, a slice and a `for` over the string. A lambda that reaches a
+/// the subset, refused as that construct at the string; an index, a slice
+/// and a `for` over the string. A lambda that reaches a
 /// module-level binding through a part is no capture: it resolves the name
-/// through the global slot, as a bare name does.
+/// through the global slot, as a bare name does. The condition of the string
+/// is in the subset since AZ-0213 (`tests/str_condition.rs`).
 #[test]
 fn the_refusals_name_the_construct() {
-    let source_list: [(&str, &str, u32, u32); 5] = [
+    let source_list: [(&str, &str, u32, u32); 4] = [
         (
             "fn f() mem explicit\n    ? $\"a $\"\nf()\n",
             "an interpolated string",
@@ -128,7 +129,6 @@ fn the_refusals_name_the_construct() {
             1,
             3,
         ),
-        ("if $\"a $\"\n    ? 1\n", "a condition", 1, 4),
         ("for c in $\"a $\"\n    ? c\n", "`for` loop", 1, 1),
         // A part outside the subset is refused as that construct, at the string.
         (
