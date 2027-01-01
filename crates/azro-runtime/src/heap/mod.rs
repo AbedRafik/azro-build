@@ -159,21 +159,32 @@ pub const DEFAULT_HEAP_BYTES: usize = 256 * 1024 * 1024;
 /// The smallest heap the collector serves, in bytes. Below it the plan LXR at
 /// the pinned revision of MMTk never ends a pause for some workloads: the
 /// mutator is parked and the GC workers spin, so the program hangs (the
-/// smallest heaps hang at the first allocation already). The limit depends
-/// on the workload and is not monotonic in the size: a loop of garbage hangs
-/// from 84 to 100 KiB, a large object allocated after a churn of small strings
-/// hangs at sizes up to 308 KiB, while other workloads pass below. The number
-/// is the smallest size at which no workload hung, in runs from it to 64 MiB
-/// and at the default size; it is a multiple of the page of MMTk (4 KiB), the
+/// smallest heaps hang at the first allocation already). The limit depends on
+/// the workload and is not monotonic in the size. The number is the smallest
+/// size at which no workload hung, measured on 2027-01-01 with the test
+/// `the_table_of_every_size` (AZ-0211): twenty-six workloads of the heap's
+/// tests at every size from 64 KiB to 312 KiB by 4 KiB, three repetitions per
+/// point, then ten from 164 KiB and, for every workload, from 296 KiB. At 64
+/// and 68 KiB every workload hangs at its first allocation; a loop of large
+/// objects and small strings hangs at every size from 72 to 168 KiB; a small
+/// string asked beside a kept string of 128 KiB hangs at 212 to 224 KiB; two
+/// strings of 100 KiB kept and a small string asked beside them hang at 272
+/// to 300 KiB (at 260 to 268 KiB that small string is refused with the error
+/// 15): the workload that binds the minimum is that one, at 300 KiB. From 304
+/// KiB to 312 KiB no workload of the table hung, and a request the heap
+/// cannot hold is the error 15. The minimum guards the measured workloads,
+/// not every program: 216 to 224 KiB of kept large strings and then a small
+/// string hang from 304 to 320 KiB and are served at 332 KiB. The number is a
+/// multiple of the page of MMTk (4 KiB), the
 /// unit the heap is counted in. At this size a string is allocated and
 /// survives a collection, a loop of garbage is collected, large objects are
 /// served, and live data that fills the heap is refused with the error 15
-/// (the test `the_smallest_heap_allocates_and_collects`). A large object asked
-/// while the heap keeps data the collection cannot reclaim is refused by the
-/// runtime before MMTk is asked (`imp::large_object_fits`, AZ-0173): asked of
-/// MMTk, the request never returns at the pinned revision, whatever the size
-/// of the heap.
-pub const MIN_HEAP_BYTES: usize = 312 * 1024;
+/// (the test `the_smallest_heap_allocates_and_collects`). A large object
+/// asked while the heap keeps data the collection cannot reclaim is refused by
+/// the runtime before MMTk is asked (`imp::large_object_fits`, AZ-0173):
+/// asked of MMTk, the request never returns at the pinned revision, whatever
+/// the size of the heap.
+pub const MIN_HEAP_BYTES: usize = 304 * 1024;
 
 /// For the tests: the bytes MMTk accounts as free and as total, or `None`
 /// The longest string of the language, in characters (RUNTIME_ABI.md 3.2,

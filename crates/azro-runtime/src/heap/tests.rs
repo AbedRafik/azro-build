@@ -28,6 +28,8 @@ mod strings;
 
 #[cfg(all(unix, feature = "managed-heap"))]
 mod lifecycle;
+#[cfg(all(unix, feature = "managed-heap"))]
+mod minimum;
 
 /// Runs `scenario` in a child process, or runs it here when this is the child
 /// started for `name`.
@@ -150,19 +152,21 @@ mod scenarios {
     const HEAP_BYTES: usize = 8 * 1024 * 1024;
     const TINY_HEAP_BYTES: usize = 1024 * 1024;
 
-    /// Three strings of 80 KiB kept on the smallest heap: the shape of the
-    /// two tests of AZ-0173 that follow, one child process each (a second
-    /// start of the heap in one process is not what a program does).
+    /// Three strings of a quarter of the smallest heap, kept (76 KiB at 304
+    /// KiB): the shape of the two tests of AZ-0173 that follow, one child
+    /// process each (a second start of the heap in one process is not what a
+    /// program does). Three strings of 80 KiB are served from 308 KiB alone.
     fn three_large_strings() -> (
         Box<AzroThread>,
         Vec<crate::explicit::rooted::Rooted<ManagedString>>,
     ) {
         let mut ctx = bound(heap::MIN_HEAP_BYTES);
+        let len = heap::MIN_HEAP_BYTES / 4;
         let mut kept = Vec::new();
         for _ in 0..3 {
             kept.push(
-                heap::new_string(&mut ctx, &vec![b'x'; 80 * 1024])
-                    .expect("a string of 80 KiB is served"),
+                heap::new_string(&mut ctx, &vec![b'x'; len])
+                    .expect("a string of a quarter of the smallest heap is served"),
             );
         }
         (ctx, kept)
