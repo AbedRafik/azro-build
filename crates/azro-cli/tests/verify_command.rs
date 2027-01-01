@@ -278,6 +278,20 @@ fn build_refuses_a_verified_file_the_gate_refuses_with_the_report_of_run() {
 #[cfg(feature = "llvm23-1")]
 mod native_build {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// The lock of the tests that build or run a program in this process:
+    /// the gate counts its runs for the whole process, so two such tests at
+    /// once would read each other's work. The tests the lock covers take it
+    /// for their whole run.
+    static IN_PROCESS: Mutex<()> = Mutex::new(());
+
+    /// Holds [`IN_PROCESS`] for the test that calls it.
+    fn in_process() -> MutexGuard<'static, ()> {
+        IN_PROCESS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// The text of the output stream, without the carriage returns of
     /// Windows.
@@ -357,10 +371,12 @@ mod native_build {
     /// The routes of `run` and of `build` verify an admitted verified file
     /// once: the gate of the command runs for its report, and the translation
     /// takes that report without running the gate again. The counter of the
-    /// gate is read in this process: no other test of this binary runs the
-    /// gate in process, every other one runs the `azroc` executable.
+    /// gate is read in this process, under the lock of the file
+    /// ([`in_process`]): every other test of this binary runs the `azroc`
+    /// executable, in a process of its own.
     #[test]
     fn run_and_build_verify_an_admitted_file_once() {
+        let _in_process = in_process();
         let dir = temp_dir("gate-once");
         let source = format!("{DIRECTIVE}{HOLDS}");
         let file = write(&dir, "holds.az", &source);
