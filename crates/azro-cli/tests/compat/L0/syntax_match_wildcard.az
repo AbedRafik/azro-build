@@ -1,0 +1,9 @@
+# Freezes the wildcard of a match arm: `_` matches anything and is the last arm; it lowers as else.
+fn f(n)
+    match n
+        1
+            return "one"
+        _
+            return "anything"
+? f(1)
+? f(9)

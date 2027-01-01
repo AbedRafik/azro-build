@@ -535,9 +535,14 @@ pub struct TryCatch {
     pub err_var: Option<String>,
     pub body: Vec<Stmt>,
 }
+/// An arm of a `match` statement: its pattern — one literal, several joined
+/// by `|`, or the wildcard `_` —, its optional guard (AZ-0217: a condition
+/// evaluated once the pattern matched) and its body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub pattern: Expr,
+    /// The guard of the arm, `1 if n > 0:`; `None` for an arm without one.
+    pub guard: Option<Expr>,
     pub body: Vec<Stmt>,
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -790,7 +795,9 @@ fn stmt_async(s: &Stmt) -> bool {
             else_body,
         } => {
             expr_async(expr)
-                || arms.iter().any(|a| a.body.iter().any(stmt_async))
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_async) || a.body.iter().any(stmt_async)
+                })
                 || else_body
                     .as_ref()
                     .map(|b| b.iter().any(stmt_async))
