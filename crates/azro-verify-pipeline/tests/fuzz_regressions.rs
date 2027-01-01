@@ -93,6 +93,6 @@ fn a_function_value_beside_a_logical_operator_is_refused_by_name() {
     // A function value as the left side was already refused, as a condition.
     assert_eq!(
         refused("fn n() -> int:\n    ob = n or 1\n").message,
-        "a condition that is a function, where a condition is an `int` or a `bool`"
+        "a condition that is a function, where a condition is an `int`, a `bool` or a `str`"
     );
 }
