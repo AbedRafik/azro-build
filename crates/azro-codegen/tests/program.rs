@@ -349,7 +349,11 @@ fn a_name_a_unit_does_not_export_refuses_the_program_and_names_the_file_of_the_r
         project.write("main.az", main);
         let error = refused(&project.entry());
         let (file, diagnostics) = translated_unit(&error);
-        assert_eq!(file, &canonical(&project.file("main.az")), "{error}");
+        assert_eq!(
+            file,
+            &project.file("main.az"),
+            "the entry as it was given: {error}"
+        );
         assert!(
             diagnostics.iter().any(|diagnostic| {
                 diagnostic.message.contains("E-IMPORT-NOT-EXPORTED")
@@ -359,10 +363,8 @@ fn a_name_a_unit_does_not_export_refuses_the_program_and_names_the_file_of_the_r
         );
         let text = error.to_string();
         assert!(
-            text.starts_with(&format!(
-                "{}:",
-                canonical(&project.file("main.az")).display()
-            )) && text.contains("E-IMPORT-NOT-EXPORTED"),
+            text.starts_with(&format!("{}:", project.file("main.az").display()))
+                && text.contains("E-IMPORT-NOT-EXPORTED"),
             "{text}"
         );
     }

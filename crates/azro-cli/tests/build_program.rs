@@ -193,12 +193,17 @@ fn build_of_a_single_file_keeps_its_output_path_and_its_message() {
 
 /// A program the discovery refuses builds nothing and runs nothing: the
 /// diagnostic of the discovery names its file, and the failure counts the
-/// errors.
+/// errors. The entry imports a file: the program has units, and the import
+/// that names none is the diagnostic of the discovery.
 #[test]
 fn a_program_the_discovery_refuses_builds_and_runs_nothing() {
     let dir = temp_dir("unresolved");
     let entry = three_files(&dir);
-    fs::write(&entry, "import nope\n\n? 1\n").expect("the entry is written");
+    fs::write(
+        &entry,
+        "import util\nimport nope\n\n? util.greet(\"world\")\n",
+    )
+    .expect("the entry is written");
     let output = dir.join("program");
     let built = azroc(&[
         "build",
@@ -213,7 +218,7 @@ fn a_program_the_discovery_refuses_builds_and_runs_nothing() {
         "nothing on the output stream"
     );
     assert!(
-        stderr.contains("main.az:1:1: error[E-IMPORT-UNRESOLVED]: `nope` names no file")
+        stderr.contains("main.az:2:1: error[E-IMPORT-UNRESOLVED]: `nope` names no file\n  searched nope.az\n  searched nope/lib.az\n")
             && stderr.contains("error: the units of the program cannot be discovered (1 error)"),
         "{stderr}"
     );
@@ -222,6 +227,35 @@ fn a_program_the_discovery_refuses_builds_and_runs_nothing() {
     let run = azroc(&["run", entry.to_str().expect("a UTF-8 path")]);
     assert_eq!(run.status.code(), Some(1));
     assert!(text(&run.stdout).is_empty(), "nothing runs");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An import that names no file is the diagnostic of the discovery, for a
+/// file alone as for a program: `azroc build` names the file, the position
+/// and the two paths searched, then says that nothing is built; nothing is.
+#[test]
+fn build_of_a_single_file_whose_import_names_no_file_gets_the_diagnostic_of_the_discovery() {
+    let dir = temp_dir("unknown-module");
+    let file = dir.join("unknown_module.az");
+    fs::write(&file, "import json\n").expect("the file is written");
+    let output = dir.join("program");
+    let built = azroc(&[
+        "build",
+        file.to_str().expect("a UTF-8 path"),
+        "-o",
+        output.to_str().expect("a UTF-8 path"),
+    ]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with(
+            "unknown_module.az:1:1: error[E-IMPORT-UNRESOLVED]: `json` names no file\n  \
+             searched json.az\n  searched json/lib.az\nerror: the units of the program cannot be \
+             discovered (1 error); nothing is built and nothing runs\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
     let _ = fs::remove_dir_all(&dir);
 }
 
