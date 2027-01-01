@@ -2990,6 +2990,11 @@ fn uses_of_statement(stmt: &Stmt, uses: &mut Uses) {
             uses_of_expression_in(expr, uses);
             for arm in arms {
                 uses_of_expression_in(&arm.pattern, uses);
+                // The guard is a condition of the function, as the condition
+                // of an `if`: what it calls, the body calls (AZ-0217).
+                if let Some(guard) = &arm.guard {
+                    uses_of_expression_in(guard, uses);
+                }
                 uses_of_statements(&arm.body, uses);
             }
             if let Some(body) = else_body {
@@ -6261,6 +6266,15 @@ struct Header<'e> {
     inverted: bool,
 }
 
+/// What the true edge of a branch holds: the body of the construct, or the
+/// `if` of a guard on an arm of a `match` (AZ-0217) — the condition of the
+/// guard and the body of the arm on its true edge, an empty path on its
+/// false one, joined in their turn inside the arm.
+enum Then<'e> {
+    Body(&'e [Stmt]),
+    Guard { expr: &'e Expr, body: &'e [Stmt] },
+}
+
 /// What the false edge of a branch continues with.
 enum Rest<'e> {
     /// The `elif` clauses and the optional `else` of an `if`; an `unless`
@@ -6280,7 +6294,8 @@ enum Rest<'e> {
 }
 
 impl<'e> Rest<'e> {
-    /// Translates the continuation in the open block of the false edge.
+    /// Translates the continuation in the open block: the false edge of a
+    /// branch, or the block of the join after a guarded arm of a `match`.
     fn translate(
         self,
         builder: &mut Builder<'_>,
@@ -6341,8 +6356,9 @@ impl<'a> Builder<'a> {
                 at: header_at,
                 inverted: unless,
             },
-            then_body,
+            Then::Body(then_body),
             Rest::Elifs { elifs, else_body },
+            None,
             "defined in one arm of an `if` only",
             span,
             script,
@@ -6351,22 +6367,27 @@ impl<'a> Builder<'a> {
 
     /// The join of the two paths of a branch, the one skeleton read by the
     /// `if`, the `unless` and the arms of a `match` (AZ-0169): the edge
-    /// `br cond` ends the open block; the true edge opens `then_body` and the
-    /// false edge the continuation `rest`; each path is translated with the
-    /// names the statement started with, its tail and its events of the
+    /// `br cond` ends the open block; the true edge opens `then` — the body
+    /// of the construct, or the `if` of a guard ([`Then`], AZ-0217) — and
+    /// the false edge the continuation `rest`; each path is translated with
+    /// the names the statement started with, its tail and its events of the
     /// ownership facts are taken, and the two paths join at `merge` through
     /// [`Self::merge_paths`], whose refusal of a local of one path only names
-    /// `one_path`. A repair of the join reaches every construct. `header`
-    /// gives the position of the expression read to decide, for the
-    /// ownership tables, and `span` the position of the statement for the
-    /// branch event.
+    /// `one_path`. `after` continues in the block of the join once the two
+    /// paths are merged: the next arms of a `match` after a guarded arm,
+    /// whose two false edges — the one of the comparison and the one of the
+    /// guard — both reach them; `None` when the construct ends at its join.
+    /// A repair of the join reaches every construct. `header` gives the
+    /// position of the expression read to decide, for the ownership tables,
+    /// and `span` the position of the statement for the branch event.
     #[allow(clippy::too_many_arguments)]
     fn branch_join(
         &mut self,
         cond: ValueId,
         header: Header<'_>,
-        then_body: &[Stmt],
+        then: Then<'_>,
         rest: Rest<'_>,
+        after: Option<Rest<'_>>,
         one_path: &str,
         span: Span,
         script: &mut Script,
@@ -6415,7 +6436,39 @@ impl<'a> Builder<'a> {
         if let Some(test) = narrowed.as_ref() {
             nullable::narrow(self, test, test.null_when_true != inverted, expr.span)?;
         }
-        let then_result = self.conditional_body(then_body, script);
+        let then_result = match then {
+            Then::Body(body) => self.conditional_body(body, script),
+            Then::Guard { expr: guard, body } => {
+                // The guard of an arm is an `if` nested in the true path of
+                // the comparison of its pattern (AZ-0217): its condition is
+                // read once here, the body of the arm runs on its true edge
+                // and an empty path answers its false edge; the two paths
+                // join, and the next arms continue after the join of the
+                // arm (`after`), as a statement follows an `if`: a pattern
+                // that matched and a guard that failed reach them as a
+                // pattern that did not. The guard is the header of its join,
+                // so a null test in it narrows the name it tests in the body.
+                let guard_at = self.point();
+                let guard_cond = self.condition(guard, script)?;
+                self.branch_join(
+                    guard_cond,
+                    Header {
+                        expr: guard,
+                        at: guard_at,
+                        inverted: false,
+                    },
+                    Then::Body(body),
+                    Rest::Elifs {
+                        elifs: &[],
+                        else_body: None,
+                    },
+                    None,
+                    one_path,
+                    span,
+                    script,
+                )
+            }
+        };
         let env_then = std::mem::replace(&mut self.env, before.clone());
         let next = self.fresh_label();
         let then_tail = self.take(next);
@@ -6441,6 +6494,10 @@ impl<'a> Builder<'a> {
             env_then, env_else, then_tail, else_tail, then_dead, else_dead, merge, one_path, span,
         )?;
         script.branch(&cond_local, then_events, else_events, merged_names, at);
+        // The continuation after the join runs in the merge block.
+        if let Some(after) = after {
+            return after.translate(self, span, script);
+        }
         Ok(())
     }
 

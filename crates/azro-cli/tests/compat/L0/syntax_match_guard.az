@@ -1,0 +1,12 @@
+# Freezes a guard on a match arm: the first arm whose pattern equals the subject AND whose guard is true runs; a guard is read only once its pattern matched.
+fn f(a, b)
+    match a
+        1 if b > 0
+            return "guarded"
+        1
+            return "plain"
+        else
+            return "other"
+? f(1, 1)
+? f(1, -1)
+? f(2, 5)
