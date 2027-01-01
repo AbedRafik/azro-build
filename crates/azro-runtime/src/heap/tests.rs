@@ -662,7 +662,10 @@ mod scenarios {
             assert!(started.elapsed().as_secs() < 10, "within the watchdog");
             drop(ctx);
             let mut late = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
-            assert_eq!(heap::collect(&mut late), Err(HeapError::Unavailable));
+            assert_eq!(
+                heap::collect(&mut late),
+                Err(HeapError::Unavailable { cause: None })
+            );
             assert_eq!(late.pending_error, err::INTERNAL);
         });
     }
@@ -6398,6 +6401,10 @@ mod function_values {
             assert_eq!(len, kept);
             assert_eq!(heap::release(&mut ctx, built.payload), Ok(()));
             assert_eq!(ctx.roots().live_slots(), before);
+            // One bound state per thread (AZ-0197): the state of each round
+            // is unbound, so the state of the next one binds; dropped
+            // unbound, it would hold a pause for every other test.
+            heap::unbind(&mut ctx);
         }
     }
 }

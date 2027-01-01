@@ -6,8 +6,10 @@
 //! the string, so a refusal names the string). The translation is a left
 //! fold over the parts ([`Builder::interpolation`]): a literal part is a
 //! `const.str`, a part is its expression as a box, its own box when the
-//! translation knows a string and otherwise `value.text`, and each piece
-//! joins the ones before through the concatenation. The same helper serves
+//! translation knows a string box the string plan proves (a `str` value or a
+//! built string, never a box read from a module-level slot) and otherwise
+//! `value.text`, and each piece joins the ones before through the
+//! concatenation. The same helper serves
 //! the walk of the names a lambda reads, which a part of the body reaches.
 
 use azro_ast::{AssignTarget, Expr, ExprKind, InterpPart, Span, StmtKind};
@@ -184,7 +186,11 @@ impl<'a> Builder<'a> {
                             span,
                         ));
                     }
-                    if self.is_string(&value) {
+                    // A string box the string plan proves joins as it is; a
+                    // box the plan proves nothing of, the read of a
+                    // module-level binding typed `str` (the decision (556)),
+                    // takes the rule of any other value: its text.
+                    if self.is_proven_string(&value) {
                         pieces.push(value);
                     } else {
                         pieces.push(self.compute_typed(

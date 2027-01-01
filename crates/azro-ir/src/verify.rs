@@ -131,7 +131,7 @@ pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
         error_block(function)?;
     }
     for (function, facts) in module.functions.iter().zip(&facts) {
-        return_and_entry(function, facts)?;
+        return_and_entry(function, facts, &strings)?;
     }
     no_analysis_type();
     slots(module)?;
@@ -1599,8 +1599,15 @@ fn error_block(function: &Function) -> Result<(), VerifierError> {
 /// V7: the operand of `ret` is compatible with the result type of the
 /// function, `ret` stands alone only when the result type is `none`, and the
 /// parameters of `entry` are the parameters of the function: the entry block
-/// declares none of its own.
-fn return_and_entry(function: &Function, facts: &FnFacts) -> Result<(), VerifierError> {
+/// declares none of its own. The one exception (AZ-0199, the decision (554);
+/// AZ-0140 on the return edge): an actual `dynamic` where the result is `str`
+/// is admitted when the string analysis of the function proves the returned
+/// value a string box.
+fn return_and_entry(
+    function: &Function,
+    facts: &FnFacts,
+    strings: &crate::strings::ModuleStrings<'_>,
+) -> Result<(), VerifierError> {
     if let Some(entry) = function.blocks.first()
         && !entry.params.is_empty()
     {
@@ -1615,6 +1622,8 @@ fn return_and_entry(function: &Function, facts: &FnFacts) -> Result<(), Verifier
             message,
         ));
     }
+    // The string analysis of the function, under what its callees return.
+    let plan = strings.plan(function);
     for block in &function.blocks {
         let Terminator::Ret { value, .. } = &block.term else {
             continue;
@@ -1627,7 +1636,16 @@ fn return_and_entry(function: &Function, facts: &FnFacts) -> Result<(), Verifier
             )),
             (Some(value), result) => facts
                 .type_of(value)
-                .filter(|actual| !compatible(actual, result))
+                // The one exception of a `ret` (AZ-0199, the decision (554);
+                // AZ-0140 on the return edge): an actual `dynamic` where the
+                // result is `str`, when the string analysis of the function
+                // proves the returned value a string box.
+                .filter(|actual| {
+                    !(matches!(actual, Type::Dynamic)
+                        && matches!(result, Type::Str)
+                        && plan.is_string_box(value))
+                        && !compatible(actual, result)
+                })
                 .map(|actual| {
                     format!(
                         "ret returns {actual} and {} returns {result}",
