@@ -45,20 +45,19 @@ fn descriptor(text: &str, name_len: usize) -> (String, Option<String>) {
         .map_or(line, |(_, rest)| rest)
         .trim_end()
         .to_owned();
-    let print = line.rsplit_once(", ptr @").map(|(before, global)| {
+    let print = line.rsplit_once(", ptr @").and_then(|(before, global)| {
+        assert!(
+            before.ends_with("ptr null"),
+            "{line}: the print name follows `env`:\n{text}"
+        );
         let global = global.split(", ").next().unwrap_or_default();
         let defined = text
             .lines()
             .find(|candidate| candidate.starts_with(&format!("@{global} = ")))
             .unwrap_or_else(|| panic!("the global {global} of the print name:\n{text}"));
-        assert!(
-            before.ends_with("ptr null"),
-            "{line}: the print name follows `env`:\n{text}"
-        );
-        defined.split_once("c\"").map_or_else(
-            || Some(String::new()),
-            |(_, rest)| Some(rest.trim_end_matches("\"").to_owned()),
-        )
+        defined
+            .split_once("c\"")
+            .map(|(_, rest)| rest.trim_end_matches("\"").to_owned())
     });
     (initializer, print)
 }
@@ -88,7 +87,7 @@ fn the_descriptor_of_a_fn_carries_its_source_name_and_that_of_a_lambda_none() {
             nested.trim_end_matches(',').ends_with("i64 5 }"),
             print.as_deref()
         ),
-        (true, Some("inner\00")),
+        (true, Some("inner\0")),
         "the nested function `{nested}`:\n{text}"
     );
     let (plain, print) = descriptor(&text, 1);
@@ -97,7 +96,7 @@ fn the_descriptor_of_a_fn_carries_its_source_name_and_that_of_a_lambda_none() {
             plain.trim_end_matches(',').ends_with("i64 1 }"),
             print.as_deref()
         ),
-        (true, Some("f\00")),
+        (true, Some("f\0")),
         "the function of the file `{plain}`:\n{text}"
     );
     let (lambda, print) = descriptor(&text, 12);
