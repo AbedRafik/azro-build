@@ -328,9 +328,10 @@ fn the_edges_of_a_while_loop_pass_the_values_of_the_current_iteration() {
 
 #[test]
 fn a_function_outside_the_subset_is_a_diagnostic_not_a_stub() {
-    // A call of a method: outside the subset (a loop over a list or over
-    // a range is translated, AZ-0099 slice 4c and AZ-0066).
-    let source = "fn f(n)\n    ? \"ab\".upper()\n\n? f(1)\n";
+    // A method a string does not have: outside the subset (its five methods
+    // translate since AZ-0171; a loop over a list or over a range is
+    // translated, AZ-0099 slice 4c and AZ-0066).
+    let source = "fn f(n)\n    ? \"ab\".lower()\n\n? f(1)\n";
     let module = azro_parser::parse(source).expect("parses");
     let diagnostics =
         azro_verify_pipeline::translate_module(&module, "stub", source).expect_err("refused");
@@ -340,7 +341,7 @@ fn a_function_outside_the_subset_is_a_diagnostic_not_a_stub() {
         .expect("the diagnostic of `f`");
     assert_eq!(first.line, 2);
     assert!(
-        first.message.contains("a call whose callee is not a name"),
+        first.message.contains("the method `lower` of a string"),
         "{first:?}"
     );
 }

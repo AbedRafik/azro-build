@@ -23,6 +23,13 @@ use std::sync::Mutex;
 use azro_codegen::abi;
 use azro_codegen::abi::R18_STR_CONCAT;
 use azro_codegen::abi::R19_RELEASE_HANDLE;
+use azro_codegen::abi::R33_LIST_HAS;
+use azro_codegen::abi::R36_STR_CONTAINS;
+use azro_codegen::abi::R50_INSTANCE_CALL;
+use azro_codegen::abi::R55_STR_REPEAT;
+use azro_codegen::abi::R60_STR_UPPER;
+use azro_codegen::abi::R61_STR_SPLIT;
+use azro_codegen::abi::R62_STR_FIND;
 use azro_codegen::compile_source;
 use azro_codegen::link::{c_compiler, link_executable, locate_runtime_staticlib};
 use azro_codegen::{CodegenError, CompileOptions, LoweringError, Optimization, compile_slice};
@@ -2211,4 +2218,108 @@ fn a_store_of_a_module_level_binding_branches_on_the_handle_of_its_slot() {
             );
         }
     }
+}
+
+/// AZ-0171: the five methods of a string lower to one call of their entry
+/// each — R60 for `upper`, R61 for `split`, R62 for `find` and R55 for
+/// `repeat` — and `contains` to one call of R36, the membership of `part in
+/// s`: never to R33, the membership in a list, nor to R50, the call of a
+/// method of an instance. The receiver and the argument of a call that are
+/// calls themselves are called before the service, the receiver first.
+#[test]
+fn the_methods_of_a_string_call_their_entry_once_after_their_operands() {
+    let _guard = lock();
+    let tag = "string_methods_text";
+    let options = source::options(tag);
+    let compiled = compile_source(
+        "fn part()\n    return \"b\"\nfn whole()\n    return \"abc\"\n\
+         ? whole().find(part())\n? whole().split(part())\n? whole().contains(part())\n\
+         ? \"abc\".upper()\n? \"ab\".repeat(2)\n",
+        tag,
+        &options,
+    )
+    .expect("the source compiles");
+    let text = &compiled.ir_before;
+    for service in [
+        R60_STR_UPPER,
+        R61_STR_SPLIT,
+        R62_STR_FIND,
+        R55_STR_REPEAT,
+        R36_STR_CONTAINS,
+    ] {
+        assert_eq!(
+            count_text(text, &format!("call i32 @{service}")),
+            1,
+            "one call of {service}:\n{text}"
+        );
+        assert_eq!(
+            count_text(text, &format!("declare i32 @{service}")),
+            1,
+            "{service} is declared once:\n{text}"
+        );
+    }
+    // The membership in a list and the call of a method of an instance are
+    // declared with every service and never called.
+    assert_eq!(
+        count_text(text, &format!("call i32 @{R33_LIST_HAS}")),
+        0,
+        "{text}"
+    );
+    assert_eq!(
+        count_text(text, &format!("call i32 @{R50_INSTANCE_CALL}")),
+        0,
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    // The receiver's call precedes the argument's, which precedes the
+    // service, on each line.
+    let body = function_text(text, "module");
+    let at =
+        |needle: &str| -> Vec<usize> { body.match_indices(needle).map(|(at, _)| at).collect() };
+    let whole = at(&format!("@{}", abi::mangle_function(tag, "whole")));
+    let part = at(&format!("@{}", abi::mangle_function(tag, "part")));
+    let find = at(&format!("call i32 @{R62_STR_FIND}"));
+    let split = at(&format!("call i32 @{R61_STR_SPLIT}"));
+    let contains = at(&format!("call i32 @{R36_STR_CONTAINS}"));
+    assert_eq!((whole.len(), part.len()), (3, 3), "{body}");
+    assert!(
+        whole[0] < part[0]
+            && part[0] < find[0]
+            && find[0] < whole[1]
+            && whole[1] < part[1]
+            && part[1] < split[0]
+            && split[0] < whole[2]
+            && whole[2] < part[2]
+            && part[2] < contains[0],
+        "{body}"
+    );
+}
+
+/// AZ-0171: `str.upper` and `str.split` are managed boxes whose handle the
+/// function releases at each of its exits, as `str.get` is; `str.find`
+/// carries no handle.
+#[test]
+fn the_upper_and_the_split_of_a_string_release_their_handle_at_each_exit() {
+    let _guard = lock();
+    let options = source::options("string_methods_handles");
+    let compiled = compile_source(
+        "fn f(s: str)\n    ? s.upper()\n    ? s.split(\",\")\n    ? s.find(\"b\")\n\
+         f(\"a,b\")\n",
+        "string_methods_handles",
+        &options,
+    )
+    .expect("the source compiles");
+    let text = &compiled.ir_before;
+    let f = function_text(text, "f");
+    // Two handle slots, one for `upper` and one for `split`: the return and
+    // the error edge release both; the exit of the check of the depth of the
+    // call at the entry, before a slot holds a handle, releases none; no exit
+    // releases one alone.
+    let exits = exits_of(f);
+    let early = exits.iter().filter(|(releases, ..)| *releases == 0).count();
+    let full = exits.iter().filter(|(releases, ..)| *releases == 2).count();
+    assert_eq!(early, 1, "one exit releases none:\n{f}");
+    assert!(full >= 2, "the return and the error edge:\n{f}");
+    assert_eq!(exits.len(), early + full, "never one alone:\n{f}");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
 }

@@ -1,7 +1,9 @@
 //! The services of a string the translation builds (AZ-0164): the index,
 //! the slice, the repetition with `*` and `len`, as the Typed IR forms the
-//! backend lowers to R52 to R55. The unit of every one is the Unicode scalar
-//! value.
+//! backend lowers to R52 to R55; and the five methods of a string value
+//! (AZ-0171), `upper`, `split`, `contains`, `find` and `repeat`, through one
+//! function, [`Builder::string_method`]. The unit of every one is the Unicode
+//! scalar value.
 //!
 //! The operand is a string the translation knows ([`Builder::is_string`]): a
 //! literal, a concatenation, a `value.text`, a slice, a repetition, or a
@@ -14,9 +16,9 @@
 //! of such a box is for a list.
 
 use azro_ast::{Expr, Span};
-use azro_ir::{Op, Type, ValueId};
+use azro_ir::{Op, OperatorCode, Type, ValueId};
 
-use super::{Builder, Outside, Script, mem_managed};
+use super::{Builder, Outside, Script, describe_type, mem_managed};
 
 /// The refusal of a step that is not an integer literal, as for the slice of
 /// a list (`Builder::list_slice`): the native path decides the walk from a
@@ -24,6 +26,27 @@ use super::{Builder, Outside, Script, mem_managed};
 /// takes it as the slice of a list does: the error 9 is raised at run time.
 const STEP_NOT_LITERAL: &str = "a slice whose step is not an integer literal: the native path \
                                 decides the walk from a constant step";
+
+/// The five methods of a string value (AZ-0171; the decision (542)), as a
+/// refusal names them.
+const METHODS_TEXT: &str = "`upper`, `split`, `contains`, `find` and `repeat`";
+
+/// The refusal of `split()` without its argument: the interpreter splits on
+/// whitespace, a form outside the native subset.
+const SPLIT_WITHOUT_ARGUMENT: &str = "`split` of a string without an argument, which splits on \
+                                       whitespace in the language: that form is outside the \
+                                       native subset, which answers `split` on a separator";
+
+/// The refusal of `split("")`: the interpreter answers the list of the
+/// characters, a form outside the native subset.
+const EMPTY_SEPARATOR: &str = "`split` of a string with an empty separator: the empty separator \
+                                gives the list of the characters in the language, which is \
+                                outside the native subset";
+
+/// Whether `name` is one of the five methods of a string value (AZ-0171).
+pub(super) fn is_string_method(name: &str) -> bool {
+    matches!(name, "upper" | "split" | "contains" | "find" | "repeat")
+}
 
 impl Builder<'_> {
     /// The operand of the string forms as a box: a `str` value boxed there,
@@ -157,5 +180,238 @@ impl Builder<'_> {
         );
         self.built_strings.insert(result.clone());
         Ok(result)
+    }
+
+    /// The name of the kind of `value` as a refusal of a method of a string
+    /// writes it: a collection the translation knows, else the type of the
+    /// value.
+    fn kind_of(&self, value: &ValueId) -> String {
+        if self.is_list(value) {
+            return "a list".to_owned();
+        }
+        if self.dicts.contains(value) {
+            return "a dict".to_owned();
+        }
+        if self.tuples.contains(value) {
+            return "a tuple".to_owned();
+        }
+        describe_type(&self.type_of(value))
+    }
+
+    /// The name of the type of `value` without an article, as the type
+    /// errors of the language spell it (`expected str, got int`).
+    fn type_name_of(&self, value: &ValueId) -> String {
+        if self.is_list(value) {
+            return "list".to_owned();
+        }
+        if self.dicts.contains(value) {
+            return "dict".to_owned();
+        }
+        if self.tuples.contains(value) {
+            return "tuple".to_owned();
+        }
+        match self.type_of(value) {
+            Type::Int => "int".to_owned(),
+            Type::Float => "float".to_owned(),
+            Type::Bool => "bool".to_owned(),
+            Type::Str => "str".to_owned(),
+            Type::None => "none".to_owned(),
+            Type::Function => "function".to_owned(),
+            Type::Dynamic | Type::Union(_) => "dynamic".to_owned(),
+            explicit => describe_type(&explicit),
+        }
+    }
+
+    /// The argument `expr` of the method `method` of a string as a box: a
+    /// string the translation knows; an argument of another type is refused by
+    /// name at the call.
+    fn string_argument(
+        &mut self,
+        expr: &Expr,
+        method: &str,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let value = self.expr(expr, script)?;
+        if !self.is_string(&value) {
+            return Err(Outside::new(
+                &format!(
+                    "argument 1 of `{method}` of a string: expected str, got {}",
+                    self.type_name_of(&value)
+                ),
+                span,
+            ));
+        }
+        Ok(self.string_box(&value, expr.span))
+    }
+
+    /// The refusal of a keyword argument: the methods of a string take
+    /// positional arguments alone.
+    fn keyword_argument(method: &str, span: Span) -> Outside {
+        Outside::new(
+            &format!(
+                "the method `{method}` of a string with a keyword argument: the methods of a \
+                 string take positional arguments alone"
+            ),
+            span,
+        )
+    }
+
+    /// The refusal of a wrong count of arguments: `takes` names what the
+    /// method takes.
+    fn wrong_count(method: &str, takes: &str, args: &[Expr], span: Span) -> Outside {
+        Outside::new(
+            &format!(
+                "a call of `{method}` of a string with {} argument{}, where the method takes \
+                 {takes}",
+                args.len(),
+                if args.len() == 1 { "" } else { "s" }
+            ),
+            span,
+        )
+    }
+
+    /// The methods of a string value (AZ-0171; the decision (542)), on a
+    /// receiver the translation types `str`: `upper()` builds `str.upper`
+    /// (R60), `split(sep)` on a non-empty separator `str.split` (R61), and
+    /// `find(part)` `str.find` (R62); `contains(part)` is the membership
+    /// `dyn.binop AZOP_IN` of `part in s`, which the backend lowers through
+    /// R36, the substring membership of the retired interpreter; and
+    /// `repeat(n)` is the `str.repeat` of `s * n` (R55). The receiver is
+    /// boxed once, before the argument is evaluated. A method a string does
+    /// not have, a wrong count of arguments, a keyword argument, an argument
+    /// of another type and the empty separator are refused by name at the
+    /// call, as every form is inside a `mem explicit` function, which creates
+    /// a managed object (E-MEM-MANAGED).
+    ///
+    /// A receiver of another kind is refused by name when the method is one
+    /// of the five: the text names the method and the five. `Ok(None)` for a
+    /// receiver that may hold an instance, a box of unstated kind or a class:
+    /// the method of its class or of its instance decides there.
+    pub(super) fn string_method(
+        &mut self,
+        receiver: &ValueId,
+        method: &str,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<Option<ValueId>, Outside> {
+        if !self.is_string(receiver) {
+            let instance = self.instances.contains_key(receiver)
+                || self.unstated_box(receiver)
+                || self.class_boxes.contains_key(receiver);
+            return if is_string_method(method) && !instance {
+                Err(Outside::new(
+                    &format!(
+                        "the method `{method}` of a string on {}: the native subset answers \
+                         {METHODS_TEXT} on a receiver typed `str` alone",
+                        self.kind_of(receiver)
+                    ),
+                    span,
+                ))
+            } else {
+                Ok(None)
+            };
+        }
+        let positional = args.len() == 1 && kwargs.is_empty();
+        let arity = |method: &str, takes: &str| {
+            if kwargs.is_empty() {
+                Self::wrong_count(method, takes, args, span)
+            } else {
+                Self::keyword_argument(method, span)
+            }
+        };
+        match method {
+            "upper" if args.is_empty() && kwargs.is_empty() => {
+                if self.explicit {
+                    return Err(mem_managed("`upper` of a string", span));
+                }
+                let string = self.string_box(receiver, span);
+                let result = self.compute_typed("t", Op::StrUpper { string }, Type::Dynamic, span);
+                self.built_strings.insert(result.clone());
+                Ok(Some(result))
+            }
+            "upper" => Err(arity("upper", "none")),
+            "split" if positional => {
+                if super::str_literal(&args[0]) == Some("") {
+                    return Err(Outside::new(EMPTY_SEPARATOR, span));
+                }
+                if self.explicit {
+                    return Err(mem_managed("`split` of a string", span));
+                }
+                let string = self.string_box(receiver, span);
+                let separator = self.string_argument(&args[0], "split", span, script)?;
+                let result = self.compute_typed(
+                    "t",
+                    Op::StrSplit { string, separator },
+                    Type::Dynamic,
+                    span,
+                );
+                self.lists.insert(result.clone());
+                Ok(Some(result))
+            }
+            "split" if args.is_empty() && kwargs.is_empty() => {
+                Err(Outside::new(SPLIT_WITHOUT_ARGUMENT, span))
+            }
+            "split" => Err(arity("split", "one separator")),
+            "contains" if positional => {
+                if self.explicit {
+                    return Err(mem_managed("`contains` of a string", span));
+                }
+                let string = self.string_box(receiver, span);
+                let part = self.string_argument(&args[0], "contains", span, script)?;
+                Ok(Some(self.compute_typed(
+                    "t",
+                    Op::DynBinop {
+                        op: OperatorCode::In,
+                        lhs: part,
+                        rhs: string,
+                    },
+                    Type::Bool,
+                    span,
+                )))
+            }
+            "contains" => Err(arity("contains", "one")),
+            "find" if positional => {
+                if self.explicit {
+                    return Err(mem_managed("`find` of a string", span));
+                }
+                let string = self.string_box(receiver, span);
+                let needle = self.string_argument(&args[0], "find", span, script)?;
+                Ok(Some(self.compute_typed(
+                    "t",
+                    Op::StrFind { string, needle },
+                    Type::Int,
+                    span,
+                )))
+            }
+            "find" => Err(arity("find", "one")),
+            "repeat" if positional => {
+                let count = self.expr(&args[0], script)?;
+                if self.type_of(&count) != Type::Int {
+                    return Err(Outside::new(
+                        &format!(
+                            "argument 1 of `repeat` of a string: expected int, got {}",
+                            self.type_name_of(&count)
+                        ),
+                        span,
+                    ));
+                }
+                if self.explicit {
+                    return Err(mem_managed("`repeat` of a string", span));
+                }
+                self.string_repetition(receiver, &count, false, span)
+                    .map(Some)
+            }
+            "repeat" => Err(arity("repeat", "one")),
+            _ => Err(Outside::new(
+                &format!(
+                    "the method `{method}` of a string: the native subset answers {METHODS_TEXT} \
+                     alone"
+                ),
+                span,
+            )),
+        }
     }
 }

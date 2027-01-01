@@ -826,6 +826,17 @@ impl<'m> FunctionModel<'m> {
                             takes_index(bound, &position)?;
                         }
                     }
+                    // The methods of a string (AZ-0171): a box for the string,
+                    // the separator and the part.
+                    Op::StrUpper { string } => takes_box(string, &position)?,
+                    Op::StrSplit { string, separator }
+                    | Op::StrFind {
+                        string,
+                        needle: separator,
+                    } => {
+                        takes_box(string, &position)?;
+                        takes_box(separator, &position)?;
+                    }
                     Op::ListMap { list, callback } | Op::ListFilter { list, callback } => {
                         takes_box(list, &position)?;
                         takes_box(callback, &position)?;

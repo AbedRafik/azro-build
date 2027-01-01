@@ -632,8 +632,11 @@ pub enum Op {
     /// slice, with the bounds settled as the translation settles them for a
     /// list (`slice_bounds`: an omitted stop is `n` for a positive step and
     /// `-1` for a negative one), as a new managed string box `AZVK_STR`
-    /// built through R53. A slice never raises the error 17. Raises: the
-    /// error edge of a box of another kind and of the errors of R18.
+    /// built through R53. A step of zero is `AZ_ERR_VALUE` (9), `value error:
+    /// slice step cannot be zero`, raised by R53 at run time since AZ-0180,
+    /// the translation refusing it by name no longer. A slice never raises
+    /// the error 17. Raises: the error edge of the error 9 for a step of
+    /// zero, of a box of another kind and of the errors of R18 (AZ-0195).
     StrSlice {
         string: ValueId,
         start: ValueId,
@@ -651,6 +654,27 @@ pub enum Op {
     /// string is tested before any allocation (the error 13). Raises: the
     /// error edge of the errors of R18.
     StrRepeat { string: ValueId, count: ValueId },
+    /// `str.upper %s -> dynamic` (AZ-0171): the string box `%s` with the
+    /// case of every scalar value mapped to its uppercase, as a new managed
+    /// string box `AZVK_STR` built through R60 as R18 builds its result; the
+    /// handle is released on every exit of the function. Raises: the error
+    /// edge of a box of another kind, of a result over the limit of a string
+    /// (the error 13) and of the errors of R18.
+    StrUpper { string: ValueId },
+    /// `str.split %s, %sep -> dynamic` (AZ-0171): the parts of the string
+    /// box `%s` between the occurrences of the non-empty string box `%sep`,
+    /// each a new managed string box, as a new list box `AZVK_LIST` built
+    /// through R61; the handle of the list is released on every exit of the
+    /// function, as `list.new` does. Raises: the error edge of a box of
+    /// another kind for either operand, of more than 1,000,000 parts (the
+    /// error 13), of an exhausted heap and of a target without a heap.
+    StrSplit { string: ValueId, separator: ValueId },
+    /// `str.find %s, %needle -> int` (AZ-0171): the index in scalar values
+    /// of the first occurrence of the string box `%needle` in the string box
+    /// `%s`, or -1, through R62, a read that allocates nothing and never
+    /// collects. Raises: the error edge of the refusal of a box of another
+    /// kind, for either operand.
+    StrFind { string: ValueId, needle: ValueId },
     /// `dict.keys %d -> dynamic` (AZ-0165): the new list of the keys of the
     /// dict box `%d`, built on the managed heap through R56 before a `for`
     /// loop reads it, the snapshot the loop iterates; a key that carries a

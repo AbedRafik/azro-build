@@ -461,6 +461,10 @@ struct Abi<'ctx> {
     str_slice: FunctionValue<'ctx>,
     str_len: FunctionValue<'ctx>,
     str_repeat: FunctionValue<'ctx>,
+    /// R60 to R62, the methods of a string (AZ-0171).
+    str_upper: FunctionValue<'ctx>,
+    str_split: FunctionValue<'ctx>,
+    str_find: FunctionValue<'ctx>,
     /// R56 to R59 (AZ-0165): the keys of a dict, the name of a kind, the
     /// conversions to an `int` and to a `float`.
     dict_keys: Option<FunctionValue<'ctx>>,
@@ -731,6 +735,34 @@ impl<'ctx> Abi<'ctx> {
             Self::fn_type(
                 &void,
                 &[ptr.into(), ptr.into(), i64.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        // R60 to R62: the methods of a string (AZ-0171).
+        let str_upper = module.add_function(
+            abi::R60_STR_UPPER,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let str_split = module.add_function(
+            abi::R61_STR_SPLIT,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
+        let str_find = module.add_function(
+            abi::R62_STR_FIND,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), ptr.into(), ptr.into(), ptr.into()],
                 Some(i32.into()),
             ),
             None,
@@ -1063,6 +1095,9 @@ impl<'ctx> Abi<'ctx> {
             str_slice,
             str_len,
             str_repeat,
+            str_upper,
+            str_split,
+            str_find,
             dict_keys: None,
             type_name: None,
             str_parse_int: None,
@@ -1134,11 +1169,14 @@ fn raises(op: &Op) -> bool {
             | Op::ErrTake
             // R51 returns a status (AZ-0161); R56 to R59 return one too (AZ-0165).
             | Op::ValueText { .. }
-            // R52 to R55 return a status (AZ-0164).
+            // R52 to R55 return a status (AZ-0164), and R60 to R62 too (AZ-0171).
             | Op::StrGet { .. }
             | Op::StrSlice { .. }
             | Op::StrLen { .. }
             | Op::StrRepeat { .. }
+            | Op::StrUpper { .. }
+            | Op::StrSplit { .. }
+            | Op::StrFind { .. }
             | Op::DictKeys { .. }
             | Op::TypeName { .. }
             | Op::StrParseInt { .. }
@@ -3233,6 +3271,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     // A scalar value, a slice and a repetition of a string are
                     // managed strings whose handle the function releases (AZ-0164).
                     (Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. }, _) => true,
+                    // The `upper` and the `split` of a string are managed boxes whose handle the function releases (AZ-0171).
+                    (Op::StrUpper { .. } | Op::StrSplit { .. }, _) => true,
                     // The keys of a dict and the name of a kind carry a handle the function releases (AZ-0165).
                     (Op::DictKeys { .. }, _) => true,
                     (Op::TypeName { .. }, _) => true,
@@ -4578,6 +4618,93 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
         Ok(Val::Int(count))
+    }
+
+    /// `str.find` (AZ-0171): R62 with the string box and the part box in
+    /// slots; the status, then the `int64_t` of the index in scalar values.
+    fn str_find(
+        &mut self,
+        string: &ValueId,
+        needle: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let string = self.string_box(string, position)?;
+        let string = self.box_slot(string, "str.a.", position)?;
+        let needle = self.string_box(needle, position)?;
+        let needle = self.box_slot(needle, "str.b.", position)?;
+        let out = self.entry_alloca(self.abi.i64, "str.find.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.str_find,
+                &[self.ctx().into(), string.into(), needle.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R62 returns the error 8 for a box that is no string and the
+        // error 7 for a handle it cannot read; it allocates nothing.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let found = self
+            .builder
+            .build_load(self.abi.i64, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        Ok(Val::Int(found))
+    }
+
+    /// `str.split` (AZ-0171): R61 with the string box and the separator box
+    /// in slots; the status is tested before the box is read, and the handle
+    /// of the new list goes to the slot of the result, as `list.new` stores
+    /// the handle of the list it builds.
+    fn split_service(
+        &mut self,
+        defined: Option<&'f ValueId>,
+        string: &ValueId,
+        separator: &ValueId,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let string = self.string_box(string, position)?;
+        let string = self.box_slot(string, "str.a.", position)?;
+        let separator = self.string_box(separator, position)?;
+        let separator = self.box_slot(separator, "str.b.", position)?;
+        let out = self.entry_alloca(self.abi.value, "str.split.out.")?;
+        let call = self
+            .builder
+            .build_call(
+                self.abi.str_split,
+                &[
+                    self.ctx().into(),
+                    string.into(),
+                    separator.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        // R61 returns the error 8 for a box that is no string, the error 13
+        // over the limit of a list, the error 15 on an exhausted heap and
+        // the error 14 on a target without a heap.
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let name = defined.map_or("split", ValueId::as_str);
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        let handle = self
+            .builder
+            .build_extract_value(boxed, 1, "")
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let handle_slot = self.handle_slot(defined, position)?;
+        self.release_before_store(defined, handle_slot, position)?;
+        self.builder
+            .build_store(handle_slot, handle)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Box(boxed))
     }
 
     /// R52, R53 or R55 on the string box `string` with the `int` operands
@@ -6834,6 +6961,25 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     "str.repeat.out.",
                     position,
                 )?;
+                define(self, value);
+            }
+            // The methods of a string (AZ-0171): R60 to R62.
+            Op::StrUpper { string } => {
+                let value = self.boxed_service(
+                    result,
+                    string,
+                    "str.upper",
+                    Some(self.abi.str_upper),
+                    position,
+                )?;
+                define(self, value);
+            }
+            Op::StrSplit { string, separator } => {
+                let value = self.split_service(result, string, separator, position)?;
+                define(self, value);
+            }
+            Op::StrFind { string, needle } => {
+                let value = self.str_find(string, needle, &name, position)?;
                 define(self, value);
             }
             // The conversions of the built-ins (AZ-0165): R56 to R59.

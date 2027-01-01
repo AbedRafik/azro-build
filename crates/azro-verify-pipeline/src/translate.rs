@@ -454,6 +454,10 @@ fn raises(op: &Op) -> bool {
         | Op::StrSlice { .. }
         | Op::StrLen { .. }
         | Op::StrRepeat { .. }
+        // R60 to R62 return a status too (AZ-0171).
+        | Op::StrUpper { .. }
+        | Op::StrSplit { .. }
+        | Op::StrFind { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. } => true,
@@ -854,7 +858,11 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
     };
     let returns = match &def.return_ty {
         None => true,
-        Some(TypeExpr::Name(name)) => name == "int" || name == "list" || name == "dict",
+        // `-> str` returns a string box the caller owns (AZ-0191, the
+        // decision (544)); `float`, `bool` and every other stay outside.
+        Some(TypeExpr::Name(name)) => {
+            matches!(name.as_str(), "int" | "list" | "dict" | "str")
+        }
         Some(_) => false,
     };
     if !returns {
@@ -862,9 +870,9 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
         return Err(Outside::new(
             &match explicit {
                 Some(what) => format!(
-                    "a return type other than `int`, `list` and `dict`: {what} of the explicit memory domain, which does not cross a function boundary"
+                    "a return type other than `int`, `list`, `dict` and `str`: {what} of the explicit memory domain, which does not cross a function boundary"
                 ),
-                None => "a return type other than `int`, `list` and `dict`".to_owned(),
+                None => "a return type other than `int`, `list`, `dict` and `str`".to_owned(),
             },
             span,
         ));
@@ -987,6 +995,9 @@ pub struct Classes {
     /// by, the keyword arguments by name and a missing argument to its
     /// default.
     signatures: BTreeMap<String, defaults::Signature>,
+    /// The functions of the file annotated `-> str`: their call is typed `str`
+    /// where the result of the callee is not known (AZ-0191).
+    string_results: BTreeSet<String>,
     /// The signature of each lambda of the file, by the name of its lifted
     /// function, which the translation that creates the lambda registers
     /// when it translates: the module body translates before the functions in
@@ -1006,7 +1017,7 @@ impl Classes {
     pub fn scan(module: &azro_ast::Module) -> (Self, Vec<(String, Span)>) {
         let mut classes = Classes::default();
         let mut refusals = Vec::new();
-        for stmt in &module.stmts {
+        for (index, stmt) in module.stmts.iter().enumerate() {
             match &stmt.node {
                 StmtKind::ClassDef(class) => {
                     classes.declared.push(stmt.span);
@@ -1015,6 +1026,28 @@ impl Classes {
                     }
                 }
                 StmtKind::FnDef(def) => {
+                    // A definition written after a binding of its name (AZ-0192,
+                    // the decision (548)): the binding shadows the function from
+                    // the binding on. The retired interpreter rebound the scope
+                    // at the definition and the translation reads the binding,
+                    // so the two would disagree: refused by name, at the
+                    // definition, by the bindings the top level made before it
+                    // in the text (not by the functions the scan records, which
+                    // stay callable before their text).
+                    if bindings_of(&module.stmts[..index])
+                        .iter()
+                        .any(|(name, _)| *name == def.name)
+                    {
+                        refusals.push((
+                            format!(
+                                "the function `{}` is defined after a binding of `{}` at the top level of the file: \
+                                 the binding shadows the function from the binding on; declare the function \
+                                 under another name, or bind the name after its definition",
+                                def.name, def.name
+                            ),
+                            stmt.span,
+                        ));
+                    }
                     if let Ok(params) = check_signature(def, stmt.span) {
                         classes.signatures.insert(
                             def.name.clone(),
@@ -1024,6 +1057,9 @@ impl Classes {
                                 Vec::new(),
                             ),
                         );
+                        if matches!(&def.return_ty, Some(TypeExpr::Name(kind)) if kind == "str") {
+                            classes.string_results.insert(def.name.clone());
+                        }
                     }
                 }
                 _ => {}
@@ -1666,6 +1702,16 @@ fn translate_in(
     let falls_off = !builder.dead;
     let end = builder.point();
     if falls_off {
+        if builder.str_result {
+            return Err(Refusal::Outside(Outside::new(
+                &format!(
+                    "a path that reaches the end of `{}` without a `return`, in a function annotated \
+                     `-> str`: every `return` of the function gives a `str`",
+                    builder.function
+                ),
+                span,
+            )));
+        }
         if builder.result_required {
             return Err(Refusal::Outside(Outside::new(
                 "a path that reaches the end of the function without returning a value, in a function that has an `ensures` clause",
@@ -2938,6 +2984,10 @@ struct Builder<'a> {
     dead: bool,
     /// The names of the parameters, in order: a `let` never shadows one.
     parameters: Vec<String>,
+    /// The parameters written without an annotation, which the body treats as
+    /// integers (D0025): the refusal of a `for` loop over one names the two
+    /// annotations that translate (the decision (550)).
+    unannotated: HashSet<String>,
     /// The final value of every parameter at each return (decision D0024),
     /// by the index of the block that returns.
     at_return: BTreeMap<usize, Vec<ValueId>>,
@@ -3031,6 +3081,11 @@ struct Builder<'a> {
     /// scalar returned where no path returns a list is then a type error by
     /// name. A scalar returned beside a list keeps the boxing of RTMEM-29.
     list_result: bool,
+    /// The function is annotated `-> str`: every `return` gives a `str`, a
+    /// string box the caller owns (AZ-0191; the decision (544)).
+    str_result: bool,
+    /// The name of the function, for a refusal that names it.
+    function: String,
     /// The annotation of that result, `list` or `dict`: the kind the
     /// function must return on some path, named by the refusal.
     result_kind: &'static str,
@@ -3151,6 +3206,12 @@ impl<'a> Builder<'a> {
             returned_none: false,
             dead: false,
             parameters: def.params.iter().map(|param| param.name.clone()).collect(),
+            unannotated: def
+                .params
+                .iter()
+                .filter(|param| param.ty.is_none())
+                .map(|param| param.name.clone())
+                .collect(),
             at_return: BTreeMap::new(),
             result_required: def
                 .contracts
@@ -3180,6 +3241,8 @@ impl<'a> Builder<'a> {
             headers: Vec::new(),
             last_exit: None,
             list_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "list" || name == "dict"),
+            str_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "str"),
+            function: def.name.clone(),
             result_kind: if matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "dict") {
                 "dict"
             } else {
@@ -3803,7 +3866,8 @@ impl<'a> Builder<'a> {
     /// The list a `for` loop iterates, when the translation knows one
     /// (AZ-0099, slice 4c): a list literal, or a name the translation knows
     /// to be a list (a literal, a parameter annotated `list`). `None` for any
-    /// other iterable, which keeps the refusal by name of the loop.
+    /// other iterable: a name is refused by [`Self::for_refused`] with its
+    /// kind, and any other iterable keeps the refusal by name of the loop.
     fn for_list(&mut self, iter: &Expr, script: &mut Script) -> Result<Option<ValueId>, Outside> {
         // The iteration of a dict stays outside the slice (AZ-0099, slice 4d):
         // a rank-based iteration is not stable under an insertion. Refused by
@@ -3879,13 +3943,20 @@ impl<'a> Builder<'a> {
                 }
                 _ => false,
             },
-            // A name bound to a box of another kind than a string: a list
-            // the callee returned, which the service refuses at run time if
-            // it is no list; a module-level binding the module body knows to
-            // be a list is that list inside the function too.
+            // A name bound to a list, or to a box whose kind the translation
+            // does not know: a list the callee returned, which the service
+            // refuses at run time if it is no list. A box whose kind the
+            // translation knows and that is no list (an instance, a class box,
+            // a function value) is never one: [`Self::for_refused`] names it.
+            // A module-level binding the module body knows to be a list is
+            // that list inside the function too.
             ExprKind::Name(name) => {
                 self.env.get(name).is_some_and(|value| {
-                    self.lists.contains(value) || (self.is_box(value) && !self.is_string(value))
+                    self.lists.contains(value)
+                        || (self.is_box(value)
+                            && self.type_of(value) != Type::Function
+                            && !self.instances.contains_key(value)
+                            && !self.class_boxes.contains_key(value))
                 }) || self
                     .module_binding(name)
                     .is_some_and(|binding| binding.collection == Some(Collection::List))
@@ -3897,6 +3968,52 @@ impl<'a> Builder<'a> {
         }
         self.list_domain("a `for` loop over a list", iter.span)?;
         Ok(Some(self.list_operand(iter, script)?))
+    }
+
+    /// The refusal of a `for` loop whose iterable [`Self::for_list`] took for
+    /// none (the decision (550)): over a name, the name and the kind of its
+    /// value when the translation knows it, with the form the loop needs. A
+    /// parameter written without an annotation is an integer (D0025): the
+    /// refusal names the two annotations that translate, and no call site
+    /// decides the kind of its argument. A name whose kind the translation
+    /// cannot tell says so. `None` for any other iterable, which keeps the
+    /// name of the statement.
+    fn for_refused(&self, iter: &Expr) -> Option<String> {
+        const NEEDS: &str = "the loop needs a list, a dict or a string the compiler knows";
+        let ExprKind::Name(name) = &iter.node else {
+            return None;
+        };
+        let untold =
+            || format!("a `for` loop over `{name}`, whose kind the compiler cannot tell: {NEEDS}");
+        let of_kind =
+            |kind: String| format!("a `for` loop over `{name}`, which is {kind}: {NEEDS}");
+        if let Some(value) = self.env.get(name) {
+            // While the body left it its integer (D0025); assigned a value of
+            // another kind, the parameter is named as any local is.
+            if self.unannotated.contains(name) && self.type_of(value) == Type::Int {
+                return Some(format!(
+                    "a `for` loop over `{name}`, a parameter without an annotation, which is an integer: \
+                     annotate it `{name}: str` to loop over its characters, or `{name}: list` to loop \
+                     over its elements"
+                ));
+            }
+            return Some(of_kind(match self.collection_of(value) {
+                Some(Collection::Instance) => "an instance".to_owned(),
+                Some(Collection::Class) => "a class".to_owned(),
+                _ => describe_type(&self.type_of(value)),
+            }));
+        }
+        let Some(binding) = self.module_binding(name) else {
+            return Some(untold());
+        };
+        Some(match (&binding.ty, binding.collection) {
+            (_, Some(Collection::Instance)) => of_kind("an instance".to_owned()),
+            (_, Some(Collection::Class)) => of_kind("a class".to_owned()),
+            (Type::Int | Type::Float | Type::Bool | Type::Str | Type::Function, _) => {
+                of_kind(describe_type(&binding.ty))
+            }
+            _ => untold(),
+        })
     }
 
     /// `break` or `continue` of the innermost loop.
@@ -5076,38 +5193,44 @@ impl<'a> Builder<'a> {
             // R24 and the element read through R25 at the start of the body.
             // The loop variable lives in the body alone, so one that already
             // names a local is refused: a read after the loop would find the
-            // old value. Any other iterable keeps the refusal by name.
+            // old value. Any other iterable keeps the refusal by name, which
+            // names a name it could not take and its kind (`for_refused`).
             StmtKind::For { name, iter, body } if self.executable() => {
                 match self.for_list(iter, script)? {
                     Some(list) => {
+                        // The head the loop takes, which the refusal of the
+                        // loop variable names (the decision (550)).
+                        let string = self.is_string(&list);
                         if self.env.contains_key(name) {
                             return Err(Outside::new(
                                 &format!(
-                                    "the loop variable `{name}` of a `for` loop over a list, which is \
+                                    "the loop variable `{name}` of a `for` loop over {}, which is \
                                      already a local of the function: the loop variable lives in the \
-                                     body of the loop alone in this slice"
+                                     body of the loop alone in this slice",
+                                    if string { "a string" } else { "a list" }
                                 ),
                                 span,
                             ));
                         }
-                        self.loop_shape(
-                            if self.is_string(&list) {
-                                Head::String {
-                                    string: list.clone(),
-                                    name: name.clone(),
-                                }
-                            } else {
-                                Head::List {
-                                    list,
-                                    name: name.clone(),
-                                }
-                            },
-                            body,
-                            span,
-                            script,
-                        )
+                        let given = if string {
+                            Head::String {
+                                string: list.clone(),
+                                name: name.clone(),
+                            }
+                        } else {
+                            Head::List {
+                                list,
+                                name: name.clone(),
+                            }
+                        };
+                        self.loop_shape(given, body, span, script)
                     }
-                    None => Err(Outside::new(&describe_stmt(stmt), span)),
+                    None => Err(Outside::new(
+                        &self
+                            .for_refused(iter)
+                            .unwrap_or_else(|| describe_stmt(stmt)),
+                        span,
+                    )),
                 }
             }
             // `unless cond: body else: other` is an `if` whose edges are swapped.
@@ -5542,7 +5665,7 @@ impl<'a> Builder<'a> {
             }
             _ => false,
         };
-        let value = match expr {
+        let mut value = match expr {
             Some(expr) if !printed => {
                 let value = self.expr(expr, script)?;
                 // A value of the explicit domain does not leave its function
@@ -5599,6 +5722,11 @@ impl<'a> Builder<'a> {
             }
             None => script.return_(None, at),
         }
+        // Every `return` of a function annotated `-> str` gives a `str` (AZ-0191,
+        // the decision (544)).
+        if self.str_result {
+            value = self.string_returned(value, span)?;
+        }
         match &value {
             Some(value) if self.unknown.contains(value) => self.returned_unknown = true,
             Some(value) => self.returned.push(self.type_of(value)),
@@ -5611,6 +5739,62 @@ impl<'a> Builder<'a> {
         });
         self.dead = true;
         Ok(())
+    }
+
+    /// Every `return` of a function annotated `-> str` gives a `str` (AZ-0191,
+    /// the decision (544)): a literal, a parameter or local typed `str`, a
+    /// call of a `-> str` function; a value whose type is open is read as a
+    /// `str`. A computed string (a concatenation, an interpolation, a slice
+    /// or a repeat) is a string box the Typed IR types `dynamic`, and the
+    /// verifier admits no `dynamic` on a `ret` of a function whose result is
+    /// `str`: refused by name until the verifier proves the box on a `ret`
+    /// as it proves an argument of a `str` parameter (AZ-0140). A value of
+    /// another type, and a `return` without a value, are refused by name at
+    /// their position.
+    fn string_returned(
+        &mut self,
+        value: Option<ValueId>,
+        span: Span,
+    ) -> Result<Option<ValueId>, Outside> {
+        let Some(value) = value else {
+            return Err(Outside::new(
+                &format!(
+                    "a `return` without a value in `{}`, a function annotated `-> str`: every \
+                     `return` of the function gives a `str`",
+                    self.function
+                ),
+                span,
+            ));
+        };
+        if self.type_of(&value) == Type::Str {
+            return Ok(Some(value));
+        }
+        if self.unknown.contains(&value) {
+            self.types.insert(value.clone(), Type::Str);
+            return Ok(Some(value));
+        }
+        if self.is_string(&value) {
+            return Err(Outside::new(
+                &format!(
+                    "`return` of a computed string in `{}`, a function annotated `-> str`: every \
+                     `return` of the function gives a `str`, and a concatenation, an \
+                     interpolation, a slice or a repeat is a string box the Typed IR types \
+                     `dynamic`, which no `ret` of a result `str` admits; a literal, a `str` \
+                     parameter or local, or the result of a `-> str` function do",
+                    self.function
+                ),
+                span,
+            ));
+        }
+        Err(Outside::new(
+            &format!(
+                "`return` of {} in `{}`, a function annotated `-> str`: every `return` of the \
+                 function gives a `str`",
+                describe_type(&self.type_of(&value)),
+                self.function
+            ),
+            span,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8250,6 +8434,22 @@ impl<'a> Builder<'a> {
                     script,
                 );
             }
+            // The five methods of a string (AZ-0171): on a receiver the
+            // translation types `str` they build their forms, and a method a
+            // string does not have is refused by name there. Any other
+            // receiver keeps the method of its class or of its instance,
+            // which read the receiver the call evaluated once.
+            let receiver = if self.executable() {
+                Some(self.expr(object, script)?)
+            } else {
+                None
+            };
+            if let Some(receiver) = &receiver
+                && let Some(called) =
+                    self.string_method(receiver, field, args, kwargs, expr.span, script)?
+            {
+                return Ok(called);
+            }
             // `K.m(args)`, the method of a class of the file applied to its
             // arguments (AZ-0158), and `p.m(args)` or `self.m(args)`, a method
             // call on an instance. A keyword argument is bound by the
@@ -8261,7 +8461,7 @@ impl<'a> Builder<'a> {
             {
                 return Ok(called);
             }
-            return self.instance_call(object, field, args, kwargs, expr.span, script);
+            return self.instance_call(object, receiver, field, args, kwargs, expr.span, script);
         }
         // A call of a value that is not a name: a lambda called where it is
         // written (`(() => 42)()`) is a call through its function value
@@ -8571,6 +8771,15 @@ impl<'a> Builder<'a> {
                     ));
                 }
             },
+            // The verification knows no result of a callee: a function
+            // annotated `-> str` is read as `str` from its signature, as its
+            // keyword arguments are (AZ-0191).
+            None if self
+                .classes
+                .is_some_and(|classes| classes.string_results.contains(name.as_str())) =>
+            {
+                self.compute_typed("t", call, Type::Str, expr.span)
+            }
             None => self.compute("t", call, expr.span),
         };
         // A callee annotated `-> dict` gives a dict the translation knows
@@ -8839,10 +9048,14 @@ impl<'a> Builder<'a> {
     /// method. The class of `self` is unknown at compile time, an instance of
     /// the class or of a subclass, so no method call is resolved statically.
     /// A receiver the translation knows to hold no instance keeps the refusal
-    /// of a call whose callee is not a name.
+    /// of a call whose callee is not a name. `receiver` is the object of the
+    /// call, when the call evaluated it already (AZ-0171): it is never
+    /// evaluated twice.
+    #[allow(clippy::too_many_arguments)]
     fn instance_call(
         &mut self,
         object: &Expr,
+        receiver: Option<ValueId>,
         field: &str,
         args: &[Expr],
         kwargs: &[(String, Expr)],
@@ -8852,7 +9065,10 @@ impl<'a> Builder<'a> {
         if !self.executable() {
             return Err(Outside::new("a call whose callee is not a name", span));
         }
-        let instance = self.expr(object, script)?;
+        let instance = match receiver {
+            Some(instance) => instance,
+            None => self.expr(object, script)?,
+        };
         if !self.instances.contains_key(&instance) && !self.unstated_box(&instance) {
             return Err(Outside::new("a call whose callee is not a name", span));
         }

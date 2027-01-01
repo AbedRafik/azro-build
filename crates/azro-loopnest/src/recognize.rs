@@ -678,7 +678,10 @@ impl<'a> Recognizer<'a> {
             | Op::StrGet { .. }
             | Op::StrSlice { .. }
             | Op::StrLen { .. }
-            | Op::StrRepeat { .. } => Err(at!(Unsupported)),
+            | Op::StrRepeat { .. }
+            | Op::StrUpper { .. }
+            | Op::StrSplit { .. }
+            | Op::StrFind { .. } => Err(at!(Unsupported)),
             | Op::DictKeys { .. }
             | Op::TypeName { .. }
             | Op::StrParseInt { .. }

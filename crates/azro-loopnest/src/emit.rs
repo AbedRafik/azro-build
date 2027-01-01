@@ -559,7 +559,10 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         | MemBlockRelease { owner: operand } => vec![operand],
         StrGet { string, index } | StrRepeat { string, count: index } => vec![string, index],
         StrSlice { string, start, stop, step } => vec![string, start, stop, step],
-        StrLen { string } => vec![string],
+        StrLen { string } | StrUpper { string } => vec![string],
+        StrSplit { string, separator } | StrFind { string, needle: separator } => {
+            vec![string, separator]
+        }
         StoreBox { operand, .. } => vec![operand],
         LoadLocal { .. } => Vec::new(),
         Binary { lhs, rhs, .. } | DynBinop { lhs, rhs, .. } => vec![lhs, rhs],

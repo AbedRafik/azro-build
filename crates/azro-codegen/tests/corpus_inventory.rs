@@ -442,6 +442,12 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "slice_string_step_zero",
         "accepted from source by the native entry (AZ-0180): a step of zero of a slice of a string is no longer refused by name; the slice translates to one `str.slice` and R53 raises the code 9, `value error: slice step cannot be zero`, at run time, after the bounds were evaluated, as the slice of a list does",
     ),
+    // The five methods of a string (AZ-0171): the reason `METHOD_CALL` left the
+    // inventory with its last case.
+    (
+        "syntax_string_methods",
+        "accepted from source by the native entry (AZ-0171): `upper` is `str.upper` through R60, `split` on a separator `str.split` through R61, `find` `str.find` through R62 in scalar values, `contains` the membership `dyn.binop AZOP_IN` of the part in the string, which R36 answers, and `repeat` the `str.repeat` of R55",
+    ),
     (
         "fn_closure_counter",
         "accepted from source by the native entry (AZ-0186): a nested function mutates the list its enclosing function holds; a store of a name in a nested function binds a local of its own call",
@@ -450,7 +456,63 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "syntax_fn_default_and_named_arguments",
         "accepted from source by the native entry (AZ-0194): a default value of a parameter and keyword arguments at a call (AZ-0167) on parameters annotated `str`; a parameter without annotation is typed `int` (D0025), which refused the case; the recording is the run of the same program",
     ),
+    (
+        "default_value_unnamed_callee",
+        "accepted from source by the native entry (AZ-0193): a default is bound by the compiler at a call of a function it can name alone; through a parameter the arguments go as written to R13, which raises the error 12, `wrong number of arguments: expected 2, got 1`, after the line the call by name printed",
+    ),
 ];
+
+/// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a
+/// case of L1 the native entry compiles from source, accepted once and
+/// refused by no list; its recording is written from the error path of R13:
+/// the line printed by the call by name, then the golden line of the error
+/// 12, `error <text>`, which the program prints as `error: <text>` with the
+/// status 1. The native run of `source_to_native.rs` is the proof.
+#[test]
+fn the_case_of_a_default_through_an_unnamed_callee_is_a_case_of_l1_accepted_once() {
+    let case = "default_value_unnamed_callee";
+    let l1 = l1_dir();
+    assert!(cases(&l1).contains(case), "{case} is a case of L1");
+    assert!(
+        !cases(&corpus_dir()).contains(case),
+        "{case} is in no list of L0"
+    );
+    assert!(
+        source::ACCEPTED_L1.contains(&case),
+        "{case} is in `ACCEPTED_L1`"
+    );
+    assert_eq!(
+        SOURCE_ONLY_L1
+            .iter()
+            .filter(|(name, _)| *name == case)
+            .count(),
+        1,
+        "{case} is accepted from source once"
+    );
+    for refused in [REFUSED_L0, REFUSED_L1] {
+        assert!(
+            !refused.iter().any(|entry| entry.name == case),
+            "{case} is refused by no list"
+        );
+    }
+    let read = |extension: &str| {
+        std::fs::read_to_string(l1.join(format!("{case}{extension}")))
+            .unwrap_or_else(|error| panic!("{case}{extension}: {error}"))
+            .replace('\r', "")
+    };
+    // The call by name prints the default bound; the call through the
+    // parameter gives one argument of the two parameters of `g`.
+    assert_eq!(read(".out"), "3\n");
+    assert_eq!(
+        read(".status"),
+        "error wrong number of arguments: expected 2, got 1\n"
+    );
+    let source = read(".az");
+    assert!(
+        source.contains("fn g(a, b = 2)\n") && source.contains("return f(x)\n"),
+        "{source}"
+    );
+}
 
 /// The L0 cases the translation admits although the corpus records another
 /// run: nothing refuses them before LLVM, so they are neither refused nor
@@ -562,6 +624,14 @@ pub const PARSE_TYPE_DECLARATION: Reason = Reason::parsed(
 // The constructs the translation refuses today and a slice or a capability
 // of the runtime lifts.
 
+/// A function defined after a binding of its name at the top level (AZ-0192,
+/// the decision (548)): the binding shadows the function, and the two ways
+/// to read the name disagree; no slice lifts it.
+pub const DEFINED_AFTER_BINDING: Reason = Reason::translated(
+    "a function defined after a binding of its name at the top level of the file: the binding shadows the function; no slice lifts it otherwise (AZ-0192)",
+    "is defined after a binding of",
+);
+
 pub const ASYNC_AWAIT: Reason = Reason::translated(
     "an `async` function and `await`: outside the subset of the translation; no slice lifts it",
     "an `async` function",
@@ -598,10 +668,6 @@ pub const DESTRUCTURING: Reason = Reason::translated(
     "a destructuring `let` the native entry still refuses (AZ-0156 translates the forms on a list literal, a tuple literal and a dict, and since AZ-0155 on a list of a run-time length, whose count is checked at run time): a list pattern whose literal count differs (a static error), a pattern inside an arm of an `if`, a pattern of the other kind than its value; no slice lifts it",
     "a destructuring `let`",
 );
-pub const METHOD_CALL: Reason = Reason::translated(
-    "a call of a method, a call whose callee is not a name: it waits for the dynamic call on a value and, for the methods of a `str`, the managed heap (AZ-0099); no slice lifts it",
-    "a call whose callee is not a name",
-);
 pub const BUILT_IN: Reason = Reason::translated(
     "a call of a built-in function (`int`, `ord`) that is no function of the file: no service of the runtime answers it (`float(x)` of an int or of a string literal translates, and `len` since AZ-0099 for a list and a dict and since AZ-0164 for a string); it waits for the built-in services of the runtime; no slice lifts it",
     "which is not a function of the file",
@@ -633,6 +699,7 @@ const fn refused(name: &'static str, reason: &'static Reason, line: u32, column:
 /// The L0 cases the driver refuses, with the reason.
 const REFUSED_L0: &[Refused] = &[
     refused("fn_arity_error", &ARITY, 7, 3),
+    refused("fn_defined_after_binding", &DEFINED_AFTER_BINDING, 4, 1),
     refused("fn_call_undefined", &UNDEFINED_FUNCTION, 2, 3),
     refused("int_add_type_error", &PLUS_ON_STR, 2, 3),
     refused("int_hex_prefix_is_not_a_literal", &UNDEFINED_NAME, 3, 4),
@@ -652,7 +719,8 @@ const REFUSED_L0: &[Refused] = &[
 
 /// The L1 cases the driver refuses, with the reason. The loop over a string
 /// left the list when the gate of the top level let it reach the body
-/// (AZ-0178), as the loop over a dict did (AZ-0165): both translate from
+/// (AZ-0178), as the loop over a dict did (AZ-0165), and the methods of a
+/// string when the five of them translate (AZ-0171): all translate from
 /// source, and their reason retired from the inventory.
 const REFUSED_L1: &[Refused] = &[
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
@@ -677,7 +745,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("string_escape_non_hex_digit", &STRING_ESCAPE, 3, 4),
     refused("string_escape_short_digits", &STRING_ESCAPE, 3, 4),
     refused("string_escape_surrogate", &STRING_ESCAPE, 3, 4),
-    refused("syntax_string_methods", &METHOD_CALL, 2, 3),
 ];
 
 /// `crates/azro-cli/tests/compat/L1`, the next to the directory of L0.
@@ -1063,6 +1130,7 @@ macro_rules! reason {
 reason! {
     a_call_with_a_wrong_number_of_arguments_is_refused => ARITY, "arity", ["fn add(a, b)\n    a + b\n? add(2)\n", 3, 3];
     a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3];
+    a_function_defined_after_a_binding_of_its_name_is_refused => DEFINED_AFTER_BINDING, "defined_after_binding", ["h = 5\nfn h()\n    return 1\n? h()\n", 2, 1];
     a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];
     the_operator_plus_on_a_str_is_refused => PLUS_ON_STR, "plus_on_str", ["? 1 + \"1\"\n", 1, 3, "? \"a\" + 1\n", 1, 3];
     the_operator_eq_on_a_bool_and_an_int_is_refused => EQ_ON_BOOL_AND_INT, "eq_on_bool_and_int", ["? true == 1\n", 1, 3];
@@ -1085,7 +1153,6 @@ reason! {
     a_function_defined_inside_a_block_of_the_top_level_is_refused => NESTED_FUNCTION, "nested_function", ["let c = 1\nif c != 0:\n    fn inner():\n        return 1\n    inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];
-    a_call_of_a_method_is_refused => METHOD_CALL, "method_call", ["? \"abc\".upper()\n", 1, 3];
     a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? chr(65)\n", 1, 3, "? ord(\"a\")\n", 1, 3];
 }
 

@@ -5474,6 +5474,12 @@ mod scenarios {
         super::strings::services_scenario();
     }
 
+    /// R60 to R62 on `"abc"`, `"héllo"` and a built string: the recording of the
+    /// corpus case, the limits of the two services that build (AZ-0171).
+    fn string_methods() {
+        super::string_methods::methods_scenario();
+    }
+
     /// R56: a dict answers a new list of its keys, fixed at the call (AZ-0165).
     fn dict_keys_snapshot() {
         super::dict_keys::snapshot_scenario();
@@ -5585,6 +5591,7 @@ mod scenarios {
         raised_class => a_raised_class_is_the_type_error_with_the_text_of_the_print_under_the_hook,
         raised_closure => a_raised_closure_is_the_type_error_with_the_text_of_the_print_under_the_hook,
         string_services => the_string_services_answer_and_a_slice_and_a_repetition_survive_a_pause_under_the_hook,
+        string_methods => the_methods_of_a_string_answer_under_the_hook,
     }
     without_the_hook! {
         a_list_in_a_global_slot_survives_a_moving_collection => a_list_in_a_global_slot_survives_a_moving_collection_without_the_hook,
@@ -5643,6 +5650,7 @@ mod scenarios {
         raised_class => a_raised_class_is_the_type_error_with_the_text_of_the_print_without_the_hook,
         raised_closure => a_raised_closure_is_the_type_error_with_the_text_of_the_print_without_the_hook,
         string_services => the_string_services_answer_and_a_slice_and_a_repetition_survive_a_pause_without_the_hook,
+        string_methods => the_methods_of_a_string_answer_without_the_hook,
     }
 }
 
@@ -8342,3 +8350,5 @@ mod conversions;
 /// The snapshot of the keys of a dict (R56, AZ-0165).
 #[cfg(all(unix, feature = "managed-heap"))]
 mod dict_keys;
+/// The methods of a string value (R60 to R62, AZ-0171).
+mod string_methods;

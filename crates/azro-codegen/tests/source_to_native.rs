@@ -553,6 +553,11 @@ case!(
     syntax_multiline_string_compiles_from_source,
     "syntax_multiline_string"
 );
+// AZ-0171: the five methods of a string value, against their recording.
+case!(
+    syntax_string_methods_compiles_from_source,
+    "syntax_string_methods"
+);
 // AZ-0161: the two inherited methods return an interpolated string.
 case!(
     syntax_inheritance_compiles_from_source,
@@ -797,6 +802,13 @@ case!(
     syntax_fn_default_and_named_arguments_compiles_from_source,
     "syntax_fn_default_and_named_arguments"
 );
+// A default through a callee the translation cannot name: admitted, and R13
+// refuses the missing argument at run time, after the line printed by the
+// call by name (AZ-0193).
+case!(
+    default_value_unnamed_callee_compiles_from_source,
+    "default_value_unnamed_callee"
+);
 case!(
     syntax_destructure_list_compiles_from_source,
     "syntax_destructure_list"
@@ -1038,6 +1050,7 @@ fn one_environment_per_iteration_and_a_closure_outlives_its_frame() {
     );
     assert_eq!(output.status.code(), Some(0));
 }
+
 case!(
     list_method_identity_compiles_from_source,
     "list_method_identity"
@@ -1156,13 +1169,18 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// L1 (AZ-0186: a nested function that mutates the list its enclosing
 /// function holds); `syntax_class` joined L0
 /// (AZ-0158: a class of the top level, its constructor, its methods and the
+/// attributes of its instances); `syntax_string_methods` joined L1 (AZ-0171:
+/// the five methods of a string value, and its reason `METHOD_CALL` left the
+/// inventory).
 /// attributes of its instances); `syntax_fn_default_and_named_arguments`
 /// moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
-/// refused no longer).
+/// refused no longer); `default_value_unnamed_callee` joined L1 (AZ-0193: a
+/// default through a callee the translation cannot name; it prints, then
+/// fails at run time and reproduces its recording).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 80);
+    assert_eq!(source::ACCEPTED_L1.len(), 82);
 }
 
 macro_rules! refused {
@@ -1188,6 +1206,11 @@ refused!(
     "which is neither a parameter nor a local"
 );
 refused!(async_and_await_are_refused, "syntax_async_await", "`async`");
+refused!(
+    a_function_defined_after_a_binding_of_its_name_is_refused,
+    "fn_defined_after_binding",
+    "is defined after a binding of"
+);
 refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 
 #[test]
@@ -2345,6 +2368,67 @@ fn a_nested_function_calls_its_sibling_and_a_lambda_calls_what_it_captures_nativ
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
+/// AZ-0171: the five methods of a string run natively. A binding typed
+/// `str`, a parameter annotated `str`, a slice, a concatenation and an
+/// interpolation are receivers; `upper` maps the case of every scalar value
+/// (`ß` to `SS`); `find` counts scalar values (`"héllo".find("l")` is 2)
+/// and answers -1 for an absent part; `contains` answers `false` then;
+/// `split` answers the empty parts at a separator at each end and alone, and
+/// the whole string for a separator absent; its list is read by `len`, by an
+/// index and by a `for`.
+#[test]
+fn the_methods_of_a_string_run_natively() {
+    let output = native_source(
+        "s = \"héllo\"\n? s.upper()\n? s.find(\"l\")\n? s.find(\"z\")\n? s.contains(\"llo\")\n\
+         ? s.contains(\"z\")\n?\"straße\".upper()\n?\"a,b,c\".split(\",\")\n? \",\".split(\",\")\n\
+         ?\"a,\".split(\",\")\n?\"abc\".split(\",\")\n?\"\".split(\",\")\n?\"a,,b\".split(\",\")\n\
+         parts = \"a,b\".split(\",\")\n? len(parts)\n? parts[0]\n? parts[1]\n\
+         for p in parts\n    ? p\n? (\"a\" + \"bc\").upper()\n? (\"x\" * 2).repeat(2)\n\
+         name = \"ab\"\n? $\"x$name\".contains(\"b\")\n\
+         fn shout(s: str)\n    ? s.upper()\n    ? s.find(\"b\")\n    ? s.repeat(2)\nshout(\"ab\")\n",
+        "string_methods_native",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "HÉLLO\n2\n-1\ntrue\nfalse\nSTRASSE\n['a', 'b', 'c']\n['', '']\n['a', '']\n['abc']\n['']\n\
+         ['a', '', 'b']\n2\na\nb\na\nb\nABC\nxxxx\ntrue\nAB\n1\nabab\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0171: the limits are the error 13 before anything is built. A string
+/// of 5,000,001 sharp s maps to 10,000,002 scalar values, over the limit of
+/// `upper`; 1,000,001 commas give 1,000,002 parts, over the limit of a list
+/// for `split`. The program prints its first line, then stops with the
+/// recorded text of each.
+#[test]
+fn the_limits_of_upper_and_split_stop_the_program_with_the_size_limit() {
+    let output = native_source(
+        "? \"abc\".upper()\n?\"ß\".repeat(5_000_001).upper()\n",
+        "string_methods_upper_limit",
+    );
+    assert_eq!(stdout_of(&output), "ABC\n", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: size limit exceeded: 10000000\n",
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let output = native_source(
+        "? \"abc\".upper()\n?\",\".repeat(1_000_001).split(\",\")\n",
+        "string_methods_split_limit",
+    );
+    assert_eq!(stdout_of(&output), "ABC\n", "{output:?}");
+    assert_eq!(
+        stderr_of(&output),
+        "error: size limit exceeded: 1000000\n",
+        "{output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
 /// AZ-0184 (the decision (539)): a module body that prints four lists of
 /// 4,000 zeros one after the other runs on the smallest heap the collector
 /// serves (`AZRO_HEAP_BYTES=312k`). Each list is a temporary, a value no name
@@ -2374,4 +2458,16 @@ fn the_temporaries_of_a_module_body_run_on_the_smallest_heap() {
         assert_eq!(stderr_of(&output), "", "{tag}");
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }
+}
+
+/// A function annotated `-> str` returns the `str` its `return` gives, and
+/// its callers read its result as a `str`: the literal prints, then crosses
+/// into the `str` parameter of another.
+#[test]
+fn a_function_annotated_str_returns_a_string_and_its_callers_read_a_str_natively() {
+    let output = native_source(
+        "fn greet() -> str\n    return \"Hello\"\nfn shout(g: str) -> str\n    return g\n? greet()\n? shout(greet())\n",
+        "return_type_str",
+    );
+    assert_eq!(stdout_of(&output), "Hello\nHello\n", "{output:?}");
 }

@@ -1050,6 +1050,9 @@ fn raises(op: &azro_ir::Op) -> bool {
             | Op::StrSlice { .. }
             | Op::StrLen { .. }
             | Op::StrRepeat { .. }
+            | Op::StrUpper { .. }
+            | Op::StrSplit { .. }
+            | Op::StrFind { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
@@ -1314,7 +1317,14 @@ fn reads(op: &Op) -> Vec<&ValueId> {
             stop,
             step,
         } => vec![string, start, stop, step],
-        Op::StrLen { string } => vec![string],
+        Op::StrLen { string } | Op::StrUpper { string } => vec![string],
+        Op::StrSplit { string, separator }
+        | Op::StrFind {
+            string,
+            needle: separator,
+        } => {
+            vec![string, separator]
+        }
         Op::StoreBox { operand, .. } => vec![operand],
         Op::Binary { lhs, rhs, .. }
         | Op::DynBinop { lhs, rhs, .. }
@@ -1587,6 +1597,9 @@ fn handle_store(
         // A scalar value, a slice and a repetition of a string register a new
         // handle at each of their executions (AZ-0164).
         (Op::StrGet { .. } | Op::StrSlice { .. } | Op::StrRepeat { .. }, _) => Some(false),
+        // The `upper` of a string and its `split` register a new handle at
+        // each of their executions (AZ-0171); `find` carries none.
+        (Op::StrUpper { .. } | Op::StrSplit { .. }, _) => Some(false),
         (Op::DictKeys { .. }, _) => Some(false),
         (Op::TypeName { .. }, _) => Some(false),
         (Op::DynCall { .. }, _) => Some(true),
