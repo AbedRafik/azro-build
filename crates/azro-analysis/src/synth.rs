@@ -769,19 +769,49 @@ pub struct Witness {
 }
 
 impl Witness {
-    /// The assignment in the form `param 0 = 2, param 1 = true`.
-    pub fn describe(&self) -> String {
-        let parts: Vec<String> = self
+    /// The path the witness reaches, as a message names it: `a representative
+    /// path of the analysis (the parameter `x` (index 0) at the arbitrary
+    /// value -8, chosen by the analysis to reach the path, not a value of
+    /// the program)`. The search takes the first small assignment that
+    /// satisfies every fact of the path: the number is its choice, which no
+    /// run of the program produced, and the message says so. A parameter is
+    /// named as the program writes it when the analysis knows which (`names`,
+    /// by index) and always with its index; a function without a parameter
+    /// has a path taken whatever the values of the program.
+    pub fn representative_path(&self, names: &[String]) -> String {
+        const REPRESENTATIVE_PATH: &str = "a representative path of the analysis";
+        if self.values.is_empty() {
+            return format!(
+                "{REPRESENTATIVE_PATH} (without a parameter: whatever the values of the \
+                 program, the path is taken)"
+            );
+        }
+        let parameters: Vec<String> = self
             .values
             .iter()
             .enumerate()
-            .map(|(i, v)| format!("param {i} = {v}"))
+            .map(|(index, value)| {
+                let parameter = match names.get(index) {
+                    Some(name) if !name.is_empty() => {
+                        format!("the parameter `{name}` (index {index})")
+                    }
+                    _ => format!("the parameter of index {index}"),
+                };
+                match value {
+                    WitnessValue::Other => format!("{parameter} at an arbitrary value"),
+                    value => format!("{parameter} at the arbitrary value {value}"),
+                }
+            })
             .collect();
-        if parts.is_empty() {
-            "no parameter".to_owned()
+        let value = if self.values.len() == 1 {
+            "a value"
         } else {
-            parts.join(", ")
-        }
+            "values"
+        };
+        format!(
+            "{REPRESENTATIVE_PATH} ({}, chosen by the analysis to reach the path, not {value} of the program)",
+            parameters.join(" and ")
+        )
     }
 }
 

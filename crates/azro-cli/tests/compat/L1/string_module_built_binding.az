@@ -1,0 +1,17 @@
+# Freezes a string the module body built, bound at the top level and read by a function (AZ-0204).
+a = 1
+u = "a" + "b"
+v = "ab" * 2
+w = $"x${a}y"
+fn describe()
+    ? len(u)
+    ? u[0]
+    ? u.upper()
+    for c in u
+        ? c
+    ? len(v)
+    ? v[2]
+    ? "ab" in v
+    ? len(w)
+    ? w.find("y")
+describe()
