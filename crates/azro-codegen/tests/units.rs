@@ -883,3 +883,72 @@ fn a_diagnostic_prints_the_form_of_the_design() {
          `util/lib.az` is not read"
     );
 }
+
+/// The built-in modules are not units of a program (AZ-0306): an import
+/// whose path is one name the native path knows, in either form, binds no
+/// file. The walk reads no candidate for it, gives no diagnostic, makes no
+/// unit, even when a file of that name stands beside the entry; a path of
+/// several names is still read as a file.
+#[test]
+fn a_known_module_is_not_a_unit() {
+    let project = Project::new("known-modules");
+    project.write(
+        "main.az",
+        "import math\nimport math as m\nfrom math import sqrt\nfrom list import sum\n\n? m.sqrt(16)\n? \
+         sqrt(25)\n? sum([1, 2])\nimport util.math\n",
+    );
+    // A file of the name of a built-in module is never read for the import.
+    project.write("math.az", "fn pi():\n    3\n");
+    project.write("util/math.az", "fn pi():\n    3\n");
+
+    let program = discover(&project.entry()).expect("no diagnostic");
+
+    // The order of the design (R-D5): the dependency first, the entry last.
+    assert_eq!(names(&program), ["util/math", "main"]);
+    // The entry keeps the one import that names a file: a path of several
+    // names is not a built-in module.
+    let entry = program.units.last().expect("the entry");
+    assert_eq!(entry.imports.len(), 1, "the known modules bind no unit");
+    assert_eq!(entry.imports[0].segments, ["util", "math"]);
+    assert!(program.warnings.is_empty());
+    assert_eq!(program.units[0].module_name, "util/math");
+}
+
+/// The symbol the translation gives a declaration of a unit is the one the
+/// ABI gives the function it names (`abi::mangle_function`): the translation
+/// writes the mangling itself, since its crate reads no code generation, and
+/// the two must agree on every name.
+#[test]
+fn the_mangling_of_the_translation_is_the_one_of_the_abi() {
+    for (module, function) in [
+        ("a/b/c", "double"),
+        ("util/text", "helper"),
+        ("math", "sqrt"),
+        ("x", "module"),
+        ("main", "module"),
+        ("a b", "f-g"),
+        ("_2f_", "a_2f_b"),
+        ("é", "ü"),
+        ("", ""),
+        ("a/b/c", ""),
+        ("", "f"),
+        ("azro_fn_1_x_6_module", "azro_fn"),
+        ("日本", "日本"),
+    ] {
+        assert_eq!(
+            azro_verify_pipeline::translate::mangle_function(module, function),
+            azro_codegen::abi::mangle_function(module, function),
+            "{module:?} / {function:?}"
+        );
+    }
+    // The shape itself: `azro_fn_<n>_<module>_<n>_<name>`, each name
+    // escaped byte by byte.
+    assert_eq!(
+        azro_verify_pipeline::translate::mangle_function("util/text", "helper"),
+        "azro_fn_12_util_2f_text_6_helper"
+    );
+    assert_eq!(
+        azro_verify_pipeline::translate::mangle_function("x", "module"),
+        "azro_fn_1_x_6_module"
+    );
+}

@@ -393,8 +393,18 @@ fn module_name_of(path: &Path) -> String {
     shown.strip_suffix(SUFFIX).unwrap_or(&shown).to_owned()
 }
 
+/// Whether an import statement names a built-in module (AZ-0306): a path of
+/// one name the native path knows, `math` or `list`, in either form. A
+/// built-in module is not a unit of the program: the walk reads no
+/// candidate for the statement, gives no diagnostic, binds no name and
+/// makes no unit, even when a file of that name stands in the project.
+fn known_module(path: &[String]) -> bool {
+    path.len() == 1 && azro_verify_pipeline::is_known_module(&path[0])
+}
+
 /// Reads one unit: its import statements, the names its top-level
-/// statements bind, and the positions of the functions named `module`.
+/// statements bind, and the positions of the functions named `module`. An
+/// import of a built-in module is not read ([`known_module`]).
 fn scan(module: &Module, source: &str) -> Scanned {
     let mut scanned = Scanned {
         statements: Vec::new(),
@@ -402,6 +412,11 @@ fn scan(module: &Module, source: &str) -> Scanned {
         reserved: Vec::new(),
     };
     for statement in &module.stmts {
+        if let StmtKind::Import { path, .. } | StmtKind::FromImport { path, .. } = &statement.node
+            && known_module(path)
+        {
+            continue;
+        }
         let location = offset_to_location(source, statement.span.start);
         let line = u32::try_from(location.line).unwrap_or(u32::MAX);
         let column = u32::try_from(location.column).unwrap_or(u32::MAX);
