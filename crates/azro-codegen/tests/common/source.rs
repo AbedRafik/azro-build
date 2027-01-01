@@ -117,6 +117,7 @@ pub const ACCEPTED_L1: &[&str] = &[
     "list_method_identity",
     "list_method_filter_identity",
     "function_value_print",
+    "function_value_print_nested",
     "list_map",
     "list_filter",
     "list_map_not_callable",

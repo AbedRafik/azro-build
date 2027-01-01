@@ -346,6 +346,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0066, slice 1): an error of the callback of `xs.map(f)` ends the call and keeps the output of the calls that ran; the driver waits for a hand-built fixture",
     ),
     (
+        "function_value_print_nested",
+        "accepted from source by the native entry (AZ-0187): a nested function printed as a value writes its source name; its recording is written from the reference",
+    ),
+    (
         "for_range",
         "accepted from source by the native entry (AZ-0066): a range is a list of integers built at run time by `list.new` and a walk of `list.append`, and the loop over it reads that list; the driver waits for its hand-built fixture",
     ),
