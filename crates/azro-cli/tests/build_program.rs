@@ -1058,7 +1058,8 @@ fn a_call_of_a_function_a_unit_does_not_export_refuses_the_build() {
         stderr.contains("E-IMPORT-NOT-EXPORTED")
             && stderr.contains("`hidden`")
             && stderr.contains("`util`")
-            && stderr.contains(&format!("{}:3:3:", entry.display())),
+            // The place is printed as `in <file>:<line>:<column>`.
+            && stderr.contains(&format!("in {}:3:3", entry.display())),
         "the code, the name, the module and the position:\n{stderr}"
     );
     assert!(!output.exists(), "no executable is produced");
