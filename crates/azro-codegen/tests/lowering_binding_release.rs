@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::Mutex;
 
-use azro_codegen::abi::{self, PROGRAM_ENTRY, R19_RELEASE_HANDLE};
+use azro_codegen::abi::{PROGRAM_ENTRY, R19_RELEASE_HANDLE};
 use azro_codegen::compile_source;
 use azro_codegen::link::{c_compiler, link_executable, locate_runtime_staticlib};
 use common::source;
@@ -210,7 +210,6 @@ fn link_hooked(
         .arg("-lpthread")
         .arg("-ldl")
         .arg("-lm")
-        .arg(format!("-Wl,--undefined={}", abi::ABI_VERSION_SYMBOL))
         .output()
         .expect("the C compiler runs");
     assert!(

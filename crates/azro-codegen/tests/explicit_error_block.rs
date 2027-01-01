@@ -286,10 +286,6 @@ fn link_with_hook(
         .arg("-lpthread")
         .arg("-ldl")
         .arg("-lm")
-        .arg(format!(
-            "-Wl,--undefined={}",
-            azro_codegen::abi::ABI_VERSION_SYMBOL
-        ))
         .output()
         .expect("the C compiler runs");
     assert!(
