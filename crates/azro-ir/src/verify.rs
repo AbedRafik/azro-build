@@ -72,13 +72,26 @@ const V15: (&str, &str) = ("V15", "closure forms");
 /// the IR states to be of another managed kind, and the collection forms
 /// take no stated class or instance box.
 const V16: (&str, &str) = ("V16", "class forms");
+/// V17 (AZ-0303): a function without blocks is a declaration. It names a
+/// function of another unit of the program by its mangled symbol, and the
+/// lowering emits it as an external declaration with no body. A declaration
+/// has no slot and no block, and is never named `module`, since the module
+/// body is a definition; beside a function of the same name it is refused by
+/// V4, as two functions of one name are. Every other rule reads its empty
+/// list of blocks and its parameters and its result as it does for a
+/// definition, so a `call` of it is checked against its signature by
+/// `call_types`. A declaration is reached by a `call` alone: a `fn.ref`, a
+/// `fn.closure` or a method of a class that named one would have the
+/// lowering build a dynamic entry, or a body, from blocks the unit does not
+/// hold.
+const V17: (&str, &str) = ("V17", "declarations");
 
 /// A failure of the verifier.
 ///
 /// Its `Display` writes `typed-ir error <id> (<name>) at <position>: <message>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierError {
-    /// `V1` to `V16`, or `R1` to `R6`.
+    /// `V1` to `V17`, or `R1` to `R6`.
     pub id: &'static str,
     /// The name of the invariant of section 7, or of the additional rule.
     pub name: &'static str,
@@ -145,6 +158,9 @@ pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
     for facts in &facts {
         operand_kinds(facts)?;
     }
+    // A function without blocks is a declaration (AZ-0303): the rule runs
+    // before R6, whose rule of the entry block reads the blocks of a definition.
+    declarations(module)?;
     block_structure(module)?;
     // The explicit domain (AZ-0145, slice 1), after the rules of the slice 0:
     // its rules read the types the rules above proved consistent.
@@ -2303,11 +2319,73 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
     Ok(())
 }
 
+/// V17: see the constant. A declaration (a function without blocks) has no
+/// slot and is not the module body; the forms that would give it a dynamic
+/// entry, or a closure body, in this unit name none.
+fn declarations(module: &Module) -> Result<(), VerifierError> {
+    for function in &module.functions {
+        if !function.blocks.is_empty() {
+            continue;
+        }
+        let position = at_function(&function.name);
+        if function.name.as_str() == "module" {
+            let message = format!(
+                "the declaration {}: the module body is a definition",
+                function.name
+            );
+            return Err(failure(V17, position, message));
+        }
+        if !function.slots.is_empty() {
+            let message = format!("the declaration {} carries a slot", function.name);
+            return Err(failure(V17, position, message));
+        }
+    }
+    let is_declaration = |callee: &FnName| {
+        module
+            .functions
+            .iter()
+            .find(|function| function.name == *callee)
+            .is_some_and(|function| function.blocks.is_empty())
+    };
+    for function in &module.functions {
+        for block in &function.blocks {
+            for (index, instr) in block.instrs.iter().enumerate() {
+                let position = at(&function.name, block.label.as_str(), index);
+                let message = match &instr.op {
+                    Op::FnRef { callee } if is_declaration(callee) => Some(format!(
+                        "fn.ref names the declaration {callee}: a function of another unit has no dynamic entry in this unit"
+                    )),
+                    Op::FnClosure { callee, .. } if is_declaration(callee) => Some(format!(
+                        "fn.closure names the declaration {callee}: a function of another unit has no body in this unit"
+                    )),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    return Err(failure(V17, position, message));
+                }
+            }
+        }
+    }
+    for class in &module.classes {
+        for (method, callee) in &class.methods {
+            if is_declaration(callee) {
+                let message = format!(
+                    "the method {method} of the class {} names the declaration {callee}: a function of another unit has no dynamic entry in this unit",
+                    class.name
+                );
+                return Err(failure(V17, format!("@{}", class.name.as_str()), message));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// R6: the first block is named `entry`; a label is a non-empty name; a
 /// block named `err` has no parameters, no instruction and the terminator
 /// `ret_err`; a function that has a block named `err` has a raising
 /// instruction or a `raise` terminator; the module body `@module` has the
-/// result type `none` (section 5, line 237).
+/// result type `none` (section 5, line 237). A function without blocks is a
+/// declaration (V17), which these rules do not concern: they read blocks.
 fn block_structure(module: &Module) -> Result<(), VerifierError> {
     for function in &module.functions {
         if function.name.as_str() == "module" && function.result != Type::None {
@@ -2318,8 +2396,7 @@ fn block_structure(module: &Module) -> Result<(), VerifierError> {
             return Err(failure(R6, at_function(&function.name), message));
         }
         let Some(entry) = function.blocks.first() else {
-            let message = format!("function {} has no block", function.name);
-            return Err(failure(R6, at_function(&function.name), message));
+            continue;
         };
         if entry.label.as_str() != "entry" {
             let message = format!(
