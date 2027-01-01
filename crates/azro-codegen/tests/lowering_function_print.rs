@@ -57,7 +57,7 @@ fn descriptor(text: &str, name_len: usize) -> (String, Option<String>) {
             .unwrap_or_else(|| panic!("the global {global} of the print name:\n{text}"));
         defined
             .split_once("c\"")
-            .map(|(_, rest)| rest.trim_end_matches("\"").to_owned())
+            .map(|(_, rest)| rest.split('"').next().unwrap_or_default().to_owned())
     });
     (initializer, print)
 }
