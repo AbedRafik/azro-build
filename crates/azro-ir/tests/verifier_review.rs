@@ -3912,10 +3912,24 @@ fn r6_block_structure() {
                 "@f has an err block and no raising instruction or raise terminator"
             )
         ),
+        // A function without a block is a declaration since AZ-0303 (V17):
+        // R6 reads the blocks of a definition alone, and a declaration that
+        // carries a slot is refused by V17.
         probe!(
-            "r6_function_without_a_block",
-            module_of(vec![function("f", vec![], Type::None, vec![], vec![])]),
-            reject!("R6", "block structure", "@f", "function @f has no block")
+            "v17_a_declaration_that_carries_a_slot",
+            module_of(vec![function(
+                "f",
+                vec![],
+                Type::None,
+                vec![decl("t")],
+                vec![]
+            )]),
+            reject!(
+                "V17",
+                "declarations",
+                "@f",
+                "the declaration @f carries a slot"
+            )
         ),
         probe!(
             "r6_accepts_the_module_body_and_the_entry_block",

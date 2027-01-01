@@ -2027,6 +2027,105 @@ fn is_range(name: &str, arity: usize, no_keyword: bool) -> bool {
     name == RANGE && no_keyword && (1..=3).contains(&arity)
 }
 
+/// The identifier of the refusal of the export of a name that is neither a
+/// function of the file nor a binding, a class or a name an import of the
+/// file bound (AZ-0304).
+pub const EXPORT_UNKNOWN: &str = "E-EXPORT-UNKNOWN";
+
+/// The identifier of the refusal of the export of a binding or of a class
+/// (AZ-0304): the signature of neither is defined, so a module exports its
+/// functions alone.
+pub const EXPORT_KIND: &str = "E-EXPORT-KIND";
+
+/// The identifier of the refusal of the export of a name an import bound
+/// (AZ-0304): a re-export.
+pub const EXPORT_OF_IMPORT: &str = "E-EXPORT-OF-IMPORT";
+
+/// The names of the top level of a file as its `export` statements read them
+/// (AZ-0304; the rules R-INT and R-V4 of the multi-file build): the
+/// functions of the file, its bindings, its classes and the names its
+/// imports bound. The native entry and the gate build it once, before they
+/// decide the `export` statements of the file.
+#[derive(Debug, Default)]
+pub struct ExportNames {
+    /// The functions of the file: the `fn` definitions of the top level,
+    /// wherever they stand in the text. A method or a lambda lifted into a
+    /// function of the module is not one: `export` names a top-level `fn`.
+    functions: BTreeSet<String>,
+    /// The bindings of the top level, at any depth of its blocks.
+    bindings: BTreeSet<String>,
+    /// The classes declared at the top level, admitted by the scan or not.
+    classes: BTreeSet<String>,
+    /// The names the import statements of the top level bind.
+    imports: BTreeSet<String>,
+}
+
+impl ExportNames {
+    /// The names of the top level of `module`.
+    pub fn of(module: &azro_ast::Module) -> Self {
+        let mut names = Self::default();
+        for stmt in &module.stmts {
+            match &stmt.node {
+                StmtKind::FnDef(def) => {
+                    names.functions.insert(def.name.clone());
+                }
+                StmtKind::ClassDef(class) => {
+                    names.classes.insert(class.name.clone());
+                }
+                StmtKind::Import { .. } | StmtKind::FromImport { .. } => {
+                    if let Ok((bound, _)) = imported(stmt) {
+                        names.imports.insert(bound);
+                    }
+                }
+                _ => {}
+            }
+        }
+        names.bindings = bindings_of(&module.stmts)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names
+    }
+
+    /// The decision on `export name` at the top level of the file: `Ok(())`
+    /// when `name` is a function of the file; otherwise `Err` is the
+    /// construct of the refusal, which names the rule and its identifier.
+    /// A name that is both a binding and bound by an import is refused as a
+    /// binding, and one that is both a class and bound by an import as a
+    /// class: the file declares it.
+    pub fn export(&self, name: &str) -> Result<(), String> {
+        if self.functions.contains(name) {
+            return Ok(());
+        }
+        let (which, rule, code) = if self.bindings.contains(name) {
+            (
+                "which is a binding",
+                "a module exports its functions alone",
+                EXPORT_KIND,
+            )
+        } else if self.classes.contains(name) {
+            (
+                "which is a class",
+                "a module exports its functions alone",
+                EXPORT_KIND,
+            )
+        } else if self.imports.contains(name) {
+            (
+                "which an import bound",
+                "a module exports the functions it defines",
+                EXPORT_OF_IMPORT,
+            )
+        } else {
+            (
+                "which is not a function of the file",
+                "a module exports its functions alone",
+                EXPORT_UNKNOWN,
+            )
+        };
+        Err(format!("the export of `{name}`, {which}: {rule} ({code})"))
+    }
+}
+
 /// Names the construct of a statement of the top level of a file that the
 /// native entry refuses before translating anything. `None` for a statement
 /// the translation of the module body decides (`while` included) and for a
@@ -2094,9 +2193,18 @@ pub fn describe_top_level(stmt: &Stmt) -> Option<String> {
                 .to_owned(),
             Err(construct) => construct,
         }),
-        StmtKind::Export { .. } => {
-            Some("an export: the native path compiles one file alone".to_owned())
-        }
+        // An export statement of the top level is decided by the names of the
+        // file ([`ExportNames`]), never here: the native entry and the gate
+        // record the functions it exports and refuse the others by name, and
+        // the module body holds no export statement. The statement reaches
+        // the body of the gate inside a block of the top level alone, which
+        // is refused there: an export marks a function of the file at the
+        // top level alone (AZ-0304).
+        StmtKind::Export { .. } => Some(
+            "an export inside a block of the top level: an export marks a function of the \
+                  file at the top level alone"
+                .to_owned(),
+        ),
         // A class declared at the top level of the file (AZ-0158): the
         // pre-scan of the file decides it, and the translation of the body
         // declares it; the verification refuses it there by name.
@@ -2137,6 +2245,17 @@ pub fn describe_import_at(body: &[Stmt], span: Span) -> Option<String> {
             )
         })
         .and_then(describe_top_level)
+}
+
+/// The refusal of the export statement that spans `span` in `body`, decided
+/// by the names of the top level of `module` ([`ExportNames`]): the
+/// construct of its refusal, or `None` when the statement is not an export
+/// or names a function of the file (AZ-0304).
+pub fn describe_export_at(exported: &ExportNames, body: &[Stmt], span: Span) -> Option<String> {
+    match &statement_at(body, span)?.node {
+        StmtKind::Export { name } => exported.export(name).err(),
+        _ => None,
+    }
 }
 
 /// The statement of `stmts` that spans `span`, or the one nested in a block
