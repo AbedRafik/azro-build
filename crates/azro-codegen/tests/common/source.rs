@@ -199,6 +199,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     // every function (AZ-0204): the concatenation, the repetition and the
     // interpolation are published by the module body.
     "string_module_built_binding",
+    "nullable_narrowing",
+    "nullable_result",
+    "nullable_default",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -215,7 +218,7 @@ pub const REFUSED: &[(&str, &str)] = &[
     ("fn_defined_after_binding", "is defined after a binding of"),
     (
         "syntax_type_annotations",
-        "a type annotation other than `int`",
+        "a module-level binding annotated `int?`",
     ),
 ];
 

@@ -132,6 +132,8 @@ fn the_coalesce_is_folded_when_the_type_is_known_and_a_kind_test_otherwise() {
         0
     );
     let source = "a = null\n? a ?? \"default\"\n? a ?? null ?? \"last\"\n";
+    // A left operand of type `none` is the null on every path: `??` is its
+    // right operand, without a test (AZ-0208, the flow type of the binding).
     assert_eq!(
         count(source, |op| matches!(
             op,
@@ -140,16 +142,8 @@ fn the_coalesce_is_folded_when_the_type_is_known_and_a_kind_test_otherwise() {
                 ..
             }
         )),
-        3
+        0
     );
-    // Each coalesce has its four blocks: the test, the path of the null, the
-    // short path and the end.
-    let body = translated(source)
-        .functions
-        .into_iter()
-        .find(|function| function.name.as_str() == "module")
-        .expect("the module body");
-    assert!(body.blocks.len() >= 9, "{}", body.blocks.len());
 }
 
 /// A null operand of `and` or `or` is its box, the condition of a null
