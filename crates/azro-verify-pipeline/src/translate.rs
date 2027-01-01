@@ -3198,6 +3198,10 @@ struct Builder<'a> {
     /// The result the annotation of the function names for the null (AZ-0208):
     /// `int`, and `int?`. `None` for no annotation and every other result.
     declared_result: Option<Type>,
+    /// The name of each read inside a function of a module-level binding
+    /// annotated `T?` (AZ-0216): a refusal names the binding of a value
+    /// that no local holds.
+    module_read: HashMap<ValueId, String>,
     /// The module-level slots this function reads or writes.
     module_slots: BTreeSet<String>,
     /// The arms of `if` and `match` statements being translated, innermost
@@ -3324,6 +3328,7 @@ impl<'a> Builder<'a> {
             module_body: def.name == crate::MODULE_BODY,
             declared,
             declared_result: nullable::declared_result(&def.return_ty),
+            module_read: HashMap::new(),
             module_slots: BTreeSet::new(),
             collections: HashMap::new(),
             classes_of: HashMap::new(),
@@ -4420,7 +4425,7 @@ impl<'a> Builder<'a> {
     fn locals(&self) -> BTreeMap<String, Type> {
         self.env
             .iter()
-            .map(|(name, value)| (name.clone(), self.type_of(value)))
+            .map(|(name, value)| (name.clone(), nullable::published(self, name, value)))
             .collect()
     }
 
@@ -4602,7 +4607,9 @@ impl<'a> Builder<'a> {
     /// binding that holds a string, typed `str` or built as a string by the
     /// module body, is a string the services of a string take inside the
     /// function, as at the top level (the decisions (556) and (561)); a
-    /// binding of another kind keeps its rule.
+    /// binding of another kind keeps its rule. A binding annotated `T?` at
+    /// the top level is read as that union by the facts of the translation,
+    /// narrowed by `??` and by a null test (AZ-0216; [`nullable::loaded`]).
     fn module_load(&mut self, name: &str, binding: &ModuleBinding, span: Span) -> ValueId {
         let slot = module_slot(name);
         self.module_slots.insert(slot.as_str().to_owned());
@@ -4618,6 +4625,8 @@ impl<'a> Builder<'a> {
             }
             _ => {}
         }
+        // The declared union of a binding annotated `T?` (AZ-0216).
+        nullable::loaded(self, name, binding, loaded.clone());
         match binding.collection {
             Some(Collection::List) => {
                 self.lists.insert(loaded.clone());
@@ -5143,7 +5152,7 @@ impl<'a> Builder<'a> {
                 }
                 // The annotation of a `let` (AZ-0208): `int` and `string` are
                 // admitted and decide nothing; `T?` declares the name.
-                let declared = nullable::let_type(ty, self.module_body, span)?;
+                let declared = nullable::let_type(ty, span)?;
                 if let Some(declared) = declared {
                     self.declared.insert(name.clone(), declared);
                 }
