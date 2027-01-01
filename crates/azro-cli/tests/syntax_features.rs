@@ -160,9 +160,10 @@ mod in_the_subset {
     /// A `try` whose body binds a local with a `let`: the error of the body
     /// reaches the `catch`, which binds the name of its clause to the text
     /// of the error, and the `finally` runs after the `catch`. That text
-    /// prints (`? e`) but is not proved a string for an interpolated
-    /// string: with `$"Error: $e"` in the `catch`, the program is refused
-    /// at compile time and nothing runs.
+    /// prints (`? e`) and is a string box: the interpolation `$"Error: $e"`
+    /// and the concatenation `"x" + e` join it as it is and run natively
+    /// (AZ-0338). The first two programs are the program of section 9 of the
+    /// getting-started page, with `? e` then with its interpolated string.
     #[test]
     fn test_a_try_with_a_let_in_its_body() {
         runs(
@@ -176,7 +177,7 @@ mod in_the_subset {
         "#,
             "arithmetic error: division by zero\nCleanup always runs\n",
         );
-        let (_, out, err, ok) = run_src(
+        runs(
             r#"
             try
                 let result = 10 / 0
@@ -185,17 +186,18 @@ mod in_the_subset {
             finally
                 ? "Cleanup always runs"
         "#,
+            "Error: arithmetic error: division by zero\nCleanup always runs\n",
         );
-        assert!(!ok, "{err}");
-        assert!(out.is_empty(), "{out}");
-        assert!(
-            err.contains(
-                "the concatenation with `+` of a string and of a value the string analysis \
-                 does not prove a string box on every edge of the function"
-            ),
-            "{err}"
+        runs(
+            r#"
+            try
+                let result = 10 / 0
+            catch e
+                ? "x" + e
+                ? e + "x"
+        "#,
+            "xarithmetic error: division by zero\narithmetic error: division by zerox\n",
         );
-        assert!(err.contains("defined by `err.take`"), "{err}");
     }
 
     /// AZ-0171: the five methods of a string value run natively, as the
