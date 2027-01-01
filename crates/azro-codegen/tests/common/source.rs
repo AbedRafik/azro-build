@@ -13,6 +13,8 @@ use super::corpus_dir;
 pub const ACCEPTED: &[&str] = &[
     // The null value in the native subset (AZ-0170): `??` is a null test.
     "syntax_null_coalesce",
+    // The annotations of a `let`: `string`, and `int?` at the top level (AZ-0216).
+    "syntax_type_annotations",
     "bindings_assign",
     "fn_define_call",
     "fn_recursion_depth_200",
@@ -216,10 +218,6 @@ pub const REFUSED: &[(&str, &str)] = &[
     ),
     ("syntax_async_await", "`async`"),
     ("fn_defined_after_binding", "is defined after a binding of"),
-    (
-        "syntax_type_annotations",
-        "a module-level binding annotated `int?`",
-    ),
 ];
 
 /// The directory of the corpus holding `case`: `L1` for a case of
