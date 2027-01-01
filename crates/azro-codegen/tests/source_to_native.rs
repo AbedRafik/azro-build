@@ -2821,8 +2821,8 @@ fn a_match_on_a_built_string_runs_natively() {
 /// AZ-0213: the truthiness of a `str` runs natively: `not ""` prints `true`
 /// (the recording of the corpus case `syntax_logical_operator_values`) and
 /// `not "a"` prints `false`; `and` and `or` return one of their operands; a
-/// `str` that crosses a function boundary or a block edge keeps its
-/// truthiness, read through R54 on its box.
+/// `str` that crosses a function boundary or a block edge, and an
+/// interpolated string, keep its truthiness, read through R54 on its box.
 #[test]
 fn the_truthiness_of_a_str_runs_natively() {
     let output = native_source(
@@ -2847,12 +2847,22 @@ if c
 else
     t = ""
 ? not t
+e = ""
+if $"{e}{e}"
+    ? "yes"
+else
+    ? "no"
+n = 1
+if $"a {n}"
+    ? "yes"
+else
+    ? "no"
 "#,
         "str_truthy",
     );
     assert_eq!(
         stdout_of(&output),
-        "true\nfalse\nx\nb\n\ntrue\nfalse\ntrue\nfalse\n",
+        "true\nfalse\nx\nb\n\ntrue\nfalse\ntrue\nfalse\nno\nyes\n",
         "{output:?}"
     );
     assert_eq!(stderr_of(&output), "", "{output:?}");

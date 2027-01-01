@@ -79,7 +79,7 @@ fn truthy_operands(module: &Module, name: &str) -> Vec<Type> {
     ops(module, name)
         .iter()
         .filter_map(|op| match op {
-            &&Op::Truthy { ref operand } => Some(
+            &Op::Truthy { operand } => Some(
                 types
                     .get(operand)
                     .unwrap_or_else(|| panic!("the operand {operand} is typed"))
@@ -206,4 +206,20 @@ fn the_refusal_names_the_three_types_a_condition_may_be() {
         7,
         "a condition that is a function, where a condition is an `int`, a `bool` or a `str`",
     );
+}
+
+/// An interpolation without parts is a `str` literal: a condition like any
+/// `str`, one `truthy`.
+#[test]
+fn an_interpolation_without_parts_is_a_str_condition() {
+    let module = module("if $\"a $\"\n    ? 1\n");
+    assert_eq!(truthy_operands(&module, "module"), vec![Type::Str]);
+}
+
+/// An interpolation with a part builds a string typed `str`: a condition like
+/// any `str`, one `truthy` (the lowering reads the length of its box).
+#[test]
+fn an_interpolation_with_a_part_is_a_str_condition_too() {
+    let module = module("n = 1\nif $\"a {n}\"\n    ? 1\n");
+    assert_eq!(truthy_operands(&module, "module"), vec![Type::Str]);
 }
