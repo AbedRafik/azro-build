@@ -633,9 +633,16 @@ pub(crate) fn format_box(value: &AzroValue) -> Result<Vec<u8>, String> {
             return Err(format!("function box with kind {kind} names no descriptor"));
         }
         // SAFETY: the payload is the address of a static descriptor (4.4).
+        // A descriptor that carries a print name (AZ-0187), the source name
+        // of a `fn`, prints it; one that carries none, a lambda or a native
+        // function, prints the name of the function it names.
         let (name, len) = unsafe {
             let descriptor = &*(value.payload as *const AzroFnDesc);
-            (descriptor.name, descriptor.name_len as usize)
+            if descriptor.print_name.is_null() {
+                (descriptor.name, descriptor.name_len as usize)
+            } else {
+                (descriptor.print_name, descriptor.print_name_len as usize)
+            }
         };
         if name.is_null() {
             return Err(format!("function box with kind {kind} has no name"));
@@ -5540,10 +5547,12 @@ mod tests {
                 std::mem::size_of::<AzroFnDesc>(),
                 std::mem::align_of::<AzroFnDesc>()
             ),
-            (48, 8)
+            // The descriptor of 4.4 with its print name (AZ-0187): 64 bytes.
+            (64, 8)
         );
         assert_eq!(std::mem::offset_of!(AzroFnDesc, entry), 32);
         assert_eq!(std::mem::offset_of!(AzroFnDesc, env), 40);
+        assert_eq!(std::mem::offset_of!(AzroFnDesc, print_name), 48);
     }
 
     #[test]
