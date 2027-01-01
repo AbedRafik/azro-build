@@ -541,9 +541,10 @@ fn the_gate_names_a_construct_of_the_top_level_as_one_of_the_top_level() {
             (3, 1),
         ),
         (
-            "an export",
-            "export small\n",
-            "an export: the native path compiles one file alone",
+            "an export of a name that is not a function of the file (AZ-0304)",
+            "export nope\n",
+            "the export of `nope`, which is not a function of the file: a module exports its \
+             functions alone (E-EXPORT-UNKNOWN)",
             (3, 1),
         ),
         ("a class", "class Point:\n    pass\n", CLASS, (3, 1)),

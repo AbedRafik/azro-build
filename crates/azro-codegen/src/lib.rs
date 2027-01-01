@@ -19,6 +19,9 @@ pub mod abi;
 pub(crate) mod compile;
 #[cfg(feature = "llvm23-1")]
 pub mod driver;
+/// The interface of a unit, read from its Typed IR: what an importer reads
+/// of a compiled file (AZ-0304), free of LLVM.
+pub mod interface;
 pub mod link;
 #[cfg(feature = "llvm23-1")]
 pub mod lower;
