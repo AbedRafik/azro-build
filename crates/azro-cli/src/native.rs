@@ -297,7 +297,23 @@ fn stem(input: &Path) -> String {
 /// D0022): a verified file the gate refuses builds nothing, and the report of
 /// its findings goes to the error stream; a file the gate admits is translated
 /// with that report, without a second verification.
+///
+/// The units of the program are lowered one after the other: this is
+/// [`build_with_jobs`] with one job.
 pub fn build(input: &Path, source: &str, output: Option<&Path>) -> Result<PathBuf, Failure> {
+    build_with_jobs(input, source, output, 1)
+}
+
+/// [`build`] with at most `jobs` threads lowering the units of the program at
+/// a time (AZ-0122): one, the units one after the other; zero, the
+/// parallelism available; the same executable in every case
+/// (`azro_codegen::program::compile_program_with_jobs`).
+pub fn build_with_jobs(
+    input: &Path,
+    source: &str,
+    output: Option<&Path>,
+    jobs: usize,
+) -> Result<PathBuf, Failure> {
     let module = parse(input, source)?;
     let report = verify_parsed(&module, source);
     if refused(&report) {
@@ -305,7 +321,7 @@ pub fn build(input: &Path, source: &str, output: Option<&Path>) -> Result<PathBu
         return Err(refusal(input, &report, "no artifact is built"));
     }
     // The gate ran once: its report goes to the translation, which runs none.
-    compile(input, source, &module, Some(&report), output)
+    compile(input, source, &module, Some(&report), output, jobs)
 }
 
 /// The step that needs LLVM, or its refusal without it.
@@ -316,6 +332,7 @@ fn compile(
     _: &Module,
     _: Option<&FileReport>,
     _: Option<&Path>,
+    _: usize,
 ) -> Result<PathBuf, Failure> {
     Err(not_compiled_in())
 }
@@ -519,11 +536,14 @@ fn print_discovery_diagnostic(diagnostic: &azro_codegen::units::Diagnostic) {
 /// as a program of one unit, so that every entry takes the same route: the
 /// units discovered, gated once each, translated with the interfaces of
 /// their dependencies, lowered each with its role into one object and linked
-/// into one executable. `gate` is the answer of the verification gate on
-/// `module` when the caller ran it ([`run_file`], [`build`]): the entry
-/// takes it and goes through the gate no more; without it, the translation
-/// of a verified entry runs the gate itself. The warnings of the discovery
-/// go to the error stream: the output stream is the program's.
+/// into one executable; `jobs` is the number of threads at most that lower
+/// the units at a time, one of them when it is one
+/// ([`azro_codegen::program::compile_program_with_jobs`]). `gate` is the
+/// answer of the verification gate on `module` when the caller ran it
+/// ([`run_file`], [`build`]): the entry takes it and goes through the gate no
+/// more; without it, the translation of a verified entry runs the gate itself.
+/// The warnings of the discovery go to the error stream: the output stream is
+/// the program's.
 #[cfg(feature = "llvm23-1")]
 fn compile(
     input: &Path,
@@ -531,6 +551,7 @@ fn compile(
     module: &Module,
     gate: Option<&FileReport>,
     output: Option<&Path>,
+    jobs: usize,
 ) -> Result<PathBuf, Failure> {
     let output = output.map_or_else(|| default_output(input), Path::to_path_buf);
     let translated = azro_codegen::program::translate_program_admitted(input, source, module, gate)
@@ -556,30 +577,35 @@ fn compile(
                 .to_owned(),
         )
     })?;
-    azro_codegen::program::compile_program(&translated, &options, &runtime, &output).map_err(
-        |error| match error {
-            azro_codegen::program::ProgramCodegenError::Codegen { unit, error } => {
-                // The entry as the command was given it; a unit the discovery
-                // found, under the root of the program.
-                let file = if translated
-                    .units
-                    .last()
-                    .is_some_and(|last| last.path == unit)
-                {
-                    input.to_path_buf()
-                } else {
-                    translated.root.join(unit)
-                };
-                Failure::new(format!(
-                    "the native compiler refused {}: {error}",
-                    file.display()
-                ))
-            }
-            azro_codegen::program::ProgramCodegenError::Link(error) => {
-                Failure::new(format!("cannot link {}: {error:?}", output.display()))
-            }
-        },
-    )?;
+    azro_codegen::program::compile_program_with_jobs(
+        &translated,
+        &options,
+        &runtime,
+        &output,
+        jobs,
+    )
+    .map_err(|error| match error {
+        azro_codegen::program::ProgramCodegenError::Codegen { unit, error } => {
+            // The entry as the command was given it; a unit the discovery
+            // found, under the root of the program.
+            let file = if translated
+                .units
+                .last()
+                .is_some_and(|last| last.path == unit)
+            {
+                input.to_path_buf()
+            } else {
+                translated.root.join(unit)
+            };
+            Failure::new(format!(
+                "the native compiler refused {}: {error}",
+                file.display()
+            ))
+        }
+        azro_codegen::program::ProgramCodegenError::Link(error) => {
+            Failure::new(format!("cannot link {}: {error:?}", output.display()))
+        }
+    })?;
     let _ = std::fs::remove_dir_all(&work);
     Ok(output)
 }
@@ -606,7 +632,8 @@ fn compile_to_temp_with(
     std::fs::create_dir_all(&dir)
         .map_err(|error| Failure::new(format!("cannot create {}: {error}", dir.display())))?;
     let program = dir.join("program");
-    compile(input, source, module, gate, Some(&program))?;
+    // `azroc run` lowers the units one after the other.
+    compile(input, source, module, gate, Some(&program), 1)?;
     Ok(program)
 }
 

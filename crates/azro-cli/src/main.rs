@@ -65,6 +65,9 @@ enum Command {
         /// Where to write the executable; by default next to the source
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// The units of the program are lowered by at most N threads at a time; 0 means as many as processors
+        #[arg(short, long, value_name = "N", default_value_t = 1)]
+        jobs: usize,
     },
     /// Parse and verify an Azro source file without running it
     Check { file: PathBuf },
@@ -83,7 +86,9 @@ fn main() {
     let streams = Streams::new(cli.color);
     let result = match cli.command {
         Command::Run { file } => cmd_run(&file),
-        Command::Build { file, output } => cmd_build(&file, output.as_deref(), &streams),
+        Command::Build { file, output, jobs } => {
+            cmd_build(&file, output.as_deref(), jobs, &streams)
+        }
         Command::Check { file } => cmd_check(&file, &streams),
         Command::Verify { file } => cmd_verify(&file, &streams),
         Command::Lex { file } => cmd_lex(&file),
@@ -161,11 +166,17 @@ fn cmd_run(path: &Path) -> Result<(), Failure> {
 
 /// `azroc build`: the file goes through the verification gate of the library
 /// (a verified file the gate refuses builds nothing, and the report of its
-/// findings is printed), then through the native entry. The exit code is 0
-/// when the executable is written.
-fn cmd_build(path: &Path, output: Option<&Path>, streams: &Streams) -> Result<(), Failure> {
+/// findings is printed), then through the native entry; `jobs` is the number
+/// of threads at most that lower the units of the program (`-j`). The exit
+/// code is 0 when the executable is written.
+fn cmd_build(
+    path: &Path,
+    output: Option<&Path>,
+    jobs: usize,
+    streams: &Streams,
+) -> Result<(), Failure> {
     let src = read_source(path)?;
-    let output = azro_cli::native::build(path, &src, output)?;
+    let output = azro_cli::native::build_with_jobs(path, &src, output, jobs)?;
     println!("{} {}", streams.results.success("built"), output.display());
     Ok(())
 }
