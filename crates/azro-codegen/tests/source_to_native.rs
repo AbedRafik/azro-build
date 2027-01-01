@@ -565,6 +565,11 @@ case!(
 // AZ-0167: a lambda with a default value, called with one argument, against
 // its recording.
 case!(syntax_lambda_compiles_from_source, "syntax_lambda");
+// The null value (AZ-0170): `??` is a null test, never a truthiness.
+case!(
+    syntax_null_coalesce_compiles_from_source,
+    "syntax_null_coalesce"
+);
 case!(fn_define_call_compiles_from_source, "fn_define_call");
 case!(
     fn_recursion_depth_200_compiles_from_source,
@@ -670,6 +675,8 @@ case!(
 case!(for_dict_compiles_from_source, "for_dict");
 // AZ-0178: the loop over a string at the top level of a file, against its recording.
 case!(for_string_compiles_from_source, "for_string");
+// The null value (AZ-0170): the literal prints `null`, `is null` tests it.
+case!(null_value_compiles_from_source, "null_value");
 case!(
     syntax_type_and_conversion_compiles_from_source,
     "syntax_type_and_conversion"
@@ -1222,8 +1229,8 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// built and bound at the top level is a string to every function).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 88);
+    assert_eq!(ACCEPTED.len(), 47);
+    assert_eq!(source::ACCEPTED_L1.len(), 89);
 }
 
 macro_rules! refused {

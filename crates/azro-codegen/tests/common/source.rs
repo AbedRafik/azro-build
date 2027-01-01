@@ -11,6 +11,8 @@ use super::corpus_dir;
 /// The L0 cases the native entry compiles from source (the explicit domain
 /// since AZ-0145, slice 1b).
 pub const ACCEPTED: &[&str] = &[
+    // The null value in the native subset (AZ-0170): `??` is a null test.
+    "syntax_null_coalesce",
     "bindings_assign",
     "fn_define_call",
     "fn_recursion_depth_200",
@@ -68,6 +70,8 @@ pub const ACCEPTED: &[&str] = &[
 /// The L1 cases the native entry compiles from source (slice R1d: the
 /// floats; slice R1e: the strings compared and printed); [`dir_of`] reads them from `L1`.
 pub const ACCEPTED_L1: &[&str] = &[
+    // The null value in the native subset (AZ-0170): the literal and `is null`.
+    "null_value",
     "float_arithmetic",
     "float_div_by_zero",
     "float_infinity",
