@@ -72,6 +72,18 @@ jobs:
       - name: Release tests
         if: always()
         run: cargo test --workspace --release --locked --no-fail-fast
+      - name: Strict fuzz oracle of the verifier on seeds 1 to 5 (a verifier change that breaks a seed fails the job)
+        if: always()
+        # The small run of `crates/azro-ir/tests/fuzz_verifier` (2,000 modules of a
+        # seed) in strict mode (`AZRO_FUZZ_STRICT=1`): the verifier refuses no module
+        # of noise 0, which the test steps above do not check. The seeds are fixed,
+        # so a change to the verifier that breaks one of them fails the job from then
+        # on; the failure names the seed, the case and the command that replays it.
+        run: |
+          for seed in 1 2 3 4 5; do
+            echo "Strict fuzz oracle of the verifier: seed $seed"
+            AZRO_FUZZ_STRICT=1 AZRO_FUZZ_SEED=$seed cargo test -p azro-ir --locked --test fuzz_verifier small_run -- --nocapture
+          done
   windows:
     name: Windows debug and release tests
     runs-on: windows-latest
