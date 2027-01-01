@@ -411,6 +411,31 @@ pub fn profiles_of(profiles: &[VerifyProfile]) -> Vec<Profile> {
 /// outside the fragment, the top level included. The function takes shared
 /// references only and writes no file.
 pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileReport {
+    verify_module_in_program(module, edition, source, &Imports::none())
+}
+
+/// Verifies one source file that is a unit of a program, with the units it
+/// imports (AZ-0313): [`verify_module`] on a file whose `import` statements
+/// name other units of the program.
+///
+/// `imports` is what the caller resolved for the unit, as [`translate_unit`]
+/// reads it. The translation of the functions and of the module body binds
+/// the units as the translation of a unit does: `c.f(args)` is a call of the
+/// function `f` its unit exports, translated and checked, and the import
+/// statement of a unit is no construct outside the fragment. A `from` import
+/// that names no function of its unit is refused where it stands, by name.
+/// The analysis reads each function of a unit the file calls as its
+/// declaration, with the signature of the interface and no clause: the
+/// interface of a unit carries none, so no precondition of that function is
+/// an obligation at the call. Without a unit ([`Imports::none`]) the gate is
+/// [`verify_module`]: a file alone that imports a unit is refused as before.
+/// The function takes shared references only and writes no file.
+pub fn verify_module_in_program(
+    module: &Module,
+    edition: &Edition,
+    source: &str,
+    imports: &Imports,
+) -> FileReport {
     GATE_RUNS.fetch_add(1, Ordering::Relaxed);
     let verification = module.verification();
     let profiles = profiles_of(&verification.profiles);
@@ -433,6 +458,28 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
     let mut parameter_facts = Vec::new();
     let mut diagnostics = Vec::new();
     let mut unsafe_contracts = 0;
+    // The units the import statements of the top level bind (AZ-0313): the
+    // caller resolved them in `imports`, as for the translation of a unit. A
+    // `from` import that names no function of its unit is refused here, where
+    // it stands, by name.
+    let mut bound = FileImports::default();
+    let mut units = false;
+    for stmt in &module.stmts {
+        match translate::file_imports::binding(stmt, imports) {
+            Some(Ok(binding)) => {
+                bound.record(&binding);
+                units = true;
+            }
+            Some(Err(construct)) => diagnostics.push(TranslationDiagnostic::new(
+                MODULE_BODY,
+                Outside::new(&construct, stmt.span),
+                &lines,
+            )),
+            None => {}
+        }
+    }
+    let bound = units.then_some(bound);
+    let mut declarations: Vec<Function> = Vec::new();
     let defs = module.functions();
     let callees: Vec<(String, usize)> = defs
         .iter()
@@ -446,7 +493,14 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
         contracts.push(clauses.contract);
         let signature = check_signature(def, function.span);
         let translated = match &signature {
-            Ok(params) => translate_function(def, function.span, params.clone(), &callees, &lines),
+            Ok(params) => translate::translate_function_with_units(
+                def,
+                function.span,
+                params.clone(),
+                &callees,
+                &lines,
+                bound.as_ref(),
+            ),
             Err(outside) => Err(outside.clone()),
         };
         match translated {
@@ -454,6 +508,7 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
                 functions.push(translated.function);
                 bodies.push(translated.ownership);
                 has_body.push(true);
+                declarations.extend(translated.declarations);
                 parameter_facts.push(ParameterFacts {
                     names: def.params.iter().map(|param| param.name.clone()).collect(),
                     implicit: implicit_parameters(def),
@@ -493,16 +548,21 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
     // a call is the first function of the file that carries its name, and a
     // function of the file named `module` must remain the callee of a call of
     // `module`.
-    let (module_def, module_span) = module_body(module, source);
+    let (module_def, module_span) = module_body_in_program(module, source, imports);
     contracts.push(Contract {
         requires: Vec::new(),
         ensures: Vec::new(),
     });
     let signature = check_signature(&module_def, module_span);
     let translated = match &signature {
-        Ok(params) => {
-            translate_function(&module_def, module_span, params.clone(), &callees, &lines)
-        }
+        Ok(params) => translate::translate_function_with_units(
+            &module_def,
+            module_span,
+            params.clone(),
+            &callees,
+            &lines,
+            bound.as_ref(),
+        ),
         Err(outside) => Err(outside.clone()),
     };
     match translated {
@@ -510,6 +570,7 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
             functions.push(translated.function);
             bodies.push(translated.ownership);
             has_body.push(true);
+            declarations.extend(translated.declarations);
             parameter_facts.push(ParameterFacts {
                 names: Vec::new(),
                 implicit: Vec::new(),
@@ -549,6 +610,29 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
         }
     }
 
+    // The functions of the units the file calls (AZ-0313): each declaration
+    // the translation met, once per symbol, as a function the analysis can
+    // read ([`empty_function`]) with the signature of the interface, no
+    // clause and no implicit parameter: the interface of a unit carries none.
+    // A call of one is then decided at its call site against that signature
+    // alone, and is no callee outside the file.
+    let mut seen = BTreeSet::new();
+    for declaration in declarations {
+        if !seen.insert(declaration.name.as_str().to_owned()) {
+            continue;
+        }
+        let (mut function, body) = empty_function(declaration.name.as_str(), &lines);
+        function.params = declaration.params;
+        function.result = declaration.result;
+        functions.push(function);
+        bodies.push(body);
+        has_body.push(true);
+        contracts.push(Contract {
+            requires: Vec::new(),
+            ensures: Vec::new(),
+        });
+        parameter_facts.push(ParameterFacts::default());
+    }
     let inputs: Vec<FunctionInput<'_>> = contracts
         .into_iter()
         .enumerate()
@@ -909,6 +993,38 @@ fn module_body(module: &Module, source: &str) -> (FnDef, Span) {
         },
         Span::new(0, source.len()),
     )
+}
+
+/// [`module_body`] for a unit of a program (AZ-0313): an import statement
+/// that names a unit of `imports` binds that unit and is no statement of the
+/// body either, as in the translation of a unit.
+fn module_body_in_program(module: &Module, source: &str, imports: &Imports) -> (FnDef, Span) {
+    let (mut def, span) = module_body(module, source);
+    def.body
+        .retain(|stmt| !matches!(translate::file_imports::binding(stmt, imports), Some(Ok(_))));
+    (def, span)
+}
+
+/// A function of a unit the file calls, as the analysis reads it (AZ-0313):
+/// a function of one block that returns, named by the symbol of the function,
+/// with a body of ownership facts that holds nothing. The analysis starts a
+/// function at its first block and decides an obligation of ownership on a
+/// body of facts; a declaration alone has neither. Nothing of the callee is
+/// stated: its path summary holds no call and no clause, and the ownership
+/// analysis emits no diagnostic on the empty body.
+fn empty_function(name: &str, lines: &Lines) -> (Function, azro_ownership::Body) {
+    let def = FnDef {
+        name: name.to_owned(),
+        params: Vec::new(),
+        return_ty: None,
+        body: Vec::new(),
+        mem_explicit: None,
+        is_async: false,
+        contracts: Vec::new(),
+    };
+    let translated = translate_function(&def, Span::new(0, 0), Vec::new(), &[], lines)
+        .expect("a function without a body is inside the fragment");
+    (translated.function, translated.ownership)
 }
 
 /// The translation of a file that carries no proof evidence: an ordinary

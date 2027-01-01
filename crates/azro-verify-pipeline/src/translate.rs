@@ -1521,6 +1521,42 @@ pub fn translate_function(
     })
 }
 
+/// [`translate_function`] with the units of the program the file imports
+/// (AZ-0313): `units` is the table of the names its `import` statements bind
+/// to the units ([`file_imports::FileImports`]), as the native entry builds
+/// it; `None` for the verification of a file alone, which calls no function
+/// of another unit. The mode is that of the verification in both cases.
+pub(crate) fn translate_function_with_units(
+    def: &FnDef,
+    span: Span,
+    params: Vec<Param>,
+    callees: &[(String, usize)],
+    lines: &Lines,
+    units: Option<&FileImports>,
+) -> Result<Translated, Outside> {
+    translate_in(
+        def,
+        span,
+        params,
+        callees,
+        None,
+        false,
+        lines,
+        false,
+        &HashSet::new(),
+        &HashMap::new(),
+        &BoundImports::new(),
+        units,
+        None,
+        None,
+        None,
+    )
+    .map_err(|refusal| match refusal {
+        Refusal::Outside(outside) => outside,
+        Refusal::Ownership(_) => unreachable!("the verification runs no ownership analysis"),
+    })
+}
+
 /// Translates `def` for the native entry (slice R1): `callees` lists the
 /// functions of the file, and `results` the result type of each one,
 /// which every call writes. A `while` loop, `break`, `continue` and `and` and
