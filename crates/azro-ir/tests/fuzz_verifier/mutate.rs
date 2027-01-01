@@ -259,6 +259,332 @@ fn closure_form(module: &mut azro_ir::Module, rng: &mut Rng) -> bool {
     true
 }
 
+/// Whether `op` is a `fn.closure` naming `callee`.
+fn is_closure_of(op: &Op, callee: &str) -> bool {
+    matches!(op, Op::FnClosure { callee: named, .. } if named.as_str() == callee)
+}
+
+/// Whether `op` is a `call` of one of `targets` that takes an argument.
+fn calls_target(op: &Op, targets: &[&str]) -> bool {
+    matches!(op, Op::Call { callee, args, .. } if !args.is_empty() && targets.contains(&callee.as_str()))
+}
+
+/// The count every `fn.closure` of `callee` captures in the module; 0 when
+/// none does.
+fn captured_count(module: &azro_ir::Module, callee: &str) -> usize {
+    module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instrs)
+        .find_map(|instr| match &instr.op {
+            Op::FnClosure {
+                callee: named,
+                captured,
+            } if named.as_str() == callee => Some(captured.len()),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+/// Whether a parameter or an instruction of `function` defines `value`.
+fn defines(function: &azro_ir::Function, value: &ValueId) -> bool {
+    function.params.iter().any(|param| param.name == *value)
+        || function
+            .blocks
+            .iter()
+            .any(|block| block.params.iter().any(|param| param.name == *value))
+        || function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .any(|instr| instr.result.as_ref() == Some(value))
+}
+
+/// The definition of `value` that reaches the instruction `i` of the block
+/// `b` of `function`: a parameter of the function, or the result of an
+/// instruction of the block before it. The type is the one the rules give.
+fn reaching_definition<'f>(
+    function: &'f azro_ir::Function,
+    b: usize,
+    i: usize,
+    value: &ValueId,
+) -> Option<(Option<Type>, Option<&'f Op>)> {
+    if let Some(param) = function.params.iter().find(|param| param.name == *value) {
+        return Some((Some(param.ty.clone()), None));
+    }
+    let instr = function
+        .blocks
+        .get(b)?
+        .instrs
+        .get(..i)?
+        .iter()
+        .find(|instr| instr.result.as_ref() == Some(value))?;
+    Some((
+        instr
+            .ty
+            .clone()
+            .or_else(|| crate::model::row_result(&instr.op)),
+        Some(&instr.op),
+    ))
+}
+
+/// A `fn.closure` of `callee` capturing `count` boxes, whose result is named
+/// `prefix`: the instructions that precede it (one int box, captured `count`
+/// times) and its own, and the name of its result.
+fn closure_of(callee: &FnName, count: usize, prefix: &str) -> (Vec<Instruction>, ValueId) {
+    let mut instrs = Vec::new();
+    let mut captured = Vec::new();
+    if count > 0 {
+        let int = format!("{prefix}c");
+        let boxed = format!("{prefix}b");
+        instrs.push(inserted(Some(&int), Op::ConstInt(1)));
+        instrs.push(Instruction {
+            result: Some(ValueId::from(boxed.as_str())),
+            ty: Some(Type::Dynamic),
+            op: Op::Box {
+                operand: ValueId::from(int.as_str()),
+            },
+            loc: SourceLoc::new(1, 1),
+        });
+        captured = vec![ValueId::from(boxed.as_str()); count];
+    }
+    instrs.push(inserted(
+        Some(prefix),
+        Op::FnClosure {
+            callee: callee.clone(),
+            captured,
+        },
+    ));
+    let name = ValueId::from(prefix);
+    (instrs, name)
+}
+
+/// The wrong environment of a `call` of a function a `fn.closure` names.
+struct WrongEnvironment {
+    /// The name of the first argument of the call.
+    name: ValueId,
+    /// Define that name in the calling function, before the call.
+    defines: Vec<Instruction>,
+    /// A function of another index and the instructions its entry block
+    /// ends with: they build a closure of that name there.
+    elsewhere: Option<(usize, Vec<Instruction>)>,
+}
+
+/// V15 (AZ-0316): the first argument of a `call` of a function a `fn.closure`
+/// names is not a closure of that callee built in the calling function. The
+/// wrong shape is the name of a closure another function builds, which a
+/// function value of the calling function holds or a `fn.ref` of a plain
+/// function takes before the call (another function builds the closure when
+/// no closure of another function has a name the calling function can take),
+/// or a closure of another callee built in the calling function. V1, V2, V4
+/// and V6 admit both; V15 alone refuses. The target checks the mutation over
+/// its stream.
+pub(crate) fn closure_call(module: &mut azro_ir::Module, rng: &mut Rng) -> bool {
+    // The functions a `fn.closure` names, and the closures of the module by
+    // the function that builds them.
+    let mut targets: Vec<&str> = Vec::new();
+    let mut closures: Vec<(usize, &str)> = Vec::new();
+    for (f, function) in module.functions.iter().enumerate() {
+        for instr in function.blocks.iter().flat_map(|block| &block.instrs) {
+            if let Op::FnClosure { callee, .. } = &instr.op {
+                targets.push(callee.as_str());
+                if let Some(result) = &instr.result {
+                    closures.push((f, result.as_str()));
+                }
+            }
+        }
+    }
+    // The calls of such a function that take an argument, and the one mutated.
+    let targets = targets.as_slice();
+    let sites: Vec<(usize, usize, usize)> = module
+        .functions
+        .iter()
+        .enumerate()
+        .flat_map(|(f, function)| {
+            function
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(move |(b, block)| {
+                    block
+                        .instrs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, instr)| calls_target(&instr.op, targets))
+                        .map(move |(i, _)| (f, b, i))
+                })
+        })
+        .collect();
+    let Some(&(f, b, i)) = sites.get(rng.below(sites.len())) else {
+        return false;
+    };
+    let Some(calling) = module.functions.get(f) else {
+        return false;
+    };
+    let Some(Op::Call { callee, .. }) = calling
+        .blocks
+        .get(b)
+        .and_then(|block| block.instrs.get(i))
+        .map(|instr| &instr.op)
+    else {
+        return false;
+    };
+    let callee = callee.as_str();
+    let has_err = |function: &azro_ir::Function| {
+        function
+            .blocks
+            .iter()
+            .any(|block| block.label.as_str() == "err")
+    };
+    // A function of the module a `fn.ref` may name: with blocks, neither the
+    // module body nor a function a `fn.closure` names (V15, V17).
+    let plain = module.functions.iter().find(|function| {
+        function.name.as_str() != "module"
+            && !function.blocks.is_empty()
+            && !targets.contains(&function.name.as_str())
+    });
+
+    // The name of a closure another function builds. The calling function
+    // already holds a function value under that name, or a `fn.ref` of a
+    // plain function takes the name before the call.
+    let foreign: Vec<&str> = closures
+        .iter()
+        .filter(|(g, _)| *g != f)
+        .map(|(_, name)| *name)
+        .collect();
+    let named = foreign
+        .get(rng.below(foreign.len()))
+        .copied()
+        .and_then(|name| {
+            let value = ValueId::from(name);
+            match reaching_definition(calling, b, i, &value) {
+                // A function value of the calling function that is no
+                // closure of the callee.
+                Some((Some(ty), op)) if !op.is_some_and(|op| is_closure_of(op, callee)) => {
+                    crate::model::compatible(&ty, &Type::Function).then(|| WrongEnvironment {
+                        name: value,
+                        defines: Vec::new(),
+                        elsewhere: None,
+                    })
+                }
+                // The calling function does not define the name: a `fn.ref`
+                // of a function no `fn.closure` names defines it.
+                None if !defines(calling, &value) => plain.map(|plain| WrongEnvironment {
+                    name: value,
+                    defines: vec![inserted(
+                        Some(name),
+                        Op::FnRef {
+                            callee: plain.name.clone(),
+                        },
+                    )],
+                    elsewhere: None,
+                }),
+                _ => None,
+            }
+        });
+    // No closure of another function has a name the calling function can
+    // take: another function with an `err` block builds one of the callee
+    // under a fresh name, which a `fn.ref` takes in the calling function.
+    let named = named.or_else(|| {
+        let host = module
+            .functions
+            .iter()
+            .enumerate()
+            .find(|(g, function)| {
+                *g != f
+                    && has_err(function)
+                    && function
+                        .blocks
+                        .first()
+                        .is_some_and(|block| block.label.as_str() == "entry")
+            })
+            .map(|(g, _)| g);
+        let prefix = format!("e{b}_{i}");
+        let closure = FnName::from(callee);
+        let (elsewhere, _) = closure_of(&closure, captured_count(module, callee), &prefix);
+        host.zip(plain).map(|(host, plain)| WrongEnvironment {
+            name: ValueId::from(prefix.as_str()),
+            defines: vec![inserted(
+                Some(prefix.as_str()),
+                Op::FnRef {
+                    callee: plain.name.clone(),
+                },
+            )],
+            elsewhere: Some((host, elsewhere)),
+        })
+    });
+
+    // A closure of another callee, built in the calling function: that
+    // callee takes an environment, and the calling function has the `err`
+    // block the `fn.closure` needs (V6).
+    let other = module.functions.iter().find(|function| {
+        function.name.as_str() != callee
+            && function.name.as_str() != "module"
+            && !function.blocks.is_empty()
+            && function
+                .params
+                .first()
+                .is_some_and(|param| param.ty == Type::Function)
+    });
+    let built = other.filter(|_| has_err(calling)).map(|other| {
+        let (defines, name) = closure_of(
+            &other.name,
+            captured_count(module, other.name.as_str()),
+            &format!("e{b}_{i}"),
+        );
+        WrongEnvironment {
+            name,
+            defines,
+            elsewhere: None,
+        }
+    });
+
+    let wrong = match (named, built) {
+        (Some(named), Some(built)) => {
+            if rng.chance(0.5) {
+                named
+            } else {
+                built
+            }
+        }
+        (Some(wrong), None) | (None, Some(wrong)) => wrong,
+        (None, None) => return false,
+    };
+    // The closure of another function ends the entry block of its function.
+    if let Some((g, instrs)) = wrong.elsewhere
+        && let Some(entry) = module
+            .functions
+            .get_mut(g)
+            .and_then(|function| function.blocks.first_mut())
+    {
+        entry.instrs.extend(instrs);
+    }
+    let Some(block) = module
+        .functions
+        .get_mut(f)
+        .and_then(|function| function.blocks.get_mut(b))
+    else {
+        return false;
+    };
+    // The definitions precede the call, which follows them.
+    let added = wrong.defines.len();
+    for (n, instr) in wrong.defines.into_iter().enumerate() {
+        block.instrs.insert(i + n, instr);
+    }
+    let Some(instr) = block.instrs.get_mut(i + added) else {
+        return false;
+    };
+    let Op::Call { args, .. } = &mut instr.op else {
+        return false;
+    };
+    let Some(first) = args.first_mut() else {
+        return false;
+    };
+    *first = wrong.name;
+    true
+}
+
 /// V13: a `dict.new` takes one value fewer than keys, or a collection form
 /// receives a scalar in place of a box.
 fn collection_form(module: &mut azro_ir::Module, rng: &mut Rng) -> bool {
@@ -730,6 +1056,7 @@ const MUTATIONS: &[Mutation] = &[
     ("V16", class_form),
     ("V16", method_names_the_body),
     ("V15", closure_form),
+    ("V15", closure_call),
     ("V13", collection_form),
     ("V12", explicit_parameter),
     ("V11", allocation_alignment),

@@ -508,6 +508,217 @@ fn a_declaration_and_its_call_agree_in_the_verifier_and_the_model() {
     );
 }
 
+/// Whether the module holds a `call` of a function a `fn.closure` names
+/// that takes an argument.
+fn holds_a_call_of_a_closure_target(module: &Module) -> bool {
+    use azro_ir::Op;
+    let targets: Vec<&str> = module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instrs)
+        .filter_map(|instr| match &instr.op {
+            Op::FnClosure { callee, .. } => Some(callee.as_str()),
+            _ => None,
+        })
+        .collect();
+    module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instrs)
+        .any(|instr| {
+            matches!(
+                &instr.op,
+                Op::Call { callee, args, .. } if !args.is_empty() && targets.contains(&callee.as_str())
+            )
+        })
+}
+
+/// AZ-0316: the first argument of a `call` of a function a `fn.closure`
+/// names is a closure of that callee built in the calling function. In the
+/// wrong module `@h` builds `%t0 = fn.closure @h, []` of itself and `@f`
+/// hands `@h` the function value `%t0 = fn.ref @g`: the verifier and the
+/// model both refuse the call under V15, and both accept the mirror where
+/// `@f` builds the closure of `@h`.
+#[test]
+fn a_call_given_a_foreign_name_agrees_in_the_verifier_and_the_model() {
+    use azro_ir::{
+        Block, FnName, Function, Instruction, Label, Op, Param, SourceLoc, Terminator, Type,
+        ValueId,
+    };
+    fn v(name: &str) -> ValueId {
+        ValueId::from(name)
+    }
+    let ins = |result: &str, ty: Type, op: Op| Instruction {
+        result: Some(v(result)),
+        ty: Some(ty),
+        op,
+        loc: SourceLoc::new(1, 1),
+    };
+    // A function of one block that returns `value`; with `err`, the bare
+    // `err` block its raising instruction needs (V6).
+    let function =
+        |name: &str, params: Vec<Param>, instrs: Vec<Instruction>, value: &str, err: bool| {
+            let mut blocks = vec![Block {
+                label: Label::from("entry"),
+                params: Vec::new(),
+                instrs,
+                term: Terminator::Ret {
+                    value: Some(v(value)),
+                    loc: SourceLoc::new(1, 1),
+                },
+            }];
+            if err {
+                blocks.push(Block {
+                    label: Label::from("err"),
+                    params: Vec::new(),
+                    instrs: Vec::new(),
+                    term: Terminator::RetErr,
+                });
+            }
+            Function {
+                name: FnName::from(name),
+                params,
+                result: Type::Int,
+                loc: None,
+                slots: Vec::new(),
+                blocks,
+            }
+        };
+    let h = function(
+        "h",
+        vec![
+            Param {
+                name: v("env"),
+                ty: Type::Function,
+            },
+            Param {
+                name: v("x"),
+                ty: Type::Int,
+            },
+        ],
+        vec![ins(
+            "t0",
+            Type::Function,
+            Op::FnClosure {
+                callee: FnName::from("h"),
+                captured: Vec::new(),
+            },
+        )],
+        "x",
+        true,
+    );
+    let g = function(
+        "g",
+        vec![Param {
+            name: v("x"),
+            ty: Type::Int,
+        }],
+        Vec::new(),
+        "x",
+        false,
+    );
+    let module_of = |environment: Instruction, name: &str| {
+        let call = ins(
+            "r",
+            Type::Int,
+            Op::Call {
+                callee: FnName::from("h"),
+                args: vec![v(name), v("k")],
+                catch: None,
+            },
+        );
+        let f = function(
+            "f",
+            vec![Param {
+                name: v("k"),
+                ty: Type::Int,
+            }],
+            vec![environment, call],
+            "r",
+            true,
+        );
+        Module {
+            name: "closure_call".to_owned(),
+            slots: Vec::new(),
+            classes: Vec::new(),
+            functions: vec![h.clone(), g.clone(), f],
+        }
+    };
+    // `%<name> = fn.ref @g`: a function value.
+    let fn_ref = |name: &str| {
+        ins(
+            name,
+            Type::Function,
+            Op::FnRef {
+                callee: FnName::from("g"),
+            },
+        )
+    };
+    let closure = ins(
+        "c",
+        Type::Function,
+        Op::FnClosure {
+            callee: FnName::from("h"),
+            captured: Vec::new(),
+        },
+    );
+    for (module, first) in [
+        (
+            module_of(fn_ref("t0"), "t0"),
+            "a function value under the name of a foreign closure",
+        ),
+        (
+            module_of(fn_ref("t1"), "t1"),
+            "a function value under a name of its own",
+        ),
+    ] {
+        let error = verify_module(&module).expect_err("the verifier refuses the call");
+        assert_eq!(error.id, "V15", "{first}: {error}");
+        let violation = model::check(&module).expect_err("the model refuses the call");
+        assert_eq!(violation.rule, "V15", "{first}: {violation}");
+    }
+    let module = module_of(closure, "c");
+    verify_module(&module).expect("the verifier accepts the closure of the callee");
+    model::check(&module).expect("the model accepts the closure of the callee");
+}
+
+/// AZ-0316: the mutation of the environment of a `call` of a function a
+/// `fn.closure` names. Over the stream of seed 1, it is applied to every
+/// module of noise 0 that no other mutation touched and that holds such a
+/// call; the verifier and the model refuse each module it builds under V15,
+/// and nothing else does.
+#[test]
+fn the_closure_call_mutation_is_refused_by_v15_by_the_verifier_and_the_model() {
+    let mut rng = Rng::new(1);
+    let (mut holders, mut applied) = (0, 0);
+    for _ in 0..SMALL_RUN {
+        let Generated {
+            mut module,
+            noise,
+            broken,
+        } = generate::module(&mut rng);
+        if noise != 0.0 || !broken.is_empty() || !holds_a_call_of_a_closure_target(&module) {
+            continue;
+        }
+        holders += 1;
+        if !mutate::closure_call(&mut module, &mut rng) {
+            continue;
+        }
+        applied += 1;
+        let error = verify_module(&module).expect_err("the verifier refuses the call");
+        assert_eq!(error.id, "V15", "{}", text_of(&module));
+        let violation = model::check(&module).expect_err("the model refuses the call");
+        assert_eq!(violation.rule, "V15", "{}", text_of(&module));
+    }
+    eprintln!(
+        "fuzz_verifier: the mutation of the environment of a call of a closure target \
+         applied to {applied} of the {holders} modules of noise 0 that hold such a call"
+    );
+    assert!(applied > 0, "the mutation applied to no module of seed 1");
+}
+
 /// The stream draws a declaration with the call of it: over the modules of
 /// seed 1 some hold a function without blocks, and a module of noise 0 that
 /// holds one holds a `call` of it under its name.
