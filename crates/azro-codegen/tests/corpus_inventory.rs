@@ -42,6 +42,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
         "accepted from source by the native entry (AZ-0170): `??` is a null test through `kind.test` and never a truthiness",
     ),
     (
+        "syntax_type_annotations",
+        "accepted from source by the native entry (AZ-0208, AZ-0216): the annotations `string` and `int?` on a `let` at the top level; `??` gives its right operand",
+    ),
+    (
         "fn_return",
         "accepted from source by the native entry (slice R1b): a str crosses a block edge or a function boundary as its box; the driver waits for a hand-built fixture",
     ),
@@ -718,10 +722,6 @@ pub const NESTED_FUNCTION: Reason = Reason::translated(
     "a function defined inside a block of the top level of the file: a function defined inside a function translates since AZ-0168, and reads the locals of its enclosing function by value where it is defined, but a function of the file is declared at the top level alone or inside a function; no slice lifts a definition inside a block of the top level",
     "a nested function definition",
 );
-pub const ANNOTATION: Reason = Reason::translated(
-    "a module-level binding annotated `int?` (AZ-0208): the annotation `string` on a `let` is admitted and a nullable `int?` narrows inside a function; no slice lifts a module-level binding annotated `T?`, since a function reads it without a narrowing",
-    "a module-level binding annotated `int?`",
-);
 pub const DESTRUCTURING: Reason = Reason::translated(
     "a destructuring `let` the native entry still refuses (AZ-0156 translates the forms on a list literal, a tuple literal and a dict, and since AZ-0155 on a list of a run-time length, whose count is checked at run time): a list pattern whose literal count differs (a static error), a pattern inside an arm of an `if`, a pattern of the other kind than its value; no slice lifts it",
     "a destructuring `let`",
@@ -765,7 +765,6 @@ const REFUSED_L0: &[Refused] = &[
         4,
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
-    refused("syntax_type_annotations", &ANNOTATION, 4, 1),
 ];
 
 /// The L1 cases the driver refuses, with the reason. The loop over a string
@@ -1225,7 +1224,6 @@ reason! {
     a_str_for_a_parameter_without_annotation_is_refused => STR_FOR_AN_UNANNOTATED_PARAMETER, "str_for_an_int", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n? greet(1)\n", 3, 3, "fn greet(name)\n    return name\n? greet(\"Ann\")\n", 3, 9];
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     a_function_defined_inside_a_block_of_the_top_level_is_refused => NESTED_FUNCTION, "nested_function", ["let c = 1\nif c != 0:\n    fn inner():\n        return 1\n    inner()\n", 3, 5];
-    a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let maybe: int? = null\n", 1, 1];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];
     a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? chr(65)\n", 1, 3, "? ord(\"a\")\n", 1, 3];
 }

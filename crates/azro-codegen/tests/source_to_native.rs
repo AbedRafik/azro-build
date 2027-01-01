@@ -542,6 +542,7 @@ case!(nullable_narrowing, "nullable_narrowing");
 case!(nullable_result, "nullable_result");
 
 case!(nullable_default, "nullable_default");
+case!(syntax_type_annotations, "syntax_type_annotations");
 // AZ-0161: the interpolated string of the corpus, against its recording.
 case!(
     string_interpolation_compiles_from_source,
@@ -1260,7 +1261,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// reason `STR_CONDITION` left the inventory).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 49);
+    assert_eq!(ACCEPTED.len(), 50);
     assert_eq!(source::ACCEPTED_L1.len(), 94);
 }
 

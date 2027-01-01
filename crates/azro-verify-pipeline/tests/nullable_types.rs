@@ -331,15 +331,34 @@ fn an_unnarrowed_use_is_refused_by_name() {
         "{}",
         diagnostic.message
     );
-    // `str?` and a nested `int??` are refused by the parser before the
-    // translation; `T?` on a module-level binding by the translation.
-    let diagnostic = refused("let maybe: int? = null\n");
-    assert!(
-        diagnostic.message.contains(
-            "a module-level binding annotated `int?`: a function reads it without a narrowing"
+    // An un-narrowed use in the module body and in a function is refused by
+    // name (AZ-0216): the binding annotated `T?` at the top level is read
+    // as `int?` everywhere.
+    for (source, expected) in [
+        (
+            "fn f() -> int?\n    return null\nlet maybe: int? = f()\n? maybe + 1\n",
+            "the value `maybe`, of type `int?`",
         ),
-        "{diagnostic:?}"
-    );
+        (
+            "fn f() -> int?\n    return null\nlet maybe: int? = f()\nif maybe\n    ? 1\n",
+            refusal,
+        ),
+        (
+            "fn f() -> int?\n    return null\nlet maybe: int? = f()\nfor i in maybe..3\n    ? i\n",
+            refusal,
+        ),
+        (
+            "let maybe: int? = null\nfn use()\n    return maybe + 1\n",
+            "the value `maybe`, of type `int?`",
+        ),
+    ] {
+        let diagnostic = refused(source);
+        assert!(
+            diagnostic.message.contains(expected),
+            "{source}{}",
+            diagnostic.message
+        );
+    }
 }
 
 #[test]
@@ -409,5 +428,79 @@ fn the_chain_of_coalesces_and_the_elif_narrow_once() {
         count(source, |op| matches!(op, Op::Unbox { .. })),
         2,
         "{source}"
+    );
+}
+
+/// A module-level binding annotated `T?` (AZ-0216, the decision (574)): every
+/// function that reads it reads the declared union, and the forms of AZ-0208
+/// narrow it there; the module body follows the flow of its own value.
+/// The narrowing holds inside the arm of the test: at the join the name is
+/// the union again, even when the other arm returned (the rule of a join).
+#[test]
+fn a_module_level_binding_annotated_nullable_reaches_every_function_as_the_declared_union() {
+    let source = "let maybe: int? = null\nfn value()\n    return maybe ?? 0\nfn test()\n    if maybe is null\n        return 1\n    else\n        return maybe + 1\n";
+    let text = ir_text(source);
+    assert_eq!(result_of(source, "value"), Type::Int, "{text}");
+    assert_eq!(result_of(source, "test"), Type::Int, "{text}");
+    // One test and one `unbox` in each function; the read keeps its row
+    // `-> dynamic`, the slot holding the box of the null.
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        2,
+        "{text}"
+    );
+    // The test of `test` reads the binding, and its arm reads it again.
+    assert_eq!(
+        text.matches("load.global $global.maybe -> dynamic").count(),
+        3,
+        "{text}"
+    );
+    assert_eq!(text.matches("store.box $global.maybe").count(), 1, "{text}");
+    // The module body follows the flow of its own value: the null certain
+    // there makes `??` the right operand, without a test.
+    let source = "let maybe: int? = null\n? maybe ?? 0\nfn f()\n    return maybe ?? 0\n";
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{source}"
+    );
+}
+
+/// A store to a module-level binding annotated `T?` inside a function is a
+/// rebinding of the name in that function (the flow type of the value): the
+/// other functions still read the declared union, and no function writes the
+/// slot.
+#[test]
+fn a_store_of_a_module_level_nullable_binding_rebinds_the_name_in_its_function_alone() {
+    let source = "let maybe: int? = null\nfn f()\n    maybe = 5\n    return maybe + 1\nfn g()\n    return maybe ?? 0\n";
+    let text = ir_text(source);
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    assert_eq!(result_of(source, "g"), Type::Int, "{text}");
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(text.matches("store.box $global.maybe").count(), 1, "{text}");
+    // After a read the name is declared in the function: a store of another
+    // type is refused by name.
+    let diagnostic =
+        refused("let maybe: int? = null\nfn f()\n    ? maybe ?? 0\n    maybe = \"s\"\n");
+    assert!(
+        diagnostic
+            .message
+            .contains("a value of type `str` assigned to `maybe`, declared `int?`"),
+        "{}",
+        diagnostic.message
     );
 }
