@@ -149,3 +149,21 @@ fn the_comparisons_on_other_types_keep_their_rows() {
     assert_eq!(rows(&text, "seq").len(), 1, "{text}");
     assert_eq!(rows(&text, "beq").len(), 1, "{text}");
 }
+
+/// A `bool` subject of a `match` compares its `true:` arm through the same
+/// row: the arm comes with the comparison of two `bool`s (AZ-0209); a
+/// subject typed `int` beside a `bool` pattern keeps the refusal by name.
+#[test]
+fn a_bool_subject_of_a_match_compares_its_true_arm_through_beq() {
+    let text = text(
+        "fn answer()\n    match 1 < 2:\n        true:\n            return \"yes\"\n        else:\n            return \"no\"\n? answer()\n",
+    );
+    assert_eq!(rows(&text, "beq").len(), 1, "{text}");
+    assert!(text.contains("br %"), "{text}");
+    refused(
+        "fn f(n)\n    match n:\n        true:\n            ? \"yes\"\n",
+        "the operator `==` on a `bool`",
+        3,
+        9,
+    );
+}

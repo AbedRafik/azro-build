@@ -407,10 +407,15 @@ pub struct AzroThread {
     /// root structure the `rooted<T>` handles name and the collector scans.
     roots: RootStructure,
     /// Appended after the roots (M6): the mutator context of the managed heap,
-    /// once R1 has bound this thread; `None` before and on a target that has
-    /// no heap.
+    /// once R1 has bound this thread; `None` before, on a target that has no
+    /// heap, and again once [`AzroThread::take_mutator`] took it at R2.
     #[cfg(all(unix, feature = "managed-heap"))]
     mutator: Option<Box<heap::MutatorContext>>,
+    /// Set when [`AzroThread::take_mutator`] took the context: the state was
+    /// unbound, the ABI invalidates it at R2, and a rebinding is refused by
+    /// name (AZ-0206).
+    #[cfg(all(unix, feature = "managed-heap"))]
+    unbound: bool,
 }
 
 impl AzroThread {
@@ -427,6 +432,8 @@ impl AzroThread {
             roots: RootStructure::new(),
             #[cfg(all(unix, feature = "managed-heap"))]
             mutator: None,
+            #[cfg(all(unix, feature = "managed-heap"))]
+            unbound: false,
         }
     }
 
@@ -450,10 +457,42 @@ impl AzroThread {
         self.mutator = Some(mutator);
     }
 
-    /// The mutator context of this thread, when it is bound to the heap.
+    /// Takes the mutator context off this state, as [`heap::unbind`] does
+    /// (AZ-0206): the one place the context leaves the state. From then on the
+    /// state serves nothing, and a rebinding is refused by name: the ABI
+    /// invalidates a thread state at R2. `None` when the state holds no
+    /// context, and then nothing is marked: the unbinding of a state that was
+    /// never bound leaves it as it is.
+    #[cfg(all(unix, feature = "managed-heap"))]
+    pub(crate) fn take_mutator(&mut self) -> Option<Box<heap::MutatorContext>> {
+        let taken = self.mutator.take();
+        self.unbound |= taken.is_some();
+        taken
+    }
+
+    /// Whether this state was unbound (AZ-0206).
+    #[cfg(all(unix, feature = "managed-heap"))]
+    pub(crate) fn was_unbound(&self) -> bool {
+        self.unbound
+    }
+
+    /// The mutator context of this thread, while it is bound to the heap.
     #[cfg(all(unix, feature = "managed-heap"))]
     pub(crate) fn mutator_mut(&mut self) -> Option<&mut heap::MutatorContext> {
         self.mutator.as_deref_mut()
+    }
+}
+
+impl Drop for AzroThread {
+    /// A bound state that is dropped without its R2 unbinds itself (AZ-0205):
+    /// its buffers reach the collector before its context is freed, and its
+    /// entry is marked, so that it holds no pause. R2 unbinds before the drop
+    /// and finds nothing here. Without this, the marking at the end of the
+    /// thread (the drop of `HELD` in `heap/state.rs`) would let the next pause
+    /// proceed without the remembered-set entries of the dropped state, which
+    /// are flushed only with its context.
+    fn drop(&mut self) {
+        heap::unbind(self);
     }
 }
 

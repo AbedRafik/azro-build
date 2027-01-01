@@ -119,6 +119,17 @@ mod in_the_subset {
         runs("? \"hello\"", "hello\n");
     }
 
+    /// AZ-0170: the null value, `??` and `is null` run natively, as the
+    /// recordings of the corpus cases `syntax_null_coalesce` and `null_value`.
+    #[test]
+    fn test_null_coalesce() {
+        runs("let x = null\nlet y = x ?? \"default\"\n? y\n", "default\n");
+        runs(
+            "let x = null\n? x is null\n? x is not null\n? [null]\n",
+            "true\nfalse\n[null]\n",
+        );
+    }
+
     /// AZ-0171: the five methods of a string value run natively, as the
     /// recording of the corpus case `syntax_string_methods`; on a binding
     /// typed `str`, with a non-ASCII string counted in scalar values and the
@@ -154,6 +165,28 @@ mod in_the_subset {
             ? square(5)
         "#,
             "25\n",
+        );
+    }
+
+    /// A `match` inside a function (AZ-0169): the first arm whose pattern
+    /// equals the subject runs, `else` when none does — the corpus case.
+    #[test]
+    fn test_match_in_a_function() {
+        runs(
+            r#"
+            fn name(n)
+                match n
+                    1
+                        return "one"
+                    2
+                        return "two"
+                    else
+                        return "many"
+            ? name(1)
+            ? name(2)
+            ? name(9)
+        "#,
+            "one\ntwo\nmany\n",
         );
     }
 
@@ -197,21 +230,6 @@ mod outside_the_subset {
         }
         assert!(err.ends_with(NEXT_STEP), "{src}\n{err}");
         assert_eq!(err.matches('→').count(), 1, "{src}\n{err}");
-    }
-
-    #[test]
-    fn test_null_coalesce() {
-        refused(
-            r#"
-            let x = null
-            let y = x ?? "default"
-            ? y
-        "#,
-            "the top level of the file",
-            "the value `none`",
-            1,
-            9,
-        );
     }
 
     #[test]
@@ -543,15 +561,15 @@ mod the_conversions {
         );
     }
 
-    /// `int` of the null value: the value `none` stays outside the subset.
+    /// `int` of the null value: the conversion of the null is refused by name.
     #[test]
     fn test_int_of_null() {
         refused(
             "? int(null)\n",
             "the top level of the file",
-            "the value `none`",
+            "the conversion by `int` of the null value",
             1,
-            7,
+            3,
         );
     }
 

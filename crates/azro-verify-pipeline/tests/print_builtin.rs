@@ -287,7 +287,7 @@ fn a_literal_of_a_kind_the_fragment_lacks_stays_outside_it() {
         ("? 2.5 + 1", "a float literal"),
         ("let x = true", "a boolean literal"),
         ("let x = \"héllo\"", "a string"),
-        ("let x = null", "the value `none`"),
+        ("let x = null", "the value `null`"),
     ] {
         assert_eq!(outside(&show(body)).construct, construct, "{body}");
     }
