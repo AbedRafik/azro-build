@@ -2591,7 +2591,8 @@ fn a_match_on_a_str_subject_runs_natively() {
 }
 
 /// AZ-0169: `else` is optional — a subject no arm equals leaves the
-/// statement with nothing done — and the first equal arm runs alone.
+/// statement with nothing done — and the first equal arm runs alone. The
+/// function returns nothing: each call prints `null`, as `fn_return` records.
 #[test]
 fn a_match_without_else_and_its_first_equal_arm_run_natively() {
     let output = native_source(
@@ -2611,7 +2612,7 @@ fn a_match_without_else_and_its_first_equal_arm_run_natively() {
     );
     assert_eq!(
         stdout_of(&output),
-        "first one\nafter\nafter\n",
+        "first one\nafter\nnull\nafter\nnull\n",
         "{output:?}"
     );
     assert_eq!(stderr_of(&output), "", "{output:?}");
@@ -2619,7 +2620,8 @@ fn a_match_without_else_and_its_first_equal_arm_run_natively() {
 }
 
 /// AZ-0169: the subject is evaluated once — `tick` prints once per
-/// statement, whatever the arm that runs.
+/// statement, whatever the arm that runs; `f` and `tick` return nothing, so
+/// each call prints `null`.
 #[test]
 fn a_call_subject_of_a_match_is_evaluated_once() {
     let output = native_source(
@@ -2640,7 +2642,7 @@ fn f(n)
     );
     assert_eq!(
         stdout_of(&output),
-        "tick\none\ntick\ntwo\ntick\n",
+        "tick\none\nnull\ntick\ntwo\nnull\ntick\nnull\n",
         "{output:?}"
     );
     assert_eq!(stderr_of(&output), "", "{output:?}");
@@ -2648,7 +2650,8 @@ fn f(n)
 }
 
 /// AZ-0169: `continue` and `break` in an arm leave the loop as in the arm
-/// of an `if`: `i` is `1` when the first arm runs, the second breaks.
+/// of an `if`: `i` is `1` when the first arm runs, the second breaks; `f`
+/// returns nothing, so its call prints `null`.
 #[test]
 fn continue_and_break_in_an_arm_of_a_match_run_natively() {
     let output = native_source(
@@ -2669,13 +2672,14 @@ fn continue_and_break_in_an_arm_of_a_match_run_natively() {
 "#,
         "match_continue_break",
     );
-    assert_eq!(stdout_of(&output), "0\ndone\n", "{output:?}");
+    assert_eq!(stdout_of(&output), "0\ndone\nnull\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
 /// AZ-0169: an element of a list is unboxed to the type of the literal
-/// before the comparison (R16 checks its kind): `two`, `other`.
+/// before the comparison (R16 checks its kind): `two`, `other`; `f` returns
+/// nothing, so each call prints `null`.
 #[test]
 fn a_match_on_an_element_of_a_list_runs_natively() {
     let output = native_source(
@@ -2691,13 +2695,14 @@ fn a_match_on_an_element_of_a_list_runs_natively() {
 "#,
         "match_element_subject",
     );
-    assert_eq!(stdout_of(&output), "two\nother\n", "{output:?}");
+    assert_eq!(stdout_of(&output), "two\nnull\nother\nnull\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
 /// AZ-0169: a negative literal is a constant and a float literal beside an
-/// `int` subject compares as a float: `minus one`, `other`, `other`.
+/// `int` subject compares as a float: `minus one`, `other`, `other`; `f`
+/// returns nothing, so each call prints `null`.
 #[test]
 fn a_negative_and_a_float_literal_of_a_match_run_natively() {
     let output = native_source(
@@ -2717,7 +2722,7 @@ fn a_negative_and_a_float_literal_of_a_match_run_natively() {
     );
     assert_eq!(
         stdout_of(&output),
-        "minus one\nother\nother\n",
+        "minus one\nnull\nother\nnull\nother\nnull\n",
         "{output:?}"
     );
     assert_eq!(stderr_of(&output), "", "{output:?}");
