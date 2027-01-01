@@ -38,6 +38,10 @@ use common::{corpus_dir, fixtures};
 /// driver does not run yet: each waits for its hand-built fixture.
 pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
     (
+        "syntax_null_coalesce",
+        "accepted from source by the native entry (AZ-0170): `??` is a null test through `kind.test` and never a truthiness",
+    ),
+    (
         "fn_return",
         "accepted from source by the native entry (slice R1b): a str crosses a block edge or a function boundary as its box; the driver waits for a hand-built fixture",
     ),
@@ -128,6 +132,10 @@ pub const SOURCE_ONLY_L0: &[(&str, &str)] = &[
 /// floats; slice R1e: the strings compared and printed) and the driver does not run yet: each waits for a hand-built
 /// fixture.
 pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
+    (
+        "null_value",
+        "accepted from source by the native entry (AZ-0170): the literal prints `null`, `is null` is a `kind.test`",
+    ),
     ("for_dict", "the loop over a dict (AZ-0165)"),
     (
         "for_string",
@@ -661,10 +669,6 @@ pub const IMPORT: Reason = Reason::translated(
     "an import of a module the native path does not know (`json`, `string`, `dict`): the imports of `math` (AZ-0121, slice 1) and of `list` (slice 2) are admitted; the other modules of the retired library wait for their services in the runtime (AZ-0066)",
     "is not known to the native path",
 );
-pub const NONE_VALUE: Reason = Reason::translated(
-    "the value `none`, written `null`: it waits for `const.none` and the nullable types; no slice lifts it",
-    "the value `none`",
-);
 pub const MATCH: Reason = Reason::translated(
     "a `match` statement: the translation has no rule for it; no slice lifts it",
     "a `match` statement",
@@ -672,6 +676,20 @@ pub const MATCH: Reason = Reason::translated(
 pub const NESTED_FUNCTION: Reason = Reason::translated(
     "a function defined inside a block of the top level of the file: a function defined inside a function translates since AZ-0168, and reads the locals of its enclosing function by value where it is defined, but a function of the file is declared at the top level alone or inside a function; no slice lifts a definition inside a block of the top level",
     "a nested function definition",
+);
+/// An equality on the null value (AZ-0170): R35 answers `true` for two null
+/// boxes where the retired interpreter stopped with a type error; the
+/// translation refuses it by name until the service refuses as recorded.
+pub const EQ_ON_NULL: Reason = Reason::translated(
+    "an equality on the null value: R35 answers `true` for two null boxes where the interpreter refused; no slice lifts it: the refusal of the service lifts it (AZ-0170)",
+    "on the null value",
+);
+
+/// A condition on a `str` (AZ-0170): the truthiness of a string is outside
+/// the lowering of the native entry (`truthy` on a `str`); no slice lifts it.
+pub const STR_CONDITION: Reason = Reason::translated(
+    "a condition that is a `str`: the truthiness of a string is outside the native entry; no slice lifts it otherwise (AZ-0170)",
+    "a condition that is a `str`",
 );
 pub const ANNOTATION: Reason = Reason::translated(
     "a type annotation other than `int` (`string`, `int?`): the translation admits `int` only; it waits for the annotated types, a `str` value and a nullable type; no slice lifts it",
@@ -711,6 +729,7 @@ const fn refused(name: &'static str, reason: &'static Reason, line: u32, column:
 
 /// The L0 cases the driver refuses, with the reason.
 const REFUSED_L0: &[Refused] = &[
+    refused("syntax_logical_operator_values", &STR_CONDITION, 5, 7),
     refused("fn_arity_error", &ARITY, 7, 3),
     refused("fn_defined_after_binding", &DEFINED_AFTER_BINDING, 4, 1),
     refused("fn_call_undefined", &UNDEFINED_FUNCTION, 2, 3),
@@ -724,9 +743,7 @@ const REFUSED_L0: &[Refused] = &[
         4,
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
-    refused("syntax_logical_operator_values", &NONE_VALUE, 4, 3),
     refused("syntax_match_literal", &MATCH, 3, 5),
-    refused("syntax_null_coalesce", &NONE_VALUE, 2, 5),
     refused("syntax_type_annotations", &ANNOTATION, 3, 1),
 ];
 
@@ -736,11 +753,10 @@ const REFUSED_L0: &[Refused] = &[
 /// string when the five of them translate (AZ-0171): all translate from
 /// source, and their reason retired from the inventory.
 const REFUSED_L1: &[Refused] = &[
+    refused("null_eq_type_error", &EQ_ON_NULL, 2, 3),
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
     refused("booleans", &EQ_ON_BOOL, 10, 3),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
-    refused("null_eq_type_error", &NONE_VALUE, 2, 3),
-    refused("null_value", &NONE_VALUE, 3, 3),
     refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
     refused("parse_chained_comparison", &PARSE_CHAINED_COMPARISON, 1, 9),
     refused("parse_type_before_name", &PARSE_TYPE_DECLARATION, 1, 6),
@@ -1157,6 +1173,8 @@ macro_rules! reason {
 reason! {
     a_call_with_a_wrong_number_of_arguments_is_refused => ARITY, "arity", ["fn add(a, b)\n    a + b\n? add(2)\n", 3, 3];
     a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3];
+    an_equality_on_the_null_value_is_refused_by_name => EQ_ON_NULL, "eq_on_null", ["? null == null\n", 1, 3];
+    a_condition_on_a_str_is_refused => STR_CONDITION, "str_condition", ["? not \"\"\n", 1, 7];
     a_function_defined_after_a_binding_of_its_name_is_refused => DEFINED_AFTER_BINDING, "defined_after_binding", ["h = 5\nfn h()\n    return 1\n? h()\n", 2, 1];
     a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];
     the_operator_plus_on_a_str_is_refused => PLUS_ON_STR, "plus_on_str", ["? 1 + \"1\"\n", 1, 3, "? \"a\" + 1\n", 1, 3];
@@ -1175,7 +1193,6 @@ reason! {
     a_class_inside_a_block_of_the_top_level_is_refused => CLASS, "class", ["let c = 1\nif c != 0:\n    class Point:\n        pass\n", 3, 5];
     a_str_for_a_parameter_without_annotation_is_refused => STR_FOR_AN_UNANNOTATED_PARAMETER, "str_for_an_int", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n? greet(1)\n", 3, 3, "fn greet(name)\n    return name\n? greet(\"Ann\")\n", 3, 9];
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
-    the_value_none_is_refused => NONE_VALUE, "none_value", ["? null\n", 1, 3, "a = null\n? a ?? \"d\"\n", 1, 5];
     a_match_statement_is_refused => MATCH, "match", ["fn name(n)\n    match n\n        1\n            return \"one\"\n", 2, 5];
     a_function_defined_inside_a_block_of_the_top_level_is_refused => NESTED_FUNCTION, "nested_function", ["let c = 1\nif c != 0:\n    fn inner():\n        return 1\n    inner()\n", 3, 5];
     a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];

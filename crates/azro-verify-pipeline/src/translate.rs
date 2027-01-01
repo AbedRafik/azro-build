@@ -2446,7 +2446,7 @@ pub fn describe_expr(expr: &Expr) -> String {
         ExprKind::Float(_) => "a float literal",
         ExprKind::Bool(_) => "a boolean literal",
         ExprKind::Str(_) => "a string",
-        ExprKind::None => "the value `none`",
+        ExprKind::None => "the value `null`",
         ExprKind::Name(_) => "a name that is neither a parameter nor a local of the function",
         ExprKind::BinOp { op, .. } => return format!("the operator `{}`", crate::op_name(*op)),
         ExprKind::UnaryOp { op, .. } => {
@@ -4077,7 +4077,20 @@ impl<'a> Builder<'a> {
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
         let lhs = self.expr(left, script)?;
-        let cond = self.condition_of(lhs.clone(), left.span)?;
+        // The null value is its box, false-y (AZ-0170): the condition of
+        // that left operand is the truthiness of the box.
+        let null_left = self.type_of(&lhs) == Type::None;
+        let lhs = if null_left {
+            self.boxed(&lhs, left.span)
+        } else {
+            lhs
+        };
+        // The null box is never truthy (R15): the condition is `false`.
+        let cond = if null_left {
+            self.compute("k", Op::ConstBool(false), left.span)
+        } else {
+            self.condition_of(lhs.clone(), left.span)?
+        };
         let at = self.lines.position(span.start);
         let loc = self.lines.loc(span.start);
         let cond_local = self.fresh_name(".cond");
@@ -4106,6 +4119,13 @@ impl<'a> Builder<'a> {
         let mark = script.mark();
         self.start(right_label);
         let rhs = self.expr(right, script)?;
+        // The null value on the right is its box too.
+        let null_right = self.type_of(&rhs) == Type::None;
+        let rhs = if null_right {
+            self.boxed(&rhs, right.span)
+        } else {
+            rhs
+        };
         // A function value is no operand of a logical operator either: the
         // left one is refused by `condition_of`, and the right one by name
         // here, as beside a binary operator, and not by the verifier of the
@@ -4126,9 +4146,11 @@ impl<'a> Builder<'a> {
         let lhs_ty = self.type_of(&lhs);
         let rhs_ty = self.type_of(&rhs);
         let same = !lhs_unknown && !rhs_unknown && lhs_ty == rhs_ty;
+        // The null value enters as its box: the paths give two boxes of two
+        // kinds, and the result is a box (AZ-0170).
         let ty = if same {
             lhs_ty.clone()
-        } else if lhs_unknown || rhs_unknown {
+        } else if lhs_unknown || rhs_unknown || null_left || null_right {
             Type::Dynamic
         } else {
             union_of(
@@ -4140,7 +4162,7 @@ impl<'a> Builder<'a> {
                 outside
             })?
         };
-        let right_arg = if same {
+        let right_arg = if same || null_right {
             rhs.clone()
         } else {
             self.boxed_as(&rhs, ty.clone(), right.span)
@@ -4149,7 +4171,7 @@ impl<'a> Builder<'a> {
         let right_tail = self.take(after_right);
         let right_events = script.cut(mark);
         self.start(short_label);
-        let short_arg = if same {
+        let short_arg = if same || null_left {
             lhs.clone()
         } else {
             self.boxed_as(&lhs, ty.clone(), left.span)
@@ -6500,6 +6522,35 @@ impl<'a> Builder<'a> {
                 op,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
             );
+            // An equality on the null value is refused by name (AZ-0170): the
+            // retired interpreter stops with a type error on it, and R35
+            // answers `true` for two null boxes today, so a program that
+            // reached it would print another answer than its recording;
+            // `is null` tests the null.
+            if matches!(op, BinOp::Eq | BinOp::Ne) && (lty == Type::None || rty == Type::None) {
+                return Err(Outside::new(
+                    &format!(
+                        "the operator `{}` on {}: the equality of null values is a type error, \
+                         and `is null` tests the null",
+                        crate::op_name(op),
+                        describe_type(&Type::None)
+                    ),
+                    span,
+                ));
+            }
+            // Any other operator on the null value is refused by name
+            // (AZ-0170): the arithmetic and the comparisons have no
+            // operation for it, and the run time would refuse the box.
+            if matches!(lty, Type::None) || matches!(rty, Type::None) {
+                return Err(Outside::new(
+                    &format!(
+                        "the operator `{}` on {}",
+                        crate::op_name(op),
+                        describe_type(&Type::None)
+                    ),
+                    span,
+                ));
+            }
             // AZ-0099, slice 4e: `==` and `!=` on two boxes are `dyn.binop`
             // with the code `AZOP_EQ` or `AZOP_NE`, which the backend lowers
             // through R35: the equality of two lists is element-wise, of two
@@ -6690,6 +6741,156 @@ impl<'a> Builder<'a> {
             OperatorCode::IsNot
         };
         Ok(self.compute_typed("t", Op::DynBinop { op: code, lhs, rhs }, Type::Bool, span))
+    }
+
+    /// `x is null` and `x is not null`, the literal at one side (AZ-0170,
+    /// the decision (564)): a `kind.test` on the kind `AZVK_NONE` of the box
+    /// of the other operand, negated by `is not`. Any other `is` keeps R34
+    /// ([`Self::identity`]). Inside a `mem explicit` function the form is
+    /// refused by name, as `is` on two boxes is.
+    fn null_test(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_refusal("`is null`", "value of the managed heap"),
+                span,
+            ));
+        }
+        let other = if matches!(right.node, ExprKind::None) {
+            left
+        } else {
+            right
+        };
+        let operand = self.element_box(other, script)?;
+        let test = self.compute_typed(
+            "t",
+            Op::KindTest {
+                operand,
+                kind: azro_ir::Kind::None,
+            },
+            Type::Bool,
+            span,
+        );
+        if op == BinOp::Is {
+            return Ok(test);
+        }
+        // The negation of a bool is a comparison with `false`, as `not x` is.
+        let no = self.compute("k", Op::ConstBool(false), span);
+        Ok(self.compute(
+            "t",
+            Op::Binary {
+                op: BinaryOp::BEq,
+                lhs: test,
+                rhs: no,
+            },
+            span,
+        ))
+    }
+
+    /// `a ?? b` (AZ-0170, the decision (564)): a null test and never a
+    /// truthiness. A left operand whose type is known and is neither the null
+    /// value nor a box is the result, without a test. Otherwise `kind.test`
+    /// on the box of the left value branches: the right operand is evaluated
+    /// on the path of the null alone, and the two paths give their boxes to
+    /// the block of the end, as a logical operator does ([`Self::logical`]).
+    fn null_coalesce(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if self.explicit {
+            return Err(Outside::new(
+                &managed_refusal("`??` on a box", "value of the managed heap"),
+                span,
+            ));
+        }
+        let value = self.expr(left, script)?;
+        let lhs_unknown = self.unknown.contains(&value);
+        let null_or_box = matches!(
+            self.type_of(&value),
+            Type::None | Type::Dynamic | Type::Union(_)
+        );
+        if !lhs_unknown && !null_or_box {
+            return Ok(value);
+        }
+        let lhs = if self.is_box(&value) {
+            value
+        } else {
+            self.boxed(&value, left.span)
+        };
+        let test = self.compute_typed(
+            "t",
+            Op::KindTest {
+                operand: lhs.clone(),
+                kind: azro_ir::Kind::None,
+            },
+            Type::Bool,
+            span,
+        );
+        let at = self.lines.position(span.start);
+        let loc = self.lines.loc(span.start);
+        let cond_local = self.fresh_name(".coalesce");
+        script.local(&cond_local, at);
+        let right_label = self.fresh_label();
+        let short_label = self.fresh_label();
+        let end = self.fresh_label();
+        self.terminate(Terminator::Br {
+            cond: test,
+            then_edge: Edge {
+                target: right_label.clone(),
+                args: Vec::new(),
+            },
+            else_edge: Edge {
+                target: short_label.clone(),
+                args: Vec::new(),
+            },
+            loc,
+        });
+        let before = self.env.clone();
+        let mark = script.mark();
+        self.start(right_label);
+        let rhs = self.expr(right, script)?;
+        let rhs_unknown = self.unknown.contains(&rhs);
+        let rhs = if self.is_box(&rhs) {
+            rhs
+        } else {
+            self.boxed(&rhs, right.span)
+        };
+        let after_right = self.fresh_label();
+        let right_tail = self.take(after_right);
+        let right_events = script.cut(mark);
+        self.start(short_label);
+        let after_short = self.fresh_label();
+        let short_tail = self.take(after_short);
+        let short_events = script.cut(mark);
+        let merged = self.fresh_value("v");
+        self.types.insert(merged.clone(), Type::Dynamic);
+        if lhs_unknown || rhs_unknown {
+            self.unknown.insert(merged.clone());
+        }
+        let jump = |args| Terminator::Jump {
+            target: end.clone(),
+            args,
+            loc,
+        };
+        self.close(right_tail, jump(vec![rhs]));
+        self.close(short_tail, jump(vec![lhs]));
+        self.start(end);
+        self.current.params = vec![Param {
+            name: merged.clone(),
+            ty: Type::Dynamic,
+        }];
+        self.env = before;
+        script.branch(&cond_local, right_events, short_events, Vec::new(), at);
+        Ok(merged)
     }
 
     /// The box of an element of a list: the null value is its box, a box is
@@ -7523,6 +7724,11 @@ impl<'a> Builder<'a> {
         let mut keys = Vec::with_capacity(entries.len());
         let mut values = Vec::with_capacity(entries.len());
         for (key, value) in entries {
+            // A null value is no key of a dict (AZ-0170, the decision (564)):
+            // the hash of its kind is not decided.
+            if matches!(key.node, ExprKind::None) {
+                return Err(Outside::new("a null value as a key of a dict", key.span));
+            }
             let key_box = self.element_box(key, script)?;
             // A tuple is unhashable (AZ-0159): refused by name.
             if self.tuples.contains(&key_box) {
@@ -10001,12 +10207,6 @@ impl<'a> Builder<'a> {
             ));
         };
         let value = match print_literal(arg) {
-            Some(Op::ConstNone) if self.executable() => {
-                return Err(Outside::new(
-                    "the value `none` written as a literal, which the native entry does not translate",
-                    arg.span,
-                ));
-            }
             Some(op) => self.compute("k", op, arg.span),
             None => self.expr(arg, script)?,
         };
@@ -10135,6 +10335,35 @@ impl<'a> Builder<'a> {
                     IrUnaryOp::INeg
                 };
                 Ok(self.compute("t", Op::Unary { op, operand }, span))
+            }
+            // The null value (AZ-0170, the decision (564)): the constant,
+            // which the lowering gives as the box `AZVK_NONE`.
+            ExprKind::None if self.executable() => {
+                // A null inside a `mem explicit` function is refused by name,
+                // as a list construct is: the explicit domain holds owners and
+                // references alone.
+                if self.explicit {
+                    return Err(Outside::new(
+                        &managed_refusal("the null value", "value of the managed heap"),
+                        expr.span,
+                    ));
+                }
+                Ok(self.compute("k", Op::ConstNone, expr.span))
+            }
+            // `a ?? b`: a null test and never a truthiness.
+            ExprKind::NullCoalesce { left, right } if self.executable() => {
+                self.null_coalesce(left, right, expr.span, script)
+            }
+            // `x is null` and `x is not null`, the literal at one side: a
+            // `kind.test` on the kind. Any other `is` operand keeps R34.
+            ExprKind::BinOp {
+                left,
+                op: op @ (BinOp::Is | BinOp::IsNot),
+                right,
+            } if self.executable()
+                && matches!(right.node, ExprKind::None) != matches!(left.node, ExprKind::None) =>
+            {
+                self.null_test(*op, left, right, expr.span, script)
             }
             ExprKind::BinOp { left, op, right }
                 if self.executable() && matches!(op, BinOp::And | BinOp::Or) =>
