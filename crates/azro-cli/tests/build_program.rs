@@ -1,0 +1,259 @@
+//! `azroc build` and `azroc run` of a program of several files (AZ-0307):
+//! three files with two imports build ONE executable, which runs the whole
+//! program; `azroc run` of the same entry prints what the program prints;
+//! the folder of the objects is gone after the build, the work folder being
+//! temporary as for one file; a file alone keeps its output path and its
+//! message; a program refused by the discovery or by the translation of one
+//! of its units builds nothing and runs nothing, naming the file at fault.
+
+#![cfg(feature = "llvm23-1")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// `mathx.az`: `add`, which the unit exports.
+const MATHX: &str = "fn add(a: int, b: int) -> int:\n    a + b\n\nexport add\n";
+
+/// `util.az`: it imports `mathx` for `add`, which `greet` calls, and exports
+/// `greet`.
+const UTIL: &str = "import mathx\n\nfn greet(name: str) -> str:\n    let n = mathx.add(2, 3)\n    \
+                    $\"Hello, $name! ${n}\"\n\nexport greet\n";
+
+/// `main.az`: it imports `util` and calls `util.greet("world")`.
+const MAIN: &str = "import util\n\n? util.greet(\"world\")\n";
+
+/// What the program of the three files prints.
+const LINES: &str = "Hello, world! 5\n";
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("azroc-build-program-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("the temporary folder");
+    dir
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\r', "")
+}
+
+/// Writes the program of three files into `dir`: `mathx.az`, `util.az` and
+/// the entry `main.az`, which it returns.
+fn three_files(dir: &Path) -> PathBuf {
+    fs::write(dir.join("mathx.az"), MATHX).expect("the unit is written");
+    fs::write(dir.join("util.az"), UTIL).expect("the unit is written");
+    let entry = dir.join("main.az");
+    fs::write(&entry, MAIN).expect("the entry is written");
+    entry
+}
+
+/// `azroc` with `args`, with piped streams.
+fn azroc(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_azroc"))
+        .args(args)
+        .output()
+        .expect("`azroc` runs")
+}
+
+/// The names of the entries of `dir`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("the folder is read")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The names of the folders of the work files a build of this process left
+/// in the folder of temporary files: `azroc build` names each after the
+/// process that builds.
+fn work_folders_left() -> Vec<String> {
+    let prefix = format!("azroc-build-{}-", std::process::id());
+    fs::read_dir(std::env::temp_dir())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(&prefix))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The stop condition of the multi-file build: `azroc build` of an entry
+/// that imports a file which imports another builds ONE executable from the
+/// three files, and running it prints the lines of the program, the result
+/// of a call that crosses the two imports. The folder of the program holds
+/// the three sources and the executable alone.
+#[test]
+fn build_of_three_files_with_two_imports_writes_one_executable_that_runs() {
+    let dir = temp_dir("three");
+    let entry = three_files(&dir);
+    let output = dir.join("program");
+    let built = azroc(&[
+        "build",
+        entry.to_str().expect("a UTF-8 path"),
+        "-o",
+        output.to_str().expect("a UTF-8 path"),
+    ]);
+    let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
+    assert!(
+        built.status.success(),
+        "`azroc build` exits 0: {stdout}{stderr}"
+    );
+    assert_eq!(stdout, format!("built {}\n", output.display()));
+    assert!(stderr.is_empty(), "no diagnostic: {stderr}");
+    assert!(output.is_file(), "the executable is written");
+    assert_eq!(
+        entries(&dir),
+        ["main.az", "mathx.az", "program", "util.az"],
+        "one executable, and no object beside the sources"
+    );
+    let outcome = Command::new(&output).output().expect("the executable runs");
+    assert_eq!(text(&outcome.stdout), LINES);
+    assert!(outcome.status.success(), "{outcome:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `azroc run` of the program of three files prints what the program
+/// prints, and nothing else.
+#[test]
+fn run_of_three_files_with_two_imports_prints_what_the_program_prints() {
+    let dir = temp_dir("three-run");
+    let entry = three_files(&dir);
+    let run = azroc(&["run", entry.to_str().expect("a UTF-8 path")]);
+    let (stdout, stderr) = (text(&run.stdout), text(&run.stderr));
+    assert_eq!(stdout, LINES, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The objects are written in a temporary work folder, as the object of one
+/// file is, and the folder is gone after the build. The build runs in this
+/// process: the folders of the work files it may leave carry the name of
+/// this process.
+#[test]
+fn the_object_folder_is_gone_after_the_build() {
+    let dir = temp_dir("objects");
+    let entry = three_files(&dir);
+    let source = fs::read_to_string(&entry).expect("the entry is read");
+    let output = dir.join("program");
+    let built =
+        azro_cli::native::build(&entry, &source, Some(&output)).expect("the build succeeds");
+    assert_eq!(built, output);
+    assert!(output.is_file(), "the executable is written");
+    assert!(
+        work_folders_left().is_empty(),
+        "no work folder of a build of this process remains: {:?}",
+        work_folders_left()
+    );
+    assert_eq!(
+        entries(&dir),
+        ["main.az", "mathx.az", "program", "util.az"],
+        "nothing was written beside the sources but the executable"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A file without an import of a file is a program of one unit on the same
+/// route: `azroc build` keeps its output path (next to the source by default,
+/// the path given with `-o` otherwise) and its message, and the executable
+/// runs the program.
+#[test]
+fn build_of_a_single_file_keeps_its_output_path_and_its_message() {
+    let dir = temp_dir("single");
+    let file = dir.join("single.az");
+    fs::write(&file, "fn inc(x: int) -> int:\n    x + 1\n\n? inc(1)\n")
+        .expect("the file is written");
+    let path = file.to_str().expect("a UTF-8 path");
+
+    let built = azroc(&["build", path]);
+    let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
+    assert!(built.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout, format!("built {}\n", dir.join("single").display()));
+    let default = dir.join("single");
+    assert!(default.is_file(), "the executable is next to the source");
+    let outcome = Command::new(&default)
+        .output()
+        .expect("the executable runs");
+    assert_eq!(text(&outcome.stdout), "2\n");
+
+    let output = dir.join("out").join("program");
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
+    assert!(built.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout, format!("built {}\n", output.display()));
+    assert!(output.is_file(), "the executable is where `-o` names it");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A program the discovery refuses builds nothing and runs nothing: the
+/// diagnostic of the discovery names its file, and the failure counts the
+/// errors.
+#[test]
+fn a_program_the_discovery_refuses_builds_and_runs_nothing() {
+    let dir = temp_dir("unresolved");
+    let entry = three_files(&dir);
+    fs::write(&entry, "import nope\n\n? 1\n").expect("the entry is written");
+    let output = dir.join("program");
+    let built = azroc(&[
+        "build",
+        entry.to_str().expect("a UTF-8 path"),
+        "-o",
+        output.to_str().expect("a UTF-8 path"),
+    ]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        text(&built.stdout).is_empty(),
+        "nothing on the output stream"
+    );
+    assert!(
+        stderr.contains("main.az:1:1: error[E-IMPORT-UNRESOLVED]: `nope` names no file")
+            && stderr.contains("error: the units of the program cannot be discovered (1 error)"),
+        "{stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
+
+    let run = azroc(&["run", entry.to_str().expect("a UTF-8 path")]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(text(&run.stdout).is_empty(), "nothing runs");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A construct outside the subset in a unit that is not the entry refuses
+/// the program with the file of that unit and the position of the construct;
+/// nothing is built.
+#[test]
+fn a_construct_outside_the_subset_in_a_unit_refuses_the_program_with_its_file() {
+    let dir = temp_dir("outside");
+    let entry = three_files(&dir);
+    let util = dir.join("util.az");
+    fs::write(
+        &util,
+        "import mathx\n\nfn show():\n    for x in \"a\" + \"b\"\n        ? x\n\nexport show\n",
+    )
+    .expect("the unit is written");
+    fs::write(&entry, "import util\n\n? util.show()\n").expect("the entry is written");
+    let output = dir.join("program");
+    let built = azroc(&[
+        "build",
+        entry.to_str().expect("a UTF-8 path"),
+        "-o",
+        output.to_str().expect("a UTF-8 path"),
+    ]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the function `show`, which is outside the subset the native compiler builds"
+        ) && stderr.contains(&format!("in {}:", util.display())),
+        "{stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
+    let _ = fs::remove_dir_all(&dir);
+}

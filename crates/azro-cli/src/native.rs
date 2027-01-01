@@ -9,7 +9,12 @@
 //! file is verified once: [`run_file`] compiles it to a temporary executable
 //! and runs it, and [`build`] writes the executable. A file outside the subset
 //! the native entry translates is refused, with the construct and its
-//! position; the interpreter is never a route (slice R5). A function declared
+//! position; the interpreter is never a route (slice R5). Every entry the
+//! gate admits is a program ([`azro_codegen::program`], AZ-0307): a file
+//! without an import of a file is a program of one unit, and the units an
+//! entry imports are discovered, gated once each and translated with the
+//! interfaces of their dependencies before each is lowered into one object;
+//! the objects are linked into the one executable. A function declared
 //! `mem explicit` goes through the publication of the ownership analysis
 //! (AZ-0145): the native entry translates the file with the analysis, refuses
 //! a function the analysis refuses with every diagnostic and its position,
@@ -319,9 +324,10 @@ fn compile(
 /// slice 1b): its Typed IR, under the name of the source ([`stem`]), and the
 /// publication of each `mem explicit` function, the verdict of the ownership
 /// analysis with the correspondence the lowering of its releases reads
-/// ([`azro_codegen::compile_slice_with_releases`]). One translation for every
-/// route, the native entry of [`compile`] and the static answer of
-/// [`static_answer`]; it needs no LLVM.
+/// ([`azro_codegen::compile_slice_with_releases`]). One translation for the
+/// static answer of [`static_answer`], which needs no codegen; the native
+/// entry of [`compile`] translates the program of the entry through the
+/// driver over the units, which does the same for the entry.
 ///
 /// `gate` is the answer of the verification gate on `module` when the caller
 /// ran it and found the file admitted ([`build`], [`run_file`], `check`,
@@ -441,11 +447,73 @@ pub fn static_answer(
     Ok(translated)
 }
 
+/// The refusal of the driver over the units
+/// ([`azro_codegen::program`]), in the form of the commands: the diagnostics
+/// of the discovery on the error stream, then the failure; the report of the
+/// gate as `run` and `build` print it, then their refusal; a construct
+/// outside the subset and an ownership refusal as [`outside`] and
+/// [`ownership`] state them, each for the file of its unit. The entry is
+/// refused by the commands before the driver ([`build`], [`run_file`]): the
+/// gate of another unit, or the discovery, refuses the program here.
+#[cfg(feature = "llvm23-1")]
+fn program_refusal(error: &azro_codegen::ProgramError) -> Failure {
+    use azro_codegen::ProgramError;
+    let consequence = NOTHING_BUILT_NOTHING_RUNS;
+    match error {
+        ProgramError::Discovery(diagnostics) => {
+            for diagnostic in diagnostics {
+                let line = azro_pkg::sanitize_terminal_text(&diagnostic.to_string(), 4096);
+                eprintln!("{line}");
+            }
+            Failure::new(format!(
+                "the units of the program cannot be discovered ({} error{}); {consequence}",
+                diagnostics.len(),
+                if diagnostics.len() == 1 { "" } else { "s" }
+            ))
+            .with_next_step(
+                "read the diagnostics above from the first: each names its file, its position and \
+                 its message; correct the program, then rerun the command"
+                    .to_owned(),
+            )
+        }
+        ProgramError::Source { file, message } => Failure::new(format!(
+            "the unit {} cannot be read or parsed: {message}; {consequence}",
+            file.display()
+        ))
+        .with_next_step("check the file, then rerun the command".to_owned()),
+        ProgramError::Gate { file, report } => {
+            print_report(report, false);
+            refusal(file, report, consequence)
+        }
+        ProgramError::Translate {
+            file,
+            error: TranslateError::Outside(diagnostics),
+        } => outside(file, diagnostics, None),
+        ProgramError::Translate {
+            file,
+            error: TranslateError::Ownership(refusal),
+        } => ownership(file, refusal, consequence),
+        ProgramError::Interface { file, message } => Failure::new(format!(
+            "the interface of the unit {} cannot be read: {message}; {consequence}",
+            file.display()
+        ))
+        .with_next_step(
+            "an error of the compiler: report it with the file and the program".to_owned(),
+        ),
+    }
+}
+
 /// Compiles the parsed file `module` to the executable `output` (next to the
-/// source when `None`). `gate` is the answer of the verification gate on
-/// `module` when the caller ran it ([`run_file`], [`build`]): the translation
-/// takes it and runs no gate. Without it the translation runs the gate itself
-/// on a verified file.
+/// source when `None`): the program of `input` goes through the driver over
+/// the units ([`azro_codegen::program`]), a file without an import of a file
+/// as a program of one unit, so that every entry takes the same route: the
+/// units discovered, gated once each, translated with the interfaces of
+/// their dependencies, lowered each with its role into one object and linked
+/// into one executable. `gate` is the answer of the verification gate on
+/// `module` when the caller ran it ([`run_file`], [`build`]): the entry
+/// takes it and goes through the gate no more; without it, the translation
+/// of a verified entry runs the gate itself. The warnings of the discovery
+/// go to the error stream: the output stream is the program's.
 #[cfg(feature = "llvm23-1")]
 fn compile(
     input: &Path,
@@ -454,36 +522,22 @@ fn compile(
     gate: Option<&FileReport>,
     output: Option<&Path>,
 ) -> Result<PathBuf, Failure> {
-    let stem = stem(input);
     let output = output.map_or_else(|| default_output(input), Path::to_path_buf);
-    let translated = translate(input, module, source, gate).map_err(|error| match error {
-        TranslateError::Outside(diagnostics) => outside(input, &diagnostics, None),
-        // The refusal of `run` and `build`: their consequence is the one
-        // they always stated.
-        TranslateError::Ownership(refusal) => {
-            ownership(input, &refusal, NOTHING_BUILT_NOTHING_RUNS)
-        }
-    })?;
+    let translated = azro_codegen::program::translate_program_admitted(input, source, module, gate)
+        .map_err(|error| program_refusal(&error))?;
+    for warning in &translated.warnings {
+        let line = azro_pkg::sanitize_terminal_text(&warning.to_string(), 4096);
+        eprintln!("{line}");
+    }
     let work = temp("build");
     std::fs::create_dir_all(&work)
         .map_err(|error| Failure::new(format!("cannot create {}: {error}", work.display())))?;
     let options = azro_codegen::CompileOptions {
         optimization: Default::default(),
         out_dir: work.clone(),
-        stem,
+        stem: stem(input),
         target_triple: None,
     };
-    let compiled = azro_codegen::compile_slice_with_releases(
-        &translated.module,
-        &translated.explicit,
-        &options,
-    )
-    .map_err(|error| {
-        Failure::new(format!(
-            "the native compiler refused {}: {error}",
-            input.display()
-        ))
-    })?;
     let runtime = azro_codegen::link::locate_runtime_staticlib().map_err(|message| {
         Failure::new(format!(
             "the runtime library of the native entry is not found: {message}"
@@ -493,8 +547,30 @@ fn compile(
                 .to_owned(),
         )
     })?;
-    azro_codegen::link::link_executable(&compiled.object_path, &runtime, &output)
-        .map_err(|error| Failure::new(format!("cannot link {}: {error:?}", output.display())))?;
+    azro_codegen::program::compile_program(&translated, &options, &runtime, &output).map_err(
+        |error| match error {
+            azro_codegen::program::ProgramCodegenError::Codegen { unit, error } => {
+                // The entry as the command was given it; a unit the discovery
+                // found, under the root of the program.
+                let file = if translated
+                    .units
+                    .last()
+                    .is_some_and(|last| last.path == unit)
+                {
+                    input.to_path_buf()
+                } else {
+                    translated.root.join(unit)
+                };
+                Failure::new(format!(
+                    "the native compiler refused {}: {error}",
+                    file.display()
+                ))
+            }
+            azro_codegen::program::ProgramCodegenError::Link(error) => {
+                Failure::new(format!("cannot link {}: {error:?}", output.display()))
+            }
+        },
+    )?;
     let _ = std::fs::remove_dir_all(&work);
     Ok(output)
 }
