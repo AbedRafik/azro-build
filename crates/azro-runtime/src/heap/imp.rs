@@ -66,6 +66,9 @@ pub fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
     state::initialize(heap_bytes)
 }
 
+/// The cause of the refusal of a rebinding of an unbound state (AZ-0206).
+const UNBOUND_STATE: &str = "a state that was unbound: the ABI invalidates it at R2";
+
 /// Binds the thread of `ctx` as a mutator of the heap (the edge of R1). The
 /// thread state must not move until [`unbind`] on the same thread: the
 /// collector knows the thread by the address of its state. A thread state
@@ -74,7 +77,8 @@ pub fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
 /// the next pause wait for a parking that never comes. One bound state per
 /// thread (AZ-0197): a thread that holds a bound state already is refused a
 /// second one with [`HeapError::Unavailable`] naming the cause, and the
-/// first state stays bound.
+/// first state stays bound. A state that was unbound is refused a rebinding
+/// by its real cause (AZ-0206): the ABI invalidates a thread state at R2.
 pub fn bind(ctx: &mut AzroThread) -> Result<(), HeapError> {
     if ctx.mutator_mut().is_some() {
         return Err(fail(
@@ -82,13 +86,22 @@ pub fn bind(ctx: &mut AzroThread) -> Result<(), HeapError> {
             HeapError::Runtime("the thread is bound to the managed heap already".to_owned()),
         ));
     }
+    if ctx.was_unbound() {
+        return Err(fail(
+            ctx,
+            HeapError::Unavailable {
+                cause: Some(UNBOUND_STATE),
+            },
+        ));
+    }
     state::bind(ctx).map_err(|error| fail(ctx, error))
 }
 
-/// Ends the mutator of the thread of `ctx` (the edge of R2): its buffers are
-/// flushed into the collector, and from the call no pause waits for the
-/// state (AZ-0197) and its entries answer `HeapError::Unavailable`.
-/// [`shutdown`] follows.
+/// Ends the mutator of the thread of `ctx` (the edge of R2): its mutator
+/// context is taken off the state, its buffers are flushed into the
+/// collector, and from the call no pause waits for the state (AZ-0197), its
+/// entries answer `HeapError::Unavailable` and a rebinding is refused by name
+/// (AZ-0206). [`shutdown`] follows.
 pub fn unbind(ctx: &mut AzroThread) {
     state::unbind(ctx);
 }

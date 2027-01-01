@@ -1,11 +1,12 @@
 //! The tests of the lifecycle of the managed heap of a process (AZ-0179,
-//! AZ-0197).
+//! AZ-0197, AZ-0205, AZ-0206).
 //!
 //! The heap of a process starts once: a start while it lives is idempotent
 //! (the heap and its size stay as they are), and a start after its shutdown
 //! is refused at once, by name, before any lock, join or collection. One
 //! thread holds one bound state: a second one is refused by name, and a
-//! state that was unbound holds no pause. A call that does not return would
+//! state that was unbound, or whose thread ended, holds no pause; an unbound
+//! state is refused a rebinding by its real cause. A call that does not return would
 //! hang its process for ever, so every scenario here runs in a child process
 //! under a watchdog the test controls: the child prints each step it enters
 //! and the time the step took, a watchdog of the child ends the process with
@@ -40,6 +41,10 @@ const ONE_BOUND_STATE_PER_THREAD: &str =
 /// A heap large enough that the few allocations of a scenario never ask
 /// for a collection: the pause of a scenario is the one it requests.
 const HEAP_BYTES: usize = 8 * 1024 * 1024;
+
+/// The refusal of a rebinding of an unbound state (AZ-0206), as the cause of
+/// `HeapError::Unavailable`.
+const UNBOUND_STATE: &str = "a state that was unbound: the ABI invalidates it at R2";
 
 /// What a start that returns at once may take: the workers of a heap that
 /// stops are joined in milliseconds, under a watchdog of 10 s of their own.
@@ -537,4 +542,177 @@ fn a_second_bound_state_on_one_thread_is_refused_in_the_process_of_the_tests() {
         second.text,
         format!("internal error: {ONE_BOUND_STATE_PER_THREAD}")
     );
+}
+
+/// A local of a thread that records the count of mutators when it is
+/// dropped, in the order of the drops: a local declared first is dropped
+/// last, the state among the locals of its thread.
+struct CountOnDrop(Arc<Mutex<Vec<usize>>>);
+impl Drop for CountOnDrop {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(heap::number_of_mutators());
+    }
+}
+
+/// AZ-0205: a thread binds a state, allocates through it and ends, dropping
+/// the state without `unbind`: the drop of the state marks its entry, as an
+/// unbinding marks it, among the locals of the thread and before the thread
+/// ends, and a collection of another thread ends. The probes give the order
+/// of the drops: the local declared after the state is dropped while the
+/// state is still there (one mutator), the local declared before it is
+/// dropped after the state (no mutator left). Before, the entry stayed held
+/// and not parked, and the next pause waited for it for ever.
+#[test]
+fn a_state_dropped_unbound_by_an_ended_thread_holds_no_pause() {
+    in_child_under_watchdog(
+        "a_state_dropped_unbound_by_an_ended_thread_holds_no_pause",
+        || {
+            let drops = Arc::new(Mutex::new(Vec::new()));
+            let probe = Arc::clone(&drops);
+            let probe_again = Arc::clone(&drops);
+            let other = std::thread::Builder::new()
+                .name("other-thread".to_owned())
+                .spawn(move || {
+                    let _before_the_state = CountOnDrop(probe);
+                    let mut ctx = bound(HEAP_BYTES);
+                    let _string =
+                        heap::new_string(&mut ctx, b"dropped with its state").expect("the string");
+                    let _after_the_state = CountOnDrop(probe_again);
+                    step("the end of the thread, its state dropped without an unbinding");
+                })
+                .expect("the other thread starts");
+            other.join().expect("the other thread ends");
+            let at_end = heap::number_of_mutators();
+            let drops = drops
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            step("the binding of a state on this thread");
+            let mut ctx = bound(HEAP_BYTES);
+            let string = heap::new_string(&mut ctx, b"collected after").expect("the string");
+            step("a collection after the state of the other thread was dropped");
+            let collected = heap::collect(&mut ctx);
+            let kept = heap::with_string_bytes(&mut ctx, &string, <[u8]>::to_vec);
+            step("the checks");
+            eprintln!(
+                "mutators at the drops of the locals, in order: {drops:?}; after the thread: {at_end}"
+            );
+            eprintln!("the collection answered {collected:?}");
+            assert_eq!(
+                drops,
+                [1, 0],
+                "the local after the state drops first, the state marks, then the local before it"
+            );
+            assert_eq!(at_end, 0, "nothing holds a pause after the thread");
+            assert_eq!(collected, Ok(true), "the collection ends");
+            assert_eq!(kept, Ok(b"collected after".to_vec()));
+            end_life(&mut ctx, string);
+        },
+    );
+}
+
+/// AZ-0205: the marking at the end of a thread is the drop of the value its
+/// thread-local holds. A state that is never dropped (kept beyond its
+/// thread) is marked when its thread ends, which binds the order of the
+/// drops: the entry is still held when the last local of the thread is
+/// dropped, and marked once the thread has ended; then a collection of
+/// another thread ends.
+#[test]
+fn a_state_kept_by_its_ended_thread_is_marked_by_its_thread_local() {
+    in_child_under_watchdog(
+        "a_state_kept_by_its_ended_thread_is_marked_by_its_thread_local",
+        || {
+            let drops = Arc::new(Mutex::new(Vec::new()));
+            let probe = Arc::clone(&drops);
+            let other = std::thread::Builder::new()
+                .name("kept-thread".to_owned())
+                .spawn(move || {
+                    let _last_local = CountOnDrop(probe);
+                    let _ctx: &'static mut AzroThread = Box::leak(bound(HEAP_BYTES));
+                    let _string =
+                        heap::new_string(_ctx, b"kept with its state").expect("the string");
+                    step("the end of the thread of a kept state");
+                })
+                .expect("the other thread starts");
+            other.join().expect("the other thread ends");
+            let at_end = heap::number_of_mutators();
+            let drops = drops
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            step("the binding of a state on this thread");
+            let mut ctx = bound(HEAP_BYTES);
+            let string = heap::new_string(&mut ctx, b"collected after").expect("the string");
+            step("a collection after the thread of the kept state ended");
+            let collected = heap::collect(&mut ctx);
+            let kept = heap::with_string_bytes(&mut ctx, &string, <[u8]>::to_vec);
+            step("the checks");
+            eprintln!(
+                "mutators at the drop of the last local: {drops:?}; after the thread: {at_end}"
+            );
+            eprintln!("the collection answered {collected:?}");
+            assert_eq!(
+                drops,
+                [1],
+                "the entry is still held when the locals of the thread are dropped"
+            );
+            assert_eq!(
+                at_end, 0,
+                "marked when the thread ended, by the drop of the value its thread-local holds"
+            );
+            assert_eq!(collected, Ok(true), "the collection ends");
+            assert_eq!(kept, Ok(b"collected after".to_vec()));
+            end_life(&mut ctx, string);
+        },
+    );
+}
+
+/// AZ-0206: a state that was unbound is refused a rebinding by its real
+/// cause, never by the text of a state bound twice, and its mutator context
+/// is gone from it; the thread binds a new state, and the pause ends. The
+/// ABI invalidates a thread state at R2.
+#[test]
+fn a_state_unbound_is_refused_a_rebinding_by_its_real_cause() {
+    in_child_under_watchdog(
+        "a_state_unbound_is_refused_a_rebinding_by_its_real_cause",
+        || {
+            let (mut ctx, string) = first_life();
+            step("the unbinding of the state");
+            assert_eq!(string.remove(&mut ctx), Status::Ok);
+            heap::unbind(&mut ctx);
+            step("the rebinding of the unbound state");
+            let refused = heap::bind(&mut ctx);
+            step("a new state on the same thread");
+            let mut fresh = bound(heap::MIN_HEAP_BYTES);
+            let collected = heap::collect(&mut fresh);
+            step("the checks");
+            eprintln!("the rebinding of the unbound state answered {refused:?}");
+            assert_eq!(
+                refused,
+                Err(HeapError::Unavailable {
+                    cause: Some(UNBOUND_STATE)
+                }),
+                "the unbound state is refused by its real cause"
+            );
+            assert_eq!(ctx.pending_error, err::INTERNAL);
+            assert_eq!(ctx.text, format!("internal error: {UNBOUND_STATE}"));
+            assert!(
+                ctx.mutator_mut().is_none(),
+                "the mutator context is off the unbound state"
+            );
+            assert_eq!(heap::number_of_mutators(), 1, "the new state alone");
+            assert_eq!(collected, Ok(true), "the pause ends");
+            let string = kept_string(&mut fresh);
+            end_life(&mut fresh, string);
+            heap::shutdown().expect("the workers stop");
+        },
+    );
+}
+
+/// A string rooted by `ctx`, for the end of a life of the heap.
+fn kept_string(ctx: &mut AzroThread) -> Rooted<ManagedString> {
+    heap::new_string(ctx, b"the life of the heap").expect("the string")
 }
