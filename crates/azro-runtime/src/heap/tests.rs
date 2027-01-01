@@ -5089,7 +5089,14 @@ mod scenarios {
             value_eq(&mut ctx, &int_box(1), &bool_box(true)),
             (err::OK, 0)
         );
-        assert_eq!(value_eq(&mut ctx, &none_box(), &none_box()), (err::OK, 1));
+        // The null is refused under `==`, two nulls too (AZ-0212): nothing is
+        // written, and the thread holds the type error until it is cleared.
+        assert_eq!(
+            value_eq(&mut ctx, &none_box(), &none_box()),
+            (err::TYPE, 5),
+            "nothing is written on a refusal"
+        );
+        ctx.pending_error = err::OK;
         // A list that holds a list and a dict: compared as containers.
         let (status, dict) = dict_new(&mut ctx, &[static_box_of(b"k")], &[int_box(1)]);
         assert_eq!(status, err::OK);

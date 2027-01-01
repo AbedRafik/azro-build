@@ -141,7 +141,23 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "null_value",
         "accepted from source by the native entry (AZ-0170): the literal prints `null`, `is null` is a `kind.test`",
     ),
+    (
+        "null_eq_type_error",
+        "accepted from source by the native entry (AZ-0212): `==` on two nulls stops through R35 with the recorded type error",
+    ),
     ("for_dict", "the loop over a dict (AZ-0165)"),
+    (
+        "nullable_narrowing",
+        "the narrowing of `int?` by `is null` and `??`",
+    ),
+    (
+        "nullable_result",
+        "a function annotated `int?` returns the null on purpose",
+    ),
+    (
+        "nullable_default",
+        "a parameter annotated `int?` takes the null as its default",
+    ),
     (
         "for_string",
         "the loop over a string: inside a function (AZ-0164) and at the top level of a file (AZ-0178)",
@@ -465,6 +481,12 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "syntax_string_methods",
         "accepted from source by the native entry (AZ-0171): `upper` is `str.upper` through R60, `split` on a separator `str.split` through R61, `find` `str.find` through R62 in scalar values, `contains` the membership `dyn.binop AZOP_IN` of the part in the string, which R36 answers, and `repeat` the `str.repeat` of R55",
     ),
+    // The equality of two `bool`s (AZ-0209): the reason `EQ_ON_BOOL` left the
+    // inventory with its last case.
+    (
+        "booleans",
+        "accepted from source by the native entry (AZ-0209): `==` and `!=` on two `bool`s build the rows `beq` and `bne`, as `not` does; a `bool` beside a value of another kind stays refused by name (`bool_eq_int_type_error`), a static error of the contract",
+    ),
     (
         "fn_closure_counter",
         "accepted from source by the native entry (AZ-0186): a nested function mutates the list its enclosing function holds; a store of a name in a nested function binds a local of its own call",
@@ -691,14 +713,6 @@ pub const NESTED_FUNCTION: Reason = Reason::translated(
     "a function defined inside a block of the top level of the file: a function defined inside a function translates since AZ-0168, and reads the locals of its enclosing function by value where it is defined, but a function of the file is declared at the top level alone or inside a function; no slice lifts a definition inside a block of the top level",
     "a nested function definition",
 );
-/// An equality on the null value (AZ-0170): R35 answers `true` for two null
-/// boxes where the retired interpreter stopped with a type error; the
-/// translation refuses it by name until the service refuses as recorded.
-pub const EQ_ON_NULL: Reason = Reason::translated(
-    "an equality on the null value: R35 answers `true` for two null boxes where the interpreter refused; no slice lifts it: the refusal of the service lifts it (AZ-0170)",
-    "on the null value",
-);
-
 /// A condition on a `str` (AZ-0170): the truthiness of a string is outside
 /// the lowering of the native entry (`truthy` on a `str`); no slice lifts it.
 pub const STR_CONDITION: Reason = Reason::translated(
@@ -706,8 +720,8 @@ pub const STR_CONDITION: Reason = Reason::translated(
     "a condition that is a `str`",
 );
 pub const ANNOTATION: Reason = Reason::translated(
-    "a type annotation other than `int` (`string`, `int?`): the translation admits `int` only; it waits for the annotated types, a `str` value and a nullable type; no slice lifts it",
-    "a type annotation other than `int`",
+    "a module-level binding annotated `int?` (AZ-0208): the annotation `string` on a `let` is admitted and a nullable `int?` narrows inside a function; no slice lifts a module-level binding annotated `T?`, since a function reads it without a narrowing",
+    "a module-level binding annotated `int?`",
 );
 pub const DESTRUCTURING: Reason = Reason::translated(
     "a destructuring `let` the native entry still refuses (AZ-0156 translates the forms on a list literal, a tuple literal and a dict, and since AZ-0155 on a list of a run-time length, whose count is checked at run time): a list pattern whose literal count differs (a static error), a pattern inside an arm of an `if`, a pattern of the other kind than its value; no slice lifts it",
@@ -716,10 +730,6 @@ pub const DESTRUCTURING: Reason = Reason::translated(
 pub const BUILT_IN: Reason = Reason::translated(
     "a call of a built-in function (`int`, `ord`) that is no function of the file: no service of the runtime answers it (`float(x)` of an int or of a string literal translates, and `len` since AZ-0099 for a list and a dict and since AZ-0164 for a string); it waits for the built-in services of the runtime; no slice lifts it",
     "which is not a function of the file",
-);
-pub const EQ_ON_BOOL: Reason = Reason::translated(
-    "the operator `==` (and `!=`) on two `bool` values: the translation lowers the comparison operators on two `int` values only; no slice lifts it (the case then prints a list, which the native path builds)",
-    "the operator `==` on a `bool`",
 );
 
 /// A refused case: its name, its reason and the position (line and column,
@@ -757,18 +767,17 @@ const REFUSED_L0: &[Refused] = &[
         4,
     ),
     refused("syntax_async_await", &ASYNC_AWAIT, 2, 1),
-    refused("syntax_type_annotations", &ANNOTATION, 3, 1),
+    refused("syntax_type_annotations", &ANNOTATION, 4, 1),
 ];
 
 /// The L1 cases the driver refuses, with the reason. The loop over a string
 /// left the list when the gate of the top level let it reach the body
 /// (AZ-0178), as the loop over a dict did (AZ-0165), and the methods of a
-/// string when the five of them translate (AZ-0171): all translate from
-/// source, and their reason retired from the inventory.
+/// string when the five of them translate (AZ-0171), and the equality of two `bool`s when its rows
+/// answer (AZ-0209): all translate from source, and their reason retired
+/// from the inventory.
 const REFUSED_L1: &[Refused] = &[
-    refused("null_eq_type_error", &EQ_ON_NULL, 2, 3),
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
-    refused("booleans", &EQ_ON_BOOL, 10, 3),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
     refused("parse_adjacent_literals", &PARSE_ADJACENT_LITERALS, 1, 7),
     refused("parse_chained_comparison", &PARSE_CHAINED_COMPARISON, 1, 9),
@@ -1200,13 +1209,11 @@ macro_rules! reason {
 reason! {
     a_call_with_a_wrong_number_of_arguments_is_refused => ARITY, "arity", ["fn add(a, b)\n    a + b\n? add(2)\n", 3, 3];
     a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3];
-    an_equality_on_the_null_value_is_refused_by_name => EQ_ON_NULL, "eq_on_null", ["? null == null\n", 1, 3];
     a_condition_on_a_str_is_refused => STR_CONDITION, "str_condition", ["? not \"\"\n", 1, 7];
     a_function_defined_after_a_binding_of_its_name_is_refused => DEFINED_AFTER_BINDING, "defined_after_binding", ["h = 5\nfn h()\n    return 1\n? h()\n", 2, 1];
     a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];
     the_operator_plus_on_a_str_is_refused => PLUS_ON_STR, "plus_on_str", ["? 1 + \"1\"\n", 1, 3, "? \"a\" + 1\n", 1, 3];
     the_operator_eq_on_a_bool_and_an_int_is_refused => EQ_ON_BOOL_AND_INT, "eq_on_bool_and_int", ["? true == 1\n", 1, 3];
-    the_operator_eq_on_two_bools_is_refused => EQ_ON_BOOL, "eq_on_bool", ["? true == true\n", 1, 3];
     a_for_loop_over_an_int_is_refused => FOR_OVER_INT, "for_over_int", ["for x in 5\n    ? x\n", 1, 1];
     a_slice_of_an_int_is_refused => SLICE_OF_INT, "slice_of_int", ["? 5[0:1]\n", 1, 3];
     an_integer_literal_out_of_range_is_refused_by_the_lexer => INT_LITERAL_OUT_OF_RANGE, "int_out_of_range", ["? 9223372036854775808\n", 1, 3, "? -9223372036854775808\n", 1, 4];
@@ -1221,7 +1228,7 @@ reason! {
     a_str_for_a_parameter_without_annotation_is_refused => STR_FOR_AN_UNANNOTATED_PARAMETER, "str_for_an_int", ["fn greet(name, greeting = \"Hi\")\n    return greeting\n? greet(1)\n", 3, 3, "fn greet(name)\n    return name\n? greet(\"Ann\")\n", 3, 9];
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     a_function_defined_inside_a_block_of_the_top_level_is_refused => NESTED_FUNCTION, "nested_function", ["let c = 1\nif c != 0:\n    fn inner():\n        return 1\n    inner()\n", 3, 5];
-    a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let name: string = \"Ada\"\n", 1, 1];
+    a_type_annotation_other_than_int_is_refused => ANNOTATION, "annotation", ["let maybe: int? = null\n", 1, 1];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];
     a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? chr(65)\n", 1, 3, "? ord(\"a\")\n", 1, 3];
 }

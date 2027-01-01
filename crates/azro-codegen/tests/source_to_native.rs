@@ -536,6 +536,12 @@ macro_rules! case {
 }
 
 case!(bindings_assign_compiles_from_source, "bindings_assign");
+
+case!(nullable_narrowing, "nullable_narrowing");
+
+case!(nullable_result, "nullable_result");
+
+case!(nullable_default, "nullable_default");
 // AZ-0161: the interpolated string of the corpus, against its recording.
 case!(
     string_interpolation_compiles_from_source,
@@ -557,6 +563,7 @@ case!(
     syntax_string_methods_compiles_from_source,
     "syntax_string_methods"
 );
+case!(booleans_compiles_from_source, "booleans");
 // AZ-0161: the two inherited methods return an interpolated string.
 case!(
     syntax_inheritance_compiles_from_source,
@@ -677,6 +684,11 @@ case!(for_dict_compiles_from_source, "for_dict");
 case!(for_string_compiles_from_source, "for_string");
 // The null value (AZ-0170): the literal prints `null`, `is null` tests it.
 case!(null_value_compiles_from_source, "null_value");
+// AZ-0212: `==` on two nulls stops through R35 with the recorded type error.
+case!(
+    null_eq_type_error_compiles_from_source,
+    "null_eq_type_error"
+);
 case!(
     syntax_type_and_conversion_compiles_from_source,
     "syntax_type_and_conversion"
@@ -1223,8 +1235,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// attributes of its instances); `syntax_string_methods` joined L1 (AZ-0171:
 /// the five methods of a string value, and its reason `METHOD_CALL` left the
 /// inventory).
-/// attributes of its instances); `syntax_fn_default_and_named_arguments`
-/// moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
+/// `syntax_fn_default_and_named_arguments` moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
 /// refused no longer); `default_value_unnamed_callee` joined L1 (AZ-0193: a
 /// default through a callee the translation cannot name; it prints, then
 /// fails at run time and reproduces its recording); `len_index_captured_string`
@@ -1240,7 +1251,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 48);
-    assert_eq!(source::ACCEPTED_L1.len(), 89);
+    assert_eq!(source::ACCEPTED_L1.len(), 94);
 }
 
 macro_rules! refused {
@@ -2591,6 +2602,25 @@ fn a_module_level_string_read_in_functions_prints_natively() {
         "string_slot_in_functions",
     );
     assert_eq!(stdout_of(&output), "abcd\ntrue\nabc\nabc\n", "{output:?}");
+}
+
+/// AZ-0209: `==` and `!=` on two `bool`s run natively, as the language
+/// compares them: two literals, the result of a comparison, a binding and
+/// the `bool` a call answers.
+#[test]
+fn two_bools_compare_natively() {
+    let output = native_source(
+        "? true == true\n? true != false\n? (1 < 2) == true\nflag = false\n? flag == false\n\
+         ? flag != flag\nfn answer()\n    return true\n? answer() == true\n",
+        "bool_equality_native",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "true\ntrue\ntrue\ntrue\nfalse\ntrue\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
 /// AZ-0169 (the decision (566)): a `match` on a `str` parameter compares

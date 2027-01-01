@@ -72,8 +72,10 @@ pub const ACCEPTED: &[&str] = &[
 /// The L1 cases the native entry compiles from source (slice R1d: the
 /// floats; slice R1e: the strings compared and printed); [`dir_of`] reads them from `L1`.
 pub const ACCEPTED_L1: &[&str] = &[
-    // The null value in the native subset (AZ-0170): the literal and `is null`.
+    // The null value in the native subset (AZ-0170): the literal and `is null`;
+    // the equality of two nulls through R35, the recorded type error (AZ-0212).
     "null_value",
+    "null_eq_type_error",
     "float_arithmetic",
     "float_div_by_zero",
     "float_infinity",
@@ -169,6 +171,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     "fn_closure_counter",
     // The five methods of a string value (AZ-0171).
     "syntax_string_methods",
+    // The equality of two `bool`s (AZ-0209): the reason `EQ_ON_BOOL` left the
+    // inventory with its last case.
+    "booleans",
     // A default value and keyword arguments on parameters annotated `str`
     // (AZ-0167; AZ-0194: a parameter without annotation is typed `int` by
     // D0025, which refused the case).
@@ -194,6 +199,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     // every function (AZ-0204): the concatenation, the repetition and the
     // interpolation are published by the module body.
     "string_module_built_binding",
+    "nullable_narrowing",
+    "nullable_result",
+    "nullable_default",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
@@ -210,7 +218,7 @@ pub const REFUSED: &[(&str, &str)] = &[
     ("fn_defined_after_binding", "is defined after a binding of"),
     (
         "syntax_type_annotations",
-        "a type annotation other than `int`",
+        "a module-level binding annotated `int?`",
     ),
 ];
 

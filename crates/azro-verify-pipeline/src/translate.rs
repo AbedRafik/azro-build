@@ -358,6 +358,7 @@ mod leaving;
 mod lifted;
 mod match_statement;
 mod nested_function;
+mod nullable;
 mod pipeline;
 mod raise_text;
 mod slice_step;
@@ -888,6 +889,10 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
         Some(TypeExpr::Name(name)) => {
             matches!(name.as_str(), "int" | "list" | "dict" | "str")
         }
+        // A nullable result `int?` returns the null on purpose (AZ-0208).
+        Some(written @ TypeExpr::Optional(_)) => {
+            nullable::declared_result(&Some(written.clone())).is_some()
+        }
         Some(_) => false,
     };
     if !returns {
@@ -910,6 +915,8 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                 Some(TypeExpr::Name(name)) => {
                     name == "int" || name == "list" || name == "dict" || name == "str"
                 }
+                // A parameter annotated `T?` takes `T` or the null (AZ-0208).
+                Some(written @ TypeExpr::Optional(_)) => nullable::annotation(written).is_some(),
                 Some(_) => false,
             };
             if !typed {
@@ -973,6 +980,8 @@ pub fn check_signature(def: &FnDef, span: Span) -> Result<Vec<Param>, Outside> {
                     Type::Str
                 } else if called.contains(&param.name) {
                     Type::Function
+                } else if let Some(declared) = param.ty.as_ref().and_then(nullable::annotation) {
+                    declared
                 } else {
                     Type::Int
                 },
@@ -1408,6 +1417,8 @@ fn lambda_parameter(ty: &TypeExpr) -> Option<Type> {
             "function" => Some(Type::Function),
             _ => None,
         },
+        // A lambda parameter annotated `T?` (AZ-0208).
+        written @ TypeExpr::Optional(_) => nullable::annotation(written),
         _ => None,
     }
 }
@@ -1798,8 +1809,11 @@ fn translate_in(
     let owners = std::mem::take(&mut builder.owners);
     let lambdas = std::mem::take(&mut builder.lambdas);
     let mut function = builder.finish(def, params);
-    function.result = function_result(def, &returned, returned_none, falls_off);
-    if function.result != Type::None {
+    // What the function returns (AZ-0208): decided by `Returned`, never read
+    // from a value of type `none`; the declared result decides a `T?`.
+    let what = nullable::returned(def, &returned, returned_none, falls_off);
+    function.result = what.ir_type();
+    if what.is_value() {
         return_none(&mut function);
     } else {
         return_bare(&mut function);
@@ -1846,31 +1860,6 @@ fn translate_in(
         explicit: published,
         lambdas,
     })
-}
-
-/// The result type of a function whose `return` statements with a value
-/// returned the types in `returned`, which met a `return` without a value
-/// when `returned_none`, and whose body ends without a `return` when
-/// `falls_off`: the one type of the values it returns when they agree, and
-/// `dynamic` when they differ. A path that ends without a value returns
-/// `none`; it makes the result `dynamic` in a function that returns a value
-/// on another path. A function that declares a result and returns no value
-/// is `dynamic` as well: its signature and its paths disagree. A function
-/// that declares no result and returns no value, or the null value on every
-/// path, is `none`.
-fn function_result(def: &FnDef, returned: &[Type], returned_none: bool, falls_off: bool) -> Type {
-    let Some(first) = returned.iter().find(|ty| **ty != Type::None).cloned() else {
-        return if def.return_ty.is_some() {
-            Type::Dynamic
-        } else {
-            Type::None
-        };
-    };
-    let agrees = returned.iter().all(|ty| *ty == first);
-    if returned_none || falls_off || !agrees {
-        return Type::Dynamic;
-    }
-    first
 }
 
 /// In a function whose result is a value, a block that ends without one
@@ -2221,7 +2210,9 @@ fn describe_type(ty: &Type) -> String {
         Type::None => "the null value".to_owned(),
         Type::Function => "a function".to_owned(),
         Type::Dynamic => "a boxed value".to_owned(),
-        Type::Union(_) => "a value of several possible types".to_owned(),
+        Type::Union(_) => nullable::nullable_name(ty)
+            .map(|name| format!("an `{name}`"))
+            .unwrap_or_else(|| "a value of several possible types".to_owned()),
         Type::Own { element, .. } => {
             format!("an owner `{ty}` of the explicit memory domain, which holds a `{element}`")
         }
@@ -3006,14 +2997,6 @@ fn value_type(op: &Op) -> Type {
     }
 }
 
-fn check_type(ty: &Option<TypeExpr>, span: Span) -> Result<(), Outside> {
-    match ty {
-        None => Ok(()),
-        Some(TypeExpr::Name(name)) if name == "int" => Ok(()),
-        Some(_) => Err(Outside::new("a type annotation other than `int`", span)),
-    }
-}
-
 /// The module-level slot of the binding `name` (AZ-0149): the slot the module
 /// body stores and a function loads.
 pub fn module_slot(name: &str) -> SlotId {
@@ -3208,6 +3191,13 @@ struct Builder<'a> {
     function_of: HashMap<ValueId, String>,
     /// Whether the function is the module body, which stores the bindings.
     module_body: bool,
+    /// The declared type `T?` of each name (AZ-0208): a `let` annotated `T?`
+    /// and a parameter annotated `T?`. The flow type of a name is the type
+    /// of its value; the declaration decides a store and a join.
+    declared: HashMap<String, Type>,
+    /// The result the annotation of the function names for the null (AZ-0208):
+    /// `int`, and `int?`. `None` for no annotation and every other result.
+    declared_result: Option<Type>,
     /// The module-level slots this function reads or writes.
     module_slots: BTreeSet<String>,
     /// The arms of `if` and `match` statements being translated, innermost
@@ -3244,9 +3234,14 @@ impl<'a> Builder<'a> {
         // services refuse it at run time when it is no collection.
         let mut lists = HashSet::new();
         let mut dicts = HashSet::new();
+        let mut declared = HashMap::new();
         for (source, param) in def.params.iter().zip(params) {
             env.insert(source.name.clone(), param.name.clone());
             types.insert(param.name.clone(), param.ty.clone());
+            // A parameter annotated `T?` is declared (AZ-0208).
+            if nullable::member_of(&param.ty).is_some() {
+                declared.insert(source.name.clone(), param.ty.clone());
+            }
             if matches!(&source.ty, Some(TypeExpr::Name(name)) if name == "dict") {
                 dicts.insert(param.name.clone());
             } else if matches!(&source.ty, Some(TypeExpr::Name(name)) if name == "list") {
@@ -3327,6 +3322,8 @@ impl<'a> Builder<'a> {
             lifted: Vec::new(),
             module_bindings,
             module_body: def.name == crate::MODULE_BODY,
+            declared,
+            declared_result: nullable::declared_result(&def.return_ty),
             module_slots: BTreeSet::new(),
             collections: HashMap::new(),
             classes_of: HashMap::new(),
@@ -3572,6 +3569,11 @@ impl<'a> Builder<'a> {
     /// truthiness; a value of another type is outside the subset.
     fn condition(&mut self, expr: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
         let value = self.expr(expr, script)?;
+        // A condition of a nullable type that no test narrowed is refused by
+        // name (AZ-0208).
+        if let Some(outside) = nullable::refusal(self, &value, expr.span) {
+            return Err(outside);
+        }
         // The verification keeps the value of the condition as it is.
         if self.results.is_none() {
             return Ok(value);
@@ -5139,8 +5141,14 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
-                check_type(ty, span)?;
-                self.let_binding(name, value, span, script)
+                // The annotation of a `let` (AZ-0208): `int` and `string` are
+                // admitted and decide nothing; `T?` declares the name.
+                let declared = nullable::let_type(ty, self.module_body, span)?;
+                if let Some(declared) = declared {
+                    self.declared.insert(name.clone(), declared);
+                }
+                self.let_binding(name, value, span, script)?;
+                nullable::check_stored(self, name, &self.env[name], span)
             }
             StmtKind::Assign { target, value } => {
                 let AssignTarget::Name(name) = target else {
@@ -5244,6 +5252,7 @@ impl<'a> Builder<'a> {
                                 span,
                             ));
                         }
+                        nullable::check_stored(self, name, &source_value, span)?;
                         self.store_module_binding(name, &source_value, span);
                         self.env.insert(name.clone(), source_value);
                         if !defined {
@@ -5268,6 +5277,7 @@ impl<'a> Builder<'a> {
                                 span,
                             ));
                         }
+                        nullable::check_stored(self, name, &value, span)?;
                         self.store_module_binding(name, &value, span);
                         self.env.insert(name.clone(), value);
                         self.assigned(name, defined, script, at);
@@ -5289,6 +5299,7 @@ impl<'a> Builder<'a> {
                 let rhs = self.expr(value, script)?;
                 let result = self.binary(*op, current, rhs, span)?;
                 self.division_edge(*op, at, script);
+                nullable::check_stored(self, target, &result, span)?;
                 self.store_module_binding(target, &result, span);
                 self.env.insert(target.clone(), result);
                 script.write(target, at);
@@ -5881,6 +5892,23 @@ impl<'a> Builder<'a> {
             }
             _ => None,
         };
+        // The declared result decides (AZ-0208): a value of a nullable type
+        // that no test narrowed, or the null, is refused where the result is
+        // not nullable; a member scalar of a declared `T?` crosses its `ret`
+        // as the box of the union.
+        if let Some(declared) = self.declared_result.clone()
+            && let Some(returned) = value.as_ref()
+            && !self.unknown.contains(returned)
+        {
+            if let Some(message) =
+                nullable::return_refusal(&self.type_of(returned), &declared, &self.function)
+            {
+                return Err(Outside::new(&message, span));
+            }
+            if nullable::member_returned(&self.type_of(returned), &declared) {
+                value = Some(self.boxed_as(returned, declared, span));
+            }
+        }
         let at = self.lines.position(span.start);
         // A bare name that is a local of the function is returned by its
         // name. A module-level binding is no local of the function: its
@@ -6120,11 +6148,18 @@ impl<'a> Builder<'a> {
             },
             loc,
         });
+        // A null test on a name narrows it in each arm (AZ-0208): the null
+        // where the test holds, an `unbox` to `T` where it does not. The
+        // test is read before the arms rebind the names.
+        let narrowed = nullable::null_test(self, expr);
         let before = self.env.clone();
         let mark = script.mark();
         self.arms += 1;
 
         self.start(then_label);
+        if let Some(test) = narrowed.as_ref() {
+            nullable::narrow(self, test, test.null_when_true != inverted, expr.span)?;
+        }
         let then_result = self.conditional_body(then_body, script);
         let env_then = std::mem::replace(&mut self.env, before.clone());
         let next = self.fresh_label();
@@ -6133,6 +6168,9 @@ impl<'a> Builder<'a> {
         let then_dead = self.dead;
 
         self.start(else_label);
+        if let Some(test) = narrowed.as_ref() {
+            nullable::narrow(self, test, test.null_when_true == inverted, expr.span)?;
+        }
         let else_result = rest.translate(self, span, script);
         let env_else = std::mem::replace(&mut self.env, before.clone());
         self.arms -= 1;
@@ -6185,6 +6223,9 @@ impl<'a> Builder<'a> {
         let mut left_args = Vec::new();
         let mut right_args = Vec::new();
         let mut merged = Vec::new();
+        // The sides boxed for a declared union (AZ-0208): the side, the index
+        // of its argument, its value and the union.
+        let mut boxed_sides: Vec<(bool, (usize, ValueId), Type)> = Vec::new();
         for name in names {
             match (left_env.get(&name), right_env.get(&name)) {
                 // A local assigned the same value in both arms keeps that value
@@ -6216,11 +6257,29 @@ impl<'a> Builder<'a> {
                             span,
                         ));
                     }
-                    let ty = if left_ty == right_ty {
-                        left_ty
+                    // A declared nullable name merges two of its members into its
+                    // declared union (AZ-0208): the side that is not a box is
+                    // boxed on its edge, in its own tail.
+                    let declared =
+                        nullable::join_type(&left_ty, &right_ty, self.declared.get(&name));
+                    let ty = declared.clone().unwrap_or(if left_ty == right_ty {
+                        left_ty.clone()
                     } else {
                         Type::Dynamic
-                    };
+                    });
+                    let mut box_left = None;
+                    let mut box_right = None;
+                    // The null is its box already: it crosses as it is.
+                    if declared.is_some() {
+                        if !self.is_box(left_value) && self.type_of(left_value) != Type::None {
+                            box_left = Some((left_args.len(), left_value.clone()));
+                        }
+                        if !self.is_box(right_value) && self.type_of(right_value) != Type::None {
+                            box_right = Some((right_args.len(), right_value.clone()));
+                        }
+                    }
+                    boxed_sides.extend(box_left.map(|side| (true, side, ty.clone())));
+                    boxed_sides.extend(box_right.map(|side| (false, side, ty.clone())));
                     params.push(Param {
                         name: value.clone(),
                         ty: ty.clone(),
@@ -6281,6 +6340,28 @@ impl<'a> Builder<'a> {
             args,
             loc,
         };
+        let mut left_tail = left_tail;
+        let mut right_tail = right_tail;
+        // A scalar side of a declared union crosses as its box, in the tail
+        // of its path when an edge leaves it (AZ-0208).
+        for (is_left, (index, value), ty) in boxed_sides {
+            let closes = if is_left {
+                !left_dead || !left_tail.instrs.is_empty()
+            } else {
+                !right_dead || !right_tail.instrs.is_empty()
+            };
+            if !closes {
+                continue;
+            }
+            let (boxed, instruction) = self.box_of(&value, ty, span);
+            if is_left {
+                left_tail.instrs.push(instruction);
+                left_args[index] = boxed;
+            } else {
+                right_tail.instrs.push(instruction);
+                right_args[index] = boxed;
+            }
+        }
         // The native entry: when both paths are dead, no edge reaches the
         // merge; the paths are left as they ended, and the function does not
         // end without a `return`.
@@ -6744,26 +6825,37 @@ impl<'a> Builder<'a> {
                 op,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
             );
-            // An equality on the null value is refused by name (AZ-0170): the
-            // retired interpreter stops with a type error on it, and R35
-            // answers `true` for two null boxes today, so a program that
-            // reached it would print another answer than its recording;
-            // `is null` tests the null.
+            // A value of a nullable type that no test narrowed is refused by
+            // name (AZ-0208), before the operands are readied.
+            for operand in [&lhs, &rhs] {
+                if let Some(outside) = nullable::refusal(self, operand, span) {
+                    return Err(outside);
+                }
+            }
+            // `==` and `!=` on the null are the comparison of two boxes
+            // (AZ-0212): the null is its box, a scalar beside it takes its
+            // box, and R35 answers at run time: the recorded type error on
+            // a null operand.
             if matches!(op, BinOp::Eq | BinOp::Ne) && (lty == Type::None || rty == Type::None) {
-                return Err(Outside::new(
-                    &format!(
-                        "the operator `{}` on {}: the equality of null values is a type error, \
-                         and `is null` tests the null",
-                        crate::op_name(op),
-                        describe_type(&Type::None)
-                    ),
-                    span,
-                ));
+                if lty == Type::None {
+                    lhs = self.boxed(&lhs, span);
+                }
+                if rty == Type::None {
+                    rhs = self.boxed(&rhs, span);
+                }
+                if !self.is_box(&lhs) {
+                    lhs = self.boxed(&lhs, span);
+                }
+                if !self.is_box(&rhs) {
+                    rhs = self.boxed(&rhs, span);
+                }
             }
             // Any other operator on the null value is refused by name
             // (AZ-0170): the arithmetic and the comparisons have no
             // operation for it, and the run time would refuse the box.
-            if matches!(lty, Type::None) || matches!(rty, Type::None) {
+            if !matches!(op, BinOp::Eq | BinOp::Ne)
+                && (matches!(lty, Type::None) || matches!(rty, Type::None))
+            {
                 return Err(Outside::new(
                     &format!(
                         "the operator `{}` on {}",
@@ -6895,6 +6987,22 @@ impl<'a> Builder<'a> {
         // The native entry lowers the integer operators on ints only; the
         // operators on floats went through the rules above.
         if self.executable() {
+            // `==` and `!=` on two `bool`s build the rows `beq` and `bne`, as
+            // `not` builds `beq` on the truthiness of a value (AZ-0209, the
+            // decision (566)(3)): the language compares two `bool`s. A `bool`
+            // beside a value of another kind stays refused by name below, a
+            // static error of the contract.
+            if matches!(op_ast, BinOp::Eq | BinOp::Ne)
+                && self.type_of(&lhs) == Type::Bool
+                && self.type_of(&rhs) == Type::Bool
+            {
+                let op = if op_ast == BinOp::Eq {
+                    BinaryOp::BEq
+                } else {
+                    BinaryOp::BNe
+                };
+                return Ok(self.compute("t", Op::Binary { op, lhs, rhs }, span));
+            }
             for operand in [&lhs, &rhs] {
                 let ty = self.type_of(operand);
                 if ty != Type::Int && !self.unknown.contains(operand) {
@@ -7036,6 +7144,19 @@ impl<'a> Builder<'a> {
         }
         let value = self.expr(left, script)?;
         let lhs_unknown = self.unknown.contains(&value);
+        // The null is certain on the path (AZ-0208): a left operand of type
+        // `none` is the null value, and `??` is its right operand, typed as
+        // that operand is.
+        if !lhs_unknown && self.type_of(&value) == Type::None {
+            return self.expr(right, script);
+        }
+        // A left operand of a nullable type `T?` narrows on the path that is
+        // not the null: an `unbox` to `T` (AZ-0208).
+        let narrowed = if lhs_unknown {
+            None
+        } else {
+            nullable::member_of(&self.type_of(&value))
+        };
         let null_or_box = matches!(
             self.type_of(&value),
             Type::None | Type::Dynamic | Type::Union(_)
@@ -7081,7 +7202,10 @@ impl<'a> Builder<'a> {
         self.start(right_label);
         let rhs = self.expr(right, script)?;
         let rhs_unknown = self.unknown.contains(&rhs);
-        let rhs = if self.is_box(&rhs) {
+        // The right operand stays a scalar when it is `T`: the end block
+        // takes an `int`, with the `unbox` of the other path.
+        let typed = narrowed.is_some() && !rhs_unknown && Some(self.type_of(&rhs)) == narrowed;
+        let rhs = if self.is_box(&rhs) || typed {
             rhs
         } else {
             self.boxed(&rhs, right.span)
@@ -7090,11 +7214,27 @@ impl<'a> Builder<'a> {
         let right_tail = self.take(after_right);
         let right_events = script.cut(mark);
         self.start(short_label);
+        // The path that is not the null gives the member `T` (AZ-0208).
+        let unboxed = narrowed.clone().map(|member| {
+            self.compute_typed(
+                "unbox.",
+                Op::Unbox {
+                    operand: lhs.clone(),
+                },
+                member,
+                span,
+            )
+        });
         let after_short = self.fresh_label();
         let short_tail = self.take(after_short);
         let short_events = script.cut(mark);
         let merged = self.fresh_value("v");
-        self.types.insert(merged.clone(), Type::Dynamic);
+        let ty = if typed {
+            self.type_of(&rhs)
+        } else {
+            Type::Dynamic
+        };
+        self.types.insert(merged.clone(), ty.clone());
         if lhs_unknown || rhs_unknown {
             self.unknown.insert(merged.clone());
         }
@@ -7104,11 +7244,11 @@ impl<'a> Builder<'a> {
             loc,
         };
         self.close(right_tail, jump(vec![rhs]));
-        self.close(short_tail, jump(vec![lhs]));
+        self.close(short_tail, jump(vec![unboxed.unwrap_or(lhs)]));
         self.start(end);
         self.current.params = vec![Param {
             name: merged.clone(),
-            ty: Type::Dynamic,
+            ty,
         }];
         self.env = before;
         script.branch(&cond_local, right_events, short_events, Vec::new(), at);
@@ -7371,6 +7511,10 @@ impl<'a> Builder<'a> {
     /// any other value as a box unboxed through R16, which raises the
     /// recorded `type error: expected int, got <kind>`.
     fn int_operand(&mut self, value: ValueId, span: Span) -> Result<ValueId, Outside> {
+        // A value of a nullable type that no test narrowed (AZ-0208).
+        if let Some(outside) = nullable::refusal(self, &value, span) {
+            return Err(outside);
+        }
         match self.type_of(&value) {
             Type::Int => Ok(value),
             Type::Bool => Ok(self.int_of_bool(value, span)),
@@ -7560,6 +7704,10 @@ impl<'a> Builder<'a> {
     fn slice_bound(&mut self, bound: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
         let value = self.expr(bound, script)?;
         let ty = self.type_of(&value);
+        // A value of a nullable type that no test narrowed (AZ-0208).
+        if let Some(outside) = nullable::refusal(self, &value, bound.span) {
+            return Err(outside);
+        }
         if matches!(ty, Type::Str | Type::None | Type::Function) {
             return Err(Outside::new(
                 &format!(

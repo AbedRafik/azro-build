@@ -1,0 +1,9 @@
+# Narrows a nullable parameter: the null on one path, an int on the other.
+fn show(maybe: int?)
+    if maybe is null
+        ? maybe
+    else
+        ? maybe + 1
+    ? maybe ?? 0
+show(null)
+show(4)
