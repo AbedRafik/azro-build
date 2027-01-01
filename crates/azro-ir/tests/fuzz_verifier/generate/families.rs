@@ -471,7 +471,9 @@ impl<'p> FunctionGen<'p> {
             return take(&mut prefix, Op::FnRef { callee }, None, true);
         }
         let (callee, count) = match target {
-            Some(spec) if !self.noisy(rng) => (FnName::from(spec.name), self.plan.closure_count),
+            Some(spec) if !self.noisy(rng) => {
+                (FnName::from(spec.name.as_str()), self.plan.closure_count)
+            }
             _ => (self.any_function(rng), rng.below(4)),
         };
         let captured = boxes_of(self, rng, available, &mut prefix, count);
@@ -486,6 +488,18 @@ impl<'p> FunctionGen<'p> {
         prefix: &mut Vec<Instruction>,
     ) -> Emitted {
         let callee = self.any_function(rng);
+        self.call_of(rng, available, prefix, callee)
+    }
+
+    /// A `call` of `callee`: its arguments follow the signature of `callee`
+    /// when it is a function of the plan and the choice is not arbitrary.
+    pub(super) fn call_of(
+        &mut self,
+        rng: &mut Rng,
+        available: &mut Vec<Def>,
+        prefix: &mut Vec<Instruction>,
+        callee: FnName,
+    ) -> Emitted {
         let spec = (!self.noisy(rng))
             .then(|| self.plan.function(callee.as_str()))
             .flatten();

@@ -223,14 +223,46 @@ impl Want {
     }
 }
 
+/// The symbol of a function of another unit, as the mangling of the ABI
+/// writes it (`abi::mangle_function`, restated): the name of the unit and the
+/// name of the function, each byte that is not an ASCII letter or digit
+/// written as `_`, two hex digits and `_`, each part preceded by its byte
+/// length. The name of a declaration (AZ-0303), which the model reads back
+/// with its own parser.
+pub(super) fn mangle(unit: &str, function: &str) -> String {
+    let escape = |name: &str| -> String {
+        name.bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() {
+                    (char::from(byte)).to_string()
+                } else {
+                    format!("_{byte:02x}_")
+                }
+            })
+            .collect()
+    };
+    let unit = escape(unit);
+    let function = escape(function);
+    format!(
+        "azro_fn_{}_{}_{}_{}",
+        unit.len(),
+        unit,
+        function.len(),
+        function
+    )
+}
+
 /// A function of the plan.
 pub(super) struct FnSpec {
-    pub(super) name: &'static str,
+    pub(super) name: String,
     pub(super) params: Vec<Type>,
     pub(super) result: Type,
     /// Whether `fn.closure` names this function: its first parameter is its
     /// environment.
     pub(super) closure_target: bool,
+    /// A declaration (AZ-0303): a function of another unit under its mangled
+    /// symbol, with no block, that the first function of the plan calls.
+    pub(super) declaration: bool,
 }
 
 /// The plan of a module: its functions, its slots and its classes.
@@ -244,6 +276,9 @@ pub(super) struct Plan {
     pub(super) module_slots: Vec<SlotDecl>,
     pub(super) classes: Vec<ClassDesc>,
 }
+
+/// The probability that a module holds a declaration.
+const DECLARATION: f64 = 0.3;
 
 impl Plan {
     fn new(rng: &mut Rng, noise: f64) -> Self {
@@ -279,7 +314,7 @@ impl Plan {
         if method_host == closure_target {
             closure_target = None;
         }
-        let functions: Vec<FnSpec> = names
+        let mut functions: Vec<FnSpec> = names
             .iter()
             .enumerate()
             .map(|(index, name)| {
@@ -302,7 +337,7 @@ impl Plan {
                     });
                 }
                 FnSpec {
-                    name,
+                    name: (*name).to_owned(),
                     params,
                     result: if *name == "module" {
                         Type::None
@@ -310,9 +345,47 @@ impl Plan {
                         parameter_type(rng, noise)
                     },
                     closure_target: closure_target == Some(index),
+                    declaration: false,
                 }
             })
             .collect();
+        // A declaration in some modules: a function of another unit, under
+        // the symbol the mangling of the ABI gives it, that no `fn.closure`
+        // and no method names (V17). Under noise its name departs from the
+        // shape of a symbol.
+        if rng.chance(DECLARATION) {
+            let symbol = mangle(
+                rng.pick(&["b", "c", "a.b", "a_"]),
+                rng.pick(&["f", "g", "h", "get_x"]),
+            );
+            let name = if noise > 0.0 && rng.chance(noise) {
+                (*rng.pick(&[
+                    "f",
+                    "module",
+                    "azro_fn_",
+                    "azro_fn_2_b_1_f",
+                    "azro_fn_1_b_1_",
+                    "azro_fn_01_b_1_f",
+                    "azro_fn_1_b1_f",
+                    "azro_fn_1_b_1_fx",
+                    "azro_fn_3_a.b_1_f",
+                    "azro_dy_1_b_1_f",
+                ]))
+                .to_owned()
+            } else {
+                symbol
+            };
+            let params = (0..rng.between(0, 3))
+                .map(|_| parameter_type(rng, noise))
+                .collect();
+            functions.push(FnSpec {
+                name,
+                params,
+                result: parameter_type(rng, noise),
+                closure_target: false,
+                declaration: true,
+            });
+        }
         let module_slots = slot_decls(rng, noise, &["s", "t"]);
         let host = method_host.and_then(|index| names.get(index)).copied();
         Self {
@@ -324,13 +397,19 @@ impl Plan {
         }
     }
 
-    /// A function that is neither the module body nor the target of a
-    /// closure: what a `fn.ref` names.
-    fn plain_function(&self) -> Option<&'static str> {
+    /// A function that is neither the module body, nor the target of a
+    /// closure, nor a declaration: what a `fn.ref` names.
+    fn plain_function(&self) -> Option<&str> {
         self.functions
             .iter()
-            .find(|spec| spec.name != "module" && !spec.closure_target)
-            .map(|spec| spec.name)
+            .find(|spec| spec.name != "module" && !spec.closure_target && !spec.declaration)
+            .map(|spec| spec.name.as_str())
+    }
+
+    /// The declaration of the plan: the function of another unit the first
+    /// function of the plan calls first.
+    fn declaration(&self) -> Option<&FnSpec> {
+        self.functions.iter().find(|spec| spec.declaration)
     }
 
     fn function(&self, name: &str) -> Option<&FnSpec> {
