@@ -1307,27 +1307,32 @@ pub fn same_object(a: &Element, b: &Element) -> Result<bool, HeapError> {
 /// before this walk, with the type error the interpreter raised; an instance
 /// operand is refused before the walk, and an instance met inside it, with
 /// the type error of the retired interpreter (the decision (454)): never a
-/// silent `false`. Two references to one object are equal without a walk,
+/// silent `false`. A null operand is refused before the walk as well
+/// (AZ-0212): two nulls, and a null beside a value of another kind, with
+/// the two names of the kinds; a null met inside the walk keeps the answer
+/// of its arm. Two references to one object are equal without a walk,
 /// which ends the comparison of a container that contains itself; a path of
 /// distinct containers nested deeper than [`MAX_COMPARISON_DEPTH`] is
 /// [`HeapError::ComparisonTooDeep`]. Reads the heap through the references
 /// the elements carry, valid for the call (M2): allocates nothing, never
 /// collects (M3), no store, no barrier.
 pub fn values_equal(ctx: &AzroThread, a: &Element, b: &Element) -> Result<bool, HeapError> {
-    // An instance operand, or a class operand (the decision (480)), is refused
-    // before any walk: the retired interpreter raised the type error of an
-    // operator it does not define, where the fallback of the walk would answer
-    // `false` silently.
+    // An instance operand, a class operand (the decision (480)) or the null
+    // value (AZ-0212) is refused before any walk: the retired interpreter
+    // raised the type error of an operator it does not define, where the
+    // fallback of the walk would answer `false` silently.
     refused_operands(a, b)?;
     equal_within(ctx, a, b, MAX_COMPARISON_DEPTH)
 }
 
 /// The refusal of two elements one of which is an instance (the decision
-/// (454)) or a class (the decision (480)) under `==`: the kinds of the two,
-/// left first, as the retired interpreter named them.
+/// (454)), a class (the decision (480)) or the null value (AZ-0212) under
+/// `==`: the kinds of the two, left first, as the retired interpreter named
+/// them.
 fn refused_operands(a: &Element, b: &Element) -> Result<(), HeapError> {
-    if matches!(a.meta as u8, kind::INSTANCE | kind::CLASS)
-        || matches!(b.meta as u8, kind::INSTANCE | kind::CLASS)
+    let (left, right) = (a.meta as u8, b.meta as u8);
+    if matches!(left, kind::INSTANCE | kind::CLASS | kind::NONE)
+        || matches!(right, kind::INSTANCE | kind::CLASS | kind::NONE)
     {
         // Built out of line: the walk of R35 recurses to its depth limit,
         // and the strings of the error must not widen its frames.
@@ -1336,14 +1341,24 @@ fn refused_operands(a: &Element, b: &Element) -> Result<(), HeapError> {
     Ok(())
 }
 
-/// The refusal of two elements one of which is an instance, with the kinds of
-/// the two as the retired interpreter named them.
+/// The refusal of two elements one of which is an instance, a class or the
+/// null value, with the kinds of the two as the retired interpreter named
+/// them.
 #[inline(never)]
 fn unsupported_operands(a: &Element, b: &Element) -> HeapError {
-    HeapError::instance_operands(
-        crate::kind_name(a.meta as u8),
-        crate::kind_name(b.meta as u8),
-    )
+    HeapError::instance_operands(operand_name(a.meta as u8), operand_name(b.meta as u8))
+}
+
+/// The name of a kind in the text of a refusal of `==`: `NoneType` for the
+/// null value, the spelling of the retired interpreter (`type` names it so
+/// too); the name of the annotation check otherwise, which spells every
+/// other kind as the interpreter did.
+fn operand_name(kind: u8) -> &'static str {
+    if kind == kind::NONE {
+        "NoneType"
+    } else {
+        crate::kind_name(kind)
+    }
 }
 
 /// [`values_equal`] at the depth `depth` left to walk.

@@ -72,8 +72,10 @@ pub const ACCEPTED: &[&str] = &[
 /// The L1 cases the native entry compiles from source (slice R1d: the
 /// floats; slice R1e: the strings compared and printed); [`dir_of`] reads them from `L1`.
 pub const ACCEPTED_L1: &[&str] = &[
-    // The null value in the native subset (AZ-0170): the literal and `is null`.
+    // The null value in the native subset (AZ-0170): the literal and `is null`;
+    // the equality of two nulls through R35, the recorded type error (AZ-0212).
     "null_value",
+    "null_eq_type_error",
     "float_arithmetic",
     "float_div_by_zero",
     "float_infinity",

@@ -678,6 +678,11 @@ case!(for_dict_compiles_from_source, "for_dict");
 case!(for_string_compiles_from_source, "for_string");
 // The null value (AZ-0170): the literal prints `null`, `is null` tests it.
 case!(null_value_compiles_from_source, "null_value");
+// AZ-0212: `==` on two nulls stops through R35 with the recorded type error.
+case!(
+    null_eq_type_error_compiles_from_source,
+    "null_eq_type_error"
+);
 case!(
     syntax_type_and_conversion_compiles_from_source,
     "syntax_type_and_conversion"
