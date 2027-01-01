@@ -13,9 +13,14 @@
 //! What the analysis proves stays translated and passes the verifier of the
 //! Typed IR: two `str` values, a `str` a callee returns, a built string, a
 //! value every path into a block gives a string, and the box of a module-level
-//! binding that holds a string. The result of a call is left to the verifier
-//! and to the lowering, which hold the fact of the module: whether the callee
-//! returns a string box on every exit.
+//! binding that holds a string. The result of a call is decided by a second
+//! pass, over the module once every function of it is translated (AZ-0336):
+//! whether the callee returns a string box on every exit is a fact of the
+//! module (the rule 6 of `azro_ir::strings`), which the pass over a function
+//! alone does not hold. A callee that returns a string box on every exit is
+//! admitted; one that returns a box of another kind on an exit is refused by
+//! name, at the call. A call result that reaches its use through a merge or a
+//! loop parameter stays with the verifier and the lowering.
 
 use std::collections::BTreeMap;
 
@@ -122,6 +127,65 @@ fn util_name() -> Imports {
         entry: true,
         modules: BTreeMap::new(),
         names: BTreeMap::from([("f".to_owned(), str_interface("util"))]),
+        bodies: Vec::new(),
+    }
+}
+
+/// A unit that exports three functions: `word`, whose result is `str`; `pick`,
+/// whose result is a box that is a string on one exit and a list on the other;
+/// and `f`, whose parameter is annotated `str`. Its interface, as the code
+/// generation builds it from the Typed IR of the unit.
+fn words_interface(module_name: &str) -> Interface {
+    let source = "fn word() -> str:\n    return \"a\"\nfn pick(n):\n    if n:\n        return \"a\" \
+                  + \"b\"\n    return [1]\nfn f(s: str):\n    ? s\nexport word\nexport pick\nexport f\n";
+    let unit = translate_module_with_ownership(&parsed(source), module_name, source)
+        .expect("the unit translates");
+    let entry = |name: &str| {
+        let function = unit
+            .module
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == name)
+            .expect("an exported function");
+        Entry {
+            name: name.to_owned(),
+            params: function
+                .params
+                .iter()
+                .map(|param| param.ty.clone())
+                .collect(),
+            result: function.result.clone(),
+            declared: None,
+        }
+    };
+    Interface {
+        module_name: module_name.to_owned(),
+        entries: vec![entry("word"), entry("pick"), entry("f")],
+    }
+}
+
+/// The imports of an entry that imports `word`, `pick` and `f` from the unit
+/// `util` by their names.
+fn words_name() -> Imports {
+    let interface = words_interface("util");
+    Imports {
+        entry: true,
+        modules: BTreeMap::new(),
+        names: BTreeMap::from([
+            ("word".to_owned(), interface.clone()),
+            ("pick".to_owned(), interface.clone()),
+            ("f".to_owned(), interface),
+        ]),
+        bodies: Vec::new(),
+    }
+}
+
+/// The imports of an entry that imports the unit `util` as a module.
+fn words_module() -> Imports {
+    Imports {
+        entry: true,
+        modules: BTreeMap::from([("util".to_owned(), words_interface("util"))]),
+        names: BTreeMap::new(),
         bodies: Vec::new(),
     }
 }
@@ -501,45 +565,288 @@ fn what_the_string_analysis_proves_stays_translated() {
     );
 }
 
-/// The result of a call is not decided by the translation, which translates
-/// one function and does not hold what its callees return: a callee that
-/// returns a built string and a callee that returns a box of another kind on
-/// one exit are both admitted, as operands and as arguments. The verifier of
-/// the Typed IR, which holds the fact of the module, admits the first and
-/// refuses the second; the lowering decides the same on an ordinary file.
-#[test]
-fn the_result_of_a_call_is_left_to_the_verifier_and_to_the_lowering() {
-    let returns_a_string = "fn g():\n    return \"a\" + \"b\"\nfn f(x: str):\n    ? x\n\
-                            ? \"x\" + g()\n? g() + \"x\"\n? f(g())\n";
-    let module = admitted(returns_a_string);
-    assert!(concatenates_a_box_defined_by(&module, is_call));
-    verify_module(&module.module).expect("the callee returns a string box on every exit");
+/// A callee whose result is a box that is a string on one exit and a list on
+/// the other: a call of it is a box the module does not prove a string box.
+const PICK: &str = "fn pick(n):\n    if n:\n        return \"a\" + \"b\"\n    return [1]\n";
 
-    let returns_another_kind = "fn pick(n):\n    if n:\n        return \"a\" + \"b\"\n    return [1]\n\
-                                 fn f(x: str):\n    ? x\n? \"x\" + pick(1)\n? f(pick(1))\n";
-    let module = admitted(returns_another_kind);
-    assert!(concatenates_a_box_defined_by(&module, is_call));
-    let report = verify_module(&module.module).expect_err("the verifier refuses the two forms");
-    let text = report.to_string();
+/// A call result the module does not prove a string box is refused by the
+/// translation, by name and at the call (AZ-0336): whether the callee returns
+/// a string box on every exit is a fact of the module, which the pass over the
+/// module holds once every function is translated, as the verifier and the
+/// lowering do. The diagnostic stands at the call whose result is the box, in
+/// the function that holds the form, and its text is that of the two refusals
+/// of AZ-0324, naming the call at its position: the right and the left operand
+/// of `+`, an argument of a parameter annotated `str`, at the top level and
+/// inside a function. Before AZ-0336 the translation admitted the four and the
+/// lowering refused them alone, without a position.
+#[test]
+fn a_call_result_the_callee_does_not_prove_a_string_box_is_refused_at_the_call() {
+    let diagnostic = refused_in(&format!("{PICK}? \"x\" + pick(1)\n"), "module");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (5, 9),
+        "{diagnostic:?}"
+    );
     assert!(
-        text.contains(
-            "a dynamic argument of a parameter annotated `str` must be a string box on every edge"
-        ) && text.contains("defined by `call`"),
-        "{text}"
+        diagnostic.message.starts_with(
+            "the concatenation with `+` of a string and of a value the string analysis does not \
+             prove a string box on every edge of the function: the right operand of `+`, defined \
+             by `call` at 5:9, is not a string on every path"
+        ),
+        "{}",
+        diagnostic.message
+    );
+
+    let diagnostic = refused_in(&format!("{PICK}? pick(1) + \"x\"\n"), "module");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (5, 3),
+        "{diagnostic:?}"
+    );
+    assert!(
+        diagnostic.message.contains(
+            "the left operand of `+`, defined by `call` at 5:3, is not a string on every path"
+        ),
+        "{}",
+        diagnostic.message
+    );
+
+    let source = format!("{PICK}{STR_CALLEE}? f(pick(1))\n");
+    let diagnostic = refused_in(&source, "module");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (7, 5),
+        "{diagnostic:?}"
+    );
+    assert!(
+        diagnostic.message.starts_with(
+            "argument 1 of `f`, a `dynamic` value for a parameter annotated `str`: defined by \
+             `call` at 7:5, which is not a string on every path of the function"
+        ),
+        "{}",
+        diagnostic.message
+    );
+
+    let source = format!("{PICK}fn h():\n    ? \"x\" + pick(1)\n    return 1\n? h()\n");
+    let diagnostic = refused_in(&source, "h");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (6, 13),
+        "{diagnostic:?}"
+    );
+    assert!(
+        diagnostic.message.contains(
+            "the right operand of `+`, defined by `call` at 6:13, is not a string on every path"
+        ),
+        "{}",
+        diagnostic.message
     );
 }
 
-/// A value a loop carries from the result of a call is not decided either:
-/// the module holds whether the callee returns a string box on every exit.
-/// A value a loop carries from an element read on a back edge is refused.
+/// The refusal names what to do instead: a call of a function that returns a
+/// string on every exit, which the pass over the module proves, is among the
+/// strings the analysis proves.
 #[test]
-fn a_loop_value_a_call_fills_is_left_to_the_verifier_and_an_unproved_back_edge_is_refused() {
+fn the_refusal_of_a_call_result_names_a_callee_that_returns_a_string_on_every_exit() {
+    let diagnostic = refused_in(&format!("{PICK}? \"x\" + pick(1)\n"), "module");
+    assert!(
+        diagnostic.message.ends_with(
+            "concatenate two strings the analysis proves (a `str` value, a built string, or a \
+             value every path into its block gives a string, or a call of a function that returns \
+             a string on every exit)"
+        ),
+        "{}",
+        diagnostic.message
+    );
+}
+
+/// A callee that returns a string box on every exit is admitted, as an
+/// operand of a concatenation and as an argument of a parameter annotated
+/// `str`, and passes the verifier of the Typed IR: a built string on every
+/// exit; a built string on one exit and a `str` on the other; the result of
+/// its own call of such a callee; its own result on a recursive exit beside a
+/// built string, which the greatest fixpoint of the rule 6 proves. The
+/// concatenation is built on the box the call gives.
+#[test]
+fn a_callee_returning_a_string_box_on_every_exit_is_admitted() {
+    for source in [
+        "fn g():\n    return \"a\" + \"b\"\nfn f(x: str):\n    ? x\n? \"x\" + g()\n? g() + \"x\"\n? f(g())\n",
+        "fn g(n):\n    if n:\n        return \"a\" + \"b\"\n    return \"c\"\nfn f(x: str):\n    ? x\n\
+         ? \"x\" + g(1)\n? f(g(1))\n",
+        "fn h():\n    return \"a\" + \"b\"\nfn g():\n    return h()\nfn f(x: str):\n    ? x\n\
+         ? \"x\" + g()\n? f(g())\n",
+        "fn g(n):\n    if n:\n        return g(n - 1)\n    return \"a\" + \"b\"\nfn f(x: str):\n    ? x\n\
+         ? \"x\" + g(2)\n? f(g(2))\n",
+    ] {
+        let module = admitted(source);
+        assert!(
+            concatenates_a_box_defined_by(&module, is_call),
+            "{source:?}: the concatenation takes the box of the call"
+        );
+        verify_module(&module.module)
+            .unwrap_or_else(|error| panic!("{source:?}: the verifier refuses it: {error}"));
+    }
+}
+
+/// A callee of another unit is a declaration, whose body the translation does
+/// not read: its declared result decides, as the interface does. A `str`
+/// result is a `str` value, which the concatenation boxes and the parameter
+/// receives; a `dynamic` result is a string box on no exit, so the call is
+/// refused at its position, through a `from` import and through the module
+/// binding, as an operand and as an argument. The argument of a function of
+/// another unit is named as one: the Typed IR holds the symbol of the callee,
+/// not the name the source gives the call.
+#[test]
+fn a_callee_of_another_unit_is_decided_by_its_declared_result() {
+    for (source, imports) in [
+        (
+            "from util import word\nfrom util import f\n? \"x\" + word()\n? f(word())\n",
+            words_name(),
+        ),
+        (
+            "import util\n? \"x\" + util.word()\n? util.f(util.word())\n",
+            words_module(),
+        ),
+    ] {
+        let unit = translate_unit(&parsed(source), "main", source, &imports)
+            .unwrap_or_else(|error| panic!("{source:?}: refused: {error:?}"));
+        verify_module(&unit.module)
+            .expect("the `str` result of a callee of another unit is admitted");
+    }
+
+    let source = "from util import pick\n? \"x\" + pick(1)\n";
+    let diagnostic = refused_unit(source, &words_name(), "module");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (2, 9),
+        "{diagnostic:?}"
+    );
+    assert!(
+        diagnostic.message.contains(
+            "the right operand of `+`, defined by `call` at 2:9, is not a string on every path"
+        ),
+        "{}",
+        diagnostic.message
+    );
+
+    let source = "import util\n? util.pick(1) + \"x\"\n";
+    let diagnostic = refused_unit(source, &words_module(), "module");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (2, 3),
+        "{diagnostic:?}"
+    );
+    assert!(
+        diagnostic.message.contains(
+            "the left operand of `+`, defined by `call` at 2:3, is not a string on every path"
+        ),
+        "{}",
+        diagnostic.message
+    );
+
+    let source = "from util import f\nfrom util import pick\n? f(pick(1))\n";
+    let diagnostic = refused_unit(source, &words_name(), "module");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (3, 5),
+        "{diagnostic:?}"
+    );
+    assert!(
+        diagnostic.message.starts_with(
+            "argument 1 of a function of another unit, a `dynamic` value for a parameter annotated `str`: defined by \
+             `call` at 3:5, which is not a string on every path of the function"
+        ),
+        "{}",
+        diagnostic.message
+    );
+
+    let source = "import util\n? util.f(util.pick(1))\n";
+    let diagnostic = refused_unit(source, &words_module(), "module");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (2, 10),
+        "{diagnostic:?}"
+    );
+    assert!(
+        diagnostic.message.starts_with(
+            "argument 1 of a function of another unit, a `dynamic` value for a parameter annotated \
+             `str`: defined by `call` at 2:10, which is not a string on every path of the function"
+        ),
+        "{}",
+        diagnostic.message
+    );
+}
+
+/// The pass over the module reads the Typed IR of every function of it, the
+/// functions lifted from a nested function, a lambda and the body of a `try`
+/// included: the same form inside one of them is refused at the call, in the
+/// lifted function.
+#[test]
+fn a_call_result_inside_a_lifted_function_is_refused_at_the_call() {
+    let nested = format!(
+        "{PICK}fn outer():\n    fn inner():\n        return \"x\" + pick(1)\n    return inner()\n? outer()\n"
+    );
+    let diagnostics = refusals(&nested);
+    let nested: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.function.starts_with("<fn inner"))
+        .collect();
+    assert_eq!(nested.len(), 1, "{diagnostics:?}");
+    assert_eq!(
+        (nested[0].line, nested[0].column),
+        (7, 22),
+        "{diagnostics:?}"
+    );
+    assert!(
+        nested[0].message.contains(
+            "the right operand of `+`, defined by `call` at 7:22, is not a string on every path"
+        ),
+        "{diagnostics:?}"
+    );
+
+    let lambda = format!("{PICK}k = () => \"x\" + pick(1)\n");
+    let diagnostics = refusals(&lambda);
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic
+            .function
+            .starts_with("<lambda")
+            && (diagnostic.line, diagnostic.column) == (5, 17)
+            && diagnostic.message.contains(
+                "the right operand of `+`, defined by `call` at 5:17, is not a string on every path"
+            )
+        }),
+        "{diagnostics:?}"
+    );
+}
+
+/// A call result that reaches its use through a merge or a loop parameter is
+/// not decided by the pass over the module, which decides a call result at
+/// its use alone: the translation admits it and the verifier of the Typed IR,
+/// which holds the whole fact, refuses the forms it decides (an argument, a
+/// comparison); the lowering refuses the others. A value a loop carries from
+/// an element read on a back edge is refused by the pass over the function, as
+/// before.
+#[test]
+fn a_call_result_through_a_merge_or_a_loop_parameter_stays_with_the_verifier() {
     let call = "fn f(n):\n    if n:\n        return 1\n    return \"x\"\n\
                 s = \"a\" + \"b\"\nn = 0\nwhile n < 2:\n    n = n + 1\n    if n > 1:\n        s = f(n)\n    \
                 else:\n        s = s + \"c\"\n? s == \"ab\"\n";
     let module = admitted(call);
     verify_module(&module.module).expect_err("the verifier refuses the loop value");
     assert!(!concatenates_a_box_defined_by(&module, is_list_get));
+
+    let merged = "fn f(n):\n    if n:\n        return 1\n    return \"x\"\nfn g(s: str):\n    ? s\n\
+                  s = \"a\" + \"b\"\nif 1:\n    s = f(1)\n? g(s)\n";
+    let module = admitted(merged);
+    let report =
+        verify_module(&module.module).expect_err("the verifier refuses the merged argument");
+    assert!(
+        report.to_string().contains(
+            "a dynamic argument of a parameter annotated `str` must be a string box on every edge"
+        ),
+        "{report}"
+    );
 
     let element = "s = \"a\" + \"b\"\nxs = [1]\nn = 0\nwhile n < 2:\n    n = n + 1\n    \
                    if n > 1:\n        s = xs[0]\n    else:\n        s = s + \"c\"\n? s == \"ab\"\n";

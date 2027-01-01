@@ -1162,7 +1162,12 @@ fn empty_function(name: &str, lines: &Lines) -> (Function, azro_ownership::Body)
 
 /// The translation of a file that carries no proof evidence: an ordinary
 /// file, or a verified file an admitting report erased. Every function and
-/// the top level are translated as [`translate_module`] describes.
+/// the top level are translated as [`translate_module`] describes. The
+/// concatenation with a box and the argument of a parameter annotated `str`
+/// are decided for the result of a call by a second pass, over the Typed IR
+/// of the module once every function of it is translated
+/// ([`translate::refuse_unproven_call_results`]), since the fact of the callee
+/// is a fact of the module.
 fn translate_plain(
     module: &Module,
     name: &str,
@@ -1543,13 +1548,25 @@ fn translate_plain(
         .position(|function| function.name.as_str() == MODULE_BODY)
         .unwrap_or(functions.len());
     functions.splice(at_body..at_body, declarations.into_values());
+    let module = azro_ir::Module {
+        classes: classes.descriptors,
+        name: name.to_owned(),
+        slots,
+        functions,
+    };
+    // The two refusals of AZ-0324 for the result of a call (AZ-0336): whether
+    // a callee returns a string box on every exit is a fact of the module
+    // (the rule 6 of `azro_ir::strings`), which the pass over a function at
+    // its end does not hold and leaves undecided. The pass over the module
+    // decides them here, on the Typed IR once every function of it is
+    // translated, as the verifier and the lowering decide them; the pass over
+    // the function has decided every other form.
+    let refused = translate::refuse_unproven_call_results(&module, lines);
+    if !refused.is_empty() {
+        return Err(TranslateError::Outside(refused));
+    }
     Ok(TranslatedModule {
-        module: azro_ir::Module {
-            classes: classes.descriptors,
-            name: name.to_owned(),
-            slots,
-            functions,
-        },
+        module,
         explicit,
         exports,
         annotations,
