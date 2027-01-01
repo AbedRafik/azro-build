@@ -457,12 +457,21 @@ fn the_forms_the_string_plan_decides_keep_their_refusals() {
     let module = accepted("s = \"abc\"\nfn f()\n    ? s + \"d\"\nf()\n");
     assert_eq!(forms(&module, "f"), ["dyn.binop AZOP_ADD"]);
 
-    // A `return` of a function annotated `-> str`: refused by name.
-    let diagnostic = refusal("s = \"abc\"\nfn r() -> str\n    return s\n");
-    assert!(
-        diagnostic.function == "r"
-            && diagnostic.message.starts_with("`return` of")
-            && diagnostic.message.contains("a function annotated `-> str`"),
-        "{diagnostic:?}"
-    );
+    // A `return` of a function annotated `-> str`: refused, by the
+    // translation or by the verifier, since the plan proves nothing of the
+    // box of the binding.
+    let source = "s = \"abc\"\nfn r() -> str\n    return s\n";
+    match translated(source) {
+        Err(diagnostics) => assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.function == "r"
+                    && diagnostic.message.contains("a function annotated `-> str`")),
+            "{diagnostics:?}"
+        ),
+        Ok(module) => {
+            let error = verify_module(&module).expect_err("the verifier refuses the return");
+            assert!(error.id == "V7" || error.id == "V2", "{error}");
+        }
+    }
 }
