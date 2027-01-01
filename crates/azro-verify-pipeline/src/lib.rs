@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use azro_analysis::paths::AtReturn;
 use azro_analysis::{
-    Contract, Edition, FileVerdict, Finding, FunctionInput, ParameterFacts, Profile, VerifiedFile,
+    Contract, FileVerdict, Finding, FunctionInput, ParameterFacts, Profile, VerifiedFile,
     verify_file,
 };
 use azro_ast::{BinOp, FnDef, Module, Span, Stmt, StmtKind, VerifyProfile};
@@ -43,6 +43,10 @@ use translate::{
     translate_function,
 };
 
+/// The edition the commands verify under, as [`verify_module`] takes it:
+/// reachable through this crate for a caller that holds no dependency on
+/// the analysis (the driver over the units of a program).
+pub use azro_analysis::Edition;
 pub use translate::file_imports::{Entry, Imports, Interface};
 pub use translate::is_known_module;
 
@@ -743,6 +747,43 @@ pub fn translate_unit(
     let lines = Lines::new(source);
     let module = admitted_module(module, source)
         .map_err(|diagnostic| TranslateError::Outside(vec![diagnostic]))?;
+    translate_plain(&module, name, source, &lines, imports)
+}
+
+/// Translates a unit of a program whose verification the caller already ran,
+/// as [`translate_admitted`] translates a file whose verification the caller
+/// ran: so that the unit goes through the gate exactly once when the caller
+/// keeps the report of the gate to show it (AZ-0307).
+///
+/// `report` is the answer of [`verify_module`] on `module`, the same parsed
+/// unit, under the edition the commands open, and `imports` is what the
+/// caller resolved for the unit, as [`translate_unit`] reads it. The gate
+/// does not run here: a report that refuses the unit refuses it with the one
+/// diagnostic of [`translate_unit`] and none of its functions is translated;
+/// a report that admits the unit has it erased of its proof evidence and
+/// translated as [`translate_unit`] does. Only the report of a verified file
+/// admits a verified file: handed the report of a file that is not one, the
+/// function refuses and nothing is erased. An ordinary file is translated as
+/// it is, whatever the report. The refusals are those of [`translate_unit`].
+pub fn translate_unit_admitted(
+    module: &Module,
+    name: &str,
+    source: &str,
+    imports: &Imports,
+    report: &FileReport,
+) -> Result<TranslatedModule, TranslateError> {
+    let lines = Lines::new(source);
+    let module: Cow<'_, Module> = if module.verification().is_verified {
+        if !report.is_verified() {
+            return Err(TranslateError::Outside(vec![refused_here(
+                NO_REPORT_OF_A_VERIFIED_FILE,
+            )]));
+        }
+        erased_admitted(module, report)
+            .map_err(|diagnostic| TranslateError::Outside(vec![diagnostic]))?
+    } else {
+        Cow::Borrowed(module)
+    };
     translate_plain(&module, name, source, &lines, imports)
 }
 
