@@ -677,6 +677,9 @@ fn the_table_of_every_size() {
             if let Outcome::Failed { step, detail } = cell.first_failure() {
                 failures.push(format!("{kib} KiB, {}: {step}: {detail}", workload.name));
             }
+            if kib == LAST_KIB && cell.passed != repetitions {
+                failures.push(format!("{kib} KiB, {}: {}", workload.name, cell.text()));
+            }
             row.push(cell.letter());
         }
         matrix.push((kib, row));
