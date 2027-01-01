@@ -426,52 +426,31 @@ fn the_text_forms_build_proven_string_boxes() {
     }
 }
 
-/// The box of a module-level string is no string box on the rules of the
-/// string plan of the Typed IR (the read of a slot): the forms the plan
-/// decides keep their refusals of before, until the plan proves it.
+/// A slot that is no string slot of the module (rule 9): a binding of another
+/// kind, and a binding a later store fills with a value that is no string
+/// box. Both stay refused: the first by the translation, by name; the
+/// second, which the translation admits, by the verifier. The forms rule 9
+/// admits are bound by `module_string_functions.rs` (AZ-0203).
 #[test]
-fn the_forms_the_string_plan_decides_keep_their_refusals() {
-    // A comparison: the verifier refuses the `dynamic` operand.
-    for source in [
-        "s = \"abc\"\nfn f()\n    ? s == \"abc\"\nf()\n",
-        "s = \"abc\"\nfn f()\n    ? \"abc\" == s\nf()\n",
-    ] {
-        let error = verify_module(&translated(source).expect("the module translates"))
-            .expect_err("the verifier refuses the comparison");
-        assert!(
-            error.id == "V2" && error.message.contains("a string box"),
-            "{source:?}: {error}"
-        );
-    }
-    // A `str` parameter: the verifier refuses the argument.
-    let source = "s = \"abc\"\nfn h(p: str)\n    ? len(p)\nfn f()\n    ? h(s)\nf()\n";
-    let error = verify_module(&translated(source).expect("the module translates"))
-        .expect_err("the verifier refuses the argument");
+fn a_binding_of_another_kind_or_a_mixed_store_stays_refused() {
+    let source = "n = 1\nfn h(p: str)\n    ? len(p)\nfn f()\n    ? h(n)\nf()\n";
+    let diagnostics = translated(source).expect_err("an integer is refused for a `str` parameter");
     assert!(
-        error.id == "V2" && error.message.contains("call needs str"),
-        "{error}"
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.function == "f"
+                && diagnostic.message.contains("expected str, got int")),
+        "{diagnostics:?}"
     );
-
-    // A concatenation: the `dyn.binop` of two boxes, which the lowering
-    // refuses for the unproved operand, as for a box of unstated kind.
-    let module = accepted("s = \"abc\"\nfn f()\n    ? s + \"d\"\nf()\n");
-    assert_eq!(forms(&module, "f"), ["dyn.binop AZOP_ADD"]);
-
-    // A `return` of a function annotated `-> str`: refused, by the
-    // translation or by the verifier, since the plan proves nothing of the
-    // box of the binding.
-    let source = "s = \"abc\"\nfn r() -> str\n    return s\n";
+    let source = "s = \"abc\"\ns = 1\nfn h(p: str)\n    ? len(p)\nfn f()\n    ? h(s)\nf()\n";
     match translated(source) {
-        Err(diagnostics) => assert!(
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.function == "r"
-                    && diagnostic.message.contains("a function annotated `-> str`")),
-            "{diagnostics:?}"
-        ),
+        Err(diagnostics) => assert!(!diagnostics.is_empty(), "refused by the translation"),
         Ok(module) => {
-            let error = verify_module(&module).expect_err("the verifier refuses the return");
-            assert!(error.id == "V7" || error.id == "V2", "{error}");
+            let error = verify_module(&module).expect_err("the verifier refuses the argument");
+            assert!(
+                error.id == "V2" && error.message.contains("call needs str"),
+                "{error}"
+            );
         }
     }
 }

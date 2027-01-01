@@ -66,7 +66,10 @@ fn a_module_level_string_concatenates_in_a_function() {
     let mut concatenations = 0;
     for instruction in instructions(&module, "f") {
         if let Op::DynBinop { lhs, rhs, .. } = &instruction.op {
-            assert!(plan.is_string_box(lhs) && plan.is_string_box(rhs), "{lhs} {rhs}");
+            assert!(
+                plan.is_string_box(lhs) && plan.is_string_box(rhs),
+                "{lhs} {rhs}"
+            );
             concatenations += 1;
         }
     }

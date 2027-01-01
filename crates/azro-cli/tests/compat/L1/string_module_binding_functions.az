@@ -1,0 +1,19 @@
+# A string bound at the top level is a string to every function (AZ-0203):
+# the verifier proves the box the binding holds from the stores of the module,
+# so that a function concatenates, compares, gives it to a `str` parameter
+# and returns it.
+s = "abc"
+fn show(x: str):
+    ? x
+fn read() -> str:
+    return s
+fn concat():
+    ? s + "d"
+fn same():
+    ? s == "abc"
+fn given():
+    ? show(s)
+concat()
+same()
+given()
+? read()
