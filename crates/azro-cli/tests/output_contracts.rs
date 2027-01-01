@@ -524,11 +524,12 @@ fn without_a_subcommand_azroc_prints_its_help_and_exits_with_the_usage_code() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The standard library of the interpreter is retired (decision D0032) and
-/// the interpreter with it (slice R5): the import of a module is outside the
-/// subset the native entry translates, and nothing resolves it. `azroc run`
-/// refuses the file on the error stream with the code of an error, and never
-/// panics: an abort of the host would end with another code and other text.
+/// An import that names no file is refused by the discovery of the units of
+/// the program (AZ-0307; the design of the multi-file build, R-R1): the
+/// diagnostic names the file, the position and the two paths searched. With
+/// LLVM `azroc run` prints it on the error stream, then the failure that
+/// says nothing runs; the exit code is 1, and the command never panics: an
+/// abort of the host would end with another code and other text.
 #[test]
 fn an_import_is_refused_by_the_native_entry() {
     let dir = temp_dir("unknown-module");
@@ -539,18 +540,12 @@ fn an_import_is_refused_by_the_native_entry() {
     assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
     let expected = if NATIVE {
-        outside(
-            "the top level of the file",
-            "an import: the module `json` is not known to the native path; `math` and `list` are",
-            &import,
-            1,
-            1,
-        )
+        unresolved("unknown_module.az")
     } else {
         common::llvm()
     };
     assert!(outcome.stderr.starts_with(&expected), "{outcome:?}");
-    assert!(outcome.stderr.ends_with(NEXT_STEP), "{outcome:?}");
+    assert!(outcome.stderr.ends_with(next_step()), "{outcome:?}");
 
     // The other spelling of the import is refused the same way.
     let from = write(&dir, "from_unknown_module.az", "from json import pi\n");
@@ -558,19 +553,38 @@ fn an_import_is_refused_by_the_native_entry() {
     assert_eq!(outcome.code, 1, "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
     let expected = if NATIVE {
-        outside(
-            "the top level of the file",
-            "an import: the module `json` is not known to the native path; `math` and `list` are",
-            &from,
-            1,
-            1,
-        )
+        unresolved("from_unknown_module.az")
     } else {
         common::llvm()
     };
     assert!(outcome.stderr.starts_with(&expected), "{outcome:?}");
-    assert!(outcome.stderr.ends_with(NEXT_STEP), "{outcome:?}");
+    assert!(outcome.stderr.ends_with(next_step()), "{outcome:?}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The refusal of `azroc run` of the file `file`, whose import names no
+/// file: the diagnostic of the discovery (`json` is searched as `json.az`,
+/// then as `json/lib.az`), then the failure that says nothing runs.
+fn unresolved(file: &str) -> String {
+    format!(
+        "{file}:1:1: error[E-IMPORT-UNRESOLVED]: `json` names no file\n  searched json.az\n  \
+         searched json/lib.az\nerror: the units of the program cannot be discovered (1 error); \
+         nothing is built and nothing runs\n"
+    )
+}
+
+/// The last line of the refusal of a program the discovery refuses.
+#[cfg(feature = "llvm23-1")]
+fn next_step() -> &'static str {
+    "  → read the diagnostics above from the first: each names its file, its position and its \
+     message; correct the program, then rerun the command\n"
+}
+
+/// Without LLVM the refusal is the one of every file, and so is its next
+/// step.
+#[cfg(not(feature = "llvm23-1"))]
+fn next_step() -> &'static str {
+    NEXT_STEP
 }
 
 /// The syntax profiles are retired: a source is read as written, whatever file

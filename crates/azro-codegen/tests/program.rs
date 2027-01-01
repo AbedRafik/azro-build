@@ -1,0 +1,677 @@
+//! The driver over the units of a program ([`azro_codegen::program`];
+//! AZ-0307): from one entry file, the units are discovered, gated once each,
+//! translated with the interfaces of their dependencies and ordered as the
+//! build lowers them, dependencies first and the entry last. Needs no LLVM:
+//! the lowering of the units and the link are proven by the native tests of
+//! `azroc` (`tests/build_program.rs`).
+//!
+//! Each test builds its program in a folder it creates under the folder of
+//! temporary files of the process, and removes the folder when it ends.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use azro_codegen::abi::mangle_function;
+use azro_codegen::interface::{Entry, Interface};
+use azro_codegen::program::{
+    ProgramError, TranslatedProgram, TranslatedUnit, translate_program, translate_program_admitted,
+};
+use azro_codegen::units::{E_ENTRY, E_IMPORT_UNRESOLVED, W_IMPORT_CANDIDATES};
+use azro_ir::{Function, Op, Type};
+use azro_verify_pipeline::{
+    Edition, MODULE_BODY, TranslateError, TranslationDiagnostic, gate_runs, verify_module,
+};
+
+/// `mathx.az`: `add`, which the unit exports.
+const MATHX: &str = "fn add(a: int, b: int) -> int:\n    a + b\n\nexport add\n";
+
+/// `util.az`: it imports `mathx` for `add`, which `greet` calls, and exports
+/// `greet`.
+const UTIL: &str = "import mathx\n\nfn greet(name: str) -> str:\n    let n = mathx.add(2, 3)\n    \
+                    $\"Hello, $name! ${n}\"\n\nexport greet\n";
+
+/// `main.az`: it imports `util` and calls `util.greet("world")`.
+const MAIN: &str = "import util\n\n? util.greet(\"world\")\n";
+
+/// A program under test: a folder of `.az` files, removed at the end.
+struct Project {
+    folder: PathBuf,
+}
+
+/// Counts the projects, so that no two tests share a folder.
+static PROJECTS: AtomicU64 = AtomicU64::new(0);
+
+/// The tests that translate a verified unit hold this lock: they read the
+/// counter of the gate of the process, which counts every gate of every
+/// thread.
+static GATE: Mutex<()> = Mutex::new(());
+
+fn gate_lock() -> MutexGuard<'static, ()> {
+    GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Project {
+    /// An empty project; its entry is `main.az` once written.
+    fn new(tag: &str) -> Self {
+        let count = PROJECTS.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!(
+            "azro-codegen-program-{tag}-{}-{count}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&folder).expect("the folder of the project is created");
+        Self { folder }
+    }
+
+    /// Writes `source` into the file at `relative`, creating its folders.
+    fn write(&self, relative: &str, source: &str) {
+        let file = self.folder.join(relative);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).expect("the folders of the file are created");
+        }
+        fs::write(&file, source).expect("the file is written");
+    }
+
+    /// The path of a file of the project.
+    fn file(&self, relative: &str) -> PathBuf {
+        self.folder.join(relative)
+    }
+
+    /// The entry of the program, `main.az`.
+    fn entry(&self) -> PathBuf {
+        self.file("main.az")
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// The program of three files, with two imports: `main.az` imports `util`,
+/// which imports `mathx`.
+fn three_files(tag: &str) -> Project {
+    let project = Project::new(tag);
+    project.write("mathx.az", MATHX);
+    project.write("util.az", UTIL);
+    project.write("main.az", MAIN);
+    project
+}
+
+/// The translation of the program of `project`, which translates.
+fn translated(entry: &Path) -> TranslatedProgram {
+    translate_program(entry).unwrap_or_else(|error| panic!("the program translates: {error}"))
+}
+
+/// The refusal of the program of `entry`.
+fn refused(entry: &Path) -> ProgramError {
+    translate_program(entry).expect_err("the program is refused")
+}
+
+/// The file `file` as the driver names a unit of the program: under the
+/// canonical root of the program, whatever form the folder of the temporary
+/// files takes on the platform (a short name on Windows).
+fn canonical(file: &Path) -> PathBuf {
+    fs::canonicalize(file).expect("the file of the unit exists")
+}
+
+/// The module names of the units, in the order of the build.
+fn names(program: &TranslatedProgram) -> Vec<&str> {
+    program
+        .units
+        .iter()
+        .map(|unit| unit.module_name.as_str())
+        .collect()
+}
+
+/// The unit whose module name is `name`.
+fn unit<'program>(program: &'program TranslatedProgram, name: &str) -> &'program TranslatedUnit {
+    program
+        .units
+        .iter()
+        .find(|unit| unit.module_name == name)
+        .unwrap_or_else(|| panic!("no unit `{name}`"))
+}
+
+/// The function `name` of the Typed IR of `unit`.
+fn function<'unit>(unit: &'unit TranslatedUnit, name: &str) -> &'unit Function {
+    unit.translated
+        .module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == name)
+        .unwrap_or_else(|| panic!("no function `{name}` in `{}`", unit.module_name))
+}
+
+/// The names of the functions of the Typed IR of `unit` that are declarations
+/// of a function of another unit: a mangled symbol.
+fn declarations(unit: &TranslatedUnit) -> Vec<&str> {
+    unit.translated
+        .module
+        .functions
+        .iter()
+        .filter(|function| function.name.as_str().starts_with("azro_fn_"))
+        .map(|function| function.name.as_str())
+        .collect()
+}
+
+/// The callees of the `call` instructions of `function`, in order.
+fn calls(function: &Function) -> Vec<&str> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .filter_map(|instruction| match &instruction.op {
+            Op::Call { callee, .. } => Some(callee.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The diagnostics of the refusal of the translation of a unit.
+fn outside(error: &TranslateError) -> &Vec<TranslationDiagnostic> {
+    match error {
+        TranslateError::Outside(diagnostics) => diagnostics,
+        TranslateError::Ownership(refusal) => {
+            panic!("an ownership refusal, not a construct outside the subset: {refusal:?}")
+        }
+    }
+}
+
+/// The unit of the program the error is about, with the diagnostics of the
+/// translation that refused it.
+fn translated_unit(error: &ProgramError) -> (&Path, &Vec<TranslationDiagnostic>) {
+    match error {
+        ProgramError::Translate { file, error } => (file, outside(error)),
+        other => panic!("a construct outside the subset refuses a unit: {other}"),
+    }
+}
+
+/// Three files with two imports translate into three units in the order of
+/// the build: `mathx`, which `util` imports, `util`, which `main` imports,
+/// and `main`. The Typed IR of a unit holds the declaration of every
+/// function of another unit it calls, named by the symbol of the function in
+/// its unit, and the module body of the entry begins with one call of the
+/// body of each other unit, in that order.
+#[test]
+fn three_files_translate_into_three_units_in_the_order_of_the_build() {
+    let project = three_files("order");
+    let program = translated(&project.entry());
+    assert_eq!(names(&program), ["mathx", "util", "main"]);
+    assert_eq!(
+        program.root,
+        fs::canonicalize(&project.folder).expect("the folder of the program")
+    );
+    assert!(program.warnings.is_empty(), "{:?}", program.warnings);
+
+    let util = unit(&program, "util");
+    assert_eq!(util.path, Path::new("util.az"));
+    assert_eq!(util.translated.module.name, "util");
+    assert_eq!(
+        declarations(util),
+        [mangle_function("mathx", "add").as_str()]
+    );
+    assert_eq!(
+        calls(function(util, "greet")),
+        [mangle_function("mathx", "add").as_str()]
+    );
+    assert!(
+        calls(function(util, MODULE_BODY)).is_empty(),
+        "a unit that is not the entry calls no body"
+    );
+
+    let main = unit(&program, "main");
+    assert_eq!(main.path, Path::new("main.az"));
+    let greet = mangle_function("util", "greet");
+    let mathx_body = mangle_function("mathx", MODULE_BODY);
+    let util_body = mangle_function("util", MODULE_BODY);
+    assert_eq!(
+        declarations(main),
+        [greet.as_str(), util_body.as_str(), mathx_body.as_str()]
+    );
+    assert_eq!(
+        calls(function(main, MODULE_BODY)),
+        [mathx_body.as_str(), util_body.as_str(), greet.as_str()]
+    );
+    for declaration in main
+        .translated
+        .module
+        .functions
+        .iter()
+        .filter(|f| f.name.as_str().starts_with("azro_fn_"))
+    {
+        assert!(declaration.blocks.is_empty() && declaration.slots.is_empty());
+    }
+}
+
+/// The interface of a unit that is not the entry lists its exports with the
+/// signature the Typed IR gives them after inference, and the body of the
+/// unit; the entry has no interface.
+#[test]
+fn the_interface_of_a_unit_lists_its_exports_and_its_body_and_the_entry_has_none() {
+    let project = three_files("interfaces");
+    let program = translated(&project.entry());
+    assert_eq!(
+        unit(&program, "util").interface,
+        Some(Interface {
+            module_name: "util".to_owned(),
+            entries: vec![
+                Entry {
+                    name: "greet".to_owned(),
+                    params: vec![Type::Str],
+                    result: Type::Str,
+                },
+                Entry {
+                    name: MODULE_BODY.to_owned(),
+                    params: Vec::new(),
+                    result: Type::None,
+                },
+            ],
+        })
+    );
+    assert_eq!(
+        unit(&program, "mathx").interface,
+        Some(Interface {
+            module_name: "mathx".to_owned(),
+            entries: vec![
+                Entry {
+                    name: "add".to_owned(),
+                    params: vec![Type::Int, Type::Int],
+                    result: Type::Int,
+                },
+                Entry {
+                    name: MODULE_BODY.to_owned(),
+                    params: Vec::new(),
+                    result: Type::None,
+                },
+            ],
+        })
+    );
+    assert_eq!(unit(&program, "main").interface, None);
+}
+
+/// A `from` import binds the function itself: the Typed IR of the entry
+/// holds the declaration of the function of its unit under its mangled
+/// symbol, and the call goes to that declaration; the alias of the statement
+/// is the name the source calls.
+#[test]
+fn a_from_import_binds_the_function_in_the_names_of_the_unit() {
+    let project = Project::new("from");
+    project.write("mathx.az", MATHX);
+    project.write("util.az", UTIL);
+    project.write(
+        "main.az",
+        "from util import greet\nfrom mathx import add as plus\n\n? greet(\"world\")\n? plus(1, 2)\n",
+    );
+    let program = translated(&project.entry());
+    assert_eq!(names(&program), ["mathx", "util", "main"]);
+    let main = unit(&program, "main");
+    let greet = mangle_function("util", "greet");
+    let add = mangle_function("mathx", "add");
+    assert_eq!(
+        declarations(main),
+        [
+            greet.as_str(),
+            mangle_function("util", MODULE_BODY).as_str(),
+            add.as_str(),
+            mangle_function("mathx", MODULE_BODY).as_str()
+        ],
+        "in the sorted order of the symbols"
+    );
+    assert_eq!(
+        calls(function(main, MODULE_BODY)),
+        [
+            mangle_function("mathx", MODULE_BODY).as_str(),
+            mangle_function("util", MODULE_BODY).as_str(),
+            greet.as_str(),
+            add.as_str(),
+        ]
+    );
+}
+
+/// A name a unit does not export refuses the program, by name and where it
+/// stands (E-IMPORT-NOT-EXPORTED): at the `from` import and at a reference
+/// through a module binding. The error names the file of the unit that
+/// refers to the name, and its text prefixes each diagnostic with that file.
+#[test]
+fn a_name_a_unit_does_not_export_refuses_the_program_and_names_the_file_of_the_reference() {
+    for main in [
+        "from util import hidden\n\n? hidden(1)\n",
+        "import util\n\n? util.hidden(1)\n",
+    ] {
+        let project = Project::new("not-exported");
+        project.write(
+            "util.az",
+            "fn double(x: int) -> int:\n    x * 2\n\nfn hidden():\n    7\n\nexport double\n",
+        );
+        project.write("main.az", main);
+        let error = refused(&project.entry());
+        let (file, diagnostics) = translated_unit(&error);
+        assert_eq!(
+            file,
+            &project.file("main.az"),
+            "the entry as it was given: {error}"
+        );
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.message.contains("E-IMPORT-NOT-EXPORTED")
+                    && diagnostic.message.contains("`hidden`")
+            }),
+            "{diagnostics:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.starts_with(&format!("{}:", project.file("main.az").display()))
+                && text.contains("E-IMPORT-NOT-EXPORTED"),
+            "{text}"
+        );
+    }
+}
+
+/// A construct outside the subset in the second unit refuses the program,
+/// and the error names that unit: the file of the unit, the function that
+/// holds the construct and its position.
+#[test]
+fn a_construct_outside_the_subset_in_the_second_unit_names_that_unit() {
+    let project = Project::new("outside");
+    project.write("mathx.az", MATHX);
+    project.write(
+        "util.az",
+        "import mathx\n\nfn show():\n    for x in \"a\" + \"b\"\n        ? x\n\nexport show\n",
+    );
+    project.write("main.az", "import util\n\n? util.show()\n");
+    let error = refused(&project.entry());
+    let (file, diagnostics) = translated_unit(&error);
+    assert_eq!(file, &canonical(&project.file("util.az")), "{error}");
+    assert_eq!(diagnostics[0].function, "show", "{diagnostics:?}");
+    assert!(
+        diagnostics[0].message.contains("`for` loop"),
+        "{diagnostics:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.starts_with(&format!(
+            "{}:{}: show: ",
+            canonical(&project.file("util.az")).display(),
+            diagnostics[0].position()
+        )),
+        "{text}"
+    );
+}
+
+/// The diagnostics of the discovery come first: an import path that names no
+/// file refuses the program before any unit is translated, even one whose
+/// translation would refuse too, and the error is the diagnostics of the
+/// discovery, with their file.
+#[test]
+fn the_diagnostics_of_the_discovery_come_first() {
+    let project = Project::new("discovery");
+    project.write(
+        "util.az",
+        "fn show():\n    for x in \"a\" + \"b\"\n        ? x\n\nexport show\n",
+    );
+    project.write("main.az", "import nope\nimport util\n\n? util.show()\n");
+    let error = refused(&project.entry());
+    let ProgramError::Discovery(diagnostics) = &error else {
+        panic!("the discovery refuses the program first: {error}");
+    };
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, E_IMPORT_UNRESOLVED);
+    assert_eq!(diagnostics[0].file, Path::new("main.az"));
+    assert!(
+        error
+            .to_string()
+            .starts_with("main.az:1:1: error[E-IMPORT-UNRESOLVED]: `nope` names no file"),
+        "{error}"
+    );
+}
+
+/// An entry that is no `.az` file refuses the program with the diagnostic of
+/// the discovery.
+#[test]
+fn an_entry_that_is_no_file_is_refused_by_the_discovery() {
+    let project = Project::new("no-entry");
+    let ProgramError::Discovery(diagnostics) = refused(&project.file("missing.az")) else {
+        panic!("the discovery refuses the entry");
+    };
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, E_ENTRY);
+}
+
+/// The warnings of the discovery come with the program, which translates:
+/// an import path that names two files takes the first and warns.
+#[test]
+fn the_warnings_of_the_discovery_come_with_the_program() {
+    let project = Project::new("warnings");
+    project.write("mathx.az", MATHX);
+    project.write("util.az", UTIL);
+    project.write(
+        "util/lib.az",
+        "fn greet(name: string) -> string:\n    \"other\"\n\nexport greet\n",
+    );
+    project.write("main.az", MAIN);
+    let program = translated(&project.entry());
+    assert_eq!(names(&program), ["mathx", "util", "main"]);
+    assert_eq!(
+        unit(&program, "util").path,
+        Path::new("util.az"),
+        "the first candidate is read"
+    );
+    assert_eq!(program.warnings.len(), 1, "{:?}", program.warnings);
+    assert_eq!(program.warnings[0].code, W_IMPORT_CANDIDATES);
+    assert_eq!(program.warnings[0].file, Path::new("main.az"));
+}
+
+/// A verified unit the gate refuses refuses the program: the error names the
+/// unit and carries the report of the gate; the gate ran once, on that unit
+/// alone, and no unit after it is translated, the entry holding a construct
+/// outside the subset included.
+#[test]
+fn a_verified_unit_the_gate_refuses_refuses_the_program_with_its_report() {
+    let _guard = gate_lock();
+    let project = Project::new("gate-refused");
+    project.write("mathx.az", MATHX);
+    project.write(
+        "util.az",
+        "@verify contracts\n\nfn double(x: int) -> int\n    requires x < 1000\n    ensures result == x + 2\n    \
+         x + 1\n\nexport double\n",
+    );
+    project.write(
+        "main.az",
+        "import util\n\nfor x in \"a\" + \"b\"\n    ? x\n",
+    );
+    let before = gate_runs();
+    let error = refused(&project.entry());
+    assert_eq!(
+        gate_runs(),
+        before + 1,
+        "the gate ran once, on the verified unit"
+    );
+    let ProgramError::Gate { file, report } = &error else {
+        panic!("the gate refuses the unit: {error}");
+    };
+    assert_eq!(file, &canonical(&project.file("util.az")));
+    assert!(
+        report.is_verified() && !report.artifact_permitted,
+        "{error}"
+    );
+    assert!(
+        !report.failed().is_empty(),
+        "the report holds the violated obligation"
+    );
+    assert!(
+        error.to_string().starts_with(&format!(
+            "`{}`: a verified file that the verification refuses (a required obligation is not proved)",
+            canonical(&project.file("util.az")).display()
+        )),
+        "{error}"
+    );
+}
+
+/// A verified unit the gate admits is translated as its ordinary twin: the
+/// gate ran once on it, its export is in its interface with its signature,
+/// and the entry calls it through the declaration of that function. The
+/// verified unit imports no file: the gate knows no unit, and refuses a
+/// verified file that imports one.
+#[test]
+fn a_verified_unit_the_gate_admits_is_translated_and_gated_once() {
+    let _guard = gate_lock();
+    let project = Project::new("gate-admitted");
+    project.write(
+        "util.az",
+        "@verify contracts\n\nfn double(x: int) -> int\n    requires x < 1000\n    ensures result == x + 1\n    \
+         x + 1\n\nexport double\n",
+    );
+    project.write("main.az", "import util\n\n? util.double(1)\n");
+    let before = gate_runs();
+    let program = translated(&project.entry());
+    assert_eq!(
+        gate_runs(),
+        before + 1,
+        "the gate ran once, on the verified unit"
+    );
+    assert_eq!(names(&program), ["util", "main"]);
+    let util = unit(&program, "util");
+    assert_eq!(
+        util.interface,
+        Some(Interface {
+            module_name: "util".to_owned(),
+            entries: vec![
+                Entry {
+                    name: "double".to_owned(),
+                    params: vec![Type::Int],
+                    result: Type::Int,
+                },
+                Entry {
+                    name: MODULE_BODY.to_owned(),
+                    params: Vec::new(),
+                    result: Type::None,
+                },
+            ],
+        })
+    );
+    assert_eq!(
+        calls(function(unit(&program, "main"), MODULE_BODY)),
+        [
+            mangle_function("util", MODULE_BODY).as_str(),
+            mangle_function("util", "double").as_str(),
+        ]
+    );
+}
+
+/// A file alone is a program of one unit: the entry, with no interface, no
+/// declaration of another unit and no body to call first.
+#[test]
+fn a_file_alone_is_a_program_of_one_unit() {
+    let project = Project::new("alone");
+    project.write("main.az", "fn inc(x: int) -> int:\n    x + 1\n\n? inc(1)\n");
+    let program = translated(&project.entry());
+    assert_eq!(names(&program), ["main"]);
+    assert_eq!(
+        program.root,
+        fs::canonicalize(&project.folder).expect("the folder")
+    );
+    let main = unit(&program, "main");
+    assert_eq!(main.path, Path::new("main.az"));
+    assert_eq!(main.interface, None);
+    assert!(declarations(main).is_empty());
+    assert_eq!(calls(function(main, MODULE_BODY)), ["inc"]);
+    assert!(program.warnings.is_empty());
+}
+
+/// The entry a command holds, with the report of the gate it ran, is not
+/// gated again: the program of one unit translates from the text of the
+/// command, and the gate ran once in all. Without a report, a verified entry
+/// goes through the gate inside its translation, once as well.
+#[test]
+fn an_entry_a_command_admitted_is_not_gated_again() {
+    let _guard = gate_lock();
+    let source = "@verify contracts\n\nfn inc(x: int) -> int\n    requires x < 1000\n    ensures result == x + 1\n    \
+                  x + 1\n\n? inc(1)\n";
+    let project = Project::new("admitted");
+    project.write("main.az", source);
+    let entry = project.entry();
+    let module = azro_parser::parse(source).expect("the entry parses");
+
+    let before = gate_runs();
+    let report = verify_module(&module, &Edition::open_default(), source);
+    assert_eq!(gate_runs(), before + 1, "the command runs the gate once");
+    let program = translate_program_admitted(&entry, source, &module, Some(&report))
+        .unwrap_or_else(|error| panic!("the program translates: {error}"));
+    assert_eq!(gate_runs(), before + 1, "the translation runs no gate");
+    assert_eq!(names(&program), ["main"]);
+    assert_eq!(
+        calls(function(unit(&program, "main"), MODULE_BODY)),
+        ["inc"]
+    );
+
+    let before = gate_runs();
+    let program = translate_program_admitted(&entry, source, &module, None)
+        .unwrap_or_else(|error| panic!("the program translates: {error}"));
+    assert_eq!(
+        gate_runs(),
+        before + 1,
+        "the gate runs inside the translation, once"
+    );
+    assert_eq!(names(&program), ["main"]);
+
+    // A verified entry the gate refuses, handed to the translation without
+    // the report of the gate: the refusal of the translation, as the routes
+    // that hold no report know it.
+    let refused = "@verify contracts\n\nfn inc(x: int) -> int\n    requires x < 1000\n    ensures result == x + 2\n    \
+                   x + 1\n\n? inc(1)\n";
+    let module = azro_parser::parse(refused).expect("the entry parses");
+    let error = translate_program_admitted(&entry, refused, &module, None).expect_err("refused");
+    let (file, diagnostics) = translated_unit(&error);
+    assert_eq!(file, &entry);
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("a verified file the verification refuses"),
+        "{diagnostics:?}"
+    );
+}
+
+/// An entry the command holds without a file is the program of that one
+/// unit: its root is the folder of the entry as it was given, and nothing
+/// is discovered.
+#[test]
+fn an_entry_without_a_file_is_the_program_of_its_one_unit() {
+    let source = "fn inc(x: int) -> int:\n    x + 1\n\n? inc(1)\n";
+    let module = azro_parser::parse(source).expect("the entry parses");
+    let entry = Path::new("dir/alone.az");
+    let program = translate_program_admitted(entry, source, &module, None)
+        .unwrap_or_else(|error| panic!("the program translates: {error}"));
+    assert_eq!(names(&program), ["alone"]);
+    assert_eq!(program.root, Path::new("dir"));
+    assert_eq!(unit(&program, "alone").path, Path::new("alone.az"));
+    assert_eq!(unit(&program, "alone").interface, None);
+    assert!(program.warnings.is_empty());
+    let entry = Path::new("flat.az");
+    let program = translate_program_admitted(entry, source, &module, None)
+        .unwrap_or_else(|error| panic!("the program translates: {error}"));
+    assert_eq!(program.root, Path::new(""));
+    assert_eq!(names(&program), ["flat"]);
+}
+
+/// The interface of a unit is read from its Typed IR and the names its
+/// translation exports: the interface of `util` is the one
+/// [`azro_codegen::interface::interface_of`] builds from its translation.
+#[test]
+fn the_interface_of_a_unit_is_the_one_of_its_translation() {
+    let project = three_files("interface-of");
+    let program = translated(&project.entry());
+    let util = unit(&program, "util");
+    assert_eq!(
+        util.interface,
+        Some(
+            azro_codegen::interface::interface_of(
+                &util.translated.module,
+                &util.translated.exports
+            )
+            .expect("the interface is read")
+        )
+    );
+}

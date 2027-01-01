@@ -757,3 +757,55 @@ fn the_stream_reaches_a_declaration() {
         "the stream of seed 1 draws no declaration"
     );
 }
+
+/// The stream draws a closure and reaches its target: over the modules of
+/// seed 1 some of noise 0 hold a `call` of a function a `fn.closure` names,
+/// and the call takes the closure that names it as its first argument (V15);
+/// the verifier and the model accept each of them.
+#[test]
+fn the_stream_calls_a_closure_target_with_its_closure() {
+    use azro_ir::Op;
+    let mut rng = Rng::new(1);
+    let mut reached = 0;
+    for _ in 0..2_000 {
+        let generated = generate::module(&mut rng);
+        if generated.noise != 0.0 || !generated.broken.is_empty() {
+            continue;
+        }
+        let module = &generated.module;
+        let instructions = || {
+            module
+                .functions
+                .iter()
+                .flat_map(|function| &function.blocks)
+                .flat_map(|block| &block.instrs)
+        };
+        // The result of every `fn.closure` and the function it names.
+        let closures: Vec<(&str, &str)> = instructions()
+            .filter_map(|instr| match &instr.op {
+                Op::FnClosure { callee, .. } => {
+                    Some((instr.result.as_ref()?.as_str(), callee.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        let called = instructions().any(|instr| match &instr.op {
+            Op::Call { callee, args, .. } => args
+                .first()
+                .is_some_and(|first| closures.contains(&(first.as_str(), callee.as_str()))),
+            _ => false,
+        });
+        if called {
+            assert!(
+                matches!(check(module), Ok(Outcome::Accepted)),
+                "a call of a closure target with its closure is not accepted:\n{}",
+                text_of(module)
+            );
+            reached += 1;
+        }
+    }
+    assert!(
+        reached > 0,
+        "the stream of seed 1 never calls a closure target with its closure"
+    );
+}

@@ -19,7 +19,9 @@ use azro_ir::{ErrorCode, Kind};
 /// exports its module body under [`mangle_function`]`(unit, "module")`
 /// (R-V5 of the multi-file build).
 pub const PROGRAM_ENTRY: &str = "azro_program_main";
-/// The version marker of Section 7, referenced by the link step.
+/// The version marker of Section 7: the runtime defines it and every lowered
+/// module references it ([`ABI_VERSION_1`]), so a generated object does not
+/// link against a runtime of another major version.
 pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
 /// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.4
 /// since the methods of a string R60 to R62 (AZ-0171; the decision (542)),
