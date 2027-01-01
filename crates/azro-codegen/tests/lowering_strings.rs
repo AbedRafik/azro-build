@@ -1517,7 +1517,7 @@ fn a_str_call_of_a_static_callee_in_a_loop_opens_no_slot_and_names_no_release() 
         !text.contains("call.handle."),
         "no slot for the result of the call:\n{text}"
     );
-    assert_eq!(releases(&text), 0, "no handle, no release:\n{text}");
+    assert_eq!(releases(text), 0, "no handle, no release:\n{text}");
     let program = options.out_dir.join("program");
     let runtime = locate_runtime_staticlib().expect("the runtime static library");
     link_executable(&compiled.object_path, &runtime, &program).expect("the link");
