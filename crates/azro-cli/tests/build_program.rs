@@ -5,6 +5,9 @@
 //! temporary as for one file; a file alone keeps its output path and its
 //! message; a program refused by the discovery or by the translation of one
 //! of its units builds nothing and runs nothing, naming the file at fault.
+//! A VERIFIED entry that imports a unit of its program is gated by the driver
+//! once, with its units (AZ-0319): the commands build and run it, and a
+//! verified entry the gate refuses keeps the refusal of the commands.
 
 #![cfg(feature = "llvm23-1")]
 
@@ -25,6 +28,16 @@ const MAIN: &str = "import util\n\n? util.greet(\"world\")\n";
 
 /// What the program of the three files prints.
 const LINES: &str = "Hello, world! 5\n";
+
+/// `util.az` of the verified entries below: `double`, which the unit exports.
+const DOUBLE: &str = "fn double(x: int) -> int:\n    x + x\n\nexport double\n";
+
+/// A verified entry that imports `util` and calls its export. The gate of a
+/// file alone refuses its import: inside its program, the gate binds the unit.
+const VERIFIED_ENTRY: &str = "@verify contracts\n\nimport util\n\n? util.double(2)\n";
+
+/// What the program of the verified entry prints: `util.double(2)`.
+const DOUBLE_LINE: &str = "4\n";
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir =
@@ -296,5 +309,157 @@ fn a_construct_outside_the_subset_in_a_unit_refuses_the_program_with_its_file() 
         "{stderr}"
     );
     assert!(!output.exists(), "no executable is produced");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The lines of the report of the gate in the error stream of a command that
+/// refuses a verified entry: the lines before its refusal.
+fn report_lines(stderr: &str) -> Vec<&str> {
+    let end = stderr
+        .lines()
+        .position(|line| line.starts_with("error:"))
+        .unwrap_or(stderr.lines().count());
+    stderr.lines().take(end).collect()
+}
+
+/// A verified entry that imports a unit of its program is gated by the driver
+/// over the units, once, with its units (AZ-0319): the commands no longer
+/// gate it as a file alone, whose gate refuses the import. `azroc build`
+/// writes ONE executable of the two files, which prints the result of the
+/// call that crosses the import; `azroc run` prints it. The counter of the
+/// gate is read in this process for the two routes of the library, as
+/// `verify_command.rs` counts it: the gate ran once, on the entry (the unit
+/// is ordinary).
+#[test]
+fn build_and_run_of_a_verified_entry_that_imports_a_unit_gate_it_once_with_its_units() {
+    let dir = temp_dir("verified-entry");
+    fs::write(dir.join("util.az"), DOUBLE).expect("the unit is written");
+    let entry = dir.join("main.az");
+    fs::write(&entry, VERIFIED_ENTRY).expect("the entry is written");
+    let path = entry.to_str().expect("a UTF-8 path");
+
+    let output = dir.join("program");
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
+    assert!(
+        built.status.success(),
+        "`azroc build` exits 0: {stdout}{stderr}"
+    );
+    assert_eq!(stdout, format!("built {}\n", output.display()));
+    assert!(stderr.is_empty(), "no diagnostic: {stderr}");
+    assert!(output.is_file(), "the executable is written");
+    let outcome = Command::new(&output).output().expect("the executable runs");
+    println!(
+        "`azroc build {path}` wrote one executable; it prints:\n{}",
+        text(&outcome.stdout)
+    );
+    assert_eq!(text(&outcome.stdout), DOUBLE_LINE);
+    assert!(outcome.status.success(), "{outcome:?}");
+
+    let run = azroc(&["run", path]);
+    let (stdout, stderr) = (text(&run.stdout), text(&run.stderr));
+    println!("`azroc run {path}` prints:\n{stdout}");
+    assert_eq!(stdout, DOUBLE_LINE, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+
+    // The gate ran once on the entry, through the two routes of the library.
+    let source = fs::read_to_string(&entry).expect("the entry is read");
+    let before = azro_verify_pipeline::gate_runs();
+    assert_eq!(
+        azro_cli::native::run_file(&entry, "azroc").expect("the program runs"),
+        0,
+        "the exit code of the program"
+    );
+    assert_eq!(
+        azro_verify_pipeline::gate_runs(),
+        before + 1,
+        "`run` gates the entry once, with its unit"
+    );
+    let before = azro_verify_pipeline::gate_runs();
+    let built = azro_cli::native::build(&entry, &source, Some(&output)).expect("the build");
+    assert_eq!(built, output);
+    assert_eq!(
+        azro_verify_pipeline::gate_runs(),
+        before + 1,
+        "`build` gates the entry once, with its unit"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A verified entry that imports a unit and that the gate refuses keeps the
+/// refusal of a verified file alone (AZ-0319): the report of the gate, which
+/// the driver now runs with the units, goes to the error stream before the
+/// refusal of the command, ended as `build` and `run` end it for a file
+/// alone; nothing is built, nothing runs, the exit code is 1. The gate ran
+/// once, on the entry.
+#[test]
+fn a_refused_verified_entry_that_imports_a_unit_keeps_the_refusal_of_the_commands() {
+    let dir = temp_dir("verified-refused");
+    fs::write(dir.join("util.az"), DOUBLE).expect("the unit is written");
+    let entry = dir.join("main.az");
+    fs::write(
+        &entry,
+        "@verify contracts\n\nimport util\n\nfn inc(x: int) -> int\n    requires x < 1000\n    \
+         ensures result == x + 2\n    x + 1\n\n? util.double(inc(1))\n",
+    )
+    .expect("the entry is written");
+    let path = entry.to_str().expect("a UTF-8 path");
+    let output = dir.join("program");
+
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(text(&built.stdout).is_empty(), "nothing is built");
+    assert!(!output.exists(), "no executable is produced");
+    assert!(
+        stderr.ends_with(&format!(
+            "error: {}: a verified file that the verification refuses (a required obligation is \
+             not proved); no artifact is built\n  → read the lines of the report, starting with \
+             the first: each names a function and a position\n",
+            entry.display()
+        )),
+        "the refusal of `build`, as for a file alone: {stderr}"
+    );
+    let report = report_lines(&stderr);
+    assert!(
+        report
+            .iter()
+            .any(|line| line.contains("VIOLATION") && line.contains("inc")),
+        "the report names the violated clause of `inc`: {stderr}"
+    );
+
+    let run = azroc(&["run", path]);
+    let run_err = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{run_err}");
+    assert!(text(&run.stdout).is_empty(), "nothing runs");
+    assert_eq!(
+        report_lines(&run_err),
+        report,
+        "`run` prints the report of `build`"
+    );
+    assert!(
+        run_err.ends_with(
+            "the file is not executed\n  → read the lines of the report, starting with the first: \
+             each names a function and a position\n"
+        ),
+        "the refusal of `run`, as for a file alone: {run_err}"
+    );
+
+    // The gate ran once, on the entry: the driver refuses it there.
+    let source = fs::read_to_string(&entry).expect("the entry is read");
+    let before = azro_verify_pipeline::gate_runs();
+    let failure =
+        azro_cli::native::build(&entry, &source, Some(&output)).expect_err("the build is refused");
+    assert!(
+        failure.what.ends_with("; no artifact is built"),
+        "{:?}",
+        failure.what
+    );
+    assert_eq!(
+        azro_verify_pipeline::gate_runs(),
+        before + 1,
+        "the gate ran once, on the entry"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
