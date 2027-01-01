@@ -407,7 +407,7 @@ fn an_element_subject_is_unboxed_before_the_comparison() {
         panic!("the element unboxed: {}", text(source))
     };
     assert!(
-        matches!(defined_in(&f, &operand), Some(Op::ListGet { .. })),
+        matches!(defined_in(&f, operand), Some(Op::ListGet { .. })),
         "{}",
         text(source)
     );

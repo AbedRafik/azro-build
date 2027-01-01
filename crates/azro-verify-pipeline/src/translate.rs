@@ -6056,6 +6056,7 @@ impl<'a> Builder<'a> {
     /// gives the position of the expression read to decide, for the
     /// ownership tables, and `span` the position of the statement for the
     /// branch event.
+    #[allow(clippy::too_many_arguments)]
     fn branch_join(
         &mut self,
         cond: ValueId,
