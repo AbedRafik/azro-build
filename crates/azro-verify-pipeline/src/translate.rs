@@ -1052,7 +1052,8 @@ struct Builder<'a> {
     loaded_strings: HashSet<ValueId>,
     /// The values the translation knows to be lists at run time although
     /// their type is `dynamic`: the results of a list literal (AZ-0099,
-    /// slice 4b). A name bound to one of them is the same value.
+    /// slice 4b) and of a call of a callee annotated `-> list` (AZ-0320). A
+    /// name bound to one of them is the same value.
     lists: HashSet<ValueId>,
     /// The values the translation knows to be tuples at run time although
     /// their type is `dynamic`: the results of a tuple literal (AZ-0159). The
@@ -1077,6 +1078,11 @@ struct Builder<'a> {
     dicts: HashSet<ValueId>,
     /// The functions of the file whose return annotation is `dict`.
     dict_callees: HashSet<String>,
+    /// The functions of the file whose return annotation is `list` (AZ-0320):
+    /// the result of a call of one of them is a list the translation knows,
+    /// as the result of a callee in `dict_callees` is a dict it knows. The
+    /// pre-scan of the file keeps their names ([`Classes::list_callees`]).
+    list_callees: HashSet<String>,
     /// The parameters of the file annotated `dict`, by function and by
     /// position (AZ-0099, TYPES-19; P11 of VERIFY-52).
     dict_params: HashMap<String, Vec<bool>>,
@@ -1300,6 +1306,11 @@ impl<'a> Builder<'a> {
             tuples: HashSet::new(),
             dicts,
             dict_callees: dict_callees.clone(),
+            // The callees annotated `-> list` are read from the pre-scan of
+            // the file, which a function translated alone does not receive.
+            list_callees: classes.map_or_else(HashSet::new, |classes| {
+                classes.list_callees.iter().cloned().collect()
+            }),
             list_elements: HashMap::new(),
             dict_params: dict_params.clone(),
             imports,

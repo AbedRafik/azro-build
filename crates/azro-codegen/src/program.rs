@@ -26,9 +26,16 @@
 //! its role ([`lower::UnitRole`]) into one object of `<out-dir>/obj/`, as
 //! [`compile_slice_with_releases`] emits the object of one module, and links
 //! the objects into one executable, the entry last.
+//! [`compile_program_with_jobs`] lowers the units with several threads at
+//! once, each exactly as `compile_program` lowers it (AZ-0122): the lowering
+//! of a unit depends on no other unit.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "llvm23-1")]
+use std::sync::OnceLock;
+#[cfg(feature = "llvm23-1")]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use azro_ast::Module as Ast;
 use azro_verify_pipeline::{
@@ -571,6 +578,9 @@ impl std::error::Error for ProgramCodegenError {}
 /// runtime static library `runtime_staticlib` into `output`, the entry
 /// last, as [`link_executables`] links them.
 ///
+/// The units are lowered one after the other: this is
+/// [`compile_program_with_jobs`] with one job.
+///
 /// `options.out_dir` is the folder of the work files and `options.stem` is
 /// not read: the stems of the units follow their names.
 ///
@@ -588,39 +598,159 @@ pub fn compile_program(
     runtime_staticlib: impl AsRef<Path>,
     output: impl AsRef<Path>,
 ) -> Result<CompiledProgram, ProgramCodegenError> {
+    compile_program_with_jobs(program, options, runtime_staticlib, output, 1)
+}
+
+/// [`compile_program`] with at most `jobs` threads lowering the units at a
+/// time (AZ-0122). The lowering of a unit depends on no other unit: its
+/// Typed IR is translated, a call of a function of another unit is an
+/// external declaration, and each lowering creates its own LLVM `Context`.
+/// So the units may be lowered at once, and the result is the result of one
+/// thread: the same objects, under the same stems, linked in the order of
+/// the build.
+///
+/// `jobs` is the greatest number of threads lowering a unit at a time. One
+/// is [`compile_program`], the units one after the other; zero means the
+/// parallelism available ([`std::thread::available_parallelism`]). Above
+/// one, the units are taken from one queue, in the order of the build, by at
+/// most `jobs` threads, never more than there are units, and every thread
+/// lowers its unit exactly as the sequential path does. A unit is never
+/// lowered twice, and no thread outlives the call.
+///
+/// When a unit fails, no unit that is not started yet is lowered: the
+/// threads that started a unit finish it, and the refusal of the unit of the
+/// lowest index is returned, as the sequential path returns the refusal of
+/// the first unit it meets. The objects of the units emitted stay in
+/// `<out-dir>/obj/`, and nothing is linked.
+///
+/// # Errors
+///
+/// As [`compile_program`]: [`ProgramCodegenError::Codegen`] when the
+/// lowering or LLVM refuses a unit, naming the unit of the lowest index
+/// among those refused; [`ProgramCodegenError::Link`] when the link fails.
+#[cfg(feature = "llvm23-1")]
+pub fn compile_program_with_jobs(
+    program: &TranslatedProgram,
+    options: &CompileOptions,
+    runtime_staticlib: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    jobs: usize,
+) -> Result<CompiledProgram, ProgramCodegenError> {
     let objects_dir = options.out_dir.join(OBJECTS_FOLDER);
-    let mut objects = Vec::with_capacity(program.units.len());
-    for (index, unit) in program.units.iter().enumerate() {
-        let entry = index + 1 == program.units.len();
-        let role = lower::UnitRole {
-            entry,
-            exports: unit.translated.exports.clone(),
-        };
-        let unit_options = CompileOptions {
-            optimization: options.optimization,
-            out_dir: objects_dir.clone(),
-            stem: stem_of(index, &unit.module_name),
-            target_triple: options.target_triple.clone(),
-        };
-        let compiled = compile::compile_unit_observed(
-            &unit.translated.module,
-            &unit.translated.explicit,
-            &role,
-            &unit_options,
-            &mut |_, _| {},
-        )
-        .map_err(|error| ProgramCodegenError::Codegen {
-            unit: unit.path.clone(),
-            error,
-        })?;
-        objects.push(compiled.object_path);
-    }
+    let units = &program.units;
+    let jobs = if jobs == 0 {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    } else {
+        jobs
+    };
+    // One job, or one unit to lower: the sequential path, without a thread.
+    let objects = if jobs == 1 || units.len() <= 1 {
+        let mut objects = Vec::with_capacity(units.len());
+        for (index, unit) in units.iter().enumerate() {
+            objects.push(lower_unit(unit, index, units.len(), options, &objects_dir)?);
+        }
+        objects
+    } else {
+        lower_units_in_parallel(units, options, &objects_dir, jobs)?
+    };
     let output = output.as_ref();
     link::link_executables(&objects, runtime_staticlib, output)
         .map_err(ProgramCodegenError::Link)?;
     Ok(CompiledProgram {
         objects,
         executable: output.to_path_buf(),
+    })
+}
+
+/// Lowers every unit of `units` with at most `jobs` threads. The units are
+/// taken from one queue in the order of the build: a thread takes the next
+/// unit, lowers it as [`lower_unit`] does, with its own LLVM `Context`, and
+/// writes the outcome into the slot of the unit, until the queue is empty or
+/// a unit failed. So each index is handed out once, the threads that started
+/// a unit finish it, and no unit is started after a failure. The threads are
+/// joined before the answer: the objects in the order of the build, or the
+/// refusal of the unit of the lowest index.
+#[cfg(feature = "llvm23-1")]
+fn lower_units_in_parallel(
+    units: &[TranslatedUnit],
+    options: &CompileOptions,
+    objects_dir: &Path,
+    jobs: usize,
+) -> Result<Vec<PathBuf>, ProgramCodegenError> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let slots: Vec<OnceLock<Result<PathBuf, ProgramCodegenError>>> =
+        units.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(units.len()) {
+            scope.spawn(|| {
+                loop {
+                    // The relaxed orders suffice: a thread reads the slots and
+                    // the failure only once every thread is joined.
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(unit) = units.get(index) else {
+                        break;
+                    };
+                    let result = lower_unit(unit, index, units.len(), options, objects_dir);
+                    if result.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    // The index was handed out to this thread alone.
+                    let _ = slots[index].set(result);
+                }
+            });
+        }
+    });
+    let mut objects = Vec::with_capacity(units.len());
+    for slot in slots {
+        match slot.into_inner() {
+            Some(Ok(object)) => objects.push(object),
+            // The first refusal met in the order of the build is the refusal
+            // of the lowest index.
+            Some(Err(error)) => return Err(error),
+            // A unit no thread started: a unit before it failed.
+            None => {}
+        }
+    }
+    Ok(objects)
+}
+
+/// Lowers the unit at `index` among `count` units as [`compile_program`]
+/// lowers every unit, on either path: with its role (the entry is the last
+/// unit), under the stem of its index, into the folder `objects_dir`, as
+/// `compile_unit_observed` emits one module. Returns the path of its object.
+#[cfg(feature = "llvm23-1")]
+fn lower_unit(
+    unit: &TranslatedUnit,
+    index: usize,
+    count: usize,
+    options: &CompileOptions,
+    objects_dir: &Path,
+) -> Result<PathBuf, ProgramCodegenError> {
+    let role = lower::UnitRole {
+        entry: index + 1 == count,
+        exports: unit.translated.exports.clone(),
+    };
+    let unit_options = CompileOptions {
+        optimization: options.optimization,
+        out_dir: objects_dir.to_path_buf(),
+        stem: stem_of(index, &unit.module_name),
+        target_triple: options.target_triple.clone(),
+    };
+    compile::compile_unit_observed(
+        &unit.translated.module,
+        &unit.translated.explicit,
+        &role,
+        &unit_options,
+        &mut |_, _| {},
+    )
+    .map(|compiled| compiled.object_path)
+    .map_err(|error| ProgramCodegenError::Codegen {
+        unit: unit.path.clone(),
+        error,
     })
 }
 

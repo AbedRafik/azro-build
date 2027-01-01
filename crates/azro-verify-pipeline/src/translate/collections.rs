@@ -13,7 +13,9 @@ use super::{Builder, Outside, Script, describe_type, int_literal, managed_refusa
 impl<'a> Builder<'a> {
     /// Whether `value` is a string the translation knows: a `str` value, or
     /// the `dynamic` result of a concatenation.
-    /// Whether `value` is a list the translation knows: a list literal.
+    /// Whether `value` is a list the translation knows: a list literal, a
+    /// parameter annotated `list`, or the result of a call of a callee
+    /// annotated `-> list` (AZ-0320).
     pub(super) fn is_list(&self, value: &ValueId) -> bool {
         self.lists.contains(value)
     }
