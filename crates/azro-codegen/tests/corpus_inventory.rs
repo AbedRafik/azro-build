@@ -141,6 +141,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "null_value",
         "accepted from source by the native entry (AZ-0170): the literal prints `null`, `is null` is a `kind.test`",
     ),
+    (
+        "null_eq_type_error",
+        "accepted from source by the native entry (AZ-0212): `==` on two nulls stops through R35 with the recorded type error",
+    ),
     ("for_dict", "the loop over a dict (AZ-0165)"),
     (
         "for_string",
@@ -691,14 +695,6 @@ pub const NESTED_FUNCTION: Reason = Reason::translated(
     "a function defined inside a block of the top level of the file: a function defined inside a function translates since AZ-0168, and reads the locals of its enclosing function by value where it is defined, but a function of the file is declared at the top level alone or inside a function; no slice lifts a definition inside a block of the top level",
     "a nested function definition",
 );
-/// An equality on the null value (AZ-0170): R35 answers `true` for two null
-/// boxes where the retired interpreter stopped with a type error; the
-/// translation refuses it by name until the service refuses as recorded.
-pub const EQ_ON_NULL: Reason = Reason::translated(
-    "an equality on the null value: R35 answers `true` for two null boxes where the interpreter refused; no slice lifts it: the refusal of the service lifts it (AZ-0170)",
-    "on the null value",
-);
-
 /// A condition on a `str` (AZ-0170): the truthiness of a string is outside
 /// the lowering of the native entry (`truthy` on a `str`); no slice lifts it.
 pub const STR_CONDITION: Reason = Reason::translated(
@@ -766,7 +762,6 @@ const REFUSED_L0: &[Refused] = &[
 /// string when the five of them translate (AZ-0171): all translate from
 /// source, and their reason retired from the inventory.
 const REFUSED_L1: &[Refused] = &[
-    refused("null_eq_type_error", &EQ_ON_NULL, 2, 3),
     refused("bool_eq_int_type_error", &EQ_ON_BOOL_AND_INT, 2, 3),
     refused("booleans", &EQ_ON_BOOL, 10, 3),
     refused("for_not_iterable", &FOR_OVER_INT, 2, 1),
@@ -1200,7 +1195,6 @@ macro_rules! reason {
 reason! {
     a_call_with_a_wrong_number_of_arguments_is_refused => ARITY, "arity", ["fn add(a, b)\n    a + b\n? add(2)\n", 3, 3];
     a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3];
-    an_equality_on_the_null_value_is_refused_by_name => EQ_ON_NULL, "eq_on_null", ["? null == null\n", 1, 3];
     a_condition_on_a_str_is_refused => STR_CONDITION, "str_condition", ["? not \"\"\n", 1, 7];
     a_function_defined_after_a_binding_of_its_name_is_refused => DEFINED_AFTER_BINDING, "defined_after_binding", ["h = 5\nfn h()\n    return 1\n? h()\n", 2, 1];
     a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];

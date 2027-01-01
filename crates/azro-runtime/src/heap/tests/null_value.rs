@@ -1,9 +1,7 @@
-//! The null value at the services of the runtime (AZ-0170, the decision
-//! (564)): the null is never truthy (the table of R15), read through a filter
-//! whose entry answers it; two null boxes compare equal in R35 today, where
-//! the retired interpreter stopped with a type error, so the service needs
-//! the refusal before the case `null_eq_type_error` can be accepted against
-//! its recording.
+//! The null value at the services of the runtime: the null is never truthy
+//! (the table of R15, AZ-0170), read through a filter whose entry answers
+//! it; the null is refused under `==` by R35 with the text of the retired
+//! interpreter, two nulls and a null beside a value of another kind (AZ-0212).
 
 use std::ffi::c_void;
 
@@ -120,16 +118,64 @@ fn the_null_value_is_never_truthy() {
     assert_eq!(kept(&mut ctx, &list, one), 3);
 }
 
-/// Two null boxes compare equal in R35 today: the answer the translation
-/// keeps off the native path by refusing an equality on the null by name;
-/// the service refuses them as recorded in a later slice, and this test
-/// turns with it.
+/// Values of other kinds as boxes: an `int`, a `bool`, a `float` and a list.
+fn other_boxes(ctx: &mut AzroThread) -> [AzroValue; 4] {
+    let bool = AzroValue {
+        meta: u64::from(kind::BOOL),
+        payload: 1,
+    };
+    let float = AzroValue {
+        meta: u64::from(kind::FLOAT),
+        payload: 2.5_f64.to_bits(),
+    };
+    [int_box(5), bool, float, list(ctx)]
+}
+
+/// Two null boxes are refused by R35 as recorded (AZ-0212): the error 8, the
+/// text of the retired interpreter naming `NoneType` twice, and nothing
+/// written: the null never reaches `true`.
 #[test]
-fn two_null_boxes_compare_equal_in_r35_today() {
+fn two_null_boxes_are_refused_by_r35_as_recorded() {
     let mut ctx = thread();
     let (p, q) = (none_box(), none_box());
-    let mut equal = 0u8;
+    let mut equal = 9u8;
     // SAFETY: `ctx` is live and owned by the test; the boxes are live.
     let status = unsafe { azro_value_eq(&mut *ctx, &p, &q, &mut equal) };
-    assert_eq!((status, equal), (err::OK, 1));
+    assert_eq!(
+        (status, equal),
+        (err::TYPE, 9),
+        "nothing is written on a refusal"
+    );
+    assert_eq!(
+        ctx.text,
+        "type error: unsupported operand types for Eq: NoneType and NoneType"
+    );
+}
+
+/// A null operand beside a value of another kind is refused with the two
+/// names in the order of the operands: the rule of the recorded errors of
+/// `==` (`bool and int`, `instance and int`); no corpus case records it.
+#[test]
+fn a_null_beside_a_value_of_another_kind_is_refused_with_both_names() {
+    let mut ctx = thread();
+    let null = none_box();
+    let names = ["int", "bool", "float", "list"];
+    for (other, name) in other_boxes(&mut ctx).into_iter().zip(names) {
+        let mut equal = 0u8;
+        // SAFETY: `ctx` is live and owned by the test; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &null, &other, &mut equal) };
+        assert_eq!(status, err::TYPE, "{name}");
+        assert_eq!(
+            ctx.text,
+            format!("type error: unsupported operand types for Eq: NoneType and {name}")
+        );
+        // SAFETY: `ctx` is live and owned by the test; the boxes are live.
+        let status = unsafe { azro_value_eq(&mut *ctx, &other, &null, &mut equal) };
+        assert_eq!(status, err::TYPE, "{name}");
+        assert_eq!(
+            ctx.text,
+            format!("type error: unsupported operand types for Eq: {name} and NoneType")
+        );
+        assert_eq!(equal, 0, "nothing is written on a refusal");
+    }
 }

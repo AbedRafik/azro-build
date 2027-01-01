@@ -677,6 +677,11 @@ case!(for_dict_compiles_from_source, "for_dict");
 case!(for_string_compiles_from_source, "for_string");
 // The null value (AZ-0170): the literal prints `null`, `is null` tests it.
 case!(null_value_compiles_from_source, "null_value");
+// AZ-0212: `==` on two nulls stops through R35 with the recorded type error.
+case!(
+    null_eq_type_error_compiles_from_source,
+    "null_eq_type_error"
+);
 case!(
     syntax_type_and_conversion_compiles_from_source,
     "syntax_type_and_conversion"
@@ -1240,7 +1245,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 48);
-    assert_eq!(source::ACCEPTED_L1.len(), 89);
+    assert_eq!(source::ACCEPTED_L1.len(), 90);
 }
 
 macro_rules! refused {

@@ -6744,26 +6744,30 @@ impl<'a> Builder<'a> {
                 op,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
             );
-            // An equality on the null value is refused by name (AZ-0170): the
-            // retired interpreter stops with a type error on it, and R35
-            // answers `true` for two null boxes today, so a program that
-            // reached it would print another answer than its recording;
-            // `is null` tests the null.
+            // `==` and `!=` on the null are the comparison of two boxes
+            // (AZ-0212): the null is its box, a scalar beside it takes its
+            // box, and R35 answers at run time: the recorded type error on
+            // a null operand.
             if matches!(op, BinOp::Eq | BinOp::Ne) && (lty == Type::None || rty == Type::None) {
-                return Err(Outside::new(
-                    &format!(
-                        "the operator `{}` on {}: the equality of null values is a type error, \
-                         and `is null` tests the null",
-                        crate::op_name(op),
-                        describe_type(&Type::None)
-                    ),
-                    span,
-                ));
+                if lty == Type::None {
+                    lhs = self.boxed(&lhs, span);
+                }
+                if rty == Type::None {
+                    rhs = self.boxed(&rhs, span);
+                }
+                if !self.is_box(&lhs) {
+                    lhs = self.boxed(&lhs, span);
+                }
+                if !self.is_box(&rhs) {
+                    rhs = self.boxed(&rhs, span);
+                }
             }
             // Any other operator on the null value is refused by name
             // (AZ-0170): the arithmetic and the comparisons have no
             // operation for it, and the run time would refuse the box.
-            if matches!(lty, Type::None) || matches!(rty, Type::None) {
+            if !matches!(op, BinOp::Eq | BinOp::Ne)
+                && (matches!(lty, Type::None) || matches!(rty, Type::None))
+            {
                 return Err(Outside::new(
                     &format!(
                         "the operator `{}` on {}",

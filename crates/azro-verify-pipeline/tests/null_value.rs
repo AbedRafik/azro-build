@@ -1,9 +1,11 @@
 //! The null value in the native subset (AZ-0170, the decision (564)): the
 //! literal through `const.none`; a binding holding the null; `is null` and
 //! `is not null` through `kind.test`; `??` a null test and never a truthiness;
-//! `and`/`or` with a null operand; an equality on the null refused by name;
+//! `and`/`or` with a null operand; an equality on the null through R35;
 
 use azro_ir::Op;
+use azro_ir::OperatorCode;
+use azro_ir::SourceLoc;
 use azro_ir::printer::print_module;
 use azro_ir::verify::verify_module;
 use azro_verify_pipeline::TranslationDiagnostic;
@@ -184,32 +186,40 @@ fn a_null_operand_of_a_logical_operator_is_its_box() {
     );
 }
 
-/// `==` and `!=` on the null are refused by name: the retired interpreter
-/// stops with a type error on them, and R35 answers `true` for two null
-/// boxes today (the service needs the refusal before the case
-/// `null_eq_type_error` can be accepted against its recording).
+/// `==` and `!=` on the null are the comparison of two boxes: the null is
+/// its box, a scalar beside it takes its box, and R35 answers at run time
+/// with the recorded type error on a null operand (AZ-0212); no typed
+/// comparison is built on the two constants.
 #[test]
-fn the_equality_on_a_null_operand_is_refused_by_name() {
-    for (source, line, column, operator) in [
-        ("? null == null\n", 1, 3, "=="),
-        ("x = null\n? x != null\n", 2, 3, "!="),
-        ("x = [1]\n? null == x\n", 2, 3, "=="),
+fn the_equality_on_the_null_is_the_comparison_of_two_boxes() {
+    for (source, line, column, code) in [
+        ("? null == null\n", 1, 3, OperatorCode::Eq),
+        ("x = null\n? x != null\n", 2, 3, OperatorCode::Ne),
+        ("x = [1]\n? null == x\n", 2, 3, OperatorCode::Eq),
+        ("x = [1]\n? x == null\n", 2, 3, OperatorCode::Eq),
+        ("? null == 5\n", 1, 3, OperatorCode::Eq),
+        ("? 5 == null\n", 1, 3, OperatorCode::Eq),
     ] {
-        let diagnostic = refused(source);
-        assert_eq!(
-            (diagnostic.line, diagnostic.column),
-            (line, column),
-            "{source}"
-        );
-        assert_eq!(
-            diagnostic.message,
-            format!(
-                "the operator `{operator}` on the null value: the equality of null values is \
-                 a type error, and `is null` tests the null"
-            ),
-            "{source}"
-        );
+        let module = translated(source);
+        let tests: Vec<_> = module
+            .functions
+            .iter()
+            .flat_map(|function| function.blocks.iter().flat_map(|block| &block.instrs))
+            .filter(|instruction| matches!(&instruction.op, Op::DynBinop { op, .. } if *op == code))
+            .collect();
+        assert_eq!(tests.len(), 1, "{source}:\n{}", print_module(&module));
+        assert_eq!(tests[0].loc, SourceLoc::new(line, column), "{source}");
     }
+    assert_eq!(
+        count("? null == null\n", |op| matches!(
+            op,
+            Op::Binary {
+                op: azro_ir::BinaryOp::BEq,
+                ..
+            }
+        )),
+        0
+    );
 }
 
 /// The refusals by name: an operation on the null, a null for a typed
