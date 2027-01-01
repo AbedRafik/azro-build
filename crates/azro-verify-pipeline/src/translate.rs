@@ -3010,6 +3010,12 @@ struct Builder<'a> {
     /// The values the translation knows to be strings at run time although
     /// their type is `dynamic`: the results of a concatenation (slice 3).
     built_strings: HashSet<ValueId>,
+    /// The boxes of the module-level bindings typed `str` a function reads
+    /// (the decision (556)): strings for the services of a string, which the
+    /// string plan of the Typed IR proves nothing of, the read of a slot
+    /// being no string box on its rules; the concatenation, the comparison
+    /// and the interpolation join them never ([`Self::is_proven_string`]).
+    loaded_strings: HashSet<ValueId>,
     /// The values the translation knows to be lists at run time although
     /// their type is `dynamic`: the results of a list literal (AZ-0099,
     /// slice 4b). A name bound to one of them is the same value.
@@ -3223,6 +3229,7 @@ impl<'a> Builder<'a> {
             provisional,
             unknown: HashSet::new(),
             built_strings: HashSet::new(),
+            loaded_strings: HashSet::new(),
             lists,
             tuples: HashSet::new(),
             dicts,
@@ -3898,15 +3905,19 @@ impl<'a> Builder<'a> {
             return self.for_dict(iter, script);
         }
         // A string the translation knows, a literal or a name bound to one
-        // (AZ-0164): an index loop over `str.len` with `str.get`, never a
-        // list built from its characters. Refused by name inside a `mem
-        // explicit` function, which creates a managed object.
+        // (AZ-0164): a local, a parameter annotated `str` or a module-level
+        // binding typed `str` (the decision (556)). An index loop over
+        // `str.len` with `str.get`, never a list built from its characters.
+        // Refused by name inside a `mem explicit` function, which creates a
+        // managed object.
         if str_literal(iter).is_some()
             || match &iter.node {
-                ExprKind::Name(name) => self
-                    .env
-                    .get(name)
-                    .is_some_and(|value| self.is_string(&value.clone())),
+                ExprKind::Name(name) => {
+                    self.env
+                        .get(name)
+                        .is_some_and(|value| self.is_string(&value.clone()))
+                        || self.module_binding_is_string(name)
+                }
                 _ => false,
             }
         {
@@ -3914,12 +3925,16 @@ impl<'a> Builder<'a> {
                 return Err(mem_managed("a `for` loop over a string", iter.span));
             }
             let string = self.expr(iter, script)?;
+            // A `str` value takes the box the string plan proves a string box;
+            // a built string and the box of a module-level binding stay as
+            // they are, the latter recorded among the loaded strings.
             let string = if self.type_of(&string) == Type::Str {
-                self.boxed_as(&string, Type::Dynamic, iter.span)
+                let boxed = self.boxed_as(&string, Type::Dynamic, iter.span);
+                self.built_strings.insert(boxed.clone());
+                boxed
             } else {
                 string
             };
-            self.built_strings.insert(string.clone());
             return Ok(Some(string));
         }
         let known = match &iter.node {
@@ -4443,13 +4458,26 @@ impl<'a> Builder<'a> {
         self.module_bindings.as_ref()?.get(name).cloned()
     }
 
+    /// Whether the module-level binding `name` holds a string: its binding
+    /// typed `str` (the decision (556)). The one place the kind of a loaded
+    /// binding is decided for the strings: [`Self::module_load`] records the
+    /// box of the binding among the loaded strings, and [`Self::for_list`]
+    /// takes the loop over its characters.
+    fn module_binding_is_string(&self, name: &str) -> bool {
+        self.module_binding(name)
+            .is_some_and(|binding| binding.ty == Type::Str)
+    }
+
     /// A read of the module-level binding `name` inside a function (AZ-0149):
     /// `load.global` of its slot gives a box; a scalar binding is unboxed to
     /// its kind through R16, and a static string or a managed value stays the
     /// box, which carries a global handle when the value is managed. The box
     /// of a binding the module body knows to be a list or a dict is a list or
     /// a dict the function knows too: the index, the store, the append, `len`
-    /// and `in` recognise it, and the services resolve its global handle.
+    /// and `in` recognise it, and the services resolve its global handle. A
+    /// binding typed `str` is a string the services of a string take inside
+    /// the function, as at the top level (the decision (556)); a binding of
+    /// another kind keeps its rule.
     fn module_load(&mut self, name: &str, binding: &ModuleBinding, span: Span) -> ValueId {
         let slot = module_slot(name);
         self.module_slots.insert(slot.as_str().to_owned());
@@ -4485,6 +4513,13 @@ impl<'a> Builder<'a> {
                 }
             }
             None => {}
+        }
+        // The box of a string the module body binds: recorded apart from the
+        // built strings, since the string plan proves no string box of the
+        // read of a slot ([`Self::is_proven_string`]). The kind of the
+        // binding is read in [`Self::module_binding_is_string`] alone.
+        if binding.ty == Type::Str {
+            self.loaded_strings.insert(loaded.clone());
         }
         loaded
     }
@@ -5745,12 +5780,11 @@ impl<'a> Builder<'a> {
     /// the decision (544)): a literal, a parameter or local typed `str`, a
     /// call of a `-> str` function; a value whose type is open is read as a
     /// `str`. A computed string (a concatenation, an interpolation, a slice
-    /// or a repeat) is a string box the Typed IR types `dynamic`, and the
-    /// verifier admits no `dynamic` on a `ret` of a function whose result is
-    /// `str`: refused by name until the verifier proves the box on a `ret`
-    /// as it proves an argument of a `str` parameter (AZ-0140). A value of
-    /// another type, and a `return` without a value, are refused by name at
-    /// their position.
+    /// or a repeat) is a string box the Typed IR types `dynamic`: it is
+    /// returned as a `str`, and the verifier admits the box at the `ret`
+    /// when the string analysis proves it (AZ-0199, the decision (554)).
+    /// A value of another type, and a `return` without a value, are refused
+    /// by name at their position.
     fn string_returned(
         &mut self,
         value: Option<ValueId>,
@@ -5774,17 +5808,12 @@ impl<'a> Builder<'a> {
             return Ok(Some(value));
         }
         if self.is_string(&value) {
-            return Err(Outside::new(
-                &format!(
-                    "`return` of a computed string in `{}`, a function annotated `-> str`: every \
-                     `return` of the function gives a `str`, and a concatenation, an \
-                     interpolation, a slice or a repeat is a string box the Typed IR types \
-                     `dynamic`, which no `ret` of a result `str` admits; a literal, a `str` \
-                     parameter or local, or the result of a `-> str` function do",
-                    self.function
-                ),
-                span,
-            ));
+            // A computed string crosses the boundary as the result of a `-> str`
+            // function (AZ-0199, the decision (554)): the verifier admits the
+            // `dynamic` box at the `ret` when the string analysis proves it,
+            // as it proves an argument of a `str` parameter (AZ-0140).
+            self.types.insert(value.clone(), Type::Str);
+            return Ok(Some(value));
         }
         Err(Outside::new(
             &format!(
@@ -5962,9 +5991,13 @@ impl<'a> Builder<'a> {
                     // A built string that crosses the edge (AZ-0140): the
                     // parameter is a string when a path passes one; the
                     // verifier decides whether every edge into the block
-                    // passes a string box.
-                    if self.is_string(left_value) || self.is_string(right_value) {
+                    // passes a string box. A box read from a module-level
+                    // slot alone keeps the parameter unproved (the decision
+                    // (556)).
+                    if self.is_proven_string(left_value) || self.is_proven_string(right_value) {
                         self.built_strings.insert(value.clone());
+                    } else if self.is_string(left_value) || self.is_string(right_value) {
+                        self.loaded_strings.insert(value.clone());
                     }
                     left_args.push(left_value.clone());
                     right_args.push(right_value.clone());
@@ -6096,6 +6129,7 @@ impl<'a> Builder<'a> {
         // a `str` takes its static box where the lowering passes it (ABI
         // 3.3). The verifier decides whether every edge passes a string box.
         let string = self.is_string(&then_value) || self.is_string(&else_value);
+        let proven = self.is_proven_string(&then_value) || self.is_proven_string(&else_value);
         let then_ty = self.type_of(&then_value);
         let else_ty = self.type_of(&else_value);
         // An owner or a reference of the explicit domain merges with a value
@@ -6154,9 +6188,12 @@ impl<'a> Builder<'a> {
             self.unknown.insert(value.clone());
         }
         // A string crosses each edge (AZ-0140): the parameter is a built
-        // string the comparisons and the concatenations read.
-        if string {
+        // string the comparisons and the concatenations read; a box read from
+        // a module-level slot alone keeps it unproved (the decision (556)).
+        if proven {
             self.built_strings.insert(value.clone());
+        } else if string {
+            self.loaded_strings.insert(value.clone());
         }
         let jump = |args| Terminator::Jump {
             target: end.clone(),
@@ -6341,8 +6378,13 @@ impl<'a> Builder<'a> {
             let numeric = |ty: &Type| matches!(ty, Type::Int | Type::Float);
             // Slice 3 (AZ-0099): `+` on two strings the translation knows
             // builds a string at run time on the managed heap: a `str`
-            // value, or the result of an earlier concatenation.
-            if matches!(op, BinOp::Add) && self.is_string(&lhs) && self.is_string(&rhs) {
+            // value, or the result of an earlier concatenation. The two
+            // operands must be string boxes the string plan proves; a box
+            // read from the slot of a module-level binding is none.
+            if matches!(op, BinOp::Add)
+                && self.is_proven_string(&lhs)
+                && self.is_proven_string(&rhs)
+            {
                 return self.string_concatenation(lhs, rhs, span);
             }
             // AZ-0164: `s * n` and `n * s` on a string the translation knows
@@ -6367,10 +6409,12 @@ impl<'a> Builder<'a> {
             // the same rows on the two boxes, each `str` operand boxed as for
             // the concatenation; the backend lowers them through R22, the
             // comparison of two string boxes, which reads a managed string
-            // through its handle.
+            // through its handle. A `dynamic` operand must be a string box
+            // the string plan proves: a box read from the slot of a
+            // module-level binding is none.
             if let Some(row) = string_comparison(op)
-                && self.is_string(&lhs)
-                && self.is_string(&rhs)
+                && self.is_proven_string(&lhs)
+                && self.is_proven_string(&rhs)
             {
                 let lhs = if self.type_of(&lhs) == Type::Str {
                     self.boxed_as(&lhs, Type::Dynamic, span)
@@ -7909,6 +7953,14 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
+                // A string box the string plan proves: the membership R36
+                // reads. A box the plan proves nothing of, the read of a
+                // module-level slot typed `str` (the decision (556)), would be
+                // read as a list there: `str.find` answers the membership.
+                if !self.is_proven_string(&rhs) {
+                    let element = self.element_box(left, script)?;
+                    return self.string_membership(&rhs, &element, op == BinOp::NotIn, span);
+                }
                 Some(if self.type_of(&rhs) == Type::Str {
                     self.boxed_as(&rhs, Type::Dynamic, span)
                 } else {
@@ -8326,7 +8378,20 @@ impl<'a> Builder<'a> {
         result
     }
 
+    /// A string the translation knows: a `str` value, a built string, or the
+    /// box of a module-level binding typed `str` that a function reads (the
+    /// decision (556)). The services of a string take each: `len`, the
+    /// index, the slice, the methods, the repetition and the loop.
     fn is_string(&self, value: &ValueId) -> bool {
+        self.is_proven_string(value) || self.loaded_strings.contains(value)
+    }
+
+    /// A string box the string plan of the Typed IR proves on every edge
+    /// (its rules 1, 2 and 8): a `str` value, which its `box` makes a static
+    /// string box, or a built string. The concatenation, the six comparisons
+    /// and the interpolation join one alone: the plan proves nothing of the
+    /// read of a slot, so a box read from a module-level binding stays out.
+    fn is_proven_string(&self, value: &ValueId) -> bool {
         self.type_of(value) == Type::Str || self.built_strings.contains(value)
     }
 
