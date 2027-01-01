@@ -13,7 +13,7 @@ use azro_ir::{
     BinaryOp, Block, ErrorCode, FnName, Function, Instruction, Op, Param, SourceLoc, Terminator,
     Type, UnaryOp, ValueId,
 };
-use azro_verify_kernel::{Expr, lt};
+use azro_verify_kernel::{Expr, Prop, le, lt};
 
 fn v(name: &str) -> ValueId {
     ValueId::new(name.to_string())
@@ -350,4 +350,103 @@ fn the_requires_clauses_are_the_hypotheses_of_every_path() {
         &OrdinaryInput::default(),
     ));
     assert!(message.contains("9223372036854775807"), "{message}");
+}
+
+/// `fn f(x: int, y: int) -> int { %c = x <op> %y; ret %c }`.
+fn on_two_parameters(op: BinaryOp) -> Function {
+    function(
+        "f",
+        vec![int_param("x"), int_param("y")],
+        vec![block(vec![binary("c", op, "x", "y", 2)], ret(Some("c"), 3))],
+    )
+}
+
+/// AZ-0214 (a), red on the base (UNKNOWN: one parameter pinned, the other
+/// at 0): a sum and a difference of two parameters no fact bounds fault at a
+/// pair of bounds.
+#[test]
+fn two_unbounded_parameters_fault_at_a_pair_of_bounds() {
+    let message = violation_message(outcome_at(
+        &analyze_ordinary(&on_two_parameters(BinaryOp::IAdd)),
+        2,
+    ));
+    assert!(
+        message.contains(
+            "the parameter `x` (index 0) at the arbitrary value 9223372036854775807 and the parameter `y` (index 1) at the arbitrary value 9223372036854775807"
+        ),
+        "{message}"
+    );
+    let message = violation_message(outcome_at(
+        &analyze_ordinary(&on_two_parameters(BinaryOp::ISub)),
+        2,
+    ));
+    assert!(
+        message.contains(
+            "the parameter `x` (index 0) at the arbitrary value 9223372036854775807 and the parameter `y` (index 1) at the arbitrary value -9223372036854775808"
+        ),
+        "{message}"
+    );
+}
+
+/// AZ-0214 (b), red on the base (UNKNOWN): the hypothesis `y != 0`, as the
+/// elaboration encodes it, is two cases — a division by `y` is PROVEN under
+/// both; the message of a violation under a disequality names its case.
+#[test]
+fn a_disequality_hypothesis_decides_a_site_under_its_two_cases() {
+    let division = on_two_parameters(BinaryOp::IFloorDiv);
+    let nonzero = [Prop::Implies(
+        Box::new(le(Expr::Var(1), Expr::Int(0))),
+        Box::new(lt(Expr::Var(1), Expr::Int(0))),
+    )];
+    assert!(
+        matches!(
+            outcome_in(
+                &division,
+                &OrdinaryInput {
+                    names: &[],
+                    hypotheses: &nonzero
+                }
+            ),
+            Outcome::Proven { .. }
+        ),
+        "the division by y is proven under 0 < y and under y < 0"
+    );
+    assert!(
+        matches!(
+            outcome_in(&division, &OrdinaryInput::default()),
+            Outcome::Unknown { .. }
+        ),
+        "without its hypothesis the division is UNKNOWN"
+    );
+
+    let names = ["x".to_owned()];
+    let different = [Prop::Implies(
+        Box::new(le(Expr::Var(0), Expr::Int(0))),
+        Box::new(lt(Expr::Var(0), Expr::Int(0))),
+    )];
+    let message = violation_message(outcome_in(
+        &on_a_constant(BinaryOp::IAdd, i64::MAX),
+        &OrdinaryInput {
+            names: &names,
+            hypotheses: &different,
+        },
+    ));
+    assert!(
+        message.ends_with("checked by the kernel, under the case `0 < x`"),
+        "{message}"
+    );
+}
+
+/// AZ-0214 (c): `x * 0` stays UNKNOWN by name — a rule of the kernel, the
+/// trust root, is missing; no line of the analysis moves for it.
+#[test]
+fn a_product_by_zero_stays_unknown_by_name() {
+    let outcome = outcome_in(&on_a_constant(BinaryOp::IMul, 0), &OrdinaryInput::default());
+    let Outcome::Unknown { limit } = outcome else {
+        panic!("x * 0 must stay UNKNOWN, got {outcome:?}")
+    };
+    assert_eq!(
+        limit.describe(),
+        "no certificate accepted by the kernel within the strategies"
+    );
 }
