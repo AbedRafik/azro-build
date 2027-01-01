@@ -71,7 +71,10 @@ pub fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
 /// collector knows the thread by the address of its state. A thread state
 /// that is bound already is refused with an internal error (condition C2 of
 /// the review of VERIFY-18): a second registration of one state would make
-/// the next pause wait for a parking that never comes.
+/// the next pause wait for a parking that never comes. One bound state per
+/// thread (AZ-0197): a thread that holds a bound state already is refused a
+/// second one with [`HeapError::Unavailable`] naming the cause, and the
+/// first state stays bound.
 pub fn bind(ctx: &mut AzroThread) -> Result<(), HeapError> {
     if ctx.mutator_mut().is_some() {
         return Err(fail(
@@ -83,7 +86,9 @@ pub fn bind(ctx: &mut AzroThread) -> Result<(), HeapError> {
 }
 
 /// Ends the mutator of the thread of `ctx` (the edge of R2): its buffers are
-/// flushed into the collector. [`shutdown`] follows.
+/// flushed into the collector, and from the call no pause waits for the
+/// state (AZ-0197) and its entries answer `HeapError::Unavailable`.
+/// [`shutdown`] follows.
 pub fn unbind(ctx: &mut AzroThread) {
     state::unbind(ctx);
 }
@@ -3068,10 +3073,12 @@ fn root_new_object<T>(ctx: &mut AzroThread, address: Address) -> Rooted<T> {
 }
 
 /// The mutator context of the thread of `ctx`, or the error of a thread that
-/// is not bound to the heap.
+/// is not bound to the heap, or whose state was unbound: no pause waits for
+/// such a state any more (AZ-0197), so nothing may allocate or collect
+/// through it.
 fn bound_mutator(ctx: &mut AzroThread) -> Result<&mut Mutator<AzroVM>, HeapError> {
-    if ctx.mutator_mut().is_none() {
-        return Err(fail(ctx, HeapError::Unavailable));
+    if ctx.mutator_mut().is_none() || !state::is_bound_here(ctx) {
+        return Err(fail(ctx, HeapError::Unavailable { cause: None }));
     }
     Ok(ctx
         .mutator_mut()

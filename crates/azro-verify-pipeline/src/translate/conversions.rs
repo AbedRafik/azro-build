@@ -86,8 +86,10 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `str(x)` (AZ-0165): a value the translation knows to be a string is
-    /// itself; anything else is the text of its box, `value.text` (R51).
+    /// `str(x)` (AZ-0165): a string box the string plan of the Typed IR proves
+    /// is itself; anything else is the text of its box, `value.text` (R51), the
+    /// read of a module-level binding typed `str` included, whose box the plan
+    /// proves nothing of (the decision (556)).
     pub(super) fn str_conversion(
         &mut self,
         args: &[Expr],
@@ -117,7 +119,7 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        if self.is_string(&value) {
+        if self.is_proven_string(&value) {
             return Ok(value);
         }
         Ok(self.compute_typed("t", Op::ValueText { operand: value }, Type::Dynamic, span))
