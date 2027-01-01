@@ -3326,6 +3326,12 @@ struct Builder<'a> {
     /// annotated `T?` (AZ-0216): a refusal names the binding of a value
     /// that no local holds.
     module_read: HashMap<ValueId, String>,
+    /// The values a null test bound a name to ([`nullable::narrow`]). A join
+    /// of a module-level binding annotated `T?` leaves such an entry out
+    /// where the other path holds none: the name is read anew, as its
+    /// declared union. A store rebinds the name in the function and is never
+    /// left out that way.
+    narrowed: HashSet<ValueId>,
     /// The module-level slots this function reads or writes.
     module_slots: BTreeSet<String>,
     /// The arms of `if` and `match` statements being translated, innermost
@@ -3453,6 +3459,7 @@ impl<'a> Builder<'a> {
             declared,
             declared_result: nullable::declared_result(&def.return_ty),
             module_read: HashMap::new(),
+            narrowed: HashSet::new(),
             module_slots: BTreeSet::new(),
             collections: HashMap::new(),
             classes_of: HashMap::new(),
@@ -6423,11 +6430,14 @@ impl<'a> Builder<'a> {
     /// `return` or a `raise` and reaches nothing. The tails end with a jump
     /// to `merge`, whose parameters carry every name the two paths bind to
     /// different values, typed as the two values when they agree and
-    /// `dynamic` otherwise; a name the two paths bind to the same value keeps
-    /// it. The builder continues in the merge block. Returns the names the
-    /// paths write at the join, for the ownership facts; `one_path` names, in
-    /// the refusal, a local that one path alone defines while the other
-    /// reaches the join.
+    /// `dynamic` otherwise — save a name declared `T?`, which takes its
+    /// declared union ([`nullable::join_type`]); a name the two paths bind to
+    /// the same value keeps it. A module-level binding annotated `T?` one
+    /// path narrowed while the other holds no entry for it is read anew
+    /// after the join, as its declared union. The builder continues in the
+    /// merge block. Returns the names the paths write at the join, for the
+    /// ownership facts; `one_path` names, in the refusal, a local that one
+    /// path alone defines while the other reaches the join.
     #[allow(clippy::too_many_arguments)]
     fn merge_paths(
         &mut self,
@@ -6453,7 +6463,30 @@ impl<'a> Builder<'a> {
         // of its argument, its value and the union.
         let mut boxed_sides: Vec<(bool, (usize, ValueId), Type)> = Vec::new();
         for name in names {
-            match (left_env.get(&name), right_env.get(&name)) {
+            // A path holds no entry for a module-level binding annotated `T?`
+            // where no test narrowed it. When the other path is dead, or is
+            // live and holds a narrowing of the name, nothing merges: the
+            // name is read anew after the join, as its declared union — never
+            // `dynamic`, never refused as a local of one path. A narrowing of
+            // the one live path is kept when the other is dead, and a store
+            // of a live path is kept always, as the arms below decide
+            // ([`nullable::read_anew`]).
+            let binding = nullable::declared_binding(self, &name);
+            let (left_entry, right_entry) =
+                match (left_env.get(&name), right_env.get(&name), binding.as_ref()) {
+                    (Some(left_value), None, Some(_))
+                        if left_dead || nullable::read_anew(self, left_value, right_dead) =>
+                    {
+                        continue;
+                    }
+                    (None, Some(right_value), Some(_))
+                        if right_dead || nullable::read_anew(self, right_value, left_dead) =>
+                    {
+                        continue;
+                    }
+                    (left_entry, right_entry, _) => (left_entry.cloned(), right_entry.cloned()),
+                };
+            match (&left_entry, &right_entry) {
                 // A local assigned the same value in both arms keeps that value
                 // after the merge (VERIFY-49, F6): the value is defined before
                 // the `if`, no block parameter is needed, and the name is bound
@@ -6494,9 +6527,10 @@ impl<'a> Builder<'a> {
                             span,
                         ));
                     }
-                    // A declared nullable name merges two of its members into its
-                    // declared union (AZ-0208): the side that is not a box is
-                    // boxed on its edge, in its own tail.
+                    // A declared nullable name merges two of its values — two
+                    // of its members, or a member and the union itself — into
+                    // its declared union (AZ-0208): the side that is not a box
+                    // is boxed on its edge, in its own tail.
                     let declared =
                         nullable::join_type(&left_ty, &right_ty, self.declared.get(&name));
                     let ty = declared.clone().unwrap_or(if left_ty == right_ty {
