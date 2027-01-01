@@ -15,6 +15,7 @@
 //! | a box (`dynamic`, `union`) | `%azro.value = { i64, i64 }`, by value |
 //! | `bool` at a function boundary | one byte: `zext i1 to i8` out, `icmp ne i8 %p, 0` in |
 //! | `@f(%a: int, %b: bool) -> R` | `<R> azro_fn_<module>_<f>(ptr %ctx, i64, i8)`, internal linkage |
+//! | `@f` without a block (AZ-0303) | `declare <R> @<its name>(ptr, i64, i8)`: a declaration names a function of another unit by its symbol, so its name is taken as it is, with external linkage and no body |
 //! | `@module` (result `none`) | `void azro_program_main(ptr %ctx)`, the only export, no depth bracket |
 //! | every other function entry | the call-depth bracket of 5.2 on `ctx`, exited on both returns |
 //! | `iadd isub imul`, `band bor bxor` | `add sub mul`, `and or xor` on `i64`, no `nsw`, no `nuw` |
@@ -1593,13 +1594,22 @@ pub fn lower_module_with_releases<'ctx>(
         let result = abi.boundary(&function.result).map_err(|reason| {
             unsupported(position, format!("result type {}", function.result), reason)
         })?;
+        // A function without a block is a declaration (AZ-0303, V17): it
+        // names a function of another unit by its symbol, the name
+        // `abi::mangle_function` gave it there. The LLVM declaration takes
+        // that name as it is, with external linkage: the linker resolves it
+        // to the definition of its unit. A definition is mangled with the
+        // name of this module and stays internal to it.
         let is_module_body = function.name.as_str() == "module";
+        let is_declaration = function.blocks.is_empty();
         let name = if is_module_body {
             abi::PROGRAM_ENTRY.to_owned()
+        } else if is_declaration {
+            function.name.as_str().to_owned()
         } else {
             abi::mangle_function(&ir.name, function.name.as_str())
         };
-        let linkage = if is_module_body {
+        let linkage = if is_module_body || is_declaration {
             Linkage::External
         } else {
             Linkage::Internal
@@ -1823,7 +1833,8 @@ pub fn lower_module_with_releases<'ctx>(
     let mut descriptors: HashMap<&str, PointerValue<'ctx>> = HashMap::new();
     let mut described: Vec<(&str, FunctionValue<'ctx>, GlobalValue<'ctx>)> = Vec::new();
     for name in &referenced {
-        ir.functions
+        let referenced_function = ir
+            .functions
             .iter()
             .find(|function| function.name.as_str() == *name)
             .ok_or_else(|| {
@@ -1831,6 +1842,14 @@ pub fn lower_module_with_releases<'ctx>(
                     "fn.ref names @{name}, which is not a function of the module"
                 ))
             })?;
+        // A declaration (AZ-0303) has no body a dynamic entry could bind
+        // (V17 refuses the `fn.ref`, the `fn.closure` and the method that
+        // would name one): no entry is built from blocks the unit lacks.
+        if referenced_function.blocks.is_empty() {
+            return Err(LoweringError::TypedIr(format!(
+                "the dynamic entry of @{name}: a declaration has no body in this unit"
+            )));
+        }
         let escaped = abi::escape_name(name);
         let entry = module.add_function(
             &dynamic_entry_name(&ir.name, name),
@@ -1858,6 +1877,11 @@ pub fn lower_module_with_releases<'ctx>(
         class_globals.push((class.name.as_str(), global));
     }
     for function in &ir.functions {
+        // A declaration (AZ-0303) has no body: the LLVM module holds its
+        // external declaration alone, and no prologue is built for it.
+        if function.blocks.is_empty() {
+            continue;
+        }
         FunctionLowerer {
             context,
             builder: &builder,

@@ -262,17 +262,19 @@ fn the_body_decides_a_for_over_a_name_and_the_loop_variable() {
     );
 }
 
-/// Every other refusal of the gate stays: an export, a `match` statement, an
-/// owner outside a `mem explicit` function and an import inside a block of
-/// the top level are refused as they were, the diagnostic of the gate first.
+/// Every other refusal of the gate stays: an export of a name that is not a
+/// function of the file (AZ-0304), a `match` statement, an owner outside a
+/// `mem explicit` function and an import inside a block of the top level are
+/// refused as they were, the diagnostic of the gate first.
 #[test]
 fn the_other_refusals_of_the_gate_stay() {
     refused(
         "export small\n",
-        "an export: the native path compiles one file alone",
+        "which is not a function of the file: a module exports its functions alone \
+         (E-EXPORT-UNKNOWN)",
         1,
         1,
-        2,
+        1,
     );
     refused(
         "n = 1\nmatch n\n    1\n        ? 1\n",
