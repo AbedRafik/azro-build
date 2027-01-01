@@ -462,8 +462,7 @@ fn program_refusal(error: &azro_codegen::ProgramError) -> Failure {
     match error {
         ProgramError::Discovery(diagnostics) => {
             for diagnostic in diagnostics {
-                let line = azro_pkg::sanitize_terminal_text(&diagnostic.to_string(), 4096);
-                eprintln!("{line}");
+                print_discovery_diagnostic(diagnostic);
             }
             Failure::new(format!(
                 "the units of the program cannot be discovered ({} error{}); {consequence}",
@@ -503,6 +502,17 @@ fn program_refusal(error: &azro_codegen::ProgramError) -> Failure {
     }
 }
 
+/// A diagnostic of the discovery of the units on the error stream: one line
+/// at a time, each sanitized as a line of a report is, so that the notes of
+/// the diagnostic keep their own lines.
+#[cfg(feature = "llvm23-1")]
+fn print_discovery_diagnostic(diagnostic: &azro_codegen::units::Diagnostic) {
+    for line in diagnostic.to_string().lines() {
+        let line = azro_pkg::sanitize_terminal_text(line, 4096);
+        eprintln!("{line}");
+    }
+}
+
 /// Compiles the parsed file `module` to the executable `output` (next to the
 /// source when `None`): the program of `input` goes through the driver over
 /// the units ([`azro_codegen::program`]), a file without an import of a file
@@ -526,8 +536,7 @@ fn compile(
     let translated = azro_codegen::program::translate_program_admitted(input, source, module, gate)
         .map_err(|error| program_refusal(&error))?;
     for warning in &translated.warnings {
-        let line = azro_pkg::sanitize_terminal_text(&warning.to_string(), 4096);
-        eprintln!("{line}");
+        print_discovery_diagnostic(warning);
     }
     let work = temp("build");
     std::fs::create_dir_all(&work)

@@ -110,6 +110,13 @@ fn refused(entry: &Path) -> ProgramError {
     translate_program(entry).expect_err("the program is refused")
 }
 
+/// The file `file` as the driver names a unit of the program: under the
+/// canonical root of the program, whatever form the folder of the temporary
+/// files takes on the platform (a short name on Windows).
+fn canonical(file: &Path) -> PathBuf {
+    fs::canonicalize(file).expect("the file of the unit exists")
+}
+
 /// The module names of the units, in the order of the build.
 fn names(program: &TranslatedProgram) -> Vec<&str> {
     program
@@ -342,7 +349,7 @@ fn a_name_a_unit_does_not_export_refuses_the_program_and_names_the_file_of_the_r
         project.write("main.az", main);
         let error = refused(&project.entry());
         let (file, diagnostics) = translated_unit(&error);
-        assert_eq!(file, &project.file("main.az"), "{error}");
+        assert_eq!(file, &canonical(&project.file("main.az")), "{error}");
         assert!(
             diagnostics.iter().any(|diagnostic| {
                 diagnostic.message.contains("E-IMPORT-NOT-EXPORTED")
@@ -352,8 +359,10 @@ fn a_name_a_unit_does_not_export_refuses_the_program_and_names_the_file_of_the_r
         );
         let text = error.to_string();
         assert!(
-            text.starts_with(&format!("{}:", project.file("main.az").display()))
-                && text.contains("E-IMPORT-NOT-EXPORTED"),
+            text.starts_with(&format!(
+                "{}:",
+                canonical(&project.file("main.az")).display()
+            )) && text.contains("E-IMPORT-NOT-EXPORTED"),
             "{text}"
         );
     }
@@ -373,7 +382,7 @@ fn a_construct_outside_the_subset_in_the_second_unit_names_that_unit() {
     project.write("main.az", "import util\n\n? util.show()\n");
     let error = refused(&project.entry());
     let (file, diagnostics) = translated_unit(&error);
-    assert_eq!(file, &project.file("util.az"), "{error}");
+    assert_eq!(file, &canonical(&project.file("util.az")), "{error}");
     assert_eq!(diagnostics[0].function, "show", "{diagnostics:?}");
     assert!(
         diagnostics[0].message.contains("`for` loop"),
@@ -383,7 +392,7 @@ fn a_construct_outside_the_subset_in_the_second_unit_names_that_unit() {
     assert!(
         text.starts_with(&format!(
             "{}:{}: show: ",
-            project.file("util.az").display(),
+            canonical(&project.file("util.az")).display(),
             diagnostics[0].position()
         )),
         "{text}"
@@ -481,7 +490,7 @@ fn a_verified_unit_the_gate_refuses_refuses_the_program_with_its_report() {
     let ProgramError::Gate { file, report } = &error else {
         panic!("the gate refuses the unit: {error}");
     };
-    assert_eq!(file, &project.file("util.az"));
+    assert_eq!(file, &canonical(&project.file("util.az")));
     assert!(
         report.is_verified() && !report.artifact_permitted,
         "{error}"
@@ -493,7 +502,7 @@ fn a_verified_unit_the_gate_refuses_refuses_the_program_with_its_report() {
     assert!(
         error.to_string().starts_with(&format!(
             "`{}`: a verified file that the verification refuses (a required obligation is not proved)",
-            project.file("util.az").display()
+            canonical(&project.file("util.az")).display()
         )),
         "{error}"
     );
