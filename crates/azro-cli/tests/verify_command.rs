@@ -950,7 +950,7 @@ fn a_loop_over_a_parameter_without_an_annotation_is_refused_by_name_by_the_three
         assert!(
             err.contains(&diagnostic)
                 && err.contains(&argument)
-                && err.contains(&format!("{refused}\n")),
+                && err.contains(&format!("{refused}; the file is not executed\n")),
             "{err}"
         );
     }

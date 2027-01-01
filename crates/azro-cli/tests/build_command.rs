@@ -193,10 +193,13 @@ mod with_llvm {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A file outside the subset is a refusal from the native entry, with the
-    /// construct and its position: the gate of the top level refuses a `for`
-    /// over a concatenation, a string that is not a literal (over a string
-    /// literal the loop translates since AZ-0178); nothing runs.
+    /// A file outside the subset is a refusal from the native entry: the
+    /// diagnostics of the translation, with the construct and its position,
+    /// go to the error stream in the form of the discovery, and the refusal
+    /// that follows names the file and what the command refuses. The gate of
+    /// the top level refuses a `for` over a concatenation, a string that is
+    /// not a literal (over a string literal the loop translates since
+    /// AZ-0178); nothing runs.
     #[test]
     fn run_of_a_refused_file_is_a_refusal_and_never_runs_the_interpreter() {
         let text = "for x in \"a\" + \"b\"\n    ? x\n";
@@ -204,7 +207,11 @@ mod with_llvm {
         let failure = azro_cli::native::run(Path::new("for.az"), text, &module)
             .expect_err("the file is refused");
         assert!(
-            failure.what.contains("`for` loop") && failure.place.as_deref() == Some("for.az:1:1"),
+            failure.what
+                == "for.az: a construct outside the subset the native compiler builds; the file \
+                   is not executed"
+                && failure.place.is_none()
+                && failure.next_step == "remove the construct, then rerun the command",
             "{} {:?}",
             failure.what,
             failure.place

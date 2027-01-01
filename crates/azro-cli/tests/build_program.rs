@@ -307,7 +307,7 @@ fn a_program_the_discovery_refuses_builds_and_runs_nothing() {
 /// stream says what is built.
 #[test]
 fn a_program_the_translation_refuses_prints_the_form_of_the_discovery() {
-    let dir = temp_dir("not-exported");
+    let dir = temp_dir("translation-form");
     let entry = three_files(&dir);
     fs::write(&entry, "import util\n\n? util.hidden(2)\n").expect("the entry is written");
     let path = entry.to_str().expect("a UTF-8 path");
@@ -327,12 +327,14 @@ fn a_program_the_translation_refuses_prints_the_form_of_the_discovery() {
          of the file\n  the module `util` exports `greet`\n",
         entry.display()
     );
+    // `build` ends its refusal by what it refuses; `run` by what it refuses.
     assert!(stderr.starts_with(&diagnostic), "{stderr}");
     assert!(
-        stderr.contains(
-            "outside the subset the native compiler builds; nothing is built and nothing runs\n  → \
-             remove the construct, then rerun the command\n"
-        ),
+        stderr.contains(&format!(
+            "error: {}: a construct outside the subset the native compiler builds; no artifact is \
+             built\n  → remove the construct, then rerun the command\n",
+            entry.display()
+        )),
         "{stderr}"
     );
     assert!(!output.exists(), "no executable is produced");
@@ -341,7 +343,13 @@ fn a_program_the_translation_refuses_prints_the_form_of_the_discovery() {
     let run_err = text(&run.stderr);
     assert_eq!(run.status.code(), Some(1));
     assert!(text(&run.stdout).is_empty(), "nothing runs");
-    assert!(run_err.starts_with(&diagnostic), "{run_err}");
+    assert!(
+        run_err.starts_with(&diagnostic)
+            && run_err.contains(
+                "outside the subset the native compiler builds; the file is not executed\n"
+            ),
+        "{run_err}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1062,8 +1070,12 @@ fn a_call_of_a_function_a_unit_does_not_export_refuses_the_build() {
         stderr.contains("E-IMPORT-NOT-EXPORTED")
             && stderr.contains("`hidden`")
             && stderr.contains("`util`")
-            // The place is printed as `in <file>:<line>:<column>`.
-            && stderr.contains(&format!("in {}:3:3", entry.display())),
+            // The diagnostic opens the error stream at the position of the
+            // call, the code in its brackets.
+            && stderr.contains(&format!(
+                "{}:3:3: error[E-IMPORT-NOT-EXPORTED]: ",
+                entry.display()
+            )),
         "the code, the name, the module and the position:\n{stderr}"
     );
     assert!(!output.exists(), "no executable is produced");

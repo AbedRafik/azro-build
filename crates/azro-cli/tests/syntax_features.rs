@@ -303,12 +303,14 @@ mod outside_the_subset {
             let result = 5 |> 3 |> add_one
             ? result
         "#;
-        let (_file, out, err, ok) = run_src(src);
+        let (file, out, err, ok) = run_src(src);
         assert!(!ok, "{src}\n{err}");
         assert!(out.is_empty(), "{src}\n{out}");
         if NATIVE {
+            // The diagnostic opens the error stream, at the file of the program.
             assert!(
-                err.starts_with("error: a call whose callee is not a name"),
+                err.starts_with(&format!("{}:", file.display()))
+                    && err.contains(": error: a call whose callee is not a name\n"),
                 "{src}\n{err}"
             );
         } else {
