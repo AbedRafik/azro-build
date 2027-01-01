@@ -115,6 +115,8 @@ version = "0.1.0"
 name = "azro-codegen"
 version = "0.1.0"
 dependencies = [
+ "azro-ast",
+ "azro-diagnostics",
  "azro-ir",
  "azro-opt",
  "azro-ownership",

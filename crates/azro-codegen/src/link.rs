@@ -1,7 +1,13 @@
-//! The link step of the first slice (AZ-0023): one generated object and the
-//! static library of `azro-runtime` become a native executable with the C
-//! compiler of the host (RUNTIME_ABI.md 4.2: the runtime library owns `main`;
-//! the object exports `azro_program_main` and nothing else).
+//! The link step of the first slice (AZ-0023): the generated object(s) of a
+//! program and the static library of `azro-runtime` become a native
+//! executable with the C compiler of the host (RUNTIME_ABI.md 4.2: the
+//! runtime library owns `main`; the object of the entry exports
+//! `azro_program_main` and nothing else).
+//!
+//! [`link_executable`] links one object, the program of one module.
+//! [`link_executables`] links the objects of the units of a program of
+//! several modules, in the order the build gives them (MULTI_FILE_BUILD.md
+//! 10: the entry last).
 //!
 //! Needs no LLVM and no Inkwell: it runs wherever a C compiler and the
 //! runtime's `libazro_runtime.a` exist.
@@ -82,11 +88,11 @@ pub fn locate_runtime_staticlib() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("no {RUNTIME_STATICLIB_STEM}*.a near {}", exe.display()))
 }
 
-/// A failure of [`link_executable`].
+/// A failure of [`link_executable`] or [`link_executables`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkError {
-    /// The object, the runtime library or the output path is not valid UTF-8
-    /// or the object or the library is missing.
+    /// An object, the runtime library or the output path is not valid UTF-8
+    /// or an object or the library is missing.
     Input(PathBuf),
     /// The link step is implemented for Unix with a C compiler of the GNU or
     /// LLVM family only in this slice.
@@ -141,20 +147,40 @@ pub fn link_executable(
     runtime_staticlib: impl AsRef<Path>,
     output: impl AsRef<Path>,
 ) -> Result<(), LinkError> {
+    link_executables(&[object], runtime_staticlib, output)
+}
+
+/// Links the `objects` of a program and the runtime static library into
+/// `output` with the C compiler of the host, on one command line:
+/// `cc <object>... <libazro_runtime.a> -o <output> -lpthread -ldl -lm`, plus
+/// `-Wl,--undefined=azro_abi_version_1` where the linker understands it, as
+/// [`link_executable`] does.
+///
+/// The objects come in the order the build gives them: the units of the
+/// program, the entry last. Every object and the library are checked to be
+/// files before the C compiler runs; the first one missing is
+/// [`LinkError::Input`]. An empty list is not refused here: a caller that
+/// links nothing gets the error of the linker ([`LinkError::Failed`]).
+pub fn link_executables(
+    objects: &[impl AsRef<Path>],
+    runtime_staticlib: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<(), LinkError> {
     #[cfg(unix)]
     {
-        link_unix(object.as_ref(), runtime_staticlib.as_ref(), output.as_ref())
+        link_unix(objects, runtime_staticlib.as_ref(), output.as_ref())
     }
     #[cfg(not(unix))]
     {
-        let _ = (object, runtime_staticlib, output);
+        let _ = (objects, runtime_staticlib, output);
         Err(LinkError::UnsupportedPlatform)
     }
 }
 
 #[cfg(unix)]
-fn link_unix(object: &Path, runtime: &Path, output: &Path) -> Result<(), LinkError> {
-    for path in [object, runtime] {
+fn link_unix(objects: &[impl AsRef<Path>], runtime: &Path, output: &Path) -> Result<(), LinkError> {
+    let objects: Vec<&Path> = objects.iter().map(AsRef::as_ref).collect();
+    for path in objects.iter().copied().chain(std::iter::once(runtime)) {
         if !path.is_file() {
             return Err(LinkError::Input(path.to_path_buf()));
         }
@@ -171,7 +197,7 @@ fn link_unix(object: &Path, runtime: &Path, output: &Path) -> Result<(), LinkErr
     let compiler = c_compiler();
     let mut command = Command::new(&compiler);
     command
-        .arg(object)
+        .args(objects.iter().copied())
         .arg(runtime)
         .arg("-o")
         .arg(output)
@@ -191,16 +217,34 @@ fn link_unix(object: &Path, runtime: &Path, output: &Path) -> Result<(), LinkErr
         return Ok(());
     }
     Err(LinkError::Failed {
-        command: format!(
-            "{} {} {} -o {} -lpthread -ldl -lm",
-            compiler.to_string_lossy(),
-            object.display(),
-            runtime.display(),
-            output.display()
-        ),
+        command: command_line(&compiler, &objects, runtime, output),
         status: result.status.code(),
         stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
     })
+}
+
+/// The command of a failed link on one line: the compiler, every object in
+/// the order given, the runtime library, the output and the libraries.
+#[cfg(unix)]
+fn command_line(
+    compiler: &std::ffi::OsStr,
+    objects: &[&Path],
+    runtime: &Path,
+    output: &Path,
+) -> String {
+    let mut words: Vec<String> = objects
+        .iter()
+        .map(|object| object.display().to_string())
+        .collect();
+    words.extend([
+        runtime.display().to_string(),
+        String::from("-o"),
+        output.display().to_string(),
+        String::from("-lpthread"),
+        String::from("-ldl"),
+        String::from("-lm"),
+    ]);
+    format!("{} {}", compiler.to_string_lossy(), words.join(" "))
 }
 
 #[cfg(test)]
