@@ -647,6 +647,8 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::StrLen { .. } => Some(Sym::Tainted("str.len".to_owned())),
         // The index of the first occurrence of a part (AZ-0171): opaque here too.
         Op::StrFind { .. } => Some(Sym::Tainted("str.find".to_owned())),
+        // The code point of the first scalar value (AZ-0325): opaque here too.
+        Op::StrOrd { .. } => Some(Sym::Tainted("str.ord".to_owned())),
         // The conversions of the built-ins (AZ-0165): boxes the analysis does not model.
         Op::DictKeys { .. } => Some(Sym::Tainted("dict.keys".to_owned())),
         Op::TypeName { .. } => Some(Sym::Tainted("type.name".to_owned())),

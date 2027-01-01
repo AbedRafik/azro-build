@@ -179,7 +179,9 @@ pub fn row_result(op: &Op) -> Option<Type> {
         | Op::StrParseFloat { .. } => Some(Type::Dynamic),
         Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
-        Op::ListLen { .. } | Op::StrLen { .. } | Op::StrFind { .. } => Some(Type::Int),
+        Op::ListLen { .. } | Op::StrLen { .. } | Op::StrFind { .. } | Op::StrOrd { .. } => {
+            Some(Type::Int)
+        }
         Op::ListSet { .. } | Op::ListAppend { .. } => None,
         Op::DictNew { .. } | Op::DictGet { .. } => Some(Type::Dynamic),
         Op::DictLen { .. } => Some(Type::Int),
@@ -226,6 +228,7 @@ pub fn raises(op: &Op) -> bool {
         | Op::StrUpper { .. }
         | Op::StrSplit { .. }
         | Op::StrFind { .. }
+        | Op::StrOrd { .. }
         | Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
@@ -376,6 +379,7 @@ pub fn operands(op: &Op) -> Vec<&ValueId> {
             step,
         } => vec![string, start, stop, step],
         Op::StrLen { string } | Op::StrUpper { string } => vec![string],
+        Op::StrOrd { string } => vec![string],
         Op::StrSplit { string, separator }
         | Op::StrFind {
             string,

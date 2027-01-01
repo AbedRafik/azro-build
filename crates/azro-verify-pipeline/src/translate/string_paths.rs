@@ -38,15 +38,59 @@
 //! recorded ([`StringPaths::uses`]) and answered at its end
 //! ([`Builder::refuse_unproven_string_uses`]). A value no rule proves is
 //! refused by name: no default to a service of a list, no test at run time.
+//!
+//! # The concatenation with a box and the argument of a `str` parameter
+//! (AZ-0324)
+//!
+//! The verifier and the lowering admit the concatenation with `+` of a
+//! string and of a box, and a `dynamic` argument of a parameter annotated
+//! `str`, only when the string analysis of the Typed IR proves the box a
+//! string box on every edge (`azro_ir::strings`). The lowering refuses the two
+//! forms otherwise, and on an ordinary file no gate runs before it: the
+//! refusal came from the lowering alone, without a position. The translation
+//! decides the two forms here, by the same analysis on the Typed IR of the
+//! function once it is built. Each form is recorded where it is built
+//! ([`Builder::note_string_concatenation`], [`Builder::note_string_argument`])
+//! and answered with the loop parameters at the end of the function, by the
+//! plan [`azro_ir::strings::string_plan`] computes on the function alone,
+//! under two facts of the module that the analysis of a function alone
+//! cannot know and the translation holds in their place: the box of a
+//! module-level binding that holds a string is a string box, since the module
+//! body stores one into its slot (rule 9;
+//! [`Builder::loaded_strings`]), and the result of a call is left undecided,
+//! since whether its callee returns a string box on every exit is a fact of
+//! the callee (rule 6): the gate and the lowering decide it, as before. A
+//! value the edges of a block give its parameter is decided edge by edge,
+//! as rule 3 does. A value decided unproved is refused by name, with the
+//! operand and what defines it. The two guards of the lowering stay.
 
 use std::collections::{HashMap, HashSet};
 
 use azro_ast::{Expr, ExprKind, Span};
-use azro_ir::{Type, ValueId};
+use azro_ir::strings::{StringPlan, string_plan};
+use azro_ir::{FnName, Function, Label, Op, OperatorCode, Param, Terminator, Type, ValueId};
 
 use crate::Outside;
 
 use super::Builder;
+
+/// The refusal of the concatenation of a string with a box the string
+/// analysis does not prove a string box on every edge of the function
+/// (AZ-0324): `{side}` names the operand of `+` and `{defined}` what defines
+/// it and where.
+const UNPROVEN_OPERAND: &str = "the concatenation with `+` of a string and of a value the string analysis \
+    does not prove a string box on every edge of the function: the {side} operand of `+`, {defined}, is \
+    not a string on every path; concatenate two strings the analysis proves (a `str` value, a built \
+    string, or a value every path into its block gives a string)";
+
+/// The refusal of a `dynamic` argument of a parameter annotated `str` that
+/// the string analysis does not prove a string box on every edge of the
+/// function (AZ-0324): `{what}` names the call, `{number}` the argument and
+/// `{defined}` what defines the value and where.
+const UNPROVEN_ARGUMENT: &str = "argument {number} of {what}, a `dynamic` value for a parameter annotated `str`: \
+    {defined}, which is not a string on every path of the function, and the callee reads the parameter \
+    as a string box; pass a string the string analysis proves (a `str` value, a built string, or a \
+    value every path into its block gives a string)";
 
 /// Whether a value is a string box on every path reaching here.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +129,25 @@ struct StringUse {
     span: Span,
 }
 
+/// The concatenation of a string with a box, in the two operand boxes of its
+/// `dyn.binop AZOP_ADD` and at the `+`: whether the string analysis proves
+/// each box a string box on every edge waits for the end of the function.
+struct Concatenation {
+    lhs: ValueId,
+    rhs: ValueId,
+    span: Span,
+}
+
+/// The argument of a parameter annotated `str` that is a box: the value, the
+/// number of the argument, the call as its refusal names it and the argument
+/// itself; its proof waits for the end of the function.
+struct Argument {
+    value: ValueId,
+    number: usize,
+    what: String,
+    span: Span,
+}
+
 /// The values the rules 5 and 6 decide, and the facts of the rules 2 and 4
 /// the plan cannot see.
 #[derive(Default)]
@@ -103,6 +166,11 @@ pub(super) struct StringPaths {
     closed: Vec<LoopStrings>,
     /// The uses of a loop parameter decided when the function is built.
     uses: Vec<StringUse>,
+    /// The concatenations with a box, decided when the function is built.
+    concatenations: Vec<Concatenation>,
+    /// The box arguments of parameters annotated `str`, decided when the
+    /// function is built.
+    arguments: Vec<Argument>,
 }
 
 impl StringPaths {
@@ -258,12 +326,43 @@ impl Builder<'_> {
         self.string_paths.closed.push(loop_strings);
     }
 
+    /// The concatenation of a string with a box ([`Builder::string_concatenation`]),
+    /// its two operand boxes and the span of the `+`: whether the string
+    /// analysis proves each box a string box on every edge of the function is
+    /// decided when the function is built (AZ-0324).
+    pub(super) fn note_string_concatenation(&mut self, lhs: ValueId, rhs: ValueId, span: Span) {
+        self.string_paths
+            .concatenations
+            .push(Concatenation { lhs, rhs, span });
+    }
+
+    /// The argument `value` of the call `what`, a box the parameter `number`
+    /// of which is annotated `str`: whether the string analysis proves it a
+    /// string box on every edge of the function is decided when the function
+    /// is built (AZ-0324).
+    pub(super) fn note_string_argument(
+        &mut self,
+        value: ValueId,
+        number: usize,
+        what: &str,
+        span: Span,
+    ) {
+        self.string_paths.arguments.push(Argument {
+            value,
+            number,
+            what: what.to_owned(),
+            span,
+        });
+    }
+
     /// Rule 6, once the function is built: every parameter of every loop is
     /// proved or not, from its entry and its back edges, and every use of one
     /// that waited is answered. The proof of a parameter may read the proof
     /// of another, or its own through the value a back edge passes: every
     /// parameter is assumed one, and a contradiction withdraws it, as the
-    /// string plan does for a block.
+    /// string plan does for a block. The concatenations with a box and the
+    /// box arguments of parameters annotated `str` are answered next, by the
+    /// string plan of the function ([`StringPaths::refuse_unproven_boxes`]).
     pub(super) fn refuse_unproven_string_uses(&mut self) -> Result<(), Outside> {
         let mut paths = std::mem::take(&mut self.string_paths);
         let result = paths.resolve(self);
@@ -273,7 +372,12 @@ impl Builder<'_> {
 }
 
 impl StringPaths {
-    fn resolve(&mut self, builder: &Builder<'_>) -> Result<(), Outside> {
+    fn resolve(&mut self, builder: &mut Builder<'_>) -> Result<(), Outside> {
+        self.resolve_loops(builder)?;
+        self.refuse_unproven_boxes(builder)
+    }
+
+    fn resolve_loops(&mut self, builder: &Builder<'_>) -> Result<(), Outside> {
         let mut settled: HashMap<ValueId, bool> = HashMap::new();
         for loopy in &self.closed {
             for value in loopy.head.iter().chain(&loopy.exit) {
@@ -317,4 +421,278 @@ impl StringPaths {
         self.uses.clear();
         Ok(())
     }
+
+    /// The concatenations with a box and the box arguments of parameters
+    /// annotated `str`, once the function is built (AZ-0324): the string plan
+    /// of the Typed IR of the function decides each box, the analysis the
+    /// verifier and the lowering run ([`azro_ir::strings::string_plan`]). A
+    /// box the plan does not prove, that the facts of the module the
+    /// translation holds do not prove either, refuses the function by name,
+    /// at the construct and naming the box. The blocks of the function are
+    /// lent to the analysis and given back.
+    fn refuse_unproven_boxes(&self, builder: &mut Builder<'_>) -> Result<(), Outside> {
+        if self.concatenations.is_empty() && self.arguments.is_empty() {
+            return Ok(());
+        }
+        // The parameters of the function: every typed value its blocks do
+        // not define, since the analysis reads the type of a parameter from
+        // its list and a `str` parameter is boxed where it is used.
+        let defined: HashSet<&ValueId> = builder
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block.params.iter().map(|param| &param.name).chain(
+                    block
+                        .instrs
+                        .iter()
+                        .filter_map(|instruction| instruction.result.as_ref()),
+                )
+            })
+            .collect();
+        let params: Vec<Param> = builder
+            .types
+            .iter()
+            .filter(|(value, _)| !defined.contains(value))
+            .map(|(name, ty)| Param {
+                name: name.clone(),
+                ty: ty.clone(),
+            })
+            .collect();
+        let blocks = std::mem::take(&mut builder.blocks);
+        let function = Function {
+            name: FnName::new(builder.function.clone()),
+            params,
+            result: Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks,
+        };
+        let plan = string_plan(&function);
+        let boxes = Boxes {
+            builder,
+            function: &function,
+            plan: &plan,
+            calls: function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instrs)
+                .filter_map(|instruction| match &instruction.op {
+                    Op::Call { .. }
+                        if matches!(instruction.ty, Some(Type::Dynamic | Type::Union(_))) =>
+                    {
+                        instruction.result.as_ref()
+                    }
+                    _ => None,
+                })
+                .collect(),
+        };
+        let result = boxes.refuse(&self.concatenations, &self.arguments);
+        builder.blocks = function.blocks;
+        result
+    }
+}
+
+/// The string plan of the function under construction with what the
+/// translation holds in place of the facts of the module (rules 6 and 9).
+struct Boxes<'f, 'b, 'a> {
+    builder: &'b Builder<'a>,
+    function: &'f Function,
+    plan: &'f StringPlan<'f>,
+    /// The results of the calls whose result is a box: whether the callee
+    /// returns a string box on every exit is a fact of the callee, which the
+    /// analysis of the function alone does not hold.
+    calls: HashSet<&'f ValueId>,
+}
+
+impl<'f, 'b, 'a> Boxes<'f, 'b, 'a> {
+    /// Refuses the first concatenation whose operand, or the first argument,
+    /// that is decided unproved.
+    fn refuse(
+        &self,
+        concatenations: &[Concatenation],
+        arguments: &[Argument],
+    ) -> Result<(), Outside> {
+        let mut assumed = HashSet::new();
+        for concatenation in concatenations {
+            for (side, operand) in [("left", &concatenation.lhs), ("right", &concatenation.rhs)] {
+                if self.proof(operand, &mut assumed) == Proof::No {
+                    return Err(Outside::new(
+                        &UNPROVEN_OPERAND
+                            .replace("{side}", side)
+                            .replace("{defined}", &self.defined(operand)),
+                        concatenation.span,
+                    ));
+                }
+            }
+        }
+        for argument in arguments {
+            if self.proof(&argument.value, &mut assumed) == Proof::No {
+                return Err(Outside::new(
+                    &UNPROVEN_ARGUMENT
+                        .replace("{number}", &argument.number.to_string())
+                        .replace("{what}", &argument.what)
+                        .replace("{defined}", &self.defined(&argument.value)),
+                    argument.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the string analysis proves the box `value` a string box on
+    /// every edge of the function: `Yes` when the plan proves it, or when it
+    /// is the box of a module-level binding that holds a string; `Unknown`
+    /// when it is the result of a call, or when it depends on one and on no
+    /// unproved value (rule 2 and rule 3, decided here as the plan decides
+    /// them); `No` otherwise. A parameter of a block is decided by its edges
+    /// as the rule 3 of the analysis does, a `str` value an edge passes being
+    /// a string box on its edge. `assumed` holds the values being decided:
+    /// a loop header receives its own parameter back through its back edge,
+    /// and the concatenation of a parameter reaches it again.
+    fn proof(&self, value: &ValueId, assumed: &mut HashSet<ValueId>) -> Proof {
+        if self.plan.is_string_box(value) || self.builder.loaded_strings.contains(value) {
+            return Proof::Yes;
+        }
+        if self.calls.contains(value) || !assumed.insert(value.clone()) {
+            return Proof::Unknown;
+        }
+        let proof = self.decided(value, assumed);
+        assumed.remove(value);
+        proof
+    }
+
+    /// What the rules 2 and 3 make of the box `value` the plan does not
+    /// prove: the conjunction of the operands of the concatenation that
+    /// defines it, or the conjunction of the values the edges into its block
+    /// pass its parameter; a box nothing proves is `No`.
+    fn decided(&self, value: &ValueId, assumed: &mut HashSet<ValueId>) -> Proof {
+        for instruction in self.function.blocks.iter().flat_map(|block| &block.instrs) {
+            let Op::DynBinop {
+                op: OperatorCode::Add,
+                lhs,
+                rhs,
+            } = &instruction.op
+            else {
+                continue;
+            };
+            if instruction.result.as_ref() == Some(value) {
+                return conjunction(self.proof(lhs, assumed), self.proof(rhs, assumed));
+            }
+        }
+        let Some((block, position)) =
+            self.function
+                .blocks
+                .iter()
+                .enumerate()
+                .find_map(|(index, block)| {
+                    block
+                        .params
+                        .iter()
+                        .position(|param| param.name == *value)
+                        .map(|position| (index, position))
+                })
+        else {
+            return Proof::No;
+        };
+        let edges = edges_into(self.function, &self.function.blocks[block].label);
+        let mut proof = if edges.is_empty() {
+            Proof::No
+        } else {
+            Proof::Yes
+        };
+        for (_, args) in edges {
+            match args.get(position) {
+                Some(arg) if self.builder.type_of(arg) == Type::Str => {}
+                Some(arg) => proof = conjunction(proof, self.proof(arg, assumed)),
+                // An edge that passes no argument for the parameter passes it
+                // none.
+                None => proof = Proof::No,
+            }
+            if proof == Proof::No {
+                break;
+            }
+        }
+        proof
+    }
+
+    /// What defines the box `value` and where, as a refusal names it: the row
+    /// of its instruction and the position of that row, the block whose
+    /// parameter it is and an edge that reaches the block with a value that
+    /// is not a string box, or a parameter of the function.
+    fn defined(&self, value: &ValueId) -> String {
+        for instruction in self.function.blocks.iter().flat_map(|block| &block.instrs) {
+            if instruction.result.as_ref() != Some(value) {
+                continue;
+            }
+            let text = azro_ir::printer::print_instruction(instruction);
+            let row = text
+                .trim_start()
+                .split_once(" = ")
+                .map_or(text.as_str(), |(_, rest)| rest)
+                .split(" -> ")
+                .next()
+                .unwrap_or("")
+                .split(' ')
+                .next()
+                .unwrap_or("");
+            return format!(
+                "defined by `{row}` at {}:{}",
+                instruction.loc.line, instruction.loc.column
+            );
+        }
+        let Some(block) = self
+            .function
+            .blocks
+            .iter()
+            .find(|block| block.params.iter().any(|param| param.name == *value))
+        else {
+            return "defined by a parameter of the function".to_owned();
+        };
+        let label = block.label.as_str();
+        let position = block
+            .params
+            .iter()
+            .position(|param| param.name == *value)
+            .expect("the parameter is one of the block");
+        let edges = edges_into(self.function, &block.label);
+        if edges.is_empty() {
+            return format!("defined by the parameter of block {label}, which no edge reaches");
+        }
+        for (from, args) in &edges {
+            if let Some(arg) = args.get(position)
+                && self.builder.type_of(arg) != Type::Str
+                && self.proof(arg, &mut HashSet::new()) == Proof::No
+            {
+                return format!(
+                    "defined by the parameter of block {label}, which an edge from block {from} \
+                     reaches with a value that is not a string box"
+                );
+            }
+        }
+        format!("defined by the parameter of block {label}")
+    }
+}
+
+/// The edges into the block `target` of `function`: the label of the block
+/// each leaves and the arguments it passes.
+fn edges_into<'f>(function: &'f Function, target: &Label) -> Vec<(&'f str, &'f [ValueId])> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| match &block.term {
+            Terminator::Jump {
+                target: to, args, ..
+            } if to == target => vec![(block.label.as_str(), args.as_slice())],
+            Terminator::Br {
+                then_edge,
+                else_edge,
+                ..
+            } => [then_edge, else_edge]
+                .into_iter()
+                .filter(|edge| &edge.target == target)
+                .map(|edge| (block.label.as_str(), edge.args.as_slice()))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
 }

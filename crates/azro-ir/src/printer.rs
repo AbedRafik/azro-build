@@ -273,6 +273,7 @@ fn op_text(op: &Op) -> String {
             format!("str.split {string}, {separator}")
         }
         Op::StrFind { string, needle } => format!("str.find {string}, {needle}"),
+        Op::StrOrd { string } => format!("str.ord {string}"),
         Op::DictKeys { dict } => format!("dict.keys {dict}"),
         Op::TypeName { operand } => format!("type.name {operand}"),
         Op::StrParseInt { operand } => format!("str.parse_int {operand}"),

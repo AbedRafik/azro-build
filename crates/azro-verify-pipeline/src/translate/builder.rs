@@ -48,6 +48,7 @@ pub(super) fn raises(op: &Op) -> bool {
         | Op::StrUpper { .. }
         | Op::StrSplit { .. }
         | Op::StrFind { .. }
+        | Op::StrOrd { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. } => true,
