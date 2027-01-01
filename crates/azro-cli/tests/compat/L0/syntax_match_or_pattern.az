@@ -1,0 +1,13 @@
+# Freezes several patterns in a match arm: `1 | 2` runs for either of them, the subject compared once per pattern.
+fn f(n)
+    match n
+        1 | 2
+            return "one or two"
+        3 | -4
+            return "three or minus four"
+        else
+            return "other"
+? f(1)
+? f(2)
+? f(-4)
+? f(9)

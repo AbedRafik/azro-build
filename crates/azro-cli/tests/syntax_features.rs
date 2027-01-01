@@ -190,6 +190,92 @@ mod in_the_subset {
         );
     }
 
+    /// A guard on an arm of a `match` (AZ-0217): the first arm whose pattern
+    /// equals the subject and whose guard is true runs — the corpus case.
+    #[test]
+    fn test_match_guard() {
+        runs(
+            r#"
+            fn f(a, b)
+                match a
+                    1 if b > 0
+                        return "guarded"
+                    1
+                        return "plain"
+                    else
+                        return "other"
+            ? f(1, 1)
+            ? f(1, -1)
+            ? f(2, 5)
+        "#,
+            "guarded\nplain\nother\n",
+        );
+    }
+
+    /// Several patterns in an arm of a `match` (AZ-0217): `1 | 2` runs for
+    /// either of them — the corpus case.
+    #[test]
+    fn test_match_or_pattern() {
+        runs(
+            r#"
+            fn f(n)
+                match n
+                    1 | 2
+                        return "one or two"
+                    3 | -4
+                        return "three or minus four"
+                    else
+                        return "other"
+            ? f(1)
+            ? f(2)
+            ? f(-4)
+            ? f(9)
+        "#,
+            "one or two\none or two\nthree or minus four\nother\n",
+        );
+    }
+
+    /// The wildcard of a `match` (AZ-0217): `_` matches anything and is the
+    /// last arm — the corpus case.
+    #[test]
+    fn test_match_wildcard() {
+        runs(
+            r#"
+            fn f(n)
+                match n
+                    1
+                        return "one"
+                    _
+                        return "anything"
+            ? f(1)
+            ? f(9)
+        "#,
+            "one\nanything\n",
+        );
+    }
+
+    /// The wildcard with a guard (AZ-0217): any subject when the guard is
+    /// true, the arms after it otherwise — the corpus case.
+    #[test]
+    fn test_match_wildcard_guard() {
+        runs(
+            r#"
+            fn f(a, b)
+                match a
+                    _ if b < 0
+                        return "negative b"
+                    1
+                        return "one"
+                    _
+                        return "anything"
+            ? f(1, -1)
+            ? f(2, 1)
+            ? f(5, -1)
+        "#,
+            "negative b\nanything\nnegative b\n",
+        );
+    }
+
     #[test]
     fn test_optional_colons() {
         runs(
