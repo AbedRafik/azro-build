@@ -1,11 +1,9 @@
-//! The classes inside a body (AZ-0158): a class declared in a function
-//! (`class_declaration`), the construction of an instance, the call of a
-//! method (`instance_new`, `class_method_call`, `instance_call`), and the
-//! attribute of a value read or assigned — a key of a dict, a field of an
-//! instance (`attribute`, `attribute_assign`, `instance_get`). It hands these
-//! methods to the translation; it reads the environment, the types, the
-//! classes, the instances, the collections and the conditional depth of
-//! `Builder`.
+//! The classes inside a body (AZ-0158): a class declared in a function (`class_declaration`), the
+//! construction of an instance, the call of a method (`instance_new`, `class_method_call`,
+//! `instance_call`), and the attribute of a value read or assigned — a key of a dict, a field of an
+//! instance (`attribute`, `attribute_assign`, `instance_get`). It hands these methods to the
+//! translation; it reads the environment, the types, the classes, the instances, the collections
+//! and the conditional depth of `Builder`.
 
 use azro_ast::{ClassDef, Expr, ExprKind, Span};
 use azro_ir::{ClassName, Op, Type, ValueId};

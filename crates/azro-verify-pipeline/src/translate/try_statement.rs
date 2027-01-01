@@ -1,8 +1,7 @@
-//! A `try` statement (AZ-0157): its body lifted into a function of the
-//! module (`lifted`), the guarded call, the block of the `catch` clause
-//! and the `finally` on both paths (`try_statement`). It hands the method
-//! to the translation; it reads the environment, the types, the blocks and
-//! the lifted functions of `Builder`.
+//! A `try` statement (AZ-0157): its body lifted into a function of the module (`lifted`), the
+//! guarded call, the block of the `catch` clause and the `finally` on both paths (`try_statement`).
+//! It hands the method to the translation; it reads the environment, the types, the blocks and the
+//! lifted functions of `Builder`.
 
 use std::collections::HashMap;
 

@@ -1,10 +1,8 @@
-//! The ownership facts of a function: the events the translation records in
-//! the order of its walk ([`Event`]), the script that holds them ([`Script`])
-//! and the replay that turns them into the `Body` `azro-analysis` decides
-//! ([`ownership_body`]). Every method of the translation that binds, reads,
-//! writes, calls or branches on a name of a `mem explicit` function records
-//! it here. It hands `Script` and `ownership_body` to the translation; it
-//! reads no field of `Builder`.
+//! The ownership facts of a function: the events the translation records in the order of its walk
+//! ([`Event`]), the script that holds them ([`Script`]) and the replay that turns them into the
+//! `Body` `azro-analysis` decides ([`ownership_body`]). Every method of the translation that binds,
+//! reads, writes, calls or branches on a name of a `mem explicit` function records it here. It
+//! hands `Script` and `ownership_body` to the translation; it reads no field of `Builder`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

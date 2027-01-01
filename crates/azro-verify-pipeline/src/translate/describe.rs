@@ -1,11 +1,9 @@
-//! The name of a construct as a refusal names it: a statement of the
-//! syntax outside the fragment ([`describe_stmt`]), an expression
-//! ([`describe_expr`]), a type of the Typed IR ([`describe_type`]) or a
-//! written type ([`type_text`]), and the forms of the explicit memory
-//! domain ([`explicit_statement`], [`describe_explicit_expr`],
-//! [`explicit_type`]). It hands these functions to the translation and
-//! `describe_stmt` and `describe_expr` to the crate; it reads no field of
-//! `Builder`.
+//! The name of a construct as a refusal names it: a statement of the syntax outside the fragment
+//! ([`describe_stmt`]), an expression ([`describe_expr`]), a type of the Typed IR
+//! ([`describe_type`]) or a written type ([`type_text`]), and the forms of the explicit memory
+//! domain ([`explicit_statement`], [`describe_explicit_expr`], [`explicit_type`]). It hands these
+//! functions to the translation and `describe_stmt` and `describe_expr` to the crate; it reads no
+//! field of `Builder`.
 
 use azro_ast::{Expr, ExprKind, Stmt, StmtKind, TypeExpr, UnaryOp};
 use azro_ir::Type;

@@ -1,14 +1,9 @@
-//! The primitives of the builder, through which every module of the translation
-//! builds the Typed IR: a fresh value, name or label; an instruction emitted and
-//! a value computed (`emit`, `compute`, `compute_typed`, `compute_open`), with
-//! what the Typed IR says of an instruction ([`raises`], [`value_type`]); a block
-//! opened, taken back and closed (`start`, `take`, `close`, `terminate`); the
-//! type of a value and the names of the function (`type_of`, `is_parameter`,
-//! `is_function_of_file`, `locals`, `built_string_bindings`); the point of the
-//! next instruction (`point`) and the function assembled at the end
-//! (`record_return`, `finish`). It hands these methods to the translation; it
-//! reads the blocks, the environment, the types, the constants, the parameters
-//! and the result flags of `Builder`.
+//! The primitives of the builder, through which every module of the translation builds the Typed
+//! IR: a fresh value, name or label; an instruction emitted and a value computed (`emit`,
+//! `compute`, `compute_typed`, `compute_open`; [`raises`] and [`value_type`]), a block opened,
+//! taken back and closed (`start`, `take`, `close`, `terminate`), the type of a value, the next
+//! point and the function assembled at the end (`type_of`, `point`, `record_return`, `finish`).
+//! It reads the blocks, the environment, the types and the result flags of `Builder`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

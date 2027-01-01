@@ -1,8 +1,7 @@
-//! The signature of a function: its parameters in the Typed IR
-//! ([`check_signature`], [`lambda_parameter`], [`implicit_parameters`]) and the
-//! stub of a function whose body is outside the fragment ([`stub`]). It hands
-//! `check_signature`, `implicit_parameters` and `stub` to the crate and
-//! `lambda_parameter` to the translation; it reads no field of `Builder`.
+//! The signature of a function: its parameters in the Typed IR ([`check_signature`],
+//! [`lambda_parameter`], [`implicit_parameters`]) and the stub of a function whose body is outside
+//! the fragment ([`stub`]). It hands `check_signature`, `implicit_parameters` and `stub` to the
+//! crate and `lambda_parameter` to the translation; it reads no field of `Builder`.
 
 use std::collections::BTreeSet;
 

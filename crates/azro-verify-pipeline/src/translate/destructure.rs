@@ -1,10 +1,8 @@
-//! The destructuring assignment (AZ-0156): `let [a, b] = xs`, `[a, b] = xs`
-//! and `let {k: v} = d`, a sequence of bindings read from the collection at
-//! run time (`destructure`, `destructure_list`, `destructure_dict`), with a
-//! rest (`rest_walk`); the count on a literal is decided by
-//! `destructure_count`. It hands these methods to the translation; it reads
-//! the environment, the types, the lists, the tuples, the dicts and the arms
-//! of `Builder`.
+//! The destructuring assignment (AZ-0156): `let [a, b] = xs`, `[a, b] = xs` and `let {k: v} = d`, a
+//! sequence of bindings read from the collection at run time (`destructure`, `destructure_list`,
+//! `destructure_dict`), with a rest (`rest_walk`); the count on a literal is decided by
+//! `destructure_count`. It hands these methods to the translation; it reads the environment, the
+//! types, the lists, the tuples, the dicts and the arms of `Builder`.
 
 use azro_ast::{DestructPattern, Expr, ExprKind, Span};
 use azro_ir::{BinaryOp, Edge, Op, Param, Terminator, Type, ValueId};

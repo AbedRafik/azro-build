@@ -1,10 +1,9 @@
-//! The condition of a control-flow construct and the box of a value: the
-//! truthiness of a value (`condition`, `condition_of`), the short-circuit
-//! `and` and `or` (`logical`), the null test and `??` (`null_test`,
-//! `null_coalesce`), the box of a value of the union of two types (`boxed`,
-//! `boxed_as`, `box_of`, `is_box`) and the choice between two values
-//! (`choose_int`). It hands these methods to the translation; it reads the
-//! types, the unknown values, the built strings and the flags of `Builder`.
+//! The condition of a control-flow construct and the box of a value: the truthiness of a value
+//! (`condition`, `condition_of`), the short-circuit `and` and `or` (`logical`), the null test and
+//! `??` (`null_test`, `null_coalesce`), the box of a value of the union of two types (`boxed`,
+//! `boxed_as`, `box_of`, `is_box`) and the choice between two values (`choose_int`). It hands these
+//! methods to the translation; it reads the types, the unknown values, the built strings and the
+//! flags of `Builder`.
 
 use azro_ast::{BinOp, Expr, ExprKind, Span};
 use azro_ir::{BinaryOp, Edge, Instruction, Op, Param, Terminator, Type, ValueId};

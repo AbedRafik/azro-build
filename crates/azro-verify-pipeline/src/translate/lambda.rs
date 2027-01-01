@@ -1,8 +1,7 @@
-//! A lambda (AZ-0066), lifted into a function of the module named by the
-//! position of its arrow (`lambda`), and the binding of the names it captures
-//! to the environment the lifted function receives (`bind_captures`). A nested
-//! function is built as a lambda is (`nested_function`). It hands these
-//! methods to the translation; it reads the types, the lambdas, the lifted
+//! A lambda (AZ-0066), lifted into a function of the module named by the position of its arrow
+//! (`lambda`), and the binding of the names it captures to the environment the lifted function
+//! receives (`bind_captures`). A nested function is built as a lambda is (`nested_function`).
+//! It hands these methods to the translation; it reads the types, the lambdas, the lifted
 //! functions and the classes of `Builder`.
 
 use std::collections::{BTreeSet, HashMap};

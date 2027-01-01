@@ -1,11 +1,9 @@
-//! The explicit memory domain (AZ-0145): the refusal of its forms outside
-//! a `mem explicit` function (E-MEM-EXIT) and of a managed object inside
-//! one (E-MEM-MANAGED), and the translation of its statements — the owners
-//! (`own o = alloc T(v)`, `release(o)`, `*o`), the references (`let r = &o`,
-//! the copy of a reference) and the points of its conditionals in the
-//! Typed IR (A7). It hands the refusals and these methods to the
-//! translation; it reads the owners, the references and the headers of
-//! `Builder`.
+//! The explicit memory domain (AZ-0145): the refusal of its forms outside a `mem explicit`
+//! function (E-MEM-EXIT) and of a managed object inside one (E-MEM-MANAGED), and the translation
+//! of its statements — the owners (`own o = alloc T(v)`, `release(o)`, `*o`), the references
+//! (`let r = &o`, the copy of a reference) and the points of its conditionals in the Typed IR
+//! (A7). It hands the refusals and these methods to the translation; it reads the owners, the
+//! references and the headers of `Builder`.
 
 use azro_ast::{Expr, ExprKind, Span, TypeExpr};
 use azro_ir::{BLOCK_ALIGN, Op, Type, ValueId};

@@ -1,10 +1,8 @@
-//! The names a list of statements reads, calls and binds, at any depth:
-//! what a loop carries across its iterations ([`assigned_in`]), what the
-//! top level binds ([`bindings_of`]) and what the body reads and calls, a
-//! capture of a lambda or a parameter called as a function ([`uses_of`],
-//! [`uses_of_expression`]). Three walks of the syntax tree that decide
-//! nothing about values. It hands these four functions to the translation;
-//! it reads no field of `Builder`.
+//! The names a list of statements reads, calls and binds, at any depth: what a loop carries across
+//! its iterations ([`assigned_in`]), what the top level binds ([`bindings_of`]) and what the body
+//! reads and calls, a capture of a lambda or a parameter called as a function ([`uses_of`],
+//! [`uses_of_expression`]). Three walks of the syntax tree that decide nothing about values. It
+//! hands these four functions to the translation; it reads no field of `Builder`.
 
 use std::collections::BTreeSet;
 

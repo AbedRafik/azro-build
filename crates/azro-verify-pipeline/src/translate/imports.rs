@@ -1,11 +1,9 @@
-//! The built-ins the translation recognises by name and what an import
-//! statement of the top level binds (AZ-0121): the names of the built-in
-//! functions and of the modules `math` and `list`, the table [`BUILTINS`]
-//! no import re-binds, and [`Imported`], [`BoundImports`] and [`imported`],
-//! the binding of an import. It hands the names, [`Imported`],
-//! [`BoundImports`], [`is_known_module`], [`imported`], [`is_range`] and
-//! [`module_calls`] to the translation and to the crate; it reads no field
-//! of `Builder`.
+//! The built-ins the translation recognises by name and what an import statement of the top level
+//! binds (AZ-0121): the names of the built-in functions and of the modules `math` and `list`, the
+//! table [`BUILTINS`] no import re-binds, and [`Imported`], [`BoundImports`] and [`imported`], the
+//! binding of an import. It hands the names, `Imported`, `BoundImports`, [`is_known_module`],
+//! [`imported`], [`is_range`] and [`module_calls`] to the translation and to the crate; it reads no
+//! field of `Builder`.
 
 use std::collections::BTreeMap;
 

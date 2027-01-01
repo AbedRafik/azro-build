@@ -1,10 +1,9 @@
-//! The expressions of a function body: the dispatch (`expr`), the operators
-//! (`binary`, `identity`), the conditional expression (`if_expr`) and the
-//! conversions of a value (`as_float`, `int_power`, `float_conversion`); the
-//! slice of a `str` literal folded to one constant (`fold_str_slice`) and
-//! the value of a literal (`int_literal`, `str_literal`). It hands these
-//! methods, the folds and the literals to the translation; it reads the
-//! environment, the types, the unknown values and the flags of `Builder`.
+//! The expressions of a function body: the dispatch (`expr`), the operators (`binary`, `identity`),
+//! the conditional expression (`if_expr`) and the conversions of a value (`as_float`, `int_power`,
+//! `float_conversion`); the slice of a `str` literal folded to one constant (`fold_str_slice`) and
+//! the value of a literal (`int_literal`, `str_literal`). It hands these methods, the folds and the
+//! literals to the translation; it reads the environment, the types, the unknown values and the
+//! flags of `Builder`.
 
 use azro_ast::{BinOp, Expr, ExprKind, Span, UnaryOp};
 use azro_ir::{

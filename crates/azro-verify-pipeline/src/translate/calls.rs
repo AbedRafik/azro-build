@@ -1,11 +1,9 @@
-//! The calls of a body: the dispatch of a call expression (`call`), the call
-//! through a function value (`call_of_value`), the built-in modules `math`
-//! and `list` (`module_call`, `math_call`, `list_call`, `list_sum`,
-//! `list_transform`) and the print service (`print_call`, `print`). The call
-//! of a function of the file binds its arguments by its signature
-//! (`defaults`). It hands these methods to the translation; it reads the
-//! environment, the types, the callees, the results, the collections, the
-//! function values and the flags of `Builder`.
+//! The calls of a body: the dispatch of a call expression (`call`), the call through a function
+//! value (`call_of_value`), the built-in modules `math` and `list` (`module_call`, `math_call`,
+//! `list_call`, `list_sum`, `list_transform`) and the print service (`print_call`, `print`). The
+//! call of a function of the file binds its arguments by its signature (`defaults`). It hands these
+//! methods to the translation; it reads the environment, the types, the callees, the results, the
+//! collections, the function values and the flags of `Builder`.
 
 use azro_ast::{Expr, ExprKind, Span};
 use azro_ir::{

@@ -1,9 +1,8 @@
-//! The classes of a file (AZ-0158): the pre-scan of the native entry builds
-//! [`Classes`] from the declarations of the top level before anything
-//! translates. It holds the descriptor of each class, its methods lifted as
-//! functions of the module ([`LiftedMethod`]) and the signature of each function
-//! of the top level. It hands `Classes`, `LiftedMethod` and the methods of
-//! `Classes` to the translation and to the crate; it reads no field of `Builder`.
+//! The classes of a file (AZ-0158): the pre-scan of the native entry builds [`Classes`] from the
+//! declarations of the top level before anything translates — the descriptor of each class, its
+//! methods lifted as functions of the module ([`LiftedMethod`]) and the signature of each function
+//! of the top level. It hands `Classes`, `LiftedMethod` and the methods of `Classes` to the
+//! translation and to the crate; it reads no field of `Builder`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

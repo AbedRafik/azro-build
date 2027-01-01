@@ -1,11 +1,9 @@
-//! The statements of a function body: the dispatch (`stmt`, `one_statement`,
-//! `stmts`), the binding of a name (`let_binding`, with the forms of the
-//! explicit memory domain), the chain of `if` and the join of two paths
-//! (`if_chain`, `branch_join`, `merge_paths`, on the headers [`Header`],
-//! [`Then`] and [`Rest`]), and the end of a path (`raise_value`,
-//! `return_value`, `string_returned`). It hands these methods and the three
-//! types to the translation; it reads the environment, the types, the blocks
-//! and the facts of the function of `Builder`.
+//! The statements of a function body: the dispatch (`stmt`, `one_statement`, `stmts`), the
+//! binding of a name (`let_binding`, with the forms of the explicit memory domain), the chain of
+//! `if` and the join of two paths (`if_chain`, `branch_join`, `merge_paths`, on the headers
+//! [`Header`], [`Then`] and [`Rest`]), and the end of a path (`raise_value`, `return_value`,
+//! `string_returned`). It hands these methods and the three types to the translation; it reads the
+//! environment, the types, the blocks and the facts of the function of `Builder`.
 
 use std::collections::HashMap;
 

@@ -1,11 +1,9 @@
-//! The module-level bindings a function reads and stores (AZ-0149): the slot
-//! of a binding (`module_slot`), its type and the collection or the class of
-//! its value ([`ModuleBinding`], [`Collection`]), what the module body keeps
-//! of a name it binds (`collection_of`, `note_binding`), and the value of a
-//! name in a function — a local, a function of the file, a module-level
-//! binding (`name`, `module_load`, `store_module_binding`). It hands the two
-//! types and these methods to the translation; it reads the environment, the
-//! types, the collections, the classes, the imports and the slots of `Builder`.
+//! The module-level bindings a function reads and stores (AZ-0149): the slot, the type and the
+//! collection or the class of the value of a binding ([`ModuleBinding`], [`Collection`]), what the
+//! module body keeps of a name it binds (`collection_of`, `note_binding`), and the value of a name
+//! in a function — a local, a function of the file or a module-level binding (`name`,
+//! `module_load`, `store_module_binding`). It hands these to the translation; it reads the
+//! environment, the types, the collections, the classes, the imports and the slots of `Builder`.
 
 use azro_ast::Span;
 use azro_ir::{Op, SlotId, Type, ValueId};

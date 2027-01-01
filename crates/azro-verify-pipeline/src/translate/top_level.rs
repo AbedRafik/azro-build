@@ -1,10 +1,8 @@
-//! The top level of a file as its `export` statements read it (AZ-0304)
-//! and as the gate names a statement of it: [`ExportNames`] decides an
-//! export, and [`describe_top_level`] and its companions name the construct
-//! of a statement the native entry refuses before translating anything, at
-//! a statement or at a span. It hands its public functions, the identifiers
-//! of the refusals and `ExportNames` to the crate; it reads no field of
-//! `Builder`.
+//! The top level of a file as its `export` statements read it (AZ-0304) and as the gate names a
+//! statement of it: [`ExportNames`] decides an export; [`describe_top_level`] and its companions
+//! name the construct of a statement the native entry refuses before translating anything, at a
+//! statement or at a span. It hands its public functions, the identifiers of the refusals and
+//! `ExportNames` to the crate; it reads no field of `Builder`.
 
 use std::collections::BTreeSet;
 

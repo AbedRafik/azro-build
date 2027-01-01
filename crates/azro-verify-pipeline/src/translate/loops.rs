@@ -1,11 +1,9 @@
-//! The loops of the native entry: `while`, `until`, `repeat` and `for`, in
-//! the shape of the fixtures `while_loop` and `while_break_continue`
-//! (`loop_shape`), with the locals a loop carries across its iterations and
-//! `break` and `continue` (`leave_loop`); the `for` over a list, a dict or a
-//! string (`for_list`). A loop is a [`Loop`] of the builder, decided by a
-//! [`Head`]. It hands these methods and the two types to the translation;
-//! it reads the environment, the types, the built strings, the unknown
-//! values and the loops of `Builder`.
+//! The loops of the native entry: `while`, `until`, `repeat` and `for`, in the shape of the
+//! fixtures `while_loop` and `while_break_continue` (`loop_shape`), with the locals a loop
+//! carries across its iterations and `break` and `continue` (`leave_loop`); the `for` over a
+//! list, a dict or a string (`for_list`). A loop is a [`Loop`] of the builder, decided by a
+//! [`Head`]. It hands these methods and the two types to the translation; it reads the
+//! environment, the types, the built strings, the unknown values and the loops of `Builder`.
 
 use std::collections::HashMap;
 

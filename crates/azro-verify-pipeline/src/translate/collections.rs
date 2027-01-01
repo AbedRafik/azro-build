@@ -1,12 +1,9 @@
-//! The collections of a body: the literals (`list_literal`, `tuple_literal`,
-//! `dict_literal`), the range and the walk that build a list (`range_call`,
-//! `walk`), the index and the store by index (`collection_index`,
-//! `collection_index_assign`, `store_element`), the append, the membership, and
-//! the facts the builder keeps of a list it knows (`is_list`, `list_domain`,
-//! the table of the elements of a list). It hands these methods to the
-//! translation; it reads the environment, the types, the lists, the tuples,
-//! the dicts, their elements, the conditional depth and the explicit flag of
-//! `Builder`.
+//! The collections of a body: the literals (`list_literal`, `tuple_literal`, `dict_literal`), the
+//! range and the walk that build a list (`range_call`, `walk`), the index and the store by index
+//! (`collection_index`, `collection_index_assign`, `store_element`), the append, the membership,
+//! and what the builder keeps of a list it knows (`is_list`, `list_domain`, the table of its
+//! elements). It hands these methods to the translation; it reads the environment, the types, the
+//! lists, the tuples, the dicts, their elements and the flags of `Builder`.
 
 use azro_ast::{BinOp, Expr, ExprKind, Span};
 use azro_ir::{BinaryOp, Edge, Op, OperatorCode, Param, Terminator, Type, ValueId};

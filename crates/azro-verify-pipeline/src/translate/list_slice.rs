@@ -1,10 +1,8 @@
-//! The slice of a list (AZ-0066): a new list built at run time from the
-//! bounds settled on its length (`list_slice_value`, `slice_bound`,
-//! `slice_walk`, `slice_settled`, `slice_clamp`), with the bounds as the
-//! interpreter computes them ([`slice_bounds`]), shared with the fold of a
-//! slice of a `str` literal. The step of a slice is decided by `slice_step`.
-//! It hands these methods and `slice_bounds` to the translation; it reads the
-//! types, the lists and the constants of `Builder`.
+//! The slice of a list (AZ-0066): a new list built at run time from the bounds settled on its
+//! length (`list_slice_value`, `slice_bound`, `slice_walk`, `slice_settled`, `slice_clamp`), with
+//! the bounds as the interpreter computes them ([`slice_bounds`]), shared with the fold of a slice
+//! of a `str` literal. The step of a slice is decided by `slice_step`. It hands these methods and
+//! `slice_bounds` to the translation; it reads the types, the lists and the constants of `Builder`.
 
 use azro_ast::{Expr, Span};
 use azro_ir::{BinaryOp, Edge, Op, Param, Terminator, Type, ValueId};
