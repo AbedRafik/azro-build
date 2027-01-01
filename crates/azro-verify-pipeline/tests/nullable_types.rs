@@ -504,3 +504,248 @@ fn a_store_of_a_module_level_nullable_binding_rebinds_the_name_in_its_function_a
         diagnostic.message
     );
 }
+
+/// A dead path binds nothing at the join (AZ-0218, the decision (576)): after
+/// `if x is null { return … }` the name keeps the narrowing of the live path,
+/// the `int` of one `unbox`, with no union and no second test.
+#[test]
+fn a_dead_arm_keeps_the_narrowing_of_the_live_path() {
+    let source =
+        "fn f(maybe: int?) -> int\n    if maybe is null\n        return 0\n    return maybe + 1\n";
+    let text = ir_text(source);
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    // No block parameter: the join is the binding of the live path.
+    assert!(parameter_types(source, "f").is_empty(), "{text}");
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    // The mirror: the dead arm is the one where the name is not the null.
+    let mirror = "fn g(maybe: int?) -> int\n    if maybe is not null\n        return maybe + 1\n    return 5\n";
+    let text = ir_text(mirror);
+    assert_eq!(
+        count(mirror, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(mirror, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert!(parameter_types(mirror, "g").is_empty(), "{text}");
+    assert_eq!(result_of(mirror, "g"), Type::Int, "{text}");
+    // The live path kept the null: the name is the null after the join, and
+    // the one `unbox` is the one of the dead arm.
+    let kept =
+        "fn h(maybe: int?)\n    if maybe is not null\n        return\n    ? maybe\n    done = 1\n";
+    let unboxes = count(kept, |op| matches!(op, Op::Unbox { .. }));
+    let tests = count(kept, |op| matches!(op, Op::KindTest { .. }));
+    let text = ir_text(kept);
+    assert!(text.contains("const.none"), "{text}");
+    assert_eq!(unboxes, 1, "{text}");
+    assert_eq!(tests, 1, "{text}");
+}
+
+#[test]
+fn a_module_level_binding_keeps_the_narrowing_after_a_dead_arm() {
+    let source = "let maybe: int? = null\nfn f() -> int\n    if maybe is null\n        return 0\n    return maybe + 1\n";
+    let text = ir_text(source);
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert!(parameter_types(source, "f").is_empty(), "{text}");
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+}
+
+/// An `elif` chain narrows once at its join: the path of an `is null` that
+/// returns knows the name is not the null, and the `elif` arms read the
+/// `int` of one `unbox`.
+#[test]
+fn an_elif_chain_narrows_once_at_its_join() {
+    let source = "fn f(maybe: int?) -> int\n    if maybe is null\n        return 0\n    elif c(maybe)\n        return maybe + 1\n    return maybe + 2\nfn c(x: int) -> int\n    return x\n";
+    let text = ir_text(source);
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    // `raise`, `break` and `continue` leave the join too.
+    for source in [
+        "fn f(maybe: int?) -> int\n    if maybe is null\n        raise 1\n    return maybe + 1\n",
+        "fn f(maybe: int?) -> int\n    n = 0\n    while n < 2\n        if maybe is null\n            break\n        n = maybe + 1\n    return n\n",
+        "fn f(maybe: int?) -> int\n    n = 0\n    while n < 2\n        if maybe is null\n            continue\n        n = maybe + n\n    return n\n",
+    ] {
+        let text = ir_text(source);
+        assert_eq!(
+            count(source, |op| matches!(op, Op::KindTest { .. })),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            count(source, |op| matches!(op, Op::Unbox { .. })),
+            1,
+            "{text}"
+        );
+        assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    }
+}
+
+/// A narrowing in the body of a loop does not reach the header: the body
+/// narrows and the next iteration tests again; no block parameter carries
+/// the union out of the body.
+#[test]
+fn a_loop_tests_again_at_each_iteration() {
+    let source = "fn f(maybe: int?) -> int\n    n = 0\n    while n < 2\n        if maybe is null\n            n = n + 1\n        else\n            n = maybe + n\n    return n\n";
+    let text = ir_text(source);
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    // The header carries `n` alone, typed `int`: the name is read anew at
+    // each iteration. The union is the join of the `if` inside the body,
+    // where the scalar is boxed once.
+    let parameters = parameter_types(source, "f");
+    assert_eq!(
+        parameters.iter().filter(|ty| **ty == nullable()).count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        parameters
+            .iter()
+            .all(|ty| *ty == Type::Int || *ty == nullable()),
+        "{text}"
+    );
+    assert_eq!(boxes_written(source, &nullable()), 1, "{text}");
+}
+
+/// A name declared `T?` keeps its declared type at a join — never `dynamic`
+/// (AZ-0311, the decision (B-9)). After an `if` whose arm returned on one of
+/// its paths, a parameter annotated `int?` the other path did not narrow
+/// crosses the join as the declared union: the null the live path of the arm
+/// kept (AZ-0218) joins the box of the name as the union, and so does the
+/// `int` of the mirror, boxed once on its edge. The test of the null is the
+/// only one, and the `unbox` the one of the arm.
+#[test]
+fn a_parameter_declared_nullable_keeps_its_declared_union_at_a_join() {
+    let source = "fn f(maybe: int?, n) -> int?\n    if n > 0\n        if maybe is not null\n            ? maybe + 1\n            return null\n    return maybe\n";
+    let text = ir_text(source);
+    assert_eq!(parameter_types(source, "f"), vec![nullable()], "{text}");
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    // The null is its box already: nothing is boxed for the join.
+    assert_eq!(boxes_written(source, &nullable()), 0, "{text}");
+    assert_eq!(result_of(source, "f"), nullable(), "{text}");
+    // The mirror: the arm that returned is the one where the name is the
+    // null; the live path of the inner `if` kept the `int`, boxed once where
+    // it crosses the join.
+    let mirror = "fn g(maybe: int?, n) -> int?\n    if n > 0\n        if maybe is null\n            return maybe\n    return maybe\n";
+    let text = ir_text(mirror);
+    assert_eq!(parameter_types(mirror, "g"), vec![nullable()], "{text}");
+    assert_eq!(
+        count(mirror, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(mirror, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(boxes_written(mirror, &nullable()), 1, "{text}");
+    // A local no annotation declares holds the declared union at the entry
+    // of the branches: it takes it at the join too.
+    let local = "fn h(maybe: int?, n) -> int?\n    let m = maybe\n    if n > 0\n        if m is not null\n            return m + 1\n    return m\n";
+    let text = ir_text(local);
+    assert_eq!(parameter_types(local, "h"), vec![nullable()], "{text}");
+    assert_eq!(
+        count(local, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+}
+
+/// The same form for a module-level binding annotated `T?`: no block
+/// parameter can carry the box of its slot (its row is `dynamic`), so the
+/// narrowing of the one path is left at the join and the name is read anew
+/// after it, as the declared union — never `dynamic`, and never refused as a
+/// local of one path, whether the other path is live or returned. A store is
+/// never left that way: it rebinds the name in the function.
+#[test]
+fn a_module_level_binding_declared_nullable_is_read_anew_after_a_join() {
+    let source = "let maybe: int? = 1\nfn f(n) -> int\n    if n > 0\n        if maybe is not null\n            return maybe + 1\n    return maybe ?? 0\n";
+    let text = ir_text(source);
+    // No parameter carries the name: the one parameter is the `int` of the
+    // `??`, and nothing is typed `dynamic`.
+    assert_eq!(parameter_types(source, "f"), vec![Type::Int], "{text}");
+    assert!(!text.contains(": dynamic)"), "{text}");
+    // The test of the guard and the test of the `??` after the join: the name
+    // is the declared union there again.
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        2,
+        "{text}"
+    );
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    // The arm that read the binding returned: the join merges nothing.
+    let returned = "let maybe: int? = 1\nfn g(n) -> int\n    if n > 0\n        if maybe is null\n            return 0\n        return maybe + 1\n    return 5\n";
+    let text = ir_text(returned);
+    assert!(parameter_types(returned, "g").is_empty(), "{text}");
+    assert_eq!(
+        count(returned, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(returned, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(result_of(returned, "g"), Type::Int, "{text}");
+    // A store is kept: its join with the slot is refused as before.
+    let diagnostic = refused(
+        "let maybe: int? = 1\nfn h(n) -> int?\n    if n > 0\n        maybe = 5\n    return maybe\n",
+    );
+    assert!(
+        diagnostic
+            .message
+            .contains("defined in one arm of an `if` only"),
+        "{}",
+        diagnostic.message
+    );
+}

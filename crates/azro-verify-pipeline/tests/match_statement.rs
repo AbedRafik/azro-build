@@ -1183,11 +1183,13 @@ fn a_guard_that_is_no_condition_is_refused_and_a_str_guard_is_a_condition() {
 /// A null test in a guard narrows the name it tests in the body of its arm:
 /// the body reads the scalar through one `unbox`, and the name crosses the
 /// join of the guard and the join of the arm as a block parameter of its
-/// declared union.
+/// declared union. The `match` is not the last statement of the function on
+/// purpose: the implicit `return` would then end the body of each arm, and a
+/// join of a dead arm carries no parameter (AZ-0218).
 #[test]
 fn a_null_test_in_a_guard_narrows_its_name() {
-    let source = "fn f(x: int?, n)\n    match n:\n        1 if x is not null:\n            ? x + 1\n        \
-                  else:\n            ? \"other\"\n?f(1, 1)\n";
+    let source = "fn f(x: int?, n)\n    let done = 0\n    match n:\n        1 if x is not null:\n            \
+                  ? x + 1\n        else:\n            ? \"other\"\n    done = 1\n?f(1, 1)\n";
     let f = function(source, "f");
     assert_eq!(
         results_where(&f, |op| matches!(op, Op::KindTest { .. })).len(),
