@@ -1303,10 +1303,13 @@ fn a_ret_of_a_merge_of_two_built_strings_releases_the_handle_the_box_does_not_ca
         );
         let stderr = stderr_of(&output);
         assert_eq!(stderr.matches("concat\n").count(), 4, "{stderr}");
+        // One release per concatenation and, since the slice 4f of AZ-0099,
+        // one call of R19 per call on the slot the arm emptied, which the
+        // service accepts.
         assert_eq!(
             stderr.matches("handle-release\n").count(),
-            4,
-            "one release per concatenation: {stderr}"
+            6,
+            "one release per concatenation and one on an empty slot per call: {stderr}"
         );
         assert_eq!(
             stderr
