@@ -183,6 +183,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     // function (AZ-0201): `len`, the index, the slice, the methods and the
     // loop take the string forms on the box of the binding a function reads.
     "string_module_binding",
+    // A module-level string in functions: a concatenation, a comparison, a `str`
+    // parameter and a `return` of a `-> str` function (AZ-0203).
+    "string_module_binding_functions",
     // A string the module body built, bound at the top level, is a string to
     // every function (AZ-0204): the concatenation, the repetition and the
     // interpolation are published by the module body.

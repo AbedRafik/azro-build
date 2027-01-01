@@ -10,7 +10,6 @@
 //! position, and nothing is compiled.
 
 #![cfg(feature = "llvm23-1")]
-
 mod common;
 
 use azro_codegen::compile_source;
@@ -822,6 +821,13 @@ case!(
     string_module_binding_compiles_from_source,
     "string_module_binding"
 );
+// A module-level string in functions: a concatenation, a comparison, a `str`
+// parameter and a `return` of a `-> str` function (AZ-0203).
+case!(
+    string_module_binding_functions_compiles_from_source,
+    "string_module_binding_functions"
+);
+
 // A string the module body built, bound at the top level and read by a
 // function: the string forms on the box of the binding, against its recording
 // (AZ-0204).
@@ -1227,7 +1233,7 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 47);
-    assert_eq!(source::ACCEPTED_L1.len(), 87);
+    assert_eq!(source::ACCEPTED_L1.len(), 88);
 }
 
 macro_rules! refused {
@@ -2564,6 +2570,20 @@ fn a_computed_string_is_returned_by_a_str_function_natively() {
         "return_type_str_computed",
     );
     assert_eq!(stdout_of(&output), "Hello, Ann\n", "{output:?}");
+}
+/// A module-level string read in functions (AZ-0203): the plan proves the
+/// box the binding holds from the stores of the module, so a function
+/// concatenates it, compares it, gives it to a `str` parameter and returns
+/// it from a `-> str` function.
+#[test]
+fn a_module_level_string_read_in_functions_prints_natively() {
+    let output = native_source(
+        "s = \"abc\"\nfn show(x: str)\n    ? x\nfn read() -> str\n    return s\nfn concat()\n    \
+         ? s + \"d\"\nfn same()\n    ? s == \"abc\"\nfn given()\n    show(s)\nconcat()\nsame()\n\
+         given()\n? read()\n",
+        "string_slot_in_functions",
+    );
+    assert_eq!(stdout_of(&output), "abcd\ntrue\nabc\nabc\n", "{output:?}");
 }
 
 /// AZ-0169 (the decision (566)): a `match` on a `str` parameter compares
