@@ -664,6 +664,7 @@ fn the_gate_binds_the_units_it_is_given_and_refuses_the_import_without_them() {
                 name: "double".to_owned(),
                 params: vec![Type::Int],
                 result: Type::Int,
+                declared: None,
             }],
         },
     );
