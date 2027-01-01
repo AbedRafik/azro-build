@@ -279,6 +279,7 @@ impl<'a> Builder<'a> {
             &self.dict_callees,
             &self.dict_params,
             self.imports,
+            self.units,
             self.module_bindings,
             environment,
             self.classes,
@@ -290,6 +291,7 @@ impl<'a> Builder<'a> {
             }
         })?;
         self.lambdas.extend(translated.lambdas);
+        self.declarations.extend(translated.declarations);
         self.lambdas.push(translated.function);
         let op = if captured.is_empty() {
             Op::FnRef {

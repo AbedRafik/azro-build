@@ -582,7 +582,7 @@ impl<'a> Builder<'a> {
     ) -> Result<ValueId, Outside> {
         let (def, params, at) = callee.signature.helper(callee.function, index);
         let helper = FnName::new(def.name.clone());
-        let result = translate_in(
+        let translated = translate_in(
             &def,
             at,
             params,
@@ -594,6 +594,7 @@ impl<'a> Builder<'a> {
             &self.dict_callees,
             &HashMap::new(),
             self.imports,
+            self.units,
             self.module_bindings,
             None,
             self.classes,
@@ -603,9 +604,10 @@ impl<'a> Builder<'a> {
             Refusal::Ownership(_) => {
                 unreachable!("the helper of a default is never under the modifier")
             }
-        })?
-        .function
-        .result;
+        })?;
+        // A default value may call a function of another unit (AZ-0306).
+        self.declarations.extend(translated.declarations);
+        let result = translated.function.result;
         let param = &callee.signature.params[index].name;
         let expected = &callee.signature.types[index];
         if !default_reaches(&result, expected, callee.boxed) {

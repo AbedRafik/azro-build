@@ -1,0 +1,546 @@
+//! The import of a file (AZ-0306; the design of the multi-file build, its
+//! sections 3, 4 and 6: the rules R-R2, R-IMP1, R-V3 and R-I1).
+//!
+//! A unit of a program imports the functions another unit exports, in two
+//! forms. `import a.b.c [as d]` binds a module: `d.f(args)` calls the
+//! function `f` of that unit. `from a.b.c import f [as g]` binds the function
+//! itself: `g(args)` calls it. The caller of [`crate::translate_unit`]
+//! resolved the imports of the program and hands their bindings in an
+//! [`Imports`]: for each statement of the unit, the name it binds and the
+//! [`Interface`] of the unit it names, which lists the functions the unit
+//! exports with the signature its Typed IR gives them.
+//!
+//! A call of an imported function is a call of a declaration (R-IMP1, R-V3):
+//! the Typed IR of the caller gains one [`Function`] without block, without
+//! slot and without location, named by the symbol of the function in its
+//! unit ([`mangle_function`]) and carrying the parameters and the result of
+//! the entry. The verifier admits it as a declaration (V17) and checks every
+//! call of it against that signature. The lowering emits it as an external
+//! declaration and no definition.
+//!
+//! What is refused, by name and where it stands: a name a unit does not
+//! export, at the import statement or at the reference
+//! ([`IMPORT_NOT_EXPORTED`]); a use of an imported function as a value,
+//! since a function of another unit is called and never passed in this
+//! slice; the body of a unit, which the initialization of the program alone
+//! runs; and a call from a `mem explicit` function, whose callee is not read
+//! here.
+//!
+//! The module body of the entry unit begins with one call of the body of
+//! every other unit of the program, in the order the caller gives them
+//! (R-I1), each to the declaration of that body.
+
+use std::collections::BTreeMap;
+
+use azro_ast::{Expr, ExprKind, Span, Stmt, StmtKind};
+use azro_ir::{FnName, Function, Instruction, Op, Param, SourceLoc, Type, ValueId};
+
+use super::{Builder, Script, describe_type};
+use crate::{MODULE_BODY, Outside};
+
+/// The identifier of the refusal of a function a unit does not export
+/// (R-R2).
+pub const IMPORT_NOT_EXPORTED: &str = "E-IMPORT-NOT-EXPORTED";
+
+/// The identifier of the refusal of the body of a unit, imported or called
+/// from the source (R-V5: the name `module` is reserved).
+pub const RESERVED_NAME: &str = "E-RESERVED-NAME";
+
+/// An entry of the interface of a unit: a function of the unit with the
+/// signature an importer calls it by, the one its Typed IR holds after
+/// inference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The name of the function in its unit, without the sigil of the Typed
+    /// IR.
+    pub name: String,
+    /// The types of its parameters, in order.
+    pub params: Vec<Type>,
+    /// The type of its result.
+    pub result: Type,
+}
+
+/// The interface of a unit: what its importers read of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Interface {
+    /// The name of the unit: the name of its module in the program, its
+    /// path without the suffix `.az` and `/` between its folders.
+    pub module_name: String,
+    /// The entries: one per function the unit exports, and `module` when
+    /// the Typed IR of the unit holds its module body, since the
+    /// initialization of a program calls it.
+    pub entries: Vec<Entry>,
+}
+
+impl Interface {
+    /// The entry named `name`.
+    #[must_use]
+    pub fn entry(&self, name: &str) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.name == name)
+    }
+}
+
+/// The units of the program a unit imports, as its translation reads them:
+/// the bindings of its import statements and, for the entry alone, the
+/// bodies its module body calls first.
+///
+/// The keys are the names the statements bind: the alias when there is one,
+/// or else the last segment of the path for `import` and the name for
+/// `from`. A statement whose binding stands in neither table names no unit
+/// here, and is decided as it is without the units: a built-in module binds
+/// its name, and any other module is refused by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Imports {
+    /// The unit is the entry of the program: its module body calls the
+    /// bodies of the other units before its own statements. A unit that is
+    /// not the entry calls no body.
+    pub entry: bool,
+    /// The bindings of the `import` statements of the unit: the bound name
+    /// and the interface of the unit resolved.
+    pub modules: BTreeMap<String, Interface>,
+    /// The bindings of its `from` imports: the bound name and the interface
+    /// of the unit resolved.
+    pub names: BTreeMap<String, Interface>,
+    /// The module names of the units whose body the entry calls, in the
+    /// order the program runs them: dependencies first.
+    pub bodies: Vec<String>,
+}
+
+impl Imports {
+    /// No unit: what the entry points that translate one file alone hand to
+    /// the translation.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+}
+
+/// The binding of an import statement that names a unit of [`Imports`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Binding {
+    /// `import a.b.c [as d]`: the name bound and the interface of the unit.
+    Module {
+        /// The name the statement binds.
+        name: String,
+        /// The interface of the unit.
+        unit: Interface,
+    },
+    /// `from a.b.c import f [as g]`: the name bound, the interface of the
+    /// unit and the function of the unit it names.
+    Function {
+        /// The name the statement binds.
+        name: String,
+        /// The interface of the unit.
+        unit: Interface,
+        /// The name of the function in its unit: `f`.
+        function: String,
+    },
+}
+
+impl Binding {
+    /// The name the statement binds.
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Module { name, .. } | Self::Function { name, .. } => name,
+        }
+    }
+}
+
+/// What the import statement `stmt` binds among the units of `imports`.
+///
+/// `Some(Ok(binding))` when the statement names a unit: its binding stands
+/// in the table of its form, under the name it binds. `Some(Err(construct))`
+/// when a `from` import names a function its unit does not export
+/// ([`IMPORT_NOT_EXPORTED`]) or imports the body of a unit
+/// ([`RESERVED_NAME`]): `construct` is the refusal of the statement. `None`
+/// when the statement names no unit of `imports`: the caller decides the
+/// statement as it does without the units.
+pub(crate) fn binding(stmt: &Stmt, imports: &Imports) -> Option<Result<Binding, String>> {
+    match &stmt.node {
+        StmtKind::Import { path, alias } => {
+            let name = alias.clone().or_else(|| path.last().cloned())?;
+            let unit = imports.modules.get(&name)?.clone();
+            Some(Ok(Binding::Module { name, unit }))
+        }
+        StmtKind::FromImport { path, name, alias } => {
+            let bound = alias.clone().unwrap_or_else(|| name.clone());
+            let unit = imports.names.get(&bound)?.clone();
+            if name == MODULE_BODY {
+                return Some(Err(format!(
+                    "the import of `{MODULE_BODY}` from the unit `{}`: the body of a unit is run by \
+                     the initialization of the program, once, and is not imported ({RESERVED_NAME})",
+                    unit.module_name
+                )));
+            }
+            if unit.entry(name).is_none() {
+                let written = path.join(".");
+                return Some(Err(not_exported(&written, name)));
+            }
+            Some(Ok(Binding::Function {
+                name: bound,
+                unit,
+                function: name.clone(),
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// The bindings of the import statements of a unit that name units of the
+/// program, as its functions and its module body read them. The translation
+/// of the unit records them before anything translates
+/// ([`Builder::unit_module`], [`Builder::unit_function`]).
+#[derive(Debug, Default)]
+pub(crate) struct FileImports {
+    /// `import a.b.c [as d]`: the name bound and the interface of the unit.
+    modules: BTreeMap<String, Interface>,
+    /// `from a.b.c import f [as g]`: the name bound, the interface of the
+    /// unit and the function it names.
+    functions: BTreeMap<String, ImportedFunction>,
+}
+
+impl FileImports {
+    /// Records `binding`, the binding of an import statement of the unit.
+    pub(crate) fn record(&mut self, binding: &Binding) {
+        match binding {
+            Binding::Module { name, unit } => {
+                self.modules.insert(name.clone(), unit.clone());
+            }
+            Binding::Function {
+                name,
+                unit,
+                function,
+            } => {
+                self.functions.insert(
+                    name.clone(),
+                    ImportedFunction {
+                        unit: unit.clone(),
+                        function: function.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// The unit the module binding `name` names.
+    fn module(&self, name: &str) -> Option<&Interface> {
+        self.modules.get(name)
+    }
+
+    /// The function an import of a unit bound `name` to.
+    fn function(&self, name: &str) -> Option<&ImportedFunction> {
+        self.functions.get(name)
+    }
+}
+
+/// A function of a unit bound by a `from` import of the unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImportedFunction {
+    /// The interface of the unit.
+    pub unit: Interface,
+    /// The name of the function in its unit.
+    pub function: String,
+}
+
+/// The symbol of the function `function` of the module `module`:
+/// `azro_fn_<n>_<module>_<n>_<function>`, each name escaped byte by byte and
+/// preceded by its length in bytes.
+///
+/// This is the symbol of `abi::mangle_function` of the code generation,
+/// written here as well because this crate reads no code generation: the
+/// two agree on every name (the test of the crate `azro-codegen` compares
+/// them). Each byte of a name that is not an ASCII letter or a digit becomes
+/// `_`, two hexadecimal digits and `_`, so that no separator built from `_`
+/// can be read as a byte of a name and two functions of two units never
+/// share a symbol.
+#[must_use]
+pub fn mangle_function(module: &str, function: &str) -> String {
+    let module = escape_name(module);
+    let function = escape_name(function);
+    format!(
+        "azro_fn_{}_{}_{}_{}",
+        module.len(),
+        module,
+        function.len(),
+        function
+    )
+}
+
+/// The bytes of `name`, each that is not an ASCII letter or a digit written
+/// as `_`, two hexadecimal digits and `_`.
+fn escape_name(name: &str) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            escaped.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(escaped, "_{byte:02x}_");
+        }
+    }
+    escaped
+}
+
+/// The refusal of the function `function` of the module `module`, which
+/// does not export it (R-R2). `module` is the module as the source names it
+/// where the refusal stands: the name of a module binding at a reference,
+/// the path of the statement at a `from` import.
+fn not_exported(module: &str, function: &str) -> String {
+    format!(
+        "the function `{function}` of the module `{module}`, which does not export it: a module \
+         exports its functions by `export` ({IMPORT_NOT_EXPORTED})"
+    )
+}
+
+/// The refusal of the use of `written` as a value: a function of the unit
+/// `unit`.
+fn used_as_a_value(written: &str, unit: &str) -> String {
+    format!(
+        "`{written}`, a function of the unit `{unit}`, used as a value: a function of another unit \
+         is called, not passed, in this slice"
+    )
+}
+
+/// The declaration of the entry `entry`, the function of a unit whose symbol
+/// is `symbol`, in the Typed IR of a unit that calls it (R-IMP1): a function
+/// without block, without slot and without location, with the parameters
+/// and the result of the entry.
+fn declaration(symbol: &str, entry: &Entry) -> Function {
+    Function {
+        name: FnName::new(symbol.to_owned()),
+        params: entry
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| Param {
+                name: ValueId::new(format!("p{index}")),
+                ty: ty.clone(),
+            })
+            .collect(),
+        result: entry.result.clone(),
+        loc: None,
+        slots: Vec::new(),
+        blocks: Vec::new(),
+    }
+}
+
+/// The entry of the module body of a unit: no parameter, the result `none`,
+/// as the verifier fixes the module body (R6).
+fn body_entry() -> Entry {
+    Entry {
+        name: MODULE_BODY.to_owned(),
+        params: Vec::new(),
+        result: Type::None,
+    }
+}
+
+/// Puts at the top of the module body `body` of the entry one call of the
+/// body of each unit of `bodies`, in order (R-I1): a call of the declaration
+/// of the body of that unit, whose result nothing reads. Each declaration is
+/// added to `declarations` when it stands there not yet. The calls precede
+/// the statements of the entry, so that every body of the program runs
+/// before them, each once.
+pub(crate) fn call_bodies(
+    body: &mut Function,
+    bodies: &[String],
+    declarations: &mut BTreeMap<String, Function>,
+) {
+    let entry = body_entry();
+    let mut calls = Vec::with_capacity(bodies.len());
+    for (index, unit) in bodies.iter().enumerate() {
+        let symbol = mangle_function(unit, MODULE_BODY);
+        declarations
+            .entry(symbol.clone())
+            .or_insert_with(|| declaration(&symbol, &entry));
+        calls.push(Instruction {
+            result: Some(ValueId::new(format!("body{index}"))),
+            ty: Some(Type::None),
+            op: Op::Call {
+                callee: FnName::new(symbol),
+                args: Vec::new(),
+                catch: None,
+            },
+            loc: SourceLoc::new(1, 1),
+        });
+    }
+    if let Some(entry) = body.blocks.first_mut() {
+        entry.instrs.splice(0..0, calls);
+    }
+}
+
+/// A function of a unit as a call names it: the unit and the function, with
+/// the two names a refusal writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Callee<'a> {
+    /// The interface of the unit.
+    pub unit: &'a Interface,
+    /// The name of the function in its unit.
+    pub function: String,
+    /// The callee as the source writes it at the call: `c.f`, `d.f` or `f`.
+    pub written: String,
+    /// The module as the source names it at the call: the name of the
+    /// module binding, or the name of the unit for a `from` import.
+    pub module: String,
+}
+
+impl<'a> Builder<'a> {
+    /// The unit the module binding `name` names, when an import of a unit
+    /// bound it; `None` without units, for the verification and for a
+    /// function translated alone.
+    pub(super) fn unit_module(&self, name: &str) -> Option<&'a Interface> {
+        self.units?.module(name)
+    }
+
+    /// The function an import of a unit bound `name` to.
+    pub(super) fn unit_function(&self, name: &str) -> Option<&'a ImportedFunction> {
+        self.units?.function(name)
+    }
+
+    /// Why `name`, which an import of a unit bound, is no value of the
+    /// function: a function of a unit is called and never passed, and a
+    /// module binding is called through and is no value.
+    pub(super) fn unit_unbound(&self, name: &str) -> Option<String> {
+        let units = self.units?;
+        if let Some(imported) = units.function(name) {
+            return Some(used_as_a_value(name, &imported.unit.module_name));
+        }
+        units
+            .module(name)
+            .map(|unit| format!("`{name}`, which an import binds to the module `{}`: the native path calls its functions (`{name}.f(args)`) and gives no value to a module", unit.module_name))
+    }
+
+    /// The refusal of the attribute `object.field` of a module binding
+    /// `object` of a unit, read as a value: the function it names is called
+    /// and never passed, a name the unit does not export is refused as at a
+    /// call, and the body of the unit is never read.
+    pub(super) fn unit_attribute(
+        &self,
+        unit: &'a Interface,
+        object: &str,
+        field: &str,
+        span: Span,
+    ) -> Outside {
+        let written = format!("{object}.{field}");
+        if let Some(construct) = unit_refusal(unit, field, &written, object) {
+            return Outside::new(&construct, span);
+        }
+        Outside::new(&used_as_a_value(&written, &unit.module_name), span)
+    }
+
+    /// A call of the function `callee.function` of the unit `callee.unit`
+    /// (R-IMP1): `call @<symbol>` with the result type of the entry, and the
+    /// declaration of that symbol appended to the Typed IR of the unit. The
+    /// arguments are translated as those of a call of a function of the
+    /// file. Refused by name, at the call: the body of a unit, a function
+    /// the unit does not export, a keyword argument (the interface holds the
+    /// types of the parameters, not their names), a call inside a `mem
+    /// explicit` function and another number of arguments than the entry
+    /// takes.
+    pub(super) fn unit_call(
+        &mut self,
+        callee: Callee<'a>,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        if !kwargs.is_empty() {
+            return Err(Outside::new("a call with keyword arguments", span));
+        }
+        if let Some(construct) = unit_refusal(
+            callee.unit,
+            &callee.function,
+            &callee.written,
+            &callee.module,
+        ) {
+            return Err(Outside::new(&construct, span));
+        }
+        let entry = callee
+            .unit
+            .entry(&callee.function)
+            .expect("a function a unit exports");
+        if self.explicit {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{}` inside a `mem explicit` function: `{}` is a function of another \
+                     unit, whose body the translation does not read, so it may put a managed object \
+                     on the call path ({})",
+                    callee.written,
+                    callee.written,
+                    super::MEM_MANAGED
+                ),
+                span,
+            ));
+        }
+        let takes = entry.params.len();
+        if args.len() != takes {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{}` with {} argument{}, which takes {takes}",
+                    callee.written,
+                    args.len(),
+                    if args.len() == 1 { "" } else { "s" }
+                ),
+                span,
+            ));
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = self.expr(arg, script)?;
+            // AZ-0145, section 3.6, rule 4: an owner or a reference is no
+            // argument of a call in this slice.
+            let ty = self.type_of(&value);
+            if ty.is_explicit() {
+                return Err(Outside::new(
+                    &format!(
+                        "{}, as an argument of the call of `{}`: a value of the explicit memory domain \
+                         does not cross a function boundary",
+                        describe_type(&ty),
+                        callee.written
+                    ),
+                    arg.span,
+                ));
+            }
+            values.push(value);
+        }
+        // The arguments the call reads by their name alone, for the
+        // ownership facts, as for a function of the file.
+        let arguments = args
+            .iter()
+            .filter_map(|arg| match &arg.node {
+                ExprKind::Name(name) if self.holds_a_place(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let symbol = mangle_function(&callee.unit.module_name, &callee.function);
+        script.call(&symbol, arguments, self.lines.position(span.start));
+        // The callee may change the elements of a list it receives.
+        self.call_takes_lists(&values);
+        let call = Op::Call {
+            callee: FnName::new(symbol.clone()),
+            args: values,
+            catch: None,
+        };
+        let value = self.compute_typed("t", call, entry.result.clone(), span);
+        self.declarations.push(declaration(&symbol, entry));
+        Ok(value)
+    }
+}
+
+/// The refusal of a reference to the function `function` of `unit`, when the
+/// source names the callee `written` and the module `module`: the body of a
+/// unit, which the initialization alone runs, or a function the unit does
+/// not export. `None` for a function the unit exports.
+fn unit_refusal(unit: &Interface, function: &str, written: &str, module: &str) -> Option<String> {
+    if function == MODULE_BODY {
+        return Some(format!(
+            "`{written}`, the body of the unit `{}`: the body of a unit is run by the \
+             initialization of the program, once, and is not called from the source \
+             ({RESERVED_NAME})",
+            unit.module_name
+        ));
+    }
+    unit.entry(function)
+        .is_none()
+        .then(|| not_exported(module, function))
+}
