@@ -578,9 +578,12 @@ fn a_pattern_that_is_not_a_literal_is_refused_by_name() {
     );
 }
 
-/// A `bool` and a `null` pattern are refused through `==`, as today.
+/// A `bool` pattern is refused through `==`, as today; a `null` pattern is
+/// the comparison of the subject with the box of the null through R35
+/// (AZ-0212): at run time the service refuses a null operand with the
+/// recorded type error, whatever the kind of the subject.
 #[test]
-fn a_bool_and_a_null_pattern_are_refused_through_the_equality() {
+fn a_bool_pattern_is_refused_and_a_null_pattern_compares_through_r35() {
     refused_at(
         "fn f(n)\n    match n:\n        true:\n            ? \"yes\"\n",
         "f",
@@ -588,15 +591,36 @@ fn a_bool_and_a_null_pattern_are_refused_through_the_equality() {
         3,
         9,
     );
-    // The null value is translated since AZ-0170; its pattern is refused by
-    // the equality on the null, by name, until the service refuses the null.
-    refused_at(
-        "fn f(n)\n    match n:\n        null:\n            ? \"nothing\"\n",
-        "f",
-        "the operator `==` on the null value",
-        3,
-        9,
+    let source = "fn f(n)\n    match n:\n        null:\n            ? \"nothing\"\n";
+    let f = function(source, "f");
+    let tests: Vec<_> = f
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter(|instruction| {
+            matches!(
+                &instruction.op,
+                Op::DynBinop {
+                    op: azro_ir::OperatorCode::Eq,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(tests.len(), 1, "{f:?}");
+    assert_eq!(
+        tests[0].loc,
+        azro_ir::SourceLoc::new(3, 9),
+        "the comparison stands at the pattern"
     );
+    let module = translated(source);
+    let none = module
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter().flat_map(|block| &block.instrs))
+        .filter(|instruction| matches!(&instruction.op, Op::ConstNone))
+        .count();
+    assert_eq!(none, 1, "the null of the pattern is its constant");
 }
 
 /// A subject that names nothing is refused by the read of the name.

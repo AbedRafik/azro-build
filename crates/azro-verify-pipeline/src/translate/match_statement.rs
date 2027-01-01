@@ -19,10 +19,12 @@
 //! `match` as an expression. The translation refuses `else` alone, a
 //! pattern that is not a literal of the subset (a name — the wildcard `_`
 //! included —, an operator, a call, a collection literal, a conditional
-//! expression), and what `==` refuses: a `bool` and the null value as
-//! patterns. A `bool` and `null` pattern wait for the equality on two
-//! `bool`s (AZ-0209); `_` adds nothing over `else`; several literals in one
-//! arm and a binding in a pattern wait for their slice. A local bound in
+//! expression), and what `==` refuses: a `bool` beside a subject of another
+//! kind (two `bool`s compare since AZ-0209). A `null` pattern lowers as the
+//! comparison of the subject with the box of the null, which R35 refuses at
+//! run time (AZ-0212): the arm stops the program when it is reached. `_`
+//! adds nothing over `else`; several literals in one arm and a binding in a
+//! pattern wait for their slice. A local bound in
 //! one arm only is refused at the join, as for an `if`; a `match` inside a
 //! `mem explicit` function is refused by name: the ownership facts of its
 //! arms wait for a later slice. The top level keeps the refusal of the gate.
