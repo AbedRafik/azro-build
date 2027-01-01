@@ -732,8 +732,21 @@ fn a_parameter_assigned_in_the_body_has_its_final_value_in_ensures() {
             pipe_lines(&report)
         );
     };
+    // AZ-0202: the clause does not hold on a representative path of the
+    // analysis. The parameter is named as the program writes it (`x`), at
+    // its index, and -8 is an arbitrary value the search chose to reach the
+    // path: never a value of the program (which sets `x = 9` on every path).
     assert!(
-        diagnostic.message.contains("on the path with"),
+        diagnostic.message.starts_with(
+            "the ensures clause does not hold on a normal return on a representative path of the \
+             analysis (the parameter `x` (index 0) at the arbitrary value -8, chosen by the \
+             analysis to reach the path, not a value of the program) (certificates checked by \
+             the kernel: "
+        ),
+        "{diagnostic:?}"
+    );
+    assert!(
+        !diagnostic.message.contains("on the path with") && !diagnostic.message.contains("param 0"),
         "{diagnostic:?}"
     );
 }

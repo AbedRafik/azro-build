@@ -200,6 +200,24 @@ fn is_unknown(outcome: &Outcome, part: &str) -> bool {
     }
 }
 
+/// A representative path of the analysis on one parameter, `x` (index 0),
+/// at the arbitrary value -8 the search chose (AZ-0202): the path a
+/// violation is reported on, as a message names it.
+const X_AT_AN_ARBITRARY_VALUE: &str = "a representative path of the analysis (the parameter `x` \
+     (index 0) at the arbitrary value -8, chosen by the analysis to reach the path, not a value \
+     of the program)";
+/// A representative path of the analysis on one parameter, `x` (index 0),
+/// at the arbitrary value 5 the search chose on the path `x >= 5` of
+/// `shifted` (AZ-0202): the first value of its search from -8 that reaches
+/// the path.
+const X_ABOVE_AT_AN_ARBITRARY_VALUE: &str = "a representative path of the analysis (the \
+     parameter `x` (index 0) at the arbitrary value 5, chosen by the analysis to reach the path, \
+     not a value of the program)";
+/// A representative path of the analysis of a function without a parameter
+/// (AZ-0202): whatever the values of the program, the path is taken.
+const WITHOUT_A_PARAMETER: &str = "a representative path of the analysis (without a parameter: whatever the values of the \
+     program, the path is taken)";
+
 /// `f(%x)`: `%c = const 2; %d = ifloor_div x, c; ret d`.
 fn divide_by(divisor: &str, value: i64, name: &str) -> Function {
     let entry = block(
@@ -229,6 +247,27 @@ fn divisor_proven_violated_and_unknown() {
     assert_eq!(diagnostic.code, "AZ-V-DIV-ZERO");
     assert!(
         diagnostic.message.contains("certificate"),
+        "{}",
+        diagnostic.message
+    );
+    // AZ-0202: the path is a representative path of the analysis. The
+    // parameter is named as the analysis knows it (the name `x` of the IR),
+    // and its number is an arbitrary value the search chose to reach the
+    // path: never a value of the program.
+    assert!(
+        diagnostic.message.starts_with(&format!(
+            "division by zero: {X_AT_AN_ARBITRARY_VALUE} reaches the instruction; certificate "
+        )),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        diagnostic.message.ends_with(") checked by the kernel"),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        !diagnostic.message.contains("the path with"),
         "{}",
         diagnostic.message
     );
@@ -329,6 +368,20 @@ fn overflow_proven_violated_and_unknown() {
         panic!("a sum beyond the range of int must be a violation, got {violated:?}");
     };
     assert_eq!(diagnostic.code, "AZ-V-INT-OVERFLOW");
+    // AZ-0202: the function has no parameter, so the path is taken whatever
+    // the values of the program; the message says so.
+    assert!(
+        diagnostic.message.starts_with(&format!(
+            "integer overflow: {WITHOUT_A_PARAMETER} reaches the instruction; certificate "
+        )),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        !diagnostic.message.contains("no parameter"),
+        "{}",
+        diagnostic.message
+    );
 
     let unknown = analyze_ordinary(&function(
         "may_wrap",
@@ -1317,13 +1370,30 @@ fn an_ensures_clause_names_the_final_value_of_a_parameter() {
     let Outcome::Violation { diagnostic } = ensures_outcome(&file) else {
         panic!("expected a VIOLATION");
     };
+    // AZ-0202: the clause is violated on a representative path of the
+    // analysis; the parameter is named as the program writes it (`x`), at
+    // its index, and the number is an arbitrary value of the search, never a
+    // value of the program.
     assert!(
-        diagnostic.message.contains("on the path with"),
-        "{diagnostic:?}"
+        diagnostic.message.starts_with(&format!(
+            "the ensures clause does not hold on a normal return on {X_ABOVE_AT_AN_ARBITRARY_VALUE} \
+             (certificates checked by the kernel: "
+        )),
+        "{}",
+        diagnostic.message
     );
+    assert!(diagnostic.message.ends_with(')'), "{}", diagnostic.message);
+    for old_form in ["on the path with", "param 0", "the path with"] {
+        assert!(
+            !diagnostic.message.contains(old_form),
+            "{old_form:?} names a value a reader takes for the program's: {}",
+            diagnostic.message
+        );
+    }
 
     // Without the facts of the translation, a parameter keeps its value at
-    // the entry: the clause on the final value is then false.
+    // the entry: the clause on the final value is then false. The analysis
+    // has no name for the parameter there: the path names it by its index.
     let file = shifted_file(
         ParameterFacts::default(),
         vec![ContractExpr::eq(
@@ -1331,9 +1401,22 @@ fn an_ensures_clause_names_the_final_value_of_a_parameter() {
             ContractExpr::param(0),
         )],
     );
+    let Outcome::Violation { diagnostic } = ensures_outcome(&file) else {
+        panic!("the entry value is not the returned value");
+    };
     assert!(
-        matches!(ensures_outcome(&file), Outcome::Violation { .. }),
-        "the entry value is not the returned value"
+        diagnostic.message.starts_with(&format!(
+            "the ensures clause does not hold on a normal return on {} (certificates checked by \
+             the kernel: ",
+            path_of_an_unnamed_parameter(0, 5)
+        )),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        !diagnostic.message.contains("the parameter `"),
+        "no name of the program: {}",
+        diagnostic.message
     );
 }
 
@@ -1522,11 +1605,14 @@ fn unannotated_parameter_is_checked_at_each_call_site() {
     an_unannotated_parameter_carries_an_implicit_precondition_at_each_call();
 }
 
-/// A violation at a call of a caller without a parameter names no parameter
-/// in its witness (V40-6, AZ-0152): the path of a call is a path of the
-/// caller, and a caller without a parameter, as the module body of a file,
-/// has none to assign. The witness named "param 0 = -8", a parameter of the
-/// callee that the path does not hold.
+/// A violation at a call of a caller without a parameter takes a path that
+/// no parameter decides (V40-6, AZ-0152): the path of a call is a path of
+/// the caller, and a caller without a parameter, as the module body of a
+/// file, has none to assign. The message names a representative path of the
+/// analysis and says that the path is taken whatever the values of the
+/// program (AZ-0202). Before, it named "param 0 = -8", a parameter of the
+/// callee that the path does not hold, then "the path with no parameter":
+/// a path a reader took for one of the program.
 #[test]
 fn a_violation_at_a_call_of_a_caller_without_a_parameter_names_no_parameter() {
     let edition = Edition::default();
@@ -1593,10 +1679,10 @@ fn a_violation_at_a_call_of_a_caller_without_a_parameter_names_no_parameter() {
     };
     assert_eq!(diagnostic.code, "AZ-V-CONTRACT");
     assert!(
-        diagnostic.message.starts_with(
-            "the requires clause of the callee does not hold at the call on the path with no \
-             parameter (certificates checked by the kernel: "
-        ),
+        diagnostic.message.starts_with(&format!(
+            "the requires clause of the callee does not hold at the call on {WITHOUT_A_PARAMETER} \
+             (certificates checked by the kernel: "
+        )),
         "{}",
         diagnostic.message
     );
@@ -1606,13 +1692,27 @@ fn a_violation_at_a_call_of_a_caller_without_a_parameter_names_no_parameter() {
         "{}",
         diagnostic.message
     );
+    assert!(
+        !diagnostic.message.contains("on the path with"),
+        "{}",
+        diagnostic.message
+    );
 }
 
-/// The message of a violation at a call, before the witness of the path.
+/// The message of a violation at a call, before the path of the analysis.
 const VIOLATION_AT_THE_CALL: &str =
-    "the requires clause of the callee does not hold at the call on the path with ";
-/// The message of a violation at a call, after the witness of the path.
+    "the requires clause of the callee does not hold at the call on ";
+/// The message of a violation at a call, after the path.
 const CERTIFICATES_OF_THE_KERNEL: &str = " (certificates checked by the kernel: ";
+
+/// The representative path of a parameter the analysis has no name for:
+/// `(index, value)`, the arbitrary value the search chose (AZ-0202).
+fn path_of_an_unnamed_parameter(index: usize, value: i64) -> String {
+    format!(
+        "a representative path of the analysis (the parameter of index {index} at the arbitrary \
+         value {value}, chosen by the analysis to reach the path, not a value of the program)"
+    )
+}
 
 /// The message of the one failed finding of the verdict, which must be a
 /// violation of a `requires` clause of the callee at a call of the function
@@ -1638,10 +1738,11 @@ fn message_of_the_violation_at_the_call(verdict: &FileVerdict, caller: &str) -> 
     diagnostic.message.clone()
 }
 
-/// The message of a violation at a call names `witness`, the assignment of
-/// the parameters of the caller, and no other parameter.
-fn assert_witness_of_the_caller(message: &str, witness: &str) {
-    let expected = format!("{VIOLATION_AT_THE_CALL}{witness}{CERTIFICATES_OF_THE_KERNEL}");
+/// The message of a violation at a call names `path`, the representative
+/// path of the analysis (the parameters of the caller at the arbitrary
+/// values the search chose), and no other parameter (AZ-0202).
+fn assert_path_of_the_violation_at_the_call(message: &str, path: &str) {
+    let expected = format!("{VIOLATION_AT_THE_CALL}{path}{CERTIFICATES_OF_THE_KERNEL}");
     assert!(
         message.starts_with(&expected),
         "expected `{expected}...`, got `{message}`"
@@ -1710,14 +1811,24 @@ fn caller_calling(params: &[&str], args: Vec<&str>) -> Function {
 }
 
 /// The verdict on a file of the callee and of the caller with the contract
-/// `contract`.
-fn verdict_on_a_call(callee: Function, caller: Function, contract: Contract) -> FileVerdict {
+/// `contract`; the facts of the caller give `names`, the names of its
+/// parameters as the program writes them (none when the analysis has none).
+fn verdict_on_a_call(
+    callee: Function,
+    caller: Function,
+    contract: Contract,
+    names: &[&str],
+) -> FileVerdict {
     let edition = Edition::default();
     let arity = callee.params.len();
+    let caller_input = FunctionInput::new(&caller, contract).with_parameters(ParameterFacts {
+        names: names.iter().map(|name| (*name).to_owned()).collect(),
+        ..ParameterFacts::default()
+    });
     let file = contracts_file(
         vec![
             FunctionInput::new(&callee, contract_of_the_callee(arity)),
-            FunctionInput::new(&caller, contract),
+            caller_input,
         ],
         &edition,
     );
@@ -1729,17 +1840,30 @@ fn verdict_on_a_call(callee: Function, caller: Function, contract: Contract) -> 
 /// (AZ-0152, LANG-18). The types of the callee decide which levels the search
 /// assigns and in which range; with them, a true violation was reported
 /// UNKNOWN (Reachability) whenever the callee did not cover the parameters of
-/// the caller. The witness names the parameters of the caller alone: here a
-/// caller of two parameters and a callee of one.
+/// the caller. The path names the parameters of the caller alone: here a
+/// caller of two parameters and a callee of one, by the names the program
+/// gives them (AZ-0202).
 #[test]
 fn the_witness_at_a_call_names_the_parameters_of_a_caller_of_two_parameters() {
     let verdict = verdict_on_a_call(
         callee_of_arity(1),
         caller_calling(&["n", "m"], vec!["big"]),
         contract(vec![], vec![]),
+        &["n", "m"],
     );
     let message = message_of_the_violation_at_the_call(&verdict, "caller");
-    assert_witness_of_the_caller(&message, "param 0 = -8, param 1 = -8");
+    assert_path_of_the_violation_at_the_call(
+        &message,
+        "a representative path of the analysis (the parameter `n` (index 0) at the arbitrary \
+         value -8 and the parameter `m` (index 1) at the arbitrary value -8, chosen by the \
+         analysis to reach the path, not values of the program)",
+    );
+    for old_form in ["on the path with", "param 0", "param 1"] {
+        assert!(
+            !message.contains(old_form),
+            "{old_form:?}: a reader must not take the number for a value of the program: {message}"
+        );
+    }
 }
 
 /// The range of the search follows the count of the `int` parameters of the
@@ -1783,13 +1907,15 @@ fn the_witness_at_a_call_is_searched_in_the_range_of_the_parameters_of_the_calle
             block("small", vec![], vec![], ret(Some("n"), 8)),
         ],
     );
-    let verdict = verdict_on_a_call(callee, caller, contract(vec![], vec![]));
+    let verdict = verdict_on_a_call(callee, caller, contract(vec![], vec![]), &[]);
     let message = message_of_the_violation_at_the_call(&verdict, "caller");
-    assert_witness_of_the_caller(&message, "param 0 = 5");
+    // The analysis has no name for the parameter of the caller: the path
+    // names it by its index alone, at the arbitrary value the search chose.
+    assert_path_of_the_violation_at_the_call(&message, &path_of_an_unnamed_parameter(0, 5));
 }
 
 /// A caller of one parameter calling a callee without one: the clause of the
-/// callee speaks of no parameter, and the path is the caller's, so the witness
+/// callee speaks of no parameter, and the path is the caller's, so the path
 /// names the parameter of the caller under its own `requires` clause.
 #[test]
 fn the_witness_at_a_call_of_a_parameterless_callee_names_the_parameter_of_the_caller() {
@@ -1803,14 +1929,17 @@ fn the_witness_at_a_call_of_a_parameterless_callee_names_the_parameter_of_the_ca
             )],
             vec![],
         ),
+        &[],
     );
     let message = message_of_the_violation_at_the_call(&verdict, "caller");
-    assert_witness_of_the_caller(&message, "param 0 = 1");
+    assert_path_of_the_violation_at_the_call(&message, &path_of_an_unnamed_parameter(0, 1));
 }
 
 /// A caller of one parameter whose callee has one too: the indices agree, so
 /// the witness was right before the repair and stays the one of the caller,
-/// the first value above 0 under its `requires` clause.
+/// the first value above 0 under its `requires` clause. The facts of the
+/// caller give the name of the program: the path names the parameter by it
+/// (AZ-0202).
 #[test]
 fn the_witness_at_a_call_of_a_caller_of_one_parameter_is_unchanged() {
     let verdict = verdict_on_a_call(
@@ -1823,7 +1952,12 @@ fn the_witness_at_a_call_of_a_caller_of_one_parameter_is_unchanged() {
             )],
             vec![],
         ),
+        &["n"],
     );
     let message = message_of_the_violation_at_the_call(&verdict, "caller");
-    assert_witness_of_the_caller(&message, "param 0 = 1");
+    assert_path_of_the_violation_at_the_call(
+        &message,
+        "a representative path of the analysis (the parameter `n` (index 0) at the arbitrary \
+         value 1, chosen by the analysis to reach the path, not a value of the program)",
+    );
 }
