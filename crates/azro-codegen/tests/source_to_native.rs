@@ -2516,7 +2516,7 @@ fn a_computed_string_is_returned_by_a_str_function_natively() {
 fn a_module_level_string_read_in_functions_prints_natively() {
     let output = native_source(
         "s = \"abc\"\nfn show(x: str)\n    ? x\nfn read() -> str\n    return s\nfn concat()\n    \
-         ? s + \"d\"\nfn same()\n    ? s == \"abc\"\nfn given()\n    ? show(s)\nconcat()\nsame()\n\
+         ? s + \"d\"\nfn same()\n    ? s == \"abc\"\nfn given()\n    show(s)\nconcat()\nsame()\n\
          given()\n? read()\n",
         "string_slot_in_functions",
     );

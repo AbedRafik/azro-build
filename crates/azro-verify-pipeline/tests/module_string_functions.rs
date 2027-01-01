@@ -97,7 +97,7 @@ fn a_module_level_string_is_returned_by_a_str_function() {
 fn the_four_constructs_of_a_function_are_admitted_together() {
     accepted(
         "s = \"abc\"\nfn show(x: str)\n    ? x\nfn read() -> str\n    return s\nfn concat()\n    \
-         ? s + \"d\"\nfn same()\n    ? s == \"abc\"\nfn given()\n    ? show(s)\nconcat()\nsame()\n\
+         ? s + \"d\"\nfn same()\n    ? s == \"abc\"\nfn given()\n    show(s)\nconcat()\nsame()\n\
          given()\n? read()\n",
     );
 }

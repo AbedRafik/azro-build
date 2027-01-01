@@ -12,7 +12,7 @@ fn concat():
 fn same():
     ? s == "abc"
 fn given():
-    ? show(s)
+    show(s)
 concat()
 same()
 given()
