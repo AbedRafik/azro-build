@@ -8,12 +8,20 @@
 //! The result a unit declares `-> list` or `-> dict` reaches its importers
 //! as that collection (AZ-0314): a program whose entry calls
 //! `make().append(1)` on an imported function builds and runs.
+//! The units are lowered in parallel since AZ-0122: `azroc build -j <n>`
+//! with several jobs, more jobs than units, or `-j 0` builds the executable
+//! of one job, with the same objects byte for byte; a unit the lowering
+//! refuses is named with several jobs as with one, and no executable is
+//! written.
 
 #![cfg(feature = "llvm23-1")]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use azro_codegen::program::{ProgramCodegenError, TranslatedProgram};
+use azro_codegen::{CodegenError, LoweringError, OBJECT_EXTENSION};
 
 /// `mathx.az`: `add`, which the unit exports.
 const MATHX: &str = "fn add(a: int, b: int) -> int:\n    a + b\n\nexport add\n";
@@ -51,6 +59,20 @@ const DECLARED: &str = "import util\nfrom mathx import make\n\nmake().append(1)\
 /// list after its append, the length the unit computes, the length of the
 /// dict and the value at its key.
 const DECLARED_LINES: &str = "3\n3\n1\n1\n";
+
+/// `util.az` of a unit the lowering refuses: `shifted` shifts by the count
+/// of its parameter. The translation admits a shift whose count is not a
+/// constant and lowers it to `ishl`; the lowering refuses that shift, whose
+/// error edge the runtime does not implement, so the unit fails in its
+/// lowering, where the parallel build decides what to answer.
+const SHIFTED: &str = "import mathx\n\nfn shifted(n: int) -> int:\n    1 << n\n\nexport shifted\n";
+
+/// `main.az` that calls `util.shifted`: with `SHIFTED`, the program whose
+/// second unit is refused.
+const SHIFTING: &str = "import util\n\n? util.shifted(3)\n";
+
+/// `main.az` whose own body the lowering refuses: a shift of 64.
+const SHIFTING_ENTRY: &str = "import util\n\n? 1 << 64\n";
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir =
@@ -354,5 +376,222 @@ fn build_of_a_program_that_appends_to_an_imported_list_runs() {
     let outcome = Command::new(&output).output().expect("the executable runs");
     assert_eq!(text(&outcome.stdout), DECLARED_LINES);
     assert!(outcome.status.success(), "{outcome:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The program of `entry`, translated as `azroc build` translates it.
+fn translated(entry: &Path) -> TranslatedProgram {
+    azro_codegen::program::translate_program(entry).expect("the program is translated")
+}
+
+/// The runtime static library the native entry links.
+fn runtime() -> PathBuf {
+    azro_codegen::link::locate_runtime_staticlib().expect("the runtime static library is found")
+}
+
+/// Compiles `translated` with `jobs` threads lowering its units, as
+/// `azroc build -j <jobs>` does: the objects under `<dir>/work/obj/`, the
+/// same folder for every number of jobs, and the executable
+/// `<dir>/program-<tag>`.
+fn compiled(
+    translated: &TranslatedProgram,
+    runtime: &Path,
+    dir: &Path,
+    tag: &str,
+    jobs: usize,
+) -> Result<azro_codegen::program::CompiledProgram, ProgramCodegenError> {
+    let options = azro_codegen::CompileOptions {
+        optimization: Default::default(),
+        out_dir: dir.join("work"),
+        stem: String::from("program"),
+        target_triple: None,
+    };
+    azro_codegen::program::compile_program_with_jobs(
+        translated,
+        &options,
+        runtime,
+        dir.join(format!("program-{tag}")),
+        jobs,
+    )
+}
+
+/// The bytes of the file `path`.
+fn bytes(path: &Path) -> Vec<u8> {
+    fs::read(path).expect("the file is read")
+}
+
+/// The units are lowered in parallel (AZ-0122): `azroc build` of the program
+/// of three files with `-j 3` (as many jobs as units), `-j 8` (more jobs than
+/// units), `--jobs 3` and `-j 0` (the parallelism available) writes the
+/// executable one job writes: the same message, no diagnostic, and the
+/// executable prints the lines of the program.
+#[test]
+fn build_with_several_jobs_writes_the_executable_of_one_job() {
+    let dir = temp_dir("jobs");
+    let entry = three_files(&dir);
+    let path = entry.to_str().expect("a UTF-8 path");
+    let forms = [["-j", "3"], ["-j", "8"], ["--jobs", "3"], ["-j", "0"]];
+    for (index, jobs) in forms.iter().enumerate() {
+        let output = dir.join(format!("program-{index}"));
+        let mut args = vec!["build", path, "-o", output.to_str().expect("a UTF-8 path")];
+        args.extend_from_slice(jobs);
+        let built = azroc(&args);
+        let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
+        let jobs = jobs.join(" ");
+        assert!(
+            built.status.success(),
+            "`azroc build {jobs}` exits 0: {stdout}{stderr}"
+        );
+        assert_eq!(stdout, format!("built {}\n", output.display()));
+        assert!(stderr.is_empty(), "`{jobs}`: no diagnostic: {stderr}");
+        let outcome = Command::new(&output).output().expect("the executable runs");
+        assert_eq!(text(&outcome.stdout), LINES, "`{jobs}`");
+        assert!(outcome.status.success(), "`{jobs}`: {outcome:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The objects of several threads are the objects of one thread: the program
+/// of three files compiled with 3 jobs (as many as units), 8 (more than
+/// units) and 0 (the parallelism available) gives the objects of one job,
+/// under the same three paths, byte for byte, and its executable byte for
+/// byte.
+#[test]
+fn the_units_lowered_by_several_threads_give_the_objects_of_one_thread() {
+    let dir = temp_dir("jobs-objects");
+    let entry = three_files(&dir);
+    let translated = translated(&entry);
+    let runtime = runtime();
+    let one =
+        compiled(&translated, &runtime, &dir, "one", 1).expect("one job compiles the program");
+    let objects_dir = dir.join("work").join("obj");
+    let object = |stem: &str| objects_dir.join(format!("{stem}.{OBJECT_EXTENSION}"));
+    assert_eq!(
+        one.objects,
+        [object("0-mathx"), object("1-util"), object("2-main")],
+        "the three objects under the folder of the objects, in the order of the build"
+    );
+    let objects: Vec<Vec<u8>> = one.objects.iter().map(|path| bytes(path)).collect();
+    let executable = bytes(&one.executable);
+    for (tag, jobs) in [("three", 3), ("eight", 8), ("available", 0)] {
+        let many = compiled(&translated, &runtime, &dir, tag, jobs)
+            .expect("several jobs compile the program");
+        assert_eq!(
+            many.objects, one.objects,
+            "{tag}: the same three object paths"
+        );
+        for (path, expected) in many.objects.iter().zip(&objects) {
+            assert_eq!(
+                &bytes(path),
+                expected,
+                "{}: `{tag}`, the object of one thread",
+                path.display()
+            );
+        }
+        assert_eq!(
+            bytes(&many.executable),
+            executable,
+            "{tag}: the executable of one thread, byte for byte"
+        );
+        let outcome = Command::new(&many.executable)
+            .output()
+            .expect("the executable runs");
+        assert_eq!(text(&outcome.stdout), LINES, "{tag}");
+        assert!(outcome.status.success(), "{tag}: {outcome:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A unit the lowering refuses is named with several jobs as with one: the
+/// program of three files whose second unit, `util.az`, shifts by a count
+/// that is not a constant (a construct the translation admits and the
+/// lowering refuses) built with `-j 3` exits 1 with the error of that unit,
+/// which names it. No executable is written: nothing is linked once a unit
+/// is refused, whatever the objects of the units lowered at the same time.
+#[test]
+fn a_unit_the_lowering_refuses_is_named_with_several_jobs() {
+    let dir = temp_dir("jobs-refused");
+    let entry = three_files(&dir);
+    fs::write(dir.join("util.az"), SHIFTED).expect("the unit is written");
+    fs::write(&entry, SHIFTING).expect("the entry is written");
+    let output = dir.join("program");
+    let built = azroc(&[
+        "build",
+        entry.to_str().expect("a UTF-8 path"),
+        "-o",
+        output.to_str().expect("a UTF-8 path"),
+        "-j",
+        "3",
+    ]);
+    let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
+    assert_eq!(built.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "nothing on the output stream: {stdout}");
+    let util = dir.join("util.az");
+    assert!(
+        stderr.contains(&format!("the native compiler refused {}:", util.display()))
+            && stderr.contains("cannot lower ishl on int and int"),
+        "{stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// With several jobs the refusal of the lowest index is returned: the second
+/// unit and the entry are both refused by the lowering, and 3 jobs name the
+/// second unit, `util.az`, as one job does.
+#[test]
+fn with_several_jobs_the_refusal_of_the_lowest_index_is_returned() {
+    let dir = temp_dir("jobs-lowest");
+    let entry = three_files(&dir);
+    fs::write(dir.join("util.az"), SHIFTED).expect("the unit is written");
+    fs::write(&entry, SHIFTING_ENTRY).expect("the entry is written");
+    let translated = translated(&entry);
+    let runtime = runtime();
+    for jobs in [1, 3] {
+        let error = compiled(&translated, &runtime, &dir, "lowest", jobs)
+            .expect_err("the lowering refuses two units");
+        let ProgramCodegenError::Codegen { unit, error } = error else {
+            panic!("{jobs} jobs: a unit is refused, got {error:?}");
+        };
+        assert_eq!(
+            unit,
+            Path::new("util.az"),
+            "{jobs} jobs: the unit of the lowest index"
+        );
+        let CodegenError::Lowering(LoweringError::Unsupported { instruction, .. }) = error else {
+            panic!("{jobs} jobs: the lowering refuses the shift, got {error:?}");
+        };
+        assert_eq!(instruction, "ishl on int and int", "{jobs} jobs");
+        assert!(
+            !dir.join("program-lowest").exists(),
+            "{jobs} jobs: no executable is written"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `-j` takes a number: `azroc build -j x` is a usage error (exit 2) and no
+/// executable is produced.
+#[test]
+fn a_jobs_that_is_not_a_number_is_a_usage_error() {
+    let dir = temp_dir("jobs-usage");
+    let entry = three_files(&dir);
+    let output = dir.join("program");
+    let built = azroc(&[
+        "build",
+        entry.to_str().expect("a UTF-8 path"),
+        "-o",
+        output.to_str().expect("a UTF-8 path"),
+        "-j",
+        "x",
+    ]);
+    let (stdout, stderr) = (text(&built.stdout), text(&built.stderr));
+    assert_eq!(built.status.code(), Some(2), "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "nothing on the output stream: {stdout}");
+    assert!(
+        stderr.contains("invalid value 'x' for '--jobs <N>'"),
+        "{stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
     let _ = fs::remove_dir_all(&dir);
 }
