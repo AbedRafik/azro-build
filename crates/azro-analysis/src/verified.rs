@@ -253,7 +253,17 @@ pub fn verify_file(file: &VerifiedFile<'_>) -> FileVerdict {
             verify_ownership(input, &mut findings);
         }
         if file.requires(Property::Int) {
-            findings.extend(ordinary::analyze_ordinary_with(function, &file.options));
+            // The `requires` clauses are the hypotheses of every path of the
+            // `int` profile, as of the `ensures` clauses (AZ-0207).
+            let hypotheses = hypotheses(input);
+            findings.extend(ordinary::analyze_ordinary_in(
+                function,
+                &file.options,
+                &ordinary::OrdinaryInput {
+                    names: &input.parameters.names,
+                    hypotheses: &hypotheses,
+                },
+            ));
         }
         if file.requires(Property::Bounds) {
             findings.push(Finding::not_applicable(
@@ -296,6 +306,24 @@ fn param_types(function: &Function) -> Vec<IrType> {
     function.params.iter().map(|p| p.ty.clone()).collect()
 }
 
+/// The `requires` clauses of a function as propositions: the hypotheses of
+/// every path of its analysis, for its `ensures` clauses and for its `int`
+/// profile (AZ-0207). A clause outside the fragment gives none.
+fn hypotheses(input: &FunctionInput<'_>) -> Vec<Prop> {
+    let types = param_types(input.function);
+    input
+        .contract
+        .requires
+        .iter()
+        .filter_map(
+            |clause| match contract::elaborate(&clause.expr, &Env::requires(&types)) {
+                Elaborated::Prop(p) => Some(p),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
 /// The obligations of the contracts of a function.
 fn verify_contracts(
     input: &FunctionInput<'_>,
@@ -306,17 +334,7 @@ fn verify_contracts(
     let function = input.function;
     let name = function.name.to_string();
     let types = param_types(function);
-    let requires: Vec<Prop> = input
-        .contract
-        .requires
-        .iter()
-        .filter_map(
-            |clause| match contract::elaborate(&clause.expr, &Env::requires(&types)) {
-                Elaborated::Prop(p) => Some(p),
-                _ => None,
-            },
-        )
-        .collect();
+    let requires = hypotheses(input);
     for clause in &input.contract.requires {
         findings.push(Finding::not_applicable(
             &name,

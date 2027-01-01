@@ -1,0 +1,5 @@
+# A parameter annotated `int?` takes the null as its default.
+fn f(x: int? = null)
+    ? x ?? 1
+f()
+f(5)

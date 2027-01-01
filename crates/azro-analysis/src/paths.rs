@@ -268,6 +268,19 @@ pub struct CallSite {
     pub path: Path,
 }
 
+/// A `raise` of an arithmetic code reached on one path (AZ-0207): the path
+/// reaches the raise of a guard, which is the fault of the instruction the
+/// guard stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raised {
+    /// The code of the raise.
+    pub code: azro_ir::ErrorCode,
+    /// The position of the raise.
+    pub position: SourceLoc,
+    /// The path that reaches the raise.
+    pub path: Path,
+}
+
 /// The summary of a function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
@@ -277,6 +290,9 @@ pub struct Summary {
     pub sites: Vec<Site>,
     /// The call sites, one per path that reaches them.
     pub calls: Vec<CallSite>,
+    /// The `raise` terminators of arithmetic codes, one per path that
+    /// reaches them (AZ-0207).
+    pub raises: Vec<Raised>,
     /// Whether every path was explored to its end within the budget of
     /// steps. When it is false, an exit may be missing: an obligation is
     /// then UNKNOWN, never PROVEN.
@@ -352,6 +368,7 @@ pub fn summarize_with(
         exits: Vec::new(),
         sites: Vec::new(),
         calls: Vec::new(),
+        raises: Vec::new(),
         complete: true,
         dropped: 0,
     };
@@ -373,24 +390,9 @@ pub fn summarize_with(
         path.visited[b] = true;
         let block = &function.blocks[b];
         for (index, instr) in block.instrs.iter().enumerate() {
-            if let Op::Binary { op, lhs, rhs } = &instr.op {
-                let kind = match op {
-                    BinaryOp::IFloorDiv | BinaryOp::IMod => Some(SiteKind::Division),
-                    BinaryOp::IAdd | BinaryOp::ISub | BinaryOp::IMul => Some(SiteKind::Arithmetic),
-                    _ => None,
-                };
-                if let Some(kind) = kind {
-                    summary.sites.push(Site {
-                        block: b,
-                        index,
-                        kind,
-                        op: *op,
-                        lhs: path.sym(lhs),
-                        rhs: path.sym(rhs),
-                        path: path.clone(),
-                    });
-                }
-            }
+            // The sites belong to the `int` profile: the module that
+            // decides them records the one this instruction is.
+            crate::arithmetic::push_site(&mut summary, &path, b, index, instr);
             execute(&mut path, instr, prover, &mut summary.calls);
             // A guarded call hands its error to its catch target (AZ-0162):
             // the execution forks there with the state at the call, before
@@ -458,6 +460,16 @@ pub fn summarize_with(
                     block: b,
                     value: returned,
                     parameters,
+                    path,
+                });
+            }
+            // A `raise` of an arithmetic code is the fault of the instruction
+            // its guard stands for (AZ-0207): its path is kept for the `int`
+            // profile. Every other raise ends the path.
+            Terminator::Raise { code, loc, .. } if crate::arithmetic::is_arithmetic_code(*code) => {
+                summary.raises.push(Raised {
+                    code: *code,
+                    position: *loc,
                     path,
                 });
             }

@@ -1,0 +1,7 @@
+# A function annotated `int?` returns the null on purpose, or an int.
+fn find(c: int) -> int?
+    if c
+        return null
+    return c + 10
+? find(1)
+? find(0)

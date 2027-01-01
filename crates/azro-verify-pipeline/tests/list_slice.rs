@@ -193,7 +193,7 @@ fn a_bound_of_another_kind_than_a_box_is_refused_by_name() {
         "xs = [1, 2]\n? xs[\"a\":]\n",
         "a slice whose bound is a `str`",
     );
-    refused("? [1, 2][:null]\n", "the value `none`");
+    refused("? [1, 2][:null]\n", "a slice whose bound is the null value");
 }
 
 /// A loop over a slice written as the iterated expression waits for the

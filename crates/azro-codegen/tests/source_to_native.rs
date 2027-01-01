@@ -536,6 +536,13 @@ macro_rules! case {
 }
 
 case!(bindings_assign_compiles_from_source, "bindings_assign");
+
+case!(nullable_narrowing, "nullable_narrowing");
+
+case!(nullable_result, "nullable_result");
+
+case!(nullable_default, "nullable_default");
+case!(syntax_type_annotations, "syntax_type_annotations");
 // AZ-0161: the interpolated string of the corpus, against its recording.
 case!(
     string_interpolation_compiles_from_source,
@@ -557,6 +564,7 @@ case!(
     syntax_string_methods_compiles_from_source,
     "syntax_string_methods"
 );
+case!(booleans_compiles_from_source, "booleans");
 // AZ-0161: the two inherited methods return an interpolated string.
 case!(
     syntax_inheritance_compiles_from_source,
@@ -565,6 +573,11 @@ case!(
 // AZ-0167: a lambda with a default value, called with one argument, against
 // its recording.
 case!(syntax_lambda_compiles_from_source, "syntax_lambda");
+// The null value (AZ-0170): `??` is a null test, never a truthiness.
+case!(
+    syntax_null_coalesce_compiles_from_source,
+    "syntax_null_coalesce"
+);
 case!(fn_define_call_compiles_from_source, "fn_define_call");
 case!(
     fn_recursion_depth_200_compiles_from_source,
@@ -670,6 +683,13 @@ case!(
 case!(for_dict_compiles_from_source, "for_dict");
 // AZ-0178: the loop over a string at the top level of a file, against its recording.
 case!(for_string_compiles_from_source, "for_string");
+// The null value (AZ-0170): the literal prints `null`, `is null` tests it.
+case!(null_value_compiles_from_source, "null_value");
+// AZ-0212: `==` on two nulls stops through R35 with the recorded type error.
+case!(
+    null_eq_type_error_compiles_from_source,
+    "null_eq_type_error"
+);
 case!(
     syntax_type_and_conversion_compiles_from_source,
     "syntax_type_and_conversion"
@@ -867,6 +887,13 @@ case!(syntax_pipeline_compiles_from_source, "syntax_pipeline");
 case!(
     syntax_nested_functions_compiles_from_source,
     "syntax_nested_functions"
+);
+// A `match` with literal arms and an `else` (AZ-0169): the first arm whose
+// pattern equals the subject runs — `one`, `two`, `many` against the
+// recording.
+case!(
+    syntax_match_literal_compiles_from_source,
+    "syntax_match_literal"
 );
 // The error text (AZ-0157): the three cases of the corpus.
 case!(
@@ -1209,21 +1236,23 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// attributes of its instances); `syntax_string_methods` joined L1 (AZ-0171:
 /// the five methods of a string value, and its reason `METHOD_CALL` left the
 /// inventory).
-/// attributes of its instances); `syntax_fn_default_and_named_arguments`
-/// moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
+/// `syntax_fn_default_and_named_arguments` moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
 /// refused no longer); `default_value_unnamed_callee` joined L1 (AZ-0193: a
 /// default through a callee the translation cannot name; it prints, then
 /// fails at run time and reproduces its recording); `len_index_captured_string`
 /// joined L1 (AZ-0200: `len` and the index on a `dynamic` proved a string box
 /// on every path take the string forms); `string_module_binding`
 /// joined L1 (AZ-0201: a module-level binding that holds a string is a string
-/// to every function, its services and its loop against its recording).
+/// to every function, its services and its loop against its recording);
 /// `string_module_built_binding` joined L1 (AZ-0204: a string the module body
-/// built and bound at the top level is a string to every function).
+/// built and bound at the top level is a string to every function);
+/// `syntax_match_literal` joined L0 (AZ-0169: a `match` with literal arms
+/// lowers as a chain of comparisons on one evaluated subject, against its
+/// recording, and its reason `MATCH` left the inventory).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
-    assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 88);
+    assert_eq!(ACCEPTED.len(), 49);
+    assert_eq!(source::ACCEPTED_L1.len(), 94);
 }
 
 macro_rules! refused {
@@ -1254,7 +1283,6 @@ refused!(
     "fn_defined_after_binding",
     "is defined after a binding of"
 );
-refused!(a_match_is_refused, "syntax_match_literal", "`match`");
 
 #[test]
 fn a_for_loop_outside_the_file_fragment_is_refused() {
@@ -2575,4 +2603,208 @@ fn a_module_level_string_read_in_functions_prints_natively() {
         "string_slot_in_functions",
     );
     assert_eq!(stdout_of(&output), "abcd\ntrue\nabc\nabc\n", "{output:?}");
+}
+
+/// AZ-0209: `==` and `!=` on two `bool`s run natively, as the language
+/// compares them: two literals, the result of a comparison, a binding and
+/// the `bool` a call answers.
+#[test]
+fn two_bools_compare_natively() {
+    let output = native_source(
+        "? true == true\n? true != false\n? (1 < 2) == true\nflag = false\n? flag == false\n\
+         ? flag != flag\nfn answer()\n    return true\n? answer() == true\n",
+        "bool_equality_native",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "true\ntrue\ntrue\ntrue\nfalse\ntrue\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0169 (the decision (566)): a `match` on a `str` parameter compares
+/// through `seq`, two `str` values: `first`, `second`, `other`.
+#[test]
+fn a_match_on_a_str_subject_runs_natively() {
+    let output = native_source(
+        r#"fn name(s: str)
+    match s:
+        "a":
+            return "first"
+        "b":
+            return "second"
+        else:
+            return "other"
+? name("a")
+? name("b")
+? name("z")
+"#,
+        "match_str_subject",
+    );
+    assert_eq!(stdout_of(&output), "first\nsecond\nother\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0169: `else` is optional — a subject no arm equals leaves the
+/// statement with nothing done — and the first equal arm runs alone. The
+/// function returns nothing: each call prints `null`, as `fn_return` records.
+#[test]
+fn a_match_without_else_and_its_first_equal_arm_run_natively() {
+    let output = native_source(
+        r#"fn f(n)
+    match n:
+        1:
+            ? "first one"
+        1:
+            ? "second one"
+        2:
+            ? "two"
+    ? "after"
+?f(1)
+?f(3)
+"#,
+        "match_without_else",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "first one\nafter\nnull\nafter\nnull\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0169: the subject is evaluated once — `tick` prints once per
+/// statement, whatever the arm that runs; `f` and `tick` return nothing, so
+/// each call prints `null`.
+#[test]
+fn a_call_subject_of_a_match_is_evaluated_once() {
+    let output = native_source(
+        r#"fn tick(n)
+    ? "tick"
+    return n
+fn f(n)
+    match tick(n):
+        1:
+            ? "one"
+        2:
+            ? "two"
+?f(1)
+?f(2)
+?f(9)
+"#,
+        "match_call_subject_once",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "tick\none\nnull\ntick\ntwo\nnull\ntick\nnull\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0169: `continue` and `break` in an arm leave the loop as in the arm
+/// of an `if`: `i` is `1` when the first arm runs, the second breaks; `f`
+/// returns nothing, so its call prints `null`.
+#[test]
+fn continue_and_break_in_an_arm_of_a_match_run_natively() {
+    let output = native_source(
+        r#"fn f(n)
+    let i = 0
+    while i < n
+        match i:
+            1:
+                i += 1
+                continue
+            2:
+                break
+            else:
+                ? i
+        i += 1
+    ? "done"
+?f(4)
+"#,
+        "match_continue_break",
+    );
+    assert_eq!(stdout_of(&output), "0\ndone\nnull\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0169: an element of a list is unboxed to the type of the literal
+/// before the comparison (R16 checks its kind): `two`, `other`; `f` returns
+/// nothing, so each call prints `null`.
+#[test]
+fn a_match_on_an_element_of_a_list_runs_natively() {
+    let output = native_source(
+        r#"fn f(i)
+    let xs = [1, 2, 3]
+    match xs[i]:
+        2:
+            ? "two"
+        else:
+            ? "other"
+?f(1)
+?f(0)
+"#,
+        "match_element_subject",
+    );
+    assert_eq!(stdout_of(&output), "two\nnull\nother\nnull\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0169: a negative literal is a constant and a float literal beside an
+/// `int` subject compares as a float: `minus one`, `other`, `other`; `f`
+/// returns nothing, so each call prints `null`.
+#[test]
+fn a_negative_and_a_float_literal_of_a_match_run_natively() {
+    let output = native_source(
+        r#"fn f(n)
+    match n:
+        -1:
+            ? "minus one"
+        1.5:
+            ? "one and a half"
+        else:
+            ? "other"
+?f(-1)
+?f(2)
+?f(1)
+"#,
+        "match_negative_float",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "minus one\nnull\nother\nnull\nother\nnull\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0169: a built string beside a `str` literal compares through R22:
+/// `both`, `other`.
+#[test]
+fn a_match_on_a_built_string_runs_natively() {
+    let output = native_source(
+        r#"fn name(a: str, b: str)
+    let s = a + b
+    match s:
+        "ab":
+            return "both"
+        else:
+            return "other"
+? name("a", "b")
+? name("x", "y")
+"#,
+        "match_built_string",
+    );
+    assert_eq!(stdout_of(&output), "both\nother\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
 }

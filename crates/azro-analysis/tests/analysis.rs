@@ -383,7 +383,10 @@ fn overflow_proven_violated_and_unknown() {
         diagnostic.message
     );
 
-    let unknown = analyze_ordinary(&function(
+    // A sum of two parameters no fact bounds: UNKNOWN before, while the probe
+    // pinned one parameter and set the other at 0; now its fault sits at a
+    // pair of bounds (AZ-0214, the decision (570)).
+    let sum = analyze_ordinary(&function(
         "may_wrap",
         vec![int_param("x"), int_param("y")],
         vec![block(
@@ -393,10 +396,20 @@ fn overflow_proven_violated_and_unknown() {
             ret(Some("c"), 4),
         )],
     ));
-    assert!(is_unknown(
-        outcome_of(&unknown, Property::Int, 3).unwrap(),
-        "no certificate"
-    ));
+    let Outcome::Violation { diagnostic } = outcome_of(&sum, Property::Int, 3).unwrap() else {
+        panic!(
+            "a sum of two unbounded parameters is a violation, got {:?}",
+            outcome_of(&sum, Property::Int, 3)
+        )
+    };
+    assert_eq!(diagnostic.code, "AZ-V-INT-OVERFLOW");
+    assert!(
+        diagnostic.message.contains(
+            "the parameter `x` (index 0) at the arbitrary value 9223372036854775807 and the parameter `y` (index 1) at the arbitrary value 9223372036854775807"
+        ),
+        "{}",
+        diagnostic.message
+    );
 
     let product = analyze_ordinary(&function(
         "square",
