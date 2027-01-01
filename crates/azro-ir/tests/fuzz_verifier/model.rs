@@ -1,6 +1,6 @@
 //! The model of a well-formed Typed IR module: an independent restatement, in
 //! this test binary, of the invariants the verifier claims (`azro_ir::verify`):
-//! V1, V2 and V4 to V7, V9 to V16, and R1 to R6.
+//! V1, V2 and V4 to V7, V9 to V17, and R1 to R6.
 //!
 //! Two readers share it. The fuzz target uses it as the oracle: a module the
 //! verifier accepts and the model refuses is a defect of the verifier. The
@@ -32,7 +32,7 @@ use azro_ir::{Function, Module, Op, SourceLoc, Terminator, Type};
 /// A violation of one invariant of the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
-    /// The identifier of the invariant: `V1` to `V16` or `R1` to `R6`.
+    /// The identifier of the invariant: `V1` to `V17` or `R1` to `R6`.
     pub rule: &'static str,
     /// Where: `@function/block/index`, as the verifier writes it.
     pub position: String,
@@ -86,6 +86,7 @@ pub fn check(module: &Module) -> Checked {
         model.managed_kinds()?;
         model.instance_forms(module)?;
     }
+    declarations(module)?;
     Ok(())
 }
 
@@ -166,7 +167,8 @@ pub(super) fn raises_anywhere(function: &Function) -> bool {
 
 /// R6: the first block is `entry`, a label is not empty, the `err` block is
 /// bare and a function that has one raises, and the module body returns
-/// `none`.
+/// `none`. A function without blocks is a declaration (V17), which these
+/// rules do not concern: they read blocks.
 fn block_structure(module: &Module) -> Checked {
     for function in &module.functions {
         let at = format!("@{}", function.name);
@@ -178,11 +180,7 @@ fn block_structure(module: &Module) -> Checked {
             ));
         }
         let Some(entry) = function.blocks.first() else {
-            return Err(violate(
-                "R6",
-                at,
-                format!("function {} has no block", function.name),
-            ));
+            continue;
         };
         if entry.label.as_str() != "entry" {
             return Err(violate(
@@ -573,4 +571,144 @@ fn closure_table(module: &Module) -> Checked {
         }
     }
     Ok(())
+}
+
+/// V17: a function without blocks is a declaration. It is never the module
+/// body, it carries no slot, and its name is a symbol the mangling of the ABI
+/// gives ([`is_mangled_symbol`]); a `fn.ref`, a `fn.closure` or a method of a
+/// class names none.
+fn declarations(module: &Module) -> Checked {
+    let is_declaration = |name: &str| {
+        module
+            .functions
+            .iter()
+            .any(|function| function.name.as_str() == name && function.blocks.is_empty())
+    };
+    for function in &module.functions {
+        if !function.blocks.is_empty() {
+            continue;
+        }
+        let at = format!("@{}", function.name);
+        if function.name.as_str() == "module" {
+            return Err(violate(
+                "V17",
+                at,
+                format!("the declaration {} is the module body", function.name),
+            ));
+        }
+        if !function.slots.is_empty() {
+            return Err(violate(
+                "V17",
+                at,
+                format!("the declaration {} carries a slot", function.name),
+            ));
+        }
+        if !is_mangled_symbol(function.name.as_str()) {
+            return Err(violate(
+                "V17",
+                at,
+                format!(
+                    "the name of the declaration {} is not a symbol of the ABI",
+                    function.name
+                ),
+            ));
+        }
+    }
+    for function in &module.functions {
+        for block in &function.blocks {
+            for (index, instr) in block.instrs.iter().enumerate() {
+                let position = format!("@{}/{}/{}", function.name, block.label, index);
+                let message = match &instr.op {
+                    Op::FnRef { callee } if is_declaration(callee.as_str()) => {
+                        Some(format!("fn.ref names the declaration {callee}"))
+                    }
+                    Op::FnClosure { callee, .. } if is_declaration(callee.as_str()) => {
+                        Some(format!("fn.closure names the declaration {callee}"))
+                    }
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    return Err(violate("V17", position, message));
+                }
+            }
+        }
+    }
+    for class in &module.classes {
+        for (method, callee) in &class.methods {
+            if is_declaration(callee.as_str()) {
+                return Err(violate(
+                    "V17",
+                    format!("@{}", class.name.as_str()),
+                    format!(
+                        "the method {method} of the class {} names the declaration {callee}",
+                        class.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` is a symbol the mangling of the ABI gives a function:
+/// `azro_fn_`, the byte length of the name of the unit, `_`, that name, `_`,
+/// the byte length of the name of the function, `_`, that name. Each name is
+/// written as the mangling escapes it ([`is_escaped`]) and each length is in
+/// decimal, without a leading zero.
+fn is_mangled_symbol(name: &str) -> bool {
+    let Some(rest) = name.as_bytes().strip_prefix(b"azro_fn_") else {
+        return false;
+    };
+    let Some((rest, unit)) = escaped_part(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(b"_") else {
+        return false;
+    };
+    let Some((rest, function)) = escaped_part(rest) else {
+        return false;
+    };
+    rest.is_empty() && is_escaped(unit) && is_escaped(function)
+}
+
+/// The name at the start of `bytes`, as its length announces it, and what
+/// follows: the digits of the length, `_`, that many bytes; `None` when
+/// `bytes` does not start that way or when the length runs past its end.
+fn escaped_part(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let digits = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let length = std::str::from_utf8(&bytes[..digits])
+        .ok()?
+        .parse::<usize>()
+        .ok()?;
+    if digits > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    let rest = bytes[digits..].strip_prefix(b"_")?;
+    let part = rest.get(..length)?;
+    Some((&rest[length..], part))
+}
+
+/// Whether `bytes` is a name as the mangling escapes it: an ASCII letter or a
+/// digit as it is, and any other byte as `_`, two lowercase hex digits and `_`.
+fn is_escaped(bytes: &[u8]) -> bool {
+    let lower_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    let mut rest = bytes;
+    while let Some(&first) = rest.first() {
+        if first.is_ascii_alphanumeric() {
+            rest = &rest[1..];
+        } else if let Some(group) = rest.get(..4)
+            && group[0] == b'_'
+            && group[3] == b'_'
+            && lower_hex(group[1])
+            && lower_hex(group[2])
+        {
+            rest = &rest[4..];
+        } else {
+            return false;
+        }
+    }
+    true
 }

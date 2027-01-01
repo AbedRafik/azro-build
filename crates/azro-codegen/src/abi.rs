@@ -14,7 +14,10 @@
 pub use azro_ir::strings::StringPlan;
 use azro_ir::{ErrorCode, Kind};
 
-/// The one export of the generated object (4.2, 6.5).
+/// The one export of the object of the entry unit of a program (4.2, 6.5).
+/// The object of a unit that is not the entry does not define it: that unit
+/// exports its module body under [`mangle_function`]`(unit, "module")`
+/// (R-V5 of the multi-file build).
 pub const PROGRAM_ENTRY: &str = "azro_program_main";
 /// The version marker of Section 7, referenced by the link step.
 pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";

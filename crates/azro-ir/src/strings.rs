@@ -70,18 +70,23 @@
 //!    the rule needs the module: [`ModuleStrings`] computes it for every
 //!    function at once, from the greatest fixpoint (a function is assumed to
 //!    return a string box on every exit until one of its exits is proven to
-//!    return another value, which a recursive callee needs). The analysis of
-//!    a function alone ([`string_plan`]) knows no callee and proves no call
-//!    result.
+//!    return another value, which a recursive callee needs). A function
+//!    without blocks is a declaration (V17): its body is in another unit and
+//!    no exit of its own is here, so it returns a string box on no exit,
+//!    whatever its declared result, and a call of it proves no string box
+//!    (AZ-0309). The analysis of a function alone ([`string_plan`]) knows no
+//!    callee and proves no call result.
 //! 7. A value of type `str` is a static string box (`AZVK_STR_STATIC`) unless
 //!    it may be a built string ([`StringPlan::built`]): a parameter of the
 //!    function of type `str`, whose caller may pass a built string to; a
 //!    block parameter of type `str` an edge passes one of those; the result
 //!    of a call of a function whose result of type `str` may be a built
 //!    string ([`StringPlan::result_may_be_built`], also a fact of the
-//!    module); the result of an `unbox` to `str`. The lowering reads the
-//!    bytes of a static string itself and never those of a built one (M7): a
-//!    comparison with an operand that may be built goes through R22.
+//!    module; a declaration whose result is `str` is such a function, since
+//!    its body is in another unit and may build the string); the result of
+//!    an `unbox` to `str`. The lowering reads the bytes of a static string
+//!    itself and never those of a built one (M7): a comparison with an
+//!    operand that may be built goes through R22.
 //! 9. The `load.global` of a string slot of the module is a string box that
 //!    may be a built string and carries no handle for the reading function:
 //!    the handle of a built string held in a module-level slot belongs to the
@@ -163,11 +168,12 @@ pub struct StringPlan<'a> {
     /// returns a value returns a string box (rule 6): the result of a call of
     /// the function is then a string box, for its callers. False for a
     /// function that returns nothing, a scalar, or another value on some
-    /// exit.
+    /// exit, and for a declaration, which has no exit of its own.
     pub result_is_string: bool,
     /// Whether the result of the function is `str` and an exit returns a
     /// value that may be a built string (rule 7): the result of a call of the
-    /// function may then be a managed box, for its callers.
+    /// function may then be a managed box, for its callers. True for a
+    /// declaration whose result is `str`, whose body is in another unit.
     pub result_may_be_built: bool,
 }
 
@@ -507,7 +513,12 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                     }
                 }
             }
-            // What the exits return (rules 6 and 7), for the callers.
+            // What the exits return (rules 6 and 7), for the callers. A
+            // function without blocks is a declaration (V17): its body is in
+            // another unit, and no exit of its own returns a value. Nothing
+            // proves what its body returns, so its result is a string box on
+            // no exit (rule 6); it may be a built string when its declared
+            // result is `str`, as a parameter typed `str` may (rule 7).
             let returned: Vec<&ValueId> = function
                 .blocks
                 .iter()
@@ -518,15 +529,17 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                     _ => None,
                 })
                 .collect();
-            let box_result = matches!(function.result, Type::Dynamic | Type::Union(_));
+            let declared = function.blocks.is_empty();
+            let box_result = !declared && matches!(function.result, Type::Dynamic | Type::Union(_));
             plan.result_is_string = box_result
                 && returned
                     .iter()
                     .all(|value| plan.is_string_box(value) || is_str(value));
             plan.result_may_be_built = function.result == Type::Str
-                && returned
-                    .iter()
-                    .any(|value| plan.built.contains(value.as_str()));
+                && (declared
+                    || returned
+                        .iter()
+                        .any(|value| plan.built.contains(value.as_str())));
             return plan;
         }
         for param in contradicted {
@@ -544,10 +557,12 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
 /// string box on every exit, and every function whose result is `str` to be
 /// able to return a built string; a function whose exits contradict the
 /// assumption under the plans of the round leaves the set, and the plans are
-/// computed again until both sets are stable. The assumption is what a
-/// callee that returns the result of a recursive call needs, and the stable
-/// sets are consistent: each function left returns what the others are
-/// assumed to.
+/// computed again until both sets are stable. A declaration (a function
+/// without blocks, V17) has no exit: it leaves the first set in the first
+/// round, and stays in the second when its result is `str` (AZ-0309). The
+/// assumption is what a callee that returns the result of a recursive call
+/// needs, and the stable sets are consistent: each function left returns
+/// what the others are assumed to.
 ///
 /// The string slots of the module (rule 9) are computed the same way, from
 /// the stores of the Typed IR: every slot a `store.box` names is assumed a

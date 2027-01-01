@@ -405,3 +405,144 @@ fn the_generator_emits_every_operation() {
         assert!(seen.contains(op), "the stream of seed 1 never emits {op}");
     }
 }
+
+/// The unit `a` with the declaration of `f` in the unit `b` (AZ-0303) and
+/// its module body, which calls it; with `reference`, a `fn.ref` of the
+/// declaration stands before the call.
+fn unit_with_a_declaration(reference: bool) -> Module {
+    use azro_ir::{
+        Block, FnName, Function, Instruction, Label, Op, Param, SourceLoc, Terminator, Type,
+        ValueId,
+    };
+    let at = SourceLoc::new(1, 1);
+    let callee = FnName::from("azro_fn_1_b_1_f");
+    let declaration = Function {
+        name: callee.clone(),
+        params: vec![Param {
+            name: ValueId::from("a"),
+            ty: Type::Int,
+        }],
+        result: Type::Int,
+        loc: None,
+        slots: Vec::new(),
+        blocks: Vec::new(),
+    };
+    let mut instrs = vec![Instruction {
+        result: Some(ValueId::from("x")),
+        ty: None,
+        op: Op::ConstInt(2),
+        loc: at,
+    }];
+    if reference {
+        instrs.push(Instruction {
+            result: Some(ValueId::from("h")),
+            ty: None,
+            op: Op::FnRef {
+                callee: callee.clone(),
+            },
+            loc: at,
+        });
+    }
+    instrs.push(Instruction {
+        result: Some(ValueId::from("r")),
+        ty: Some(Type::Int),
+        op: Op::Call {
+            callee,
+            args: vec![ValueId::from("x")],
+            catch: None,
+        },
+        loc: at,
+    });
+    let body = Function {
+        name: FnName::from("module"),
+        params: Vec::new(),
+        result: Type::None,
+        loc: None,
+        slots: Vec::new(),
+        blocks: vec![
+            Block {
+                label: Label::from("entry"),
+                params: Vec::new(),
+                instrs,
+                term: Terminator::Ret {
+                    value: None,
+                    loc: at,
+                },
+            },
+            Block {
+                label: Label::from("err"),
+                params: Vec::new(),
+                instrs: Vec::new(),
+                term: Terminator::RetErr,
+            },
+        ],
+    };
+    Module {
+        name: "a".to_owned(),
+        slots: Vec::new(),
+        classes: Vec::new(),
+        functions: vec![declaration, body],
+    }
+}
+
+/// A declaration and its call: the verifier and the model both accept a
+/// module of one declaration and the call of it (V17 states what R6 no
+/// longer does), and both refuse a `fn.ref` of it under V17.
+#[test]
+fn a_declaration_and_its_call_agree_in_the_verifier_and_the_model() {
+    let module = unit_with_a_declaration(false);
+    verify_module(&module).expect("the verifier accepts a declaration and its call");
+    model::check(&module).expect("the model accepts a declaration and its call");
+    let module = unit_with_a_declaration(true);
+    assert_eq!(
+        verify_module(&module)
+            .expect_err("the verifier refuses the fn.ref")
+            .id,
+        "V17"
+    );
+    assert_eq!(
+        model::check(&module)
+            .expect_err("the model refuses the fn.ref")
+            .rule,
+        "V17"
+    );
+}
+
+/// The stream draws a declaration with the call of it: over the modules of
+/// seed 1 some hold a function without blocks, and a module of noise 0 that
+/// holds one holds a `call` of it under its name.
+#[test]
+fn the_stream_reaches_a_declaration() {
+    let mut rng = Rng::new(1);
+    let mut declarations = 0;
+    for _ in 0..400 {
+        let generated = generate::module(&mut rng);
+        let Some(declaration) = generated
+            .module
+            .functions
+            .iter()
+            .find(|function| function.blocks.is_empty())
+            .cloned()
+        else {
+            continue;
+        };
+        declarations += 1;
+        if generated.noise == 0.0 {
+            assert!(
+                generated
+                    .module
+                    .functions
+                    .iter()
+                    .flat_map(|function| &function.blocks)
+                    .flat_map(|block| &block.instrs)
+                    .any(|instr| matches!(&instr.op, azro_ir::Op::Call { callee, .. } if *callee == declaration.name)),
+                "a module of noise 0 holds the declaration {} and no call of it",
+                declaration.name
+            );
+        }
+    }
+    assert!(
+        declarations > 0,
+        "the stream of seed 1 draws no declaration"
+    );
+}

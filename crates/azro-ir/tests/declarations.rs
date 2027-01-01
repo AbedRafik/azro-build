@@ -5,8 +5,18 @@
 //! `fn` line alone. The textual form of a definition does not change: the
 //! last test prints a module of definitions and compares it with the text
 //! the printer wrote before the declaration existed, byte for byte.
+//!
+//! The analyses read a declaration as a function whose body is elsewhere
+//! (AZ-0309): the string analysis proves its result a string box on no exit
+//! and lets it be a built string when its declared result is `str` alone,
+//! and the set of the managed functions holds it, so a `mem explicit`
+//! function that calls it is refused as calling a managed callee.
 
+use std::collections::BTreeSet;
+
+use azro_ir::managed::{calls_managed_function, managed_functions};
 use azro_ir::printer::{print_function, print_module};
+use azro_ir::strings::ModuleStrings;
 use azro_ir::verify::verify_module;
 use azro_ir::{
     BinaryOp, Block, ClassDesc, ClassName, Edge, FnName, Function, Instruction, Label, Module, Op,
@@ -378,6 +388,96 @@ fn a_declaration_named_module_is_refused() {
     );
 }
 
+/// A function without blocks is a declaration only under the symbol the
+/// mangling of the ABI gives (AZ-0310): a slot-less function without blocks
+/// under a plain name is refused by V17, and is admitted under that symbol.
+#[test]
+fn a_declaration_under_a_plain_name_is_refused() {
+    let plain = function("f", &[], Type::None, None, Vec::new(), Vec::new());
+    assert_eq!(
+        report(vec![plain]),
+        "typed-ir error V17 (declarations) at @f: the declaration @f: its name is not of the shape of the mangling of the ABI, azro_fn_<n>_<module>_<n>_<name>, where each <n> is the byte length in decimal of the escaped name that follows it"
+    );
+    let mangled = function(
+        "azro_fn_1_b_1_f",
+        &[],
+        Type::None,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    verify_module(&module(vec![mangled]))
+        .expect("the same function under a mangled symbol is a declaration");
+}
+
+/// The shape of the name (AZ-0310), as the mangling of the ABI writes it
+/// (`abi::mangle_function`: the unit and the function, each escaped by
+/// `abi::escape_name`, each preceded by its byte length in decimal): what it
+/// writes is admitted, and a name that departs from the shape at one point is
+/// refused by V17.
+#[test]
+fn the_name_of_a_declaration_has_the_shape_of_the_mangling_of_the_abi() {
+    let name_of = |name: &str| {
+        verify_module(&module(vec![function(
+            name,
+            &[],
+            Type::None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )]))
+    };
+    // The unit and the function: `b` and `f`; `arith` and `add`; `a.b` and
+    // `g_h`; `a_` and `f`; `é` and `x`; none and none; a long name.
+    for name in [
+        "azro_fn_1_b_1_f",
+        "azro_fn_5_arith_3_add",
+        "azro_fn_6_a_2e_b_6_g_5f_h",
+        "azro_fn_5_a_5f__1_f",
+        "azro_fn_8__c3__a9__1_x",
+        "azro_fn_0__0_",
+        "azro_fn_13_0123456789abc_1_f",
+    ] {
+        name_of(name).expect("a name of the shape of the mangling is admitted");
+    }
+    for name in [
+        // No prefix of the ABI, or nothing after it.
+        "f",
+        "azro_dy_1_b_1_f",
+        "azro_fn_",
+        // No length for the function.
+        "azro_fn_1_b",
+        "azro_fn_1_b_1",
+        "azro_fn_1_b_1_",
+        // A length that differs from the byte length of its part.
+        "azro_fn_2_b_1_f",
+        "azro_fn_0_b_1_f",
+        "azro_fn_1_b_2_f",
+        "azro_fn_1_b_1_fx",
+        // A length that is not a decimal without a leading zero.
+        "azro_fn_x_b_1_f",
+        "azro_fn_01_b_1_f",
+        // No separator between the unit and the length of the function.
+        "azro_fn_1_b1_f",
+        // A part that is not a name as `escape_name` writes it: a byte not
+        // escaped, a bare `_`, an escape of one hex digit, an uppercase digit.
+        "azro_fn_3_a.b_1_f",
+        "azro_fn_2_b__1_f",
+        "azro_fn_3_a_c_3_add",
+        "azro_fn_5_a_5F__1_f",
+    ] {
+        let error = name_of(name).expect_err("a name of another shape is refused");
+        assert_eq!(error.id, "V17", "{name}");
+        assert_eq!(error.position, format!("@{name}"));
+        assert_eq!(
+            error.message,
+            format!(
+                "the declaration @{name}: its name is not of the shape of the mangling of the ABI, azro_fn_<n>_<module>_<n>_<name>, where each <n> is the byte length in decimal of the escaped name that follows it"
+            )
+        );
+    }
+}
+
 #[test]
 fn a_declaration_beside_a_definition_of_its_name_is_refused_by_v4() {
     let mut declaration = declaration();
@@ -546,8 +646,10 @@ fn a_declaration_is_reached_by_a_call_alone() {
         report(vec![declaration(), reference]),
         "typed-ir error V17 (declarations) at @main/entry/0: fn.ref names the declaration @azro_fn_1_b_1_f: a function of another unit has no dynamic entry in this unit"
     );
+    // The declarations are named by the symbols of the ABI: `lifted` and
+    // `point_get` are functions of the unit `b`.
     let lifted = function(
-        "lifted",
+        "azro_fn_1_b_6_lifted",
         &[("env", Type::Function), ("n", Type::Int)],
         Type::Int,
         None,
@@ -566,7 +668,7 @@ fn a_declaration_is_reached_by_a_call_alone() {
                     Some("c"),
                     Some(Type::Function),
                     Op::FnClosure {
-                        callee: FnName::from("lifted"),
+                        callee: FnName::from("azro_fn_1_b_6_lifted"),
                         captured: vec![],
                     },
                 )],
@@ -578,10 +680,10 @@ fn a_declaration_is_reached_by_a_call_alone() {
     );
     assert_eq!(
         report(vec![lifted, closure]),
-        "typed-ir error V17 (declarations) at @main/entry/0: fn.closure names the declaration @lifted: a function of another unit has no body in this unit"
+        "typed-ir error V17 (declarations) at @main/entry/0: fn.closure names the declaration @azro_fn_1_b_6_lifted: a function of another unit has no body in this unit"
     );
     let method = Function {
-        name: FnName::from("point_get"),
+        name: FnName::from("azro_fn_1_b_12_point_5f_get"),
         ..declaration()
     };
     let mut module = module(vec![method]);
@@ -589,11 +691,14 @@ fn a_declaration_is_reached_by_a_call_alone() {
         name: ClassName::from("Point"),
         base: None,
         fields: Vec::new(),
-        methods: vec![("get".to_owned(), FnName::from("point_get"))],
+        methods: vec![(
+            "get".to_owned(),
+            FnName::from("azro_fn_1_b_12_point_5f_get"),
+        )],
     });
     assert_eq!(
         verify_module(&module).expect_err("refused").to_string(),
-        "typed-ir error V17 (declarations) at @Point: the method get of the class @Point names the declaration @point_get: a function of another unit has no dynamic entry in this unit"
+        "typed-ir error V17 (declarations) at @Point: the method get of the class @Point names the declaration @azro_fn_1_b_12_point_5f_get: a function of another unit has no dynamic entry in this unit"
     );
 }
 
@@ -649,3 +754,207 @@ err():
   ret_err
 }
 "##;
+
+/// The declaration of another unit with the result `result`: the same two
+/// parameters, a result and no block.
+fn declaration_returning(result: Type) -> Function {
+    Function {
+        result,
+        ..declaration()
+    }
+}
+
+/// `@sink`, which takes a `str` and returns nothing.
+fn sink() -> Function {
+    function(
+        "sink",
+        &[("s", Type::Str)],
+        Type::None,
+        Some(at(3, 1)),
+        Vec::new(),
+        vec![entry(Vec::new(), ret(None))],
+    )
+}
+
+/// `@main`, which calls `callee` with two ints, writes the result as
+/// `result`, and ends with `tail` after the call.
+fn caller_of(result: Type, callee: &str, tail: Vec<Instruction>) -> Function {
+    let mut instrs = vec![
+        ci("x", 2),
+        ci("y", 3),
+        call("r", callee, &["x", "y"], result),
+    ];
+    instrs.extend(tail);
+    function(
+        "main",
+        &[],
+        Type::None,
+        Some(at(5, 1)),
+        Vec::new(),
+        vec![entry(instrs, ret(None)), err()],
+    )
+}
+
+/// The six comparisons of strings on the result of a call whose written
+/// type is `dynamic`, and the result passed as a `str` argument.
+fn compared_and_passed(callee: &str) -> [Function; 2] {
+    let compared = caller_of(
+        Type::Dynamic,
+        callee,
+        vec![
+            ins(Some("s"), Some(Type::Str), Op::ConstStr("a".to_owned())),
+            ins(
+                Some("c"),
+                None,
+                Op::Binary {
+                    op: BinaryOp::SEq,
+                    lhs: v("r"),
+                    rhs: v("s"),
+                },
+            ),
+        ],
+    );
+    let passed = caller_of(
+        Type::Dynamic,
+        callee,
+        vec![call("t", "sink", &["r"], Type::None)],
+    );
+    [compared, passed]
+}
+
+/// A declaration holds the body of another unit: the string analysis proves
+/// its result a string box on no exit of its own, whatever its declared
+/// result, so the `dynamic` result of a call of it is refused as an operand
+/// of the six comparisons and as a `str` argument, as a parameter of the
+/// caller is (AZ-0309, the finding F1 of AZ-0303).
+#[test]
+fn the_result_of_a_call_of_a_declaration_is_a_string_box_on_no_exit() {
+    for result in [Type::Dynamic, Type::Union(vec![Type::Str, Type::Int])] {
+        let declaration = declaration_returning(result);
+        let program = module(vec![declaration.clone()]);
+        let plans = ModuleStrings::new(&program);
+        let plan = plans.plan(&declaration);
+        assert!(
+            !plan.result_is_string,
+            "a declaration returns a string box on no exit of its own"
+        );
+        assert!(!plan.result_may_be_built);
+    }
+    let declaration = declaration_returning(Type::Dynamic);
+    let [compared, passed] = compared_and_passed("azro_fn_1_b_1_f");
+    let program = module(vec![declaration.clone(), sink(), compared.clone()]);
+    let plans = ModuleStrings::new(&program);
+    assert!(
+        !plans.plan(&compared).is_string_box(&v("r")),
+        "the analysis proves nothing about the result of the call"
+    );
+    assert_eq!(
+        verify_module(&program)
+            .expect_err("the result of the call is not a string box")
+            .to_string(),
+        "typed-ir error V2 (operand types) at @main/entry/4: seq needs a string box for operand \
+         1: r is dynamic, defined by `call` at @main/entry/2; a dynamic operand of a comparison \
+         of strings must be a string box on every edge"
+    );
+    let program = module(vec![declaration, sink(), passed]);
+    assert_eq!(
+        verify_module(&program)
+            .expect_err("the result of the call is not a string box")
+            .to_string(),
+        "typed-ir error V2 (operand types) at @main/entry/3: call needs str for argument 1 and \
+         got dynamic: r is dynamic, defined by `call` at @main/entry/2; a dynamic argument of a \
+         parameter annotated `str` must be a string box on every edge"
+    );
+}
+
+/// A declaration whose declared result is `str` may return a built string,
+/// as a parameter typed `str` may: the result of its call is admitted as a
+/// `str` argument and the lowering compares it through R22; it is a string
+/// box on no exit of its own, so no caller proves a box of it (AZ-0309).
+#[test]
+fn a_declaration_whose_result_is_str_may_return_a_built_string() {
+    let declaration = declaration_returning(Type::Str);
+    let caller = caller_of(
+        Type::Str,
+        "azro_fn_1_b_1_f",
+        vec![call("t", "sink", &["r"], Type::None)],
+    );
+    let program = module(vec![declaration.clone(), sink(), caller.clone()]);
+    let plans = ModuleStrings::new(&program);
+    let plan = plans.plan(&declaration);
+    assert!(
+        !plan.result_is_string,
+        "a declaration returns a string box on no exit of its own"
+    );
+    assert!(
+        plan.result_may_be_built,
+        "a declaration whose result is `str` may return a built string"
+    );
+    let plan = plans.plan(&caller);
+    assert!(
+        plan.built.contains("r"),
+        "the result of the call may be a built string for its caller"
+    );
+    assert!(
+        !plan.is_string_box(&v("r")),
+        "nothing proves the result of the call a string box for its caller"
+    );
+    verify_module(&program).expect("a `str` result is admitted as a `str` argument");
+}
+
+/// A declaration holds the body of another unit, which the set of the
+/// managed functions does not read: nothing proves that the body does no
+/// work of the collector, so a declaration stands in the set and the two
+/// refusals of a `mem explicit` function read its call as the call of a
+/// managed callee, the callee named by the call (AZ-0309, the finding F2 of
+/// AZ-0303). A definition of scalars alone stays out of the set, as before.
+#[test]
+fn a_declaration_is_a_managed_callee() {
+    // The caller returns what the callee returns: a scalar, so the call is
+    // not a managed instruction by its result.
+    let int_caller = |name: &str, callee: &str| {
+        function(
+            name,
+            &[],
+            Type::Int,
+            Some(at(5, 1)),
+            Vec::new(),
+            vec![
+                entry(
+                    vec![
+                        ci("x", 2),
+                        ci("y", 3),
+                        call("r", callee, &["x", "y"], Type::Int),
+                    ],
+                    ret(Some("r")),
+                ),
+                err(),
+            ],
+        )
+    };
+    let declaration = declaration();
+    let explicit = int_caller("h", "azro_fn_1_b_1_f");
+    let clean_caller = int_caller("g", "f");
+    let program = module(vec![
+        declaration.clone(),
+        definition(),
+        explicit.clone(),
+        clean_caller.clone(),
+    ]);
+    verify_module(&program).expect("the module verifies");
+    let managed = managed_functions(&program.functions);
+    assert_eq!(managed, BTreeSet::from(["azro_fn_1_b_1_f", "h"]));
+    for (caller, refused) in [(&explicit, true), (&clean_caller, false)] {
+        let call = &caller.blocks[0].instrs[2];
+        let Op::Call { callee, .. } = &call.op else {
+            panic!("the call in @{}", caller.name.as_str());
+        };
+        assert_eq!(
+            calls_managed_function(call, &managed),
+            refused,
+            "the call of {} in @{}",
+            callee.as_str(),
+            caller.name.as_str()
+        );
+    }
+}
