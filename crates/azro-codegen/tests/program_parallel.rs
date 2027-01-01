@@ -189,10 +189,7 @@ fn with_several_jobs_the_refusal_of_the_lowest_index_is_returned() {
                 && instruction.ends_with(" is not proved a string box on every edge"),
             "{jobs} jobs: {instruction}"
         );
-        assert!(
-            !output.exists(),
-            "{jobs} jobs: no executable is written"
-        );
+        assert!(!output.exists(), "{jobs} jobs: no executable is written");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
