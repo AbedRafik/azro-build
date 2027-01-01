@@ -15,7 +15,9 @@
 //! proof evidence of the admitted file and translates it as an ordinary file.
 //! A command that ran the gate itself to show its report (`azroc run`,
 //! `azroc build`) hands that report to [`translate_admitted`]: the file goes
-//! through the gate once.
+//! through the gate once. A unit of a program, whose imports name other
+//! units, is translated by [`translate_unit`] with the bindings the caller
+//! resolved (AZ-0306).
 
 pub mod clauses;
 pub mod lines;
@@ -35,9 +37,14 @@ use azro_ir::{Function, Op, SlotDecl, Type, ValueId};
 use azro_ownership::Analysis;
 
 use lines::Lines;
+use translate::file_imports::FileImports;
 use translate::{
-    Imports, ModuleBinding, Refusal, check_signature, implicit_parameters, stub, translate_function,
+    BoundImports, ModuleBinding, Refusal, check_signature, implicit_parameters, stub,
+    translate_function,
 };
+
+pub use translate::file_imports::{Entry, Imports, Interface};
+pub use translate::is_known_module;
 
 /// How many times the gate ([`verify_module`]) ran in this process. The tests
 /// of the single verification read it: a route that verified a file twice
@@ -633,8 +640,10 @@ fn erased_admitted<'a>(
 /// body `@module`, the last function as the fixtures of the backend are. An
 /// import statement at the top level binds a name for the file and is never
 /// translated ([`translate::Imported`], AZ-0121); one of a module the native
-/// path does not know is refused where it stands, by name. An `export name`
-/// statement at the top level that names a function of the file is recorded
+/// path does not know is refused where it stands, by name. An import of a
+/// unit of the program is translated by [`translate_unit`] alone. An
+/// `export name` statement at the top level that names a function of the file
+/// is recorded
 /// in [`TranslatedModule::exports`] and is never translated (AZ-0304); one
 /// that names anything else is refused where it stands, by name. A
 /// construct outside the subset gives one diagnostic per function that holds
@@ -672,18 +681,69 @@ pub fn translate_module_with_ownership(
     name: &str,
     source: &str,
 ) -> Result<TranslatedModule, TranslateError> {
+    translate_unit(module, name, source, &Imports::none())
+}
+
+/// The module of a verified file as the native entry translates it: a
+/// verified file goes through the gate first and is erased when admitted
+/// (decisions D0019 and D0022), an ordinary file is translated as it is.
+fn admitted_module<'a>(
+    module: &'a Module,
+    source: &str,
+) -> Result<Cow<'a, Module>, TranslationDiagnostic> {
+    if !module.verification().is_verified {
+        return Ok(Cow::Borrowed(module));
+    }
+    // The gate, before anything is translated or erased. The commands
+    // verify with the edition they open; the same edition decides here.
+    let edition = Edition::open_default();
+    let report = verify_module(module, &edition, source);
+    erased_admitted(module, &report)
+}
+
+/// Translates a unit of a program: a file whose `import` statements may name
+/// other units of the program, as [`translate_module_with_ownership`]
+/// translates a file alone (the gate of a verified file, the functions, the
+/// `mem explicit` functions, the exports and the refusals are the same).
+///
+/// `imports` is what the caller resolved for this unit (AZ-0306; the rules
+/// R-IMP1, R-V3 and R-I1 of the multi-file build). An `import` whose bound
+/// name is a key of [`Imports::modules`] binds that unit: `c.f(args)` is a
+/// call of the function `f` its interface lists, and the Typed IR of this
+/// unit gains the declaration of `f`, a function without block named by the
+/// mangled symbol of `f` in its unit, with the signature of the interface. A
+/// `from` import whose bound name is a key of [`Imports::names`] binds the
+/// function it names in that unit, and `g(args)` calls the same declaration.
+/// An import statement that names no unit of `imports` is decided as it is
+/// without the units: a built-in module binds its name, any other module is
+/// refused by name.
+///
+/// Refused by name, where it stands: a `from` import of a function its unit
+/// does not export (E-IMPORT-NOT-EXPORTED), a reference `c.f` to one, a use
+/// of an imported function as a value, and the body of a unit, imported or
+/// called from the source. When `imports.entry` is true and
+/// [`Imports::bodies`] is not empty, the module body of the unit begins
+/// with one call of the body of each unit named there, in order, each to
+/// the declaration of that body; a unit that is not the entry calls none.
+/// The declarations come before the module body in
+/// [`TranslatedModule::module`], in the sorted order of their symbols, and
+/// the Typed IR verifies ([`verify_translated`]).
+///
+/// The caller translates each unit of the program in the order the
+/// discovery gives them (the dependencies first), hands the interface of
+/// each unit to the units that import it, and hands the entry the module
+/// names of the bodies of every other unit. Nothing is lowered, linked or
+/// run here.
+pub fn translate_unit(
+    module: &Module,
+    name: &str,
+    source: &str,
+    imports: &Imports,
+) -> Result<TranslatedModule, TranslateError> {
     let lines = Lines::new(source);
-    let module: Cow<'_, Module> = if module.verification().is_verified {
-        // The gate, before anything is translated or erased. The commands
-        // verify with the edition they open; the same edition decides here.
-        let edition = Edition::open_default();
-        let report = verify_module(module, &edition, source);
-        erased_admitted(module, &report)
-            .map_err(|diagnostic| TranslateError::Outside(vec![diagnostic]))?
-    } else {
-        Cow::Borrowed(module)
-    };
-    translate_plain(&module, name, source, &lines)
+    let module = admitted_module(module, source)
+        .map_err(|diagnostic| TranslateError::Outside(vec![diagnostic]))?;
+    translate_plain(&module, name, source, &lines, imports)
 }
 
 /// Translates a file whose verification the caller already ran: the entry of
@@ -714,7 +774,7 @@ pub fn translate_admitted(
     } else {
         Cow::Borrowed(module)
     };
-    translate_plain(&module, name, source, &lines)
+    translate_plain(&module, name, source, &lines, &Imports::none())
         .map_err(|error| error.diagnostics(&lines))
         .map(|translated| translated.module)
 }
@@ -753,11 +813,14 @@ fn top_level_outside(module: &Module, body: &[Stmt], mut outside: Outside) -> Ou
 /// when it falls on an import (AZ-0121; the decision (372) of the Director):
 /// the body translates as a function, which names the statement as inside
 /// one; an import inside a block of the top level is named as the gate names
-/// it ([`translate::describe_import_at`]), with the refusal of the import
+/// it ([`translate::describe_import_at`]; for a unit of the program,
+/// [`translate::describe_unit_import_at`]), with the refusal of the import
 /// itself when the native path refuses it. Any other construct keeps the
 /// name of the translation of a function body.
-fn import_outside(body: &[Stmt], mut outside: Outside) -> Outside {
-    if let Some(construct) = translate::describe_import_at(body, outside.span) {
+fn import_outside(body: &[Stmt], mut outside: Outside, imports: &Imports) -> Outside {
+    if let Some(construct) = translate::describe_unit_import_at(body, outside.span, imports)
+        .or_else(|| translate::describe_import_at(body, outside.span))
+    {
         outside.construct = construct;
     }
     outside
@@ -815,6 +878,7 @@ fn translate_plain(
     name: &str,
     source: &str,
     lines: &Lines,
+    imports: &Imports,
 ) -> Result<TranslatedModule, TranslateError> {
     let mut diagnostics = Vec::new();
     let at_file = |construct: &str, span: Span| {
@@ -848,12 +912,16 @@ fn translate_plain(
     // binding of the translation, never an instruction. An import the native
     // path refuses is refused here, where it stands, before anything
     // translates.
-    let mut imports: Imports = BTreeMap::new();
+    let mut bound: BoundImports = BTreeMap::new();
+    // The names the import statements of the top level bind to the units of
+    // the program (AZ-0306): the caller resolved them in `imports`; a
+    // statement that names a unit of it binds that unit here.
+    let mut units = FileImports::default();
     // The functions of the file its `export` statements mark (AZ-0304): the
     // decision on each statement is taken by the names of the top level,
     // built once here.
     let mut exports: BTreeSet<String> = BTreeSet::new();
-    let exported = translate::ExportNames::of(module);
+    let mut exported = translate::ExportNames::of(module);
     for stmt in &module.stmts {
         match &stmt.node {
             StmtKind::FnDef(def) => {
@@ -883,11 +951,21 @@ fn translate_plain(
                 spans.push(stmt.span);
             }
             StmtKind::Import { .. } | StmtKind::FromImport { .. } => {
-                match translate::imported(stmt) {
-                    Ok((name, imported)) => {
-                        imports.insert(name, imported);
+                // A statement that names a unit of the program binds it
+                // (AZ-0306); one that names none binds a built-in module or
+                // is refused, as before.
+                match translate::file_imports::binding(stmt, imports) {
+                    Some(Ok(binding)) => {
+                        exported.bind_import(binding.name());
+                        units.record(&binding);
                     }
-                    Err(construct) => diagnostics.push(at_file(&construct, stmt.span)),
+                    Some(Err(construct)) => diagnostics.push(at_file(&construct, stmt.span)),
+                    None => match translate::imported(stmt) {
+                        Ok((name, imported)) => {
+                            bound.insert(name, imported);
+                        }
+                        Err(construct) => diagnostics.push(at_file(&construct, stmt.span)),
+                    },
                 }
             }
             // An export statement (AZ-0304): the function of the file it
@@ -961,6 +1039,9 @@ fn translate_plain(
         .collect();
     let mut results: HashMap<String, Type> = HashMap::new();
     let mut functions: Vec<Function> = Vec::new();
+    // The declarations of the functions of other units the unit calls
+    // (AZ-0306, R-IMP1): one per symbol, in the sorted order of the symbols.
+    let mut declarations: BTreeMap<String, Function> = BTreeMap::new();
     let mut explicit: BTreeMap<String, ExplicitFunction> = BTreeMap::new();
     // The module-level bindings a function may read (AZ-0149), with the type
     // of their value: those of the module body, translated as the native
@@ -979,8 +1060,17 @@ fn translate_plain(
         let settled = pass == defs.len() + 1;
         let mut next = HashMap::new();
         functions.clear();
+        declarations.clear();
         explicit.clear();
-        bindings = module_binding_types(module, source, lines, &imports, &results, &classes);
+        bindings = module_binding_types(
+            module,
+            source,
+            lines,
+            &bound,
+            Some(&units),
+            &results,
+            &classes,
+        );
         for (def, span, method) in &entries {
             // Every function of the file is a callee: a function calls itself
             // and the functions defined after it (mutual recursion).
@@ -1004,7 +1094,8 @@ fn translate_plain(
                     def.mem_explicit.is_some(),
                     &dict_callees,
                     &dict_params,
-                    &imports,
+                    &bound,
+                    Some(&units),
                     &bindings,
                     Some(&classes),
                 )
@@ -1021,6 +1112,11 @@ fn translate_plain(
                     // The functions lifted from the lambdas of the body
                     // (AZ-0066, slice 1) are functions of the module.
                     functions.extend(translated.lambdas);
+                    for declaration in translated.declarations {
+                        declarations
+                            .entry(declaration.name.as_str().to_owned())
+                            .or_insert(declaration);
+                    }
                 }
                 Err(refusal) => match refusal {
                     Refusal::Outside(outside) => {
@@ -1082,15 +1178,27 @@ fn translate_plain(
         false,
         &dict_callees,
         &dict_params,
-        &imports,
+        &bound,
+        Some(&units),
         &read,
         Some(&classes),
     ) {
         Ok(translated) if translated.function.result == Type::None => {
-            functions.push(translated.function);
+            let mut body = translated.function;
+            // The entry runs the bodies of the other units of the program
+            // before its own statements (AZ-0306, R-I1).
+            if imports.entry {
+                translate::file_imports::call_bodies(&mut body, &imports.bodies, &mut declarations);
+            }
+            functions.push(body);
             // The functions lifted from the lambdas of the top level
             // (AZ-0066, slice 1).
             functions.extend(translated.lambdas);
+            for declaration in translated.declarations {
+                declarations
+                    .entry(declaration.name.as_str().to_owned())
+                    .or_insert(declaration);
+            }
         }
         Ok(_) => diagnostics.push(at_file(
             "a `return` with a value at the top level of the file",
@@ -1099,7 +1207,7 @@ fn translate_plain(
         Err(Refusal::Outside(outside)) => {
             // An import inside a block of the top level is named as the gate
             // names it (AZ-0121), so that the two entries name it alike.
-            let outside = import_outside(&module_def.body, outside);
+            let outside = import_outside(&module_def.body, outside, imports);
             diagnostics.push(TranslationDiagnostic::new(MODULE_BODY, outside, lines));
         }
         Err(Refusal::Ownership(_)) => unreachable!("the module body is never under the modifier"),
@@ -1130,6 +1238,13 @@ fn translate_plain(
     if !diagnostics.is_empty() {
         return Err(TranslateError::Outside(diagnostics));
     }
+    // The declarations precede the module body, which stays the last
+    // function, as the fixtures of the backend read it.
+    let at_body = functions
+        .iter()
+        .position(|function| function.name.as_str() == MODULE_BODY)
+        .unwrap_or(functions.len());
+    functions.splice(at_body..at_body, declarations.into_values());
     Ok(TranslatedModule {
         module: azro_ir::Module {
             classes: classes.descriptors,
@@ -1162,7 +1277,8 @@ fn module_binding_types(
     module: &Module,
     source: &str,
     lines: &Lines,
-    imports: &Imports,
+    imports: &BoundImports,
+    units: Option<&FileImports>,
     results: &HashMap<String, Type>,
     classes: &translate::Classes,
 ) -> HashMap<String, ModuleBinding> {
@@ -1199,6 +1315,7 @@ fn module_binding_types(
         &dict_callees,
         &HashMap::new(),
         imports,
+        units,
         &HashMap::new(),
         Some(classes),
     ) else {
