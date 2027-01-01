@@ -364,6 +364,10 @@ use explicit::{
     mem_exit, mem_managed,
 };
 use script::{Script, ownership_body};
+/// The second pass of the string analysis, over the module
+/// (`string_paths::refuse_unproven_call_results`, AZ-0336): the hook
+/// `translate_plain` calls once every function of the module is translated.
+pub(crate) use string_paths::refuse_unproven_call_results;
 
 use describe::{
     describe_explicit_expr, describe_type, explicit_statement, explicit_type, type_text,
