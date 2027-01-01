@@ -505,6 +505,10 @@ struct Abi<'ctx> {
     str_split: FunctionValue<'ctx>,
     str_find: FunctionValue<'ctx>,
     str_ord: FunctionValue<'ctx>,
+    /// R64 and R65 (AZ-0342): the string of a code point and the hexadecimal
+    /// of an `int`.
+    int_chr: Option<FunctionValue<'ctx>>,
+    int_hex: Option<FunctionValue<'ctx>>,
     /// R56 to R59 (AZ-0165): the keys of a dict, the name of a kind, the
     /// conversions to an `int` and to a `float`.
     dict_keys: Option<FunctionValue<'ctx>>,
@@ -1148,6 +1152,8 @@ impl<'ctx> Abi<'ctx> {
             str_split,
             str_find,
             str_ord,
+            int_chr: None,
+            int_hex: None,
             dict_keys: None,
             type_name: None,
             str_parse_int: None,
@@ -1228,6 +1234,8 @@ fn raises(op: &Op) -> bool {
             | Op::StrSplit { .. }
             | Op::StrFind { .. }
             | Op::StrOrd { .. }
+            | Op::IntChr { .. }
+            | Op::IntHex { .. }
             | Op::DictKeys { .. }
             | Op::TypeName { .. }
             | Op::StrParseInt { .. }
@@ -1675,6 +1683,27 @@ pub fn lower_module_with_role<'ctx>(
         ));
         abi.str_parse_float = Some(module.add_function(
             abi::R59_STR_PARSE_FLOAT,
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
+            None,
+        ));
+        abi.str_parse_float = Some(module.add_function(
+            abi::R59_STR_PARSE_FLOAT,
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
+            None,
+        ));
+    }
+    // R64 and R65 (AZ-0342): the string of a code point and the hexadecimal
+    // of an `int`.
+    {
+        let ptr = BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default()));
+        let status = Some(BasicTypeEnum::IntType(abi.i32));
+        abi.int_chr = Some(module.add_function(
+            abi::R64_INT_CHR,
+            Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
+            None,
+        ));
+        abi.int_hex = Some(module.add_function(
+            abi::R65_INT_HEX,
             Abi::fn_type(&abi.void, &[ptr, ptr, ptr], status),
             None,
         ));
@@ -3478,6 +3507,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     // The keys of a dict and the name of a kind carry a handle the function releases (AZ-0165).
                     (Op::DictKeys { .. }, _) => true,
                     (Op::TypeName { .. }, _) => true,
+                    // The string of a code point and the hexadecimal of an int
+                    // are managed strings whose handle the function releases (AZ-0342).
+                    (Op::IntChr { .. } | Op::IntHex { .. }, _) => true,
                     (Op::Call { .. }, Some(Type::Str)) => self.plan.built.contains(result.as_str()),
                     // The box a call through a value returns may carry a
                     // handle (AZ-0066).
@@ -7247,6 +7279,19 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             // The code point of the first scalar value (AZ-0325): R63.
             Op::StrOrd { string } => {
                 let value = self.str_ord(string, &name, position)?;
+                define(self, value);
+            }
+            // The string of a code point and the hexadecimal of an int
+            // (AZ-0342): R64 and R65, a managed string whose handle the
+            // function releases.
+            Op::IntChr { operand } => {
+                let value =
+                    self.boxed_service(result, operand, "int.chr", self.abi.int_chr, position)?;
+                define(self, value);
+            }
+            Op::IntHex { operand } => {
+                let value =
+                    self.boxed_service(result, operand, "int.hex", self.abi.int_hex, position)?;
                 define(self, value);
             }
             // The conversions of the built-ins (AZ-0165): R56 to R59.

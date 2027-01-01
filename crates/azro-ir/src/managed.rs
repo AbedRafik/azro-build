@@ -49,6 +49,9 @@ pub fn is_managed_instruction(instruction: &Instruction) -> bool {
             | Op::StrSplit { .. }
             | Op::StrFind { .. }
             | Op::StrOrd { .. }
+            // R64 and R65 return a status (AZ-0342) and build a managed string.
+            | Op::IntChr { .. }
+            | Op::IntHex { .. }
             | Op::DictKeys { .. }
             | Op::TypeName { .. }
             | Op::ListNew { .. }

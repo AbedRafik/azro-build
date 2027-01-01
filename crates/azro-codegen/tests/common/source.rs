@@ -98,6 +98,8 @@ pub const ACCEPTED_L1: &[&str] = &[
     "for_dict",
     // The code point of the first scalar value of a string (AZ-0325).
     "string_escape_forms",
+    // The string of a code point and the hexadecimal of an int (AZ-0342).
+    "builtin_chr_hex",
     "syntax_type_and_conversion",
     "string_comparisons",
     "string_literals",

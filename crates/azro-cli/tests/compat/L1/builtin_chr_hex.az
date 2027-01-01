@@ -1,0 +1,19 @@
+# Freezes the built-ins chr(n) and hex(n) on the native path (card AZ-0342): chr(n) is the
+# string of the UTF-8 encoding of the code point n; hex(n) is 0x and the lowercase
+# hexadecimal of the magnitude, with a leading - for a negative n. The recording is
+# written from that contract, not from a run of the retired interpreter.
+print(chr(65))
+print(hex(255))
+? chr(233)
+? chr(8364)
+? chr(1114111)
+? hex(0)
+? hex(16)
+? hex(9223372036854775807)
+? hex(-1)
+? hex(-255)
+n = 100
+? chr(n)
+? hex(n)
+? ord(chr(66))
+? len(chr(233))

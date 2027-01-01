@@ -12,7 +12,8 @@ use azro_ast::{Expr, ExprKind, Span};
 use azro_ir::{Op, Type, UnaryOp as IrUnaryOp, ValueId};
 
 use super::{
-    Builder, INT_CONVERSION, ORD, STR_CONVERSION, Script, TYPE_NAME, describe_type, mem_managed,
+    Builder, CHR, HEX, INT_CONVERSION, ORD, STR_CONVERSION, Script, TYPE_NAME, describe_type,
+    mem_managed,
 };
 use crate::Outside;
 
@@ -191,6 +192,68 @@ impl<'a> Builder<'a> {
             }
         };
         Ok(self.compute_typed("t", Op::StrOrd { string }, Type::Int, span))
+    }
+
+    /// `chr(n)` (AZ-0342): the string of the UTF-8 encoding of the code point
+    /// `n`, `int.chr` (R64), as a new managed string box.
+    pub(super) fn chr_conversion(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.int_string(args, CHR, |operand| Op::IntChr { operand }, span, script)
+    }
+
+    /// `hex(n)` (AZ-0342): `0x` and the lowercase hexadecimal of the magnitude
+    /// of `n`, `int.hex` (R65), as a new managed string box.
+    pub(super) fn hex_conversion(
+        &mut self,
+        args: &[Expr],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        self.int_string(args, HEX, |operand| Op::IntHex { operand }, span, script)
+    }
+
+    /// The body `chr` and `hex` share (AZ-0342): the form `op` of the Typed IR
+    /// on the box of the one argument. An `int` is boxed for the service; a box
+    /// of the file is taken as it is, and the service refuses a box of another
+    /// kind at run time; anything else is refused by name. Inside a `mem
+    /// explicit` function the call is refused by name: the service builds a
+    /// managed string.
+    fn int_string(
+        &mut self,
+        args: &[Expr],
+        name: &str,
+        op: fn(ValueId) -> Op,
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let [arg] = args else {
+            return Err(Outside::new(
+                &format!(
+                    "a call of `{name}` with {} arguments, where it takes one",
+                    args.len()
+                ),
+                span,
+            ));
+        };
+        if self.explicit {
+            return Err(mem_managed(&format!("a call of `{name}`"), span));
+        }
+        let value = self.expr(arg, script)?;
+        let operand = match self.type_of(&value) {
+            Type::Int => self.boxed(&value, span),
+            Type::Dynamic if self.is_box(&value) => value,
+            ty => {
+                return Err(Outside::new(
+                    &format!("`{name}` of {}", describe_type(&ty)),
+                    span,
+                ));
+            }
+        };
+        Ok(self.compute_typed("t", op(operand), Type::Dynamic, span))
     }
 
     /// The `str.parse_float` of the box `operand` (R59): the string case of

@@ -551,6 +551,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "string_escape_forms",
         "accepted from source by the native entry (AZ-0325): `ord(s)` is the code point of the first scalar value of the string through R63, so the six escape forms and the characters they name answer the recording; the case runs against its recording",
     ),
+    (
+        "builtin_chr_hex",
+        "accepted from source by the native entry (AZ-0342): `chr(n)` is the string of the UTF-8 encoding of the code point through R64 and `hex(n)` is `0x` and the lowercase hexadecimal of the magnitude through R65, a negative int with a leading `-`; its recording is written from that contract and not from a run of the retired interpreter, whose `hex` of a negative int was its two's complement; the case runs against its recording",
+    ),
 ];
 
 /// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a
@@ -972,6 +976,59 @@ fn the_counter_of_the_reference_counts_to_three() {
     assert_eq!(status, "ok\n");
 }
 
+/// The case `builtin_chr_hex` (AZ-0342): a case of L1 the native entry
+/// compiles from source, accepted once and refused by no list; its recording
+/// is written from the contract — `chr(n)` prints the UTF-8 encoding of the
+/// code point, `hex(n)` prints `0x` and the lowercase hexadecimal of the
+/// magnitude, a negative int with a leading `-` — and not from a run of the
+/// retired interpreter, whose `hex` of a negative int was its two's
+/// complement; its status is `ok`. The native run of the feature job is the
+/// proof.
+#[test]
+fn the_case_of_chr_and_hex_is_a_case_of_l1_recorded_from_the_contract() {
+    let case = "builtin_chr_hex";
+    let l1 = l1_dir();
+    assert!(cases(&l1).contains(case), "{case} is a case of L1");
+    assert!(
+        source::ACCEPTED_L1.contains(&case),
+        "{case} is in `ACCEPTED_L1`"
+    );
+    assert_eq!(
+        SOURCE_ONLY_L1
+            .iter()
+            .filter(|(name, _)| *name == case)
+            .count(),
+        1,
+        "{case} is accepted from source once"
+    );
+    for refused in [REFUSED_L0, REFUSED_L1] {
+        assert!(
+            !refused.iter().any(|entry| entry.name == case),
+            "{case} is refused by no list"
+        );
+    }
+    let read = |extension: &str| {
+        std::fs::read_to_string(l1.join(format!("{case}{extension}")))
+            .unwrap_or_else(|error| panic!("{case}{extension}: {error}"))
+            .replace('\r', "")
+    };
+    assert_eq!(read(".status"), "ok\n");
+    assert_eq!(
+        read(".out"),
+        "A\n0xff\n\u{E9}\n\u{20AC}\n\u{10FFFF}\n0x0\n0x10\n0x7fffffffffffffff\n-0x1\n-0xff\nd\n\
+         0x64\n66\n1\n"
+    );
+    let source = read(".az");
+    for written in [
+        "print(chr(65))\n",
+        "print(hex(255))\n",
+        "? hex(-255)\n",
+        "? ord(chr(66))\n",
+    ] {
+        assert!(source.contains(written), "{written:?} in {source}");
+    }
+}
+
 /// The case `fn_str_result_interpolation` (AZ-0199, the decision (554)): its
 /// recording is written from the reference — the call prints `Hello, Ann` —
 /// and its status is `ok`; the native run of the feature job is the proof.
@@ -1220,7 +1277,9 @@ macro_rules! reason {
 
 reason! {
     a_call_with_a_wrong_number_of_arguments_is_refused => ARITY, "arity", ["fn add(a, b)\n    a + b\n? add(2)\n", 3, 3];
-    a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3, "? chr(65)\n", 1, 3];
+    // `chr(65)` left this reason with AZ-0342: a reason is carried by a case
+    // alone, so the written program names a built-in that stays undefined.
+    a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3, "? abs(-1)\n", 1, 3];
     a_function_defined_after_a_binding_of_its_name_is_refused => DEFINED_AFTER_BINDING, "defined_after_binding", ["h = 5\nfn h()\n    return 1\n? h()\n", 2, 1];
     a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];
     the_operator_plus_on_a_str_is_refused => PLUS_ON_STR, "plus_on_str", ["? 1 + \"1\"\n", 1, 3, "? \"a\" + 1\n", 1, 3];
