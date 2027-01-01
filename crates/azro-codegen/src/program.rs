@@ -357,11 +357,14 @@ fn translate_discovered(
                 gate: Some(report),
             }) => translate_unit_admitted(module, &unit.module_name, source, &imports, report)
                 .map_err(refused),
+            // Without the report of a gate, the entry goes through the gate
+            // inside its translation, as before: the routes that hold no
+            // report keep the refusal of the translation.
             Some(Given {
                 source,
                 module,
                 gate: None,
-            }) => gate_and_translate(module, &unit.module_name, source, &imports, &file),
+            }) => translate_unit(module, &unit.module_name, source, &imports).map_err(refused),
             None => read_unit(&file, unit, &imports),
         }?;
         let interface = if is_entry {

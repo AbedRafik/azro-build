@@ -1022,7 +1022,7 @@ fn empty_function(name: &str, lines: &Lines) -> (Function, azro_ownership::Body)
         is_async: false,
         contracts: Vec::new(),
     };
-    let translated = translate::translate_function(&def, Span::new(0, 0), Vec::new(), &[], lines)
+    let translated = translate_function(&def, Span::new(0, 0), Vec::new(), &[], lines)
         .expect("a function without a body is inside the fragment");
     (translated.function, translated.ownership)
 }
