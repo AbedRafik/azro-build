@@ -16,8 +16,9 @@
 //! with an error returns no unit, a program with a warning alone is returned
 //! with its warnings (R-R5). A dependency cycle, a unit importing itself
 //! included, is refused (R-C1), as are two statements binding one name
-//! (R-R3), one file under two module names (R-R4) and a top-level function
-//! named `module` (R-V5).
+//! (R-R3), one file under two module names (R-R4), a top-level function
+//! named `module` (R-V5) and a top-level name that starts with the prefix of
+//! the declarations of the imported functions (R-IMP1).
 //!
 //! The slice reads no object, no interface and no visibility: whether an
 //! imported declaration is exported is not decided here.
@@ -46,8 +47,16 @@ pub const E_MODULE_DUPLICATE: &str = "E-MODULE-DUPLICATE";
 /// A dependency cycle, a unit importing itself included (R-C1).
 pub const E_IMPORT_CYCLE: &str = "E-IMPORT-CYCLE";
 /// A top-level function is named `module`, the name of the body of a unit
-/// (R-V5).
+/// (R-V5), or a top-level name starts with [`RESERVED_PREFIX`] (R-IMP1).
 pub const E_RESERVED_NAME: &str = "E-RESERVED-NAME";
+/// The prefix of every mangled declaration of a program: the symbol the ABI
+/// gives a function of a unit under its module starts with it, as
+/// `azro_fn_1_x_6_double` names `double` of the unit `x`. The discovery
+/// refuses every top-level name of a unit that starts with it
+/// ([`E_RESERVED_NAME`], R-IMP1): a function of that name would meet the
+/// declaration of an imported function, since a call is looked up by the
+/// name of its callee.
+pub const RESERVED_PREFIX: &str = "azro_fn_";
 /// The lexer or the parser refuses a unit.
 pub const E_PARSE: &str = "E-PARSE";
 /// A unit of the program cannot be read as UTF-8 text.
@@ -181,7 +190,8 @@ impl fmt::Display for Diagnostic {
 /// Every error of the discovery, sorted: the entry refused, a unit that
 /// cannot be read or parsed, an import path that leaves the root or names
 /// no file, a name bound twice, one file under two module names, a function
-/// named `module` or a dependency cycle.
+/// named `module`, a name that starts with the prefix of the mangled
+/// declarations or a dependency cycle.
 pub fn discover(entry: &Path) -> Result<Program, Vec<Diagnostic>> {
     let walked = walk(entry)?;
     let mut diagnostics = walked.diagnostics;

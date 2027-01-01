@@ -21,7 +21,7 @@ use azro_codegen::program::{
 use azro_codegen::units::{E_ENTRY, E_IMPORT_UNRESOLVED, W_IMPORT_CANDIDATES};
 use azro_ir::{Function, Op, Type};
 use azro_verify_pipeline::{
-    Declared, Edition, MODULE_BODY, TranslateError, TranslationDiagnostic, gate_runs,
+    Declared, Edition, Imports, MODULE_BODY, TranslateError, TranslationDiagnostic, gate_runs,
     verify_module, verify_module_in_program,
 };
 
@@ -372,7 +372,146 @@ fn a_name_a_unit_does_not_export_refuses_the_program_and_names_the_file_of_the_r
                 && text.contains("E-IMPORT-NOT-EXPORTED"),
             "{text}"
         );
+        // The note lists the exported names of the module (R-R2).
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic
+                .message
+                .ends_with("\n  the module `util` exports `double`")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            text.contains("\n  the module `util` exports `double`"),
+            "{text}"
+        );
     }
+}
+
+/// The note of E-IMPORT-NOT-EXPORTED lists the exported names of the module
+/// in the order of its interface, or says that the module exports nothing
+/// (R-R2): one line after the message, indented by two spaces, at the `from`
+/// import and at a reference through a module binding alike. The body of
+/// the unit is not an exported name.
+#[test]
+fn the_note_of_a_name_a_unit_does_not_export_lists_the_exported_names_of_the_module() {
+    for (unit, note) in [
+        (
+            "fn zeta():\n    1\n\nfn alpha():\n    2\n\nfn hidden():\n    3\n\nexport zeta\nexport \
+             alpha\n",
+            "the module `util` exports `alpha` and `zeta`",
+        ),
+        ("fn hidden():\n    7\n", "the module `util` exports nothing"),
+    ] {
+        for main in [
+            "from util import hidden\n\n? hidden(1)\n",
+            "import util\n\n? util.hidden(1)\n",
+        ] {
+            let project = Project::new("not-exported-note");
+            project.write("util.az", unit);
+            project.write("main.az", main);
+            let error = refused(&project.entry());
+            let (_, diagnostics) = translated_unit(&error);
+            let diagnostic = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.message.contains("E-IMPORT-NOT-EXPORTED"))
+                .expect("the refusal of the name");
+            assert_eq!(
+                diagnostic.message,
+                format!(
+                    "the function `hidden` of the module `util`, which does not export it: a module \
+                     exports its functions by `export` (E-IMPORT-NOT-EXPORTED)\n  {note}"
+                ),
+                "{unit:?} / {main:?}"
+            );
+            // The rendered error writes the note on the line after its
+            // message, indented by two spaces.
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("(E-IMPORT-NOT-EXPORTED)\n  {note}")),
+                "{error}"
+            );
+        }
+    }
+}
+
+/// A local of a function that hides a module binding of the unit hides it
+/// in its scope, and the translation warns without refusing (the choice 19
+/// of the design): one warning per parameter and per statement that binds
+/// such a local, whose note names the hidden binding and the import
+/// statement that binds it. A function without such a local, and a local
+/// that hides a name a `from` import binds, give none.
+#[test]
+fn a_local_that_hides_a_module_binding_of_the_unit_warns_and_refuses_nothing() {
+    let project = Project::new("hidden-module-binding");
+    project.write(
+        "util.az",
+        "fn greet(name: str) -> str:\n    name\n\nexport greet\n",
+    );
+    let source = "import util as u\n\nfn f(u: int) -> int:\n    u\n\nfn g():\n    let u = 1\n    \
+                  u\n\nfn h(u2: int) -> int:\n    u2\n\n? f(1)\n? u.greet(\"world\")\n";
+    project.write("main.az", source);
+
+    // No refusal: the local wins in its scope, as before.
+    let program = translated(&project.entry());
+    assert_eq!(names(&program), ["util", "main"]);
+    assert!(program.warnings.is_empty(), "{:?}", program.warnings);
+
+    // The warnings of the entry unit, as its translation reads its imports.
+    let module = azro_parser::parse(source).expect("the entry parses");
+    let imports = Imports {
+        entry: true,
+        modules: std::collections::BTreeMap::from([(
+            "u".to_owned(),
+            azro_verify_pipeline::Interface {
+                module_name: "util".to_owned(),
+                entries: Vec::new(),
+            },
+        )]),
+        names: std::collections::BTreeMap::new(),
+        bodies: vec!["util".to_owned()],
+    };
+    let warnings = imports.hidden_module_warnings(&module, source);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.code.starts_with("W-")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        warnings[0].to_string(),
+        "3:1: warning[W-HIDDEN-MODULE-BINDING]: the parameter `u` of \
+                 `f` hides the module binding `u` in its scope: `u.f(...)` calls no function of the \
+                 unit there\n  `u` is bound to the module `util` by the import statement at 1:1: \
+                 `import util as u`"
+    );
+    assert_eq!(warnings[1].line, 7, "{warnings:?}");
+    assert_eq!(warnings[1].column, 5, "{warnings:?}");
+    assert!(
+        warnings[1].message.starts_with(
+            "the local `u` of `g`, bound here, hides the module \
+                binding `u` in its scope"
+        ),
+        "{warnings:?}"
+    );
+    assert_eq!(warnings[1].notes, warnings[0].notes, "{warnings:?}");
+
+    // A local of another name hides nothing.
+    let imports = Imports {
+        entry: true,
+        modules: std::collections::BTreeMap::new(),
+        names: std::collections::BTreeMap::from([(
+            "greet".to_owned(),
+            azro_verify_pipeline::Interface {
+                module_name: "util".to_owned(),
+                entries: Vec::new(),
+            },
+        )]),
+        bodies: vec!["util".to_owned()],
+    };
+    let source = "from util import greet\n\nfn f(greet: int) -> int:\n    greet\n";
+    let module = azro_parser::parse(source).expect("the entry parses");
+    assert!(imports.hidden_module_warnings(&module, source).is_empty());
 }
 
 /// A construct outside the subset in the second unit refuses the program,

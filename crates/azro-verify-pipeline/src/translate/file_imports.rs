@@ -27,23 +27,33 @@
 //!
 //! What is refused, by name and where it stands: a name a unit does not
 //! export, at the import statement or at the reference
-//! ([`IMPORT_NOT_EXPORTED`]); a use of an imported function as a value,
-//! since a function of another unit is called and never passed in this
-//! slice; the body of a unit, which the initialization of the program alone
-//! runs; and a call from a `mem explicit` function, whose callee is not read
-//! here.
+//! ([`IMPORT_NOT_EXPORTED`]), with a note that lists the names the module
+//! exports; a use of an imported function as a value, since a function of
+//! another unit is called and never passed in this slice; the body of a
+//! unit, which the initialization of the program alone runs; and a call from
+//! a `mem explicit` function, whose callee is not read here.
+//!
+//! What is admitted with a warning: a local of a function that hides a
+//! module binding of the unit (the choice 19 of the multi-file build). The
+//! local hides the binding in its scope, as it does without units, and the
+//! translation names the hidden binding and the import statement that binds
+//! it ([`Imports::hidden_module_warnings`], [`Warning`]); nothing is
+//! refused.
 //!
 //! The module body of the entry unit begins with one call of the body of
 //! every other unit of the program, in the order the caller gives them
 //! (R-I1), each to the declaration of that body.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::iter::once;
 
-use azro_ast::{Expr, ExprKind, Span, Stmt, StmtKind};
+use azro_ast::{DestructPattern, Expr, ExprKind, FnDef, Module, Span, Stmt, StmtKind};
 use azro_ir::{FnName, Function, Instruction, Op, Param, SourceLoc, Type, ValueId};
 
+use super::imports::W_HIDDEN_MODULE_BINDING;
 use super::{Builder, Script, describe_type};
-use crate::{Declared, MODULE_BODY, Outside};
+use crate::{Declared, MODULE_BODY, Outside, lines::Lines};
 
 /// The identifier of the refusal of a function a unit does not export
 /// (R-R2).
@@ -126,6 +136,296 @@ impl Imports {
     pub fn none() -> Self {
         Self::default()
     }
+
+    /// The warnings of the translation of the unit `module`, parsed from
+    /// `source`, on the locals of its functions that hide a module binding
+    /// of the unit (the choice 19 of the multi-file build): a parameter, or
+    /// a name a statement of the body binds (`let`, with or without a
+    /// destructuring, `for`, the clause of a `catch`, `own`), named as a
+    /// key of [`Self::modules`]. The local hides the binding in its scope,
+    /// so `m.f(...)` calls no function of the unit there; the program is
+    /// translated as before and nothing is refused.
+    ///
+    /// One [`Warning`] per parameter and per statement that binds such a
+    /// name, in the order of the source, in every function of the top level,
+    /// every method of a class and every function nested in a body: at the
+    /// position of the function for a parameter, at that of the statement
+    /// otherwise. Its note names the hidden binding and the import
+    /// statement of the unit that binds it. A function without such a local
+    /// gives none, and a unit that imports no unit gives none; a local that
+    /// hides a name a `from` import binds, or a built-in module, is outside
+    /// the choice and gives none. The caller writes the file of the unit
+    /// before the position when it prints them.
+    #[must_use]
+    pub fn hidden_module_warnings(&self, module: &Module, source: &str) -> Vec<Warning> {
+        if self.modules.is_empty() {
+            return Vec::new();
+        }
+        let lines = Lines::new(source);
+        let statements = import_statements(module, self, &lines, source);
+        let hidden = Hidden {
+            imports: self,
+            lines: &lines,
+            statements,
+        };
+        let mut warnings = Vec::new();
+        for stmt in &module.stmts {
+            match &stmt.node {
+                StmtKind::FnDef(def) => hidden.in_function(def, stmt.span.start, &mut warnings),
+                StmtKind::ClassDef(class) => {
+                    for method in &class.body {
+                        if let StmtKind::FnDef(def) = &method.node {
+                            hidden.in_function(def, method.span.start, &mut warnings);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        warnings
+    }
+}
+
+/// A warning of the translation of a unit: what the translation admits and
+/// names, as a local that hides a module binding
+/// ([`Imports::hidden_module_warnings`]). Its fields are those of a
+/// diagnostic of the discovery of the units, without the file: the unit is
+/// the file, and the driver of the program writes it first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    /// The identifier of the warning, which starts with `W-`.
+    pub code: &'static str,
+    /// The line, from 1.
+    pub line: u32,
+    /// The column, from 1.
+    pub column: u32,
+    /// What is admitted.
+    pub message: String,
+    /// One line each, printed after the message and indented by two spaces.
+    pub notes: Vec<String>,
+}
+
+impl fmt::Display for Warning {
+    /// `line:column: warning[CODE]: message`, then one note per line,
+    /// indented by two spaces: the form of a diagnostic of the discovery of
+    /// the units, without the file.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}: warning[{}]: {}",
+            self.line, self.column, self.code, self.message
+        )?;
+        for note in &self.notes {
+            write!(f, "\n  {note}")?;
+        }
+        Ok(())
+    }
+}
+
+/// What the search for the locals that hide a module binding reads: the
+/// bindings of the unit, the lines of its source and its import statements.
+struct Hidden<'a> {
+    imports: &'a Imports,
+    lines: &'a Lines,
+    /// For each module binding, the import statement that binds it: its
+    /// line, its column and its first line as written.
+    statements: BTreeMap<&'a str, (u32, u32, String)>,
+}
+
+impl Hidden<'_> {
+    /// The warnings of the function `def`, whose definition starts at the
+    /// byte `start`: one per parameter named as a module binding, then one
+    /// per statement of its body that binds such a name. A function nested
+    /// in the body is read as a function of its own.
+    fn in_function(&self, def: &FnDef, start: usize, warnings: &mut Vec<Warning>) {
+        for param in &def.params {
+            if let Some(unit) = self.imports.modules.get(&param.name) {
+                let (line, column) = self.at(start);
+                warnings.push(Warning {
+                    code: W_HIDDEN_MODULE_BINDING,
+                    line,
+                    column,
+                    message: format!(
+                        "the parameter `{}` of `{}` hides the module binding `{}` in its scope: \
+                         `{}.f(...)` calls no function of the unit there",
+                        param.name, def.name, param.name, param.name
+                    ),
+                    notes: vec![self.note(&param.name, &unit.module_name)],
+                });
+            }
+        }
+        self.in_statements(&def.body, &def.name, warnings);
+    }
+
+    /// The warnings of the statements `stmts` of the function `function`.
+    fn in_statements(&self, stmts: &[Stmt], function: &str, warnings: &mut Vec<Warning>) {
+        for stmt in stmts {
+            if let StmtKind::FnDef(def) = &stmt.node {
+                self.in_function(def, stmt.span.start, warnings);
+                continue;
+            }
+            for name in bound_by(stmt) {
+                if let Some(unit) = self.imports.modules.get(name) {
+                    let (line, column) = self.at(stmt.span.start);
+                    warnings.push(Warning {
+                        code: W_HIDDEN_MODULE_BINDING,
+                        line,
+                        column,
+                        message: format!(
+                            "the local `{name}` of `{function}`, bound here, hides the module \
+                             binding `{name}` in its scope: `{name}.f(...)` calls no function of \
+                             the unit there"
+                        ),
+                        notes: vec![self.note(name, &unit.module_name)],
+                    });
+                }
+            }
+            for block in blocks_of(stmt) {
+                self.in_statements(block, function, warnings);
+            }
+        }
+    }
+
+    /// The line and the column of the byte `offset`.
+    fn at(&self, offset: usize) -> (u32, u32) {
+        let (line, column) = self.lines.line_column(offset);
+        (
+            u32::try_from(line).unwrap_or(u32::MAX),
+            u32::try_from(column).unwrap_or(u32::MAX),
+        )
+    }
+
+    /// The note of the warning on the local `name`: the binding it hides
+    /// and the import statement that binds it, with its position and its
+    /// text when the unit holds the statement.
+    fn note(&self, name: &str, unit: &str) -> String {
+        match self.statements.get(name) {
+            Some((line, column, text)) => format!(
+                "`{name}` is bound to the module `{unit}` by the import statement at {line}:{column}: \
+                 `{text}`"
+            ),
+            None => format!("`{name}` is bound to the module `{unit}` by an import statement"),
+        }
+    }
+}
+
+/// The names a statement binds in the body of a function: `let` (with or
+/// without a destructuring), `for`, the clause of a `catch` and `own`. An
+/// assignment binds nothing; a function nested in the body binds its own
+/// parameters and locals, which [`Hidden::in_function`] reads.
+fn bound_by(stmt: &Stmt) -> Vec<&str> {
+    match &stmt.node {
+        StmtKind::Let { name, .. }
+        | StmtKind::For { name, .. }
+        | StmtKind::OwnAlloc { name, .. }
+        | StmtKind::OwnDecl { name, .. } => vec![name],
+        StmtKind::LetDestruct { pattern, .. } => destructured(pattern),
+        StmtKind::Try {
+            catch_clause: Some(catch),
+            ..
+        } => catch.err_var.as_deref().into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The names a destructuring `let` binds.
+fn destructured(pattern: &DestructPattern) -> Vec<&str> {
+    match pattern {
+        DestructPattern::List { names, rest } => names
+            .iter()
+            .map(String::as_str)
+            .chain(rest.as_deref())
+            .collect(),
+        DestructPattern::Dict { entries, rest } => entries
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .chain(rest.as_deref())
+            .collect(),
+    }
+}
+
+/// The lists of statements that `stmt` holds directly.
+fn blocks_of(stmt: &Stmt) -> Vec<&[Stmt]> {
+    match &stmt.node {
+        StmtKind::FnDef(def) => vec![def.body.as_slice()],
+        StmtKind::ClassDef(class) => vec![class.body.as_slice()],
+        StmtKind::If {
+            then_body,
+            elif_clauses,
+            else_body,
+            ..
+        } => once(then_body.as_slice())
+            .chain(elif_clauses.iter().map(|(_, body)| body.as_slice()))
+            .chain(else_body.as_deref())
+            .collect(),
+        StmtKind::Unless {
+            body, else_body, ..
+        } => once(body.as_slice()).chain(else_body.as_deref()).collect(),
+        StmtKind::While { body, .. }
+        | StmtKind::Until { body, .. }
+        | StmtKind::For { body, .. }
+        | StmtKind::Repeat { body, .. } => vec![body.as_slice()],
+        StmtKind::Match {
+            arms, else_body, ..
+        } => arms
+            .iter()
+            .map(|arm| arm.body.as_slice())
+            .chain(else_body.as_deref())
+            .collect(),
+        StmtKind::Try {
+            body,
+            catch_clause,
+            finally_body,
+        } => once(body.as_slice())
+            .chain(catch_clause.iter().map(|catch| catch.body.as_slice()))
+            .chain(finally_body.as_deref())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// For each module binding of `imports`, the import statement of the top
+/// level of `module` that binds it, when the unit holds it: its line, its
+/// column and its first line as written.
+fn import_statements<'a>(
+    module: &'a Module,
+    imports: &Imports,
+    lines: &Lines,
+    source: &str,
+) -> BTreeMap<&'a str, (u32, u32, String)> {
+    module
+        .stmts
+        .iter()
+        .filter_map(|stmt| match &stmt.node {
+            StmtKind::Import { path, alias } => {
+                let name = alias
+                    .as_deref()
+                    .or_else(|| path.last().map(String::as_str))?;
+                imports.modules.contains_key(name).then(|| {
+                    let (line, column) = lines.line_column(stmt.span.start);
+                    (
+                        name,
+                        (
+                            u32::try_from(line).unwrap_or(u32::MAX),
+                            u32::try_from(column).unwrap_or(u32::MAX),
+                            first_line(source, stmt.span.start),
+                        ),
+                    )
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first line of the statement that starts at `start`, as written.
+fn first_line(source: &str, start: usize) -> String {
+    source
+        .get(start..)
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or("")
+        .trim_end()
+        .to_owned()
 }
 
 /// The binding of an import statement that names a unit of [`Imports`].
@@ -187,7 +487,7 @@ pub(crate) fn binding(stmt: &Stmt, imports: &Imports) -> Option<Result<Binding, 
             }
             if unit.entry(name).is_none() {
                 let written = path.join(".");
-                return Some(Err(not_exported(&written, name)));
+                return Some(Err(not_exported(&unit, &written, name)));
             }
             Some(Ok(Binding::Function {
                 name: bound,
@@ -294,15 +594,41 @@ fn escape_name(name: &str) -> String {
     escaped
 }
 
-/// The refusal of the function `function` of the module `module`, which
-/// does not export it (R-R2). `module` is the module as the source names it
+/// The refusal of the function `function` of the unit `unit`, which does
+/// not export it (R-R2). `module` is the module as the source names it
 /// where the refusal stands: the name of a module binding at a reference,
-/// the path of the statement at a `from` import.
-fn not_exported(module: &str, function: &str) -> String {
+/// the path of the statement at a `from` import. The message ends with the
+/// note of the code: the names the unit exports, in the order of its
+/// interface, or the sentence that says it exports nothing; the note is a
+/// line of its own, indented by two spaces, as a note of the discovery of
+/// the units is.
+fn not_exported(unit: &Interface, module: &str, function: &str) -> String {
     format!(
         "the function `{function}` of the module `{module}`, which does not export it: a module \
-         exports its functions by `export` ({IMPORT_NOT_EXPORTED})"
+         exports its functions by `export` ({IMPORT_NOT_EXPORTED})\n  {}",
+        exported(unit, module)
     )
+}
+
+/// The note of [`IMPORT_NOT_EXPORTED`]: the names `unit` exports, in the
+/// order of its interface, which is the sorted order of the names; the body
+/// of the unit stands in the interface for the initialization of the program
+/// alone and is not one of them. A unit without an export says so.
+fn exported(unit: &Interface, module: &str) -> String {
+    let names: Vec<&str> = unit
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .filter(|name| *name != MODULE_BODY)
+        .collect();
+    if names.is_empty() {
+        format!("the module `{module}` exports nothing")
+    } else {
+        format!(
+            "the module `{module}` exports {}",
+            super::imports::quoted_list(&names)
+        )
+    }
 }
 
 /// The refusal of the use of `written` as a value: a function of the unit
@@ -560,7 +886,8 @@ impl<'a> Builder<'a> {
 /// The refusal of a reference to the function `function` of `unit`, when the
 /// source names the callee `written` and the module `module`: the body of a
 /// unit, which the initialization alone runs, or a function the unit does
-/// not export. `None` for a function the unit exports.
+/// not export, whose refusal ends with the names it exports. `None` for a
+/// function the unit exports.
 fn unit_refusal(unit: &Interface, function: &str, written: &str, module: &str) -> Option<String> {
     if function == MODULE_BODY {
         return Some(format!(
@@ -572,5 +899,5 @@ fn unit_refusal(unit: &Interface, function: &str, written: &str, module: &str) -
     }
     unit.entry(function)
         .is_none()
-        .then(|| not_exported(module, function))
+        .then(|| not_exported(unit, module, function))
 }

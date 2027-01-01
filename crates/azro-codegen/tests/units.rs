@@ -938,6 +938,137 @@ fn a_function_named_module_is_refused() {
     assert_eq!(diagnostics[1].notes, ["the name `module`"]);
 }
 
+/// The note of the refusal of a name of the reserved prefix: the prefix and
+/// the rule.
+const RESERVED_NOTE: &str = "a name of that shape would meet the declaration of an imported function, `azro_fn_<n>_<module>_<n>_<name>`: a call is looked up by the name of its callee, so the unit would hold two functions of one name";
+
+/// The program of the probe of VERIFY-B7: a unit exports `double`, and the
+/// entry declares a function named as the declaration of that imported
+/// function. The discovery refuses the function by name, at its position,
+/// before any declaration is built (R-IMP1, its last sentence): one
+/// diagnostic, `E-RESERVED-NAME`, whose message names the reserved prefix
+/// and whose note states the rule.
+#[test]
+fn a_function_named_as_the_declaration_of_an_imported_function_is_refused_by_the_discovery() {
+    let project = Project::new("reserved-shape");
+    project.write(
+        "x.az",
+        "fn double(x: int) -> int:\n    x * 2\n\nexport double\n",
+    );
+    project.write(
+        "main.az",
+        "import x\nfn azro_fn_1_x_6_double(y: int) -> int:\n    y + 1\n\n? x.double(1)\n? \
+         azro_fn_1_x_6_double(2)\n",
+    );
+
+    let diagnostic = failure(&project.entry());
+
+    assert_eq!(described(&diagnostic), "[E-RESERVED-NAME] at main.az:2:1");
+    assert_eq!(
+        diagnostic.message,
+        "no function can be named `azro_fn_1_x_6_double`: the name starts with `azro_fn_`, the \
+         prefix of every declaration of an imported function"
+    );
+    assert_eq!(diagnostic.notes, [RESERVED_NOTE]);
+}
+
+/// A binding, a name an import binds and a class are refused on the reserved
+/// prefix as a function is, in any unit: the prefix decides, whatever
+/// follows it. Every diagnostic carries the note of the rule.
+#[test]
+fn a_binding_an_import_and_a_class_of_the_reserved_prefix_are_refused_too() {
+    let project = Project::new("reserved-binding-class");
+    project.write(
+        "main.az",
+        [
+            "import u",
+            "let azro_fn_1_u_3_add = 1",
+            "class azro_fn_1_c_1_m:",
+            "    pass",
+            "import u as azro_fn_1_u",
+            "",
+        ]
+        .join("\n"),
+    );
+    project.write(
+        "u.az",
+        "fn azro_fn_add(a: int, b: int) -> int:\n    a + b\n",
+    );
+
+    let diagnostics = discover(&project.entry()).expect_err("the discovery fails");
+
+    assert_eq!(
+        diagnostics.iter().map(described).collect::<Vec<_>>(),
+        [
+            "[E-RESERVED-NAME] at main.az:2:1",
+            "[E-RESERVED-NAME] at main.az:3:1",
+            "[E-RESERVED-NAME] at main.az:5:1",
+            "[E-RESERVED-NAME] at u.az:1:1",
+        ]
+    );
+    for (diagnostic, what, name) in [
+        (&diagnostics[0], "binding", "azro_fn_1_u_3_add"),
+        (&diagnostics[1], "class", "azro_fn_1_c_1_m"),
+        (&diagnostics[2], "binding", "azro_fn_1_u"),
+        (&diagnostics[3], "function", "azro_fn_add"),
+    ] {
+        assert_eq!(
+            diagnostic.message,
+            format!(
+                "no {what} can be named `{name}`: the name starts with `azro_fn_`, the prefix of \
+                 every declaration of an imported function"
+            )
+        );
+        assert_eq!(diagnostic.notes, [RESERVED_NOTE]);
+    }
+}
+
+/// The prefix alone is refused, without the rest of the shape of a mangled
+/// symbol; a name that merely contains the prefix elsewhere builds as
+/// before.
+#[test]
+fn the_prefix_alone_is_refused_and_a_name_that_merely_contains_it_is_not() {
+    let refused = Project::new("reserved-prefix-alone");
+    refused.write(
+        "main.az",
+        "fn azro_fn_add(a: int, b: int) -> int:\n    a + b\n",
+    );
+    assert_eq!(
+        failures(&refused.entry()),
+        ["[E-RESERVED-NAME] at main.az:1:1"]
+    );
+
+    let admitted = Project::new("reserved-elsewhere");
+    admitted.write(
+        "main.az",
+        "fn x_azro_fn_y(a: int) -> int:\n    a\n\n? x_azro_fn_y(1)\n",
+    );
+    let program = discover(&admitted.entry()).expect("the discovery admits the name");
+    assert_eq!(names(&program), ["main"]);
+    assert!(program.warnings.is_empty(), "{:?}", program.warnings);
+    azro_codegen::program::translate_program(&admitted.entry()).expect("the program translates");
+}
+
+/// The reserved prefix is the one of the mangling: the symbol the ABI gives
+/// a function of a unit starts with it, in the code generation as in its
+/// twin of the translation, for the body of a unit as for any function.
+#[test]
+fn the_reserved_prefix_is_the_one_of_the_mangling() {
+    for (module, function) in [("x", "double"), ("util/text", "helper"), ("x", "module")] {
+        for symbol in [
+            azro_codegen::abi::mangle_function(module, function),
+            azro_verify_pipeline::translate::mangle_function(module, function),
+        ] {
+            assert!(
+                symbol
+                    .strip_prefix(azro_codegen::units::RESERVED_PREFIX)
+                    .is_some(),
+                "{symbol}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_folder_is_not_an_entry() {
     let project = Project::new("entry-folder");

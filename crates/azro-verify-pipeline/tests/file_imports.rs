@@ -197,11 +197,13 @@ fn calls(function: &Function) -> Vec<(String, usize, Option<Type>)> {
         .collect()
 }
 
-/// The refusal of a function a unit does not export (R-R2).
+/// The refusal of a function a unit does not export (R-R2), with its note:
+/// the unit `a/b/c` exports `double` alone.
 fn not_exported(module: &str, function: &str) -> String {
     format!(
         "the function `{function}` of the module `{module}`, which does not export it: a module \
-         exports its functions by `export` (E-IMPORT-NOT-EXPORTED)"
+         exports its functions by `export` (E-IMPORT-NOT-EXPORTED)\n  the module `{module}` \
+         exports `double`"
     )
 }
 
@@ -581,7 +583,7 @@ fn a_from_import_of_a_name_a_unit_does_not_export_is_refused_at_the_statement() 
     assert_eq!(
         diagnostic.message,
         "the function `hidden` of the module `a.b.c`, which does not export it: a module exports \
-         its functions by `export` (E-IMPORT-NOT-EXPORTED)"
+         its functions by `export` (E-IMPORT-NOT-EXPORTED)\n  the module `a.b.c` exports `double`"
     );
 }
 
