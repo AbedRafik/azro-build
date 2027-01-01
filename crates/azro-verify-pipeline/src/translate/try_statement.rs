@@ -250,7 +250,10 @@ impl<'a> Builder<'a> {
         resumed_normal?;
 
         // The catch path: the code, then the text of the pending error, which
-        // clears it; the block starts with the two reads (V6).
+        // clears it; the block starts with the two reads (V6). The text is a
+        // string box that carries a handle: the string plan proves the take
+        // one on every edge (the rule 8 of `azro_ir::strings`, AZ-0338), so
+        // the concatenation and the interpolation join it as it is.
         let code = self.compute_typed("k", Op::ErrCode, Type::Int, span);
         let text = self.compute_typed("e", Op::ErrTake, Type::Dynamic, span);
         self.built_strings.insert(text.clone());
