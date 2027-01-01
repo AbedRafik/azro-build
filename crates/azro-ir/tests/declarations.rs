@@ -1,0 +1,651 @@
+//! A declaration in the Typed IR (AZ-0303): a function without blocks names
+//! a function of another unit of the program, by its mangled symbol. The
+//! verifier admits it under V17, a `call` of it is checked against its
+//! signature as a call of a definition is, and the printer writes it as its
+//! `fn` line alone. The textual form of a definition does not change: the
+//! last test prints a module of definitions and compares it with the text
+//! the printer wrote before the declaration existed, byte for byte.
+
+use azro_ir::printer::{print_function, print_module};
+use azro_ir::verify::verify_module;
+use azro_ir::{
+    BinaryOp, Block, ClassDesc, ClassName, Edge, FnName, Function, Instruction, Label, Module, Op,
+    Param, SlotDecl, SlotId, SourceLoc, Terminator, Type, ValueId,
+};
+
+fn v(name: &str) -> ValueId {
+    ValueId::from(name)
+}
+
+fn at(line: u32, column: u32) -> SourceLoc {
+    SourceLoc::new(line, column)
+}
+
+/// One instruction at `@1:1`.
+fn ins(result: Option<&str>, ty: Option<Type>, op: Op) -> Instruction {
+    Instruction {
+        result: result.map(v),
+        ty,
+        op,
+        loc: at(1, 1),
+    }
+}
+
+fn ci(name: &str, n: i64) -> Instruction {
+    ins(Some(name), None, Op::ConstInt(n))
+}
+
+fn call(result: &str, callee: &str, args: &[&str], ty: Type) -> Instruction {
+    ins(
+        Some(result),
+        Some(ty),
+        Op::Call {
+            callee: FnName::from(callee),
+            args: args.iter().map(|arg| v(arg)).collect(),
+            catch: None,
+        },
+    )
+}
+
+fn ret(value: Option<&str>) -> Terminator {
+    Terminator::Ret {
+        value: value.map(v),
+        loc: at(1, 1),
+    }
+}
+
+fn entry(instrs: Vec<Instruction>, term: Terminator) -> Block {
+    Block {
+        label: Label::from("entry"),
+        params: Vec::new(),
+        instrs,
+        term,
+    }
+}
+
+fn err() -> Block {
+    Block {
+        label: Label::from("err"),
+        params: Vec::new(),
+        instrs: Vec::new(),
+        term: Terminator::RetErr,
+    }
+}
+
+fn function(
+    name: &str,
+    params: &[(&str, Type)],
+    result: Type,
+    loc: Option<SourceLoc>,
+    slots: Vec<SlotDecl>,
+    blocks: Vec<Block>,
+) -> Function {
+    Function {
+        name: FnName::from(name),
+        params: params
+            .iter()
+            .map(|(name, ty)| Param {
+                name: v(name),
+                ty: ty.clone(),
+            })
+            .collect(),
+        result,
+        loc,
+        slots,
+        blocks,
+    }
+}
+
+/// The declaration of a function of another unit: the symbol of `f` in the
+/// unit `b`, two parameters, a result, and no slot and no block.
+fn declaration() -> Function {
+    function(
+        "azro_fn_1_b_1_f",
+        &[("a", Type::Int), ("b", Type::Int)],
+        Type::Int,
+        None,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+/// The definition `@f` always was: the same signature, a body that returns
+/// the sum of its parameters.
+fn definition() -> Function {
+    function(
+        "f",
+        &[("a", Type::Int), ("b", Type::Int)],
+        Type::Int,
+        Some(at(2, 1)),
+        Vec::new(),
+        vec![entry(
+            vec![ins(
+                Some("s"),
+                None,
+                Op::Binary {
+                    op: BinaryOp::IAdd,
+                    lhs: v("a"),
+                    rhs: v("b"),
+                },
+            )],
+            ret(Some("s")),
+        )],
+    )
+}
+
+/// `@main`, which calls `@f` with two ints and prints the result.
+fn caller(callee: &str) -> Function {
+    function(
+        "main",
+        &[],
+        Type::None,
+        Some(at(5, 1)),
+        Vec::new(),
+        vec![
+            entry(
+                vec![
+                    ci("x", 2),
+                    ci("y", 3),
+                    call("r", callee, &["x", "y"], Type::Int),
+                    ins(Some("b"), Some(Type::Dynamic), Op::Box { operand: v("r") }),
+                    ins(None, None, Op::Print { operand: v("b") }),
+                ],
+                ret(None),
+            ),
+            err(),
+        ],
+    )
+}
+
+fn module(functions: Vec<Function>) -> Module {
+    Module {
+        name: "a".to_owned(),
+        slots: Vec::new(),
+        classes: Vec::new(),
+        functions,
+    }
+}
+
+fn report(functions: Vec<Function>) -> String {
+    verify_module(&module(functions))
+        .expect_err("the verifier refuses the module")
+        .to_string()
+}
+
+/// A module of definitions: a module-level slot, a class and three
+/// functions, with a local slot, an edge with arguments, a guarded call and
+/// a function value.
+fn definitions() -> Module {
+    let get = function(
+        "point_get",
+        &[("self", Type::Dynamic)],
+        Type::Dynamic,
+        Some(at(3, 1)),
+        Vec::new(),
+        vec![
+            entry(
+                vec![ins(
+                    Some("x"),
+                    Some(Type::Dynamic),
+                    Op::InstanceGet {
+                        instance: v("self"),
+                        name: "x".to_owned(),
+                    },
+                )],
+                ret(Some("x")),
+            ),
+            err(),
+        ],
+    );
+    let add = function(
+        "add",
+        &[("a", Type::Int), ("b", Type::Int)],
+        Type::Int,
+        Some(at(4, 1)),
+        vec![SlotDecl {
+            name: SlotId::from("t"),
+            comment: Some("a local slot".to_owned()),
+        }],
+        vec![
+            entry(
+                vec![
+                    ins(
+                        Some("s"),
+                        None,
+                        Op::Binary {
+                            op: BinaryOp::IAdd,
+                            lhs: v("a"),
+                            rhs: v("b"),
+                        },
+                    ),
+                    ins(Some("p"), None, Op::Truthy { operand: v("a") }),
+                ],
+                Terminator::Br {
+                    cond: v("p"),
+                    then_edge: Edge {
+                        target: Label::from("then"),
+                        args: vec![v("s")],
+                    },
+                    else_edge: Edge {
+                        target: Label::from("else"),
+                        args: vec![],
+                    },
+                    loc: at(4, 9),
+                },
+            ),
+            Block {
+                label: Label::from("then"),
+                params: vec![Param {
+                    name: v("n"),
+                    ty: Type::Int,
+                }],
+                instrs: Vec::new(),
+                term: ret(Some("n")),
+            },
+            Block {
+                label: Label::from("else"),
+                params: Vec::new(),
+                instrs: vec![ci("z", 0)],
+                term: Terminator::Jump {
+                    target: Label::from("then"),
+                    args: vec![v("z")],
+                    loc: at(4, 12),
+                },
+            },
+        ],
+    );
+    let main = function(
+        "main",
+        &[],
+        Type::None,
+        Some(at(5, 1)),
+        Vec::new(),
+        vec![
+            entry(
+                vec![
+                    ci("x", 2),
+                    ci("y", 3),
+                    ins(
+                        Some("g"),
+                        Some(Type::Function),
+                        Op::FnRef {
+                            callee: FnName::from("add"),
+                        },
+                    ),
+                    ins(
+                        Some("r"),
+                        Some(Type::Int),
+                        Op::Call {
+                            callee: FnName::from("add"),
+                            args: vec![v("x"), v("y")],
+                            catch: Some(Label::from("caught")),
+                        },
+                    ),
+                    ins(Some("e"), None, Op::ErrTake),
+                    ins(Some("b"), Some(Type::Dynamic), Op::Box { operand: v("r") }),
+                    ins(None, None, Op::Print { operand: v("b") }),
+                    ins(
+                        None,
+                        None,
+                        Op::StoreBox {
+                            slot: SlotId::from("g"),
+                            operand: v("b"),
+                        },
+                    ),
+                ],
+                ret(None),
+            ),
+            Block {
+                label: Label::from("caught"),
+                params: Vec::new(),
+                instrs: vec![ins(Some("again"), None, Op::ErrTake)],
+                term: Terminator::Ret {
+                    value: None,
+                    loc: at(5, 20),
+                },
+            },
+            err(),
+        ],
+    );
+    Module {
+        name: "definitions".to_owned(),
+        slots: vec![SlotDecl {
+            name: SlotId::from("g"),
+            comment: Some("a module slot".to_owned()),
+        }],
+        classes: vec![ClassDesc {
+            name: ClassName::from("Point"),
+            base: None,
+            fields: vec!["x".to_owned()],
+            methods: vec![("get".to_owned(), FnName::from("point_get"))],
+        }],
+        functions: vec![get, add, main],
+    }
+}
+
+#[test]
+fn a_declaration_and_a_call_of_it_verify() {
+    assert_eq!(declaration().blocks, Vec::new());
+    verify_module(&module(vec![declaration(), caller("azro_fn_1_b_1_f")]))
+        .expect("a declaration is admitted and its call is checked against its signature");
+}
+
+#[test]
+fn a_declaration_counts_as_a_function_of_the_module_for_a_call() {
+    let refused = report(vec![caller("azro_fn_1_b_1_f")]);
+    assert_eq!(
+        refused,
+        "typed-ir error V2 (operand types) at @main/entry/2: call names @azro_fn_1_b_1_f, which is not a function of the module"
+    );
+}
+
+#[test]
+fn the_same_signature_with_a_block_is_the_definition_it_always_was() {
+    let definition = definition();
+    assert_eq!(definition.params, declaration().params);
+    assert_eq!(definition.result, declaration().result);
+    verify_module(&module(vec![definition.clone(), caller("f")]))
+        .expect("a function with blocks is a definition");
+    assert_eq!(
+        print_function(&definition),
+        "fn @f(%a: int, %b: int) -> int @2:1 {\n\
+         entry(%a: int, %b: int):\n\
+         \x20 %s = iadd %a, %b @1:1\n\
+         \x20 ret %s @1:1\n\
+         }\n"
+    );
+}
+
+#[test]
+fn a_declaration_with_a_slot_is_refused() {
+    let mut declaration = declaration();
+    declaration.slots.push(SlotDecl {
+        name: SlotId::from("t"),
+        comment: None,
+    });
+    assert_eq!(
+        report(vec![declaration]),
+        "typed-ir error V17 (declarations) at @azro_fn_1_b_1_f: the declaration @azro_fn_1_b_1_f carries a slot"
+    );
+}
+
+#[test]
+fn a_declaration_named_module_is_refused() {
+    let declaration = function("module", &[], Type::None, None, Vec::new(), Vec::new());
+    assert_eq!(
+        report(vec![declaration]),
+        "typed-ir error V17 (declarations) at @module: the declaration @module: the module body is a definition"
+    );
+}
+
+#[test]
+fn a_declaration_beside_a_definition_of_its_name_is_refused_by_v4() {
+    let mut declaration = declaration();
+    declaration.name = FnName::from("f");
+    for functions in [
+        vec![declaration.clone(), definition()],
+        vec![definition(), declaration.clone()],
+        vec![declaration.clone(), declaration],
+    ] {
+        assert_eq!(
+            report(functions),
+            "typed-ir error V4 (unique labels) at @f: function @f is declared twice in the module"
+        );
+    }
+}
+
+#[test]
+fn a_declaration_prints_as_its_fn_line_alone() {
+    let declaration = declaration();
+    assert_eq!(
+        print_function(&declaration),
+        "fn @azro_fn_1_b_1_f(%a: int, %b: int) -> int\n"
+    );
+    let located = function("g", &[], Type::None, Some(at(3, 7)), Vec::new(), Vec::new());
+    assert_eq!(print_function(&located), "fn @g() -> none @3:7\n");
+    let mut text = print_module(&module(vec![declaration, caller("azro_fn_1_b_1_f")]));
+    assert!(
+        text.starts_with(
+            "; Azro Typed IR, slice 0, module a\n\
+             \n\
+             fn @azro_fn_1_b_1_f(%a: int, %b: int) -> int\n\
+             \n\
+             fn @main() -> none @5:1 {\n"
+        ),
+        "{text}"
+    );
+    // A definition keeps its braces: the text after its `fn` line is unchanged.
+    text = text.replace("fn @azro_fn_1_b_1_f(%a: int, %b: int) -> int\n", "");
+    assert!(!text.contains("azro_fn_1_b_1_f(%a"));
+    assert!(text.contains("  %r = call @azro_fn_1_b_1_f(%x, %y) -> int @1:1\n"));
+}
+
+#[test]
+fn a_call_of_a_declaration_with_an_argument_of_the_wrong_type_is_refused_by_v2() {
+    let wrong = function(
+        "main",
+        &[],
+        Type::None,
+        None,
+        Vec::new(),
+        vec![entry(
+            vec![
+                ci("x", 2),
+                ins(Some("s"), Some(Type::Str), Op::ConstStr("two".to_owned())),
+                call("r", "azro_fn_1_b_1_f", &["x", "s"], Type::Int),
+            ],
+            ret(None),
+        )],
+    );
+    assert_eq!(
+        report(vec![declaration(), wrong]),
+        "typed-ir error V2 (operand types) at @main/entry/2: call needs int for argument 2 and got str"
+    );
+    let few = function(
+        "main",
+        &[],
+        Type::None,
+        None,
+        Vec::new(),
+        vec![entry(
+            vec![ci("x", 2), call("r", "azro_fn_1_b_1_f", &["x"], Type::Int)],
+            ret(None),
+        )],
+    );
+    assert_eq!(
+        report(vec![declaration(), few]),
+        "typed-ir error V2 (operand types) at @main/entry/1: call passes 1 argument(s) and @azro_fn_1_b_1_f takes 2 parameter(s)"
+    );
+    let typed = function(
+        "main",
+        &[],
+        Type::None,
+        None,
+        Vec::new(),
+        vec![entry(
+            vec![
+                ci("x", 2),
+                ci("y", 3),
+                call("r", "azro_fn_1_b_1_f", &["x", "y"], Type::None),
+            ],
+            ret(None),
+        )],
+    );
+    assert_eq!(
+        report(vec![declaration(), typed]),
+        "typed-ir error V2 (operand types) at @main/entry/2: call declares the result type none and @azro_fn_1_b_1_f returns int"
+    );
+}
+
+#[test]
+fn a_declaration_is_checked_through_its_parameters_and_its_result() {
+    let with = |params: Vec<(&str, Type)>, result: Type| Function {
+        params: params
+            .iter()
+            .map(|(name, ty)| Param {
+                name: v(name),
+                ty: ty.clone(),
+            })
+            .collect(),
+        result,
+        ..declaration()
+    };
+    let union = Type::Union(vec![Type::Int, Type::Int]);
+    assert_eq!(
+        report(vec![with(vec![("a", union.clone())], Type::Int)]),
+        "typed-ir error R2 (union members) at @azro_fn_1_b_1_f/entry: union(int, int) repeats the member int"
+    );
+    assert_eq!(
+        report(vec![with(vec![], Type::Union(vec![Type::Dynamic]))]),
+        "typed-ir error R2 (union members) at @azro_fn_1_b_1_f: union(dynamic) has dynamic as member 1"
+    );
+    let own = Type::Own {
+        element: Box::new(Type::Int),
+        align: 8,
+    };
+    assert_eq!(
+        report(vec![with(vec![("o", own.clone())], Type::Int)]),
+        "typed-ir error V12 (explicit values stay in their function) at @azro_fn_1_b_1_f/entry: the parameter %o of @azro_fn_1_b_1_f has the type own<int, 8>: an owner or a reference of the explicit domain does not cross a function boundary"
+    );
+    assert_eq!(
+        report(vec![with(vec![], own)]),
+        "typed-ir error V12 (explicit values stay in their function) at @azro_fn_1_b_1_f: @azro_fn_1_b_1_f returns own<int, 8>: an owner or a reference of the explicit domain does not cross a function boundary"
+    );
+    let twice = with(vec![("a", Type::Int), ("a", Type::Int)], Type::Int);
+    assert_eq!(
+        report(vec![twice]),
+        "typed-ir error V4 (unique labels) at @azro_fn_1_b_1_f/entry: value %a is defined a second time in @azro_fn_1_b_1_f, after its definition at @azro_fn_1_b_1_f/entry"
+    );
+    let mut misplaced = declaration();
+    misplaced.loc = Some(at(0, 1));
+    assert_eq!(
+        report(vec![misplaced]),
+        "typed-ir error R3 (source location) at @azro_fn_1_b_1_f: the location @0:1 has a line below 1"
+    );
+}
+
+#[test]
+fn a_declaration_is_reached_by_a_call_alone() {
+    let referencing = |op: Op| {
+        function(
+            "main",
+            &[],
+            Type::None,
+            None,
+            Vec::new(),
+            vec![entry(
+                vec![ins(Some("h"), Some(Type::Function), op)],
+                ret(None),
+            )],
+        )
+    };
+    let reference = referencing(Op::FnRef {
+        callee: FnName::from("azro_fn_1_b_1_f"),
+    });
+    assert_eq!(
+        report(vec![declaration(), reference]),
+        "typed-ir error V17 (declarations) at @main/entry/0: fn.ref names the declaration @azro_fn_1_b_1_f: a function of another unit has no dynamic entry in this unit"
+    );
+    let lifted = function(
+        "lifted",
+        &[("env", Type::Function), ("n", Type::Int)],
+        Type::Int,
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    let closure = function(
+        "main",
+        &[],
+        Type::None,
+        None,
+        Vec::new(),
+        vec![
+            entry(
+                vec![ins(
+                    Some("c"),
+                    Some(Type::Function),
+                    Op::FnClosure {
+                        callee: FnName::from("lifted"),
+                        captured: vec![],
+                    },
+                )],
+                ret(None),
+            ),
+            // `fn.closure` is raising (V6).
+            err(),
+        ],
+    );
+    assert_eq!(
+        report(vec![lifted, closure]),
+        "typed-ir error V17 (declarations) at @main/entry/0: fn.closure names the declaration @lifted: a function of another unit has no body in this unit"
+    );
+    let method = Function {
+        name: FnName::from("point_get"),
+        ..declaration()
+    };
+    let mut module = module(vec![method]);
+    module.classes.push(ClassDesc {
+        name: ClassName::from("Point"),
+        base: None,
+        fields: Vec::new(),
+        methods: vec![("get".to_owned(), FnName::from("point_get"))],
+    });
+    assert_eq!(
+        verify_module(&module).expect_err("refused").to_string(),
+        "typed-ir error V17 (declarations) at @Point: the method get of the class @Point names the declaration @point_get: a function of another unit has no dynamic entry in this unit"
+    );
+}
+
+#[test]
+fn the_text_of_a_module_of_definitions_does_not_change() {
+    let module = definitions();
+    verify_module(&module).expect("the module of definitions verifies");
+    assert_eq!(print_module(&module), DEFINITIONS_TEXT);
+}
+
+/// The text of [`definitions`] as the printer wrote it before a function
+/// without blocks was a declaration (AZ-0303).
+const DEFINITIONS_TEXT: &str = r##"; Azro Typed IR, slice 0, module definitions
+mod $g = slot dynamic                           ; a module slot
+class @Point: fields [x], methods [get = @point_get]
+
+fn @point_get(%self: dynamic) -> dynamic @3:1 {
+entry(%self: dynamic):
+  %x = instance.get %self, "x" -> dynamic @1:1
+  ret %x @1:1
+err():
+  ret_err
+}
+
+fn @add(%a: int, %b: int) -> int @4:1 {
+$t = slot dynamic                               ; a local slot
+entry(%a: int, %b: int):
+  %s = iadd %a, %b @1:1
+  %p = truthy %a @1:1
+  br %p, then(%s), else() @4:9
+then(%n: int):
+  ret %n @1:1
+else():
+  %z = const.int 0 @1:1
+  jump then(%z) @4:12
+}
+
+fn @main() -> none @5:1 {
+entry():
+  %x = const.int 2 @1:1
+  %y = const.int 3 @1:1
+  %g = fn.ref @add -> function @1:1
+  %r = call @add(%x, %y) -> int catch caught @1:1
+  %e = err.take @1:1
+  %b = box %r -> dynamic @1:1
+  print %b @1:1
+  store.box $g, %b @1:1
+  ret @1:1
+caught():
+  %again = err.take @1:1
+  ret @5:20
+err():
+  ret_err
+}
+"##;

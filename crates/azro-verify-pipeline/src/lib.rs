@@ -219,14 +219,20 @@ impl OwnershipRefusal {
 }
 
 /// What the translation of a file publishes for the native compiler: its
-/// Typed IR and, for each `mem explicit` function, the verdict of the
-/// ownership analysis with the correspondence the lowering reads.
+/// Typed IR, for each `mem explicit` function, the verdict of the ownership
+/// analysis with the correspondence the lowering reads, and the functions
+/// its `export` statements mark.
 #[derive(Debug)]
 pub struct TranslatedModule {
     /// The Typed IR of the file.
     pub module: azro_ir::Module,
     /// Each `mem explicit` function of the file, by name.
     pub explicit: BTreeMap<String, ExplicitFunction>,
+    /// The functions of the file its `export` statements mark (AZ-0304):
+    /// the name of each, in the sorted order and without a repeat. An
+    /// `export` of anything else refuses the file
+    /// ([`translate_module_with_ownership`]).
+    pub exports: BTreeSet<String>,
 }
 
 impl TranslatedModule {
@@ -504,8 +510,9 @@ pub fn verify_module(module: &Module, edition: &Edition, source: &str) -> FileRe
         }
         Err(outside) => {
             // The construct is at the top level of the file, not inside a
-            // function: the gate names it as the top level names it.
-            let outside = top_level_outside(&module_def.body, outside);
+            // function: the gate names it as the top level names it, an
+            // export by the decision of the file on it.
+            let outside = top_level_outside(module, &module_def.body, outside);
             diagnostics.push(TranslationDiagnostic::new(
                 MODULE_BODY,
                 outside.clone(),
@@ -626,7 +633,10 @@ fn erased_admitted<'a>(
 /// body `@module`, the last function as the fixtures of the backend are. An
 /// import statement at the top level binds a name for the file and is never
 /// translated ([`translate::Imported`], AZ-0121); one of a module the native
-/// path does not know is refused where it stands, by name. A
+/// path does not know is refused where it stands, by name. An `export name`
+/// statement at the top level that names a function of the file is recorded
+/// in [`TranslatedModule::exports`] and is never translated (AZ-0304); one
+/// that names anything else is refused where it stands, by name. A
 /// construct outside the subset gives one diagnostic per function that holds
 /// one, with the function, the construct and its position, and no function is
 /// produced for it: the result is then `Err` with the diagnostics. A contract
@@ -725,9 +735,15 @@ pub fn verify_translated(
 /// The refusal of the translation of the module body: the construct is a
 /// statement of the top level of the file, so the gate names it as the top
 /// level names it ([`translate::describe_top_level_at`]) and not as a
-/// construct inside a function.
-fn top_level_outside(body: &[Stmt], mut outside: Outside) -> Outside {
-    if let Some(construct) = translate::describe_top_level_at(body, outside.span) {
+/// construct inside a function. An export statement the top level refuses
+/// (AZ-0304) keeps the body, so that the gate refuses the file on it as on
+/// any other construct; it is named by the decision of the file on it
+/// ([`translate::describe_export_at`]).
+fn top_level_outside(module: &Module, body: &[Stmt], mut outside: Outside) -> Outside {
+    let exported = translate::ExportNames::of(module);
+    if let Some(construct) = translate::describe_export_at(&exported, body, outside.span)
+        .or_else(|| translate::describe_top_level_at(body, outside.span))
+    {
         outside.construct = construct;
     }
     outside
@@ -755,8 +771,12 @@ fn import_outside(body: &[Stmt], mut outside: Outside) -> Outside {
 /// statement of the body. An import statement the native path knows binds a
 /// name and does nothing (AZ-0121): it is not a statement of the body; one
 /// the native path refuses stays, so that the gate refuses the file on it.
-/// The definition spans the whole file.
+/// An export statement that names a function of the file is not a statement
+/// of the body either (AZ-0304); one the top level refuses stays, so that
+/// the gate refuses the file on it with the name of its refusal
+/// ([`top_level_outside`]). The definition spans the whole file.
 fn module_body(module: &Module, source: &str) -> (FnDef, Span) {
+    let exported = translate::ExportNames::of(module);
     let body: Vec<Stmt> = module
         .stmts
         .iter()
@@ -766,6 +786,10 @@ fn module_body(module: &Module, source: &str) -> (FnDef, Span) {
                 stmt.node,
                 StmtKind::Import { .. } | StmtKind::FromImport { .. }
             ) || translate::imported(stmt).is_err()
+        })
+        .filter(|stmt| match &stmt.node {
+            StmtKind::Export { name } => exported.export(name).is_err(),
+            _ => true,
         })
         .cloned()
         .collect();
@@ -825,6 +849,11 @@ fn translate_plain(
     // path refuses is refused here, where it stands, before anything
     // translates.
     let mut imports: Imports = BTreeMap::new();
+    // The functions of the file its `export` statements mark (AZ-0304): the
+    // decision on each statement is taken by the names of the top level,
+    // built once here.
+    let mut exports: BTreeSet<String> = BTreeSet::new();
+    let exported = translate::ExportNames::of(module);
     for stmt in &module.stmts {
         match &stmt.node {
             StmtKind::FnDef(def) => {
@@ -861,6 +890,15 @@ fn translate_plain(
                     Err(construct) => diagnostics.push(at_file(&construct, stmt.span)),
                 }
             }
+            // An export statement (AZ-0304): the function of the file it
+            // names is recorded; anything else is refused here, by name and
+            // where it stands. The module body holds no export statement.
+            StmtKind::Export { name } => match exported.export(name) {
+                Ok(()) => {
+                    exports.insert(name.clone());
+                }
+                Err(construct) => diagnostics.push(at_file(&construct, stmt.span)),
+            },
             _ => {
                 if let Some(construct) = translate::describe_top_level(stmt) {
                     diagnostics.push(at_file(&construct, stmt.span));
@@ -1025,11 +1063,12 @@ fn translate_plain(
     let (mut module_def, module_span) = module_body(module, source);
     // The import statements of the top level bound their names above and are
     // refused above when the native path does not know them: the body of the
-    // native entry holds none, so that no import is translated twice.
+    // native entry holds none, so that no import is translated twice. An
+    // export statement the top level refused (AZ-0304) is refused once, there.
     module_def.body.retain(|stmt| {
         !matches!(
             stmt.node,
-            StmtKind::Import { .. } | StmtKind::FromImport { .. }
+            StmtKind::Import { .. } | StmtKind::FromImport { .. } | StmtKind::Export { .. }
         )
     });
     match translate::translate_entry_annotated(
@@ -1099,6 +1138,7 @@ fn translate_plain(
             functions,
         },
         explicit,
+        exports,
     })
 }
 

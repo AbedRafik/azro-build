@@ -1009,6 +1009,9 @@ pub struct Function {
     /// The function-local slots, declared before the blocks.
     pub slots: Vec<SlotDecl>,
     /// The blocks. The first is the entry block; at most one is named `err`.
+    /// A function without blocks is a declaration (AZ-0303, V17): it names a
+    /// function of another unit of the program by its mangled symbol, has no
+    /// slot, and is reached by `call` alone.
     pub blocks: Vec<Block>,
 }
 

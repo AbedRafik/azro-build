@@ -56,7 +56,10 @@ pub fn print_class(class: &ClassDesc) -> String {
     text
 }
 
-/// Prints a function: its header, its local slots and its blocks.
+/// Prints a function: its header, its local slots and its blocks. A
+/// declaration (AZ-0303) is its header alone: `fn @name(%p: T, ...) -> R`,
+/// with its location when it has one, and no braces, since it has no slot
+/// and no block (V17).
 pub fn print_function(function: &Function) -> String {
     let mut text = format!(
         "fn {}({}) -> {}",
@@ -66,6 +69,10 @@ pub fn print_function(function: &Function) -> String {
     );
     if let Some(loc) = &function.loc {
         text.push_str(&format!(" {loc}"));
+    }
+    if function.blocks.is_empty() && function.slots.is_empty() {
+        text.push('\n');
+        return text;
     }
     text.push_str(" {\n");
     for slot in &function.slots {
