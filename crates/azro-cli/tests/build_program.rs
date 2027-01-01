@@ -22,6 +22,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, MutexGuard};
 
 use azro_codegen::program::{ProgramCodegenError, TranslatedProgram};
 use azro_codegen::{CodegenError, LoweringError, OBJECT_EXTENSION};
@@ -143,6 +144,20 @@ fn work_folders_left() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The lock of the tests that build or run a program in this process: the
+/// folder of the work files of a build is named after this process
+/// ([`work_folders_left`]) and the gate counts its runs for the whole
+/// process, so two such tests at once would read each other's work. The
+/// tests the lock covers take it for their whole run.
+static IN_PROCESS: Mutex<()> = Mutex::new(());
+
+/// Holds [`IN_PROCESS`] for the test that calls it.
+fn in_process() -> MutexGuard<'static, ()> {
+    IN_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The stop condition of the multi-file build: `azroc build` of an entry
 /// that imports a file which imports another builds ONE executable from the
 /// three files, and running it prints the lines of the program, the result
@@ -205,6 +220,7 @@ fn run_of_three_files_with_two_imports_prints_what_the_program_prints() {
 /// this process.
 #[test]
 fn the_object_folder_is_gone_after_the_build() {
+    let _in_process = in_process();
     let dir = temp_dir("objects");
     let entry = three_files(&dir);
     let source = fs::read_to_string(&entry).expect("the entry is read");
@@ -628,6 +644,7 @@ fn report_lines(stderr: &str) -> Vec<&str> {
 /// is ordinary).
 #[test]
 fn build_and_run_of_a_verified_entry_that_imports_a_unit_gate_it_once_with_its_units() {
+    let _in_process = in_process();
     let dir = temp_dir("verified-entry");
     fs::write(dir.join("util.az"), DOUBLE).expect("the unit is written");
     let entry = dir.join("main.az");
@@ -691,6 +708,7 @@ fn build_and_run_of_a_verified_entry_that_imports_a_unit_gate_it_once_with_its_u
 /// once, on the entry.
 #[test]
 fn a_refused_verified_entry_that_imports_a_unit_keeps_the_refusal_of_the_commands() {
+    let _in_process = in_process();
     let dir = temp_dir("verified-refused");
     fs::write(dir.join("util.az"), DOUBLE).expect("the unit is written");
     let entry = dir.join("main.az");
