@@ -531,8 +531,8 @@ fn else_alone_is_refused_by_name() {
 }
 
 /// A pattern that is not a literal is refused by name where it stands: a
-/// name, the wildcard `_` (the arm that always matches is `else`), an
-/// operator, a call, a collection literal, a conditional expression.
+/// name, an operator, a call, a collection literal, a conditional expression
+/// (between parentheses: a bare one is the parse error of a guard, AZ-0217).
 #[test]
 fn a_pattern_that_is_not_a_literal_is_refused_by_name() {
     refused_at(
@@ -542,21 +542,12 @@ fn a_pattern_that_is_not_a_literal_is_refused_by_name() {
         4,
         9,
     );
-    refused_at(
-        "fn f(n)\n    match n:\n        _:\n            ? \"any\"\n",
-        "f",
-        "the pattern `_`: the arm that always matches is `else`",
-        3,
-        9,
-    );
     for (pattern, named) in [
-        ("1 | 2", "the operator `|`"),
         ("n + 1", "the operator `+`"),
         ("f(1)", "a call"),
         ("[1, 2]", "a list literal"),
         ("(1, 2)", "a tuple literal"),
         ("{1: 2}", "a dict literal"),
-        ("1 if n else 2", "a conditional expression"),
     ] {
         let source = format!("fn f(n)\n    match n:\n        {pattern}:\n            ? \"x\"\n");
         let diagnostic = refused(&source);
@@ -567,6 +558,15 @@ fn a_pattern_that_is_not_a_literal_is_refused_by_name() {
         );
         refused_at(&source, "f", "a pattern that is not a literal", 3, 9);
     }
+    // A conditional expression between parentheses is a pattern; its span is
+    // the expression alone, not the parentheses.
+    refused_at(
+        "fn f(n)\n    match n:\n        (1 if n else 2):\n            ? \"x\"\n",
+        "f",
+        "a pattern that is not a literal: a conditional expression",
+        3,
+        10,
+    );
     // Nothing of the `match` translates once a pattern is refused: the
     // diagnostic names the arm at its position, after a valid arm.
     refused_at(
@@ -715,4 +715,645 @@ fn the_top_level_keeps_the_refusal_of_the_gate() {
         2,
         1,
     );
+}
+
+// ------------------------------------------------------------------------
+// The three missing forms of a `match` (AZ-0217, the decision (577)): a
+// guard on an arm, several patterns in an arm and the wildcard `_`. The
+// blocks are named as the translation numbers them, in the order it closes
+// them: a guarded arm closes its comparison block first (the join of the
+// guard opens there), then the two paths of the guard, then the false edge
+// of the comparison, where the next arms start.
+// ------------------------------------------------------------------------
+
+/// The number of edges into the block `target`: one per edge of a `br` and
+/// per `jump` that names it.
+fn edges_into(function: &Function, target: &str) -> usize {
+    function
+        .blocks
+        .iter()
+        .map(|block| match &block.term {
+            Terminator::Br {
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                usize::from(then_edge.target.as_str() == target)
+                    + usize::from(else_edge.target.as_str() == target)
+            }
+            Terminator::Jump { target: to, .. } => usize::from(to.as_str() == target),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The label of the block that defines `value`.
+fn block_of<'a>(function: &'a Function, value: &ValueId) -> &'a str {
+    function
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .instrs
+                .iter()
+                .any(|instruction| instruction.result.as_ref() == Some(value))
+        })
+        .map(|block| block.label.as_str())
+        .unwrap_or_else(|| panic!("no block of the function defines {value:?}"))
+}
+
+/// The targets of the two edges of the first `br` of `function`: its true
+/// edge and its false one.
+fn first_branch(function: &Function) -> (String, String) {
+    function
+        .blocks
+        .iter()
+        .find_map(|block| match &block.term {
+            Terminator::Br {
+                then_edge,
+                else_edge,
+                ..
+            } => Some((
+                then_edge.target.as_str().to_owned(),
+                else_edge.target.as_str().to_owned(),
+            )),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the function does not branch: {}", print_function(function)))
+}
+
+/// The rows `op` of `function` with their results: `(result, lhs, rhs)`.
+fn binary_rows(function: &Function, op: BinaryOp) -> Vec<(ValueId, ValueId, ValueId)> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter_map(|instruction| match (&instruction.result, &instruction.op) {
+            (Some(result), Op::Binary { op: row, lhs, rhs }) if *row == op => {
+                Some((result.clone(), lhs.clone(), rhs.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The results of the instructions of `function` whose op `keep` keeps.
+fn results_where(function: &Function, keep: impl Fn(&Op) -> bool) -> Vec<ValueId> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter(|instruction| keep(&instruction.op))
+        .filter_map(|instruction| instruction.result.clone())
+        .collect()
+}
+
+/// The names of the block parameters of `function` that start with `prefix`.
+fn params_starting_with(function: &Function, prefix: &str) -> Vec<String> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.params)
+        .map(|param| param.name.as_str())
+        .filter(|name| name.starts_with(prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A guard on an arm is an `if` nested in the arm: the comparison of the
+/// pattern opens the join of the arm, its true path holds the join of the
+/// guard (the condition of the guard, the body on its true edge, an empty
+/// path on its false one), the next arms continue on the false edge of the
+/// comparison, and the join of the guard reaches the join of the arm.
+#[test]
+fn a_guard_runs_only_when_its_pattern_matched() {
+    let source = "fn f(a, b)\n    match a:\n        1 if b > 0:\n            ? \"guarded\"\n        \
+                  1:\n            ? \"plain\"\n        else:\n            ? \"other\"\n    ? \"after\"\n\
+                  ?f(1, 1)\n? f(1, -1)\n? f(2, 5)\n";
+    let f = function(source, "f");
+    assert_eq!(
+        shape(&f),
+        [
+            "entry: br b1, b2",
+            "b1: br b4, b5",
+            "b4: jump b6",
+            "b5: jump b6",
+            "b2: br b10, b11",
+            "b10: jump b12",
+            "b11: jump b12",
+            "b6: jump b3",
+            "b12: jump b3",
+            "b3: ret",
+        ],
+        "{}",
+        text(source)
+    );
+    // The two comparisons read the subject against the literal of their arm;
+    // the second stands on the false edge of the first.
+    let subject = f.params[0].name.clone();
+    let rows = binary_rows(&f, BinaryOp::IEq);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (_, lhs, rhs) in &rows {
+        assert_eq!(lhs, &subject);
+        assert_eq!(defined_in(&f, rhs), Some(&Op::ConstInt(1)));
+    }
+    let (then, otherwise) = first_branch(&f);
+    assert_eq!(block_of(&f, &rows[1].0), otherwise.as_str());
+    // The guard compares the other parameter with `0`, in the true block of
+    // the first comparison alone, and its `br` reads that comparison.
+    let (guard, lhs, _) = only(binary_rows(&f, BinaryOp::IGt));
+    assert_eq!(lhs, f.params[1].name);
+    assert_eq!(block_of(&f, &guard), then.as_str(), "{}", text(source));
+    let Terminator::Br { cond, .. } = &f
+        .blocks
+        .iter()
+        .find(|block| block.label.as_str() == then)
+        .expect("the block of the guard")
+        .term
+    else {
+        panic!("the guard branches");
+    };
+    assert_eq!(cond, &guard);
+    let empty = f
+        .blocks
+        .iter()
+        .find(|block| block.label.as_str() == "b5")
+        .expect("the empty path of the guard");
+    assert!(empty.instrs.is_empty(), "{empty:?}");
+    assert!(parameters_of(&f).is_empty(), "{:?}", parameters_of(&f));
+}
+
+/// A guard is evaluated once, in the true block of the comparison of its
+/// arm: a guard through a call holds one `call` there, none elsewhere.
+#[test]
+fn a_guard_is_evaluated_once_after_the_match() {
+    let source = "fn g(b)\n    ? \"guard\"\n    return b > 0\nfn f(a, b)\n    match a:\n        \
+                  1 if g(b):\n            ? \"guarded\"\n        1:\n            ? \"plain\"\n        \
+                  else:\n            ? \"other\"\n?f(1, 1)\n? f(1, -1)\n? f(2, 5)\n";
+    let f = function(source, "f");
+    let calls = results_where(&f, |op| matches!(op, Op::Call { .. }));
+    assert_eq!(calls.len(), 1, "{}", text(source));
+    let (then, otherwise) = first_branch(&f);
+    assert_eq!(
+        block_of(&f, &calls[0]),
+        then.as_str(),
+        "the call of the guard: {}",
+        text(source)
+    );
+    let rows = binary_rows(&f, BinaryOp::IEq);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(block_of(&f, &rows[1].0), otherwise.as_str());
+}
+
+/// Several patterns in an arm are a disjunction on the one evaluated
+/// subject: each comparison branches to the block of decision with its own
+/// result, the last one jumps to it, and the block takes one `bool` parameter
+/// and holds the `br` of the arm; the body is built once.
+#[test]
+fn several_patterns_join_before_the_body() {
+    let source = "fn f(n)\n    match n:\n        1 | 2:\n            ? \"one or two\"\n        \
+                  else:\n            ? \"other\"\n    ? \"after\"\n?f(1)\n? f(2)\n? f(9)\n";
+    let f = function(source, "f");
+    assert_eq!(
+        shape(&f),
+        [
+            "entry: br b1, b2",
+            "b2: jump b1",
+            "b1: br b4, b5",
+            "b4: jump b6",
+            "b5: jump b6",
+            "b6: ret",
+        ],
+        "{}",
+        text(source)
+    );
+    assert_eq!(parameters_of(&f), [("b1".to_owned(), 1)]);
+    let decision = f
+        .blocks
+        .iter()
+        .find(|block| block.label.as_str() == "b1")
+        .expect("the block of decision");
+    assert_eq!(decision.params[0].ty, Type::Bool);
+    assert_eq!(edges_into(&f, "b1"), 2, "one edge per pattern");
+    let rows = binary_rows(&f, BinaryOp::IEq);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let subject = f.params[0].name.clone();
+    assert_eq!(rows[0].1, subject);
+    assert_eq!(defined_in(&f, &rows[0].2), Some(&Op::ConstInt(1)));
+    assert_eq!(block_of(&f, &rows[0].0), "entry");
+    assert_eq!(rows[1].1, subject);
+    assert_eq!(defined_in(&f, &rows[1].2), Some(&Op::ConstInt(2)));
+    assert_eq!(block_of(&f, &rows[1].0), "b2");
+    // The two edges into the block of decision carry the comparisons.
+    let carried: Vec<Vec<ValueId>> = f
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.term {
+            Terminator::Jump { target, args, .. } if target.as_str() == "b1" => Some(args.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(carried, vec![vec![rows[1].0.clone()]]);
+    let printed = text(source);
+    assert_eq!(
+        printed.matches("const.str \"one or two\"").count(),
+        1,
+        "{printed}"
+    );
+    assert_eq!(
+        printed.matches("const.str \"other\"").count(),
+        1,
+        "{printed}"
+    );
+}
+
+/// The subject of an alternation is evaluated once: one `call`, read by
+/// every comparison.
+#[test]
+fn several_patterns_read_one_evaluated_subject() {
+    let source = "fn tick()\n    ? \"evaluated\"\n    return 1\nfn f()\n    match tick():\n        \
+                  1 | 2:\n            ? \"one or two\"\n        else:\n            ? \"other\"\n?f()\n";
+    let f = function(source, "f");
+    let calls = results_where(&f, |op| matches!(op, Op::Call { .. }));
+    assert_eq!(calls.len(), 1, "{}", text(source));
+    let rows = binary_rows(&f, BinaryOp::IEq);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (_, lhs, _) in &rows {
+        assert_eq!(lhs, &calls[0], "every comparison reads the one call");
+    }
+    assert_eq!(block_of(&f, &calls[0]), "entry");
+}
+
+/// Several patterns and a guard: the block of decision holds the comparison
+/// of the arm, its true path the join of the guard, its false one the `else`.
+#[test]
+fn several_patterns_and_a_guard() {
+    let source = "fn f(a, b)\n    match a:\n        1 | 2 if b > 0:\n            ? \"guarded\"\n        \
+                  else:\n            ? \"other\"\n    ? \"after\"\n?f(1, 1)\n? f(1, -1)\n? f(3, 1)\n";
+    let f = function(source, "f");
+    assert_eq!(
+        shape(&f),
+        [
+            "entry: br b1, b2",
+            "b2: jump b1",
+            "b1: br b4, b5",
+            "b4: br b7, b8",
+            "b7: jump b9",
+            "b8: jump b9",
+            "b5: jump b6",
+            "b9: jump b6",
+            "b6: ret",
+        ],
+        "{}",
+        text(source)
+    );
+    assert_eq!(parameters_of(&f), [("b1".to_owned(), 1)]);
+    assert_eq!(binary(&f, BinaryOp::IEq).len(), 2);
+    let (guard, lhs, _) = only(binary_rows(&f, BinaryOp::IGt));
+    assert_eq!(lhs, f.params[1].name);
+    assert_eq!(block_of(&f, &guard), "b4", "{}", text(source));
+}
+
+/// The wildcard without a guard lowers as `else`: no comparison, no branch,
+/// its body on the false edge of the arm before it.
+#[test]
+fn the_wildcard_translates_its_body_in_place() {
+    let source = "fn f(n)\n    match n:\n        1:\n            ? \"one\"\n        _:\
+                  \n            ? \"anything\"\n?f(1)\n? f(9)\n";
+    let f = function(source, "f");
+    assert_eq!(
+        shape(&f),
+        ["entry: br b1, b2", "b1: jump b3", "b2: jump b3", "b3: ret",],
+        "{}",
+        text(source)
+    );
+    assert_eq!(comparisons(&f).len(), 1, "the comparison of `1` alone");
+    let wildcard = f
+        .blocks
+        .iter()
+        .find(|block| block.label.as_str() == "b2")
+        .expect("the block of the wildcard");
+    assert!(
+        wildcard
+            .instrs
+            .iter()
+            .any(|instruction| instruction.op == Op::ConstStr("anything".to_owned())),
+        "{wildcard:?}"
+    );
+}
+
+/// The wildcard with a guard is the join of the guard alone: one `br` that
+/// reads the condition of the guard, no comparison, the next arms on its
+/// false edge.
+#[test]
+fn the_wildcard_with_a_guard_is_the_join_of_its_guard() {
+    let source = "fn f(a, b)\n    match a:\n        _ if b > 0:\n            ? \"positive b\"\n        \
+                  else:\n            ? \"other\"\n?f(1, 1)\n? f(1, -1)\n";
+    let f = function(source, "f");
+    assert_eq!(
+        shape(&f),
+        ["entry: br b1, b2", "b1: jump b3", "b2: jump b3", "b3: ret",],
+        "{}",
+        text(source)
+    );
+    assert!(comparisons(&f).is_empty(), "the wildcard compares nothing");
+    let (guard, lhs, _) = only(binary_rows(&f, BinaryOp::IGt));
+    assert_eq!(lhs, f.params[1].name);
+    assert_eq!(block_of(&f, &guard), "entry");
+    let Terminator::Br { cond, .. } = &f.blocks[0].term else {
+        panic!("the entry branches on the guard");
+    };
+    assert_eq!(cond, &guard);
+}
+
+/// A wildcard among several patterns matches anything: refused by name at
+/// the `_`, the other patterns never being reached.
+#[test]
+fn a_wildcard_among_patterns_is_refused_at_the_wildcard() {
+    for (pattern, column) in [("1 | _", 13), ("_ | 1", 9), ("1 | 2 | _", 17)] {
+        let source = format!("fn f(n)\n    match n:\n        {pattern}:\n            ? \"x\"\n");
+        refused_at(
+            &source,
+            "f",
+            "the pattern `_` among several patterns: it matches anything; write it alone",
+            3,
+            column,
+        );
+    }
+}
+
+/// A wildcard without a guard is the last arm: an arm or an `else` after it
+/// never runs; refused by name at the `_`.
+#[test]
+fn a_wildcard_followed_by_an_arm_or_an_else_is_refused() {
+    refused_at(
+        "fn f(n)\n    match n:\n        _:\n            ? \"any\"\n        2:\n            ? \"two\"\n",
+        "f",
+        "the pattern `_`, which matches anything: an arm or an `else` after it never runs",
+        3,
+        9,
+    );
+    refused_at(
+        "fn f(n)\n    match n:\n        1:\n            ? \"one\"\n        _:\n            ? \"any\"\n        \
+         else:\n            ? \"other\"\n",
+        "f",
+        "the pattern `_`, which matches anything: an arm or an `else` after it never runs",
+        5,
+        9,
+    );
+    // The wildcard with a guard may stand anywhere: a later arm runs when the
+    // guard is false.
+    let source = "fn f(a, b)\n    match a:\n        _ if b > 0:\n            ? \"positive b\"\n        \
+                  1:\n            ? \"one\"\n        else:\n            ? \"other\"\n?f(1, -1)\n";
+    let f = function(source, "f");
+    assert_eq!(comparisons(&f).len(), 1, "{}", text(source));
+}
+
+/// A leaf that is not a literal of an alternation is refused at the leaf,
+/// with the text that names it; the check runs before anything is built.
+#[test]
+fn a_leaf_that_is_not_a_literal_is_refused_at_the_leaf() {
+    for (pattern, column, named) in [
+        ("1 | n + 1", 13, "the operator `+`"),
+        ("1 | f(1)", 13, "a call"),
+        ("1 | m", 13, "a name"),
+        ("1 | [1]", 13, "a list literal"),
+        ("1 | (2 if n else 3)", 14, "a conditional expression"),
+        ("1 | 2 | n * 3", 17, "the operator `*`"),
+    ] {
+        let source = format!(
+            "fn f(n)\n    let m = 2\n    match n:\n        {pattern}:\n            ? \"x\"\n"
+        );
+        refused_at(&source, "f", named, 3, column);
+    }
+    // Nothing of the `match` translates once a leaf is refused: the diagnostic
+    // names the leaf after a valid arm.
+    refused_at(
+        "fn f(n)\n    match n:\n        1:\n            ? \"one\"\n        1 | 2 | m:\n            ? \"m\"\n",
+        "f",
+        "a pattern that is not a literal: a name",
+        5,
+        17,
+    );
+}
+
+/// A guard that is not a condition is refused by the rule of the conditions;
+/// a `str` guard takes the path of a `str` condition (AZ-0213).
+#[test]
+fn a_guard_that_is_no_condition_is_refused_and_a_str_guard_is_a_condition() {
+    let source = "fn f(n)\n    match n:\n        1 if 1.5:\n            ? \"x\"\n";
+    refused_at(source, "f", "a condition that is", 3, 14);
+    refused_at(
+        source,
+        "f",
+        "where a condition is an `int`, a `bool` or a `str`",
+        3,
+        14,
+    );
+    // A `str` parameter is its box: its length against `0`, in the true
+    // block of the comparison; a `str` literal is its truthiness.
+    let parameter = "fn f(s: str, n)\n    match n:\n        1 if s:\n            ? \"nonempty\"\n        \
+                     else:\n            ? \"empty\"\n?f(\"a\", 1)\n? f(\"\", 1)\n";
+    let f = function(parameter, "f");
+    let lengths = results_where(&f, |op| matches!(op, Op::StrLen { .. }));
+    assert_eq!(lengths.len(), 1, "{}", text(parameter));
+    let (then, _) = first_branch(&f);
+    assert_eq!(block_of(&f, &lengths[0]), then.as_str());
+    assert_eq!(binary(&f, BinaryOp::INe).len(), 1);
+    let literal = "fn f(n)\n    match n:\n        1 if \"s\":\n            ? \"x\"\n        else:\n            \
+                   ? \"y\"\n?f(1)\n";
+    let f = function(literal, "f");
+    assert_eq!(
+        results_where(&f, |op| matches!(op, Op::Truthy { .. })).len(),
+        1,
+        "{}",
+        text(literal)
+    );
+}
+
+/// A null test in a guard narrows the name it tests in the body of its arm:
+/// the body reads the scalar through one `unbox`, and the name crosses the
+/// join of the guard and the join of the arm as a block parameter of its
+/// declared union.
+#[test]
+fn a_null_test_in_a_guard_narrows_its_name() {
+    let source = "fn f(x: int?, n)\n    match n:\n        1 if x is not null:\n            ? x + 1\n        \
+                  else:\n            ? \"other\"\n?f(1, 1)\n";
+    let f = function(source, "f");
+    assert_eq!(
+        results_where(&f, |op| matches!(op, Op::KindTest { .. })).len(),
+        1,
+        "{}",
+        text(source)
+    );
+    let unboxed = results_where(&f, |op| matches!(op, Op::Unbox { .. }));
+    assert_eq!(unboxed.len(), 1);
+    let Some(Op::Unbox { operand }) = defined_in(&f, &unboxed[0]) else {
+        panic!("an `unbox`: {}", text(source))
+    };
+    assert_eq!(operand, &f.params[0].name);
+    let (lhs, _) = only(binary(&f, BinaryOp::IAdd));
+    assert_eq!(lhs, unboxed[0], "the body reads the scalar");
+    let crossed: Vec<Type> = f
+        .blocks
+        .iter()
+        .flat_map(|block| &block.params)
+        .filter(|param| param.name.as_str().starts_with("x."))
+        .map(|param| param.ty.clone())
+        .collect();
+    assert_eq!(crossed.len(), 2, "{}", text(source));
+    for ty in crossed {
+        assert_eq!(ty, Type::Union(vec![Type::Int, Type::None]));
+    }
+}
+
+/// A local bound in the body of a guarded arm alone is refused at the
+/// statement; a parameter rebound there crosses the two joins as a block
+/// parameter.
+#[test]
+fn the_locals_of_a_guarded_arm() {
+    refused_at(
+        "fn f(a, b)\n    match a:\n        1 if b > 0:\n            let y = 1\n            ? y\n",
+        "f",
+        "the local `y`, defined in one arm of a `match` only",
+        2,
+        5,
+    );
+    refused_at(
+        "fn f(a, b, xs)\n    match a:\n        1 if b > 0:\n            let [y] = xs\n            ? y\n\
+         \n?f(1, 1, [2])\n",
+        "f",
+        "a destructuring `let` inside an arm of an `if` or of a `match`",
+        4,
+        13,
+    );
+    let source = "fn f(a, b)\n    match a:\n        1 if b > 0:\n            b = 5\n            ? b\n        \
+                  else:\n            ? \"other\"\n    ? b\n?f(1, 1)\n";
+    let f = function(source, "f");
+    assert_eq!(
+        params_starting_with(&f, "b.").len(),
+        2,
+        "the join of the guard and the join of the arm: {}",
+        text(source)
+    );
+    // The wildcard without a guard is an arm too.
+    refused_at(
+        "fn f(n, xs)\n    match n:\n        1:\n            ? \"one\"\n        _:\n            let [y] = xs\n\
+         \n            ? y\n?f(1, [2])\n",
+        "f",
+        "a destructuring `let` inside an arm of an `if` or of a `match`",
+        6,
+        13,
+    );
+}
+
+/// A `return` in the body of a guarded arm and in the `else` leaves the path
+/// where the guard is false alive: the function ends with a `ret` after the
+/// joins and its result is `dynamic`, as for an `if` without `else`.
+#[test]
+fn a_guard_false_without_a_return_makes_the_function_fall_off() {
+    let source = "fn f(a, b)\n    match a:\n        1 if b > 0:\n            return \"guarded\"\n        \
+                  else:\n            return \"other\"\n?f(1, 1)\n";
+    let f = function(source, "f");
+    assert_eq!(
+        shape(&f),
+        [
+            "entry: br b1, b2",
+            "b1: br b4, b5",
+            "b4: ret",
+            "b2: ret",
+            "b5: jump b6",
+            "b6: jump b3",
+            "b3: ret",
+        ],
+        "{}",
+        text(source)
+    );
+    assert_eq!(f.result, Type::Dynamic, "{}", text(source));
+}
+
+/// `break` and `continue` in the body of a guarded arm leave the loop as in
+/// any arm: the `continue` and the end of the body jump to the header with
+/// the entry edge, the `break` alone jumps to the exit.
+#[test]
+fn break_and_continue_in_a_guarded_arm_leave_the_loop() {
+    let source = "fn f(n)\n    let i = 0\n    while i < n\n        i += 1\n        match i:\n            \
+                  1 if n > 0:\n                continue\n            2:\n                break\n        \
+                  else:\n                ? i\n        i += 1\n    ? \"done\"\n?f(4)\n";
+    let f = function(source, "f");
+    assert_eq!(jumps_to(&f, "b1"), 3, "the header: {}", text(source));
+    assert_eq!(jumps_to(&f, "b3"), 1, "the exit: {}", text(source));
+}
+
+/// A `bool` leaf beside an `int` subject is refused through `==`; a `null`
+/// leaf is the comparison of the subject with the box of the null (AZ-0212),
+/// at its position in the alternation.
+#[test]
+fn bool_and_null_leaves_of_an_alternation() {
+    refused_at(
+        "fn f(n)\n    match n:\n        1 | true:\n            ? \"x\"\n",
+        "f",
+        "the operator `==` on a `bool`",
+        3,
+        13,
+    );
+    let source = "fn f(n)\n    match n:\n        1 | null:\n            ? \"one or nothing\"\n";
+    let f = function(source, "f");
+    let tests: Vec<_> = f
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter(|instruction| {
+            matches!(
+                &instruction.op,
+                Op::DynBinop {
+                    op: azro_ir::OperatorCode::Eq,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(tests.len(), 1, "{f:?}");
+    assert_eq!(
+        tests[0].loc,
+        azro_ir::SourceLoc::new(3, 13),
+        "the null leaf stands at its position"
+    );
+    assert_eq!(comparisons(&f).len(), 1);
+}
+
+/// The wildcard is a pattern, never a value: a `_` subject names nothing.
+#[test]
+fn a_wildcard_subject_is_refused_by_name() {
+    refused_at(
+        "fn f()\n    match _:\n        1:\n            ? 1\n",
+        "f",
+        "`_`, which is neither a parameter nor a local of the function",
+        2,
+        11,
+    );
+}
+
+/// A parameter the guard calls is a function value: the walk of the names a
+/// body calls reads the guard.
+#[test]
+fn a_parameter_called_in_a_guard_is_a_function_value() {
+    let source = "fn f(p, n)\n    match n:\n        1 if p(n):\n            return \"called\"\n    \
+                  return \"not called\"\n";
+    let f = function(source, "f");
+    assert_eq!(f.params[0].ty, Type::Function, "{}", text(source));
+    assert!(
+        print_function(&f).contains("dyn.call %p.p,"),
+        "{}",
+        text(source)
+    );
+}
+
+/// An `await` in a guard keeps the module one that uses `async`/`await`.
+#[test]
+fn an_await_in_a_guard_keeps_the_module_async() {
+    let source = "fn g()\n    return 1\nfn f(n)\n    match n:\n        1 if await g() > 0:\
+                  \n            ? 1\n        else:\n            ? 0\n";
+    let module = azro_parser::parse(source).expect("the source parses");
+    assert!(azro_ast::uses_async_await(&module));
 }
