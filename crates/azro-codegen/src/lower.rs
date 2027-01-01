@@ -2040,6 +2040,7 @@ pub fn lower_module_with_role<'ctx>(
             store_releases: None,
             binding_releases: None,
             temporary_releases: None,
+            last_use_releases: None,
             release_plan: plans.remove(function.name.as_str()),
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
@@ -2086,6 +2087,7 @@ pub fn lower_module_with_role<'ctx>(
             store_releases: None,
             binding_releases: None,
             temporary_releases: None,
+            last_use_releases: None,
             release_plan: None,
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
@@ -2435,6 +2437,10 @@ struct FunctionLowerer<'f, 'ctx> {
     /// statement ([`crate::release_plan::temporary_releases`]; AZ-0184),
     /// built on the first release that asks.
     temporary_releases: Option<crate::release_plan::TemporaryReleases<'f>>,
+    /// The built values released at their last use on every path
+    /// ([`crate::release_plan::last_use_releases`]; AZ-0099, slice 4f),
+    /// built on the first release that asks.
+    last_use_releases: Option<crate::release_plan::LastUseReleases<'f>>,
     /// The plan of the releases of a `mem explicit` function (AZ-0145);
     /// `None` for every other function.
     release_plan: Option<ReleasePlan>,
@@ -4105,6 +4111,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 },
                 false,
             )?;
+            // The built values whose last use the instruction follows are
+            // released before it (AZ-0099, slice 4f).
+            let before = self.position(label, index);
+            let released = self.released_at_last_use(&before)?;
+            self.release_makers(&released, &before)?;
             self.lower_instruction(instruction, &self.position(label, index))?;
             // The temporaries whose statement ends with this instruction are
             // released right after it (AZ-0184).
@@ -4121,6 +4132,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             },
             true,
         )?;
+        // The built values whose last use the terminator follows.
+        let before = self.position(label, block.instrs.len());
+        let released = self.released_at_last_use(&before)?;
+        self.release_makers(&released, &before)?;
         self.lower_terminator(
             &block.term,
             &self.position(label, block.instrs.len()),
@@ -4594,6 +4609,26 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             &makers,
             position,
             "a maker the plan releases after its store has no handle slot",
+        )
+    }
+
+    /// The slots of the built values whose last use precedes the instruction
+    /// at `position` (AZ-0099, slice 4f): the plan names the makers whose
+    /// value nothing reads after it on that path; they are released there and
+    /// a name without a slot is a fault of the lowering.
+    fn released_at_last_use(
+        &mut self,
+        position: &str,
+    ) -> Result<Vec<PointerValue<'ctx>>, LoweringError> {
+        let ir = self.ir;
+        let releases = self
+            .last_use_releases
+            .get_or_insert_with(|| crate::release_plan::last_use_releases(ir));
+        let makers: Vec<&'f str> = releases.at(position).to_vec();
+        self.slots_of(
+            &makers,
+            position,
+            "a built value the plan releases at its last use has no handle slot",
         )
     }
 
@@ -8788,6 +8823,7 @@ mod owner_parameter_tests {
             store_releases: None,
             binding_releases: None,
             temporary_releases: None,
+            last_use_releases: None,
             release_plan: Some(plan),
             owner_slots: HashMap::new(),
             owner_of_value: HashMap::new(),
