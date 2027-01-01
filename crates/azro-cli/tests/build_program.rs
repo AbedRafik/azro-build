@@ -300,6 +300,93 @@ fn a_program_the_discovery_refuses_builds_and_runs_nothing() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// One form for every diagnostic of a build: a program the translation
+/// refuses opens the error stream with the form of the discovery,
+/// `file:line:column: error[CODE]: message`, the notes indented by two
+/// spaces and the first naming the function; the refusal that ends the
+/// stream says what is built.
+#[test]
+fn a_program_the_translation_refuses_prints_the_form_of_the_discovery() {
+    let dir = temp_dir("not-exported");
+    let entry = three_files(&dir);
+    fs::write(&entry, "import util\n\n? util.hidden(2)\n").expect("the entry is written");
+    let path = entry.to_str().expect("a UTF-8 path");
+    let output = dir.join("program");
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        text(&built.stdout).is_empty(),
+        "nothing on the output stream"
+    );
+    // The reference `util.hidden(2)` stands on the third line of the entry,
+    // at its third column; `util` exports `greet` alone.
+    let diagnostic = format!(
+        "{}:3:3: error[E-IMPORT-NOT-EXPORTED]: the function `hidden` of the module `util`, \
+         which does not export it: a module exports its functions by `export`\n  in the top level \
+         of the file\n  the module `util` exports `greet`\n",
+        entry.display()
+    );
+    assert!(stderr.starts_with(&diagnostic), "{stderr}");
+    assert!(
+        stderr.contains(
+            "outside the subset the native compiler builds; nothing is built and nothing runs\n  → \
+             remove the construct, then rerun the command\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
+
+    let run = azroc(&["run", path]);
+    let run_err = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(text(&run.stdout).is_empty(), "nothing runs");
+    assert!(run_err.starts_with(&diagnostic), "{run_err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The other side of the one form: a program the discovery refuses opens
+/// the error stream with the same form, the file under the root of the
+/// program, and the refusal that ends the stream says what is built.
+#[test]
+fn a_program_the_discovery_refuses_prints_the_form_of_the_translation() {
+    let dir = temp_dir("unresolved-form");
+    let entry = three_files(&dir);
+    fs::write(
+        &entry,
+        "import util\nimport nope\n\n? util.greet(\"world\")\n",
+    )
+    .expect("the entry is written");
+    let path = entry.to_str().expect("a UTF-8 path");
+    let output = dir.join("program");
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        text(&built.stdout).is_empty(),
+        "nothing on the output stream"
+    );
+    assert!(
+        stderr.starts_with(
+            "main.az:2:1: error[E-IMPORT-UNRESOLVED]: `nope` names no file\n  searched nope.az\n  \
+             searched nope/lib.az\nerror: the units of the program cannot be discovered (1 \
+             error); nothing is built and nothing runs\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
+
+    let run = azroc(&["run", path]);
+    let run_err = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{run_err}");
+    assert!(text(&run.stdout).is_empty(), "nothing runs");
+    assert!(
+        run_err.starts_with("main.az:2:1: error[E-IMPORT-UNRESOLVED]: `nope` names no file\n"),
+        "{run_err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// An import that names no file is the diagnostic of the discovery, for a
 /// file alone as for a program: `azroc build` names the file, the position
 /// and the two paths searched, then says that nothing is built; nothing is.
@@ -352,10 +439,16 @@ fn a_construct_outside_the_subset_in_a_unit_refuses_the_program_with_its_file() 
     ]);
     let stderr = text(&built.stderr);
     assert_eq!(built.status.code(), Some(1), "{stderr}");
+    // The diagnostic opens the error stream in the form of the discovery,
+    // with the file of the unit, and its note names the function; the
+    // refusal that follows names the unit again.
     assert!(
-        stderr.contains(
-            "the function `show`, which is outside the subset the native compiler builds"
-        ) && stderr.contains(&format!("in {}:", util.display())),
+        stderr.starts_with(&format!("{}:", util.display()))
+            && stderr.contains("\n  in the function `show`\n")
+            && stderr.contains(&format!("error: {}: ", util.display()))
+            && stderr.contains(
+                "outside the subset the native compiler builds; nothing is built and nothing runs\n"
+            ),
         "{stderr}"
     );
     assert!(!output.exists(), "no executable is produced");

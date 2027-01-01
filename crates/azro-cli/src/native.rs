@@ -132,18 +132,61 @@ pub fn refusal(path: &Path, report: &FileReport, consequence: &str) -> Failure {
     report::verification_refused(path, reason(report), consequence)
 }
 
-/// The lines of the report of the verification, on the output stream
-/// (`check`, `verify`) or on the error stream (`run`, `build`): the output
-/// stream is the program's.
-pub fn print_report(report: &FileReport, on_stdout: bool) {
-    for line in report.describe() {
-        let line = azro_pkg::sanitize_terminal_text(&line, 4096);
+/// A diagnostic of the translation of `file`, as a command prints it: the
+/// file, then what `azro_verify_pipeline::TranslationDiagnostic` writes,
+/// the form of the discovery of the units of a program, `line:column:
+/// error[CODE]: message` and its notes. The one place a diagnostic of the
+/// translation is written for a command.
+pub fn translation_diagnostic(
+    file: &Path,
+    diagnostic: &azro_verify_pipeline::TranslationDiagnostic,
+) -> String {
+    format!("{}:{diagnostic}", file.display())
+}
+
+/// The diagnostics of the translation of `file`, one element per line
+/// printed: [`translation_diagnostic`] splits them, so that a note never
+/// shares a line with a message.
+pub fn translation_lines(
+    file: &Path,
+    diagnostics: &[azro_verify_pipeline::TranslationDiagnostic],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for diagnostic in diagnostics {
+        lines.extend(
+            translation_diagnostic(file, diagnostic)
+                .lines()
+                .map(str::to_owned),
+        );
+    }
+    lines
+}
+
+/// Lines of a report on a stream, one at a time, each sanitized as a line
+/// of a report is: the output stream when `on_stdout`, the error stream
+/// otherwise. The output stream is the program's.
+fn print_lines(lines: &[String], on_stdout: bool) {
+    for line in lines {
+        let line = azro_pkg::sanitize_terminal_text(line, 4096);
         if on_stdout {
             println!("{line}");
         } else {
             eprintln!("{line}");
         }
     }
+}
+
+/// The report of the verification of `file` on the output stream (`check`,
+/// `verify`) or on the error stream (`run`, `build`): its diagnostics of the
+/// translation in the form of the discovery, each at its file, then one
+/// line per finding of the analysis, as `FileReport::describe` writes the
+/// findings.
+pub fn print_report(file: &Path, report: &FileReport, on_stdout: bool) {
+    let mut lines = translation_lines(file, &report.diagnostics);
+    // `describe` writes its translation diagnostics first, one element
+    // each; the elements that follow are its findings.
+    lines.extend(report.describe().into_iter().skip(report.diagnostics.len()));
+    print_lines(&lines, on_stdout);
 }
 
 /// The route of `azroc run` and of `azro run`, one implementation for the two
@@ -187,24 +230,27 @@ fn parse(input: &Path, source: &str) -> Result<Module, Failure> {
 #[cfg(feature = "llvm23-1")]
 const NOTHING_BUILT_NOTHING_RUNS: &str = "nothing is built and nothing runs";
 
-/// The refusal of a file outside the subset the native entry translates: the
-/// first construct, the function that holds it and its position. `consequence`
-/// ends the first line when the command states what it refuses; `None` for
-/// `run` and `build`, whose next step says it.
+/// The refusal of a file, or of a unit, of which the translation reports
+/// constructs outside the subset the native compiler builds: a summary,
+/// ended by `consequence` when the command states what it refuses; `None`
+/// for `run` and `build`, whose next step says it. The diagnostics
+/// themselves are printed before it ([`translation_lines`]): one per
+/// construct, in the form of the discovery, with the function that holds it
+/// and its position.
 pub fn outside(
     input: &Path,
     diagnostics: &[azro_verify_pipeline::TranslationDiagnostic],
     consequence: Option<&str>,
 ) -> Failure {
-    let first = &diagnostics[0];
-    let function = if first.function == azro_verify_pipeline::MODULE_BODY {
-        "the top level of the file".to_owned()
+    let count = diagnostics.len();
+    let constructs = if count == 1 {
+        "a construct".to_owned()
     } else {
-        format!("the function `{}`", first.function)
+        format!("{count} constructs")
     };
     let mut what = format!(
-        "{} in {function}, which is outside the subset the native compiler builds",
-        first.message
+        "{}: {constructs} outside the subset the native compiler builds",
+        input.display()
     );
     if let Some(consequence) = consequence {
         what.push_str("; ");
@@ -212,12 +258,7 @@ pub fn outside(
     }
     Failure {
         what,
-        place: Some(format!(
-            "{}:{}:{}",
-            input.display(),
-            first.line,
-            first.column
-        )),
+        place: None,
         excerpt: None,
         cause: None,
         next_step: "remove the construct, then rerun the command".to_owned(),
@@ -347,7 +388,7 @@ fn admitted(
     }
     let report = verify_parsed(module, source);
     if refused(&report) {
-        print_report(&report, false);
+        print_report(input, &report, false);
         return Err(refusal(input, &report, consequence));
     }
     Ok(Some(report))
@@ -454,30 +495,14 @@ pub const NO_ARTIFACT_PERMITTED: &str = "no artifact is permitted";
 /// [`NO_ARTIFACT_PERMITTED`].
 #[derive(Debug)]
 pub struct StaticRefusal {
-    /// One line per translation diagnostic of the file, as the report of the
-    /// gate writes them ([`azro_verify_pipeline::FileReport::describe`]), or
-    /// the report of the verifier of the Typed IR. Empty for an ownership
-    /// refusal, whose diagnostics [`ownership`] prints on the error stream.
+    /// One line per line printed of the translation diagnostics of the
+    /// file ([`translation_lines`]), or the report of the verifier of the
+    /// Typed IR. Empty for an ownership refusal, whose diagnostics
+    /// [`ownership`] prints on the error stream.
     pub lines: Vec<String>,
     /// The refusal of `run`: [`outside`], [`ownership`] or the report of the
     /// Typed IR verifier.
     pub failure: Failure,
-}
-
-/// One line per translation diagnostic, as the report of the gate writes
-/// them: the position, the function, `translation` and the construct.
-fn translation_lines(diagnostics: &[azro_verify_pipeline::TranslationDiagnostic]) -> Vec<String> {
-    diagnostics
-        .iter()
-        .map(|diagnostic| {
-            format!(
-                "{} {}: translation: UNKNOWN ({})",
-                diagnostic.position(),
-                diagnostic.function,
-                diagnostic.message
-            )
-        })
-        .collect()
 }
 
 impl StaticRefusal {
@@ -488,7 +513,7 @@ impl StaticRefusal {
     fn of_translation(input: &Path, error: TranslateError) -> Self {
         match error {
             TranslateError::Outside(diagnostics) => Self {
-                lines: translation_lines(&diagnostics),
+                lines: translation_lines(input, &diagnostics),
                 failure: outside(input, &diagnostics, Some(NO_ARTIFACT_PERMITTED)),
             },
             TranslateError::Ownership(refusal) => Self {
@@ -501,10 +526,7 @@ impl StaticRefusal {
     /// The lines of the refusal on the output stream, as `check` and `verify`
     /// print the report of the gate.
     pub fn print_lines(&self) {
-        for line in &self.lines {
-            let line = azro_pkg::sanitize_terminal_text(line, 4096);
-            println!("{line}");
-        }
+        print_lines(&self.lines, true);
     }
 }
 
@@ -539,11 +561,11 @@ pub fn static_answer(
 
 /// The refusal of the driver over the units
 /// ([`azro_codegen::program`]), in the form of the commands: the diagnostics
-/// of the discovery on the error stream, then the failure; the report of the
-/// gate as `run` and `build` print it, then their refusal; a construct
-/// outside the subset and an ownership refusal as [`outside`] and
-/// [`ownership`] state them, each for the file of its unit. The gate refuses
-/// the entry `entry` only when the commands handed it over without a report,
+/// of the discovery, or of the translation of a unit, on the error stream in
+/// the form of the discovery, then the failure; the report of the gate as
+/// `run` and `build` print it, then their refusal; an ownership refusal as
+/// [`ownership`] states it, for the file of its unit. The gate refuses the
+/// entry `entry` only when the commands handed it over without a report,
 /// as an entry that imports a unit of a file ([`admitted`]): its report is
 /// printed and its refusal ends by `on_entry`, the consequence of the
 /// command, as the refusal of the commands on a verified file does. The
@@ -576,7 +598,7 @@ fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &
         ))
         .with_next_step("check the file, then rerun the command".to_owned()),
         ProgramError::Gate { file, report } => {
-            print_report(report, false);
+            print_report(file, report, false);
             // The entry as the command was given it: the refusal of the
             // command; any other unit: the refusal of the program.
             if file.as_path() == entry {
@@ -588,7 +610,10 @@ fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &
         ProgramError::Translate {
             file,
             error: TranslateError::Outside(diagnostics),
-        } => outside(file, diagnostics, None),
+        } => {
+            print_lines(&translation_lines(file, diagnostics), false);
+            outside(file, diagnostics, None)
+        }
         ProgramError::Translate {
             file,
             error: TranslateError::Ownership(refusal),

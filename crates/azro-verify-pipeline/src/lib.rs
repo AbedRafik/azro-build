@@ -114,6 +114,60 @@ impl TranslationDiagnostic {
     }
 }
 
+impl std::fmt::Display for TranslationDiagnostic {
+    /// `line:column: error[CODE]: message`, then one note per line,
+    /// indented by two spaces: the form of the discovery of the units of a
+    /// program, without the file, which the caller writes first. The code
+    /// is the one the first line of the message ends with, `({CODE})`: it
+    /// leaves the text and enters its brackets. A message that carries no
+    /// code gives `line:column: error: message`; no code is invented. The
+    /// first note names the function whose clause or body is outside the
+    /// fragment, `in the function \`f\`` or `in the top level of the file`
+    /// for the module body; the other lines of the message follow, each a
+    /// note of its own.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut lines = self.message.lines();
+        let first = lines.next().unwrap_or("");
+        if let Some((text, code)) = code_ending(first) {
+            write!(
+                f,
+                "{}:{}: error[{code}]: {}",
+                self.line,
+                self.column,
+                text.trim_end()
+            )?;
+        } else {
+            write!(f, "{}:{}: error: {first}", self.line, self.column)?;
+        }
+        if self.function == MODULE_BODY {
+            f.write_str("\n  in the top level of the file")?;
+        } else {
+            write!(f, "\n  in the function `{}`", self.function)?;
+        }
+        for note in lines {
+            write!(f, "\n  {}", note.trim_start())?;
+        }
+        Ok(())
+    }
+}
+
+/// The line `line` without the code it ends with, and that code: a group
+/// `({CODE})` whose code is `E-` or `W-` followed by capitals, digits and
+/// `-` alone. `None` when the line ends with no such group: it carries no
+/// code, and it is a message whole.
+fn code_ending(line: &str) -> Option<(&str, &str)> {
+    let (text, group) = line.rsplit_once(" (")?;
+    let code = group.strip_suffix(')')?;
+    let name = code
+        .strip_prefix("E-")
+        .or_else(|| code.strip_prefix("W-"))?;
+    let is_code = !name.is_empty()
+        && name.chars().all(|character| {
+            character.is_ascii_uppercase() || character.is_ascii_digit() || character == '-'
+        });
+    is_code.then_some((text, code))
+}
+
 /// A point of the Typed IR of a function: its block and the index of an
 /// instruction. An index equal to the number of instructions of the block
 /// names the entry of its terminator.

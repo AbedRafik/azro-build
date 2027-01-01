@@ -241,7 +241,12 @@ fn build_refuses_a_verified_file_the_gate_refuses_with_the_report_of_run() {
     for (name, body, finding, function) in [
         ("false", FALSE, "VIOLATION", "inc"),
         ("unknown", UNKNOWN, "UNKNOWN", "twice"),
-        ("outside", OUTSIDE, "translation", "total"),
+        (
+            "outside",
+            OUTSIDE,
+            "error: a `while` loop",
+            "in the function `total`",
+        ),
     ] {
         let file = write(&dir, &format!("{name}.az"), &format!("{DIRECTIVE}{body}"));
         let (ok, out, err) = azroc(&["build", &file]);
@@ -255,12 +260,18 @@ fn build_refuses_a_verified_file_the_gate_refuses_with_the_report_of_run() {
             err.contains("no artifact is built"),
             "the refusal of the build: {err}"
         );
+        // A finding of the analysis names its function on its line; a
+        // diagnostic of the translation names the construct on its line and
+        // the function on the note under it.
         let report = report_lines(&err);
         assert!(
             report
                 .iter()
-                .any(|line| line.contains(finding) && line.contains(function)),
-            "`build` of {name} names the finding `{finding}` of `{function}`: {err}"
+                .any(|line| line.contains(finding) && line.contains(function))
+                || report
+                    .windows(2)
+                    .any(|lines| { lines[0].contains(finding) && lines[1].contains(function) }),
+            "`build` of {name} names `{finding}` of `{function}`: {err}"
         );
 
         // The same report as `run`, line for line.
@@ -469,26 +480,31 @@ fn a_construct_outside_the_fragment_is_refused_by_the_three_commands() {
     let source = format!("{DIRECTIVE}{OUTSIDE}");
     let file = write(&dir, "outside.az", &source);
     // The `while` loop is indented by four spaces on its own line of the file.
-    let at = format!("{}:5 ", line_number(&source, "while n > 0"));
+    // The diagnostic takes the form of the discovery: the file, the position,
+    // then the message.
+    let at = format!("{file}:{}:5: error: ", line_number(&source, "while n > 0"));
 
     // The report names the construct and its position.
     let (ok, out, err) = azroc(&["run", &file]);
     assert!(!ok, "`run` exits 1: {out}{err}");
     assert!(out.is_empty(), "the program is not executed: {out}");
-    let diagnostic = err
-        .lines()
-        .find(|line| line.contains("translation"))
+    let lines = err.lines().collect::<Vec<_>>();
+    let at_line = lines
+        .iter()
+        .position(|line| line.starts_with(&at))
         .unwrap_or_else(|| panic!("the report names the construct: {err}"));
-    assert!(diagnostic.starts_with(&at), "{diagnostic}");
-    assert!(diagnostic.contains("total"), "{diagnostic}");
-    assert!(diagnostic.contains("`while`"), "{diagnostic}");
+    assert!(lines[at_line].contains("`while`"), "{err}");
+    assert_eq!(
+        lines.get(at_line + 1),
+        Some(&"  in the function `total`"),
+        "{err}"
+    );
     assert!(err.contains("the file is not executed"), "{err}");
 
     let (ok, out, err) = azroc(&["check", &file]);
     assert!(!ok, "`check` exits 1");
     assert!(
-        out.lines()
-            .any(|line| line.contains("translation") && line.starts_with(&at)),
+        out.lines().any(|line| line.starts_with(&at)),
         "the same diagnostic: {out}"
     );
     assert!(err.contains("no artifact is permitted"), "{err}");
@@ -496,8 +512,7 @@ fn a_construct_outside_the_fragment_is_refused_by_the_three_commands() {
     let (ok, out, _) = azroc(&["verify", &file]);
     assert!(!ok, "`verify` exits 1: {out}");
     assert!(
-        out.lines()
-            .any(|line| line.contains("translation") && line.starts_with(&at)),
+        out.lines().any(|line| line.starts_with(&at)),
         "the same diagnostic: {out}"
     );
     assert!(out.trim_end().ends_with("FAIL"), "{out}");
@@ -515,16 +530,17 @@ fn a_first_assignment_of_a_new_name_in_a_verified_file_is_refused_by_name_with_t
         "first.az",
         "@verify contracts\n\nfn f(x: int) -> int\n    y = x + 1\n    y\n\n? f(1)\n",
     );
-    let diagnostic = "4:5 f: translation: UNKNOWN (an assignment to `y`, which is not a local of \
-                      the function (a name of a verified file is declared by `let` before its \
-                      first assignment: `let y = …`))";
+    // The diagnostic takes the form of the discovery: the file, the position,
+    // the message, then the note that names the function.
+    let diagnostic = format!(
+        "{file}:4:5: error: an assignment to `y`, which is not a local of the function (a name of \
+         a verified file is declared by `let` before its first assignment: `let y = …`)\n  in the \
+         function `f`\n"
+    );
 
     let (ok, out, err) = azroc(&["check", &file]);
     assert!(!ok, "`check` exits 1: {out}{err}");
-    assert!(
-        out.lines().any(|line| line == diagnostic),
-        "the diagnostic line: {out}"
-    );
+    assert!(out.starts_with(&diagnostic), "the diagnostic: {out}");
     assert!(
         err.contains("a verified file that the verification refuses")
             && err.contains("no artifact is permitted"),
@@ -534,8 +550,8 @@ fn a_first_assignment_of_a_new_name_in_a_verified_file_is_refused_by_name_with_t
     let (ok, out, _) = azroc(&["verify", &file]);
     assert!(!ok, "`verify` exits 1: {out}");
     assert!(
-        out.lines().any(|line| line == diagnostic) && out.trim_end().ends_with("FAIL"),
-        "the diagnostic line, then FAIL: {out}"
+        out.starts_with(&diagnostic) && out.trim_end().ends_with("FAIL"),
+        "the diagnostic, then FAIL: {out}"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -636,15 +652,17 @@ fn an_unsafe_contract_alone_makes_the_file_a_verified_file() {
     assert!(out.contains("OK"), "{out}");
 
     // A construct outside the fragment refuses the file: the translation
-    // diagnostic, by itself (decision D0026).
+    // diagnostic, by itself (decision D0026), in the form of the discovery.
     let file = write(&dir, "outside.az", UNSAFE_ALONE_OUTSIDE);
-    let at = format!("{}:5 ", line_number(UNSAFE_ALONE_OUTSIDE, "n / 2"));
+    let at = format!(
+        "{file}:{}:5: error: ",
+        line_number(UNSAFE_ALONE_OUTSIDE, "n / 2")
+    );
     let (ok, out, err) = azroc(&["run", &file]);
     assert!(!ok, "`run` exits 1: {out}{err}");
     assert!(out.is_empty(), "the program is not executed: {out}");
     assert!(
-        err.lines()
-            .any(|line| line.starts_with(&at) && line.contains("translation")),
+        err.lines().any(|line| line.starts_with(&at)),
         "the diagnostic names the construct and its position: {err}"
     );
     assert!(err.contains("the file is not executed"), "{err}");
@@ -695,24 +713,21 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
         .expect("the line of the slice");
     // The diagnostic names the step `k`.
     let column = text.find("2:k").expect("the step in its line") + 3;
-    let diagnostic = format!("{line}:{column} module: translation: UNKNOWN ({SLICE_CONSTRUCT})");
-    // The refusal of `run`: the construct, where it stands and its
-    // position; `check` ends it with its consequence.
-    let refused = format!(
-        "error: {SLICE_CONSTRUCT} in the top level of the file, which is outside the subset the \
-         native compiler builds"
+    // The diagnostic takes the form of the discovery: the file, the position,
+    // the construct, then the note that names where it stands.
+    let diagnostic = format!(
+        "{file}:{line}:{column}: error: {SLICE_CONSTRUCT}\n  in the top level of the file\n"
     );
+    // The refusal of `run`: a summary that ends with what the command
+    // refuses; the diagnostic above it names the construct and its position.
+    let refused =
+        format!("error: {file}: a construct outside the subset the native compiler builds");
 
     let (ok, out, err) = azroc(&["check", &file]);
     assert!(!ok, "`check` exits 1: {out}{err}");
+    assert!(out.starts_with(&diagnostic), "the diagnostic: {out}");
     assert!(
-        out.lines().any(|line| line == diagnostic),
-        "the diagnostic line: {out}"
-    );
-    assert!(
-        err.starts_with(&format!(
-            "{refused}; no artifact is permitted\n  in {file}:{line}:{column}\n"
-        )),
+        err.starts_with(&format!("{refused}; no artifact is permitted\n")),
         "`check` refuses as `run` does: {err}"
     );
     assert!(
@@ -723,7 +738,7 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
     let (ok, out, err) = azroc(&["verify", &file]);
     assert!(!ok, "`verify` exits 1: {out}{err}");
     // The lines, then FAIL, and nothing on the error stream.
-    assert_eq!(out, format!("{diagnostic}\nFAIL\n"), "{err}");
+    assert_eq!(out, format!("{diagnostic}FAIL\n"), "{err}");
     assert!(err.is_empty(), "{err}");
 
     // With LLVM in the binary, `run` names the same construct at the same
@@ -733,7 +748,7 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
         assert!(!ok, "`run` exits 1: {out}{err}");
         assert!(out.is_empty(), "the program is not executed: {out}");
         assert!(
-            err.starts_with(&format!("{refused}\n  in {file}:{line}:{column}\n")),
+            err.starts_with(&format!("{diagnostic}{refused}\n")),
             "{err}"
         );
     }
@@ -745,7 +760,8 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
     let (ok, out, err) = azroc(&["check", &twin]);
     assert!(!ok, "`check` exits 1: {out}{err}");
     assert!(
-        out.lines().any(|line| line.contains("translation")),
+        out.lines()
+            .any(|line| line.starts_with(&format!("{twin}:")) && line.contains(": error: ")),
         "the diagnostic line of the gate: {out}"
     );
     assert!(
@@ -757,7 +773,9 @@ fn an_ordinary_file_run_refuses_by_name_is_refused_by_check_and_fails_verify() {
     let (ok, out, _) = azroc(&["verify", &twin]);
     assert!(!ok, "`verify` exits 1: {out}");
     assert!(
-        out.lines().any(|line| line.contains("translation")) && out.trim_end().ends_with("FAIL"),
+        out.lines()
+            .any(|line| line.starts_with(&format!("{twin}:")) && line.contains(": error: "))
+            && out.trim_end().ends_with("FAIL"),
         "then FAIL: {out}"
     );
     let _ = fs::remove_dir_all(&dir);
@@ -836,29 +854,31 @@ fn a_default_through_a_callee_the_translation_cannot_name_is_admitted_by_both_co
         "refused.az",
         "fn g(a, b = 2)\n    return a + b\nfn apply(f, x)\n    return f(x, b = 5)\n? apply(g, 1)\n",
     );
-    let diagnostic = "4:12 apply: translation: UNKNOWN (a call with keyword arguments)";
+    // The diagnostics take the form of the discovery: the file, the
+    // position, the construct, then the note that names the function.
+    let diagnostic = format!(
+        "{refused}:4:12: error: a call with keyword arguments\n  in the function `apply`\n"
+    );
+    // The body of `apply` is refused, so its result stays open: the report
+    // names the call at the top level on a second diagnostic.
+    let second = format!(
+        "{refused}:5:3: error: the result of `apply`, which no `return` of the file states\n  in \
+         the top level of the file\n"
+    );
     let (ok, out, err) = azroc(&["check", &refused]);
     assert!(!ok, "`check` exits 1: {out}{err}");
-    assert!(out.lines().any(|line| line == diagnostic), "{out}");
+    assert_eq!(out, format!("{diagnostic}{second}"), "{out}");
     assert!(
-        err.starts_with(
-            "error: a call with keyword arguments in the function `apply`, which is outside the \
-             subset the native compiler builds; no artifact is permitted\n  in "
-        ) && err.contains(":4:12\n"),
+        err.starts_with(&format!(
+            "error: {refused}: 2 constructs outside the subset the native compiler builds; no \
+             artifact is permitted\n"
+        )),
         "{err}"
     );
     let (ok, out, _) = azroc(&["verify", &refused]);
     assert!(!ok, "`verify` exits 1: {out}");
-    // The body of `apply` is refused, so its result stays open: the report
-    // names the call at the top level on a second line, then FAIL.
-    assert_eq!(
-        out,
-        format!(
-            "{diagnostic}\n5:3 module: translation: UNKNOWN (the result of `apply`, which no \
-             `return` of the file states)\nFAIL\n"
-        ),
-        "{out}"
-    );
+    // The two diagnostics, then FAIL.
+    assert_eq!(out, format!("{diagnostic}{second}FAIL\n"), "{out}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -880,32 +900,30 @@ fn a_loop_over_a_parameter_without_an_annotation_is_refused_by_name_by_the_three
     let line = line_number(FOR_NAME, "for c in s");
     // The loop is indented by four spaces on its own line of the file.
     let column = 5;
-    let diagnostic = format!("{line}:{column} f: translation: UNKNOWN ({FOR_NAME_CONSTRUCT})");
+    // The diagnostics take the form of the discovery: the file, the
+    // position, the construct, then the note that names the function.
+    let diagnostic =
+        format!("{file}:{line}:{column}: error: {FOR_NAME_CONSTRUCT}\n  in the function `f`\n");
     // The string argument of a parameter the signature types `int`: refused
-    // on its own, as the call decides nothing.
+    // on its own, as the call decides nothing, at the top level of the file.
     let argument = format!(
-        "{}:3 module: translation: UNKNOWN (argument 1 of `f`, a str for a parameter of type int: expected int, got str)",
+        "{file}:{}:3: error: argument 1 of `f`, a str for a parameter of type int: expected int, \
+         got str\n  in the top level of the file\n",
         line + 2
     );
-    let refused = format!(
-        "error: {FOR_NAME_CONSTRUCT} in the function `f`, which is outside the subset the native \
-         compiler builds"
-    );
+    // The refusal of `run`: a summary of the two diagnostics above it, ended
+    // by what the command refuses.
+    let refused =
+        format!("error: {file}: 2 constructs outside the subset the native compiler builds");
 
     let (ok, out, err) = azroc(&["check", &file]);
     assert!(!ok, "`check` exits 1: {out}{err}");
     assert!(
-        out.lines().any(|line| line == diagnostic),
-        "the diagnostic line: {out}"
+        out.contains(&diagnostic) && out.contains(&argument),
+        "the two diagnostics: {out}"
     );
     assert!(
-        out.lines().any(|line| line == argument),
-        "the argument is refused on its own: {out}"
-    );
-    assert!(
-        err.starts_with(&format!(
-            "{refused}; no artifact is permitted\n  in {file}:{line}:{column}\n"
-        )),
+        err.starts_with(&format!("{refused}; no artifact is permitted\n")),
         "`check` refuses as `run` does: {err}"
     );
     assert!(
@@ -916,20 +934,21 @@ fn a_loop_over_a_parameter_without_an_annotation_is_refused_by_name_by_the_three
     let (ok, out, err) = azroc(&["verify", &file]);
     assert!(!ok, "`verify` exits 1: {out}{err}");
     assert!(
-        out.lines().any(|line| line == diagnostic),
-        "the diagnostic line: {out}"
+        out.contains(&diagnostic) && out.contains(&argument) && out.trim_end().ends_with("FAIL"),
+        "the two diagnostics, then FAIL: {out}"
     );
-    assert!(out.trim_end().ends_with("FAIL"), "{out}");
     assert!(err.is_empty(), "{err}");
 
-    // With LLVM in the binary, `run` names the same construct at the same
-    // position, and nothing runs.
+    // With LLVM in the binary, `run` names the same constructs at the same
+    // positions, and nothing runs.
     if NATIVE {
         let (ok, out, err) = azroc(&["run", &file]);
         assert!(!ok, "`run` exits 1: {out}{err}");
         assert!(out.is_empty(), "the program is not executed: {out}");
         assert!(
-            err.starts_with(&format!("{refused}\n  in {file}:{line}:{column}\n")),
+            err.contains(&diagnostic)
+                && err.contains(&argument)
+                && err.contains(&format!("{refused}\n")),
             "{err}"
         );
     }

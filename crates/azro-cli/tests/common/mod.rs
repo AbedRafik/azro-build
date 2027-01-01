@@ -5,14 +5,13 @@
 //! runs and every file is refused by `LLVM_NOT_COMPILED_IN`.
 
 /// The first lines of the error stream when the native entry refuses
-/// `file`: `construct` in `function` (`"the top level of the file"` or
-/// `"the function `f`"`), at its position. Without the feature, whatever the
-/// program holds, the refusal of the build.
+/// `file`: the diagnostic of the translation in the form of the discovery,
+/// `construct` at its position, then the note that names `function`
+/// (`"the top level of the file"` or `"the function `f`"`). Without the
+/// feature, whatever the program holds, the refusal of the build.
 #[cfg(feature = "llvm23-1")]
 pub fn outside(function: &str, construct: &str, file: &str, line: u32, column: u32) -> String {
-    format!(
-        "error: {construct} in {function}, which is outside the subset the native compiler builds\n  in {file}:{line}:{column}\n"
-    )
+    format!("{file}:{line}:{column}: error: {construct}\n  in {function}\n")
 }
 
 #[cfg(not(feature = "llvm23-1"))]
