@@ -84,8 +84,8 @@ mod in_the_subset {
     use super::*;
 
     /// The program of the subset runs natively: its output, exit 0, no
-    /// error.
-    fn runs(src: &str, expected: &str) {
+    /// error. The modules of the features appended beside this one share it.
+    pub(super) fn runs(src: &str, expected: &str) {
         let (_, out, err, ok) = run_src(src);
         assert!(ok, "stderr: {err}");
         assert_eq!(out, expected);
@@ -583,5 +583,25 @@ mod the_conversions {
             1,
             3,
         );
+    }
+}
+
+/// AZ-0213: the truthiness of a `str` is in the native subset: an empty
+/// string is false and a non-empty one is true (the decision (571)).
+#[cfg(feature = "llvm23-1")]
+mod the_str_condition {
+    use super::in_the_subset::runs;
+
+    /// `not ""` prints `true`, the recording of the corpus case
+    /// `syntax_logical_operator_values`; `and` and `or` on a `str` return one
+    /// of their operands; an `if` on a `str` takes its truthiness.
+    #[test]
+    fn test_str_condition() {
+        runs("? not \"\"\n? not \"a\"\n", "true\nfalse\n");
+        runs(
+            "? \"\" or \"x\"\n? \"a\" and \"b\"\n? \"\" and 1\n",
+            "x\nb\n\n",
+        );
+        runs("s = \"\"\nif s\n    ? 1\nelse\n    ? 2\n", "2\n");
     }
 }

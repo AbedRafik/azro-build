@@ -894,6 +894,13 @@ case!(
     syntax_match_literal_compiles_from_source,
     "syntax_match_literal"
 );
+// The truthiness of a `str` (AZ-0213): `and`, `or` and `not` return one of
+// their operands on an `int` and on a `str`, and the null operand is false:
+// `x`, `2`, `d`, `true` against the recording.
+case!(
+    syntax_logical_operator_values_compiles_from_source,
+    "syntax_logical_operator_values"
+);
 // The error text (AZ-0157): the three cases of the corpus.
 case!(
     syntax_raise_try_finally_compiles_from_source,
@@ -2806,4 +2813,58 @@ fn a_match_on_a_built_string_runs_natively() {
     assert_eq!(stdout_of(&output), "both\nother\n", "{output:?}");
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0213: the truthiness of a `str` runs natively: `not ""` prints `true`
+/// (the recording of the corpus case `syntax_logical_operator_values`) and
+/// `not "a"` prints `false`; `and` and `or` return one of their operands; a
+/// `str` that crosses a function boundary keeps its truthiness.
+#[test]
+fn the_truthiness_of_a_str_runs_natively() {
+    let output = native_source(
+        r#"fn f(s: str)
+    return not s
+? not ""
+? not "a"
+? "" or "x"
+? "a" and "b"
+? "" and 1
+? f("")
+? f("ab")
+"#,
+        "str_truthy",
+    );
+    assert_eq!(
+        stdout_of(&output),
+        "true\nfalse\nx\nb\n\ntrue\nfalse\n",
+        "{output:?}"
+    );
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0213: a built string (a `str` typed `dynamic`) and a `float` stay
+/// refused by name as a condition, and nothing is compiled.
+#[test]
+fn a_built_string_and_a_float_stay_refused_as_a_condition() {
+    for (source, head) in [
+        ("? not \"\" + \"a\"\n", "a condition that is a boxed value"),
+        ("? not 1.0\n", "a condition that is a `float`"),
+    ] {
+        let error = compile_source(
+            source,
+            "str_condition_refused",
+            &source::options("str_condition_refused"),
+        )
+        .expect_err("the program is refused by the translation");
+        let azro_codegen::SourceError::Translate(diagnostics) = &error else {
+            panic!("refused by another stage: {error}");
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.starts_with(head)),
+            "{diagnostics:?}"
+        );
+    }
 }
