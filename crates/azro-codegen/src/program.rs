@@ -6,7 +6,7 @@
 //!
 //! [`translate_program`] needs no LLVM. It assembles the pieces that each
 //! know one step: the discovery ([`units::discover`]), the gate
-//! ([`azro_verify_pipeline::verify_module`]), the translation of a unit
+//! ([`azro_verify_pipeline::verify_module_in_program`]), the translation of a unit
 //! ([`azro_verify_pipeline::translate_unit`]) and the interface of a unit
 //! ([`interface::interface_of`]). Every unit is handled in the order of the
 //! discovery (R-D5): a dependency before the units that import it, the entry
@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use azro_ast::Module as Ast;
 use azro_verify_pipeline::{
     Edition, FileReport, Imports, TranslateError, TranslatedModule, translate_unit,
-    translate_unit_admitted, verify_module,
+    translate_unit_admitted, verify_module_in_program,
 };
 
 use crate::interface::{Interface, interface_of};
@@ -361,7 +361,7 @@ fn translate_discovered(
                 source,
                 module,
                 gate: None,
-            }) => translate_unit(module, &unit.module_name, source, &imports).map_err(refused),
+            }) => gate_and_translate(module, &unit.module_name, source, &imports, &file),
             None => read_unit(&file, unit, &imports),
         }?;
         let interface = if is_entry {
@@ -416,8 +416,23 @@ fn read_unit(
         file: file.to_path_buf(),
         message: error.to_string(),
     })?;
+    gate_and_translate(&module, &unit.module_name, &source, imports, file)
+}
+
+/// Gates a verified unit with the units it imports, then translates it, as
+/// [`read_unit`] does once its file is read: the gate runs here, exactly
+/// once, before anything is erased or translated, with the [`Imports`] the
+/// driver resolved for the unit (AZ-0313), and the translation takes the
+/// report of the gate.
+fn gate_and_translate(
+    module: &Ast,
+    name: &str,
+    source: &str,
+    imports: &Imports,
+    file: &Path,
+) -> Result<TranslatedModule, ProgramError> {
     if !module.verification().is_verified {
-        return translate_unit(&module, &unit.module_name, &source, imports).map_err(|error| {
+        return translate_unit(module, name, source, imports).map_err(|error| {
             ProgramError::Translate {
                 file: file.to_path_buf(),
                 error,
@@ -426,19 +441,19 @@ fn read_unit(
     }
     // The gate, before anything is erased or translated: the edition the
     // commands verify under decides here too.
-    let report = verify_module(&module, &Edition::open_default(), &source);
+    let report = verify_module_in_program(module, &Edition::open_default(), source, imports);
     if refused(&report) {
         return Err(ProgramError::Gate {
             file: file.to_path_buf(),
             report: Box::new(report),
         });
     }
-    translate_unit_admitted(&module, &unit.module_name, &source, imports, &report).map_err(
-        |error| ProgramError::Translate {
+    translate_unit_admitted(module, name, source, imports, &report).map_err(|error| {
+        ProgramError::Translate {
             file: file.to_path_buf(),
             error,
-        },
-    )
+        }
+    })
 }
 
 /// What the unit `unit` imports, as its translation reads it: built from the
