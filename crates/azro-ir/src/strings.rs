@@ -82,6 +82,20 @@
 //!    module); the result of an `unbox` to `str`. The lowering reads the
 //!    bytes of a static string itself and never those of a built one (M7): a
 //!    comparison with an operand that may be built goes through R22.
+//! 9. The `load.global` of a string slot of the module is a string box that
+//!    may be a built string and carries no handle for the reading function:
+//!    the handle of a built string held in a module-level slot belongs to the
+//!    module, and a function that reads it releases nothing. A module-level
+//!    slot is a string slot when at least one `store.box` of the module names
+//!    it and every store into it stores a value the plan of its function
+//!    proves a string box. The fact is about the module, like rules 6 and 7:
+//!    [`ModuleStrings`] computes it from the greatest fixpoint (every slot a
+//!    store names is assumed a string slot, and a slot a store fills with a
+//!    value its function does not prove a string box leaves the set, until
+//!    the facts are stable). The analysis of a function alone proves no
+//!    `load.global`, as it proves no call result. No typing of a slot is
+//!    added to the Typed IR and no copy is made at a read: the box stored in
+//!    the slot is read as it is.
 //!
 //! A `dynamic` argument passed to a parameter of type `str` is admitted by
 //! the verifier and by the lowering only when the plan of the caller proves
@@ -92,7 +106,8 @@
 //! Nothing else is a string box. A parameter of the function of type
 //! `dynamic` is one never: nothing in the function proves what a caller
 //! passes. The result of a call of a function outside rule 6, an `unbox`, the
-//! read of a slot or the box of a value of another type is one neither. The
+//! `load.global` of a slot that is no string slot of the module (rule 9) or the
+//! box of a value of another type is one neither. The
 //! verifier refuses such a value as a `dynamic` operand of the six
 //! comparisons, the lowering builds no concatenation on it, and both refuse
 //! it as a `dynamic` argument of a parameter of type `str`.
@@ -128,7 +143,9 @@ pub struct StringPlan<'a> {
     /// a function that returns a string box on every exit, and a parameter of
     /// a block at least one edge enters where every edge into its block passes
     /// it a string box or a `str` value (which the lowering boxes on that
-    /// edge, rule 3). A block no edge reaches proves nothing about its
+    /// edge, rule 3); the `load.global` of a string slot of the module is
+    /// one too, in the analysis of the module alone (rule 9). A block no edge
+    /// reaches proves nothing about its
     /// parameters.
     pub strings: BTreeSet<&'a str>,
     /// The blocks whose terminator exits the function (`ret`, `ret_err` or
@@ -138,7 +155,8 @@ pub struct StringPlan<'a> {
     /// `AZVK_STR` (rule 7), where a static string box would otherwise be
     /// assumed: a parameter of the function of type `str`, a block parameter
     /// of type `str` an edge passes one to, the result of a call whose callee
-    /// may return one, the result of an `unbox` to `str`. The lowering
+    /// may return one, the result of an `unbox` to `str`, and the
+    /// `load.global` of a string slot of the module (rule 9). The lowering
     /// compares such an operand through R22 and never reads its box inline.
     pub built: BTreeSet<&'a str>,
     /// Whether the result of the function is a box and every exit that
@@ -163,8 +181,9 @@ impl StringPlan<'_> {
     }
 }
 
-/// What the callees of a function are known to return, which the analysis of
-/// the function alone cannot know: the two facts of the module (rules 6 and 7).
+/// What the callees of a function are known to return and what the module
+/// stores, which the analysis of the function alone cannot know: the facts
+/// of the module (rules 6, 7 and 9).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Callees<'m> {
     /// The functions whose result is a string box on every exit that returns
@@ -174,9 +193,22 @@ struct Callees<'m> {
     /// when the callees are unknown, and the result of type `str` of any call
     /// may then be one.
     built_results: Option<BTreeSet<&'m str>>,
+    /// The module-level slots every `store.box` of the module fills with a
+    /// string box (rule 9); `None` when the module is unknown, and no
+    /// `load.global` is a string box then.
+    string_slots: Option<BTreeSet<&'m str>>,
 }
 
 impl Callees<'_> {
+    /// Whether `slot` is a string slot of the module (rule 9): false when
+    /// the module is unknown, since the analysis of a function alone proves
+    /// no `load.global`, as it proves no call result.
+    fn is_string_slot(&self, slot: &str) -> bool {
+        self.string_slots
+            .as_ref()
+            .is_some_and(|slots| slots.contains(slot))
+    }
+
     /// Whether a call of `callee` may return a built string where the result
     /// is of type `str`.
     fn returns_built(&self, callee: &str) -> bool {
@@ -195,6 +227,20 @@ fn definition_type(instruction: &Instruction) -> Option<Type> {
         Op::DynBinop { .. } | Op::DynUnop { .. } => Some(Type::Dynamic),
         _ => None,
     })
+}
+
+/// The `store.box` of `function`: each module-level slot it names and the
+/// operand it stores.
+fn stores_of(function: &Function) -> Vec<(&str, &ValueId)> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter_map(|instruction| match &instruction.op {
+            Op::StoreBox { slot, operand } => Some((slot.as_str(), operand)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether a terminator exits the function.
@@ -315,6 +361,15 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                             changed |= plan.strings.insert(id);
                             changed |= plan.managed.insert(id);
                             changed |= plan.concatenations.insert(id);
+                        }
+                        // Rule 9: the `load.global` of a string slot of the
+                        // module is a string box that may be a built string;
+                        // the handle of a built string held in a module-level
+                        // slot belongs to the module, and the function
+                        // releases nothing for the value it reads.
+                        Op::LoadGlobal { slot } if callees.is_string_slot(slot.as_str()) => {
+                            changed |= plan.strings.insert(id);
+                            changed |= plan.built.insert(id);
                         }
                         // Rule 8: the text of a value (AZ-0161), the name
                         // of a kind (AZ-0165), the index, the slice, the
@@ -493,6 +548,12 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
 /// callee that returns the result of a recursive call needs, and the stable
 /// sets are consistent: each function left returns what the others are
 /// assumed to.
+///
+/// The string slots of the module (rule 9) are computed the same way, from
+/// the stores of the Typed IR: every slot a `store.box` names is assumed a
+/// string slot, and a slot one of whose stores fills it with a value its
+/// function's plan does not prove a string box leaves the set, until the
+/// three sets are stable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleStrings<'m> {
     /// The plan of each function, in the order of `Module::functions`.
@@ -520,10 +581,19 @@ impl<'m> ModuleStrings<'m> {
             .filter(|function| function.result == Type::Str)
             .map(|function| function.name.as_str())
             .collect();
+        // Rule 9: every slot a `store.box` of the module names is assumed a
+        // string slot.
+        let mut string_slots: BTreeSet<&'m str> = module
+            .functions
+            .iter()
+            .flat_map(stores_of)
+            .map(|(slot, _)| slot)
+            .collect();
         loop {
             let callees = Callees {
                 string_results: string_results.clone(),
                 built_results: Some(built_results.clone()),
+                string_slots: Some(string_slots.clone()),
             };
             let plans: Vec<StringPlan<'m>> = module
                 .functions
@@ -544,7 +614,23 @@ impl<'m> ModuleStrings<'m> {
                 .filter(|(function, plan)| function.result == Type::Str && plan.result_may_be_built)
                 .map(|(function, _)| function.name.as_str())
                 .collect();
-            if next_string_results == string_results && next_built_results == built_results {
+            // A slot stays a string slot while every store into it stores a
+            // value the plan of its function proves a string box.
+            let next_string_slots: BTreeSet<&'m str> = string_slots
+                .iter()
+                .copied()
+                .filter(|slot| {
+                    module.functions.iter().zip(&plans).all(|(function, plan)| {
+                        stores_of(function)
+                            .iter()
+                            .all(|(stored, operand)| stored != slot || plan.is_string_box(operand))
+                    })
+                })
+                .collect();
+            if next_string_results == string_results
+                && next_built_results == built_results
+                && next_string_slots == string_slots
+            {
                 let index = module
                     .functions
                     .iter()
@@ -555,6 +641,7 @@ impl<'m> ModuleStrings<'m> {
             }
             string_results = next_string_results;
             built_results = next_built_results;
+            string_slots = next_string_slots;
         }
     }
 
@@ -1240,5 +1327,164 @@ mod tests {
         let alone = string_plan(&module.functions[2]);
         assert_eq!(alone.built, BTreeSet::from(["s.p", "e", "l", "merge.s"]));
         assert!(!alone.result_is_string && !alone.result_may_be_built);
+    }
+
+    /// Rule 9 (AZ-0203, the decision (562)): the string slots of the module
+    /// are read from its stores, and the `load.global` of one is a string box
+    /// that may be a built string and carries no handle for its reader.
+    fn instruction(result: Option<&str>, ty: Option<Type>, op: Op) -> Instruction {
+        Instruction {
+            result: result.map(value),
+            ty,
+            op,
+            loc: SourceLoc::new(1, 1),
+        }
+    }
+
+    fn int_literal(name: &str) -> Instruction {
+        instruction(Some(name), None, Op::ConstInt(7))
+    }
+
+    fn box_of(result: &str, operand: &str) -> Instruction {
+        instruction(
+            Some(result),
+            Some(Type::Dynamic),
+            Op::Box {
+                operand: value(operand),
+            },
+        )
+    }
+
+    fn store_into(slot: &str, operand: &str) -> Instruction {
+        instruction(
+            None,
+            None,
+            Op::StoreBox {
+                slot: crate::SlotId::new(slot.to_owned()),
+                operand: value(operand),
+            },
+        )
+    }
+
+    fn load_of(slot: &str, result: &str) -> Instruction {
+        instruction(
+            Some(result),
+            Some(Type::Dynamic),
+            Op::LoadGlobal {
+                slot: crate::SlotId::new(slot.to_owned()),
+            },
+        )
+    }
+
+    fn plain(name: &str, instrs: Vec<Instruction>) -> Function {
+        named(
+            plan_function(vec![(
+                "entry",
+                instrs,
+                Terminator::Ret {
+                    value: None,
+                    loc: SourceLoc::new(1, 1),
+                },
+            )]),
+            name,
+            Type::None,
+        )
+    }
+
+    /// A module of its functions that declares its module-level slots.
+    fn module_of_slots(slots: &[&str], functions: Vec<Function>) -> Module {
+        let mut module = module_of(functions);
+        module.slots = slots
+            .iter()
+            .map(|slot| crate::SlotDecl {
+                name: crate::SlotId::new((*slot).to_owned()),
+                comment: None,
+            })
+            .collect();
+        module
+    }
+
+    /// `@module`: the box of a string literal `b` and the box of an integer
+    /// `i`, then the stores given.
+    fn module_body(stores: Vec<Instruction>) -> Function {
+        let mut instrs = vec![
+            str("k", "abc"),
+            int_literal("n"),
+            box_of("b", "k"),
+            box_of("i", "n"),
+        ];
+        instrs.extend(stores);
+        plain("module", instrs)
+    }
+
+    fn reader_of(slot: &str, result: &str) -> Function {
+        plain("read", vec![load_of(slot, result)])
+    }
+
+    #[test]
+    fn a_string_slot_read_by_a_function_is_a_string_box_of_the_module() {
+        let module = module_of_slots(
+            &["s"],
+            vec![module_body(vec![store_into("s", "b")]), reader_of("s", "g")],
+        );
+        let plans = ModuleStrings::new(&module);
+        let plan = plans.plan(&module.functions[1]);
+        assert!(plan.is_string_box(&value("g")), "{plan:?}");
+        assert!(plan.built.contains("g"), "{plan:?}");
+        assert!(!plan.managed.contains("g"), "{plan:?}");
+    }
+
+    #[test]
+    fn a_slot_storing_another_value_is_no_string_slot() {
+        let module = module_of_slots(
+            &["n"],
+            vec![module_body(vec![store_into("n", "i")]), reader_of("n", "g")],
+        );
+        let plans = ModuleStrings::new(&module);
+        let plan = plans.plan(&module.functions[1]);
+        assert!(
+            !plan.is_string_box(&value("g")) && !plan.built.contains("g"),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_slot_with_a_mixed_store_is_no_string_slot() {
+        let module = module_of_slots(
+            &["s"],
+            vec![
+                module_body(vec![store_into("s", "b"), store_into("s", "i")]),
+                reader_of("s", "g"),
+            ],
+        );
+        let plans = ModuleStrings::new(&module);
+        let plan = plans.plan(&module.functions[1]);
+        assert!(
+            !plan.is_string_box(&value("g")) && !plan.built.contains("g"),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_string_slot_copied_into_another_slot_makes_it_one() {
+        let copy = plain("copy", vec![load_of("s", "g"), store_into("t", "g")]);
+        let read = reader_of("t", "h");
+        let module = module_of_slots(
+            &["s", "t"],
+            vec![module_body(vec![store_into("s", "b")]), copy, read],
+        );
+        let plans = ModuleStrings::new(&module);
+        let plan = plans.plan(&module.functions[2]);
+        assert!(plan.is_string_box(&value("h")), "{plan:?}");
+    }
+
+    #[test]
+    fn the_plan_of_a_function_alone_proves_no_load_of_a_slot() {
+        let reader = reader_of("s", "g");
+        let plan = string_plan(&reader);
+        assert!(
+            !plan.is_string_box(&value("g")) && plan.strings.is_empty(),
+            "{plan:?}"
+        );
     }
 }
