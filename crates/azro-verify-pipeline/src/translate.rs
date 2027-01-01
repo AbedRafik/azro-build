@@ -6244,6 +6244,17 @@ impl<'a> Builder<'a> {
                 (Some(left_value), Some(right_value)) if left_value == right_value => {
                     merged.push((name.clone(), left_value.clone()));
                 }
+                // A dead path binds nothing at the join (AZ-0218, the decision
+                // (576)): when one path returned, raised or left the loop, the
+                // name keeps the binding of the live path, as a test narrowed
+                // it in the arm — no union and no second `unbox`. A local of
+                // the explicit domain keeps its merge (the ownership facts).
+                (Some(_), Some(right_value)) if left_dead && !self.is_explicit_local(&name) => {
+                    merged.push((name.clone(), right_value.clone()));
+                }
+                (Some(left_value), Some(_)) if right_dead && !self.is_explicit_local(&name) => {
+                    merged.push((name.clone(), left_value.clone()));
+                }
                 (Some(left_value), Some(right_value)) => {
                     let value = self.fresh_value(&format!("{name}."));
                     // The parameter has the type of the two values when

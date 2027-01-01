@@ -504,3 +504,139 @@ fn a_store_of_a_module_level_nullable_binding_rebinds_the_name_in_its_function_a
         diagnostic.message
     );
 }
+
+/// A dead path binds nothing at the join (AZ-0218, the decision (576)): after
+/// `if x is null { return … }` the name keeps the narrowing of the live path,
+/// the `int` of one `unbox`, with no union and no second test.
+#[test]
+fn a_dead_arm_keeps_the_narrowing_of_the_live_path() {
+    let source =
+        "fn f(maybe: int?) -> int\n    if maybe is null\n        return 0\n    return maybe + 1\n";
+    let text = ir_text(source);
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    // No block parameter: the join is the binding of the live path.
+    assert!(parameter_types(source, "f").is_empty(), "{text}");
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    // The mirror: the dead arm is the one where the name is not the null.
+    let mirror = "fn g(maybe: int?) -> int\n    if maybe is not null\n        return maybe + 1\n    return 5\n";
+    let text = ir_text(mirror);
+    assert_eq!(
+        count(mirror, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(mirror, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert!(parameter_types(mirror, "g").is_empty(), "{text}");
+    assert_eq!(result_of(mirror, "g"), Type::Int, "{text}");
+    // The live path kept the null: the name is the null after the join, and
+    // the one `unbox` is the one of the dead arm.
+    let kept =
+        "fn h(maybe: int?)\n    if maybe is not null\n        return\n    ? maybe\n    done = 1\n";
+    let unboxes = count(kept, |op| matches!(op, Op::Unbox { .. }));
+    let tests = count(kept, |op| matches!(op, Op::KindTest { .. }));
+    let text = ir_text(kept);
+    assert!(text.contains("const.none"), "{text}");
+    assert_eq!(unboxes, 1, "{text}");
+    assert_eq!(tests, 1, "{text}");
+}
+
+#[test]
+fn a_module_level_binding_keeps_the_narrowing_after_a_dead_arm() {
+    let source = "let maybe: int? = null\nfn f() -> int\n    if maybe is null\n        return 0\n    return maybe + 1\n";
+    let text = ir_text(source);
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert!(parameter_types(source, "f").is_empty(), "{text}");
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+}
+
+/// An `elif` chain narrows once at its join: the path of an `is null` that
+/// returns knows the name is not the null, and the `elif` arms read the
+/// `int` of one `unbox`.
+#[test]
+fn an_elif_chain_narrows_once_at_its_join() {
+    let source = "fn f(maybe: int?) -> int\n    if maybe is null\n        return 0\n    elif c(maybe)\n        return maybe + 1\n    return maybe + 2\nfn c(x: int) -> int\n    return x\n";
+    let text = ir_text(source);
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    // `raise`, `break` and `continue` leave the join too.
+    for source in [
+        "fn f(maybe: int?) -> int\n    if maybe is null\n        raise 1\n    return maybe + 1\n",
+        "fn f(maybe: int?) -> int\n    n = 0\n    while n < 2\n        if maybe is null\n            break\n        n = maybe + 1\n    return n\n",
+        "fn f(maybe: int?) -> int\n    n = 0\n    while n < 2\n        if maybe is null\n            continue\n        n = maybe + n\n    return n\n",
+    ] {
+        let text = ir_text(source);
+        assert_eq!(
+            count(source, |op| matches!(op, Op::KindTest { .. })),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            count(source, |op| matches!(op, Op::Unbox { .. })),
+            1,
+            "{text}"
+        );
+        assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    }
+}
+
+/// A narrowing in the body of a loop does not reach the header: the body
+/// narrows and the next iteration tests again; no block parameter carries
+/// the union out of the body.
+#[test]
+fn a_loop_tests_again_at_each_iteration() {
+    let source = "fn f(maybe: int?) -> int\n    n = 0\n    while n < 2\n        if maybe is null\n            n = n + 1\n        else\n            n = maybe + n\n    return n\n";
+    let text = ir_text(source);
+    assert_eq!(
+        count(source, |op| matches!(op, Op::KindTest { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Unbox { .. })),
+        1,
+        "{text}"
+    );
+    assert_eq!(result_of(source, "f"), Type::Int, "{text}");
+    // The header carries `n` alone, typed `int`: the name is read anew at
+    // each iteration. The union is the join of the `if` inside the body,
+    // where the scalar is boxed once.
+    let parameters = parameter_types(source, "f");
+    assert_eq!(
+        parameters.iter().filter(|ty| **ty == nullable()).count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        parameters
+            .iter()
+            .all(|ty| *ty == Type::Int || *ty == nullable()),
+        "{text}"
+    );
+    assert_eq!(boxes_written(source, &nullable()), 1, "{text}");
+}
