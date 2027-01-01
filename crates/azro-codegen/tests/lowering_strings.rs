@@ -1498,6 +1498,41 @@ fn a_call_whose_result_is_overwritten_in_a_loop_releases_the_handle_before_its_t
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
+/// A call whose callee returns a static string carries no handle, in a loop
+/// as elsewhere: the module body opens no slot for it, and the loop rule
+/// and the exits name no release (AZ-0196). The plan of the loop rule named
+/// the call without a slot before its repair; the lowering consults that
+/// plan only for a maker whose slot exists, so the lowered text never
+/// released a slot that was not allocated.
+#[test]
+fn a_str_call_of_a_static_callee_in_a_loop_opens_no_slot_and_names_no_release() {
+    let _guard = lock();
+    let source = "fn pick(n)\n    if n\n        return \"zed\"\n    return \"abc\"\nlet i = 0\nwhile i < 3\n\
+                  let s = pick(i)\n    ? s\n    i = i + 1\n";
+    let options = source::options("loop_str_call_static");
+    let compiled =
+        compile_source(source, "loop_str_call_static", &options).expect("the source compiles");
+    let text = function_text(&compiled.ir_before, "module");
+    assert!(
+        !text.contains("call.handle."),
+        "no slot for the result of the call:\n{text}"
+    );
+    assert_eq!(releases(&text), 0, "no handle, no release:\n{text}");
+    let program = options.out_dir.join("program");
+    let runtime = locate_runtime_staticlib().expect("the runtime static library");
+    link_executable(&compiled.object_path, &runtime, &program).expect("the link");
+    let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
+    assert_eq!(
+        stdout_of(&output),
+        "abc\nzed\nzed\n",
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
 /// AZ-0154: a `for` body inside a function holding a list literal and a
 /// read of a dict by a key: each store of the body into the slot of its
 /// instruction is preceded by the release of the handle of the iteration

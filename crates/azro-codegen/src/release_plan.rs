@@ -1765,6 +1765,11 @@ fn holders<'a>(
 ///
 /// The release never names a global handle: a slot of a frame holds a handle
 /// of its thread alone, since the store of a call masks a global one.
+///
+/// A call whose result is a `str` is no site here ([`frame_slot`]): its slot
+/// exists only when its callee builds the string it returns, which the
+/// function alone does not tell, and the lowering consults this plan for a
+/// maker whose slot exists alone (AZ-0196).
 pub fn store_releases(function: &Function) -> BTreeSet<&str> {
     let strings = crate::abi::string_plan(function);
     let concatenations = &strings.concatenations;
@@ -1779,7 +1784,7 @@ pub fn store_releases(function: &Function) -> BTreeSet<&str> {
                 .iter()
                 .enumerate()
                 .filter_map(move |(index, instruction)| {
-                    let takes_over = handle_store(instruction, concatenations, built)?;
+                    let takes_over = frame_slot(instruction, concatenations, built)?;
                     Some((
                         *label,
                         index,
@@ -2143,6 +2148,18 @@ mod store_release_tests {
         let rows = released_rows(source, "module");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(rows[0].starts_with("DynBinop"), "{rows:?}");
+    }
+
+    /// A call whose result is a `str` and whose callee returns a static
+    /// string opens no slot; the loop rule names no site for it, although
+    /// the single-function string plan takes the result for a possible built
+    /// string (AZ-0196). Before, the plan named the call without a slot.
+    #[test]
+    fn a_str_call_of_a_static_callee_in_a_loop_is_no_site() {
+        let source = "fn pick(n)\n    if n\n        return \"zed\"\n    return \"abc\"\nlet i = 0\n\
+                      while i < 3\n    let s = pick(i)\n    ? s\n    i = i + 1\n";
+        let rows = released_rows(source, "module");
+        assert!(rows.is_empty(), "{rows:?}");
     }
 
     /// A `for` body holding a list literal and a read of a dict by a key:
