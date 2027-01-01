@@ -1238,8 +1238,10 @@ fn a_ret_of_a_merge_of_two_built_strings_releases_the_handle_the_box_does_not_ca
     );
     // The error return releases both slots; the `ret` of the merge releases
     // each slot under a comparison with the handle the box carries, in a
-    // block of its own, and the block that returns releases nothing.
-    assert_eq!(count_text(g, &release), 4, "{g}");
+    // block of its own, and the block that returns releases nothing. Since
+    // the slice 4f of AZ-0099 each arm also releases, on entry, the slot of
+    // the string the other arm returns: two calls more.
+    assert_eq!(count_text(g, &release), 6, "{g}");
     let exits = exits_of(g);
     assert!(
         exits
@@ -2393,7 +2395,7 @@ fn a_concatenation_and_an_interpolation_are_released_at_their_last_use_on_each_a
     let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
     assert_eq!(
         stdout_of(&output),
-        "ab\nc=1\n",
+        "ab\nc=1\n0\n0\n",
         "stderr: {}",
         stderr_of(&output)
     );
@@ -2421,7 +2423,7 @@ fn a_list_literal_and_a_dict_literal_are_released_at_their_last_use_on_each_arm(
     let output = run_program(&program, PROGRAM_LIMIT_SECONDS).expect("the program runs");
     assert_eq!(
         stdout_of(&output),
-        "[1, 2]\n{'a': 1}\n",
+        "[1, 2]\n{'a': 1}\n0\n0\n",
         "stderr: {}",
         stderr_of(&output)
     );
