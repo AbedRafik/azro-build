@@ -26,6 +26,7 @@ pub mod lower;
 /// (AZ-0145, slice 1).
 pub mod release_plan;
 mod smoke;
+pub mod units;
 
 pub use azro_verify_pipeline::ExplicitFunction;
 pub use release_plan::{PlanError, ReleasePlan};
