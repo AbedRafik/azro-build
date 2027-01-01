@@ -170,6 +170,10 @@ pub const ACCEPTED_L1: &[&str] = &[
     // A default through a callee the translation cannot name: the call is
     // admitted and R13 refuses the missing argument at run time (AZ-0193).
     "default_value_unnamed_callee",
+    // `len` and the index on a value typed `dynamic` that holds a string at
+    // run time: a join of two string boxes, a `str` parameter captured by a
+    // lambda and by a nested function (AZ-0200).
+    "len_index_captured_string",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

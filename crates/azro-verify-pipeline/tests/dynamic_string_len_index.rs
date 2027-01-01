@@ -168,7 +168,7 @@ fn a_dynamic_that_is_a_list_on_one_path_is_refused_by_name_for_len() {
          f(1)\n",
     );
     assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (6, 8));
+    assert_eq!((diagnostic.line, diagnostic.column), (6, 7));
 }
 
 /// The same at an index.
@@ -178,7 +178,7 @@ fn a_dynamic_that_is_a_list_on_one_path_is_refused_by_name_for_an_index() {
         "fn f(c)\n    if c\n        x = \"ab\"\n    else\n        x = [1, 2]\n    ? x[0]\nf(1)\n",
     );
     assert_eq!(diagnostic.message, INDEX_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (6, 8));
+    assert_eq!((diagnostic.line, diagnostic.column), (6, 7));
 }
 
 /// A `dynamic` a call of another kind returned on the other path: refused by
@@ -190,7 +190,7 @@ fn a_dynamic_a_call_of_another_kind_returned_on_one_path_is_refused_by_name() {
          else\n        x = other()\n    ? len(x)\nf(1)\n",
     );
     assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (7, 8));
+    assert_eq!((diagnostic.line, diagnostic.column), (8, 7));
 }
 
 /// A string a loop carries that the body turns into a list: the back edge
@@ -199,10 +199,10 @@ fn a_dynamic_a_call_of_another_kind_returned_on_one_path_is_refused_by_name() {
 fn a_string_a_loop_carries_and_its_body_turns_into_a_list_is_refused_by_name() {
     let diagnostic = refusal("x = \"ab\"\nwhile 0 < 0\n    ? len(x)\n    x = [1]\n");
     assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (3, 8));
+    assert_eq!((diagnostic.line, diagnostic.column), (3, 7));
     let diagnostic = refusal("x = \"ab\"\nwhile 0 < 0\n    ? x[0]\n    x = [1]\n");
     assert_eq!(diagnostic.message, INDEX_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (3, 8));
+    assert_eq!((diagnostic.line, diagnostic.column), (3, 7));
 }
 
 /// The exit parameter of such a loop: refused after the loop too.
@@ -221,7 +221,7 @@ fn the_back_edge_of_a_continue_is_read_with_the_one_of_the_end_of_the_body() {
         "x = \"ab\"\nwhile 0 < 0\n    ? x[0]\n    if 1 < 2\n        continue\n    x = [1]\n",
     );
     assert_eq!(diagnostic.message, INDEX_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (3, 8));
+    assert_eq!((diagnostic.line, diagnostic.column), (3, 7));
 }
 
 /// A `break` passes its value to the exit parameter: a list there refuses
@@ -241,7 +241,7 @@ fn the_value_a_break_passes_decides_the_exit_parameter() {
 fn a_conditional_expression_that_joins_a_string_and_a_list_is_refused_by_name() {
     let diagnostic = refusal("fn f(c)\n    x = \"ab\" if c else [1, 2]\n    ? len(x)\nf(1)\n");
     assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (3, 8));
+    assert_eq!((diagnostic.line, diagnostic.column), (3, 7));
 }
 
 /// A box of unstated kind keeps the rule of a list (AZ-0099): the element of

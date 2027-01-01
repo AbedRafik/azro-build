@@ -464,6 +464,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "default_value_unnamed_callee",
         "accepted from source by the native entry (AZ-0193): a default is bound by the compiler at a call of a function it can name alone; through a parameter the arguments go as written to R13, which raises the error 12, `wrong number of arguments: expected 2, got 1`, after the line the call by name printed",
     ),
+    (
+        "len_index_captured_string",
+        "accepted from source by the native entry (AZ-0200): `len` and the index on a value typed `dynamic` take the string forms when the translation proves it a string box on every path, a join of two string boxes and a `str` parameter captured by a lambda or by a nested function, and are refused by name with the cause otherwise",
+    ),
 ];
 
 /// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a
