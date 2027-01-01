@@ -15,7 +15,7 @@ use azro_diagnostics::{AzroError, offset_to_location};
 use super::{
     Diagnostic, E_ENTRY, E_IMPORT_DUPLICATE, E_IMPORT_ESCAPE, E_IMPORT_UNRESOLVED,
     E_MODULE_DUPLICATE, E_PARSE, E_RESERVED_NAME, E_UNIT_UNREADABLE, Import, ImportKind,
-    W_IMPORT_CANDIDATES, shown,
+    RESERVED_PREFIX, W_IMPORT_CANDIDATES, shown,
 };
 
 /// The suffix of a unit.
@@ -25,6 +25,9 @@ const LIBRARY_FILE: &str = "lib.az";
 /// The name of the body of a unit; no top-level function can take it
 /// (R-V5).
 const RESERVED: &str = "module";
+/// What follows the reserved prefix in the symbol of a function of a unit;
+/// a note names the whole shape.
+const MANGLED_REST: &str = "<n>_<module>_<n>_<name>";
 
 /// What the walk found, before the graph of the imports is read.
 pub(super) struct Walked {
@@ -68,6 +71,9 @@ struct Binding {
     column: u32,
     /// Whether an import statement binds the name; else a declaration does.
     is_import: bool,
+    /// What the statement declares, for a diagnostic: a function, a class
+    /// or a binding (a `let`, an assignment, a `for` variable, an import).
+    what: &'static str,
     /// The first line of the statement, as written.
     text: String,
 }
@@ -149,7 +155,7 @@ pub(super) fn walk(entry: &Path) -> Result<Walked, Vec<Diagnostic>> {
         let scanned = scan(&module, &source);
         walked
             .diagnostics
-            .extend(reserved_names(&path, &scanned.reserved));
+            .extend(reserved_names(&path, &scanned.reserved, &scanned.bindings));
         walked
             .diagnostics
             .extend(duplicate_bindings(&path, &scanned.bindings));
@@ -421,11 +427,12 @@ fn scan(module: &Module, source: &str) -> Scanned {
         let line = u32::try_from(location.line).unwrap_or(u32::MAX);
         let column = u32::try_from(location.column).unwrap_or(u32::MAX);
         let text = first_line(source, statement.span.start);
-        let declaration = |name: &str| Binding {
+        let declaration = |name: &str, what: &'static str| Binding {
             name: name.to_owned(),
             line,
             column,
             is_import: false,
+            what,
             text: text.clone(),
         };
         let import = |segments: &[String], kind, binds: String| {
@@ -442,6 +449,7 @@ fn scan(module: &Module, source: &str) -> Scanned {
                     line,
                     column,
                     is_import: true,
+                    what: "binding",
                     text: text.clone(),
                 },
             )
@@ -465,20 +473,30 @@ fn scan(module: &Module, source: &str) -> Scanned {
                 if function.name == RESERVED {
                     scanned.reserved.push((line, column));
                 }
-                scanned.bindings.push(declaration(&function.name));
+                scanned
+                    .bindings
+                    .push(declaration(&function.name, "function"));
             }
-            StmtKind::ClassDef(class) => scanned.bindings.push(declaration(&class.name)),
-            StmtKind::Let { name, .. } => scanned.bindings.push(declaration(name)),
+            StmtKind::ClassDef(class) => {
+                scanned.bindings.push(declaration(&class.name, "class"));
+            }
+            StmtKind::Let { name, .. } => {
+                scanned.bindings.push(declaration(name, "binding"));
+            }
             StmtKind::Assign {
                 target: AssignTarget::Name(name),
                 ..
-            } => scanned.bindings.push(declaration(name)),
+            } => {
+                scanned.bindings.push(declaration(name, "binding"));
+            }
             StmtKind::LetDestruct { pattern, .. } => {
                 for name in destructured(pattern) {
-                    scanned.bindings.push(declaration(name));
+                    scanned.bindings.push(declaration(name, "binding"));
                 }
             }
-            StmtKind::For { name, .. } => scanned.bindings.push(declaration(name)),
+            StmtKind::For { name, .. } => {
+                scanned.bindings.push(declaration(name, "binding"));
+            }
             _ => {}
         }
     }
@@ -511,22 +529,44 @@ fn destructured(pattern: &DestructPattern) -> Vec<&str> {
     }
 }
 
-/// One [`E_RESERVED_NAME`] per top-level function named `module` (R-V5), at
-/// the position of the function.
-fn reserved_names(path: &Path, reserved: &[(u32, u32)]) -> Vec<Diagnostic> {
-    reserved
+/// One [`E_RESERVED_NAME`] per top-level function named `module` (R-V5) and
+/// per top-level name that starts with [`RESERVED_PREFIX`] (R-IMP1), at the
+/// position of the declaration. The prefix decides alone, whatever follows
+/// it: a function of a unit named as the declaration of an imported
+/// function would meet it, since a call is looked up by the name of its
+/// callee; a class, a binding and the name an import binds are refused on
+/// it as well, so that no top-level name of a unit is of that shape.
+fn reserved_names(path: &Path, reserved: &[(u32, u32)], bindings: &[Binding]) -> Vec<Diagnostic> {
+    let body = reserved.iter().map(|&(line, column)| Diagnostic {
+        code: E_RESERVED_NAME,
+        file: path.to_path_buf(),
+        line,
+        column,
+        message: format!(
+            "no function can be named `{RESERVED}`: the name is that of the body of a unit"
+        ),
+        notes: vec![format!("the name `{RESERVED}`")],
+    });
+    let prefixed = bindings
         .iter()
-        .map(|&(line, column)| Diagnostic {
+        .filter(|binding| binding.name.starts_with(RESERVED_PREFIX))
+        .map(|binding| Diagnostic {
             code: E_RESERVED_NAME,
             file: path.to_path_buf(),
-            line,
-            column,
+            line: binding.line,
+            column: binding.column,
             message: format!(
-                "no function can be named `{RESERVED}`: the name is that of the body of a unit"
+                "no {} can be named `{}`: the name starts with `{RESERVED_PREFIX}`, the prefix of \
+                 every declaration of an imported function",
+                binding.what, binding.name
             ),
-            notes: vec![format!("the name `{RESERVED}`")],
-        })
-        .collect()
+            notes: vec![format!(
+                "a name of that shape would meet the declaration of an imported function, \
+                 `{RESERVED_PREFIX}{MANGLED_REST}`: a call is looked up by the name of its callee, \
+                 so the unit would hold two functions of one name"
+            )],
+        });
+    body.chain(prefixed).collect()
 }
 
 /// One [`E_IMPORT_DUPLICATE`] per name bound twice in a unit (R-R3): by two

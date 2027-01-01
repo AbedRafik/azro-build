@@ -58,6 +58,12 @@ const BUILTINS: &[&str] = &[
     RANGE,
 ];
 
+/// The identifier of the warning of the translation on a local of a function
+/// that hides a module binding of its unit (the choice 19 of the multi-file
+/// build): the local hides the binding in its scope and the program is
+/// translated; a note names the hidden binding.
+pub const W_HIDDEN_MODULE_BINDING: &str = "W-HIDDEN-MODULE-BINDING";
+
 /// The modules the native path knows and the names an import of them binds
 /// (AZ-0121): `math` holds `pi` and `sqrt` (slice 1); `list` holds `filter`,
 /// `map` and `sum` (slice 2). A module outside this table is refused by name,
