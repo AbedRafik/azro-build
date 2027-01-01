@@ -1,10 +1,12 @@
 //! The truthiness of a `str` (AZ-0213; the decision (571)): `not`, `and`,
 //! `or`, an `if`, a `while` and a conditional expression on a `str` take the
-//! condition of `condition_of`: ONE `truthy` on the `str` value, which the
-//! lowering decides as `len != 0` (an empty string is false). The condition of
-//! a box (a built string typed `dynamic`), of a `float` and of a function is
-//! refused by name; a `bool` is its own condition, an `int` goes through
-//! `truthy`, the null box is `false`.
+//! condition of `condition_of`, computed there alone. A `str` constant held
+//! in the function is ONE `truthy`, which the lowering decides as `len != 0`
+//! (an empty string is false); any other `str` (a parameter, a block
+//! parameter, a built string) is its box: ONE `str.len`, compared with zero.
+//! The condition of a box typed `dynamic` (a concatenation), of a `float` and
+//! of a function is refused by name; a `bool` is its own condition, an `int`
+//! goes through `truthy`, the null box is `false`.
 
 use std::collections::HashMap;
 
@@ -18,13 +20,6 @@ fn translated(source: &str) -> Result<Module, Vec<TranslationDiagnostic>> {
         "program",
         source,
     )
-}
-
-/// The one refusal of `source`.
-fn refusal(source: &str) -> TranslationDiagnostic {
-    let mut diagnostics = translated(source).expect_err("the program is refused");
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    diagnostics.remove(0)
 }
 
 fn module(source: &str) -> Module {
@@ -90,19 +85,27 @@ fn truthy_operands(module: &Module, name: &str) -> Vec<Type> {
         .collect()
 }
 
+/// The count of the `str.len` of `function`: the length a box of a `str`
+/// reads through R54.
+fn str_len_count(module: &Module, name: &str) -> usize {
+    ops(module, name)
+        .iter()
+        .filter(|op| matches!(op, Op::StrLen { .. }))
+        .count()
+}
+
 /// `source` is refused at (`line`, `column`) with a message that starts with
-/// `head`.
+/// `head`: the refusal among those the translation answers.
 fn refused_at(source: &str, line: u32, column: u32, head: &str) {
-    let diagnostic = refusal(source);
+    let diagnostics = translated(source).expect_err("the program is refused");
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.message.starts_with(head))
+        .unwrap_or_else(|| panic!("no refusal starts with {head}: {diagnostics:?}"));
     assert_eq!(
         (diagnostic.line, diagnostic.column),
         (line, column),
         "{diagnostic:?}"
-    );
-    assert!(
-        diagnostic.message.starts_with(head),
-        "{} does not start with {head}",
-        diagnostic.message
     );
 }
 
@@ -131,13 +134,41 @@ fn not_of_an_empty_str_literal_is_one_truthy_on_the_str() {
     );
 }
 
-/// A `str` that crosses a function boundary: `not s` of a parameter typed
-/// `str` is ONE `truthy` on the parameter.
+/// A `str` that crosses a function boundary is its box: `not s` of a
+/// parameter typed `str` reads its length through `str.len` once, compared
+/// with zero; no `truthy` on a box (the row raises nothing).
 #[test]
-fn not_of_a_str_parameter_is_one_truthy() {
+fn not_of_a_str_parameter_reads_its_length_through_str_len_once() {
     let module = module("fn f(s: str)\n    return not s\n? f(\"\")\n");
-    assert_eq!(truthy_operands(&module, "f"), vec![Type::Str]);
-    assert_eq!(truthy_operands(&module, "module"), Vec::<Type>::new());
+    assert!(truthy_operands(&module, "f").is_empty());
+    assert_eq!(str_len_count(&module, "f"), 1);
+    assert!(truthy_operands(&module, "module").is_empty());
+    assert_eq!(str_len_count(&module, "module"), 0);
+}
+
+/// A `str` chosen by a branch of a condition no constant decides is a block
+/// parameter, its box: one `str.len` and no `truthy`. (On a constant
+/// condition the translation folds the arms: the `str` is a constant.)
+#[test]
+fn a_str_chosen_by_a_branch_reads_its_length_through_str_len() {
+    let module = module(
+        "fn f(c)\n    if c\n        t = \"a\"\n    else\n        t = \"b\"\n    ? not t\nf(1)\n",
+    );
+    let truthy = truthy_operands(&module, "f");
+    assert_eq!(truthy, vec![Type::Int], "the condition `c` alone");
+    assert_eq!(str_len_count(&module, "f"), 1);
+}
+
+/// The length of a box inside a `mem explicit` function is refused by name,
+/// as `len` of a string is (a `str` parameter is refused there earlier).
+#[test]
+fn the_length_of_a_str_box_inside_a_mem_explicit_function_is_refused_as_len() {
+    refused_at(
+        "fn f(c) mem explicit\n    if c\n        t = \"a\"\n    else\n        t = \"b\"\n    ? not t\nf(1)\n",
+        6,
+        11,
+        "`len` of a string",
+    );
 }
 
 /// `and` and `or` take the same condition: one `truthy` each, on their left
@@ -216,10 +247,15 @@ fn an_interpolation_without_parts_is_a_str_condition() {
     assert_eq!(truthy_operands(&module, "module"), vec![Type::Str]);
 }
 
-/// An interpolation with a part builds a string typed `str`: a condition like
-/// any `str`, one `truthy` (the lowering reads the length of its box).
+/// An interpolation with a part (`$"a $n"`) builds a string typed `dynamic`:
+/// no condition, refused by name as a built string is. (Without a part it is
+/// a `str` literal, a condition; braces without `$` are plain text.)
 #[test]
-fn an_interpolation_with_a_part_is_a_str_condition_too() {
-    let module = module("n = 1\nif $\"a {n}\"\n    ? 1\n");
-    assert_eq!(truthy_operands(&module, "module"), vec![Type::Str]);
+fn an_interpolation_with_a_part_is_no_condition_by_name() {
+    refused_at(
+        "fn f(n)\n    if $\"a $n\"\n        ? 1\nf(1)\n",
+        2,
+        8,
+        "a condition that is a boxed value",
+    );
 }

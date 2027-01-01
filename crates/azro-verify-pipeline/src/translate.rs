@@ -73,9 +73,10 @@
 //!   (AZ-0213): a condition is an `int`, a `bool` or a `str`.
 //! - `not x` is the negation of the truthiness of `x`, a `bool`:
 //!   `beq` of the condition of `x` and `false`, where the condition is `x`
-//!   itself when it is a `bool`, and its `truthy` when it is an `int` or a
-//!   `str` (the verifier admits `bnot` on an `int` only, so the negation of
-//!   a bool is a comparison with `false`).
+//!   itself when it is a `bool`; its `truthy` when it is an `int` or a `str`
+//!   constant; and the length `str.len` reads against zero when it is any
+//!   other `str` (the verifier admits `bnot` on an `int` only, so the
+//!   negation of a bool is a comparison with `false`).
 //! - `&`, `|` and `^` on two `int` operands are `band`, `bor` and `bxor`;
 //!   `~x` on an `int` is `bnot`; `<<` and `>>` are `ishl` and `ishr`. The
 //!   backend lowers a shift whose count is a constant in `0..=63`, the range
@@ -4299,11 +4300,30 @@ impl<'a> Builder<'a> {
             // (AZ-0170).
             Type::None => Ok(self.compute("k", Op::ConstBool(false), span)),
             // The truthiness of a `str` is `len != 0`: an empty string is
-            // false. The lowering decides it once for the `str` value
-            // (AZ-0213, the decision (571)); `not`, `and` and `or` take this
-            // condition, computed here alone.
-            Type::Str => {
+            // false (AZ-0213, the decision (571)); `not`, `and` and `or` take
+            // this condition, computed here alone. A `str` constant held in
+            // the function is the borrowed pair the lowering decides through
+            // one `truthy`. Any other `str` (a parameter, a block parameter,
+            // a call result, a string built at run time) is its box: its
+            // length goes through `str.len` (R54), a raising row; `truthy`
+            // raises nothing, so the box never goes through it. Inside a
+            // `mem explicit` function that read is refused by name, as `len`.
+            Type::Str if self.is_str_constant(&value) => {
                 Ok(self.compute_typed("t", Op::Truthy { operand: value }, Type::Bool, span))
+            }
+            Type::Str => {
+                let length = self.string_len(&value, span)?;
+                let zero = self.compute("k", Op::ConstInt(0), span);
+                Ok(self.compute_typed(
+                    "t",
+                    Op::Binary {
+                        op: BinaryOp::INe,
+                        lhs: length,
+                        rhs: zero,
+                    },
+                    Type::Bool,
+                    span,
+                ))
             }
             Type::Dynamic if self.unknown.contains(&value) => {
                 // Open in a provisional pass; the final pass decides.
@@ -4317,6 +4337,21 @@ impl<'a> Builder<'a> {
                 span,
             )),
         }
+    }
+
+    /// Whether `value` is defined by a `str` constant of the function: the
+    /// borrowed pair of the lowering (ABI 3.2). Every other `str` value (a
+    /// parameter, a block parameter, a call result, a built string) is its
+    /// box (ABI 3.3).
+    fn is_str_constant(&self, value: &ValueId) -> bool {
+        self.current
+            .instrs
+            .iter()
+            .chain(self.blocks.iter().flat_map(|block| &block.instrs))
+            .any(|instruction| {
+                instruction.result.as_ref() == Some(value)
+                    && matches!(instruction.op, Op::ConstStr(_))
+            })
     }
 
     fn boxed_as(&mut self, value: &ValueId, ty: Type, span: Span) -> ValueId {

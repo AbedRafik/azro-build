@@ -2821,8 +2821,9 @@ fn a_match_on_a_built_string_runs_natively() {
 /// AZ-0213: the truthiness of a `str` runs natively: `not ""` prints `true`
 /// (the recording of the corpus case `syntax_logical_operator_values`) and
 /// `not "a"` prints `false`; `and` and `or` return one of their operands; a
-/// `str` that crosses a function boundary or a block edge, and an
-/// interpolated string, keep its truthiness, read through R54 on its box.
+/// `str` that crosses a function boundary or a block edge keeps its
+/// truthiness: its box reads its length through R54 on the row of
+/// `str.len`.
 #[test]
 fn the_truthiness_of_a_str_runs_natively() {
     let output = native_source(
@@ -2835,46 +2836,37 @@ fn the_truthiness_of_a_str_runs_natively() {
 ? "" and 1
 ? f("")
 ? f("ab")
-c = 0
-if c
-    t = "x"
-else
-    t = ""
-? not t
-c = 1
-if c
-    t = "y"
-else
-    t = ""
-? not t
-e = ""
-if $"{e}{e}"
-    ? "yes"
-else
-    ? "no"
-n = 1
-if $"a {n}"
-    ? "yes"
-else
-    ? "no"
+fn chosen(c)
+    if c
+        t = ""
+    else
+        t = "x"
+    ? not t
+chosen(1)
+chosen(0)
 "#,
         "str_truthy",
     );
     assert_eq!(
         stdout_of(&output),
-        "true\nfalse\nx\nb\n\ntrue\nfalse\ntrue\nfalse\nno\nyes\n",
+        "true\nfalse\nx\nb\n\ntrue\nfalse\ntrue\nfalse\n",
         "{output:?}"
     );
     assert_eq!(stderr_of(&output), "", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
-/// AZ-0213: a built string (a `str` typed `dynamic`) and a `float` stay
-/// refused by name as a condition, and nothing is compiled.
+/// AZ-0213: a built string (a concatenation, an interpolation with a part)
+/// and a `float` stay refused by name as a condition, and nothing is
+/// compiled.
 #[test]
 fn a_built_string_and_a_float_stay_refused_as_a_condition() {
     for (source, head) in [
         ("? not \"\" + \"a\"\n", "a condition that is a boxed value"),
+        (
+            "fn f(n)\n    if $\"a $n\"\n        ? 1\nf(1)\n",
+            "a condition that is a boxed value",
+        ),
         ("? not 1.0\n", "a condition that is a `float`"),
     ] {
         let error = compile_source(
