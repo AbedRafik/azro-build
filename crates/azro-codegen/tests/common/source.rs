@@ -182,6 +182,7 @@ pub const REFUSED: &[(&str, &str)] = &[
         "which is neither a parameter nor a local",
     ),
     ("syntax_async_await", "`async`"),
+    ("fn_defined_after_binding", "is defined after a binding of"),
     ("syntax_match_literal", "`match`"),
     (
         "syntax_type_annotations",

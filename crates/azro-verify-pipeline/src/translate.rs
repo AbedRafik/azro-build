@@ -1017,7 +1017,7 @@ impl Classes {
     pub fn scan(module: &azro_ast::Module) -> (Self, Vec<(String, Span)>) {
         let mut classes = Classes::default();
         let mut refusals = Vec::new();
-        for stmt in &module.stmts {
+        for (index, stmt) in module.stmts.iter().enumerate() {
             match &stmt.node {
                 StmtKind::ClassDef(class) => {
                     classes.declared.push(stmt.span);
@@ -1026,6 +1026,28 @@ impl Classes {
                     }
                 }
                 StmtKind::FnDef(def) => {
+                    // A definition written after a binding of its name (AZ-0192,
+                    // the decision (548)): the binding shadows the function from
+                    // the binding on. The retired interpreter rebound the scope
+                    // at the definition and the translation reads the binding,
+                    // so the two would disagree: refused by name, at the
+                    // definition, by the bindings the top level made before it
+                    // in the text (not by the functions the scan records, which
+                    // stay callable before their text).
+                    if bindings_of(&module.stmts[..index])
+                        .iter()
+                        .any(|(name, _)| *name == def.name)
+                    {
+                        refusals.push((
+                            format!(
+                                "the function `{}` is defined after a binding of `{}` at the top level of the file: \
+                                 the binding shadows the function from the binding on; declare the function \
+                                 under another name, or bind the name after its definition",
+                                def.name, def.name
+                            ),
+                            stmt.span,
+                        ));
+                    }
                     if let Ok(params) = check_signature(def, stmt.span) {
                         classes.signatures.insert(
                             def.name.clone(),

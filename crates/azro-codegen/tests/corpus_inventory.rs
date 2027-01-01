@@ -624,6 +624,14 @@ pub const PARSE_TYPE_DECLARATION: Reason = Reason::parsed(
 // The constructs the translation refuses today and a slice or a capability
 // of the runtime lifts.
 
+/// A function defined after a binding of its name at the top level (AZ-0192,
+/// the decision (548)): the binding shadows the function, and the two ways
+/// to read the name disagree; no slice lifts it.
+pub const DEFINED_AFTER_BINDING: Reason = Reason::translated(
+    "a function defined after a binding of its name at the top level of the file: the binding shadows the function; no slice lifts it otherwise (AZ-0192)",
+    "is defined after a binding of",
+);
+
 pub const ASYNC_AWAIT: Reason = Reason::translated(
     "an `async` function and `await`: outside the subset of the translation; no slice lifts it",
     "an `async` function",
@@ -691,6 +699,7 @@ const fn refused(name: &'static str, reason: &'static Reason, line: u32, column:
 /// The L0 cases the driver refuses, with the reason.
 const REFUSED_L0: &[Refused] = &[
     refused("fn_arity_error", &ARITY, 7, 3),
+    refused("fn_defined_after_binding", &DEFINED_AFTER_BINDING, 4, 1),
     refused("fn_call_undefined", &UNDEFINED_FUNCTION, 2, 3),
     refused("int_add_type_error", &PLUS_ON_STR, 2, 3),
     refused("int_hex_prefix_is_not_a_literal", &UNDEFINED_NAME, 3, 4),
@@ -1121,6 +1130,7 @@ macro_rules! reason {
 reason! {
     a_call_with_a_wrong_number_of_arguments_is_refused => ARITY, "arity", ["fn add(a, b)\n    a + b\n? add(2)\n", 3, 3];
     a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3];
+    a_function_defined_after_a_binding_of_its_name_is_refused => DEFINED_AFTER_BINDING, "defined_after_binding", ["h = 5\nfn h()\n    return 1\n? h()\n", 2, 1];
     a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];
     the_operator_plus_on_a_str_is_refused => PLUS_ON_STR, "plus_on_str", ["? 1 + \"1\"\n", 1, 3, "? \"a\" + 1\n", 1, 3];
     the_operator_eq_on_a_bool_and_an_int_is_refused => EQ_ON_BOOL_AND_INT, "eq_on_bool_and_int", ["? true == 1\n", 1, 3];
