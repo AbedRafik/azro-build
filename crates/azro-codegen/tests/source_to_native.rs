@@ -1052,7 +1052,8 @@ case!(
 );
 case!(
     function_value_print_nested_compiles_from_source,
-    "function_value_print_nested");
+    "function_value_print_nested"
+);
 case!(
     list_method_filter_compiles_from_source,
     "list_method_filter"

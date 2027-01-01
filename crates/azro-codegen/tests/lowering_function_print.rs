@@ -41,10 +41,7 @@ fn global_text(text: &str, global: &str) -> String {
         .split_once("c\"")
         .map(|(_, rest)| rest)
         .unwrap_or_else(|| panic!("{line}: no string constant"));
-    rest.split('"')
-        .next()
-        .unwrap_or_default()
-        .to_owned()
+    rest.split('"').next().unwrap_or_default().to_owned()
 }
 
 /// The names the static descriptors of the lowered `text` carry, each with
@@ -121,8 +118,8 @@ fn a_nested_function_prints_its_source_name_natively() {
     let runtime = azro_codegen::link::locate_runtime_staticlib().expect("the runtime library");
     azro_codegen::link::link_executable(&compiled.object_path, &runtime, &program)
         .unwrap_or_else(|error| panic!("the link failed: {error:?}"));
-    let output = common::run_program(&program, common::PROGRAM_LIMIT_SECONDS)
-        .expect("the program runs");
+    let output =
+        common::run_program(&program, common::PROGRAM_LIMIT_SECONDS).expect("the program runs");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).replace('\r', ""),
         "<function inner>\n2\n",
