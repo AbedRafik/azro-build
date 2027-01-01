@@ -84,10 +84,11 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// the marker takes a minor version (the decision (456)). The services R56
 /// to R59 (AZ-0165) are additions too: the marker takes a second one, and
 /// the services R52 to R55 of a string (AZ-0164; the decisions (495) and
-/// (521)) a third. The print name of a descriptor of a function (AZ-0187;
-/// the decision (551)) is an optional field at its end that R3 alone reads:
-/// the marker takes a fourth one.
-pub const ABI_MINOR_VERSION: i32 = 4;
+/// (521)) a third. The services R60 to R62 (AZ-0171) take the fourth in
+/// their branch. The print name of a descriptor of a function (AZ-0187; the
+/// decision (551)) is an optional field at its end that R3 alone reads: the
+/// marker takes the fifth one.
+pub const ABI_MINOR_VERSION: i32 = 5;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -5556,15 +5557,15 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_1_4() {
+    fn abi_version_is_1_5() {
         // The services R46 to R50 and the code 19 are additions (AZ-0158):
         // the marker takes a minor version (the decision (456)). The services
         // R52 to R55 of a string are additions (AZ-0164; the decisions (495)
         // and (521)): the marker takes the minor version 3, after 2 for R56
         // to R59 (AZ-0165): the order of the merges decided the number.
-        assert_eq!(ABI_VERSION_1, 65540);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 4));
-        assert_eq!(azro_abi_version_1, 65540);
+        assert_eq!(ABI_VERSION_1, 65541);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 5));
+        assert_eq!(azro_abi_version_1, 65541);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 
