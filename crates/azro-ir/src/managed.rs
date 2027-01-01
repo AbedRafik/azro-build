@@ -90,16 +90,24 @@ pub fn calls_managed_function(instruction: &Instruction, managed: &BTreeSet<&str
 
 /// The functions of `functions` that put a managed object on the call path of
 /// their caller: a function that holds a managed instruction
-/// ([`is_managed_instruction`]), and a function that calls one of them,
-/// through as many calls as it takes (AZ-0145; VERIFY-52, condition 1). The
-/// set grows from the functions that hold one to their callers, each added
+/// ([`is_managed_instruction`]), a declaration, and a function that calls one
+/// of them, through as many calls as it takes (AZ-0145; VERIFY-52, condition
+/// 1). A declaration is a function without blocks (V17): it names a function
+/// whose body is in another unit of the program, which this closure does not
+/// read, and nothing proves that the body does no work of the collector, so
+/// the declaration stands in the set as a holder does (AZ-0309). The set
+/// grows from the holders and the declarations to their callers, each added
 /// once: a cycle of calls (a function that calls itself, two that call each
 /// other) terminates, and joins the set only when one of its functions holds
-/// a managed instruction; a clean function a holder calls stays out of it.
+/// a managed instruction or is a declaration; a clean function a holder
+/// calls stays out of it.
 pub fn managed_functions(functions: &[Function]) -> BTreeSet<&str> {
+    // A holder, or a declaration whose body is in another unit.
     let mut managed: BTreeSet<&str> = functions
         .iter()
-        .filter(|function| instructions(function).any(is_managed_instruction))
+        .filter(|function| {
+            function.blocks.is_empty() || instructions(function).any(is_managed_instruction)
+        })
         .map(|function| function.name.as_str())
         .collect();
     let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();

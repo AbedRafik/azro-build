@@ -5,8 +5,18 @@
 //! `fn` line alone. The textual form of a definition does not change: the
 //! last test prints a module of definitions and compares it with the text
 //! the printer wrote before the declaration existed, byte for byte.
+//!
+//! The analyses read a declaration as a function whose body is elsewhere
+//! (AZ-0309): the string analysis proves its result a string box on no exit
+//! and lets it be a built string when its declared result is `str` alone,
+//! and the set of the managed functions holds it, so a `mem explicit`
+//! function that calls it is refused as calling a managed callee.
 
+use std::collections::BTreeSet;
+
+use azro_ir::managed::{calls_managed_function, managed_functions};
 use azro_ir::printer::{print_function, print_module};
+use azro_ir::strings::ModuleStrings;
 use azro_ir::verify::verify_module;
 use azro_ir::{
     BinaryOp, Block, ClassDesc, ClassName, Edge, FnName, Function, Instruction, Label, Module, Op,
@@ -649,3 +659,207 @@ err():
   ret_err
 }
 "##;
+
+/// The declaration of another unit with the result `result`: the same two
+/// parameters, a result and no block.
+fn declaration_returning(result: Type) -> Function {
+    Function {
+        result,
+        ..declaration()
+    }
+}
+
+/// `@sink`, which takes a `str` and returns nothing.
+fn sink() -> Function {
+    function(
+        "sink",
+        &[("s", Type::Str)],
+        Type::None,
+        Some(at(3, 1)),
+        Vec::new(),
+        vec![entry(Vec::new(), ret(None))],
+    )
+}
+
+/// `@main`, which calls `callee` with two ints, writes the result as
+/// `result`, and ends with `tail` after the call.
+fn caller_of(result: Type, callee: &str, tail: Vec<Instruction>) -> Function {
+    let mut instrs = vec![
+        ci("x", 2),
+        ci("y", 3),
+        call("r", callee, &["x", "y"], result),
+    ];
+    instrs.extend(tail);
+    function(
+        "main",
+        &[],
+        Type::None,
+        Some(at(5, 1)),
+        Vec::new(),
+        vec![entry(instrs, ret(None)), err()],
+    )
+}
+
+/// The six comparisons of strings on the result of a call whose written
+/// type is `dynamic`, and the result passed as a `str` argument.
+fn compared_and_passed(callee: &str) -> [Function; 2] {
+    let compared = caller_of(
+        Type::Dynamic,
+        callee,
+        vec![
+            ins(Some("s"), Some(Type::Str), Op::ConstStr("a".to_owned())),
+            ins(
+                Some("c"),
+                None,
+                Op::Binary {
+                    op: BinaryOp::SEq,
+                    lhs: v("r"),
+                    rhs: v("s"),
+                },
+            ),
+        ],
+    );
+    let passed = caller_of(
+        Type::Dynamic,
+        callee,
+        vec![call("t", "sink", &["r"], Type::None)],
+    );
+    [compared, passed]
+}
+
+/// A declaration holds the body of another unit: the string analysis proves
+/// its result a string box on no exit of its own, whatever its declared
+/// result, so the `dynamic` result of a call of it is refused as an operand
+/// of the six comparisons and as a `str` argument, as a parameter of the
+/// caller is (AZ-0309, the finding F1 of AZ-0303).
+#[test]
+fn the_result_of_a_call_of_a_declaration_is_a_string_box_on_no_exit() {
+    for result in [Type::Dynamic, Type::Union(vec![Type::Str, Type::Int])] {
+        let declaration = declaration_returning(result);
+        let program = module(vec![declaration.clone()]);
+        let plans = ModuleStrings::new(&program);
+        let plan = plans.plan(&declaration);
+        assert!(
+            !plan.result_is_string,
+            "a declaration returns a string box on no exit of its own"
+        );
+        assert!(!plan.result_may_be_built);
+    }
+    let declaration = declaration_returning(Type::Dynamic);
+    let [compared, passed] = compared_and_passed("azro_fn_1_b_1_f");
+    let program = module(vec![declaration.clone(), sink(), compared.clone()]);
+    let plans = ModuleStrings::new(&program);
+    assert!(
+        !plans.plan(&compared).is_string_box(&v("r")),
+        "the analysis proves nothing about the result of the call"
+    );
+    assert_eq!(
+        verify_module(&program)
+            .expect_err("the result of the call is not a string box")
+            .to_string(),
+        "typed-ir error V2 (operand types) at @main/entry/4: seq needs a string box for operand \
+         1: r is dynamic, defined by `call` at @main/entry/2; a dynamic operand of a comparison \
+         of strings must be a string box on every edge"
+    );
+    let program = module(vec![declaration, sink(), passed]);
+    assert_eq!(
+        verify_module(&program)
+            .expect_err("the result of the call is not a string box")
+            .to_string(),
+        "typed-ir error V2 (operand types) at @main/entry/3: call needs str for argument 1 and \
+         got dynamic: r is dynamic, defined by `call` at @main/entry/2; a dynamic argument of a \
+         parameter annotated `str` must be a string box on every edge"
+    );
+}
+
+/// A declaration whose declared result is `str` may return a built string,
+/// as a parameter typed `str` may: the result of its call is admitted as a
+/// `str` argument and the lowering compares it through R22; it is a string
+/// box on no exit of its own, so no caller proves a box of it (AZ-0309).
+#[test]
+fn a_declaration_whose_result_is_str_may_return_a_built_string() {
+    let declaration = declaration_returning(Type::Str);
+    let caller = caller_of(
+        Type::Str,
+        "azro_fn_1_b_1_f",
+        vec![call("t", "sink", &["r"], Type::None)],
+    );
+    let program = module(vec![declaration.clone(), sink(), caller.clone()]);
+    let plans = ModuleStrings::new(&program);
+    let plan = plans.plan(&declaration);
+    assert!(
+        !plan.result_is_string,
+        "a declaration returns a string box on no exit of its own"
+    );
+    assert!(
+        plan.result_may_be_built,
+        "a declaration whose result is `str` may return a built string"
+    );
+    let plan = plans.plan(&caller);
+    assert!(
+        plan.built.contains("r"),
+        "the result of the call may be a built string for its caller"
+    );
+    assert!(
+        !plan.is_string_box(&v("r")),
+        "nothing proves the result of the call a string box for its caller"
+    );
+    verify_module(&program).expect("a `str` result is admitted as a `str` argument");
+}
+
+/// A declaration holds the body of another unit, which the set of the
+/// managed functions does not read: nothing proves that the body does no
+/// work of the collector, so a declaration stands in the set and the two
+/// refusals of a `mem explicit` function read its call as the call of a
+/// managed callee, the callee named by the call (AZ-0309, the finding F2 of
+/// AZ-0303). A definition of scalars alone stays out of the set, as before.
+#[test]
+fn a_declaration_is_a_managed_callee() {
+    // The caller returns what the callee returns: a scalar, so the call is
+    // not a managed instruction by its result.
+    let int_caller = |name: &str, callee: &str| {
+        function(
+            name,
+            &[],
+            Type::Int,
+            Some(at(5, 1)),
+            Vec::new(),
+            vec![
+                entry(
+                    vec![
+                        ci("x", 2),
+                        ci("y", 3),
+                        call("r", callee, &["x", "y"], Type::Int),
+                    ],
+                    ret(Some("r")),
+                ),
+                err(),
+            ],
+        )
+    };
+    let declaration = declaration();
+    let explicit = int_caller("h", "azro_fn_1_b_1_f");
+    let clean_caller = int_caller("g", "f");
+    let program = module(vec![
+        declaration.clone(),
+        definition(),
+        explicit.clone(),
+        clean_caller.clone(),
+    ]);
+    verify_module(&program).expect("the module verifies");
+    let managed = managed_functions(&program.functions);
+    assert_eq!(managed, BTreeSet::from(["azro_fn_1_b_1_f", "h"]));
+    for (caller, refused) in [(&explicit, true), (&clean_caller, false)] {
+        let call = &caller.blocks[0].instrs[2];
+        let Op::Call { callee, .. } = &call.op else {
+            panic!("the call in @{}", caller.name.as_str());
+        };
+        assert_eq!(
+            calls_managed_function(call, &managed),
+            refused,
+            "the call of {} in @{}",
+            callee.as_str(),
+            caller.name.as_str()
+        );
+    }
+}
