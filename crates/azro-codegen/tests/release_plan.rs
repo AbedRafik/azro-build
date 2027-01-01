@@ -2633,3 +2633,62 @@ fn the_forms_without_a_handle_name_no_release_and_no_exit_block_is_named() {
         assert!(!position.contains("/err/"), "{position}");
     }
 }
+
+/// The text a `catch` takes is a built string (AZ-0338, the decision (B-47)):
+/// its handle is released as the handle of any built value is, at its last
+/// use on each path, by the plan alone ([`release_plan::last_use_releases`];
+/// AZ-0328), never by a release the lowering writes by hand. The
+/// concatenation that reads the text, or the print of it, releases it right
+/// after that read, in the block of the `catch`, and at no other point.
+#[test]
+fn the_text_a_catch_takes_is_released_at_its_last_use() {
+    let reads = |op: &azro_ir::Op, value: &azro_ir::ValueId| match op {
+        azro_ir::Op::DynBinop { lhs, rhs, .. } => lhs == value || rhs == value,
+        azro_ir::Op::Print { operand } => operand == value,
+        _ => false,
+    };
+    for body in ["? \"Error: \" + e", "? e"] {
+        let source = format!(
+            "fn boom()\n    ? 1 // 0\nfn f() -> int\n    try\n        boom()\n    catch e\n        \
+             {body}\n    return 0\n? f()\n"
+        );
+        let functions = translated_functions(&source);
+        let function = functions
+            .iter()
+            .find(|function| function.name.as_str() == "f")
+            .expect("f");
+        let catch = function
+            .blocks
+            .iter()
+            .find(|block| {
+                block
+                    .instrs
+                    .iter()
+                    .any(|row| matches!(row.op, azro_ir::Op::ErrTake))
+            })
+            .expect("the block of the catch");
+        let taken = catch
+            .instrs
+            .iter()
+            .find(|row| matches!(row.op, azro_ir::Op::ErrTake))
+            .and_then(|row| row.result.clone())
+            .expect("the text");
+        // Right after the last row of the block that reads the text.
+        let after = catch
+            .instrs
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| reads(&row.op, &taken))
+            .map(|(index, _)| index + 1)
+            .max()
+            .expect("the catch reads the text");
+        let released = last_use(&source, "f");
+        let takes: Vec<_> = released
+            .iter()
+            .filter(|(_, _, makers)| makers.contains(&"ErrTake".to_owned()))
+            .collect();
+        assert_eq!(takes.len(), 1, "{body:?}: {released:?}");
+        assert_eq!(takes[0].0, catch.label.as_str(), "{body:?}: {released:?}");
+        assert_eq!(takes[0].1, after, "{body:?}: {released:?}");
+    }
+}

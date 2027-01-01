@@ -565,6 +565,76 @@ fn what_the_string_analysis_proves_stays_translated() {
     );
 }
 
+/// Whether `module` holds a `value.text` row: a part an interpolation spells
+/// instead of joining the box of a value.
+fn spells_a_value(module: &TranslatedModule) -> bool {
+    module
+        .module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instrs)
+        .any(|instruction| matches!(instruction.op, Op::ValueText { .. }))
+}
+
+fn is_err_take(op: &Op) -> bool {
+    matches!(op, Op::ErrTake)
+}
+
+/// The text a `catch` takes is a string box that carries a handle (AZ-0338,
+/// the decision (B-47)): the concatenation with it, the interpolation of it,
+/// its comparison with a string and its passage to a parameter annotated
+/// `str` are admitted by the translation, at the top level and inside a
+/// function, and pass the verifier of the Typed IR. The interpolation joins
+/// the box of the take as it is: the concatenation reads it and no
+/// `value.text` spells it. Before, the translation took the text for a built
+/// string but the string analysis of the Typed IR proved nothing of
+/// `err.take`, so the pass of AZ-0324 refused the two forms by name.
+#[test]
+fn the_text_a_catch_takes_is_admitted_in_a_concatenation_and_an_interpolation() {
+    for source in [
+        "try\n    ? 1 // 0\ncatch e\n    ? \"x\" + e\n",
+        "try\n    ? 1 // 0\ncatch e\n    ? e + \"x\"\n",
+        "try\n    ? 1 // 0\ncatch e\n    ? $\"Error: $e\"\nfinally\n    ? \"Cleanup always runs\"\n",
+        "try\n    ? 1 // 0\ncatch e\n    ? e == \"x\"\n",
+        "fn f(s: str)\n    ? s\ntry\n    ? 1 // 0\ncatch e\n    f(e)\n",
+        "fn boom()\n    ? 1 // 0\nfn f() -> int\n    try\n        boom()\n    catch e\n        \
+         ? \"x\" + e\n        ? $\"Error: $e\"\n    return 0\n? f()\n",
+    ] {
+        let module = admitted(source);
+        verify_module(&module.module)
+            .unwrap_or_else(|error| panic!("{source:?}: the verifier refuses it: {error}"));
+    }
+    let module = admitted("try\n    ? 1 // 0\ncatch e\n    ? $\"Error: $e\"\n");
+    assert!(
+        concatenates_a_box_defined_by(&module, is_err_take),
+        "{:?}",
+        module.module
+    );
+    assert!(!spells_a_value(&module), "{:?}", module.module);
+    // The admission rests on the rule of the string analysis: the plan of
+    // the module proves the result of the take a string box.
+    let plans = azro_ir::strings::ModuleStrings::new(&module.module);
+    let (function, taken) = module
+        .module
+        .functions
+        .iter()
+        .find_map(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instrs)
+                .find(|instruction| matches!(instruction.op, Op::ErrTake))
+                .and_then(|instruction| Some((function, instruction.result.clone()?)))
+        })
+        .expect("the module takes the error");
+    assert!(
+        plans.plan(function).is_string_box(&taken),
+        "{:?}",
+        plans.plan(function)
+    );
+}
+
 /// A callee whose result is a box that is a string on one exit and a list on
 /// the other: a call of it is a box the module does not prove a string box.
 const PICK: &str = "fn pick(n):\n    if n:\n        return \"a\" + \"b\"\n    return [1]\n";

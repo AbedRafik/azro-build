@@ -87,6 +87,13 @@
 //!    an `unbox` to `str`. The lowering reads the bytes of a static string
 //!    itself and never those of a built one (M7): a comparison with an
 //!    operand that may be built goes through R22.
+//! 8. The text a `catch` takes (`err.take`, AZ-0338, the decision (B-47))
+//!    is a string box that carries a handle, on every edge of the `catch`
+//!    block: the box `AZVK_STR` the service R42 builds. It is one as the text
+//!    of a value (`value.text`), the name of a kind, the index, the slice,
+//!    the repetition and the `upper` of a string are; the concatenation and
+//!    the interpolation with it follow, and the release of its handle
+//!    follows the rule of any built value of the function.
 //! 9. The `load.global` of a string slot of the module is a string box that
 //!    may be a built string and carries no handle for the reading function:
 //!    the handle of a built string held in a module-level slot belongs to the
@@ -380,8 +387,12 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                         // Rule 8: the text of a value (AZ-0161), the name
                         // of a kind (AZ-0165), the index, the slice, the
                         // repetition (AZ-0164) and the `upper` of a string
-                        // (AZ-0171) are string boxes that carry a handle.
-                        Op::ValueText { .. }
+                        // (AZ-0171) are string boxes that carry a handle;
+                        // so is the text a `catch` takes (AZ-0338, the
+                        // decision (B-47)): the box `AZVK_STR` the service
+                        // R42 builds on every edge of the catch block.
+                        Op::ErrTake
+                        | Op::ValueText { .. }
                         | Op::TypeName { .. }
                         | Op::StrGet { .. }
                         | Op::StrSlice { .. }
@@ -735,6 +746,25 @@ mod tests {
         }
     }
 
+    /// The two reads of a pending error a catch block starts with: the code
+    /// `%k = err.code -> int` and the take `%e = err.take -> dynamic`.
+    fn taken(value: &str) -> Vec<Instruction> {
+        vec![
+            Instruction {
+                result: Some(ValueId::new("k".to_owned())),
+                ty: Some(Type::Int),
+                op: Op::ErrCode,
+                loc: SourceLoc::new(1, 1),
+            },
+            Instruction {
+                result: Some(ValueId::new(value.to_owned())),
+                ty: Some(Type::Dynamic),
+                op: Op::ErrTake,
+                loc: SourceLoc::new(1, 1),
+            },
+        ]
+    }
+
     fn value(name: &str) -> ValueId {
         ValueId::new(name.to_owned())
     }
@@ -849,6 +879,36 @@ mod tests {
         assert_eq!(plan.concatenations, BTreeSet::from([]));
         assert_eq!(plan.managed, BTreeSet::from([]));
         assert_eq!(plan.strings, BTreeSet::from(["ba"]));
+    }
+
+    /// The text a `catch` takes (AZ-0338, the decision (B-47)): the result
+    /// of `err.take` is a string box that carries a handle, as the box the
+    /// service R42 builds is, on every edge of the catch block. The plan
+    /// proves it as it proves the text of a value (rule 8): the
+    /// concatenation of a string with it is one (rule 2), and a parameter of
+    /// a block an edge passes it to is a string box that may carry the handle
+    /// (rule 3). Without the row of the take in rule 8 nothing proves `%e`:
+    /// the addition stays a dynamic operation, the parameter of `join` is
+    /// unknown and neither is managed.
+    #[test]
+    fn the_text_a_catch_takes_is_a_string_box_that_carries_a_handle() {
+        let mut entry = taken("e");
+        entry.extend([str("a", "Error: "), boxed("ba", "a"), add("c", "ba", "e")]);
+        let mut function = plan_function(vec![("entry", entry, jump("join", "e"))]);
+        function.blocks.push(merge("join"));
+        let plan = string_plan(&function);
+        assert!(plan.is_string_box(&value("e")), "{plan:?}");
+        assert!(plan.managed.contains("e"), "{plan:?}");
+        assert_eq!(plan.concatenations, BTreeSet::from(["c"]), "{plan:?}");
+        assert!(
+            plan.is_string_box(&value("join.s")) && plan.managed.contains("join.s"),
+            "{plan:?}"
+        );
+        // The code of the error is a scalar: no string box, no handle.
+        assert!(
+            !plan.is_string_box(&value("k")) && !plan.managed.contains("k"),
+            "{plan:?}"
+        );
     }
 
     /// A concatenation result that crosses a block edge reaches the block
