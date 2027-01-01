@@ -645,14 +645,17 @@ fn the_gate_names_a_construct_of_the_top_level_as_one_of_the_top_level() {
 }
 
 /// The message of a violation at a call, up to the certificates of the kernel
-/// that end it: the witness of the path names no parameter when the caller
-/// has none (V40-6, AZ-0152).
-const VIOLATION_AT_THE_TOP_LEVEL: &str = "the requires clause of the callee does not hold at the call on the path with no parameter (certificates checked by the kernel: ";
+/// that end it: the caller has no parameter (V40-6, AZ-0152), and the path
+/// is named as a representative path of the analysis, taken whatever the
+/// values of the program (AZ-0202).
+const VIOLATION_AT_THE_TOP_LEVEL: &str = "the requires clause of the callee does not hold at the call on a representative path of the analysis (without a parameter: whatever the values of the program, the path is taken) (certificates checked by the kernel: ";
 
-/// The witness of a violation at the top level names no parameter (V40-6,
-/// AZ-0152): the module body has no parameter, so the path is taken whatever
-/// the values of the file; the text named "param 0 = -8", a parameter of the
-/// callee that the path does not hold.
+/// A violation at the top level is reported on a path no parameter decides
+/// (V40-6, AZ-0152): the module body has no parameter, so the path is taken
+/// whatever the values of the file. The message says so (AZ-0202): it named
+/// "param 0 = -8", a parameter of the callee that the path does not hold,
+/// then "the path with no parameter", a path a reader took for one of the
+/// program.
 #[test]
 fn the_witness_of_a_violation_at_the_top_level_names_no_parameter() {
     let source = format!("{DIRECTIVE}{SMALL}? small(2000)\n");
@@ -675,6 +678,11 @@ fn the_witness_of_a_violation_at_the_top_level_names_no_parameter() {
     assert!(diagnostic.message.ends_with(')'), "{}", diagnostic.message);
     assert!(
         !diagnostic.message.contains("param 0"),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        !diagnostic.message.contains("on the path with"),
         "{}",
         diagnostic.message
     );

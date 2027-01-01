@@ -950,3 +950,107 @@ fn a_parameter_assigned_in_the_body_of_a_function_of_a_verified_file_is_admitted
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A verified file whose `ensures` clause is violated after the parameter is
+/// assigned in the body: the clause speaks of the value before the assignment.
+const FALSE_AFTER_ASSIGNMENT: &str = "fn f(x: int) -> int\n    requires x < 1000\n    ensures result == x + 1\n    x = x + 1\n    return x\n\n? f(1)\n";
+/// A verified file whose `requires` clause is violated at a call: `pos`
+/// requires `y > 0` and calls `neg`, which requires `x < 0`, with `y`.
+const FALSE_AT_THE_CALL: &str = "fn neg(x: int) -> int\n    requires x < 0\n    0 - x\n\nfn pos(y: int) -> int\n    requires y > 0\n    neg(y)\n\n? pos(3)\n";
+/// The callee of the call above, called at the top level of the file, which
+/// has no parameter.
+const FALSE_AT_THE_TOP_LEVEL: &str =
+    "fn neg(x: int) -> int\n    requires x < 0\n    0 - x\n\n? neg(3)\n";
+
+/// The line of the report of `command` on `file` that carries the violation:
+/// the one line of the report with a VIOLATION.
+fn violation_line(command: &str, file: &str) -> String {
+    let (ok, out, err) = azroc(&[command, file]);
+    assert!(!ok, "`{command}` exits 1: {out}{err}");
+    let text = format!("{out}{err}");
+    text.lines()
+        .find(|line| line.contains("VIOLATION"))
+        .unwrap_or_else(|| panic!("the report of the violation of `{command}`: {text}"))
+        .to_owned()
+}
+
+/// AZ-0202: a violated clause is reported on a representative path of the
+/// analysis, said as such. The parameter is named as the program writes it,
+/// with its index, and the number is said to be an arbitrary value the
+/// search chose to reach the path: never a value of the program (here the
+/// program calls `f(1)`, and `-8` is no value of it). `verify`, `check` and
+/// `run` answer the same.
+#[test]
+fn a_violated_clause_is_reported_on_a_representative_path_of_the_analysis_by_every_command() {
+    let dir = temp_dir("representative-path");
+    let source = format!("{DIRECTIVE}{FALSE_AFTER_ASSIGNMENT}");
+    let file = write(&dir, "false.az", &source);
+    let expected = format!(
+        "{}:5 f: contracts: VIOLATION AZ-V-CONTRACT: the ensures clause does not hold on a \
+         normal return on a representative path of the analysis (the parameter `x` (index 0) at \
+         the arbitrary value -8, chosen by the analysis to reach the path, not a value of the \
+         program) (certificates checked by the kernel: ",
+        line_number(&source, "ensures result")
+    );
+    for command in ["verify", "check", "run"] {
+        let line = violation_line(command, &file);
+        assert!(line.starts_with(&expected), "`{command}`: {line}");
+        assert!(line.ends_with(')'), "`{command}`: {line}");
+        for old_form in ["on the path with", "param 0"] {
+            assert!(
+                !line.contains(old_form),
+                "`{command}`: {old_form:?} names a value a reader takes for the program's: {line}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// AZ-0202 at a call: the path is the path of the caller, and the parameter
+/// named is the caller's (`y` of `pos`), at an arbitrary value the search
+/// chose under its `requires` clause; at the top level, which has no
+/// parameter, the message says that the path is taken whatever the values of
+/// the program. `verify` and `check` answer the same.
+#[test]
+fn a_violated_requires_clause_at_a_call_is_reported_on_a_representative_path_of_the_analysis() {
+    let dir = temp_dir("representative-path-at-a-call");
+    for (name, body, call, column, function, path) in [
+        (
+            "at-a-call",
+            FALSE_AT_THE_CALL,
+            "neg(y)",
+            5,
+            "pos",
+            "a representative path of the analysis (the parameter `y` (index 0) at the \
+             arbitrary value 1, chosen by the analysis to reach the path, not a value of the \
+             program)",
+        ),
+        (
+            "at-the-top-level",
+            FALSE_AT_THE_TOP_LEVEL,
+            "neg(3)",
+            3,
+            "module",
+            "a representative path of the analysis (without a parameter: whatever the values \
+             of the program, the path is taken)",
+        ),
+    ] {
+        let source = format!("{DIRECTIVE}{body}");
+        let file = write(&dir, &format!("{name}.az"), &source);
+        let expected = format!(
+            "{}:{column} {function}: contracts: VIOLATION AZ-V-CONTRACT: the requires clause of \
+             the callee does not hold at the call on {path} (certificates checked by the kernel: ",
+            line_number(&source, call)
+        );
+        for command in ["verify", "check"] {
+            let line = violation_line(command, &file);
+            assert!(line.starts_with(&expected), "`{command}` of {name}: {line}");
+            assert!(line.ends_with(')'), "`{command}` of {name}: {line}");
+            assert!(
+                !line.contains("on the path with") && !line.contains("param 0"),
+                "`{command}` of {name}: {line}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
