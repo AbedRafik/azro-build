@@ -193,6 +193,83 @@ mod with_llvm {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The files under `dir`, at any depth.
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("the folder is read") {
+            let path = entry.expect("an entry of the folder").path();
+            if path.is_dir() {
+                files.extend(files_under(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    /// AZ-0145, slice 3 (R2): `azroc run` of a file whose `mem explicit`
+    /// function the ownership analysis refuses is a refusal, like the build:
+    /// the exit status is 1, every diagnostic is printed once, with its code,
+    /// the file, the line, the column and its message, then the label that
+    /// names the release, and the failure names the function; nothing is
+    /// executed: no line on the output stream, where the program would print
+    /// its result, and no temporary executable is left in the folder of the
+    /// temporary files of the command, which is this test's alone.
+    #[test]
+    fn run_of_a_refused_explicit_file_prints_its_diagnostic_once_and_executes_nothing() {
+        let dir = temp_dir("explicit-refused-run");
+        let file = dir.join("refused.az");
+        std::fs::write(
+            &file,
+            "fn f() mem explicit -> int:\n    own o = alloc int(1)\n    release(o)\n    \
+             let t = *o\n    return t\n\n? f()\n",
+        )
+        .expect("the source is written");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&scratch).expect("the folder of the temporary files");
+        let outcome = std::process::Command::new(env!("CARGO_BIN_EXE_azroc"))
+            .arg("run")
+            .arg(&file)
+            .env("TMPDIR", &scratch)
+            .output()
+            .expect("`azroc` runs");
+        let stderr = text(&outcome.stderr);
+        assert_eq!(outcome.status.code(), Some(1), "{stderr}");
+        assert!(
+            text(&outcome.stdout).is_empty(),
+            "nothing on the output stream: {outcome:?}"
+        );
+        let file = file.display().to_string();
+        let diagnostic = format!("error E-MEM-MOVED at {file}:4:14: use of moved value `o`");
+        assert_eq!(
+            stderr.matches(&diagnostic).count(),
+            1,
+            "the diagnostic, once, with its position: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("--> {file}:3:5: `o` released here\n")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "error: the ownership analysis refused the `mem explicit` function `f` \
+                 (1 diagnostic); nothing is built and nothing runs\n  in {file}:4:14\n"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("E-MEM-MOVED").count(),
+            1,
+            "the analysis refused the function once: {stderr}"
+        );
+        assert!(
+            files_under(&scratch).is_empty(),
+            "no executable is left: {:?}",
+            files_under(&scratch)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A file outside the subset is a refusal from the native entry, with the
     /// construct and its position: the gate of the top level refuses a `for`
     /// over a concatenation, a string that is not a literal (over a string

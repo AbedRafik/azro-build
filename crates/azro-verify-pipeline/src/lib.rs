@@ -14,10 +14,16 @@
 //! [`translate_module`], verifies a verified file through it, then erases the
 //! proof evidence of the admitted file and translates it as an ordinary file.
 //! A command that ran the gate itself to show its report (`azroc run`,
-//! `azroc build`) hands that report to [`translate_admitted`]: the file goes
-//! through the gate once. A unit of a program, whose imports name other
-//! units, is translated by [`translate_unit`] with the bindings the caller
-//! resolved (AZ-0306).
+//! `azroc build`) hands that report to the translation instead of running the
+//! gate a second time: to [`translate_admitted`] for a file, and to
+//! [`translate_unit_admitted`] for a unit of a program, which the commands
+//! build through the driver over the units (AZ-0307), the entry included.
+//! The file goes through the gate once. A function declared `mem explicit`
+//! goes through the ownership analysis in every entry
+//! ([`translate_module_with_ownership`]): a function the analysis refuses
+//! refuses the file with its diagnostics, at their positions. A unit of a
+//! program, whose imports name other units, is translated by
+//! [`translate_unit`] with the bindings the caller resolved (AZ-0306).
 
 pub mod clauses;
 pub mod lines;
@@ -762,7 +768,9 @@ fn erased_admitted<'a>(
 ///
 /// A caller that ran the gate itself to show the report of the file (the
 /// commands `azroc run` and `azroc build`) hands that report to
-/// [`translate_admitted`] instead: the file goes through the gate once.
+/// [`translate_admitted`] instead, or to [`translate_unit_admitted`] for a
+/// unit of a program: the file goes through the gate once, and its
+/// `mem explicit` functions through the ownership analysis, as here.
 ///
 /// Every function of the file goes through [`translate::check_signature`] and
 /// the translation of its body, which [`verify_module`] uses as well, in the
@@ -786,8 +794,10 @@ fn erased_admitted<'a>(
 /// erased: it is refused the same way. A `mem explicit` function is
 /// translated as [`translate_module_with_ownership`] describes; the
 /// diagnostics of the ownership analysis are returned here as diagnostics of
-/// the translation, one per ownership diagnostic, at its position. The
-/// function takes shared references only and writes no file.
+/// the translation, one per ownership diagnostic, at its position. The entry
+/// that takes the report of the gate, [`translate_admitted`], translates the
+/// function the same way. The function takes shared references only and
+/// writes no file.
 pub fn translate_module(
     module: &Module,
     name: &str,
@@ -918,19 +928,41 @@ pub fn translate_unit_admitted(
     translate_plain(&module, name, source, &lines, imports)
 }
 
-/// Translates a file whose verification the caller already ran: the entry of
-/// a command that shows the report of the gate itself (`azroc run`,
-/// `azroc build`), so that the file goes through the gate exactly once.
+/// Translates a file whose verification the caller already ran: the entry
+/// point of the translation of a file handed with the report of its
+/// verification, for a command that shows the report of the gate itself
+/// (`azroc run`, `azroc build`), so that the file goes through the gate
+/// exactly once. A unit of a program goes through [`translate_unit_admitted`],
+/// which holds the same contract.
 ///
 /// `report` is the answer of [`verify_module`] on `module`, the same parsed
-/// file, under the edition the commands open. The gate does not run here: a
-/// report that refuses the file refuses it with the one diagnostic of
-/// [`translate_module`] and none of its functions is translated; a report
-/// that admits the file has it erased and translated as [`translate_module`]
-/// does. Only the report of a verified file admits a verified file: handed
-/// the report of a file that is not one, the function refuses and nothing is
-/// erased. An ordinary file is translated as it is, whatever the report. The
-/// diagnostics of the translation are those of [`translate_module`].
+/// file, under the edition the commands open. The gate does not run here.
+/// The contract of the entry point is two checks on the file and its report,
+/// each bound by a test of `tests/admitted_entry.rs`:
+///
+/// 1. Only the report of a verified file decides a verified file. Handed the
+///    report of a file that is not a verified file, the function refuses with
+///    one diagnostic, in the module body at 1:1, saying that the file has no
+///    report of its verification, and nothing is erased nor translated
+///    (`a_verified_file_handed_the_report_of_a_file_that_is_not_one_is_refused`).
+///    Handed the report of a verified file, the file is decided by it: a
+///    report that refuses the file refuses it with the one diagnostic of
+///    [`translate_module`] and none of its functions is translated; a report
+///    that admits the file has it erased of its proof evidence and translated
+///    as [`translate_module`] does
+///    (`tests/single_verification.rs`).
+/// 2. An ordinary file is translated as it is, whatever the report: no report
+///    refuses it and none has it erased
+///    (`an_ordinary_file_is_translated_as_it_is_whatever_the_report`).
+///
+/// A function declared `mem explicit` goes through the ownership analysis
+/// here as in every entry ([`translate_module_with_ownership`]): a function
+/// the analysis refuses refuses the file with its diagnostics, one per
+/// ownership diagnostic, at its position. The side tables of the analysis are
+/// not returned here; a caller that lowers them takes them from
+/// [`translate_module_with_ownership`] for a file and from
+/// [`translate_unit_admitted`] for a unit. The diagnostics of the translation
+/// are those of [`translate_module`].
 pub fn translate_admitted(
     module: &Module,
     name: &str,
