@@ -62,7 +62,10 @@
 //! - **One bound state per thread**: a thread parks one state and blocks for
 //!   the pause, so [`bind`] refuses a second state on a thread that holds one
 //!   by name, and [`unbind`] marks its entry, which every pause then skips
-//!   (AZ-0197).
+//!   (AZ-0197). The end of a thread marks the entry of its state the same
+//!   way, and a bound state that is dropped unbinds itself first, so that its
+//!   buffers reach the collector; a state that was unbound is refused a
+//!   rebinding by its real cause (AZ-0205, AZ-0206).
 //!
 //! On a target MMTk does not implement, the heap fails closed: every entry
 //! refuses with [`HeapError::UnsupportedTarget`].
