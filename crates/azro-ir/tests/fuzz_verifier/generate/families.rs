@@ -6,7 +6,7 @@ use azro_ir::{BinaryOp, ClassName, FnName, Instruction, KwArg, Label, Op, Type};
 use crate::model::{binary_operand, is_scalar, is_string_comparison, unary_operand};
 use crate::rng::Rng;
 
-use super::function::{Emitted, FunctionGen, boxes_of, take};
+use super::function::{Emitted, FunctionGen, boxes_of, instruction, take};
 use super::{
     ATTRIBUTES, BINARY_CODES, BINARY_OPS, Def, KINDS, UNARY_CODES, UNARY_OPS, Want, random_type,
     union_with,
@@ -492,7 +492,10 @@ impl<'p> FunctionGen<'p> {
     }
 
     /// A `call` of `callee`: its arguments follow the signature of `callee`
-    /// when it is a function of the plan and the choice is not arbitrary.
+    /// when it is a function of the plan and the choice is not arbitrary. A
+    /// function a `fn.closure` names is called with the closure that names
+    /// it as its first argument (V15): a `fn.closure` of it stands before
+    /// the call.
     pub(super) fn call_of(
         &mut self,
         rng: &mut Rng,
@@ -506,7 +509,23 @@ impl<'p> FunctionGen<'p> {
         let mut args = Vec::new();
         match spec {
             Some(spec) => {
-                for ty in &spec.params {
+                for (position, ty) in spec.params.iter().enumerate() {
+                    if position == 0 && spec.closure_target {
+                        let captured =
+                            boxes_of(self, rng, available, prefix, self.plan.closure_count);
+                        let closure = self.fresh_name();
+                        let op = Op::FnClosure {
+                            callee: callee.clone(),
+                            captured,
+                        };
+                        self.emit(
+                            available,
+                            prefix,
+                            instruction(Some(closure.clone()), None, op),
+                        );
+                        args.push(closure);
+                        continue;
+                    }
                     let want = match ty {
                         Type::Dynamic => Want::Box,
                         _ => Want::Compatible(ty.clone()),

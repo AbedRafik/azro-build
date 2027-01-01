@@ -25,6 +25,11 @@ pub mod interface;
 pub mod link;
 #[cfg(feature = "llvm23-1")]
 pub mod lower;
+/// The driver over the units of a program: the translation of every unit
+/// with the interfaces of its dependencies, free of LLVM, and behind the
+/// `llvm23-1` feature the lowering of each unit with its role and the link
+/// into one executable (AZ-0307).
+pub mod program;
 /// The plan of the releases of a `mem explicit` function, free of LLVM
 /// (AZ-0145, slice 1).
 pub mod release_plan;
@@ -32,6 +37,7 @@ mod smoke;
 pub mod units;
 
 pub use azro_verify_pipeline::ExplicitFunction;
+pub use program::{ProgramError, TranslatedProgram, TranslatedUnit};
 pub use release_plan::{PlanError, ReleasePlan};
 
 pub use smoke::{SmokeError, SmokeModule, emit_smoke_module};

@@ -139,9 +139,13 @@ impl std::error::Error for LinkError {}
 
 /// Links `object` and the runtime static library into `output` with the C
 /// compiler of the host: `cc <object> <libazro_runtime.a> -o <output>
-/// -lpthread -ldl -lm`, plus `-Wl,--undefined=azro_abi_version_1` where the
-/// linker understands it (7: generated code cannot link against a runtime of
-/// another major version).
+/// -lpthread -ldl -lm`.
+///
+/// The major version of the ABI is guarded by the generated object itself
+/// (7): every object references the version marker `azro_abi_version_1`, so
+/// the linker refuses a runtime that does not define it with an unresolved
+/// symbol, before anything runs. The link step adds no option for it; the
+/// check of R1 at run time stands behind that guard.
 pub fn link_executable(
     object: impl AsRef<Path>,
     runtime_staticlib: impl AsRef<Path>,
@@ -152,9 +156,7 @@ pub fn link_executable(
 
 /// Links the `objects` of a program and the runtime static library into
 /// `output` with the C compiler of the host, on one command line:
-/// `cc <object>... <libazro_runtime.a> -o <output> -lpthread -ldl -lm`, plus
-/// `-Wl,--undefined=azro_abi_version_1` where the linker understands it, as
-/// [`link_executable`] does.
+/// `cc <object>... <libazro_runtime.a> -o <output> -lpthread -ldl -lm`.
 ///
 /// The objects come in the order the build gives them: the units of the
 /// program, the entry last. Every object and the library are checked to be
@@ -204,12 +206,6 @@ fn link_unix(objects: &[impl AsRef<Path>], runtime: &Path, output: &Path) -> Res
         .arg("-lpthread")
         .arg("-ldl")
         .arg("-lm");
-    if cfg!(any(target_env = "gnu", target_env = "musl")) {
-        command.arg(format!(
-            "-Wl,--undefined={}",
-            crate::abi::ABI_VERSION_SYMBOL
-        ));
-    }
     let result = command
         .output()
         .map_err(|error| LinkError::Start(format!("{}: {error}", compiler.to_string_lossy())))?;
