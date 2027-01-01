@@ -200,11 +200,15 @@ fn rewrite_capture(after: &str) -> std::io::Result<()> {
 fn the_ast_of_a_file_without_the_constructs_of_the_card_is_unchanged() {
     let module = parse(SRC).expect("the file parses");
     let after = format!("{module:?}");
-    // The only differences are the fields the card adds to the module and to
-    // every function, and they are empty for this file.
+    // The only differences are the fields the cards add to the module, to
+    // every function and to every arm of a `match`, and they are empty for
+    // this file.
     let without_the_new_fields = after
         .replace(", mem_explicit: None, contracts: []", "")
-        .replace(", verify: None, mem_explicit_blocks: []", "");
+        .replace(", verify: None, mem_explicit_blocks: []", "")
+        // AZ-0217 adds the guard of an arm of a `match`; the arms of this
+        // file have none.
+        .replace(", guard: None", "");
     // The capture is rewritten on demand (card AZ-0098); the comparison below
     // reads the text compiled into the test, until the next build.
     if std::env::var_os("AZRO_REGENERATE_AST_CAPTURE").is_some() {
