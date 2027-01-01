@@ -1072,9 +1072,7 @@ fn a_call_of_a_function_a_unit_does_not_export_refuses_the_build() {
             && stderr.contains("`util`")
             // The diagnostic opens the error stream at the position of the
             // call, the code in its brackets.
-            && stderr.contains(&format!(
-                "main.az:3:3: error[E-IMPORT-NOT-EXPORTED]: "
-            )),
+            && stderr.contains("main.az:3:3: error[E-IMPORT-NOT-EXPORTED]: "),
         "the code, the name, the module and the position:\n{stderr}"
     );
     assert!(!output.exists(), "no executable is produced");
