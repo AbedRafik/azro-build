@@ -809,6 +809,13 @@ case!(
     default_value_unnamed_callee_compiles_from_source,
     "default_value_unnamed_callee"
 );
+// A module-level binding that holds a string, read by a function: the string
+// forms on the box of the binding, against its recording (AZ-0201).
+case!(
+    string_module_binding_compiles_from_source,
+    "string_module_binding"
+);
+
 case!(
     syntax_destructure_list_compiles_from_source,
     "syntax_destructure_list"
@@ -1186,7 +1193,9 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
 /// refused no longer); `default_value_unnamed_callee` joined L1 (AZ-0193: a
 /// default through a callee the translation cannot name; it prints, then
-/// fails at run time and reproduces its recording).
+/// fails at run time and reproduces its recording); `string_module_binding`
+/// joined L1 (AZ-0201: a module-level binding that holds a string is a string
+/// to every function, its services and its loop against its recording).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);

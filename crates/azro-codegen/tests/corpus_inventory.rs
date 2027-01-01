@@ -469,6 +469,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "fn_str_result_interpolation",
         "accepted from source by the native entry (AZ-0199): a computed string is returned by a `-> str` function, the verifier admitting the `dynamic` box at its `ret` when the string analysis proves it; its recording is `Hello, Ann` and its status is `ok`",
     ),
+    (
+        "string_module_binding",
+        "accepted from source by the native entry (AZ-0201): a module-level binding that holds a string is a string to every function; `len`, the index, the slice, `upper`, `find`, the membership and the loop take the string forms on the box of the binding, as at the top level",
+    ),
 ];
 
 /// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a

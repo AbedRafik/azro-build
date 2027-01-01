@@ -173,6 +173,10 @@ pub const ACCEPTED_L1: &[&str] = &[
     // A function annotated `-> str` returns an interpolation: the string box
     // crosses the boundary as the result of the function (AZ-0199).
     "fn_str_result_interpolation",
+    // A module-level binding that holds a string is a string to every
+    // function (AZ-0201): `len`, the index, the slice, the methods and the
+    // loop take the string forms on the box of the binding a function reads.
+    "string_module_binding",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a
