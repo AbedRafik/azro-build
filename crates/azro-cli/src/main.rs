@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use azro_cli::native::{
     NO_ARTIFACT_PERMITTED, parse_for_verification, print_report, read_source, refusal, refused,
-    run_file, static_answer, translate, verify_parsed,
+    run_file, static_answer, translate, under_root, verify_parsed,
 };
 use azro_diagnostics::AzroError;
 use report::Failure;
@@ -189,8 +189,8 @@ fn cmd_check(path: &Path, streams: &Streams) -> Result<(), Failure> {
     // check, as it refuses its execution by `run`.
     let report = verify_parsed(&module, &src);
     if refused(&report) {
-        print_report(path, &report, true);
-        return Err(refusal(path, &report, NO_ARTIFACT_PERMITTED));
+        print_report(&under_root(path), &report, true);
+        return Err(refusal(&under_root(path), &report, NO_ARTIFACT_PERMITTED));
     }
     // The static answer of `run`, short of codegen and execution (the decision
     // (536)), for every file the gate admits: the translation of the native
@@ -220,7 +220,7 @@ fn cmd_verify(path: &Path, streams: &Streams) -> Result<(), Failure> {
     let report = verify_parsed(&module, &src);
     let verified = report.is_verified();
     if verified {
-        print_report(path, &report, true);
+        print_report(&under_root(path), &report, true);
         // A verified file the gate refuses fails closed, before any
         // translation.
         if refused(&report) {

@@ -307,8 +307,7 @@ impl Classes {
         }
         if !def.contracts.is_empty() {
             return Err((
-                "a contract clause without the directive `@verify` (the error E-VFY-DIRECTIVE)"
-                    .to_owned(),
+                "a contract clause without the directive `@verify` (E-VFY-DIRECTIVE)".to_owned(),
                 span,
             ));
         }

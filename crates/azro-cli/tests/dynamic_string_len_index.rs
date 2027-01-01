@@ -45,14 +45,19 @@ fn check_and_verify_refuse_a_len_of_a_mixed_join_alike() {
         "mixed",
         "fn f(c)\n    if c\n        x = \"ab\"\n    else\n        x = [1, 2]\n    ? len(x)\nf(1)\n",
     );
+    // The file as a diagnostic names it: under the root of the program.
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
     // The diagnostic takes the form of the discovery: the file, the position,
     // the construct, then the note that names the function.
-    let diagnostic = format!("{path}:6:7: error: {LEN_OF_X}\n  in the function `f`\n");
+    let diagnostic = format!("{name}:6:7: error: {LEN_OF_X}\n  in the function `f`\n");
     let (ok, stdout, stderr) = azroc(&["check", &path]);
     assert!(!ok, "{stdout}{stderr}");
     assert!(stdout.starts_with(&diagnostic), "{stdout}");
     assert!(
-        stderr.starts_with(&format!("error: {path}: "))
+        stderr.starts_with(&format!("error: {name}: "))
             && stderr.contains(
                 "outside the subset the native compiler builds; no artifact is permitted\n"
             ),
@@ -70,10 +75,15 @@ fn check_and_verify_refuse_a_len_of_a_mixed_join_alike() {
 #[test]
 fn check_and_verify_refuse_an_index_of_a_loop_carried_string_alike() {
     let path = program("loop", "x = \"ab\"\nwhile 0 < 0\n    ? x[0]\n    x = [1]\n");
+    // The file as a diagnostic names it: under the root of the program.
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
     // The diagnostic takes the form of the discovery: the file, the position,
     // the construct, then the note that names the top level of the file.
     let diagnostic = format!(
-        "{path}:3:7: error: an index of `x`, whose value the compiler cannot prove a string on \
+        "{name}:3:7: error: an index of `x`, whose value the compiler cannot prove a string on \
          every path: bind it as a string (a parameter or a local typed `str`, a call of a `-> \
          str` function)\n  in the top level of the file\n"
     );

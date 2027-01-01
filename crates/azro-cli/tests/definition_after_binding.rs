@@ -21,7 +21,10 @@ fn answer(command: &str) -> (String, bool, String) {
     (
         String::from_utf8_lossy(&output.stdout).to_string(),
         output.status.success(),
-        file.display().to_string(),
+        file.file_name().map_or_else(
+            || file.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
     )
 }
 

@@ -254,49 +254,181 @@ fn the_closure_case_translates() {
     assert_eq!(text.matches(" = dyn.call ").count(), 2, "{text}");
 }
 
-/// F81-4 (C4 of the review VERIFY-77): a lambda of the module body that
-/// reads a module-level binding is refused by name with its whole text —
-/// the binding it captures named, the rule (a parameter or a local of the
-/// enclosing function alone) and the reason (the module-level bindings wait
-/// for a later slice) — in the module body, at the arrow of the lambda. The
-/// module body holds a binding of a scalar and a binding of a list; the
-/// lambda reads either.
+/// A lambda of the module body that reads a module-level binding of that
+/// body (AZ-0344): the binding is not captured by value — the value of the
+/// lambda is `fn.ref` of its lifted function, which reads the slot of the
+/// binding through `load.global` at its call, as a lambda inside a function
+/// does; the slot is declared at the level of the module and the module
+/// body stores the binding into it. A scalar binding is unboxed to its
+/// kind; a list binding is read as its box.
 #[test]
-fn a_lambda_that_captures_a_module_level_binding_is_refused_by_name() {
-    for (source, name, line, column) in [
-        ("n = 3\nlet f = x => x + n\n", "n", 2, 9),
-        ("xs = [1, 2]\nlet g = () => xs\n", "xs", 2, 9),
-        (
-            "n = 3\nfn h()\n    return 1\nlet f = y => h() + n\n",
-            "n",
-            4,
-            9,
-        ),
+fn a_lambda_of_the_module_body_reads_a_module_level_binding_through_its_slot() {
+    for (source, name, unboxed) in [
+        ("n = 3\nlet f = x => x + n\n? f(1)\n", "n", true),
+        ("xs = [1, 2]\nlet g = () => xs\n? g()\n", "xs", false),
     ] {
-        let diagnostics = translate_module(
-            &azro_parser::parse(source).expect("the source parses"),
-            "program",
-            source,
-        )
-        .expect_err("the program is refused");
-        assert_eq!(diagnostics.len(), 1, "{source:?}: {diagnostics:?}");
-        let diagnostic = &diagnostics[0];
-        assert_eq!(diagnostic.function, "module", "{source:?}: {diagnostic:?}");
-        assert_eq!(
-            diagnostic.message,
-            format!(
-                "a lambda that captures `{name}`, a module-level binding: a lambda may capture a \
-                 parameter or a local of its enclosing function alone (the module-level bindings \
-                 wait for a later slice)"
-            ),
-            "{source:?}"
+        let module = translated(source);
+        let slots: Vec<String> = module
+            .slots
+            .iter()
+            .map(|slot| slot.name.to_string())
+            .collect();
+        assert_eq!(slots, [format!("$global.{name}")], "{source}");
+        let lambda = module
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == "<lambda 2:9>")
+            .expect("the lifted lambda");
+        let text = print_function(lambda);
+        assert!(text.contains("fn @<lambda 2:9>("), "{source}\n{text}");
+        assert!(
+            text.contains(&format!(" = load.global $global.{name}")),
+            "{source}\n{text}"
         );
-        assert_eq!(
-            (diagnostic.line, diagnostic.column),
-            (line, column),
-            "{source:?}: {diagnostic:?}"
+        assert!(!text.contains("closure.get"), "{source}\n{text}");
+        assert_eq!(text.contains(" = unbox "), unboxed, "{source}\n{text}");
+        // The value of the lambda is the reference of its function: nothing
+        // is captured into an environment where the arrow stands.
+        let ops = body(&module);
+        assert!(
+            ops.iter()
+                .any(|line| line.ends_with(" = fn.ref @<lambda 2:9> -> function")),
+            "{source}\n{ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|line| line.contains("fn.closure")),
+            "{source}\n{ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|line| line.starts_with(&format!("store.box $global.{name}"))),
+            "{source}\n{ops:?}"
         );
     }
+}
+
+/// The binding is read at the call of the lambda, not where the arrow
+/// stands (T23): each rebinding of the module body is stored into the slot,
+/// and the lifted function reads the slot once, at its call — so a call
+/// after a rebinding sees the new value.
+#[test]
+fn a_lambda_of_the_module_body_reads_the_binding_at_its_call() {
+    let module = translated("n = 1\nlet f = () => n\nn = 2\n? f()\n");
+    let stores = body(&module)
+        .iter()
+        .filter(|line| line.starts_with("store.box $global.n"))
+        .count();
+    assert_eq!(stores, 2, "each binding of the module body is stored");
+    let lambda = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<lambda 2:9>")
+        .expect("the lifted lambda");
+    let text = print_function(lambda);
+    assert_eq!(
+        text.matches(" = load.global $global.n").count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("closure.get"), "{text}");
+}
+
+/// The discovery of the slots (AZ-0344): a binding that a lambda of the
+/// body alone reads gets a slot — declared at the level of the module,
+/// stored by the module body and loaded by the lifted function at its call —
+/// although no function of the file reads it; a binding a named function
+/// reads keeps its slot beside it; a binding nothing reads gets none. The
+/// type of each binding is the one the module body states: the read inside
+/// the named function and the read inside the lambda are unboxed to `int`.
+#[test]
+fn a_binding_a_lambda_of_the_body_alone_reads_gets_a_slot_and_one_nothing_reads_none() {
+    let module = translated(
+        "quiet = 5\nn = 1\nlet f = () => n\nm = 2\nfn g()\n    return m\n? f()\n? g()\n",
+    );
+    let slots: Vec<String> = module
+        .slots
+        .iter()
+        .map(|slot| slot.name.to_string())
+        .collect();
+    assert_eq!(slots, ["$global.m", "$global.n"], "no slot for `quiet`");
+    let ops = body(&module);
+    for stored in ["store.box $global.m", "store.box $global.n"] {
+        assert!(ops.iter().any(|line| line.starts_with(stored)), "{ops:?}");
+    }
+    assert!(!ops.iter().any(|line| line.contains("quiet")), "{ops:?}");
+    let lambda = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<lambda 3:9>")
+        .expect("the lifted lambda");
+    let text = print_function(lambda);
+    assert!(
+        text.contains(" = load.global $global.n -> dynamic @3:15")
+            && text.contains(" = unbox %global.1 -> int"),
+        "{text}"
+    );
+    let g = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "g")
+        .expect("the named function");
+    let text = print_function(g);
+    assert!(
+        text.contains(" = load.global $global.m -> dynamic @6:12")
+            && text.contains(" = unbox %global.1 -> int"),
+        "{text}"
+    );
+}
+
+/// A binding the module body defines after the lambda (B-52; T23): the
+/// lifted function resolves it through the bindings of the file, its slot
+/// is declared, and the module body stores it where it binds it — a call
+/// before that store raises the undefined-name error through R41 at run
+/// time, as a lambda inside a function does.
+#[test]
+fn a_lambda_of_the_module_body_reads_a_binding_defined_later_in_the_file() {
+    let module = translated("let f = () => y\ny = 2\n? f()\n");
+    let slots: Vec<String> = module
+        .slots
+        .iter()
+        .map(|slot| slot.name.to_string())
+        .collect();
+    assert_eq!(slots, ["$global.y"]);
+    assert!(
+        body(&module)
+            .iter()
+            .any(|line| line.starts_with("store.box $global.y")),
+        "the module body stores the binding where it binds it"
+    );
+    let lambda = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<lambda 1:9>")
+        .expect("the lifted lambda");
+    let text = print_function(lambda);
+    assert!(
+        text.contains(" = load.global $global.y -> dynamic @1:15")
+            && text.contains(" = unbox %global.1 -> int")
+            && !text.contains("closure.get"),
+        "{text}"
+    );
+}
+/// parameter of the lambda, nor a module-level binding of the body, nor a
+/// function of the file — stays refused by name, with the text of a name a
+/// function does not bind, at the read.
+#[test]
+fn a_lambda_of_the_module_body_that_reads_an_unknown_name_is_refused_by_name() {
+    let diagnostic = refused("let f = () => q\n");
+    assert_eq!(diagnostic.function, "module", "{diagnostic:?}");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (1, 15),
+        "{diagnostic:?}"
+    );
+    assert_eq!(
+        diagnostic.message, "`q`, which is neither a parameter nor a local of the function",
+        "{diagnostic:?}"
+    );
 }
 
 #[test]

@@ -1236,7 +1236,7 @@ fn translate_plain(
                     // the clauses of a verified file are erased above, and an
                     // `unsafe contract` clause activates its file.
                     diagnostics.push(at(
-                        "a contract clause without the directive `@verify` (the error E-VFY-DIRECTIVE)",
+                        "a contract clause without the directive `@verify` (E-VFY-DIRECTIVE)",
                     ));
                 }
                 // A `mem explicit` function is translated with its body kept
@@ -1442,23 +1442,6 @@ fn translate_plain(
         .iter()
         .map(|def| (def.name.clone(), def.params.len()))
         .collect();
-    // The module-level slots the functions read (AZ-0149), declared once
-    // each; the module body stores these alone.
-    let mut declared: BTreeSet<String> = BTreeSet::new();
-    for function in &functions {
-        for instruction in function.blocks.iter().flat_map(|block| block.instrs.iter()) {
-            if let Op::LoadGlobal { slot } = &instruction.op
-                && declared.insert(slot.as_str().to_owned())
-            {
-                slots.push(SlotDecl {
-                    name: slot.clone(),
-                    comment: None,
-                });
-            }
-        }
-    }
-    read = bindings.clone();
-    read.retain(|name, _| declared.contains(&format!("global.{name}")));
     let (mut module_def, module_span) = module_body(module, source);
     // The import statements of the top level bound their names above and are
     // refused above when the native path does not know them: the body of the
@@ -1470,6 +1453,40 @@ fn translate_plain(
             StmtKind::Import { .. } | StmtKind::FromImport { .. } | StmtKind::Export { .. }
         )
     });
+    // The module-level slots the functions read (AZ-0149), declared once
+    // each; the module body stores these alone.
+    let mut declared: BTreeSet<String> = BTreeSet::new();
+    declare_slot_loads(&functions, &mut declared, &mut slots);
+    // The functions lifted from the lambdas of the module body read
+    // module-level bindings the same way (AZ-0344): the body is translated
+    // once here, before its slots are fixed, with every binding a function
+    // may read, so that a lambda of the body resolves any of them — a
+    // binding no function of the file reads, or one the body binds after
+    // the lambda. The functions this translation lifts are kept for their
+    // loads alone: a slot they load is declared, and the module body stores
+    // it below, as it stores the slots the named functions read. The
+    // translation itself is discarded; a body it refuses is refused again by
+    // the translation below, which names the construct.
+    if let Ok(discovered) = translate::translate_entry_annotated(
+        &module_def,
+        module_span,
+        Vec::new(),
+        &callees,
+        &results,
+        false,
+        lines,
+        false,
+        &dict_callees,
+        &dict_params,
+        &bound,
+        Some(&units),
+        &bindings,
+        Some(&classes),
+    ) {
+        declare_slot_loads(&discovered.lambdas, &mut declared, &mut slots);
+    }
+    read = bindings.clone();
+    read.retain(|name, _| declared.contains(&format!("global.{name}")));
     match translate::translate_entry_annotated(
         &module_def,
         module_span,
@@ -1573,6 +1590,27 @@ fn translate_plain(
     })
 }
 
+/// Declares a module-level slot for every `load.global` of `functions` not
+/// declared yet (AZ-0149), in `slots`, and records each in `declared`.
+fn declare_slot_loads(
+    functions: &[Function],
+    declared: &mut BTreeSet<String>,
+    slots: &mut Vec<SlotDecl>,
+) {
+    for function in functions {
+        for instruction in function.blocks.iter().flat_map(|block| block.instrs.iter()) {
+            if let Op::LoadGlobal { slot } = &instruction.op
+                && declared.insert(slot.as_str().to_owned())
+            {
+                slots.push(SlotDecl {
+                    name: slot.clone(),
+                    comment: None,
+                });
+            }
+        }
+    }
+}
+
 /// The module-level bindings a function may read (AZ-0149), with the type of
 /// their value and the collection of a `dynamic` one: the locals of the
 /// module body, which every top-level assignment binds. The body is
@@ -1589,6 +1627,15 @@ fn translate_plain(
 /// so a function that mutates it names the right service; the functions of
 /// the file annotated `-> dict` are known to this pass as to the last one, so
 /// a dict a callee gives a binding is a dict here too.
+///
+/// A lambda of the body reads the module-level bindings through the map a
+/// function reads (AZ-0344), and this pass is the one that learns them: the
+/// body is translated here before any is published, and a lambda of the body
+/// that reads one is refused by its lifted function. That refusal does not
+/// refuse the body here (the translation of a lambda, `translate/lambda.rs`):
+/// the locals of the
+/// body are published with their types, and the translation of the body that
+/// makes a function of the module of a lambda of it names the construct.
 fn module_binding_types(
     module: &Module,
     source: &str,

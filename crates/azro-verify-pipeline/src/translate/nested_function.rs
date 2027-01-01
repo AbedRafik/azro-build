@@ -143,7 +143,7 @@ impl<'a> Builder<'a> {
         }
         if !def.contracts.is_empty() {
             return Err(Outside::new(
-                "a contract clause without the directive `@verify` (the error E-VFY-DIRECTIVE)",
+                "a contract clause without the directive `@verify` (E-VFY-DIRECTIVE)",
                 span,
             ));
         }
