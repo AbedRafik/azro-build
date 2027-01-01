@@ -1,5 +1,6 @@
-//! AZ-0201: a module-level binding that holds a string is a string to every
-//! function (the decision (556)). `s = "abc"` at the top level: inside a
+//! AZ-0201 and AZ-0204: a module-level binding that holds a string is a
+//! string to every function (the decisions (556) and (561)). `s = "abc"` at
+//! the top level, or `u = "a" + "b"`, a string the module body built: inside a
 //! function `len(s)`, `s[0]`, a slice, the five methods of a string
 //! (AZ-0171), the repetition and `for c in s` build the string forms
 //! (`str.len`, `str.get`, `str.slice`, `str.upper`, `str.split`, `str.find`,
@@ -10,7 +11,7 @@
 //! concatenation, a `str` parameter and a `ret` of a result `str` keep their
 //! refusals of before (pinned below, with the reason). A binding of another
 //! kind keeps its rule: a list is a list in a function, and a binding the
-//! module body types `dynamic` (a concatenation, a call of unknown result) is
+//! module body cannot place (the result of a call of unknown result) is
 //! refused by name as before.
 
 use azro_ir::verify::verify_module;
@@ -322,39 +323,63 @@ fn a_list_binding_is_still_a_list_in_a_function() {
     }
 }
 
-/// A binding the module body types `dynamic` keeps its rule: a concatenation
-/// bound at the top level is read as any box of unstated kind (`list.len`,
-/// refused at run time by the service), and a loop over it, as over the
-/// binding of a call of unknown result, is refused by name (AZ-0188). The
-/// typing of a binding is the one the module body states; no analysis is
-/// added here.
+/// A string the module body built and a binding holds (AZ-0204, the decision
+/// (561)): a concatenation, a repetition or an interpolation of a non-constant
+/// is typed `dynamic` by the module body, and the body publishes it among its
+/// built strings; inside a function the services of a string take it as they
+/// take a literal binding — `len`, the index, `upper` and the loop build
+/// their string forms on the box of its slot — and the Typed IR verifies.
+/// Before, `len` and the index built `list.len` and `list.get` and the loop
+/// was refused by name.
 #[test]
-fn a_binding_typed_dynamic_keeps_its_rule() {
-    let module = accepted("u = \"a\" + \"b\"\nfn k()\n    ? len(u)\n? k()\n");
+fn a_string_the_module_body_built_is_a_string_to_every_function() {
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "u = \"a\" + \"b\"\n",
+            "global.u",
+            "fn k()\n    ? len(u)\n    ? u[0]\n    ? u.upper()\n    for c in u:\n        ? c\n",
+            &["str.len", "str.get", "str.upper", "str.len", "str.get"],
+        ),
+        (
+            "v = \"ab\" * 2\n",
+            "global.v",
+            "fn k()\n    ? len(v)\n    ? v[1]\n    ? v.upper()\n",
+            &["str.len", "str.get", "str.upper"],
+        ),
+        (
+            "a = 1\nw = $\"x${a}y\"\n",
+            "global.w",
+            "fn k()\n    ? len(w)\n    ? w.find(\"y\")\n",
+            &["str.len", "str.find"],
+        ),
+    ];
+    for (binding, slot, source, expected) in cases {
+        let module = accepted(&format!("{binding}{source}"));
+        let forms = forms(&module, "k");
+        assert_eq!(forms, *expected, "{binding}{source}");
+        on_the_loaded_box(&module, "k", slot);
+    }
+}
+
+/// A binding the module body cannot place keeps its rule: the result of a call
+/// of unknown result is read as any box of unstated kind (`list.len`, refused
+/// at run time by the service), and a loop over it is refused by name
+/// (AZ-0188).
+#[test]
+fn a_binding_the_module_body_cannot_place_keeps_its_rule() {
+    let module = accepted("fn make(n)\n    ? n\nt = make(1)\nfn h()\n    ? len(t)\n? h()\n");
     assert_eq!(
-        forms(&module, "k"),
+        forms(&module, "h"),
         ["list.len"],
         "{}",
-        azro_ir::printer::print_function(function(&module, "k"))
+        azro_ir::printer::print_function(function(&module, "h"))
     );
-    for (source, name, binding) in [
-        (
-            "u = \"a\" + \"b\"\nfn k()\n    for c in u:\n        ? c\n",
-            "k",
-            "u",
-        ),
-        (
-            "fn make(n)\n    ? n\nt = make(1)\nfn h()\n    for c in t:\n        ? c\n",
-            "h",
-            "t",
-        ),
-    ] {
-        let diagnostic = refusal(source);
-        assert!(
-            diagnostic.function == name && diagnostic.message == untold(binding),
-            "{source:?}: {diagnostic:?}"
-        );
-    }
+    let diagnostic =
+        refusal("fn make(n)\n    ? n\nt = make(1)\nfn h()\n    for c in t:\n        ? c\n");
+    assert!(
+        diagnostic.function == "h" && diagnostic.message == untold("t"),
+        "{diagnostic:?}"
+    );
 }
 
 /// A binding of the result of a function annotated `-> str` is typed `str` by
@@ -453,9 +478,13 @@ fn the_forms_the_string_plan_decides_keep_their_refusals() {
     );
 
     // A concatenation: the `dyn.binop` of two boxes, which the lowering
-    // refuses for the unproved operand, as for a box of unstated kind.
-    let module = accepted("s = \"abc\"\nfn f()\n    ? s + \"d\"\nf()\n");
-    assert_eq!(forms(&module, "f"), ["dyn.binop AZOP_ADD"]);
+    // refuses for the unproved operand, as for a box of unstated kind; on a
+    // string the module body built and bound as on a literal binding
+    // (AZ-0204: the narrow predicate stays).
+    for binding in ["s = \"abc\"\n", "s = \"a\" + \"b\"\n"] {
+        let module = accepted(&format!("{binding}fn f()\n    ? s + \"d\"\nf()\n"));
+        assert_eq!(forms(&module, "f"), ["dyn.binop AZOP_ADD"], "{binding}");
+    }
 
     // A `return` of a function annotated `-> str`: refused, by the
     // translation or by the verifier, since the plan proves nothing of the

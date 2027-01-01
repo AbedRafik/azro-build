@@ -1,0 +1,18 @@
+# Freezes `len` and the index on a value typed dynamic that holds a string at
+# run time: a join of two string boxes, and a `str` parameter captured by a
+# lambda and by a nested function (AZ-0200).
+if 1 < 2
+    text = "a" + "b"
+else
+    text = "ab"
+? len(text)
+? text[0]
+fn describe(s: str)
+    size = () => len(s)
+    first = () => s[0]
+    fn head()
+        ? s[0]
+    ? size()
+    ? first()
+    head()
+describe("ab")

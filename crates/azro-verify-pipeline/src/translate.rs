@@ -360,6 +360,7 @@ mod nested_function;
 mod pipeline;
 mod raise_text;
 mod slice_step;
+mod string_paths;
 mod strings;
 
 /// Why the translation of a function stops: a construct outside the subset,
@@ -706,6 +707,23 @@ pub struct ModuleBinding {
     /// [`Collection::Instance`] binding instantiates (AZ-0158); `None` for
     /// every other binding.
     pub class: Option<String>,
+    /// Whether the module body built the value the binding holds as a string
+    /// (a concatenation, a repetition, an interpolation): a string box the
+    /// Typed IR types `dynamic` (the decision (561)). The module body
+    /// publishes the strings it built in [`Translated::built_strings`].
+    pub built_string: bool,
+}
+
+impl ModuleBinding {
+    /// Whether the binding holds a string: typed `str`, or a string the
+    /// module body built. The one place the kind of a binding is stated for
+    /// the strings (the decisions (556) and (561)): a function reads it as a
+    /// string, the services of a string alone, the forms the string plan of
+    /// the Typed IR decides staying refused on its box as on any box read
+    /// from a slot.
+    pub fn holds_string(&self) -> bool {
+        self.ty == Type::Str || self.built_string
+    }
 }
 
 /// A function of the fragment: its Typed IR and its ownership facts.
@@ -729,6 +747,12 @@ pub struct Translated {
     /// of a binding here, so that a function knows the shape of an instance
     /// it stores an attribute into.
     pub classes_of: BTreeMap<String, String>,
+    /// The names whose value where the body ends is a string the translation
+    /// built although its type is `dynamic` (a concatenation, a repetition, an
+    /// interpolation). The module body publishes the strings it built here
+    /// (the decision (561)): [`crate::module_binding_types`] gives them to the
+    /// functions as bindings that hold a string.
+    pub built_strings: BTreeSet<String>,
     /// Whether the result of the function is still open: a `return` gives a
     /// call of a function whose own result is not settled (the native entry
     /// [`translate_entry`]). The result is then provisional.
@@ -1723,11 +1747,20 @@ fn translate_in(
         builder.terminate(Terminator::Ret { value: None, loc });
         script.return_(None, lines.position(span.end));
     }
+    // The proof of the parameters of every loop of the function is settled
+    // now that the function is built; a use of one that waited is answered
+    // (AZ-0200).
+    builder
+        .refuse_unproven_string_uses()
+        .map_err(Refusal::Outside)?;
     let returned = std::mem::take(&mut builder.returned);
     let returned_none = builder.returned_none;
     let returned_unknown = builder.returned_unknown;
     let at_return = std::mem::take(&mut builder.at_return);
     let locals = builder.locals();
+    // The strings the module body built (the decision (561)): the names whose
+    // value where the body ends is a built string.
+    let built_strings = builder.built_string_bindings();
     // The collection of each module-level binding (AZ-0149): the names whose
     // every value is the same collection.
     let collections: BTreeMap<String, Collection> = builder
@@ -1795,6 +1828,7 @@ fn translate_in(
         locals,
         collections,
         classes_of,
+        built_strings,
         result_open: returned.is_empty() && returned_unknown && !returned_none,
         explicit: published,
         lambdas,
@@ -3010,8 +3044,13 @@ struct Builder<'a> {
     /// The values the translation knows to be strings at run time although
     /// their type is `dynamic`: the results of a concatenation (slice 3).
     built_strings: HashSet<ValueId>,
-    /// The boxes of the module-level bindings typed `str` a function reads
-    /// (the decision (556)): strings for the services of a string, which the
+    /// The proof that a value is a string box on every path reaching a use,
+    /// which admits `len` and an index to the services of a string
+    /// (AZ-0200; `translate/string_paths.rs`).
+    string_paths: string_paths::StringPaths,
+    /// The boxes of the module-level bindings that hold a string, typed `str`
+    /// or built as strings, that a function reads (the decisions (556) and
+    /// (561)): strings for the services of a string, which the
     /// string plan of the Typed IR proves nothing of, the read of a slot
     /// being no string box on its rules; the concatenation, the comparison
     /// and the interpolation join them never ([`Self::is_proven_string`]).
@@ -3229,6 +3268,7 @@ impl<'a> Builder<'a> {
             provisional,
             unknown: HashSet::new(),
             built_strings: HashSet::new(),
+            string_paths: string_paths::StringPaths::default(),
             loaded_strings: HashSet::new(),
             lists,
             tuples: HashSet::new(),
@@ -3362,6 +3402,11 @@ impl<'a> Builder<'a> {
                 }
                 _ => read,
             };
+            // A `str` the lambda captures is read as the string box the
+            // environment holds: a string for `len` and an index (AZ-0200).
+            if *ty == Type::Str {
+                self.note_captured_string(value.clone());
+            }
             self.env.insert(name.clone(), value);
         }
     }
@@ -3602,6 +3647,9 @@ impl<'a> Builder<'a> {
         if let Some(counter) = counter {
             args.insert(0, counter);
         }
+        // The back edge passes the carried names their values: the proof of
+        // a loop parameter reads them (AZ-0200).
+        self.note_string_back_edge(args[skip..].to_vec());
         Ok(args)
     }
 
@@ -3774,6 +3822,19 @@ impl<'a> Builder<'a> {
             else_edge,
             loc,
         });
+        // The loop carries names: the proof of its parameters, a string box
+        // on every path, is decided by its entry, its back edges and its
+        // breaks (AZ-0200). The counter of a `repeat` or a `for` is no
+        // carried name.
+        let counter_first = usize::from(total.is_some());
+        self.open_string_loop(
+            head_params[counter_first..]
+                .iter()
+                .map(|param| param.name.clone())
+                .collect(),
+            exit_params.iter().map(|param| param.name.clone()).collect(),
+            carried.iter().map(|name| before[name].clone()).collect(),
+        );
         self.loops.push(Loop {
             head: head.clone(),
             head_params,
@@ -3860,6 +3921,7 @@ impl<'a> Builder<'a> {
             });
         }
         self.loops.pop();
+        self.close_string_loop();
         self.start(exit);
         self.current.params = exit_after;
         self.env = before;
@@ -3906,7 +3968,8 @@ impl<'a> Builder<'a> {
         }
         // A string the translation knows, a literal or a name bound to one
         // (AZ-0164): a local, a parameter annotated `str` or a module-level
-        // binding typed `str` (the decision (556)). An index loop over
+        // binding that holds a string (the decisions (556) and (561)). An
+        // index loop over
         // `str.len` with `str.get`, never a list built from its characters.
         // Refused by name inside a `mem explicit` function, which creates a
         // managed object.
@@ -4047,10 +4110,12 @@ impl<'a> Builder<'a> {
             let carried = loopy.carried.clone();
             let params = loopy.exit_params.clone();
             let keyword = loopy.keyword;
-            (
-                loopy.exit.clone(),
-                self.loop_args(&carried, &params, keyword)?,
-            )
+            let exit = loopy.exit.clone();
+            let args = self.loop_args(&carried, &params, keyword)?;
+            // The break passes its values to the exit parameters: the proof
+            // of an exit parameter reads them (AZ-0200).
+            self.note_string_break(args.clone());
+            (exit, args)
         } else {
             (loopy.head.clone(), self.back_edge_args()?)
         };
@@ -4310,6 +4375,17 @@ impl<'a> Builder<'a> {
             .collect()
     }
 
+    /// The names whose value where the body ends is a built string: the one
+    /// place the module body publishes the strings it built, beside the
+    /// types of [`Self::locals`] (the decision (561)).
+    fn built_string_bindings(&self) -> BTreeSet<String> {
+        self.env
+            .iter()
+            .filter(|(_, value)| self.built_strings.contains(value))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Takes the open block; the next statements go to a new block.
     fn take(&mut self, next: Label) -> Pending {
         std::mem::replace(
@@ -4458,14 +4534,13 @@ impl<'a> Builder<'a> {
         self.module_bindings.as_ref()?.get(name).cloned()
     }
 
-    /// Whether the module-level binding `name` holds a string: its binding
-    /// typed `str` (the decision (556)). The one place the kind of a loaded
-    /// binding is decided for the strings: [`Self::module_load`] records the
-    /// box of the binding among the loaded strings, and [`Self::for_list`]
+    /// Whether the module-level binding `name` holds a string, as
+    /// [`ModuleBinding::holds_string`] states it: [`Self::module_load`] records
+    /// the box of the binding among the loaded strings, and [`Self::for_list`]
     /// takes the loop over its characters.
     fn module_binding_is_string(&self, name: &str) -> bool {
         self.module_binding(name)
-            .is_some_and(|binding| binding.ty == Type::Str)
+            .is_some_and(|binding| binding.holds_string())
     }
 
     /// A read of the module-level binding `name` inside a function (AZ-0149):
@@ -4475,9 +4550,10 @@ impl<'a> Builder<'a> {
     /// of a binding the module body knows to be a list or a dict is a list or
     /// a dict the function knows too: the index, the store, the append, `len`
     /// and `in` recognise it, and the services resolve its global handle. A
-    /// binding typed `str` is a string the services of a string take inside
-    /// the function, as at the top level (the decision (556)); a binding of
-    /// another kind keeps its rule.
+    /// binding that holds a string, typed `str` or built as a string by the
+    /// module body, is a string the services of a string take inside the
+    /// function, as at the top level (the decisions (556) and (561)); a
+    /// binding of another kind keeps its rule.
     fn module_load(&mut self, name: &str, binding: &ModuleBinding, span: Span) -> ValueId {
         let slot = module_slot(name);
         self.module_slots.insert(slot.as_str().to_owned());
@@ -4514,11 +4590,12 @@ impl<'a> Builder<'a> {
             }
             None => {}
         }
-        // The box of a string the module body binds: recorded apart from the
-        // built strings, since the string plan proves no string box of the
-        // read of a slot ([`Self::is_proven_string`]). The kind of the
-        // binding is read in [`Self::module_binding_is_string`] alone.
-        if binding.ty == Type::Str {
+        // The box of a string the module body binds, a `str` or one it built:
+        // recorded apart from the built strings, since the string plan proves
+        // no string box of the read of a slot ([`Self::is_proven_string`]).
+        // The kind of the binding is stated by [`ModuleBinding::holds_string`]
+        // alone.
+        if binding.holds_string() {
             self.loaded_strings.insert(loaded.clone());
         }
         loaded
@@ -5999,6 +6076,9 @@ impl<'a> Builder<'a> {
                     } else if self.is_string(left_value) || self.is_string(right_value) {
                         self.loaded_strings.insert(value.clone());
                     }
+                    // The two values the edges pass: proved a string box on
+                    // every path when both are (AZ-0200).
+                    self.note_string_join(value.clone(), left_value.clone(), right_value.clone());
                     left_args.push(left_value.clone());
                     right_args.push(right_value.clone());
                     // A2: a binding of an owner local is known to the lowering
@@ -6195,6 +6275,9 @@ impl<'a> Builder<'a> {
         } else if string {
             self.loaded_strings.insert(value.clone());
         }
+        // The values the two edges pass: proved a string box on every path
+        // when both are (AZ-0200).
+        self.note_string_join(value.clone(), then_arg.clone(), else_arg.clone());
         let jump = |args| Terminator::Jump {
             target: end.clone(),
             args,
@@ -7581,8 +7664,10 @@ impl<'a> Builder<'a> {
         // The refusal of the domain comes first, then that of a `str` object
         // or of a scalar, as before.
         // The index of a string the translation knows is `str.get`
-        // (AZ-0164); a box of another kind than a string follows the list.
-        if self.is_string(&value) || self.type_of(&value) == Type::Str {
+        // (AZ-0164): admitted when proved a string box on every path,
+        // refused by name otherwise (AZ-0200); a box of another kind than a
+        // string follows the list.
+        if self.string_service_operand(&value, object, "an index", span)? {
             return self.string_index(&value, index, span, script);
         }
         self.list_domain("an index of a list", span)?;
@@ -8379,8 +8464,8 @@ impl<'a> Builder<'a> {
     }
 
     /// A string the translation knows: a `str` value, a built string, or the
-    /// box of a module-level binding typed `str` that a function reads (the
-    /// decision (556)). The services of a string take each: `len`, the
+    /// box of a module-level binding that holds a string, which a function
+    /// reads (the decisions (556) and (561)). The services of a string take each: `len`, the
     /// index, the slice, the methods, the repetition and the loop.
     fn is_string(&self, value: &ValueId) -> bool {
         self.is_proven_string(value) || self.loaded_strings.contains(value)
@@ -8670,8 +8755,9 @@ impl<'a> Builder<'a> {
                 ));
             }
             // A string the translation knows counts its scalar values
-            // through R54 (AZ-0164).
-            if self.is_string(&list) || self.type_of(&list) == Type::Str {
+            // through R54 (AZ-0164): admitted when proved a string box on
+            // every path, refused by name otherwise (AZ-0200).
+            if self.string_service_operand(&list, &args[0], "a `len`", expr.span)? {
                 return self.string_len(&list, expr.span);
             }
             if self.lists.contains(&list) || (self.is_box(&list) && !self.is_string(&list)) {

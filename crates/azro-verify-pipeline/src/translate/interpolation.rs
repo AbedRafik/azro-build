@@ -188,7 +188,8 @@ impl<'a> Builder<'a> {
                     }
                     // A string box the string plan proves joins as it is; a
                     // box the plan proves nothing of, the read of a
-                    // module-level binding typed `str` (the decision (556)),
+                    // module-level binding that holds a string (the decisions
+                    // (556) and (561)),
                     // takes the rule of any other value: its text.
                     if self.is_proven_string(&value) {
                         pieces.push(value);

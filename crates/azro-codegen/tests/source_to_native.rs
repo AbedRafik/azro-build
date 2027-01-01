@@ -809,11 +809,25 @@ case!(
     default_value_unnamed_callee_compiles_from_source,
     "default_value_unnamed_callee"
 );
+// `len` and the index on a `dynamic` that holds a string at run time, proved
+// a string box on every path: the string forms (AZ-0200).
+case!(
+    len_index_captured_string_compiles_from_source,
+    "len_index_captured_string"
+);
+
 // A module-level binding that holds a string, read by a function: the string
 // forms on the box of the binding, against its recording (AZ-0201).
 case!(
     string_module_binding_compiles_from_source,
     "string_module_binding"
+);
+// A string the module body built, bound at the top level and read by a
+// function: the string forms on the box of the binding, against its recording
+// (AZ-0204).
+case!(
+    string_module_built_binding_compiles_from_source,
+    "string_module_built_binding"
 );
 
 case!(
@@ -1193,13 +1207,17 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// moved from L0 to L1 (AZ-0194: its parameters annotated `str`, it is
 /// refused no longer); `default_value_unnamed_callee` joined L1 (AZ-0193: a
 /// default through a callee the translation cannot name; it prints, then
-/// fails at run time and reproduces its recording); `string_module_binding`
+/// fails at run time and reproduces its recording); `len_index_captured_string`
+/// joined L1 (AZ-0200: `len` and the index on a `dynamic` proved a string box
+/// on every path take the string forms); `string_module_binding`
 /// joined L1 (AZ-0201: a module-level binding that holds a string is a string
 /// to every function, its services and its loop against its recording).
+/// `string_module_built_binding` joined L1 (AZ-0204: a string the module body
+/// built and bound at the top level is a string to every function).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 46);
-    assert_eq!(source::ACCEPTED_L1.len(), 85);
+    assert_eq!(source::ACCEPTED_L1.len(), 87);
 }
 
 macro_rules! refused {
@@ -2489,6 +2507,42 @@ fn a_function_annotated_str_returns_a_string_and_its_callers_read_a_str_natively
         "return_type_str",
     );
     assert_eq!(stdout_of(&output), "Hello\nHello\n", "{output:?}");
+}
+
+/// AZ-0200: `len` and the index of a `str` parameter captured by a lambda
+/// read the box of the environment, a string: the string forms run natively.
+#[test]
+fn len_and_the_index_of_a_str_captured_by_a_lambda_run_natively() {
+    let output = native_source(
+        "fn outer(s: str)\n    size = () => len(s)\n    first = () => s[0]\n    ? size()\n    ? first()\nouter(\"ab\")\n",
+        "captured_str_len_index",
+    );
+    assert_eq!(stdout_of(&output), "2\na\n", "{output:?}");
+    assert_eq!(stderr_of(&output), "", "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// AZ-0200: a `dynamic` that is a list on one path is refused by name with
+/// the cause, and nothing is compiled.
+#[test]
+fn a_len_of_a_mixed_join_is_refused_by_name_before_anything_compiles() {
+    let error = compile_source(
+        "fn f(c)\n    if c\n        x = \"ab\"\n    else\n        x = [1, 2]\n    ? len(x)\nf(1)\n",
+        "mixed_join_len",
+        &source::options("mixed_join_len"),
+    )
+    .expect_err("the program is refused by the translation");
+    let azro_codegen::SourceError::Translate(diagnostics) = &error else {
+        panic!("refused by another stage: {error}");
+    };
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains(
+                "a `len` of `x`, whose value the compiler cannot prove a string on every path"
+            )),
+        "{diagnostics:?}"
+    );
 }
 
 /// A function annotated `-> str` returns an interpolation: the string box
