@@ -14,9 +14,11 @@
 //! | `float` inside a function and at a function boundary | `double` |
 //! | a box (`dynamic`, `union`) | `%azro.value = { i64, i64 }`, by value |
 //! | `bool` at a function boundary | one byte: `zext i1 to i8` out, `icmp ne i8 %p, 0` in |
-//! | `@f(%a: int, %b: bool) -> R` | `<R> azro_fn_<module>_<f>(ptr %ctx, i64, i8)`, internal linkage |
+//! | `@f(%a: int, %b: bool) -> R` | `<R> azro_fn_<module>_<f>(ptr %ctx, i64, i8)`, internal linkage (R-V1) |
+//! | `@f` a definition the unit exports (AZ-0305, R-V2) | the same definition with external linkage, the symbol another unit calls; its dynamic entry `azro_dy_...` has external linkage too |
 //! | `@f` without a block (AZ-0303) | `declare <R> @<its name>(ptr, i64, i8)`: a declaration names a function of another unit by its symbol, so its name is taken as it is, with external linkage and no body |
-//! | `@module` (result `none`) | `void azro_program_main(ptr %ctx)`, the only export, no depth bracket |
+//! | `@module` (result `none`) | `void azro_program_main(ptr %ctx)`, the entry of the program, which the entry unit alone defines; no depth bracket |
+//! | `@module` of a unit that is not the entry (AZ-0305, R-V5) | `void azro_fn_<module>_<module>(ptr %ctx)`, under the mangling of `module` in the unit, with external linkage; no depth bracket |
 //! | every other function entry | the call-depth bracket of 5.2 on `ctx`, exited on both returns |
 //! | `iadd isub imul`, `band bor bxor` | `add sub mul`, `and or xor` on `i64`, no `nsw`, no `nuw` |
 //! | `ineg`, `bnot` | `sub i64 0, %a`, `xor i64 %a, -1` |
@@ -1402,6 +1404,81 @@ fn managed_instruction<'a>(
     })
 }
 
+/// The role of a module in the program its unit belongs to: what the object
+/// of the unit exposes to the other units (AZ-0305; the design of the
+/// multi-file build, its section 4).
+///
+/// A program is linked from one object per unit. The object of the entry
+/// unit defines `azro_program_main`, which the runtime calls (ABI 4.2); the
+/// object of a unit that is not the entry defines its module body under the
+/// mangling of `module` in the unit (R-V5). A definition the unit exports has
+/// external linkage under its mangled name, and so has its dynamic entry
+/// (R-V2); a definition the unit does not export stays internal to the
+/// object of its unit (R-V1). A module lowered without a role is lowered as
+/// the entry unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitRole {
+    /// Whether the unit is the entry of the program.
+    pub entry: bool,
+    /// The names, as the Typed IR writes them, of the definitions of the
+    /// unit that the other units may call: the names the `export` statements
+    /// of its file mark ([`azro_verify_pipeline::TranslatedModule::exports`]).
+    pub exports: BTreeSet<String>,
+}
+
+impl UnitRole {
+    /// The entry unit of a program, which exports none of its definitions:
+    /// the role of a module lowered without one.
+    #[must_use]
+    pub fn entry() -> Self {
+        Self {
+            entry: true,
+            exports: BTreeSet::new(),
+        }
+    }
+}
+
+/// The name of the LLVM function of `function`, a function of the unit
+/// `module` lowered with `role`, and its linkage: the decision the loop
+/// over the functions of a module makes for each of them.
+///
+/// A function without a block is a declaration (AZ-0303, V17): it names a
+/// function of another unit by its symbol, the name `abi::mangle_function`
+/// gave it there. The LLVM declaration takes that name as it is, with
+/// external linkage, whatever the role: the linker resolves it to the
+/// definition of its unit.
+///
+/// The module body (`@module`) is the entry of the object of its unit, with
+/// external linkage: the entry unit defines it as `azro_program_main`, which
+/// the runtime calls (ABI 4.2), and a unit that is not the entry defines it
+/// under the mangling of `module` in its own module, which the initialization
+/// of the program calls (R-V5).
+///
+/// A definition is mangled with the name of its unit. It has external
+/// linkage when the unit exports it (R-V2) and internal linkage otherwise
+/// (R-V1): no other unit can name it, and the linker cannot see it.
+fn symbol_of(function: &Function, module: &str, role: &UnitRole) -> (String, Linkage) {
+    let is_declaration = function.blocks.is_empty();
+    let is_module_body = function.name.as_str() == MODULE_BODY;
+    let name = if is_module_body && role.entry {
+        abi::PROGRAM_ENTRY.to_owned()
+    } else if is_declaration {
+        function.name.as_str().to_owned()
+    } else {
+        abi::mangle_function(module, function.name.as_str())
+    };
+    let external =
+        is_module_body || is_declaration || role.exports.contains(function.name.as_str());
+    (
+        name,
+        if external {
+            Linkage::External
+        } else {
+            Linkage::Internal
+        },
+    )
+}
+
 /// Lowers one verified Typed IR module to an LLVM module of `context`, with
 /// the publication of each `mem explicit` function of the module: its
 /// ownership analysis and the correspondence with the IR
@@ -1412,10 +1489,25 @@ fn managed_instruction<'a>(
 /// (`dyn.binop`, a list form) is refused too, before its plan is built: the
 /// translation refuses each of them by name, and the lowering does not
 /// depend on that check alone.
+///
+/// The module is lowered as the entry unit of a program ([`UnitRole::entry`]):
+/// [`lower_module_with_role`] lowers it with another role.
 pub fn lower_module_with_releases<'ctx>(
     context: &'ctx Context,
     ir: &IrModule,
     explicit: &BTreeMap<String, ExplicitFunction>,
+) -> Result<Module<'ctx>, LoweringError> {
+    lower_module_with_role(context, ir, explicit, &UnitRole::entry())
+}
+
+/// [`lower_module_with_releases`] with `role`, the role of the module in the
+/// program its unit belongs to: the linkage of every function of the LLVM
+/// module follows it ([`UnitRole`]).
+pub fn lower_module_with_role<'ctx>(
+    context: &'ctx Context,
+    ir: &IrModule,
+    explicit: &BTreeMap<String, ExplicitFunction>,
+    role: &UnitRole,
 ) -> Result<Module<'ctx>, LoweringError> {
     if let Err(report) = azro_ir::verify::verify_module(ir) {
         return Err(LoweringError::TypedIr(report.to_string()));
@@ -1594,26 +1686,7 @@ pub fn lower_module_with_releases<'ctx>(
         let result = abi.boundary(&function.result).map_err(|reason| {
             unsupported(position, format!("result type {}", function.result), reason)
         })?;
-        // A function without a block is a declaration (AZ-0303, V17): it
-        // names a function of another unit by its symbol, the name
-        // `abi::mangle_function` gave it there. The LLVM declaration takes
-        // that name as it is, with external linkage: the linker resolves it
-        // to the definition of its unit. A definition is mangled with the
-        // name of this module and stays internal to it.
-        let is_module_body = function.name.as_str() == "module";
-        let is_declaration = function.blocks.is_empty();
-        let name = if is_module_body {
-            abi::PROGRAM_ENTRY.to_owned()
-        } else if is_declaration {
-            function.name.as_str().to_owned()
-        } else {
-            abi::mangle_function(&ir.name, function.name.as_str())
-        };
-        let linkage = if is_module_body || is_declaration {
-            Linkage::External
-        } else {
-            Linkage::Internal
-        };
+        let (name, linkage) = symbol_of(function, &ir.name, role);
         let value = module.add_function(
             &name,
             Abi::fn_type(&abi.void, &params, result),
@@ -1851,10 +1924,18 @@ pub fn lower_module_with_releases<'ctx>(
             )));
         }
         let escaped = abi::escape_name(name);
+        // The dynamic entry of a definition the unit exports has external
+        // linkage, as its definition does (R-V2); every other one stays
+        // internal to the object of its unit (R-V1).
+        let linkage = if role.exports.contains(*name) {
+            Linkage::External
+        } else {
+            Linkage::Internal
+        };
         let entry = module.add_function(
             &dynamic_entry_name(&ir.name, name),
             entry_type,
-            Some(Linkage::Internal),
+            Some(linkage),
         );
         let descriptor =
             module.add_global(abi.fn_desc, None, &format!("{DESCRIPTOR_PREFIX}{escaped}"));
