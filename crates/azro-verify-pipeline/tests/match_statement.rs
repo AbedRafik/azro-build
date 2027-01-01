@@ -835,14 +835,14 @@ fn a_guard_runs_only_when_its_pattern_matched() {
         shape(&f),
         [
             "entry: br b1, b2",
-            "b1: br b4, b5",
-            "b4: jump b6",
-            "b5: jump b6",
-            "b2: br b10, b11",
-            "b10: jump b12",
-            "b11: jump b12",
-            "b6: jump b3",
-            "b12: jump b3",
+            "b1: br b5, b6",
+            "b5: jump b7",
+            "b6: jump b7",
+            "b2: br b12, b13",
+            "b12: jump b14",
+            "b13: jump b14",
+            "b7: jump b3",
+            "b14: jump b3",
             "b3: ret",
         ],
         "{}",
@@ -877,7 +877,7 @@ fn a_guard_runs_only_when_its_pattern_matched() {
     let empty = f
         .blocks
         .iter()
-        .find(|block| block.label.as_str() == "b5")
+        .find(|block| block.label.as_str() == "b6")
         .expect("the empty path of the guard");
     assert!(empty.instrs.is_empty(), "{empty:?}");
     assert!(parameters_of(&f).is_empty(), "{:?}", parameters_of(&f));
@@ -919,10 +919,10 @@ fn several_patterns_join_before_the_body() {
         [
             "entry: br b1, b2",
             "b2: jump b1",
-            "b1: br b4, b5",
-            "b4: jump b6",
-            "b5: jump b6",
-            "b6: ret",
+            "b1: br b5, b6",
+            "b5: jump b7",
+            "b6: jump b7",
+            "b7: ret",
         ],
         "{}",
         text(source)
@@ -996,13 +996,13 @@ fn several_patterns_and_a_guard() {
         [
             "entry: br b1, b2",
             "b2: jump b1",
-            "b1: br b4, b5",
-            "b4: br b7, b8",
-            "b7: jump b9",
-            "b8: jump b9",
-            "b5: jump b6",
-            "b9: jump b6",
-            "b6: ret",
+            "b1: br b5, b6",
+            "b5: br b9, b10",
+            "b9: jump b11",
+            "b10: jump b11",
+            "b11: jump b7",
+            "b6: jump b7",
+            "b7: ret",
         ],
         "{}",
         text(source)
@@ -1011,7 +1011,7 @@ fn several_patterns_and_a_guard() {
     assert_eq!(binary(&f, BinaryOp::IEq).len(), 2);
     let (guard, lhs, _) = only(binary_rows(&f, BinaryOp::IGt));
     assert_eq!(lhs, f.params[1].name);
-    assert_eq!(block_of(&f, &guard), "b4", "{}", text(source));
+    assert_eq!(block_of(&f, &guard), "b5", "{}", text(source));
 }
 
 /// The wildcard without a guard lowers as `else`: no comparison, no branch,
@@ -1019,7 +1019,7 @@ fn several_patterns_and_a_guard() {
 #[test]
 fn the_wildcard_translates_its_body_in_place() {
     let source = "fn f(n)\n    match n:\n        1:\n            ? \"one\"\n        _:\
-                  \n            ? \"anything\"\n?f(1)\n? f(9)\n";
+                  \n            ? \"anything\"\n    ? \"after\"\n?f(1)\n? f(9)\n";
     let f = function(source, "f");
     assert_eq!(
         shape(&f),
@@ -1048,7 +1048,7 @@ fn the_wildcard_translates_its_body_in_place() {
 #[test]
 fn the_wildcard_with_a_guard_is_the_join_of_its_guard() {
     let source = "fn f(a, b)\n    match a:\n        _ if b > 0:\n            ? \"positive b\"\n        \
-                  else:\n            ? \"other\"\n?f(1, 1)\n? f(1, -1)\n";
+                  else:\n            ? \"other\"\n    ? \"after\"\n?f(1, 1)\n? f(1, -1)\n";
     let f = function(source, "f");
     assert_eq!(
         shape(&f),
@@ -1124,7 +1124,7 @@ fn a_leaf_that_is_not_a_literal_is_refused_at_the_leaf() {
         let source = format!(
             "fn f(n)\n    let m = 2\n    match n:\n        {pattern}:\n            ? \"x\"\n"
         );
-        refused_at(&source, "f", named, 3, column);
+        refused_at(&source, "f", named, 4, column);
     }
     // Nothing of the `match` translates once a leaf is refused: the diagnostic
     // names the leaf after a valid arm.
@@ -1259,11 +1259,11 @@ fn a_guard_false_without_a_return_makes_the_function_fall_off() {
         shape(&f),
         [
             "entry: br b1, b2",
-            "b1: br b4, b5",
-            "b4: ret",
+            "b1: br b5, b6",
+            "b5: ret",
+            "b6: jump b7",
             "b2: ret",
-            "b5: jump b6",
-            "b6: jump b3",
+            "b7: jump b3",
             "b3: ret",
         ],
         "{}",
@@ -1278,7 +1278,7 @@ fn a_guard_false_without_a_return_makes_the_function_fall_off() {
 #[test]
 fn break_and_continue_in_a_guarded_arm_leave_the_loop() {
     let source = "fn f(n)\n    let i = 0\n    while i < n\n        i += 1\n        match i:\n            \
-                  1 if n > 0:\n                continue\n            2:\n                break\n        \
+                  1 if n > 0:\n                continue\n            2:\n                break\n            \
                   else:\n                ? i\n        i += 1\n    ? \"done\"\n?f(4)\n";
     let f = function(source, "f");
     assert_eq!(jumps_to(&f, "b1"), 3, "the header: {}", text(source));
@@ -1338,7 +1338,7 @@ fn a_wildcard_subject_is_refused_by_name() {
 /// body calls reads the guard.
 #[test]
 fn a_parameter_called_in_a_guard_is_a_function_value() {
-    let source = "fn f(p, n)\n    match n:\n        1 if p(n):\n            return \"called\"\n    \
+    let source = "fn f(p, n)\n    match n:\n        1 if p(n) == 1:\n            return \"called\"\n    \
                   return \"not called\"\n";
     let f = function(source, "f");
     assert_eq!(f.params[0].ty, Type::Function, "{}", text(source));
