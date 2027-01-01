@@ -6089,7 +6089,8 @@ enum Rest<'e> {
 }
 
 impl<'e> Rest<'e> {
-    /// Translates the continuation in the open block of the false edge.
+    /// Translates the continuation in the open block: the false edge of a
+    /// branch, or the block of the join after a guarded arm of a `match`.
     fn translate(
         self,
         builder: &mut Builder<'_>,
@@ -6152,6 +6153,7 @@ impl<'a> Builder<'a> {
             },
             Then::Body(then_body),
             Rest::Elifs { elifs, else_body },
+            None,
             "defined in one arm of an `if` only",
             span,
             script,
@@ -6166,10 +6168,13 @@ impl<'a> Builder<'a> {
     /// the names the statement started with, its tail and its events of the
     /// ownership facts are taken, and the two paths join at `merge` through
     /// [`Self::merge_paths`], whose refusal of a local of one path only names
-    /// `one_path`. A repair of the join reaches every construct. `header`
-    /// gives the position of the expression read to decide, for the
-    /// ownership tables, and `span` the position of the statement for the
-    /// branch event.
+    /// `one_path`. `after` continues in the block of the join once the two
+    /// paths are merged: the next arms of a `match` after a guarded arm,
+    /// whose two false edges — the one of the comparison and the one of the
+    /// guard — both reach them; `None` when the construct ends at its join.
+    /// A repair of the join reaches every construct. `header` gives the
+    /// position of the expression read to decide, for the ownership tables,
+    /// and `span` the position of the statement for the branch event.
     #[allow(clippy::too_many_arguments)]
     fn branch_join(
         &mut self,
@@ -6177,6 +6182,7 @@ impl<'a> Builder<'a> {
         header: Header<'_>,
         then: Then<'_>,
         rest: Rest<'_>,
+        after: Option<Rest<'_>>,
         one_path: &str,
         span: Span,
         script: &mut Script,
@@ -6231,10 +6237,12 @@ impl<'a> Builder<'a> {
                 // The guard of an arm is an `if` nested in the true path of
                 // the comparison of its pattern (AZ-0217): its condition is
                 // read once here, the body of the arm runs on its true edge
-                // and an empty path answers its false edge; the next arms
-                // continue on the false edge of the comparison, after this
-                // join. The guard is the header of its join, so a null test
-                // in it narrows the name it tests in the body.
+                // and an empty path answers its false edge; the two paths
+                // join, and the next arms continue after the join of the
+                // arm (`after`), as a statement follows an `if`: a pattern
+                // that matched and a guard that failed reach them as a
+                // pattern that did not. The guard is the header of its join,
+                // so a null test in it narrows the name it tests in the body.
                 let guard_at = self.point();
                 let guard_cond = self.condition(guard, script)?;
                 self.branch_join(
@@ -6249,6 +6257,7 @@ impl<'a> Builder<'a> {
                         elifs: &[],
                         else_body: None,
                     },
+                    None,
                     one_path,
                     span,
                     script,
@@ -6280,6 +6289,10 @@ impl<'a> Builder<'a> {
             env_then, env_else, then_tail, else_tail, then_dead, else_dead, merge, one_path, span,
         )?;
         script.branch(&cond_local, then_events, else_events, merged_names, at);
+        // The continuation after the join runs in the merge block.
+        if let Some(after) = after {
+            return after.translate(self, span, script);
+        }
         Ok(())
     }
 

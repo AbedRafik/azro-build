@@ -226,6 +226,7 @@ impl<'a> Builder<'a> {
                 },
                 Then::Body(&arm.body),
                 rest,
+                None,
                 ONE_PATH,
                 span,
                 script,
@@ -233,12 +234,23 @@ impl<'a> Builder<'a> {
         }
         let header_at = self.point();
         let cond = self.decision(subject, pattern, span, script)?;
-        let then = match &arm.guard {
-            Some(guard) => Then::Guard {
-                expr: guard,
-                body: &arm.body,
-            },
-            None => Then::Body(&arm.body),
+        // A guarded arm is an `if` that ends at its join before the chain
+        // goes on: its false edge is empty and the next arms continue after
+        // the join, reached by the false edge of the comparison and by the
+        // false edge of the guard alike.
+        let (then, false_edge, after) = match &arm.guard {
+            Some(guard) => (
+                Then::Guard {
+                    expr: guard,
+                    body: &arm.body,
+                },
+                Rest::Elifs {
+                    elifs: &[],
+                    else_body: None,
+                },
+                Some(rest),
+            ),
+            None => (Then::Body(&arm.body), rest, None),
         };
         self.branch_join(
             cond,
@@ -248,7 +260,8 @@ impl<'a> Builder<'a> {
                 inverted: false,
             },
             then,
-            rest,
+            false_edge,
+            after,
             ONE_PATH,
             span,
             script,

@@ -838,12 +838,12 @@ fn a_guard_runs_only_when_its_pattern_matched() {
             "b1: br b5, b6",
             "b5: jump b7",
             "b6: jump b7",
-            "b2: br b12, b13",
-            "b12: jump b14",
-            "b13: jump b14",
             "b7: jump b3",
-            "b14: jump b3",
-            "b3: ret",
+            "b2: jump b3",
+            "b3: br b13, b14",
+            "b13: jump b15",
+            "b14: jump b15",
+            "b15: ret",
         ],
         "{}",
         text(source)
@@ -857,8 +857,13 @@ fn a_guard_runs_only_when_its_pattern_matched() {
         assert_eq!(lhs, &subject);
         assert_eq!(defined_in(&f, rhs), Some(&Op::ConstInt(1)));
     }
-    let (then, otherwise) = first_branch(&f);
-    assert_eq!(block_of(&f, &rows[1].0), otherwise.as_str());
+    let (then, _) = first_branch(&f);
+    // The next arm continues in the block of the join, which the false edge
+    // of the comparison and the false edge of the guard both reach: a
+    // pattern that did not match and a guard that failed are alike.
+    assert_eq!(block_of(&f, &rows[1].0), "b3");
+    assert_eq!(jumps_to(&f, "b3"), 2, "{}", text(source));
+    assert_eq!(edges_into(&f, "b3"), 2, "{}", text(source));
     // The guard compares the other parameter with `0`, in the true block of
     // the first comparison alone, and its `br` reads that comparison.
     let (guard, lhs, _) = only(binary_rows(&f, BinaryOp::IGt));
@@ -893,7 +898,7 @@ fn a_guard_is_evaluated_once_after_the_match() {
     let f = function(source, "f");
     let calls = results_where(&f, |op| matches!(op, Op::Call { .. }));
     assert_eq!(calls.len(), 1, "{}", text(source));
-    let (then, otherwise) = first_branch(&f);
+    let (then, _) = first_branch(&f);
     assert_eq!(
         block_of(&f, &calls[0]),
         then.as_str(),
@@ -902,7 +907,11 @@ fn a_guard_is_evaluated_once_after_the_match() {
     );
     let rows = binary_rows(&f, BinaryOp::IEq);
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(block_of(&f, &rows[1].0), otherwise.as_str());
+    assert_eq!(
+        block_of(&f, &rows[1].0),
+        "b3",
+        "the next arm runs after the join, for a failed guard too"
+    );
 }
 
 /// Several patterns in an arm are a disjunction on the one evaluated
@@ -1247,11 +1256,13 @@ fn the_locals_of_a_guarded_arm() {
     );
 }
 
-/// A `return` in the body of a guarded arm and in the `else` leaves the path
-/// where the guard is false alive: the function ends with a `ret` after the
-/// joins and its result is `dynamic`, as for an `if` without `else`.
+/// The `else` of a `match` with a guarded arm runs after the join, where a
+/// failed guard and a pattern that did not match both arrive: with a
+/// `return` in the body and in the `else` every path returns a `str`. Without
+/// an `else`, the paths that reach the join fall off the function: its result
+/// is `dynamic`, as for an `if` without `else`.
 #[test]
-fn a_guard_false_without_a_return_makes_the_function_fall_off() {
+fn the_else_after_a_guarded_arm_runs_where_the_failed_guard_arrives() {
     let source = "fn f(a, b)\n    match a:\n        1 if b > 0:\n            return \"guarded\"\n        \
                   else:\n            return \"other\"\n?f(1, 1)\n";
     let f = function(source, "f");
@@ -1262,14 +1273,33 @@ fn a_guard_false_without_a_return_makes_the_function_fall_off() {
             "b1: br b5, b6",
             "b5: ret",
             "b6: jump b7",
-            "b2: ret",
             "b7: jump b3",
+            "b2: jump b3",
             "b3: ret",
         ],
         "{}",
         text(source)
     );
-    assert_eq!(f.result, Type::Dynamic, "{}", text(source));
+    assert_eq!(f.result, Type::Str, "{}", text(source));
+
+    let falling =
+        "fn f(a, b)\n    match a:\n        1 if b > 0:\n            return \"guarded\"\n?f(1, 1)\n";
+    let f = function(falling, "f");
+    assert_eq!(
+        shape(&f),
+        [
+            "entry: br b1, b2",
+            "b1: br b5, b6",
+            "b5: ret",
+            "b6: jump b7",
+            "b7: jump b3",
+            "b2: jump b3",
+            "b3: ret",
+        ],
+        "{}",
+        text(falling)
+    );
+    assert_eq!(f.result, Type::Dynamic, "{}", text(falling));
 }
 
 /// `break` and `continue` in the body of a guarded arm leave the loop as in
