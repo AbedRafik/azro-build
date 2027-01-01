@@ -170,6 +170,9 @@ pub const ACCEPTED_L1: &[&str] = &[
     // A default through a callee the translation cannot name: the call is
     // admitted and R13 refuses the missing argument at run time (AZ-0193).
     "default_value_unnamed_callee",
+    // A function annotated `-> str` returns an interpolation: the string box
+    // crosses the boundary as the result of the function (AZ-0199).
+    "fn_str_result_interpolation",
 ];
 
 /// One refused case per category of refusal of `corpus_inventory.rs`, and a

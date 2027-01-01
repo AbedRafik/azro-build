@@ -464,6 +464,11 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "default_value_unnamed_callee",
         "accepted from source by the native entry (AZ-0193): a default is bound by the compiler at a call of a function it can name alone; through a parameter the arguments go as written to R13, which raises the error 12, `wrong number of arguments: expected 2, got 1`, after the line the call by name printed",
     ),
+    // A function annotated `-> str` returns an interpolation (AZ-0199).
+    (
+        "fn_str_result_interpolation",
+        "accepted from source by the native entry (AZ-0199): a computed string is returned by a `-> str` function, the verifier admitting the `dynamic` box at its `ret` when the string analysis proves it; its recording is `Hello, Ann` and its status is `ok`",
+    ),
 ];
 
 /// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a
@@ -910,6 +915,20 @@ fn the_counter_of_the_reference_counts_to_three() {
     assert_eq!(out, "1\n2\n3\n");
     let status =
         std::fs::read_to_string(dir.join("fn_closure_counter.status")).expect("the status");
+    assert_eq!(status, "ok\n");
+}
+
+/// The case `fn_str_result_interpolation` (AZ-0199, the decision (554)): its
+/// recording is written from the reference — the call prints `Hello, Ann` —
+/// and its status is `ok`; the native run of the feature job is the proof.
+#[test]
+fn an_interpolation_returned_by_a_str_function_is_recorded() {
+    let dir = l1_dir();
+    let out = std::fs::read_to_string(dir.join("fn_str_result_interpolation.out"))
+        .expect("the recording");
+    assert_eq!(out, "Hello, Ann\n");
+    let status = std::fs::read_to_string(dir.join("fn_str_result_interpolation.status"))
+        .expect("the status");
     assert_eq!(status, "ok\n");
 }
 

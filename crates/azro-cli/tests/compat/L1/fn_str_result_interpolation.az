@@ -1,0 +1,6 @@
+# A function annotated `-> str` returns an interpolation: the string box
+# crosses the function boundary as the result of the function (AZ-0199).
+fn greet(name: str) -> str:
+    return $"Hello, $name"
+
+? greet("Ann")
