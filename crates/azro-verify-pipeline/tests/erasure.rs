@@ -332,8 +332,10 @@ fn a_clause_on_a_construct_the_translation_refuses_is_refused_by_name() {
     // refuses for its own reason: both are named.
     let sources = [
         (
-            "a `match` statement",
-            "fn f(n: int) -> int\n    requires n > 0\n    match n:\n        1:\n            2\n        else:\n            3\n\n? f(1)\n",
+            // A `match` with literal arms translates (AZ-0169); one whose
+            // pattern is not a literal keeps a refusal of its own.
+            "a pattern that is not a literal",
+            "fn f(n: int) -> int\n    requires n > 0\n    match n:\n        m:\n            2\n        else:\n            3\n\n? f(1)\n",
         ),
         (
             "an import or an export inside a function",

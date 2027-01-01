@@ -65,6 +65,8 @@ pub const ACCEPTED: &[&str] = &[
     "syntax_pipeline",
     // A function defined inside a function (AZ-0168).
     "syntax_nested_functions",
+    // A `match` statement with literal arms (AZ-0169).
+    "syntax_match_literal",
 ];
 
 /// The L1 cases the native entry compiles from source (slice R1d: the
@@ -206,7 +208,6 @@ pub const REFUSED: &[(&str, &str)] = &[
     ),
     ("syntax_async_await", "`async`"),
     ("fn_defined_after_binding", "is defined after a binding of"),
-    ("syntax_match_literal", "`match`"),
     (
         "syntax_type_annotations",
         "a type annotation other than `int`",

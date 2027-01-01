@@ -372,6 +372,7 @@ fn the_rules_of_slice_r1b_translate_and_verify() {
         ("logic_values", "truthy"),
         ("syntax_bitwise_operators", "ishl"),
         ("syntax_unless", "br"),
+        ("syntax_match_literal", "ieq"),
         ("syntax_until", "br"),
         ("syntax_repeat", "ilt"),
         ("syntax_conditional_expression", "const.str"),
