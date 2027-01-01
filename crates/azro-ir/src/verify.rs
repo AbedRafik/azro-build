@@ -77,14 +77,26 @@ const V16: (&str, &str) = ("V16", "class forms");
 /// lowering emits it as an external declaration with no body. A declaration
 /// has no slot and no block, and is never named `module`, since the module
 /// body is a definition; beside a function of the same name it is refused by
-/// V4, as two functions of one name are. Every other rule reads its empty
-/// list of blocks and its parameters and its result as it does for a
-/// definition, so a `call` of it is checked against its signature by
-/// `call_types`. A declaration is reached by a `call` alone: a `fn.ref`, a
-/// `fn.closure` or a method of a class that named one would have the
-/// lowering build a dynamic entry, or a body, from blocks the unit does not
-/// hold.
+/// V4, as two functions of one name are. Its name is of the shape the
+/// mangling of the ABI gives (AZ-0310, [`MANGLED_SHAPE`]): a function that
+/// lost its blocks is refused, not taken for a declaration. Every other
+/// rule reads its empty list of blocks and its parameters and its result as
+/// it does for a definition, so a `call` of it is checked against its
+/// signature by `call_types`. A declaration is reached by a `call` alone: a
+/// `fn.ref`, a `fn.closure` or a method of a class that named one would have
+/// the lowering build a dynamic entry, or a body, from blocks the unit does
+/// not hold.
 const V17: (&str, &str) = ("V17", "declarations");
+
+/// The shape of the name of a declaration: the symbol the mangling of the
+/// ABI gives a function (`abi::mangle_function`), as the verifier reads it
+/// without the crate of the codegen. `<module>` and `<name>` are the names
+/// of the unit and of the function as `abi::escape_name` writes them, an
+/// ASCII letter or digit as it is and any other byte as `_`, two lowercase
+/// hex digits and `_`; each `<n>` is the byte length of the part that follows
+/// it, in decimal and without a leading zero, so that no `_` of an escaped
+/// byte is taken for a separator.
+const MANGLED_SHAPE: &str = "azro_fn_<n>_<module>_<n>_<name>";
 
 /// A failure of the verifier.
 ///
@@ -2319,9 +2331,10 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
     Ok(())
 }
 
-/// V17: see the constant. A declaration (a function without blocks) has no
-/// slot and is not the module body; the forms that would give it a dynamic
-/// entry, or a closure body, in this unit name none.
+/// V17: see the constant. A declaration (a function without blocks) is not
+/// the module body, carries no slot and is named by a mangled symbol of the
+/// ABI; the forms that would give it a dynamic entry, or a closure body, in
+/// this unit name none.
 fn declarations(module: &Module) -> Result<(), VerifierError> {
     for function in &module.functions {
         if !function.blocks.is_empty() {
@@ -2337,6 +2350,13 @@ fn declarations(module: &Module) -> Result<(), VerifierError> {
         }
         if !function.slots.is_empty() {
             let message = format!("the declaration {} carries a slot", function.name);
+            return Err(failure(V17, position, message));
+        }
+        if !is_mangled_symbol(function.name.as_str()) {
+            let message = format!(
+                "the declaration {}: its name is not of the shape of the mangling of the ABI, {MANGLED_SHAPE}, where each <n> is the byte length in decimal of the escaped name that follows it",
+                function.name
+            );
             return Err(failure(V17, position, message));
         }
     }
@@ -2378,6 +2398,65 @@ fn declarations(module: &Module) -> Result<(), VerifierError> {
         }
     }
     Ok(())
+}
+
+/// Whether `name` is of the shape [`MANGLED_SHAPE`]: the shape alone, as the
+/// verifier does not know which unit defines the symbol, nor whether one
+/// does.
+fn is_mangled_symbol(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("azro_fn_") else {
+        return false;
+    };
+    let Some((module, rest)) = escaped_part(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('_') else {
+        return false;
+    };
+    let Some((function, rest)) = escaped_part(rest) else {
+        return false;
+    };
+    rest.is_empty() && is_escaped_name(module) && is_escaped_name(function)
+}
+
+/// The part that follows its length at the start of `rest` (a decimal `<n>`,
+/// `_`, then the `<n>` bytes), and what follows it: `None` when `rest` does
+/// not start with a length, when the length runs past the end of `rest` or
+/// cuts a character of it.
+fn escaped_part(rest: &str) -> Option<(&str, &str)> {
+    let end = rest.find('_')?;
+    let digits = &rest[..end];
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    let length: usize = digits.parse().ok()?;
+    let after = &rest[end + 1..];
+    if !after.is_char_boundary(length) {
+        return None;
+    }
+    Some(after.split_at(length))
+}
+
+/// Whether `part` is a name as `abi::escape_name` writes one: ASCII letters
+/// and digits, and any other byte as `_`, two lowercase hex digits and `_`.
+fn is_escaped_name(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte.is_ascii_alphanumeric() {
+            index += 1;
+            continue;
+        }
+        let Some(group) = bytes.get(index + 1..index + 4) else {
+            return false;
+        };
+        let hex = |digit: &u8| matches!(digit, b'0'..=b'9' | b'a'..=b'f');
+        if byte != b'_' || group[2] != b'_' || !hex(&group[0]) || !hex(&group[1]) {
+            return false;
+        }
+        index += 4;
+    }
+    true
 }
 
 /// R6: the first block is named `entry`; a label is a non-empty name; a

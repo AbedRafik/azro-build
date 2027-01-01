@@ -611,6 +611,85 @@ fn renamed_entry(module: &mut azro_ir::Module, rng: &mut Rng) -> bool {
     true
 }
 
+/// V17: a `fn.ref` names a declaration of the module, or a declaration and
+/// everything that names it take a name of another shape than a symbol of
+/// the ABI.
+fn declaration_form(module: &mut azro_ir::Module, rng: &mut Rng) -> bool {
+    let Some(declaration) = module
+        .functions
+        .iter()
+        .find(|function| function.blocks.is_empty())
+        .map(|function| function.name.clone())
+    else {
+        return false;
+    };
+    if rng.chance(0.5) {
+        // The fn.ref stands last of the instructions of a random block that
+        // is not `err` (which holds `ret_err` alone, V6) in a function that
+        // has blocks.
+        let callers: Vec<usize> = module
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, function)| !function.blocks.is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        let Some(&caller) = callers.get(rng.below(callers.len())) else {
+            return false;
+        };
+        let function = &mut module.functions[caller];
+        let blocks: Vec<usize> = function
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.label.as_str() != "err")
+            .map(|(index, _)| index)
+            .collect();
+        let Some(&b) = blocks.get(rng.below(blocks.len())) else {
+            return false;
+        };
+        let block = &mut function.blocks[b];
+        block.instrs.push(inserted(
+            Some(&format!("d{b}")),
+            Op::FnRef {
+                callee: declaration,
+            },
+        ));
+        return true;
+    }
+    // A name no mangling writes; the calls of the declaration follow it, so
+    // that the name alone is refused.
+    let plain = FnName::from("declared");
+    for function in &mut module.functions {
+        if function.name == declaration {
+            function.name = plain.clone();
+        }
+        for instr in function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instrs)
+        {
+            if let Op::Call { callee, .. } | Op::FnRef { callee } | Op::FnClosure { callee, .. } =
+                &mut instr.op
+                && *callee == declaration
+            {
+                *callee = plain.clone();
+            }
+        }
+    }
+    for target in module
+        .classes
+        .iter_mut()
+        .flat_map(|class| &mut class.methods)
+        .map(|(_, target)| target)
+    {
+        if *target == declaration {
+            *target = plain.clone();
+        }
+    }
+    true
+}
+
 /// R3: an instruction has a location below 1.
 fn zero_location(module: &mut azro_ir::Module, rng: &mut Rng) -> bool {
     let Some(function) = function(module, rng) else {
@@ -667,6 +746,7 @@ const MUTATIONS: &[Mutation] = &[
     ("R6", renamed_entry),
     ("R3", zero_location),
     ("R5", integer_condition),
+    ("V17", declaration_form),
 ];
 
 /// Applies one mutation that fits `module`, when one does: `Some` with the
