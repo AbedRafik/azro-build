@@ -396,6 +396,11 @@ impl<'a> Builder<'a> {
         // arguments it names are the locals a call reads by their name alone;
         // an argument that is a module-level binding is no place of the frame.
         script.call(name, arguments, self.lines.position(expr.span.start));
+        // The collections the callee declares by its annotation: a callee
+        // annotated `-> dict` gives a dict the translation knows, one
+        // annotated `-> list` a list it knows (AZ-0320).
+        let dict = self.dict_callees.contains(name);
+        let list = self.list_callees.contains(name);
         // A call whose result is a box is refused inside a `mem explicit`
         // function (AZ-0145; VERIFY-49, F3): the callee creates a managed
         // object on the managed heap on the call path of the function, which
@@ -406,16 +411,19 @@ impl<'a> Builder<'a> {
             && matches!(ty, Type::Dynamic | Type::Union(_))
         {
             // The managed object of the result (VERIFY-53, F3): a callee
-            // annotated `-> dict` gives a dict, and the refusal names it. A
-            // result of several possible types is the box of their union. Any
-            // other `dynamic` result is a box whose kind the translation does
-            // not know — a list from a callee annotated `-> list`, or values
-            // an unannotated callee returns that do not agree — so the
-            // refusal names what the callee does and no kind (VERIFY-63, R4).
-            let dict = self.dict_callees.contains(name);
+            // annotated `-> dict` gives a dict and one annotated `-> list`
+            // gives a list, and the refusal names it. A result of several
+            // possible types is the box of their union. Any other `dynamic`
+            // result is a box whose kind the translation does not know —
+            // values an unannotated callee returns that do not agree — so
+            // the refusal names what the callee does and no kind
+            // (VERIFY-63, R4).
             let message = match ty {
                 Type::Dynamic if dict => {
                     managed_refusal(&format!("a call of `{name}` returning a dict"), "dict")
+                }
+                Type::Dynamic if list => {
+                    managed_refusal(&format!("a call of `{name}` returning a list"), "list")
                 }
                 Type::Dynamic => {
                     managed_boxed_call(&format!("a call of `{name}` returning a boxed value"))
@@ -435,7 +443,6 @@ impl<'a> Builder<'a> {
             args: values,
             catch: None,
         };
-        let dict = self.dict_callees.contains(name);
         let value = match self.results {
             Some(results) => match results.get(name).cloned() {
                 Some(ty) => self.compute_typed("t", call, ty, expr.span),
@@ -459,9 +466,18 @@ impl<'a> Builder<'a> {
             None => self.compute("t", call, expr.span),
         };
         // A callee annotated `-> dict` gives a dict the translation knows
-        // (the decision (291)): its index, its store, `in` and `len` follow.
-        if dict && self.type_of(&value) == Type::Dynamic {
-            self.dicts.insert(value.clone());
+        // (the decision (291)), one annotated `-> list` a list it knows
+        // (AZ-0320): its index, its store, `in` and `len` follow. The
+        // annotation decides and not the body of the callee: a `-> list`
+        // callee may return a box of another kind on a path, and the
+        // services refuse it at run time.
+        if self.type_of(&value) == Type::Dynamic {
+            if dict {
+                self.dicts.insert(value.clone());
+            }
+            if list {
+                self.lists.insert(value.clone());
+            }
         }
         Ok(value)
     }

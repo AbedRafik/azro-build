@@ -54,6 +54,12 @@ pub struct Classes {
     /// The functions of the file annotated `-> str`: their call is typed `str`
     /// where the result of the callee is not known (AZ-0191).
     pub(super) string_results: BTreeSet<String>,
+    /// The functions of the file annotated `-> list` (AZ-0320): the result of
+    /// a call of one of them is a list the translation knows, as the result
+    /// of a callee annotated `-> dict` is a dict it knows. Kept by the scan,
+    /// which every translation of the file receives; the native entry fills
+    /// no table of its own for it.
+    pub(super) list_callees: BTreeSet<String>,
     /// The signature of each lambda of the file, by the name of its lifted
     /// function, which the translation that creates the lambda registers
     /// when it translates: the module body translates before the functions in
@@ -69,7 +75,8 @@ impl Classes {
     /// body that is neither a method nor `pass`, a method whose first
     /// parameter is not `self`, a method under `mem explicit`, and what
     /// [`check_signature`] refuses in the parameters of a method. The scan
-    /// also keeps the signature of each function of the top level.
+    /// also keeps the signature of each function of the top level, and the
+    /// names of those annotated `-> str` and of those annotated `-> list`.
     pub fn scan(module: &azro_ast::Module) -> (Self, Vec<(String, Span)>) {
         let mut classes = Classes::default();
         let mut refusals = Vec::new();
@@ -103,6 +110,13 @@ impl Classes {
                             ),
                             stmt.span,
                         ));
+                    }
+                    // The annotation `-> list` is read as `-> dict` is read by
+                    // the native entry (AZ-0320): a caller of the file knows
+                    // the collection the function declares, as an importer
+                    // of the unit does (AZ-0314).
+                    if matches!(&def.return_ty, Some(TypeExpr::Name(kind)) if kind == "list") {
+                        classes.list_callees.insert(def.name.clone());
                     }
                     if let Ok(params) = check_signature(def, stmt.span) {
                         classes.signatures.insert(
