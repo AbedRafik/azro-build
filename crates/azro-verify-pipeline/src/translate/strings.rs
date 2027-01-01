@@ -538,6 +538,12 @@ impl<'a> Builder<'a> {
     /// the single place the concatenation is built, so a binding, an
     /// argument of a call and an augmented assignment are all refused here,
     /// before anything is emitted for it.
+    ///
+    /// An operand that is a box, not a `str` value, is proved a string box on
+    /// every edge by the string analysis of the Typed IR or the lowering
+    /// refuses the concatenation: the translation decides it by the same
+    /// analysis when the function is built (AZ-0324;
+    /// [`Builder::note_string_concatenation`]).
     pub(super) fn string_concatenation(
         &mut self,
         lhs: ValueId,
@@ -550,6 +556,7 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
+        let two_values = self.type_of(&lhs) == Type::Str && self.type_of(&rhs) == Type::Str;
         let lhs = if self.type_of(&lhs) == Type::Str {
             self.boxed_as(&lhs, Type::Dynamic, span)
         } else {
@@ -564,13 +571,16 @@ impl<'a> Builder<'a> {
             "t",
             Op::DynBinop {
                 op: OperatorCode::Add,
-                lhs,
-                rhs,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
             },
             Type::Dynamic,
             span,
         );
         self.built_strings.insert(result.clone());
+        if !two_values {
+            self.note_string_concatenation(lhs, rhs, span);
+        }
         Ok(result)
     }
 }
