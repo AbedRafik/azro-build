@@ -100,6 +100,23 @@ fn is_null_is_a_kind_test_and_is_not_its_negation() {
     assert!(text(source).contains("dyn.binop"));
 }
 
+/// A function gives the null as its result like any function of no result:
+/// the call is typed `none`, which the lowering gives as the box of the
+/// kind `AZVK_NONE` at the boundary of the function.
+#[test]
+fn the_null_returned_by_a_function_is_the_none_box_of_a_call() {
+    let source = "fn p()\n    return null\n? p()\nfn q()\n    null\n? q()\n";
+    let text = text(source);
+    assert_eq!(text.matches("call @p() -> none").count(), 1, "{text}");
+    assert_eq!(text.matches("call @q() -> none").count(), 1, "{text}");
+    // The print takes the box of each result.
+    assert_eq!(
+        count(source, |op| matches!(op, Op::Print { .. })),
+        2,
+        "{text}"
+    );
+}
+
 /// `a ?? b` is the left operand alone when its type is known and is neither
 /// the null nor a box; otherwise `kind.test` on the box of the left operand
 /// branches, and the right operand stands on the path of the null alone.
@@ -133,12 +150,34 @@ fn the_coalesce_is_folded_when_the_type_is_known_and_a_kind_test_otherwise() {
     assert!(body.blocks.len() >= 9, "{}", body.blocks.len());
 }
 
-/// A null operand of `and` or `or` is its box, and the condition of a null
-/// left operand is `false`: the null box is never truthy.
+/// A null operand of `and` or `or` is its box, the condition of a null
+/// left operand is `false` and `not null` is `true`: the null box is never
+/// truthy.
 #[test]
 fn a_null_operand_of_a_logical_operator_is_its_box() {
     let source = "? null or \"d\"\n? null and \"d\"\n? 1 and null\n";
     assert_eq!(count(source, |op| matches!(op, Op::ConstBool(false))), 2);
+    // `not null` and `not x` for a null `x` are `true`: the comparison of
+    // the condition `false` with `false`.
+    for source in ["? not null\n", "x = null\n? not x\n"] {
+        assert_eq!(
+            count(source, |op| matches!(op, Op::ConstBool(false))),
+            2,
+            "{source}"
+        );
+        assert_eq!(
+            count(source, |op| matches!(
+                op,
+                Op::Binary {
+                    op: azro_ir::BinaryOp::BEq,
+                    ..
+                }
+            )),
+            1,
+            "{source}"
+        );
+        assert!(!text(source).contains("dyn.binop"), "{source}");
+    }
     assert_eq!(
         count("? 0 or \"x\"\n", |op| matches!(op, Op::Truthy { .. })),
         1
@@ -188,12 +227,17 @@ fn the_constructs_on_the_null_that_wait_are_refused_by_name() {
         "d = {null: 1}\n",
         "fn g() -> str\n    return null\n? g()\n",
         "fn h() mem explicit\n    return null\n? h()\n",
+        // A null key of a dict: the literal, a binding holding it, a store.
+        "x = null\n? {x: 1}\n",
+        "d = {\"a\": 1}\nd[null] = 2\n",
+        "x = null\nd = {\"a\": 1}\nd[x] = 2\n",
+        "fn k()\n    x = null\n    return {x: 1}\n",
     ] {
         let diagnostic = refused(source);
         // The refusal stands in the module body, or in the function whose
-        // return or whose explicit body holds the null.
+        // return, whose explicit body or whose dict holds the null.
         assert!(
-            ["module", "g", "h"].contains(&diagnostic.function.as_str()),
+            ["module", "g", "h", "k"].contains(&diagnostic.function.as_str()),
             "{source}: {}",
             diagnostic.function
         );

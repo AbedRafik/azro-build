@@ -102,7 +102,7 @@ fn the_conversions_refuse_by_name() {
     assert!(refusal("? int(1, 2)\n").contains("a call of `int` with 2 arguments"));
     assert!(refusal("? str(1, 2)\n").contains("a call of `str` with 2 arguments"));
     assert!(refusal("? type(1, 2)\n").contains("a call of `type` with 2 arguments"));
-    assert!(refusal("? int(null)\n").contains("the value `none`"));
+    assert!(refusal("? int(null)\n").contains("the conversion by `int` of the null value"));
 }
 
 /// A function of the file named as a built-in wins over the conversion.

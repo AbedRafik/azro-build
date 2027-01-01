@@ -4077,19 +4077,15 @@ impl<'a> Builder<'a> {
         script: &mut Script,
     ) -> Result<ValueId, Outside> {
         let lhs = self.expr(left, script)?;
-        // The null value is its box, false-y (AZ-0170): the condition of
-        // that left operand is the truthiness of the box.
+        // The condition of the left operand: `false` for the null box, which
+        // is never truthy (R15; `condition_of` decides it once).
+        let cond = self.condition_of(lhs.clone(), left.span)?;
+        // The null value is its box (AZ-0170), false-y.
         let null_left = self.type_of(&lhs) == Type::None;
         let lhs = if null_left {
             self.boxed(&lhs, left.span)
         } else {
             lhs
-        };
-        // The null box is never truthy (R15): the condition is `false`.
-        let cond = if null_left {
-            self.compute("k", Op::ConstBool(false), left.span)
-        } else {
-            self.condition_of(lhs.clone(), left.span)?
         };
         let at = self.lines.position(span.start);
         let loc = self.lines.loc(span.start);
@@ -4207,6 +4203,9 @@ impl<'a> Builder<'a> {
             Type::Int => {
                 Ok(self.compute_typed("t", Op::Truthy { operand: value }, Type::Bool, span))
             }
+            // The null box is never truthy (R15): its condition is `false`
+            // (AZ-0170).
+            Type::None => Ok(self.compute("k", Op::ConstBool(false), span)),
             Type::Dynamic if self.unknown.contains(&value) => {
                 // Open in a provisional pass; the final pass decides.
                 Ok(self.compute_typed("t", Op::Truthy { operand: value }, Type::Bool, span))
@@ -6903,6 +6902,20 @@ impl<'a> Builder<'a> {
         Ok(self.boxed(&value, expr.span))
     }
 
+    /// The box of a key of a dict: the null value is no key of a dict
+    /// (AZ-0170, the decision (564)), refused by name until the hash of its
+    /// kind is decided; anything else is the box of the element.
+    fn dict_key(&mut self, key: &Expr, script: &mut Script) -> Result<ValueId, Outside> {
+        let value = self.element(key, script)?;
+        if self.type_of(&value) == Type::None {
+            return Err(Outside::new("a null value as a key of a dict", key.span));
+        }
+        if self.is_box(&value) {
+            return Ok(value);
+        }
+        Ok(self.boxed(&value, key.span))
+    }
+
     /// The value of an element of a list before its box: the null value as
     /// the constant, anything else as the expression gives it (a scalar or a
     /// box). [`Self::list_literal`] and [`Self::list_append`] keep it, so
@@ -7724,12 +7737,7 @@ impl<'a> Builder<'a> {
         let mut keys = Vec::with_capacity(entries.len());
         let mut values = Vec::with_capacity(entries.len());
         for (key, value) in entries {
-            // A null value is no key of a dict (AZ-0170, the decision (564)):
-            // the hash of its kind is not decided.
-            if matches!(key.node, ExprKind::None) {
-                return Err(Outside::new("a null value as a key of a dict", key.span));
-            }
-            let key_box = self.element_box(key, script)?;
+            let key_box = self.dict_key(key, script)?;
             // A tuple is unhashable (AZ-0159): refused by name.
             if self.tuples.contains(&key_box) {
                 return Err(Outside::new(
@@ -7823,7 +7831,7 @@ impl<'a> Builder<'a> {
         script: &mut Script,
     ) -> Result<(), Outside> {
         self.dict_domain("a store to an entry of a dict", span)?;
-        let key = self.element_box(key, script)?;
+        let key = self.dict_key(key, script)?;
         // A tuple is unhashable (AZ-0159): refused by name.
         if self.tuples.contains(&key) {
             return Err(Outside::new(
