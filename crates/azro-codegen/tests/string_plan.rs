@@ -159,3 +159,98 @@ fn the_string_services_are_the_ones_of_the_abi() {
     assert_eq!(abi::kind_code(azro_ir::Kind::Str), 17);
     assert!(abi::SLICE_SUBSET.contains("the concatenation of two strings with + and +="));
 }
+
+/// Rule 9 (AZ-0203, the decision (562)), read without LLVM where the
+/// lowering reads it: a module-level slot that every store fills with a
+/// string box is a string slot of the module, and the plan of a function
+/// that loads it proves the value a string box that may be a built string,
+/// which carries no handle for its reader. The module body keeps its rules:
+/// the handle of a concatenation it stores into the binding is released
+/// right after the store, the binding rooting the value (AZ-0177), so that
+/// no exit of the module body releases what a binding holds.
+#[test]
+fn a_module_level_string_slot_is_proved_and_released_by_nobody() {
+    use azro_codegen::release_plan;
+    use azro_ir::strings::ModuleStrings;
+    use azro_ir::{Instruction, SlotDecl, SlotId, ValueId};
+    use std::collections::BTreeMap;
+
+    let at = |result: Option<&str>, ty, op| Instruction {
+        result: result.map(|name| ValueId::new(name.to_owned())),
+        ty,
+        op,
+        loc: azro_ir::SourceLoc::new(1, 1),
+    };
+    // The module body: `s = "a" + "b"` — two literals boxed, concatenated,
+    // the concatenation stored into the binding.
+    let mut f = FnBuilder::new("module", &[], Type::None);
+    let a = f.cstr("a");
+    let b = f.cstr("b");
+    let c = f.str_concat(&a, &b);
+    f.ret(None);
+    let mut module_body = f.finish();
+    module_body.blocks[0].instrs.push(at(
+        None,
+        None,
+        azro_ir::Op::StoreBox {
+            slot: SlotId::new("s".to_owned()),
+            operand: c,
+        },
+    ));
+    // A reader of the binding.
+    let mut reader = azro_ir::Function {
+        name: azro_ir::FnName::new("read".to_owned()),
+        params: Vec::new(),
+        result: Type::None,
+        loc: None,
+        slots: Vec::new(),
+        blocks: vec![azro_ir::Block {
+            label: azro_ir::Label::new("entry".to_owned()),
+            params: Vec::new(),
+            instrs: vec![at(
+                Some("g"),
+                Some(Type::Dynamic),
+                azro_ir::Op::LoadGlobal {
+                    slot: SlotId::new("s".to_owned()),
+                },
+            )],
+            term: azro_ir::Terminator::Ret {
+                value: None,
+                loc: azro_ir::SourceLoc::new(1, 1),
+            },
+        }],
+    };
+    reader.blocks.push(azro_ir::Block {
+        label: azro_ir::Label::new("err".to_owned()),
+        params: Vec::new(),
+        instrs: Vec::new(),
+        term: azro_ir::Terminator::RetErr,
+    });
+    let mut ir = module("slot_string", vec![module_body, reader]);
+    ir.slots.push(SlotDecl {
+        name: SlotId::new("s".to_owned()),
+        comment: None,
+    });
+    verify::verify_module(&ir).expect("valid Typed IR");
+    let plans = ModuleStrings::new(&ir);
+    let plan = plans.plan(&ir.functions[1]);
+    assert!(
+        plan.is_string_box(&ValueId::new("g".to_owned())),
+        "{plan:?}"
+    );
+    assert!(plan.built.contains("g"), "{plan:?}");
+    assert!(!plan.managed.contains("g"), "{plan:?}");
+    // The analysis of the reader alone proves no load (a pin), and no form
+    // hands the loaded box to a release.
+    let alone = plan_of(&ir.functions[1]);
+    assert!(alone.strings.is_empty(), "{alone:?}");
+    assert!(release_plan::store_of_a_loaded_global(&ir.functions[1]).is_none());
+    // The module body: the handle of the concatenation is released right
+    // after its store into the binding, which roots the value.
+    let releases = release_plan::binding_releases(&ir.functions[0]);
+    assert_eq!(
+        releases,
+        BTreeMap::from([("@module/entry/5".to_owned(), vec!["5"])]),
+        "{releases:?}"
+    );
+}

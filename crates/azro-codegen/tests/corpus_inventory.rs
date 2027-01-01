@@ -481,6 +481,11 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "fn_str_result_interpolation",
         "accepted from source by the native entry (AZ-0199): a computed string is returned by a `-> str` function, the verifier admitting the `dynamic` box at its `ret` when the string analysis proves it; its recording is `Hello, Ann` and its status is `ok`",
     ),
+    // A module-level string in functions (AZ-0203).
+    (
+        "string_module_binding_functions",
+        "accepted from source by the native entry (AZ-0203): rule 9 of the string plan proves the box a module-level slot holds from the stores of the module, so a function concatenates it, compares it, gives it to a `str` parameter and returns it; its recording is `abcd`, `true`, `abc`, `abc` and its status is `ok`",
+    ),
     (
         "string_module_binding",
         "accepted from source by the native entry (AZ-0201): a module-level binding that holds a string is a string to every function; `len`, the index, the slice, `upper`, `find`, the membership and the loop take the string forms on the box of the binding, as at the top level",
@@ -956,6 +961,20 @@ fn an_interpolation_returned_by_a_str_function_is_recorded() {
         .expect("the recording");
     assert_eq!(out, "Hello, Ann\n");
     let status = std::fs::read_to_string(dir.join("fn_str_result_interpolation.status"))
+        .expect("the status");
+    assert_eq!(status, "ok\n");
+}
+
+/// The case `string_module_binding_functions` (AZ-0203, the decision (562)): its recording is written
+/// from the rule of the reference — `abcd`, `true`, `abc`, `abc` — and its
+/// status is `ok`; the native run of the feature job is the proof.
+#[test]
+fn a_module_level_string_in_functions_is_recorded() {
+    let dir = l1_dir();
+    let out = std::fs::read_to_string(dir.join("string_module_binding_functions.out"))
+        .expect("the recording");
+    assert_eq!(out, "abcd\ntrue\nabc\nabc\n");
+    let status = std::fs::read_to_string(dir.join("string_module_binding_functions.status"))
         .expect("the status");
     assert_eq!(status, "ok\n");
 }
