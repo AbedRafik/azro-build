@@ -7232,17 +7232,9 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                             )
                             .map_err(|error| self.llvm(position, error))?,
                     ),
-                    Val::Box(_) => {
-                        return Err(unsupported(
-                            position,
-                            instruction_text(instruction),
-                            "truthiness of a box goes through dyn.truthy, outside the slice",
-                        ));
-                    }
                     // The truthiness of a `str` is `len != 0`: an empty
                     // string is false (AZ-0213, the decision (571)). A `str`
-                    // arrives here as the borrowed pair; a box of a string
-                    // goes through `dyn.truthy`, outside the slice.
+                    // held in the function is the borrowed pair (ABI 3.2).
                     Val::Str { len, .. } => Val::Bool(
                         self.builder
                             .build_int_compare(
@@ -7253,6 +7245,33 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                             )
                             .map_err(|error| self.llvm(position, error))?,
                     ),
+                    // A `str` that crossed a block edge or a function boundary
+                    // is its box (ABI 3.3), a static or a built string: the
+                    // count R54 reads, compared with zero as above. A box of
+                    // any other kind goes through `dyn.truthy`, outside the
+                    // slice.
+                    Val::Box(_) if self.ty(operand)? == Type::Str => {
+                        let Val::Int(count) = self.str_len(operand, &name, position)? else {
+                            unreachable!("`str.len` gives its count as an `int`");
+                        };
+                        Val::Bool(
+                            self.builder
+                                .build_int_compare(
+                                    IntPredicate::NE,
+                                    count,
+                                    self.abi.i64.const_zero(),
+                                    &name,
+                                )
+                                .map_err(|error| self.llvm(position, error))?,
+                        )
+                    }
+                    Val::Box(_) => {
+                        return Err(unsupported(
+                            position,
+                            instruction_text(instruction),
+                            "truthiness of a box goes through dyn.truthy, outside the slice",
+                        ));
+                    }
                     Val::Float(_) => {
                         return Err(unsupported(
                             position,

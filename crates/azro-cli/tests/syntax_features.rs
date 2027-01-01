@@ -594,7 +594,8 @@ mod the_str_condition {
 
     /// `not ""` prints `true`, the recording of the corpus case
     /// `syntax_logical_operator_values`; `and` and `or` on a `str` return one
-    /// of their operands; an `if` on a `str` takes its truthiness.
+    /// of their operands; an `if` on a `str` and a `str` parameter of a
+    /// function take its truthiness.
     #[test]
     fn test_str_condition() {
         runs("? not \"\"\n? not \"a\"\n", "true\nfalse\n");
@@ -603,5 +604,9 @@ mod the_str_condition {
             "x\nb\n\n",
         );
         runs("s = \"\"\nif s\n    ? 1\nelse\n    ? 2\n", "2\n");
+        runs(
+            "fn f(s: str)\n    return not s\n? f(\"\")\n? f(\"ab\")\n",
+            "true\nfalse\n",
+        );
     }
 }
