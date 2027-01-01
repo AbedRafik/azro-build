@@ -705,6 +705,12 @@ pub enum Op {
     /// Allocates nothing. Raises: the error edge of the error 8 for a text
     /// that names no number or a box of a kind the conversion refuses.
     StrParseFloat { operand: ValueId },
+    /// `str.ord %s -> int` (AZ-0325): the code point of the first scalar
+    /// value of the string box `%s` through R63, as the built-in `ord` of the
+    /// retired interpreter answers, a read that allocates nothing and never
+    /// collects. Raises: the error edge of the error 17 for an empty string
+    /// and of the refusal of a box of another kind.
+    StrOrd { string: ValueId },
 }
 
 impl Op {

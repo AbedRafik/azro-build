@@ -547,6 +547,10 @@ pub const SOURCE_ONLY_L1: &[(&str, &str)] = &[
         "string_module_built_binding",
         "accepted from source by the native entry (AZ-0204): a concatenation, a repetition and an interpolation bound at the top level are strings the module body built and published; a function reads them as strings, its services and its loop against its recording",
     ),
+    (
+        "string_escape_forms",
+        "accepted from source by the native entry (AZ-0325): `ord(s)` is the code point of the first scalar value of the string through R63, so the six escape forms and the characters they name answer the recording; the case runs against its recording",
+    ),
 ];
 
 /// The case `default_value_unnamed_callee` (AZ-0193, the decision (549)): a
@@ -656,7 +660,7 @@ pub const ARITY: Reason = Reason::translated(
     "which takes",
 );
 pub const UNDEFINED_FUNCTION: Reason = Reason::translated(
-    "a call of a name that is no function of the file: a static error of the new contract (the built-in functions are another reason, `BUILT_IN`); no slice lifts it",
+    "a call of a name that is no function of the file: a static error of the new contract; no slice lifts it",
     "which is not a function of the file",
 );
 pub const UNDEFINED_NAME: Reason = Reason::translated(
@@ -743,11 +747,6 @@ pub const DESTRUCTURING: Reason = Reason::translated(
     "a destructuring `let` the native entry still refuses (AZ-0156 translates the forms on a list literal, a tuple literal and a dict, and since AZ-0155 on a list of a run-time length, whose count is checked at run time): a list pattern whose literal count differs (a static error), a pattern inside an arm of an `if`, a pattern of the other kind than its value; no slice lifts it",
     "a destructuring `let`",
 );
-pub const BUILT_IN: Reason = Reason::translated(
-    "a call of a built-in function (`int`, `ord`) that is no function of the file: no service of the runtime answers it (`float(x)` of an int or of a string literal translates, and `len` since AZ-0099 for a list and a dict and since AZ-0164 for a string); it waits for the built-in services of the runtime; no slice lifts it",
-    "which is not a function of the file",
-);
-
 /// A refused case: its name, its reason and the position (line and column,
 /// from 1) of the diagnostic of today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -806,7 +805,6 @@ const REFUSED_L1: &[Refused] = &[
     refused("slice_operand_type_error", &SLICE_OF_INT, 3, 3),
     refused("string_add_type_error", &PLUS_ON_STR, 2, 3),
     refused("string_escape_above_range", &STRING_ESCAPE, 3, 4),
-    refused("string_escape_forms", &BUILT_IN, 3, 3),
     refused("string_escape_non_hex_digit", &STRING_ESCAPE, 3, 4),
     refused("string_escape_short_digits", &STRING_ESCAPE, 3, 4),
     refused("string_escape_surrogate", &STRING_ESCAPE, 3, 4),
@@ -1222,7 +1220,7 @@ macro_rules! reason {
 
 reason! {
     a_call_with_a_wrong_number_of_arguments_is_refused => ARITY, "arity", ["fn add(a, b)\n    a + b\n? add(2)\n", 3, 3];
-    a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3];
+    a_call_of_a_undefined_function_is_refused => UNDEFINED_FUNCTION, "undefined_function", ["? nope(1)\n", 1, 3, "? chr(65)\n", 1, 3];
     a_function_defined_after_a_binding_of_its_name_is_refused => DEFINED_AFTER_BINDING, "defined_after_binding", ["h = 5\nfn h()\n    return 1\n? h()\n", 2, 1];
     a_name_that_is_no_local_is_refused => UNDEFINED_NAME, "undefined_name", ["? 0xFF + 1\n", 1, 4];
     the_operator_plus_on_a_str_is_refused => PLUS_ON_STR, "plus_on_str", ["? 1 + \"1\"\n", 1, 3, "? \"a\" + 1\n", 1, 3];
@@ -1242,7 +1240,6 @@ reason! {
     an_import_is_refused => IMPORT, "import", ["import json\n", 1, 1, "from json import pi\n", 1, 1, "import a.b\n", 1, 1];
     a_function_defined_inside_a_block_of_the_top_level_is_refused => NESTED_FUNCTION, "nested_function", ["let c = 1\nif c != 0:\n    fn inner():\n        return 1\n    inner()\n", 3, 5];
     a_destructuring_let_is_refused => DESTRUCTURING, "destructuring", ["let [x, y, z] = [1, 2]\n", 1, 1, "xs = [1, 2]\nlet {name} = xs\n", 2, 1, "fn f(x)\n    let [a] = x\n\nf(1)\n", 2, 5];
-    a_call_of_a_built_in_function_is_refused => BUILT_IN, "built_in", ["? chr(65)\n", 1, 3, "? ord(\"a\")\n", 1, 3];
 }
 
 /// The refusals inside a case of the corpus that no case is refused for

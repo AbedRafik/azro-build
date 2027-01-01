@@ -139,3 +139,17 @@ for k in scores
             .expect("translates");
     verify_module(&built_ins).expect("the verifier admits it");
 }
+
+/// `ord(s)` is `str.ord` (AZ-0325): a literal and a `str` parameter take the
+/// service and the verifier admits the form; a value of another kind and a
+/// wrong count of arguments are refused by name.
+#[test]
+fn ord_is_the_code_point_of_the_first_scalar_value() {
+    let module =
+        translated("? ord(\"A\")\ns = \"\\xE9\"\n? ord(s)\nfn f(c: str)\n    ? ord(c)\nf(\"b\")\n")
+            .expect("translates");
+    verify_module(&module).expect("the verifier admits it");
+    assert_eq!(count(&module, "StrOrd"), 3);
+    assert!(refusal("? ord(1)\n").contains("`ord` of"));
+    assert!(refusal("? ord(\"a\", \"b\")\n").contains("where it takes one"));
+}

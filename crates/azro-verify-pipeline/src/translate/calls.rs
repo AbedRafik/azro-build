@@ -12,9 +12,9 @@ use azro_ir::{
 
 use super::{
     Builder, Collection, FILTER, FLOAT_CONVERSION, INT_CONVERSION, Imported, LEN, LIST, MAP, MATH,
-    MEM_MANAGED, Outside, PI, PRINT, RANGE, SQRT, STR_CONVERSION, SUM, Script, TYPE_NAME, defaults,
-    describe_expr, describe_type, file_imports, managed_boxed_call, managed_refusal, names_of,
-    quoted_list, verb_of,
+    MEM_MANAGED, ORD, Outside, PI, PRINT, RANGE, SQRT, STR_CONVERSION, SUM, Script, TYPE_NAME,
+    defaults, describe_expr, describe_type, file_imports, managed_boxed_call, managed_refusal,
+    names_of, quoted_list, verb_of,
 };
 
 /// The constant of a literal the print service accepts and the fragment
@@ -295,12 +295,14 @@ impl<'a> Builder<'a> {
         if self.executable() && name == FLOAT_CONVERSION && !self.is_function_of_file(name) {
             return self.float_conversion(args, expr.span, script);
         }
-        // `int(x)`, `str(x)` and `type(x)` under the same rule (AZ-0165).
+        // `int(x)`, `str(x)` and `type(x)` under the same rule (AZ-0165), and
+        // `ord(x)` (AZ-0325).
         if self.executable() && !self.is_function_of_file(name) {
             match name.as_str() {
                 INT_CONVERSION => return self.int_conversion(args, expr.span, script),
                 STR_CONVERSION => return self.str_conversion(args, expr.span, script),
                 TYPE_NAME => return self.type_conversion(args, expr.span, script),
+                ORD => return self.ord_conversion(args, expr.span, script),
                 _ => {}
             }
         }

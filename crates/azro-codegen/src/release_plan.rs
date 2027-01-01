@@ -1053,6 +1053,7 @@ fn raises(op: &azro_ir::Op) -> bool {
             | Op::StrUpper { .. }
             | Op::StrSplit { .. }
             | Op::StrFind { .. }
+            | Op::StrOrd { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
@@ -1318,6 +1319,7 @@ fn reads(op: &Op) -> Vec<&ValueId> {
             step,
         } => vec![string, start, stop, step],
         Op::StrLen { string } | Op::StrUpper { string } => vec![string],
+        Op::StrOrd { string } => vec![string],
         Op::StrSplit { string, separator }
         | Op::StrFind {
             string,
