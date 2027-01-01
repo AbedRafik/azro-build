@@ -239,12 +239,15 @@ fn the_refusal_names_the_three_types_a_condition_may_be() {
     );
 }
 
-/// An interpolation without parts is a `str` literal: a condition like any
-/// `str`, one `truthy`.
+/// An interpolation without parts is a `str` literal, a condition like any
+/// `str`, one `truthy`; the empty one is a `str` constant too.
 #[test]
 fn an_interpolation_without_parts_is_a_str_condition() {
-    let module = module("if $\"a $\"\n    ? 1\n");
-    assert_eq!(truthy_operands(&module, "module"), vec![Type::Str]);
+    let module = module("if $\"a $\"\n    ? 1\nif $\"\"\n    ? 3\nelse\n    ? 4\n");
+    assert_eq!(
+        truthy_operands(&module, "module"),
+        vec![Type::Str, Type::Str]
+    );
 }
 
 /// An interpolation with a part (`$"a $n"`) builds a string typed `dynamic`:

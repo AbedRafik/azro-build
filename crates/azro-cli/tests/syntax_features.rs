@@ -428,9 +428,15 @@ mod interpolation {
         );
     }
 
+    /// AZ-0213: an interpolation without parts is a `str` literal, and the
+    /// truthiness of a `str` is in the native subset: a non-empty one is
+    /// true (an empty one is false).
     #[test]
-    fn test_a_condition_that_is_an_interpolated_string_is_refused() {
-        refused_with("if $\"a $\"\n    ? 1\n", "a condition", 1, 4);
+    fn test_a_condition_that_is_an_interpolated_string_runs() {
+        let (_, out, err, ok) =
+            run_src("if $\"a $\"\n    ? 1\nelse\n    ? 2\nif $\"\"\n    ? 3\nelse\n    ? 4\n");
+        assert!(ok, "{err}");
+        assert_eq!(out, "1\n4\n");
     }
 
     #[test]
