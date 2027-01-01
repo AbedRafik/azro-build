@@ -217,6 +217,32 @@ fn the_order_follows_the_graph_not_the_statements() {
 }
 
 #[test]
+fn units_of_one_depth_are_sorted_by_the_bytes_of_their_names() {
+    // R-D5: among the units of one depth, the order is by the bytes of the
+    // module names, not by the order of the statements and not by a sort of
+    // the locale or of the letters without their case. `B` (0x42) comes
+    // before `_z` (0x5f) and `a` (0x61), whatever the order of the imports.
+    for imports in [
+        "import a\nimport _z\nimport B\n",
+        "import B\nimport a\nimport _z\n",
+    ] {
+        let project = Project::new("rd5-bytes");
+        project.write("main.az", imports);
+        project.write("a.az", LEAF);
+        project.write("B.az", LEAF);
+        project.write("_z.az", LEAF);
+
+        let program = discover(&project.entry()).expect("no diagnostic");
+
+        assert_eq!(
+            names(&program),
+            ["B", "_z", "a", "main"],
+            "the imports in the order {imports:?}"
+        );
+    }
+}
+
+#[test]
 fn a_file_that_nothing_imports_is_not_a_unit() {
     // T-2b: a file of the project that no import reaches is never a unit.
     let project = Project::new("t2b");
@@ -303,6 +329,29 @@ fn the_first_candidate_is_taken_with_a_warning() {
 }
 
 #[test]
+fn a_third_spelling_of_a_module_is_no_candidate() {
+    // R-D2, the other side: exactly two candidates are searched. A file a
+    // project might keep a module in, `util/mod.az` or `util/index.az`, is
+    // neither: the import is unresolved, and the diagnostic names the two
+    // paths searched and no other.
+    let project = Project::new("third-spelling");
+    project.write("main.az", "import util\n");
+    project.write("util/mod.az", LEAF);
+    project.write("util/index.az", LEAF);
+
+    let diagnostic = failure(&project.entry());
+
+    assert_eq!(
+        described(&diagnostic),
+        "[E-IMPORT-UNRESOLVED] at main.az:1:1"
+    );
+    assert_eq!(
+        diagnostic.notes,
+        ["searched util.az", "searched util/lib.az"]
+    );
+}
+
+#[test]
 fn a_missing_file_is_unresolved_with_the_two_paths() {
     // T-4a, R-R1: no candidate exists; the diagnostic names the two paths
     // searched, relative to the folder of the importing unit.
@@ -383,6 +432,85 @@ fn the_current_folder_is_never_searched() {
 }
 
 #[test]
+fn a_unit_imports_from_its_own_folder_and_never_from_the_root() {
+    // R-D2 and R-D4, the other side: a unit in a folder imports from that
+    // folder. `util/a.az` imports `b` and gets `util/b.az`; the `b.az` of the
+    // root, which the entry imports too, is another unit: neither the root of
+    // the project nor the folder of any other unit is searched. The order is
+    // the one of R-D5: `util/b` at depth 2, then `b` and `util/a` at depth 1
+    // by the bytes of their names, then the entry.
+    let project = Project::new("own-folder");
+    project.write("main.az", "import util.a\nimport b\n");
+    project.write("util/a.az", "import b\n");
+    project.write("util/b.az", LEAF);
+    project.write("b.az", LEAF);
+
+    let program = discover(&project.entry()).expect("no diagnostic");
+
+    assert_eq!(names(&program), ["util/b", "b", "util/a", "main"]);
+    let [util_b, root_b, util_a, _main] = &program.units[..] else {
+        panic!("four units: {:?}", names(&program));
+    };
+    assert_eq!(util_a.imports.len(), 1, "one import: `b` of its own folder");
+    assert_eq!(
+        program.units[util_a.imports[0].unit].path, util_b.path,
+        "`util/a.az` imports `util/b.az`"
+    );
+    assert_ne!(util_b.path, root_b.path);
+    assert!(program.warnings.is_empty(), "{:?}", program.warnings);
+}
+
+/// Tells the second run of the test of the installed packages where to put
+/// them; see [`an_installed_package_is_not_searched`].
+const PACKAGE_FOLDER: &str = "AZRO_UNITS_TEST_PACKAGE_FOLDER";
+
+#[test]
+fn an_installed_package_is_not_searched() {
+    // R-D4: the installed packages are not read in this slice. `x.az` stands
+    // as an installed package, `<home>/.azro/packages/x/lib.az`, and the entry
+    // imports `x`: the import is unresolved, as if nothing were installed.
+    // The home folder is read from the environment of the process, so the
+    // test runs itself once more in a child process whose home is a folder it
+    // created.
+    if let Some(home) = std::env::var_os(PACKAGE_FOLDER) {
+        let project = Project::new("package-child");
+        project.write("main.az", "import x\n");
+        let home = PathBuf::from(home);
+        let package = home.join(".azro").join("packages").join("x");
+        fs::create_dir_all(&package).expect("the folder of the package is created");
+        fs::write(package.join("lib.az"), LEAF).expect("the package is written");
+        assert!(package.join("lib.az").is_file());
+        let diagnostic = failure(&project.entry());
+        assert_eq!(
+            described(&diagnostic),
+            "[E-IMPORT-UNRESOLVED] at main.az:1:1"
+        );
+        assert_eq!(diagnostic.notes, ["searched x.az", "searched x/lib.az"]);
+        return;
+    }
+    let home = Project::new("package-home");
+    let output = Command::new(std::env::current_exe().expect("the test program"))
+        .args(["--exact", "an_installed_package_is_not_searched"])
+        .env(PACKAGE_FOLDER, &home.folder)
+        // The variables a program reads the home folder from, on the platforms
+        // of the tests.
+        .env("HOME", &home.folder)
+        .env("USERPROFILE", &home.folder)
+        .output()
+        .expect("the test runs again in a child process");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "the test failed with the package installed:\n{text}"
+    );
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+#[test]
 fn two_imports_binding_one_name_are_refused() {
     // T-5a, R-R3: two import statements of one unit bind `a`.
     let project = Project::new("t5a-imports");
@@ -401,6 +529,39 @@ fn two_imports_binding_one_name_are_refused() {
         diagnostic.notes,
         ["main.az:1:1: import a", "main.az:2:1: import b as a"]
     );
+}
+
+#[test]
+fn an_import_and_a_from_import_binding_one_name_are_refused() {
+    // T-5a, R-R3: the two forms of an import bind one name in either order;
+    // the name a `from` import binds is the one it imports, or its alias.
+    for main in [
+        "from u import f\nimport v as f\n",
+        "import v as f\nfrom u import f\n",
+        "from u import f\nfrom v import g as f\n",
+    ] {
+        let project = Project::new("t5a-two-forms");
+        project.write("main.az", main);
+        project.write("u.az", "fn f() -> int:\n    1\n\nexport f\n");
+        project.write("v.az", "fn g() -> int:\n    2\n\nexport g\n");
+
+        let diagnostic = failure(&project.entry());
+
+        assert_eq!(
+            described(&diagnostic),
+            "[E-IMPORT-DUPLICATE] at main.az:2:1",
+            "{main:?}"
+        );
+        assert_eq!(diagnostic.message, "two imports bind `f`", "{main:?}");
+        assert_eq!(
+            diagnostic.notes,
+            [
+                format!("main.az:1:1: {}", main.lines().next().expect("a line")),
+                format!("main.az:2:1: {}", main.lines().nth(1).expect("a line"))
+            ],
+            "{main:?}"
+        );
+    }
 }
 
 #[test]
@@ -578,6 +739,35 @@ fn a_symbolic_link_leaving_the_root_is_refused() {
     assert_eq!(
         diagnostics[1].message,
         "`alias.far` leaves the project root: `alias/far.az` resolves outside it"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_whose_target_is_inside_the_root_is_a_unit() {
+    // R-D3, the other side: the rule refuses a link whose target is outside
+    // the root, so a link whose target is inside it is a unit like any file,
+    // under the name of its own path. `alias.az` names `real.az` in the same
+    // folder: `import alias` resolves without a diagnostic, and the unit is
+    // `alias`. Both spellings of the one file are still one file (R-R4): the
+    // canonical paths are compared once the root is checked.
+    let project = Project::new("rd3-inside");
+    project.write("main.az", "import alias\n");
+    project.write("real.az", LEAF);
+    std::os::unix::fs::symlink("real.az", project.file("alias.az"))
+        .expect("the symbolic link is created");
+
+    let program = discover(&project.entry()).expect("no diagnostic");
+
+    assert_eq!(names(&program), ["alias", "main"]);
+    assert_eq!(program.units[0].path, Path::new("alias.az"));
+    assert!(program.warnings.is_empty(), "{:?}", program.warnings);
+
+    project.write("main.az", "import alias\nimport real\n");
+    let diagnostics = discover(&project.entry()).expect_err("one file, two names");
+    assert_eq!(
+        diagnostics.iter().map(described).collect::<Vec<_>>(),
+        ["[E-MODULE-DUPLICATE] at main.az:2:1"]
     );
 }
 
