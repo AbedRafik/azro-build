@@ -913,22 +913,49 @@ fn an_instruction_outside_the_slice_is_refused_with_its_position() {
     assert_refused(refused(&slotted, &options), "store.box $x", "@f/entry/2");
 }
 
-/// The truthiness of a `str` stays outside the slice (a `str` crosses a
-/// boundary as its box: see `the_shifts_the_null_value_and_a_str_result_lower`).
+/// The truthiness of a `str` is `len != 0` (AZ-0213): the `truthy` of a
+/// `str` constant held in the function, the borrowed pair, lowers as the
+/// comparison of its length with zero, which the builder folds: a function
+/// returning the condition returns its byte, `1` for `"x"` alone, and no
+/// service is called (the declaration of R54 is in every module; its call is
+/// what counts). A `str` that crossed a boundary is its box: the
+/// translation reads its length through `str.len`, a raising row (see
+/// `the_shifts_the_null_value_and_a_str_result_lower`).
 #[test]
-fn the_truthiness_of_a_str_is_refused() {
+fn the_truthiness_of_a_str_constant_is_its_length_against_zero() {
     let _guard = lock();
-    let options = options("refused-str", Optimization::None);
+    for (text, truthy) in [("x", true), ("", false)] {
+        // The truthiness of a str: a function returns it, so it is built.
+        let mut f = FnBuilder::new("f", &[], Type::Bool);
+        let constant = f.cstr(text);
+        let condition = f.truthy(&constant);
+        f.ret(Some(&condition));
+        let lowered = text_of(&module("m", vec![f.finish()]));
+        assert_eq!(lowered.contains("ret i8 1"), truthy, "{text:?}: {lowered}");
+        assert!(
+            !lowered.contains("call i64 @azro_str_len("),
+            "{text:?}: {lowered}"
+        );
+    }
+}
 
-    // The truthiness of a str.
-    let mut f = FnBuilder::new("module", &[], Type::None);
-    let text = f.cstr("x");
-    f.truthy(&text);
+/// A `str` that crossed a boundary is its box, and `truthy` raises nothing: a
+/// box at `truthy` stays refused by the lowering, where the translation reads
+/// it through the raising row of `str.len` (AZ-0213).
+#[test]
+fn the_truthiness_of_a_str_box_stays_refused_by_the_lowering() {
+    let _guard = lock();
+    let options = options("refused-str-box", Optimization::None);
+    let mut f = FnBuilder::new("f", &[("s", Type::Str)], Type::None);
+    let s = ValueId::new("s".to_owned());
+    f.truthy(&s);
     f.ret(None);
+    let mut m = FnBuilder::new("module", &[], Type::None);
+    m.ret(None);
     assert_refused(
-        refused(&module("m", vec![f.finish()]), &options),
+        refused(&module("m", vec![f.finish(), m.finish()]), &options),
         "truthy",
-        "@module/entry/1",
+        "@f/entry/0",
     );
 }
 

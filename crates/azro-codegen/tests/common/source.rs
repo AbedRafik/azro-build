@@ -69,6 +69,9 @@ pub const ACCEPTED: &[&str] = &[
     "syntax_nested_functions",
     // A `match` statement with literal arms (AZ-0169).
     "syntax_match_literal",
+    // `and`, `or` and `not` on a `str` take its truthiness (AZ-0213): `x`,
+    // `2`, `d`, `true` against the recording.
+    "syntax_logical_operator_values",
 ];
 
 /// The L1 cases the native entry compiles from source (slice R1d: the
