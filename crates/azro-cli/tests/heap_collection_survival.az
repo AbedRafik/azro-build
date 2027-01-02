@@ -1,0 +1,31 @@
+# Builds many lists and strings in a loop, keeps every seventh as a live
+# sample, then reads every sample back into one checksum. Under the smallest
+# heap the collector reclaims the garbage of the loop while the samples stay
+# live: the checksum is read back after those collections.
+samples = []
+i = 0
+while i < 3000
+    name = str(i)
+    text = name + "-" + str(i * 3)
+    item = [i, name, [i * 2, i + 1]]
+    item.append(text)
+    if i % 7 == 0
+        samples.append(item)
+    i = i + 1
+
+total = 0
+j = 0
+while j < len(samples)
+    s = samples[j]
+    n = s[0]
+    if s[1] == str(n)
+        total = total + 1
+    else
+        total = total + 1000000
+    if s[3] == str(n) + "-" + str(n * 3)
+        total = total + 2
+    else
+        total = total + 1000000
+    total = total + s[2][0] + s[2][1] + n
+    j = j + 1
+? "checksum " + str(total) + " samples " + str(len(samples))
