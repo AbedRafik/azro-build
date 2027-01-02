@@ -107,14 +107,14 @@ fn the_repetition_of_a_two_kind_binding_runs() {
 fn a_comparison_with_the_other_kind_raises_the_interpreters_text() {
     admitted(
         "compare_right",
-        "x = 1\nx = \"a\"\nfn f()\n    print(\"start\")\n    print(x == \"ab\")\nf()\n",
+        "x = 1\nfn f()\n    print(\"start\")\n    print(x == \"ab\")\nf()\nx = \"a\"\n",
         "error: type error: unsupported operator on int and str: Eq\n",
         true,
         1,
     );
     admitted(
         "compare_left",
-        "x = 1\nx = \"a\"\nfn f()\n    print(\"ab\" == x)\nf()\n",
+        "x = 1\nfn f()\n    print(\"ab\" == x)\nf()\nx = \"a\"\n",
         "error: type error: unsupported operator on str and int: Eq\n",
         true,
         1,
