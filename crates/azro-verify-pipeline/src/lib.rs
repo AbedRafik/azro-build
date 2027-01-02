@@ -1620,8 +1620,12 @@ fn declare_slot_loads(
 /// the translation and never an instruction, so a body that uses one at the
 /// top level gives its bindings as any other body does, and a binding that
 /// takes the value of a call has the kind that call gives. A body the
-/// translation refuses gives no binding, and a function that reads one of its
-/// names is refused as before. A value of the explicit domain names no
+/// translation refuses states the bindings of the statements that translate
+/// ([`skip_statement_at`]; the decision (B-57)): a statement the pass refuses
+/// is left out of the body the pass translates, and the functions of the file
+/// read the bindings the other statements state, so a refusal of the body
+/// alone is reported once, for the body, by the translation that makes a
+/// function of the module of it. A value of the explicit domain names no
 /// binding a function reads. A binding whose every value in the body is a
 /// list, or is a dict, carries that collection ([`translate::Collection`]),
 /// so a function that mutates it names the right service; the functions of
@@ -1633,9 +1637,9 @@ fn declare_slot_loads(
 /// body is translated here before any is published, and a lambda of the body
 /// that reads one is refused by its lifted function. That refusal does not
 /// refuse the body here (the translation of a lambda, `translate/lambda.rs`):
-/// the locals of the
-/// body are published with their types, and the translation of the body that
-/// makes a function of the module of a lambda of it names the construct.
+/// the locals of the body are published with their types, and the translation
+/// of the body that makes a function of the module of a lambda of it names
+/// the construct.
 fn module_binding_types(
     module: &Module,
     source: &str,
@@ -1666,22 +1670,47 @@ fn module_binding_types(
         )
         .map(|function| function.def.name.clone())
         .collect();
-    let Ok(translated) = translate::translate_entry_annotated(
-        &module_def,
-        module_span,
-        Vec::new(),
-        &callees,
-        results,
-        true,
-        lines,
-        false,
-        &dict_callees,
-        &HashMap::new(),
-        imports,
-        units,
-        &HashMap::new(),
-        Some(classes),
-    ) else {
+    // A statement the pass refuses is left out of the body and the body is
+    // translated again (AZ-0348; the decision (B-57)): the body is translated
+    // here before the results of its callees are stated, so a call through a
+    // value that holds one of those results (`h()`), or the helper of a
+    // default that reads a binding, is refused here and admitted by the
+    // translation of the module. Each round leaves out one statement more,
+    // so the rounds end: with the bindings of the statements that translate,
+    // or with none when no statement holds the refusal. The type of a
+    // binding is the one a translation of the body states; none is typed
+    // before the body states it (a binding typed `dynamic` makes the string
+    // analysis refuse `s + "c"` inside a lambda of the body, as AZ-0344
+    // observed).
+    let translated = loop {
+        match translate::translate_entry_annotated(
+            &module_def,
+            module_span,
+            Vec::new(),
+            &callees,
+            results,
+            true,
+            lines,
+            false,
+            &dict_callees,
+            &HashMap::new(),
+            imports,
+            units,
+            &HashMap::new(),
+            Some(classes),
+        ) {
+            Ok(translated) => break Some(translated),
+            Err(Refusal::Outside(outside)) => {
+                if !skip_statement_at(&mut module_def.body, outside.span) {
+                    break None;
+                }
+            }
+            Err(Refusal::Ownership(_)) => {
+                unreachable!("the module body is never under the modifier")
+            }
+        }
+    };
+    let Some(translated) = translated else {
         return HashMap::new();
     };
     // A function value is a binding a function reads and calls through its
@@ -1724,6 +1753,89 @@ fn module_binding_types(
             )
         })
         .collect()
+}
+
+/// Replaces with `pass` the innermost statement of `body` that holds `span`,
+/// and tells whether it did (AZ-0348; the decision (B-57)). The pass that
+/// settles the bindings ([`module_binding_types`]) translates the module body
+/// before the results of its callees are stated, so a statement of the body
+/// may be refused there that the translation of the module admits on a later
+/// pass. The statement the pass refused is left out of the body it
+/// translates, and the body is translated again: the bindings of the
+/// statements that translate are published. The statement is looked for at
+/// any depth of a block of a statement of `body`; a statement of a block is
+/// left out alone, and the rest of the block translates as it stands.
+/// `false` when no statement of `body` holds `span`, or when the one that
+/// holds it is `pass` already: nothing more can be left out.
+fn skip_statement_at(body: &mut [Stmt], span: Span) -> bool {
+    let Some(stmt) = body
+        .iter_mut()
+        .find(|stmt| stmt.span.start <= span.start && span.end <= stmt.span.end)
+    else {
+        return false;
+    };
+    let nested = match &mut stmt.node {
+        StmtKind::If {
+            then_body,
+            elif_clauses,
+            else_body,
+            ..
+        } => {
+            skip_statement_at(then_body, span)
+                || elif_clauses
+                    .iter_mut()
+                    .any(|(_, block)| skip_statement_at(block, span))
+                || else_body
+                    .as_mut()
+                    .is_some_and(|block| skip_statement_at(block, span))
+        }
+        StmtKind::Unless {
+            body, else_body, ..
+        } => {
+            skip_statement_at(body, span)
+                || else_body
+                    .as_mut()
+                    .is_some_and(|block| skip_statement_at(block, span))
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::Until { body, .. }
+        | StmtKind::For { body, .. }
+        | StmtKind::Repeat { body, .. } => skip_statement_at(body, span),
+        StmtKind::Match {
+            arms, else_body, ..
+        } => {
+            arms.iter_mut()
+                .any(|arm| skip_statement_at(&mut arm.body, span))
+                || else_body
+                    .as_mut()
+                    .is_some_and(|block| skip_statement_at(block, span))
+        }
+        StmtKind::Try {
+            body,
+            catch_clause,
+            finally_body,
+        } => {
+            skip_statement_at(body, span)
+                || catch_clause
+                    .as_mut()
+                    .is_some_and(|catch| skip_statement_at(&mut catch.body, span))
+                || finally_body
+                    .as_mut()
+                    .is_some_and(|block| skip_statement_at(block, span))
+        }
+        // A function defined inside a block of the top level is lifted as a
+        // lambda is; a statement of its body is left out as any other.
+        StmtKind::FnDef(def) => skip_statement_at(&mut def.body, span),
+        _ => false,
+    };
+    if nested {
+        return true;
+    }
+    if matches!(stmt.node, StmtKind::Pass) {
+        return false;
+    }
+    stmt.node = StmtKind::Pass;
+    true
 }
 
 /// For each function of `functions` that `explicit` publishes, the first

@@ -143,7 +143,12 @@ impl<'a> Builder<'a> {
         let (mut read, called) = uses_of_expression(body);
         // The names the defaults read are captured too (AZ-0167): the helper
         // of a default takes them as parameters. In the module body they are
-        // module-level bindings, which a helper reads through its slot.
+        // module-level bindings, which a helper reads through its slot, as a
+        // read in the body of the lambda does (the decision (B-57)): the
+        // helper is translated with the bindings the body reads, and the pass
+        // that settles them leaves a call that needs it out of the body it
+        // translates, instead of refusing the body
+        // (`crate::module_binding_types`).
         if !self.module_body {
             for default in params.iter().filter_map(|param| param.default.as_ref()) {
                 read.extend(uses_of_expression(default).0);
