@@ -7,7 +7,9 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use azro_ast::{AssignTarget, ClassDef, ExprKind, FnDef, Span, Stmt, StmtKind, TypeExpr};
+use azro_ast::{
+    AssignTarget, ClassDef, Expr, ExprKind, FnDef, Span, Stmt, StmtKind, TypeExpr, UnaryOp,
+};
 use azro_ir::{ClassDesc, ClassName, FnName, Param, Type, ValueId};
 
 use super::{MEM_MANAGED, bindings_of, check_signature, defaults};
@@ -60,6 +62,12 @@ pub struct Classes {
     /// which every translation of the file receives; the native entry fills
     /// no table of its own for it.
     pub(super) list_callees: BTreeSet<String>,
+    /// The fields each class states to hold an `int` (AZ-0366): a field every
+    /// assignment of which through `self.f = ...` in the methods of the
+    /// table of the class is an `int` literal, and whose statement no
+    /// subclass of the file withdraws ([`Classes::admit`]). Such a field is
+    /// read as an `int`; any other is a box the translation does not prove.
+    int_fields: BTreeMap<String, BTreeSet<String>>,
     /// The signature of each lambda of the file, by the name of its lifted
     /// function, which the translation that creates the lambda registers
     /// when it translates: the module body translates before the functions in
@@ -226,6 +234,14 @@ impl Classes {
             .is_some_and(|class| class.fields.iter().any(|f| f == field))
     }
 
+    /// Whether the class `class` states that its field `field` holds an
+    /// `int` (AZ-0366): a read of the field is an `int`.
+    pub fn states_int(&self, class: &str, field: &str) -> bool {
+        self.int_fields
+            .get(class)
+            .is_some_and(|fields| fields.contains(field))
+    }
+
     /// The class whose method is lifted as the function `function`.
     pub(super) fn method_class(&self, function: &str) -> Option<&ClassDesc> {
         self.methods
@@ -280,6 +296,22 @@ impl Classes {
                 }
             }
         }
+        // The fields the class states to hold an `int` (AZ-0366): those its
+        // table assigns an `int` literal and nothing else. A field the table
+        // assigns another value withdraws the statement of every base of the
+        // class: a method of a base runs on the instances of its subclasses.
+        let (stated, unstated) = stated_fields(&methods, &self.methods);
+        let mut base = class.base.as_deref().map(str::to_owned);
+        while let Some(name) = base {
+            if let Some(fields) = self.int_fields.get_mut(&name) {
+                fields.retain(|field| !unstated.contains(field));
+            }
+            base = self
+                .class(&name)
+                .and_then(|class| class.base.as_ref())
+                .map(|base| base.as_str().to_owned());
+        }
+        self.int_fields.insert(class.name.clone(), stated);
         self.descriptors.push(ClassDesc {
             name: ClassName::from(class.name.as_str()),
             base: class.base.as_deref().map(ClassName::from),
@@ -373,7 +405,11 @@ impl Classes {
                 }
             }
         }
-        assigned_through_self(&def.body, shape);
+        through_self(&def.body, &mut |field, _| {
+            if !shape.iter().any(|name| name == field) {
+                shape.push(field.to_owned());
+            }
+        });
         let function = FnName::new(format!("<class {}>.{}", class.name, def.name));
         methods.retain(|(name, _)| name != &def.name);
         methods.push((def.name.clone(), function.clone()));
@@ -420,21 +456,64 @@ pub(super) fn returned_function(
         .then(|| function.to_owned())
 }
 
-/// The names assigned through `self.f = ...` in `stmts`, in source order,
-/// each once: what the methods of a class assign through `self` is the shape
-/// of the class (AZ-0158). The bodies of the conditionals and of the loops
-/// are walked; a nested function definition is refused by its own
-/// translation.
-fn assigned_through_self(stmts: &[Stmt], shape: &mut Vec<String>) {
+/// The fields the table `methods` states to hold an `int`, and those it
+/// assigns a value that is not an `int` literal (AZ-0366): every
+/// assignment through `self.f = ...` in the body of each method of the
+/// table counts, in source order.
+fn stated_fields(
+    methods: &[(String, FnName)],
+    lifted: &[LiftedMethod],
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut stated = BTreeSet::new();
+    let mut unstated = BTreeSet::new();
+    for (_, function) in methods {
+        let Some(body) = lifted
+            .iter()
+            .find(|method| method.def.name.as_str() == function.as_str())
+            .map(|method| &method.def.body)
+        else {
+            continue;
+        };
+        through_self(body, &mut |field, value| {
+            if int_literal(value) {
+                if !unstated.contains(field) {
+                    stated.insert(field.to_owned());
+                }
+            } else {
+                stated.remove(field);
+                unstated.insert(field.to_owned());
+            }
+        });
+    }
+    (stated, unstated)
+}
+
+/// Whether `expr` is an `int` literal, or the negation of one.
+fn int_literal(expr: &Expr) -> bool {
+    match &expr.node {
+        ExprKind::Int(_) => true,
+        ExprKind::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+        } => matches!(operand.node, ExprKind::Int(_)),
+        _ => false,
+    }
+}
+
+/// The names assigned through `self.f = ...` in `stmts`, each once, in source
+/// order: what the methods of a class assign through `self` is the shape of
+/// the class (AZ-0158). The bodies of the conditionals and of the loops are
+/// walked; a nested function definition is refused by its own translation.
+/// `visit` receives each field with the value assigned to it (AZ-0366).
+fn through_self(stmts: &[Stmt], visit: &mut impl FnMut(&str, &Expr)) {
     for stmt in stmts {
         match &stmt.node {
             StmtKind::Assign {
                 target: AssignTarget::Attr { object, field },
+                value,
                 ..
             } if matches!(&object.node, ExprKind::Name(name) if name == "self") => {
-                if !shape.contains(field) {
-                    shape.push(field.clone());
-                }
+                visit(field, value);
             }
             StmtKind::If {
                 then_body,
@@ -442,20 +521,20 @@ fn assigned_through_self(stmts: &[Stmt], shape: &mut Vec<String>) {
                 else_body,
                 ..
             } => {
-                assigned_through_self(then_body, shape);
+                through_self(then_body, visit);
                 for (_, body) in elif_clauses {
-                    assigned_through_self(body, shape);
+                    through_self(body, visit);
                 }
                 if let Some(body) = else_body {
-                    assigned_through_self(body, shape);
+                    through_self(body, visit);
                 }
             }
             StmtKind::Unless {
                 body, else_body, ..
             } => {
-                assigned_through_self(body, shape);
+                through_self(body, visit);
                 if let Some(body) = else_body {
-                    assigned_through_self(body, shape);
+                    through_self(body, visit);
                 }
             }
             // The arms and the `else` of a `match` (AZ-0169) are walked as
@@ -464,27 +543,27 @@ fn assigned_through_self(stmts: &[Stmt], shape: &mut Vec<String>) {
                 arms, else_body, ..
             } => {
                 for arm in arms {
-                    assigned_through_self(&arm.body, shape);
+                    through_self(&arm.body, visit);
                 }
                 if let Some(body) = else_body {
-                    assigned_through_self(body, shape);
+                    through_self(body, visit);
                 }
             }
             StmtKind::While { body, .. }
             | StmtKind::Until { body, .. }
             | StmtKind::For { body, .. }
-            | StmtKind::Repeat { body, .. } => assigned_through_self(body, shape),
+            | StmtKind::Repeat { body, .. } => through_self(body, visit),
             StmtKind::Try {
                 body,
                 catch_clause,
                 finally_body,
             } => {
-                assigned_through_self(body, shape);
+                through_self(body, visit);
                 if let Some(catch) = catch_clause {
-                    assigned_through_self(&catch.body, shape);
+                    through_self(&catch.body, visit);
                 }
                 if let Some(body) = finally_body {
-                    assigned_through_self(body, shape);
+                    through_self(body, visit);
                 }
             }
             _ => {}
