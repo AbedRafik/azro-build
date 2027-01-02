@@ -876,3 +876,304 @@ fn a_call_through_the_result_of_a_call_that_is_no_function_is_refused_by_name() 
         "{diagnostic:?}"
     );
 }
+
+/// The number of positional arguments of the `dyn.call` line `line`, whose
+/// arguments stand between `[` and `]`.
+fn dyn_call_args(line: &str) -> Option<usize> {
+    let args = line.split_once(" = dyn.call ")?.1;
+    let args = args.split_once('[')?.1;
+    let args = args.split_once(']')?.0;
+    Some(if args.is_empty() {
+        0
+    } else {
+        args.split(',').count()
+    })
+}
+
+/// AZ-0357 (B-71): a function whose every `return` is one lambda publishes
+/// that lambda as the signature of its result. A call through the result of
+/// a call of it binds its arguments by that signature: the keyword argument
+/// `a = 3` binds its parameter by name, and R13 receives it in position,
+/// where it was refused as `a call with keyword arguments`.
+#[test]
+fn a_call_through_the_result_of_a_call_binds_a_keyword_argument_by_the_lambda_returned() {
+    let source = "n = 1\nfn g()\n    return (a) => a + n\n? g()(a = 3)\n";
+    let ops = body(&translated(source));
+    let callee = ops
+        .iter()
+        .find(|line| line.ends_with(" = call @g() -> function"))
+        .and_then(|line| line.split_whitespace().next())
+        .expect("the inner call gives the function value");
+    let call = ops
+        .iter()
+        .find(|line| line.contains(&format!("dyn.call {callee}, [")))
+        .unwrap_or_else(|| panic!("the call through the result of `g()`: {ops:?}"));
+    assert_eq!(dyn_call_args(call), Some(1), "{ops:?}");
+    // The lambda is the one `g` returns, and no other function is lifted.
+    let module = translated(source);
+    let names: Vec<&str> = module
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names[1].starts_with("<lambda 3:"), "{names:?}");
+}
+
+/// AZ-0357 (B-71): a default of the lambda returned binds too: `g()(1)`
+/// evaluates the default of `b` by its helper and hands R13 the full
+/// positional list, as a module-level binding holding the lambda does.
+#[test]
+fn a_call_through_the_result_of_a_call_binds_a_default_of_the_lambda_returned() {
+    let module = translated("fn g()\n    return (a, b = 10) => a + b\n? g()(1)\n");
+    let ops = body(&module);
+    let callee = ops
+        .iter()
+        .find(|line| line.ends_with(" = call @g() -> function"))
+        .and_then(|line| line.split_whitespace().next())
+        .expect("the inner call gives the function value");
+    let call = ops
+        .iter()
+        .find(|line| line.contains(&format!("dyn.call {callee}, [")))
+        .unwrap_or_else(|| panic!("the call through the result of `g()`: {ops:?}"));
+    assert_eq!(dyn_call_args(call), Some(2), "{ops:?}");
+    let helper = module
+        .functions
+        .iter()
+        .find(|function| {
+            function
+                .name
+                .as_str()
+                .starts_with("<default of b in <lambda ")
+        })
+        .expect("the helper of the default of `b`");
+    assert!(
+        ops.iter()
+            .any(|line| line.ends_with(&format!(" = call @{}() -> int", helper.name.as_str()))),
+        "{ops:?}"
+    );
+}
+
+/// AZ-0357 (B-71): a function whose every `return` is one named function
+/// of the file publishes it, and a call through the result of a call of it
+/// is the direct call of that function: `g()` is evaluated, then `f` is
+/// called with its arguments bound by its signature — no `dyn.call`.
+#[test]
+fn a_call_through_the_result_of_a_call_of_a_function_returning_a_named_function_calls_it_directly()
+{
+    let module =
+        translated("fn f(a)\n    return a + 1\nfn g()\n    return f\n? g()(2)\n? g()(a = 2)\n");
+    let ops = body(&module);
+    assert!(
+        ops.iter()
+            .any(|line| line.ends_with(" = call @g() -> function")),
+        "{ops:?}"
+    );
+    let direct: Vec<&String> = ops
+        .iter()
+        .filter(|line| line.contains(" = call @f("))
+        .collect();
+    assert_eq!(direct.len(), 2, "one direct call of `f` per call: {ops:?}");
+    assert!(
+        direct
+            .iter()
+            .all(|line| line.ends_with(") -> int") && !line.contains(',')),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter().all(|line| !line.contains("dyn.call")),
+        "no call through a function value: {ops:?}"
+    );
+    // Inside a function the same two calls translate.
+    let module = translated(
+        "fn f(a)\n    return a + 1\nfn g()\n    return f\nfn h()\n    return g()(2) + g()(a = 2)\n? h()\n",
+    );
+    let h = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "h")
+        .expect("the function calls through the result of `g()`");
+    let text = print_function(h);
+    assert!(text.contains(" = call @g() -> function"), "{text}");
+    assert_eq!(text.matches(" = call @f(").count(), 2, "{text}");
+    assert!(!text.contains("dyn.call"), "{text}");
+}
+
+/// AZ-0357 (B-71): a function whose returns differ keeps `dyn.call` as
+/// before: the two named functions it may return are not one signature, so
+/// R13 receives the positional arguments alone and a keyword argument is
+/// refused by name.
+#[test]
+fn a_function_with_two_different_returns_keeps_the_call_through_its_result_dynamic() {
+    let module = translated(
+        "fn f(a)\n    return a + 1\nfn h(a)\n    return a * 2\nfn g(c)\n    if c > 0\n        return f\n    return h\n? g(1)(3)\n",
+    );
+    let ops = body(&module);
+    let callee = ops
+        .iter()
+        .find(|line| line.contains(" = call @g(") && line.ends_with(") -> function"))
+        .and_then(|line| line.split_whitespace().next())
+        .expect("the inner call gives the function value");
+    let call = ops
+        .iter()
+        .find(|line| line.contains(&format!("dyn.call {callee}, [")))
+        .unwrap_or_else(|| panic!("the call through the result of `g()`: {ops:?}"));
+    assert_eq!(dyn_call_args(call), Some(1), "{ops:?}");
+    assert!(
+        ops.iter()
+            .all(|line| !line.contains(" = call @f(") && !line.contains(" = call @h(")),
+        "{ops:?}"
+    );
+    let diagnostic = refused(
+        "fn f(a)\n    return a + 1\nfn h(a)\n    return a * 2\nfn g(c)\n    if c > 0\n        return f\n    return h\n? g(1)(a = 3)\n",
+    );
+    assert_eq!(
+        diagnostic.message, "a call with keyword arguments",
+        "{diagnostic:?}"
+    );
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (9, 3),
+        "{diagnostic:?}"
+    );
+}
+
+/// AZ-0357 (B-71): a `return` that is a call, a parameter or a local names
+/// no function for the translation, although the value may be one: the call
+/// through the result keeps `dyn.call` with the positional arguments alone,
+/// and a keyword argument stays refused. (A value of a module-level binding
+/// is read as a box of `dynamic` type, so a function returning one has no
+/// `function` result and the call through it is refused as before.)
+#[test]
+fn a_return_that_is_a_call_a_parameter_or_a_local_keeps_the_call_dynamic() {
+    for source in [
+        "fn f(a)\n    return a\nfn h()\n    return f\nfn g()\n    return h()\n? g()(1)\n",
+        "fn f(a)\n    return a\nfn g(p, c)\n    if c > 0\n        p(0)\n    return p\n? g(f, 1)(1)\n",
+        "fn f(a)\n    return a\nfn g()\n    let h = f\n    return h\n? g()(1)\n",
+    ] {
+        let module = translated(source);
+        let ops = body(&module);
+        let call = ops
+            .iter()
+            .find(|line| line.contains(" = dyn.call "))
+            .unwrap_or_else(|| panic!("{source}\n{ops:?}"));
+        assert_eq!(dyn_call_args(call), Some(1), "{source}\n{ops:?}");
+        assert!(
+            !ops.iter().any(|line| line.contains(" = call @f(")),
+            "{source}\n{ops:?}"
+        );
+    }
+    for source in [
+        "fn f(a)\n    return a\nfn h()\n    return f\nfn g()\n    return h()\n? g()(a = 1)\n",
+        "fn f(a)\n    return a\nfn g(p, c)\n    if c > 0\n        p(0)\n    return p\n? g(f, 1)(a = 1)\n",
+        "fn f(a)\n    return a\nfn g()\n    let h = f\n    return h\n? g()(a = 1)\n",
+    ] {
+        let diagnostic = refused(source);
+        assert_eq!(
+            diagnostic.message, "a call with keyword arguments",
+            "{source}\n{diagnostic:?}"
+        );
+    }
+}
+
+/// AZ-0357 (B-71): the direct call of the named function refuses by its
+/// signature, as a call of `f` written directly does: the refusal names `f`.
+#[test]
+fn a_direct_call_through_the_result_of_a_call_refuses_by_the_signature_of_the_function() {
+    let diagnostic = refused("fn f(a)\n    return a\nfn g()\n    return f\n? g()(1, 2)\n");
+    assert_eq!(diagnostic.function, "module", "{diagnostic:?}");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (5, 3),
+        "{diagnostic:?}"
+    );
+    assert_eq!(
+        diagnostic.message, "a call of `f` with 2 arguments, which takes 1",
+        "{diagnostic:?}"
+    );
+    let diagnostic = refused("fn f(a)\n    return a\nfn g()\n    return f\n? g()(x = 1)\n");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (5, 11),
+        "{diagnostic:?}"
+    );
+    assert_eq!(
+        diagnostic.message,
+        "a call of `f` whose keyword argument `x` names no parameter: f() got an unexpected \
+         keyword argument 'x'",
+        "{diagnostic:?}"
+    );
+}
+
+/// AZ-0357 (B-71): the value of a call of such a function names the
+/// function it holds, as a `fn.ref` does, so a binding that receives the
+/// result binds the calls through it by the signature (AZ-0167): the
+/// two-step form `let h = g()` then `? h(1)` evaluates the default.
+#[test]
+fn a_binding_that_receives_the_result_of_a_call_binds_the_calls_through_it() {
+    let module = translated("fn g()\n    return (a, b = 10) => a + b\nlet h = g()\n? h(1)\n");
+    let ops = body(&module);
+    let call = ops
+        .iter()
+        .find(|line| line.contains(" = dyn.call "))
+        .unwrap_or_else(|| panic!("the call through the binding: {ops:?}"));
+    assert_eq!(dyn_call_args(call), Some(2), "{ops:?}");
+    assert!(
+        module.functions.iter().any(|function| function
+            .name
+            .as_str()
+            .starts_with("<default of b in <lambda ")),
+        "{module:?}"
+    );
+}
+
+/// AZ-0357 (B-71): the four programs of the native test
+/// `azro-cli/tests/signature_of_a_call_result.rs` translate and pass the
+/// verifier of the Typed IR, each with the form it runs: the keyword argument
+/// and the default of the lambda in position, the named function called
+/// directly, and two named functions returned called through `dyn.call`.
+#[test]
+fn the_programs_of_the_native_signature_of_a_call_result_test_translate_and_verify() {
+    let ops = body(&translated(
+        "n = 2\nfn g()\n    return (a) => a + n\n? g()(a = 3)\n",
+    ));
+    assert!(
+        ops.iter().any(|line| dyn_call_args(line) == Some(1)),
+        "{ops:?}"
+    );
+    let ops = body(&translated(
+        "fn g()\n    return (a, b = 10) => a + b\n? g()(1)\n? g()(b = 5, a = 1)\n",
+    ));
+    assert_eq!(
+        ops.iter()
+            .filter(|line| dyn_call_args(line) == Some(2))
+            .count(),
+        2,
+        "{ops:?}"
+    );
+    let ops = body(&translated(
+        "fn f(a)\n    return a + 1\nfn g()\n    return f\n? g()(2)\n? g()(a = 2)\n",
+    ));
+    assert_eq!(
+        ops.iter()
+            .filter(|line| line.contains(" = call @f("))
+            .count(),
+        2,
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter().all(|line| dyn_call_args(line).is_none()),
+        "{ops:?}"
+    );
+    let ops = body(&translated(
+        "fn f(a)\n    return a + 1\nfn h(a)\n    return a * 2\nfn g(c)\n    if c > 0\n        return f\n    \
+         return h\n? g(1)(3)\n? g(0)(3)\n",
+    ));
+    assert_eq!(
+        ops.iter()
+            .filter(|line| dyn_call_args(line) == Some(1))
+            .count(),
+        2,
+        "{ops:?}"
+    );
+}
