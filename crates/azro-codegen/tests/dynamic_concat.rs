@@ -106,9 +106,16 @@ fn static_concat_pays_nothing() {
         3,
         "three concatenations through R18:\n{text}"
     );
+    // The symbol with its opening parenthesis: R16 `azro_err_type_check`
+    // holds the name of R10 as a prefix and is declared for every module.
     assert!(
-        !text.contains(&format!("@{R10_ERR_TYPE}")),
+        !text.contains(&format!("declare i32 @{R10_ERR_TYPE}(")),
         "a proved concatenation declares no R10:\n{text}"
+    );
+    assert_eq!(
+        count(text, &format!("call i32 @{R10_ERR_TYPE}(")),
+        0,
+        "a proved concatenation calls no R10:\n{text}"
     );
     assert_eq!(string_kind_tests(text), 0, "no string kind test:\n{text}");
     let _ = std::fs::remove_dir_all(&options.out_dir);
