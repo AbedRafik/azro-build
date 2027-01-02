@@ -66,6 +66,15 @@ pub struct Classes {
     /// each pass, so a function finds there the lambdas a module-level
     /// binding holds.
     lambdas: RefCell<BTreeMap<String, defaults::Signature>>,
+    /// The function whose value every `return` of a function of the top level
+    /// gives (AZ-0357; the decision (B-71)): a function whose every `return`
+    /// is one lambda or one named function of the file publishes that
+    /// function as the signature of its result. The translation of the
+    /// function registers it at its end ([`Classes::note_result`]), as the
+    /// translation that lifts a lambda registers its signature, and removes
+    /// it when the function publishes none. A call of the function then
+    /// names the function its result holds (`Builder::call`).
+    result_functions: RefCell<BTreeMap<String, String>>,
 }
 
 impl Classes {
@@ -169,6 +178,28 @@ impl Classes {
         self.lambdas
             .borrow_mut()
             .insert(lambda.to_owned(), signature);
+    }
+
+    /// The function whose value every `return` of the function `function` of
+    /// the top level gives, when it publishes one ([`Self::note_result`]).
+    pub(super) fn result_function(&self, function: &str) -> Option<String> {
+        self.result_functions.borrow().get(function).cloned()
+    }
+
+    /// Registers the function `result` whose value every `return` of the
+    /// function `function` of the top level gives, or that the function
+    /// publishes none (`None`), as its translation states it
+    /// ([`returned_function`]).
+    pub(super) fn note_result(&self, function: &str, result: Option<String>) {
+        let mut functions = self.result_functions.borrow_mut();
+        match result {
+            Some(result) => {
+                functions.insert(function.to_owned(), result);
+            }
+            None => {
+                functions.remove(function);
+            }
+        }
     }
 
     /// The descriptor of the class `name`, when the scan admitted it.
@@ -360,6 +391,33 @@ impl Classes {
         });
         Ok(())
     }
+}
+
+/// The function whose value every `return` of a body gives, when the body
+/// publishes one (AZ-0357; the decision (B-71)). `named` holds, for each
+/// `return` with a value in the order of the walk, the function its
+/// expression names ([`Builder::return_value`]): the function a lambda is
+/// lifted into, or a function of the file a name resolves to; `None` for a
+/// `return` that is a call, a parameter, a local, a value read from a
+/// module-level binding or any other expression, and for one whose type is
+/// open. `None` when a `return` gives no value, when the body can end
+/// without one, or when the `return`s do not name the same function: a call
+/// through the result of the function then keeps `dyn.call`.
+pub(super) fn returned_function(
+    named: &[Option<String>],
+    returned_none: bool,
+    falls_off: bool,
+) -> Option<String> {
+    if returned_none || falls_off {
+        return None;
+    }
+    let [first, rest @ ..] = named else {
+        return None;
+    };
+    let function = first.as_deref()?;
+    rest.iter()
+        .all(|other| other.as_deref() == Some(function))
+        .then(|| function.to_owned())
 }
 
 /// The names assigned through `self.f = ...` in `stmts`, in source order,

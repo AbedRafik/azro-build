@@ -1,7 +1,8 @@
-//! The calls of a body: the dispatch of a call expression (`call`), the call through a function
-//! value (`call_of_value`), the built-in modules `math` and `list` (`module_call`, `math_call`,
-//! `list_call`, `list_sum`, `list_transform`) and the print service (`print_call`, `print`). The
-//! call of a function of the file binds its arguments by its signature (`defaults`). It hands these
+//! The calls of a body: the dispatch of a call expression (`call`), the call of a function of the
+//! file by its name (`call_of_function`), the call through a function value (`call_of_value`), the
+//! built-in modules `math` and `list` (`module_call`, `math_call`, `list_call`, `list_sum`,
+//! `list_transform`) and the print service (`print_call`, `print`). The call of a function of the
+//! file binds its arguments by its signature (`defaults`). It hands these
 //! methods to the translation; it reads the environment, the types, the callees, the results, the
 //! collections, the function values and the flags of `Builder`.
 
@@ -144,17 +145,28 @@ impl<'a> Builder<'a> {
         // refused by name, as a local that holds no function is; an inner
         // call that is refused names its own cause. The verification keeps
         // to its fragment.
+        //
+        // The signature of the result (AZ-0357; the decision (B-71)): a `g`
+        // whose every `return` is one lambda or one named function of the
+        // file publishes that function as the signature of its result, and
+        // the value of the inner call names it ([`Self::call_of_function`]).
+        // A named function of the file is then called directly, as if it
+        // were written by name: `g()` is evaluated, then the function is
+        // called with its arguments bound by its signature. A lambda is
+        // called through the value, its arguments bound by its signature; a
+        // result that names no function is called through the value as
+        // before.
         if let ExprKind::Call { callee: called, .. } = &callee.node {
             if !self.executable() {
                 return Err(Outside::new("a call whose callee is not a name", expr.span));
             }
             let function = self.call(callee, script)?;
             let ty = self.type_of(&function);
+            let written = match &called.node {
+                ExprKind::Name(name) => format!("`{name}()`"),
+                _ => "a call".to_owned(),
+            };
             if ty != Type::Function {
-                let written = match &called.node {
-                    ExprKind::Name(name) => format!("`{name}()`"),
-                    _ => "a call".to_owned(),
-                };
                 return Err(Outside::new(
                     &format!(
                         "a call through the result of {written}, which is {}",
@@ -163,9 +175,22 @@ impl<'a> Builder<'a> {
                     expr.span,
                 ));
             }
+            // The result names a function of the file: the direct call.
+            let named = self
+                .function_of
+                .get(&function)
+                .cloned()
+                .filter(|named| self.is_function_of_file(named));
+            if let Some(named) = named {
+                return self.call_of_function(&named, args, kwargs, expr.span, script);
+            }
             return self.call_of_value(
                 &function,
-                "the result of a call",
+                match &called.node {
+                    ExprKind::Name(name) => format!("{name}()"),
+                    _ => "the result of a call".to_owned(),
+                }
+                .as_str(),
                 args,
                 kwargs,
                 expr.span,
@@ -345,22 +370,30 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
-        // A function of another file, or no function at all, stays in the
-        // model as a call to an unknown callee: the analysis answers UNKNOWN.
-        // The native entry calls the functions of the file only.
-        // The native entry binds the arguments of a function of the file by
-        // its signature (AZ-0167): the keyword arguments by name, a missing
-        // argument to its default, an argument the parameter cannot take
-        // refused by name. The verification knows no signature: a call gives
-        // one positional argument per parameter, as before.
-        let (values, arguments) = match self
-            .classes
-            .and_then(|classes| classes.signature(name.as_str()))
-        {
+        self.call_of_function(name, args, kwargs, expr.span, script)
+    }
+    /// The call of the function `name` of the file with `args` and `kwargs`:
+    /// by its name ([`Self::call`]), or directly where the result of a call
+    /// names it (AZ-0357). The native entry calls the functions of the file
+    /// only: a name that is no function of the file is refused by name. It
+    /// binds the arguments of the function by its signature (AZ-0167): the
+    /// keyword arguments by name, a missing argument to its default, an
+    /// argument the parameter cannot take refused by name.
+    pub(super) fn call_of_function(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        span: Span,
+        script: &mut Script,
+    ) -> Result<ValueId, Outside> {
+        let (values, arguments) = match self.classes.and_then(|classes| classes.signature(name)) {
             Some(signature) => {
                 let callee = defaults::Callee::written(signature, name, format!("`{name}`"), false);
-                self.bound_call(&callee, args, kwargs, expr.span, script)?
+                self.bound_call(&callee, args, kwargs, span, script)?
             }
+            // The verification knows no signature: a call gives one positional
+            // argument per parameter, as before.
             None => {
                 match self.callees.iter().find(|(callee, _)| callee == name) {
                     Some((_, arity)) if *arity == args.len() => {}
@@ -371,13 +404,13 @@ impl<'a> Builder<'a> {
                                 args.len(),
                                 if args.len() == 1 { "" } else { "s" }
                             ),
-                            expr.span,
+                            span,
                         ));
                     }
                     None if self.executable() => {
                         return Err(Outside::new(
                             &format!("a call of `{name}`, which is not a function of the file"),
-                            expr.span,
+                            span,
                         ));
                     }
                     None => {}
@@ -392,7 +425,7 @@ impl<'a> Builder<'a> {
                     if self.is_list(&value)
                         && self
                             .dict_params
-                            .get(name.as_str())
+                            .get(name)
                             .and_then(|params| params.get(position))
                             == Some(&true)
                     {
@@ -436,7 +469,7 @@ impl<'a> Builder<'a> {
         // of its arguments, as the instruction follows their evaluation. The
         // arguments it names are the locals a call reads by their name alone;
         // an argument that is a module-level binding is no place of the frame.
-        script.call(name, arguments, self.lines.position(expr.span.start));
+        script.call(name, arguments, self.lines.position(span.start));
         // The collections the callee declares by its annotation: a callee
         // annotated `-> dict` gives a dict the translation knows, one
         // annotated `-> list` a list it knows (AZ-0320).
@@ -474,24 +507,24 @@ impl<'a> Builder<'a> {
                     &describe_type(ty),
                 ),
             };
-            return Err(Outside::new(&message, expr.span));
+            return Err(Outside::new(&message, span));
         }
         // The callee may change the elements of a list it receives, or of a
         // module-level list it reads ([`Self::call_takes_lists`]).
         self.call_takes_lists(&values);
         let call = Op::Call {
-            callee: FnName::new(name.clone()),
+            callee: FnName::new(name.to_owned()),
             args: values,
             catch: None,
         };
         let value = match self.results {
             Some(results) => match results.get(name).cloned() {
-                Some(ty) => self.compute_typed("t", call, ty, expr.span),
-                None if self.provisional => self.compute_open("t", call, expr.span),
+                Some(ty) => self.compute_typed("t", call, ty, span),
+                None if self.provisional => self.compute_open("t", call, span),
                 None => {
                     return Err(Outside::new(
                         &format!("the result of `{name}`, which no `return` of the file states"),
-                        expr.span,
+                        span,
                     ));
                 }
             },
@@ -500,12 +533,26 @@ impl<'a> Builder<'a> {
             // keyword arguments are (AZ-0191).
             None if self
                 .classes
-                .is_some_and(|classes| classes.string_results.contains(name.as_str())) =>
+                .is_some_and(|classes| classes.string_results.contains(name)) =>
             {
-                self.compute_typed("t", call, Type::Str, expr.span)
+                self.compute_typed("t", call, Type::Str, span)
             }
-            None => self.compute("t", call, expr.span),
+            None => self.compute("t", call, span),
         };
+        // The function the result holds (AZ-0357; the decision (B-71)): a
+        // function of the file whose every `return` is one lambda or one
+        // named function publishes it, and the value of the call names it as
+        // the `fn.ref` of a function does ([`Builder::function_of`]): a call
+        // through the result binds its arguments by that signature, and a
+        // binding that receives the result binds the calls through it
+        // ([`Builder::note_binding`]).
+        if self.type_of(&value) == Type::Function
+            && let Some(function) = self
+                .classes
+                .and_then(|classes| classes.result_function(name))
+        {
+            self.function_of.insert(value.clone(), function);
+        }
         // A callee annotated `-> dict` gives a dict the translation knows
         // (the decision (291)), one annotated `-> list` a list it knows
         // (AZ-0320): its index, its store, `in` and `len` follow. The
