@@ -656,6 +656,74 @@ fn a_construct_outside_the_subset_in_the_second_unit_names_that_unit() {
     );
 }
 
+/// One spelling of the path of a unit in every diagnostic of a build, the
+/// discovery's on every platform (AZ-0349): a unit in a folder is
+/// `util/text.az`, `/` between its folders, in a refusal of the discovery,
+/// of the translation and of the gate alike. The path of the unit on disk
+/// carries the separator of the platform, `\` on Windows.
+#[test]
+fn a_unit_in_a_folder_is_spelled_with_a_slash_by_the_discovery_and_by_the_translation() {
+    // The discovery refuses the program: the unit imports a file that is not.
+    let project = Project::new("spelled-discovery");
+    project.write(
+        "util/text.az",
+        "import nope\n\nfn f() -> int:\n    1\n\nexport f\n",
+    );
+    project.write("main.az", "import util.text\n\n? text.f()\n");
+    let error = refused(&project.entry());
+    assert!(
+        error
+            .to_string()
+            .starts_with("util/text.az:1:1: error[E-IMPORT-UNRESOLVED]: `nope` names no file\n"),
+        "the discovery: {error}"
+    );
+
+    // The translation refuses the program: a construct outside the subset in
+    // the unit, which the entry imports through its dotted path.
+    let project = Project::new("spelled-translation");
+    project.write(
+        "util/text.az",
+        "fn show():\n    for x in \"a\" + \"b\"\n        ? x\n\nexport show\n",
+    );
+    project.write("main.az", "import util.text\n\n? text.show()\n");
+    let error = refused(&project.entry());
+    let (file, diagnostics) = translated_unit(&error);
+    assert_eq!(file, Path::new("util/text.az"), "{error}");
+    let text = error.to_string();
+    assert!(
+        text.starts_with(&format!(
+            "util/text.az:{}: error: ",
+            diagnostics[0].position()
+        )) && text.contains("\n  in the function `show`"),
+        "the translation: {text}"
+    );
+
+    // The gate refuses the program: a verified unit whose obligation is not
+    // proved, named under the root in the header and in every line of its
+    // report.
+    let _guard = gate_lock();
+    let project = Project::new("spelled-gate");
+    project.write(
+        "util/text.az",
+        "@verify contracts\n\nfn double(x: int) -> int\n    requires x < 1000\n    ensures result == x + 2\n    \
+         x + 1\n\nexport double\n",
+    );
+    project.write("main.az", "import util.text\n\n? text.double(1)\n");
+    let error = refused(&project.entry());
+    let ProgramError::Gate { file, .. } = &error else {
+        panic!("the gate refuses the unit: {error}");
+    };
+    assert_eq!(file, Path::new("util/text.az"), "{error}");
+    let text = error.to_string();
+    assert!(
+        text.starts_with(
+            "`util/text.az`: a verified file that the verification refuses (a required obligation is \
+             not proved)\n  util/text.az: ",
+        ),
+        "the gate: {text}"
+    );
+}
+
 /// The diagnostics of the discovery come first: an import path that names no
 /// file refuses the program before any unit is translated, even one whose
 /// translation would refuse too, and the error is the diagnostics of the

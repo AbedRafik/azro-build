@@ -218,9 +218,13 @@ fn sorted(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diagnostics
 }
 
-/// A path as a diagnostic writes it: its parts joined by `/` on every
-/// platform, with a leading `/` or `C:/` kept.
-pub(super) fn shown(path: &Path) -> String {
+/// The path of a unit in a diagnostic, the entry included: its parts joined
+/// by `/` on every platform, with a leading `/` or `C:/` kept. The discovery
+/// writes the path of a unit under the root of its program this way, and the
+/// translation and the commands spell a unit alike through this one function:
+/// a path built with the separator of the platform (`\` on Windows) is
+/// written `util/text.az`.
+pub fn shown(path: &Path) -> String {
     let mut text = String::new();
     for component in path.components() {
         let part = component.as_os_str().to_string_lossy();

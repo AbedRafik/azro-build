@@ -1304,3 +1304,77 @@ fn a_program_refused_by_the_discovery_and_one_refused_by_the_translation_spell_t
     assert!(!output.exists(), "no executable is produced");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// One spelling of the path of a unit in every diagnostic of a build, the
+/// discovery's on every platform (AZ-0349): a unit in a folder is
+/// `util/text.az`, `/` between its folders, in a refusal of the discovery,
+/// of the translation and of the gate alike; the diagnostic of the
+/// translation and the refusal that ends the stream name the unit the same
+/// way. The Windows job of the CI runs no native test: on Windows the
+/// spelling is bound by the tests of `azro-codegen`, which need no LLVM.
+#[test]
+fn a_unit_in_a_folder_is_spelled_with_a_slash_by_every_diagnostic_of_a_build() {
+    let dir = temp_dir("spelled-unit");
+    fs::create_dir_all(dir.join("util")).expect("the folder of the unit is created");
+    let unit = dir.join("util").join("text.az");
+    let entry = dir.join("main.az");
+    let path = entry.to_str().expect("a UTF-8 path");
+    let output = dir.join("program");
+
+    // The discovery refuses the program: the unit imports a file that is not.
+    fs::write(&unit, "import nope\n\nfn f() -> int:\n    1\n\nexport f\n")
+        .expect("the unit is written");
+    fs::write(&entry, "import util.text\n\n? text.f()\n").expect("the entry is written");
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("util/text.az:1:1: error[E-IMPORT-UNRESOLVED]: `nope` names no file\n"),
+        "the discovery: {stderr}"
+    );
+
+    // The translation refuses the program: a construct outside the subset in
+    // the unit, which the entry imports through its dotted path.
+    fs::write(
+        &unit,
+        "fn show():\n    for x in \"a\" + \"b\"\n        ? x\n\nexport show\n",
+    )
+    .expect("the unit is written");
+    fs::write(&entry, "import util.text\n\n? text.show()\n").expect("the entry is written");
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("util/text.az:")
+            && stderr.contains("\n  in the function `show`\n")
+            && stderr.contains(
+                "error: util/text.az: a construct outside the subset the native compiler builds; \
+                 no artifact is built\n",
+            ),
+        "the translation: {stderr}"
+    );
+
+    // The gate refuses the program: a verified unit whose obligation is not
+    // proved. Its report goes to the error stream at the unit, and the
+    // refusal that ends the stream names the unit again.
+    fs::write(
+        &unit,
+        "@verify contracts\n\nfn double(x: int) -> int\n    requires x < 1000\n    ensures result == x + 2\n    \
+         x + 1\n\nexport double\n",
+    )
+    .expect("the unit is written");
+    fs::write(&entry, "import util.text\n\n? text.double(1)\n").expect("the entry is written");
+    let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
+    let stderr = text(&built.stderr);
+    assert_eq!(built.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("error: util/text.az: a verified file that the verification refuses (")
+            && stderr.contains(
+                "; nothing is built and nothing runs\n  → read the lines of the report, starting \
+                 with the first: each names a function and a position\n",
+            ),
+        "the gate: {stderr}"
+    );
+    assert!(!output.exists(), "no executable is produced");
+    let _ = fs::remove_dir_all(&dir);
+}
