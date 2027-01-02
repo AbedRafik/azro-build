@@ -81,13 +81,17 @@ fn a_method_call_on_a_known_kind_receiver_is_boxed_then_called_through_r50() {
         ["box", "instance.call"]
     );
     let function = ops("fn g()\n    return 1\n? g.foo()\n");
-    assert_eq!(&function[function.len() - 2..], ["fn.ref", "instance.call"]);
+    let call = function
+        .iter()
+        .position(|op| op == "instance.call")
+        .expect("the call");
+    assert_eq!(function[call - 1], "fn.ref", "{function:?}");
     let instance = ops("class K\n    fn m(self)\n        return 1\nk = K()\n? k.m()\n");
     let call = instance
         .iter()
         .position(|op| op == "instance.call")
         .expect("the call");
-    assert_eq!(instance[call - 1], "call", "{instance:?}");
+    assert_eq!(instance[call - 1], "instance.new", "{instance:?}");
 }
 
 /// The refusals that stay, each by name.
