@@ -4,18 +4,17 @@
 //! CPU time of the process so far. Off by default: a program that does not
 //! set the variable prints nothing of this module and runs the same code.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-static ON: AtomicBool = AtomicBool::new(false);
+/// The environment variable that turns the trace on.
+const ENV: &str = "AZRO_STARTUP_TRACE";
+
+static ON: OnceLock<bool> = OnceLock::new();
 static T0: OnceLock<Instant> = OnceLock::new();
 
-/// Reads the environment once, at the entry of `main`.
-pub fn arm() {
-    ON.store(
-        std::env::var_os("AZRO_STARTUP_TRACE").is_some(),
-        Ordering::Relaxed,
-    );
+/// Whether the trace is on: the environment is read once, at the first mark.
+fn on() -> bool {
+    *ON.get_or_init(|| std::env::var_os(ENV).is_some())
 }
 
 /// The user and system CPU time of the process so far, in ms, from `/proc/self/stat`.
@@ -40,7 +39,7 @@ fn cpu_ms() -> (f64, f64) {
 
 /// Records a phase: the wall time since the first mark and the CPU time of the process.
 pub fn mark(name: &str) {
-    if !ON.load(Ordering::Relaxed) {
+    if !on() {
         return;
     }
     let now = Instant::now();

@@ -6124,7 +6124,6 @@ pub extern "C" fn main(
     _argc: std::ffi::c_int,
     _argv: *const *const std::ffi::c_char,
 ) -> std::ffi::c_int {
-    start_trace::arm();
     start_trace::mark("main entry");
     // The runtime prints nothing of a panic (4.2): stderr holds only the
     // line of R8 or of R1.
