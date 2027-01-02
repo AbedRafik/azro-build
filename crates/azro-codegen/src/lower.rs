@@ -1653,22 +1653,30 @@ pub fn lower_module_with_role<'ctx>(
             None,
         ));
     }
-    // R10 (AZ-0343), the type error of two operand boxes, declared for every
-    // module: the lowering of a `raise.type` names it.
-    abi.err_type = Some(module.add_function(
-        abi::R10_ERR_TYPE,
-        Abi::fn_type(
-            &abi.void,
-            &[
-                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
-                BasicTypeEnum::IntType(abi.i32),
-                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
-                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
-            ],
-            Some(BasicTypeEnum::IntType(abi.i32)),
-        ),
-        None,
-    ));
+    // R10 (AZ-0343), the type error of two operand boxes, declared for a
+    // module that holds a `raise.type` alone: the LLVM module of a program
+    // without one is unchanged, and a proved concatenation declares no R10.
+    if ir.functions.iter().any(|function| {
+        function
+            .blocks
+            .iter()
+            .any(|block| matches!(block.term, Terminator::RaiseType { .. }))
+    }) {
+        abi.err_type = Some(module.add_function(
+            abi::R10_ERR_TYPE,
+            Abi::fn_type(
+                &abi.void,
+                &[
+                    BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+                    BasicTypeEnum::IntType(abi.i32),
+                    BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+                    BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+                ],
+                Some(BasicTypeEnum::IntType(abi.i32)),
+            ),
+            None,
+        ));
+    }
     // R42 to R44 (AZ-0157), declared for every module.
     abi.err_take = Some(module.add_function(
         ERR_TAKE,

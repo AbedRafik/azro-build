@@ -33,10 +33,35 @@ fn count(text: &str, needle: &str) -> usize {
     text.lines().filter(|line| line.contains(needle)).count()
 }
 
-/// The lowering of a `kind.test` masks the kind byte of the box with 255
-/// (3.3) before it compares it: the number of kind tests of `text`.
-fn kind_tests(text: &str) -> usize {
-    count(text, ", 255)")
+/// The string kind tests of `text`: the `or` of two comparisons of masked
+/// kind bytes (3.3) against 4 (`AZVK_STR_STATIC`) and 17 (`AZVK_STR`), as
+/// the lowering of the two `kind.test` of a dynamic concatenation and their
+/// `bor` prints it. The dispatch of a box read (`print`, a subscript) masks
+/// the kind byte and chains its own comparisons too, so a masked byte alone
+/// is no proof of a string kind test.
+fn string_kind_tests(text: &str) -> usize {
+    /// The kind a comparison of the value `name` ends with.
+    fn compared<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+        let line = text.lines().find(|line| {
+            line.trim_start()
+                .starts_with(&format!("{name} = icmp eq i64 "))
+        })?;
+        line.rsplit(',').next()
+    }
+    text.lines()
+        .filter(|line| {
+            let Some((_, sides)) = line.split_once(" = or i1 ") else {
+                return false;
+            };
+            let Some((left, right)) = sides.split_once(", ") else {
+                return false;
+            };
+            matches!(
+                (compared(text, left), compared(text, right)),
+                (Some(" 4"), Some(" 17")) | (Some(" 17"), Some(" 4"))
+            )
+        })
+        .count()
 }
 
 /// `source` compiled, linked and run: its output lines on stdout, its error
@@ -63,8 +88,8 @@ const STR_AND_INT: &str = "error: type error: unsupported operator on str and in
 
 /// A concatenation the analysis proves pays nothing (D2): two literals, two
 /// literals inside a function, and a string a callee returns on every exit
-/// keep the direct call of R18 — the lowered module declares no R10 and masks
-/// no kind byte.
+/// keep the direct call of R18 — the lowered module declares no R10 and
+/// tests no string kind.
 #[test]
 fn static_concat_pays_nothing() {
     let _lock = lock();
@@ -85,7 +110,7 @@ fn static_concat_pays_nothing() {
         !text.contains(&format!("@{R10_ERR_TYPE}")),
         "a proved concatenation declares no R10:\n{text}"
     );
-    assert_eq!(kind_tests(text), 0, "no kind byte is tested:\n{text}");
+    assert_eq!(string_kind_tests(text), 0, "no string kind test:\n{text}");
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
@@ -111,26 +136,9 @@ fn dynamic_concatenation_lowers_to_a_kind_test_r18_and_r10() {
         "R10 is declared as 6.2 lists it:\n{text}"
     );
     assert_eq!(
-        kind_tests(text),
-        2,
-        "the kind byte is tested twice:\n{text}"
-    );
-    assert!(
-        text.contains("icmp eq i64 %"),
-        "the kinds are compared:\n{text}"
-    );
-    // The kind byte against 4 (`AZVK_STR_STATIC`) and 17 (`AZVK_STR`).
-    let comparisons: Vec<&str> = text
-        .lines()
-        .filter(|line| line.starts_with("  %") && line.contains("icmp eq i64 %"))
-        .collect();
-    assert!(
-        comparisons.iter().any(|line| line.ends_with(", 4")),
-        "{comparisons:?}\n{text}"
-    );
-    assert!(
-        comparisons.iter().any(|line| line.ends_with(", 17")),
-        "{comparisons:?}\n{text}"
+        string_kind_tests(text),
+        1,
+        "one string kind test, of two comparisons:\n{text}"
     );
     assert_eq!(
         count(text, &format!("call i32 @{R18_STR_CONCAT}")),
