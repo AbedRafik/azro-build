@@ -1,4 +1,4 @@
-//! The structural verifier of the Typed IR (slice 0): invariants V1 to V10 of
+//! The structural verifier of the Typed IR (slice 0): invariants V1 to V17 of
 //! section 7 of `docs/architecture/TYPED_IR.md`, then the additional rules
 //! R1 to R6 of task AZ-0022. [`verify_module`] stops at the first failure,
 //! in the order of section 7; each invariant walks the functions, the blocks
@@ -135,7 +135,7 @@ impl std::error::Error for VerifierError {}
 
 /// Checks the IR of one module before lowering.
 ///
-/// The invariants V1 to V10 of section 7 of the specification run first, in
+/// The invariants V1 to V17 of section 7 of the specification run first, in
 /// its order, then the additional rules R1 to R6. The first failure stops
 /// the verifier.
 pub fn verify_module(module: &Module) -> Result<(), VerifierError> {
