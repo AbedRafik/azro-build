@@ -9,7 +9,7 @@
 //! `mem explicit` function is refused with E-MEM-MANAGED, as a list one.
 
 use azro_ir::printer::print_module;
-use azro_ir::{BinaryOp, Op, Type};
+use azro_ir::{Op, Type};
 use azro_verify_pipeline::{TranslationDiagnostic, translate_module};
 
 /// The module `source` translates to, which must pass the verifier of the

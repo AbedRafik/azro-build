@@ -120,20 +120,22 @@ fn a_lambda_without_captures_is_lifted_into_a_function_of_the_module() {
         .find(|function| function.name.as_str() == "<lambda 1:9>")
         .expect("the lifted lambda");
     assert_eq!(lambda.params[0].name.as_str(), "x.p");
-    // The parameter has no annotation: a box of any kind (AZ-0066, TYPES-23),
-    // unboxed to an int for the multiplication through R16.
+    // The parameter has no annotation: a box of any kind (AZ-0066, TYPES-23);
+    // the multiplication on the box is a dynamic operation through R12
+    // since AZ-0354, so the result is a box too.
     assert_eq!(lambda.params[0].ty, Type::Dynamic);
-    assert_eq!(lambda.result, Type::Int);
+    assert_eq!(lambda.result, Type::Dynamic);
     let ops = body(&module);
     assert_eq!(ops[0], "%f1 = fn.ref @<lambda 1:9> -> function");
     assert!(
         matches!(ops[3].as_str(), "%t4 = dyn.call %f1, [%t3] -> dynamic"),
         "{ops:?}"
     );
-    // The body of the lambda: `x * 2` returned.
+    // The body of the lambda: `x * 2` returned, a dynamic operation on the
+    // box and the boxed `2` through R12 (AZ-0354), with no unboxing.
     let text = print_function(lambda);
-    assert!(text.contains(" = unbox %x.p -> int"), "{text}");
-    assert!(text.contains(" = imul %t"), "{text}");
+    assert!(text.contains(" = dyn.binop AZOP_MUL %x.p, "), "{text}");
+    assert!(!text.contains("unbox"), "{text}");
 }
 
 #[test]
@@ -159,10 +161,14 @@ fn a_lambda_with_two_parameters_receives_two_boxes() {
             .any(|line| line == "%t6 = dyn.call %f1, [%t3, %t5] -> dynamic"),
         "{ops:?}"
     );
-    // Each parameter is a box, unboxed to an int for the addition.
+    // Each parameter is a box: the addition is a dynamic operation on the
+    // two boxes through R12 (AZ-0354), with no unboxing.
     let printed = text("let add = (a, b) => a + b\n? add(1, 2)\n");
-    assert!(printed.contains(" = unbox %a.p -> int"), "{printed}");
-    assert!(printed.contains(" = iadd %t"), "{printed}");
+    assert!(
+        printed.contains(" = dyn.binop AZOP_ADD %a.p, %b.p -> dynamic"),
+        "{printed}"
+    );
+    assert!(!printed.contains("unbox"), "{printed}");
 }
 
 #[test]

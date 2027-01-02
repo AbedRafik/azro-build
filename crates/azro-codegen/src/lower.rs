@@ -3389,15 +3389,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         // any block lowers: an exit, the error edge or a block that raises
         // releases every slot, whatever the order of the blocks.
         let concatenations: Vec<&'f str> = self.plan.concatenations.iter().copied().collect();
-        for id in concatenations {
+        for id in &concatenations {
             let slot = self.entry_handle_slot("concat.handle.")?;
             self.handle_slots.push(slot);
-            self.handle_of.insert(id, slot);
+            self.handle_of.insert(*id, slot);
         }
         // The result of an arithmetic `dyn.binop` (AZ-0354, B-74): R12 builds
         // a string for two string operands, so the plan gives it a slot; an
         // `int`, a `float` or a `bool` stores no handle there.
-        let operations: Vec<&'f str> = function
+        let operations: Vec<&'f str> = self
+            .ir
             .blocks
             .iter()
             .flat_map(|block| block.instrs.iter())
@@ -7565,12 +7566,18 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             // lowering tests no kind. A `+` the plan does not prove a
             // concatenation reaches this arm too: R12 raises the code 14 for
             // two strings.
-            Op::DynBinop { op, lhs, rhs }
-                if !(matches!(op, OperatorCode::Add)
+            // A `+` on two boxes the plan proves string boxes is the
+            // concatenation R18 (D2 of the plan of the dynamic values); any
+            // other code on two boxes is one call of R12.
+            Op::DynBinop { op, lhs, rhs } => {
+                let concatenation = matches!(op, OperatorCode::Add)
                     && self.plan.strings.contains(lhs.as_str())
-                    && self.plan.strings.contains(rhs.as_str())) =>
-            {
-                let value = self.dynamic_binop(result, *op, lhs, rhs, &name, position)?;
+                    && self.plan.strings.contains(rhs.as_str());
+                let value = if concatenation {
+                    self.string_concat(result, lhs, rhs, &name, position)?
+                } else {
+                    self.dynamic_binop(result, *op, lhs, rhs, &name, position)?
+                };
                 define(self, value);
             }
             // A module-level binding (AZ-0149): the module body stores it, a
