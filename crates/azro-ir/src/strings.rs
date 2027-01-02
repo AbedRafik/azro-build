@@ -34,7 +34,17 @@
 //!    the rules prove one, or a value of type `str`, which the lowering boxes
 //!    as `AZVK_STR_STATIC` where the edge passes it (4.3). One edge passing a
 //!    value that is not a string box makes the parameter unknown: the analysis
-//!    then proves nothing about it, whatever the other edges pass.
+//!    then proves nothing about it, whatever the other edges pass. An edge
+//!    passes a string box besides when the edge is the then-edge of a `br`
+//!    whose condition tests the passed value for a string kind: the operand
+//!    of a `kind.test` for `AZVK_STR_STATIC` or `AZVK_STR`, alone or under a
+//!    `bor` of two such tests of that operand. This is the dynamic
+//!    concatenation (AZ-0343; the plan of the dynamic values): the
+//!    translation tests the box the analysis does not prove and reaches the
+//!    concatenation through that edge alone, so on the edge the box is a
+//!    string box and the result of rule 2 is a concatenation that may carry a
+//!    handle (D4); the box itself is proved nothing, since the other edge
+//!    passes it to the error arm.
 //! 4. Every block whose terminator exits the function (`ret`, `ret_err` or
 //!    `raise`) is an exit.
 //! 5. The result of a `list.new` or of a `list.get` is a list or the element
@@ -136,7 +146,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::{Function, Instruction, Label, Module, Op, OperatorCode, Terminator, Type, ValueId};
+use crate::{
+    BinaryOp, Function, Instruction, Kind, Label, Module, Op, OperatorCode, Terminator, Type,
+    ValueId,
+};
 
 /// What a function does with strings of the managed heap, as the verifier
 /// and the lowering read it from the Typed IR alone.
@@ -267,19 +280,20 @@ fn exits(term: &Terminator) -> bool {
     )
 }
 
-/// The edges a terminator ends its block with: the target of each and the
-/// arguments it passes. An exit has none; `raise.type` and `raise.undefined`
+/// The edges a terminator ends its block with: the target of each, the
+/// arguments it passes and whether the edge is taken when the condition of
+/// the block is true. An exit has none; `raise.type` and `raise.undefined`
 /// reach the error block implicitly and pass nothing.
-fn edges(term: &Terminator) -> Vec<(&Label, &[ValueId])> {
+fn edges(term: &Terminator) -> Vec<(&Label, &[ValueId], bool)> {
     match term {
-        Terminator::Jump { target, args, .. } => vec![(target, args.as_slice())],
+        Terminator::Jump { target, args, .. } => vec![(target, args.as_slice(), false)],
         Terminator::Br {
             then_edge,
             else_edge,
             ..
         } => vec![
-            (&then_edge.target, then_edge.args.as_slice()),
-            (&else_edge.target, else_edge.args.as_slice()),
+            (&then_edge.target, then_edge.args.as_slice(), true),
+            (&else_edge.target, else_edge.args.as_slice(), false),
         ],
         Terminator::Ret { .. }
         | Terminator::RetErr
@@ -288,6 +302,32 @@ fn edges(term: &Terminator) -> Vec<(&Label, &[ValueId])> {
         | Terminator::RaiseUndefined { .. }
         | Terminator::RaiseErr { .. }
         | Terminator::RaiseValue { .. } => Vec::new(),
+    }
+}
+
+/// Whether `kind` is a kind of a string box, static or managed.
+fn is_string_kind(kind: Kind) -> bool {
+    matches!(kind, Kind::StrStatic | Kind::Str)
+}
+
+/// The value the condition `condition` of a `br` proves a string box on the
+/// edge taken when it is true (rule 3, the dynamic concatenation): the operand
+/// of a `kind.test` for a string kind, alone or under a `bor` of two such
+/// tests of that operand; `None` for a condition that tests another value or
+/// another kind. `defs` gives the operation that defines each value.
+fn string_guard<'f>(defs: &HashMap<&'f str, &'f Op>, condition: &ValueId) -> Option<&'f ValueId> {
+    match defs.get(condition.as_str())? {
+        Op::KindTest { operand, kind } if is_string_kind(*kind) => Some(operand),
+        Op::Binary {
+            op: BinaryOp::BOr,
+            lhs,
+            rhs,
+        } => {
+            let left = string_guard(defs, lhs)?;
+            let right = string_guard(defs, rhs)?;
+            (left == right).then_some(left)
+        }
+        _ => None,
     }
 }
 
@@ -330,12 +370,31 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
     for (b, block) in function.blocks.iter().enumerate() {
         index.entry(block.label.as_str()).or_insert(b);
     }
-    // The arguments of every edge into each block, in textual order.
-    let mut incoming: Vec<Vec<&[ValueId]>> = vec![Vec::new(); function.blocks.len()];
+    // The operation that defines each value, for the guard of an edge.
+    let defs: HashMap<&str, &Op> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter_map(|instruction| {
+            instruction
+                .result
+                .as_ref()
+                .map(|id| (id.as_str(), &instruction.op))
+        })
+        .collect();
+    // The arguments of every edge into each block, in textual order, with the
+    // value the edge proves a string box when it is taken (rule 3): the guard
+    // of the `br` on its then-edge, nothing on any other edge.
+    let mut incoming: Vec<Vec<(&[ValueId], Option<&ValueId>)>> =
+        vec![Vec::new(); function.blocks.len()];
     for block in &function.blocks {
-        for (target, args) in edges(&block.term) {
+        let guard = match &block.term {
+            Terminator::Br { cond, .. } => string_guard(&defs, cond),
+            _ => None,
+        };
+        for (target, args, when_true) in edges(&block.term) {
             if let Some(&t) = index.get(target.as_str()) {
-                incoming[t].push(args);
+                incoming[t].push((args, if when_true { guard } else { None }));
             }
         }
     }
@@ -456,8 +515,10 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
             }
         }
         // Rule 3: an edge contradicts a parameter when it passes it a value
-        // the fixpoint does not prove a string box. An edge that passes no
-        // argument for the parameter (V5 reports the edge) passes it none.
+        // the fixpoint does not prove a string box and the edge does not
+        // prove one (the guard of a `br` on its then-edge). An edge that
+        // passes no argument for the parameter (V5 reports the edge) passes
+        // it none.
         let is_string_box = |plan: &StringPlan<'_>, arg: &ValueId| {
             plan.strings.contains(arg.as_str()) || types.get(arg.as_str()) == Some(&Type::Str)
         };
@@ -466,9 +527,9 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
             for (position, param) in block.params.iter().enumerate() {
                 let param = param.name.as_str();
                 if assumed.contains(param)
-                    && !incoming[t].iter().all(|args| {
+                    && !incoming[t].iter().all(|(args, guard)| {
                         args.get(position)
-                            .is_some_and(|arg| is_string_box(&plan, arg))
+                            .is_some_and(|arg| is_string_box(&plan, arg) || *guard == Some(arg))
                     })
                 {
                     contradicted.push(param);
@@ -484,7 +545,7 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                 changed = false;
                 for (t, block) in function.blocks.iter().enumerate() {
                     for (position, param) in block.params.iter().enumerate() {
-                        if incoming[t].iter().any(|args| {
+                        if incoming[t].iter().any(|(args, _)| {
                             args.get(position)
                                 .is_some_and(|arg| plan.managed.contains(arg.as_str()))
                         }) {
@@ -522,7 +583,7 @@ fn string_plan_of<'a>(function: &'a Function, callees: &Callees<'a>) -> StringPl
                 for (t, block) in function.blocks.iter().enumerate() {
                     for (position, param) in block.params.iter().enumerate() {
                         if param.ty == Type::Str
-                            && incoming[t].iter().any(|args| {
+                            && incoming[t].iter().any(|(args, _)| {
                                 args.get(position)
                                     .is_some_and(|arg| plan.built.contains(arg.as_str()))
                             })
@@ -996,6 +1057,93 @@ mod tests {
         // The handle of the concatenation reaches the merge on one edge.
         assert!(plan.managed.contains("merge.s"));
         assert!(!plan.managed.contains("orphan.s"));
+    }
+
+    /// A `kind.test` of `operand` for `kind`: `%<name> = kind.test`.
+    fn kind_test(name: &str, operand: &str, kind: Kind) -> Instruction {
+        Instruction {
+            result: Some(value(name)),
+            ty: Some(Type::Bool),
+            op: Op::KindTest {
+                operand: value(operand),
+                kind,
+            },
+            loc: SourceLoc::new(1, 1),
+        }
+    }
+
+    /// The dynamic concatenation of AZ-0343: `entry` tests the box of an
+    /// integer for the two string kinds and branches on the `bor` of the two
+    /// tests to `concat`, which receives the box, or to `raise`. Returns the
+    /// function, whose `concat` block holds the concatenation of the boxed
+    /// literal `"a"` with the parameter `%arm.s`.
+    fn dynamic_concatenation(tested: &str) -> Function {
+        let mut entry = boxed_a();
+        entry.extend(boxed_int());
+        entry.push(kind_test("k4", tested, Kind::StrStatic));
+        entry.push(kind_test("k17", tested, Kind::Str));
+        entry.push(Instruction {
+            result: Some(value("either")),
+            ty: Some(Type::Bool),
+            op: Op::Binary {
+                op: BinaryOp::BOr,
+                lhs: value("k4"),
+                rhs: value("k17"),
+            },
+            loc: SourceLoc::new(1, 1),
+        });
+        let edge = |target: &str, arg: &str| Edge {
+            target: Label::new(target.to_owned()),
+            args: if arg.is_empty() {
+                Vec::new()
+            } else {
+                vec![value(arg)]
+            },
+        };
+        let br = Terminator::Br {
+            cond: value("either"),
+            then_edge: edge("concat", tested),
+            else_edge: edge("raise", ""),
+            loc: SourceLoc::new(1, 1),
+        };
+        let mut function = plan_function(vec![
+            ("entry", entry, br),
+            ("concat", vec![add("c", "arm.s", "ba")], ret()),
+            (
+                "raise",
+                Vec::new(),
+                Terminator::RaiseType {
+                    op: OperatorCode::Add,
+                    lhs: value("ba"),
+                    rhs: Some(value(tested)),
+                    loc: SourceLoc::new(1, 1),
+                },
+            ),
+        ]);
+        function.blocks[1].params.push(param("arm.s"));
+        function
+    }
+
+    /// An edge guarded by a kind test for a string kind passes a string box
+    /// (rule 3; the dynamic concatenation of AZ-0343): the parameter of the
+    /// string arm is a string box, the concatenation that reads it is a
+    /// concatenation that may carry a handle (D4), and the tested box itself
+    /// is proved nothing, since the other edge passes it to the error arm. A
+    /// test for a kind that is not a string proves nothing.
+    #[test]
+    fn a_parameter_an_edge_tests_for_a_string_kind_is_a_string_box() {
+        let function = dynamic_concatenation("bone");
+        let plan = string_plan(&function);
+        assert_eq!(plan.strings, BTreeSet::from(["ba", "arm.s", "c"]));
+        assert_eq!(plan.concatenations, BTreeSet::from(["c"]));
+        assert!(plan.managed.contains("c"));
+        assert!(plan.exits.contains("concat"));
+
+        let mut other = dynamic_concatenation("bone");
+        other.blocks[0].instrs[5] = kind_test("k17", "bone", Kind::Int);
+        let plan = string_plan(&other);
+        assert_eq!(plan.strings, BTreeSet::from(["ba"]));
+        assert!(plan.concatenations.is_empty());
     }
 
     /// A loop header is what its two edges pass: a string box when its back
