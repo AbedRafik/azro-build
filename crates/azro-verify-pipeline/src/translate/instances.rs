@@ -324,8 +324,9 @@ impl<'a> Builder<'a> {
     /// then the service raises the error 19 at run time with the text the
     /// runtime uses for a method a kind does not have. A box the IR states to
     /// be of another managed kind (a list, a dict, a tuple, a class box, a
-    /// built string) keeps the refusal of a call whose callee is not a name:
-    /// the rule V16 e of the verifier admits an instance form on no such box.
+    /// built string) is taken as it is and reaches R50 the same way
+    /// (AZ-0358): the rule V16 e of the verifier admits the call alone on
+    /// such a box.
     /// `receiver` is the object of the call, when the call evaluated it
     /// already (AZ-0171): it is never evaluated twice.
     #[allow(clippy::too_many_arguments)]
@@ -346,12 +347,6 @@ impl<'a> Builder<'a> {
             Some(instance) => instance,
             None => self.expr(object, script)?,
         };
-        if !self.instances.contains_key(&receiver)
-            && !self.unstated_box(&receiver)
-            && self.stated_other_kind(&receiver)
-        {
-            return Err(Outside::new("a call whose callee is not a name", span));
-        }
         if self.explicit {
             return Err(Outside::new(
                 &managed_refusal(
@@ -428,17 +423,6 @@ impl<'a> Builder<'a> {
             Type::Dynamic,
             span,
         ))
-    }
-    /// Whether `value` is a box the IR states to be of a managed kind other
-    /// than an instance (AZ-0353): a list, a dict, a tuple, a class box or a
-    /// built string. The rule V16 e of the verifier refuses an instance form
-    /// on such a box, so the translation keeps its refusal there.
-    fn stated_other_kind(&self, value: &ValueId) -> bool {
-        self.is_list(value)
-            || self.is_dict(value)
-            || self.tuples.contains(value)
-            || self.class_boxes.contains_key(value)
-            || self.built_strings.contains(value)
     }
     /// A class declared at the top level of the file (AZ-0158):
     /// `%c = class.new @K, [%b]`, the base read as the local of the body,

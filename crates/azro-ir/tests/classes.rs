@@ -10,10 +10,10 @@
 //! parameter is not `dynamic`, a method or a field declared twice; a
 //! `class.new` that names no class of the module or takes a base that is no
 //! box; an instance form on a value that is no box, with an argument or a
-//! stored value that is no box, or with an empty name; an instance form on a
-//! box the IR states to be of another managed kind (V14); a written result
-//! type other than `dynamic` (R1); and one of the forms without an `err`
-//! block (V6).
+//! stored value that is no box, or with an empty name; a get and a set on a
+//! box the IR states to be of another managed kind (V14), a call alone being
+//! admitted on such a box (AZ-0358); a written result type other than
+//! `dynamic` (R1); and one of the forms without an `err` block (V6).
 
 use azro_ir::kinds;
 use azro_ir::managed::{is_managed_instruction, managed_functions};
@@ -888,6 +888,108 @@ fn an_instance_form_on_a_box_of_another_managed_kind_is_refused() {
         error
             .message
             .contains("dict.len takes a dict for the dict and got an instance box"),
+        "{error}"
+    );
+}
+
+/// A call alone is admitted on a box of another stated managed kind (AZ-0358;
+/// the decision (B-69)): the result of `instance.call` is `dynamic` and no
+/// rule types it, so the call reaches R50, which raises the error 19 at run
+/// time for a kind that holds no such method. A get and a set on the same box
+/// keep the refusal of V14 with their text.
+#[test]
+fn a_call_alone_is_admitted_on_a_box_of_another_managed_kind() {
+    let dict = || {
+        ins(
+            Some("b"),
+            Some(Type::Dynamic),
+            Op::DictNew {
+                keys: vec![],
+                values: vec![],
+            },
+        )
+    };
+    let call = |instrs: &mut Vec<Instruction>| {
+        instrs.push(ins(
+            Some("r"),
+            Some(Type::Dynamic),
+            Op::InstanceCall {
+                instance: v("b"),
+                name: "upper".to_owned(),
+                args: vec![v("kb")],
+            },
+        ));
+    };
+    // The call on a dict box verifies, with an err block (V6: the call raises).
+    let mut instrs = vec![dict()];
+    instrs.extend(int_box("k", 1));
+    call(&mut instrs);
+    verify_module(&with_body(instrs, true))
+        .unwrap_or_else(|error| panic!("a call on a dict box verifies: {error}"));
+    // Every other stated managed kind too: a list, a tuple, a class box and a
+    // built string (the text of the int box).
+    for producer in [
+        Op::ListNew { elements: vec![] },
+        Op::TupleNew { elements: vec![] },
+        Op::ClassNew {
+            class: ClassName::from("Point"),
+            base: None,
+        },
+    ] {
+        let mut instrs = vec![ins(Some("b"), Some(Type::Dynamic), producer)];
+        instrs.extend(int_box("k", 1));
+        call(&mut instrs);
+        verify_module(&with_body(instrs, true)).unwrap_or_else(|error| {
+            panic!("a call on a box of another stated managed kind verifies: {error}")
+        });
+    }
+    let mut instrs = int_box("k", 1);
+    instrs.push(ins(
+        Some("b"),
+        Some(Type::Dynamic),
+        Op::ValueText { operand: v("kb") },
+    ));
+    call(&mut instrs);
+    verify_module(&with_body(instrs, true))
+        .unwrap_or_else(|error| panic!("a call on a built string verifies: {error}"));
+    // A get on the same dict box is still refused, with its text.
+    let mut instrs = vec![dict()];
+    instrs.push(ins(
+        Some("r"),
+        Some(Type::Dynamic),
+        Op::InstanceGet {
+            instance: v("b"),
+            name: "upper".to_owned(),
+        },
+    ));
+    let error = error_of(&with_body(instrs, true));
+    assert_eq!(error.id, "V14", "{error}");
+    assert!(
+        error.message.contains(
+            "instance.get takes an instance for the instance and got a dict box: %b is defined by \
+             dict.new"
+        ),
+        "{error}"
+    );
+    // A set too.
+    let mut instrs = vec![dict()];
+    instrs.extend(int_box("k", 1));
+    instrs.push(ins(
+        None,
+        None,
+        Op::InstanceSet {
+            instance: v("b"),
+            name: "upper".to_owned(),
+            value: v("kb"),
+        },
+    ));
+    let error = error_of(&with_body(instrs, true));
+    assert_eq!(error.id, "V14", "{error}");
+    assert!(
+        error.message.contains(
+            "instance.set takes an instance for the instance and got a dict box: %b is defined by \
+             dict.new"
+        ),
         "{error}"
     );
 }
