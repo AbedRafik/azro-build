@@ -1055,6 +1055,17 @@ struct Builder<'a> {
     /// being no string box on its rules; the concatenation, the comparison
     /// and the interpolation join them never ([`Self::is_proven_string`]).
     loaded_strings: HashSet<ValueId>,
+    /// The kinds of every local the module body binds, by name (AZ-0361, T5):
+    /// the type of each value bound to the name, without repetition and at
+    /// most three of them, `dynamic` for a value that is no scalar and no
+    /// string. The module body alone fills it; [`Builder::note_binding`] does.
+    /// A binding bound to an `int` and to a `str` alone is published as their
+    /// union ([`Builder::locals`]).
+    binding_kinds: HashMap<String, Vec<Type>>,
+    /// The boxes of the module-level bindings of two kinds, an `int` and a
+    /// `str`, that a function reads (AZ-0361): the left operand of the binary
+    /// operations the member dispatch takes ([`Builder::member_dispatch`]).
+    union_loads: HashSet<ValueId>,
     /// The values the translation knows to be lists at run time although
     /// their type is `dynamic`: the results of a list literal (AZ-0099,
     /// slice 4b) and of a call of a callee annotated `-> list` (AZ-0320). A
@@ -1307,6 +1318,8 @@ impl<'a> Builder<'a> {
             built_strings: HashSet::new(),
             string_paths: string_paths::StringPaths::default(),
             loaded_strings: HashSet::new(),
+            binding_kinds: HashMap::new(),
+            union_loads: HashSet::new(),
             lists,
             tuples: HashSet::new(),
             dicts,
