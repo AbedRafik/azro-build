@@ -191,7 +191,7 @@ struct Concatenation {
 
 /// The operand of a concatenation the string analysis decides unproved.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Unproved {
+pub(super) enum Unproved {
     Left,
     Right,
 }
@@ -204,6 +204,71 @@ struct Argument {
     number: usize,
     what: String,
     span: Span,
+}
+
+/// A use of a string service on a box (AZ-0359; the decision (B-78)): the
+/// service is emitted on the box as the function is translated, and whether
+/// the box is a string box on every path is decided once the function is
+/// built. A box the function proves keeps the service as it is; any other
+/// takes a kind test on the box ([`Builder::dynamic_service`]).
+pub(super) enum ServiceForm {
+    /// `str.len` on `string`: R54 behind the test, `list.len` on the other arm.
+    Len {
+        string: ValueId,
+    },
+    /// `str.get` on `string` at `index`: R52 behind the test, `list.get` on
+    /// the other arm.
+    Index {
+        string: ValueId,
+        index: ValueId,
+    },
+    /// `str.repeat` on `string` with the `int` count: replaced by the dynamic
+    /// arithmetic `dyn.binop AZOP_MUL` (R12), which decides by both kinds.
+    Repeat {
+        string: ValueId,
+        count: ValueId,
+        count_is_lhs: bool,
+    },
+    /// A comparison row of `lhs` and `rhs` as the source writes them, whose
+    /// unproved operand is on the side `unproved`: the row on the string arm,
+    /// `raise.type` with the code `code` on the other arm.
+    Compare {
+        code: OperatorCode,
+        lhs: ValueId,
+        rhs: ValueId,
+        unproved: Unproved,
+    },
+}
+
+impl ServiceForm {
+    /// The box the kind test reads.
+    fn operand(&self) -> &ValueId {
+        match self {
+            Self::Len { string }
+            | Self::Index { string, .. }
+            | Self::Repeat { string, .. } => string,
+            Self::Compare { lhs, rhs, unproved, .. } => unproved.split(lhs, rhs).0,
+        }
+    }
+}
+
+/// A use of a string service on a box, with the result of the service.
+struct ServiceUse {
+    result: ValueId,
+    form: ServiceForm,
+    span: Span,
+}
+
+/// The code of R10 of a comparison, as the source writes it with `op`.
+pub(super) fn comparison_code(op: azro_ast::BinOp) -> OperatorCode {
+    match op {
+        azro_ast::BinOp::Eq => OperatorCode::Eq,
+        azro_ast::BinOp::Ne => OperatorCode::Ne,
+        azro_ast::BinOp::Lt => OperatorCode::Lt,
+        azro_ast::BinOp::Le => OperatorCode::Le,
+        azro_ast::BinOp::Gt => OperatorCode::Gt,
+        _ => OperatorCode::Ge,
+    }
 }
 
 /// The values the rules 5 and 6 decide, and the facts of the rules 2 and 4
@@ -229,6 +294,9 @@ pub(super) struct StringPaths {
     /// The box arguments of parameters annotated `str`, decided when the
     /// function is built.
     arguments: Vec<Argument>,
+    /// The uses of a string service on a box (AZ-0359), decided when the
+    /// function is built.
+    services: Vec<ServiceUse>,
 }
 
 impl StringPaths {
@@ -384,6 +452,13 @@ impl Builder<'_> {
         self.string_paths.closed.push(loop_strings);
     }
 
+    /// A use of a string service on a box (AZ-0359): `result` is defined by
+    /// the service `form` names on the box; whether the box is a string box
+    /// on every path is decided when the function is built.
+    pub(super) fn note_string_service(&mut self, result: ValueId, form: ServiceForm, span: Span) {
+        self.string_paths.services.push(ServiceUse { result, form, span });
+    }
+
     /// The concatenation of a string with a box ([`Builder::string_concatenation`]),
     /// its two operand boxes and the span of the `+`: whether the string
     /// analysis proves each box a string box on every edge of the function is
@@ -440,11 +515,15 @@ impl Builder<'_> {
 
 impl StringPaths {
     fn resolve(&mut self, builder: &mut Builder<'_>) -> Result<(), Outside> {
-        self.resolve_loops(builder)?;
+        let settled = self.resolve_loops(builder)?;
+        // The string services on a box take their kind test before the
+        // concatenations are decided, since the result of a dynamic index is
+        // a string box no longer (AZ-0359).
+        self.dynamic_services(builder, &settled)?;
         self.refuse_unproven_boxes(builder)
     }
 
-    fn resolve_loops(&mut self, builder: &Builder<'_>) -> Result<(), Outside> {
+    fn resolve_loops(&mut self, builder: &Builder<'_>) -> Result<HashMap<ValueId, bool>, Outside> {
         let mut settled: HashMap<ValueId, bool> = HashMap::new();
         for loopy in &self.closed {
             for value in loopy.head.iter().chain(&loopy.exit) {
@@ -486,6 +565,29 @@ impl StringPaths {
             }
         }
         self.uses.clear();
+        Ok(settled)
+    }
+
+    /// The string services on a box, once the function is built (AZ-0359):
+    /// a box the rules prove a string box on every path, and that no
+    /// two-kind binding loads, keeps its service; every other takes the
+    /// dynamic form of its service ([`Builder::dynamic_service`]). The uses
+    /// are answered in the order of the source, so a use of the result of an
+    /// earlier one is decided on the form that one took.
+    fn dynamic_services(
+        &mut self,
+        builder: &mut Builder<'_>,
+        settled: &HashMap<ValueId, bool>,
+    ) -> Result<(), Outside> {
+        let uses = std::mem::take(&mut self.services);
+        for r#use in &uses {
+            let operand = r#use.form.operand();
+            let proved = !builder.union_loads.contains(operand)
+                && self.proof(builder, operand, Some(settled)) == Proof::Yes;
+            if !proved {
+                builder.dynamic_service(r#use)?;
+            }
+        }
         Ok(())
     }
 
@@ -741,6 +843,263 @@ impl Builder<'_> {
     }
 }
 
+/// The string kind tests of `tested` (AZ-0359): two `kind.test`, for
+/// `AZVK_STR_STATIC` and for `AZVK_STR`, and their `bor`; the `bor` ends the
+/// vector.
+fn string_tests(builder: &mut Builder<'_>, tested: &ValueId, at: &Instruction) -> Vec<Instruction> {
+    let loc = at.loc;
+    let mut tests = Vec::with_capacity(3);
+    for kind in [Kind::StrStatic, Kind::Str] {
+        let test = builder.fresh_value("t");
+        builder.types.insert(test.clone(), Type::Bool);
+        tests.push(Instruction {
+            result: Some(test.clone()),
+            ty: Some(Type::Bool),
+            op: Op::KindTest {
+                operand: tested.clone(),
+                kind,
+            },
+            loc,
+        });
+        if kind == Kind::Str {
+            let either = builder.fresh_value("t");
+            builder.types.insert(either.clone(), Type::Bool);
+            tests.push(Instruction {
+                result: Some(either.clone()),
+                ty: Some(Type::Bool),
+                op: Op::Binary {
+                    op: BinaryOp::BOr,
+                    lhs: tests[0].result.clone().expect("the first test"),
+                    rhs: test,
+                },
+                loc,
+            });
+        }
+    }
+    tests
+}
+
+impl Builder<'_> {
+    /// The dynamic form of a use of a string service on a box the function
+    /// does not prove a string box (AZ-0359; the decision (B-78)). `len` and
+    /// the index: the block that holds the service keeps its instructions
+    /// before it, then tests the kind byte of the box and branches; the string
+    /// edge reaches a block whose parameter receives the box and which holds
+    /// the service on that parameter, the other edge a block that holds the
+    /// rule of a box of unstated kind on the box (`list.len`, which refuses a
+    /// box that is no list; `list.get`, which the lowering dispatches by
+    /// kind); both jump to a new block whose parameter keeps the name of the
+    /// result and which holds the rest of the former block. The comparison:
+    /// the string arm holds the row on the parameter and the rest of the
+    /// block, the other arm is `raise.type` with the operands in the order of
+    /// the source. The repetition: the `str.repeat` is replaced, where it
+    /// stands, by `dyn.binop AZOP_MUL` on the two boxes.
+    fn dynamic_service(&mut self, r#use: &ServiceUse) -> Result<(), Outside> {
+        let internal = |what: &str| Outside::new(what, r#use.span);
+        let Some((index, at)) = self.blocks.iter().enumerate().find_map(|(index, block)| {
+            block
+                .instrs
+                .iter()
+                .position(|instruction| instruction.result.as_ref() == Some(&r#use.result))
+                .map(|at| (index, at))
+        }) else {
+            return Err(internal(
+                "a string service the translation built is not in the function: an internal error \
+                 of the translation",
+            ));
+        };
+        let former = self.blocks[index].instrs[at].clone();
+        let loc = former.loc;
+        let tested = r#use.form.operand().clone();
+        let tests = string_tests(self, &tested, &former);
+        match &r#use.form {
+            ServiceForm::Repeat {
+                string,
+                count,
+                count_is_lhs,
+            } => {
+                let (count, boxed) = self.box_of(count, Type::Dynamic, r#use.span);
+                let (lhs, rhs) = if *count_is_lhs {
+                    (count, string.clone())
+                } else {
+                    (string.clone(), count)
+                };
+                let block = &mut self.blocks[index];
+                block.instrs.insert(at, boxed);
+                let instruction = &mut block.instrs[at + 1];
+                instruction.op = Op::DynBinop {
+                    op: OperatorCode::Mul,
+                    lhs,
+                    rhs,
+                };
+                instruction.ty = Some(Type::Dynamic);
+                self.built_strings.remove(&r#use.result);
+                return Ok(());
+            }
+            ServiceForm::Compare { code, lhs, rhs, unproved } => {
+                let mut row = former;
+                let Op::Binary { lhs: l, rhs: r, .. } = &mut row.op else {
+                    return Err(internal("a comparison the translation built is not a row"));
+                };
+                let rest = self.blocks[index].instrs.split_off(at);
+                debug_assert!(rest[0].result.as_ref() == Some(&r#use.result));
+                let parameter = self.fresh_value("t");
+                self.types.insert(parameter.clone(), Type::Dynamic);
+                match unproved {
+                    Unproved::Left => *l = parameter.clone(),
+                    Unproved::Right => *r = parameter.clone(),
+                }
+                let string_arm = self.fresh_label();
+                let raise_arm = self.fresh_label();
+                let terminator = std::mem::replace(
+                    &mut self.blocks[index].term,
+                    Terminator::Br {
+                        cond: tests[2].result.clone().expect("the condition"),
+                        then_edge: Edge {
+                            target: string_arm.clone(),
+                            args: vec![tested.clone()],
+                        },
+                        else_edge: Edge {
+                            target: raise_arm.clone(),
+                            args: Vec::new(),
+                        },
+                        loc,
+                    },
+                );
+                self.blocks[index].instrs.extend(tests);
+                if matches!(terminator, Terminator::Ret { .. })
+                    && let Some(values) = self.at_return.remove(&index)
+                {
+                    self.at_return.insert(self.blocks.len(), values);
+                }
+                let mut instrs = Vec::with_capacity(rest.len());
+                instrs.push(row);
+                instrs.extend(rest.into_iter().skip(1));
+                self.blocks.push(Block {
+                    label: string_arm,
+                    params: vec![Param {
+                        name: parameter,
+                        ty: Type::Dynamic,
+                    }],
+                    instrs,
+                    term: terminator,
+                });
+                self.blocks.push(Block {
+                    label: raise_arm,
+                    params: Vec::new(),
+                    instrs: Vec::new(),
+                    term: Terminator::RaiseType {
+                        op: *code,
+                        lhs: lhs.clone(),
+                        rhs: Some(rhs.clone()),
+                        loc,
+                    },
+                });
+                return Ok(());
+            }
+            ServiceForm::Len { .. } | ServiceForm::Index { .. } => {}
+        }
+        let ty = self.type_of(&r#use.result);
+        let rest = self.blocks[index].instrs.split_off(at);
+        debug_assert!(rest[0].result.as_ref() == Some(&r#use.result));
+        let parameter = self.fresh_value("t");
+        self.types.insert(parameter.clone(), Type::Dynamic);
+        let string_arm = self.fresh_label();
+        let other_arm = self.fresh_label();
+        let join = self.fresh_label();
+        let terminator = std::mem::replace(
+            &mut self.blocks[index].term,
+            Terminator::Br {
+                cond: tests[2].result.clone().expect("the condition"),
+                then_edge: Edge {
+                    target: string_arm.clone(),
+                    args: vec![tested.clone()],
+                },
+                else_edge: Edge {
+                    target: other_arm.clone(),
+                    args: Vec::new(),
+                },
+                loc,
+            },
+        );
+        self.blocks[index].instrs.extend(tests);
+        // An arm: the instruction `op` defines a fresh value of the type of
+        // the result, and jumps to the join with it.
+        let arm = |builder: &mut Self, label: Label, params: Vec<Param>, op: Op| {
+            let value = builder.fresh_value("t");
+            builder.types.insert(value.clone(), ty.clone());
+            let jumped = value.clone();
+            builder.blocks.push(Block {
+                label,
+                params,
+                instrs: vec![Instruction {
+                    result: Some(value),
+                    ty: Some(ty.clone()),
+                    op,
+                    loc,
+                }],
+                term: Terminator::Jump {
+                    target: join.clone(),
+                    args: vec![jumped],
+                    loc,
+                },
+            });
+        };
+        let (string, index_value) = match &r#use.form {
+            ServiceForm::Len { string } => (string.clone(), None),
+            ServiceForm::Index { string, index } => (string.clone(), Some(index.clone())),
+            _ => unreachable!("the other forms returned"),
+        };
+        let on_parameter = match &r#use.form {
+            ServiceForm::Len { .. } => Op::StrLen {
+                string: parameter.clone(),
+            },
+            _ => Op::StrGet {
+                string: parameter.clone(),
+                index: index_value.clone().expect("the index"),
+            },
+        };
+        arm(
+            self,
+            string_arm,
+            vec![Param {
+                name: parameter,
+                ty: Type::Dynamic,
+            }],
+            on_parameter,
+        );
+        let on_box = match &r#use.form {
+            ServiceForm::Len { .. } => Op::ListLen { list: string },
+            _ => Op::ListGet {
+                list: string,
+                index: index_value.expect("the index"),
+            },
+        };
+        arm(self, other_arm, Vec::new(), on_box);
+        // The join: its parameter keeps the name of the result, so the rest
+        // of the former block reads it. The `ret` the former block held, and
+        // the final values of the parameters at that return (`at_return`),
+        // are in the join now.
+        if matches!(terminator, Terminator::Ret { .. })
+            && let Some(values) = self.at_return.remove(&index)
+        {
+            self.at_return.insert(self.blocks.len(), values);
+        }
+        self.blocks.push(Block {
+            label: join,
+            params: vec![Param {
+                name: r#use.result.clone(),
+                ty,
+            }],
+            instrs: rest.into_iter().skip(1).collect(),
+            term: terminator,
+        });
+        // The result is a string box on the string arm alone.
+        self.built_strings.remove(&r#use.result);
+        Ok(())
+    }
+}
+
 /// The string plan of the function under construction with what the
 /// translation holds in place of the facts of the module (rules 6 and 9).
 struct Boxes<'f, 'b, 'a> {
@@ -832,7 +1191,12 @@ impl<'f, 'b, 'a> Boxes<'f, 'b, 'a> {
     /// a loop header receives its own parameter back through its back edge,
     /// and the concatenation of a parameter reaches it again.
     fn proof(&self, value: &ValueId, assumed: &mut HashSet<ValueId>) -> Proof {
-        if self.plan.is_string_box(value) || self.builder.loaded_strings.contains(value) {
+        // A two-kind binding loads a box that may hold an `int`: the module
+        // proves nothing of it (AZ-0359).
+        if self.plan.is_string_box(value)
+            || (self.builder.loaded_strings.contains(value)
+                && !self.builder.union_loads.contains(value))
+        {
             return Proof::Yes;
         }
         if self.calls.contains(value) || !assumed.insert(value.clone()) {

@@ -545,6 +545,49 @@ impl<'a> Builder<'a> {
         }
         // The refusal of the domain comes first, then that of a `str` object
         // or of a scalar, as before.
+        // AZ-0359: a box of a kind the translation does not state takes the
+        // string service behind a kind test, and the rule of a box of
+        // unstated kind on the other arm; a `str` key stays `dict.get`.
+        // Decided once the function is built. Inside a `mem explicit`
+        // function the forms below refuse it by name.
+        if !self.explicit
+            && self.is_box(&value)
+            && !self.lists.contains(&value)
+            && !self.tuples.contains(&value)
+        {
+            let read = self.expr(index, script)?;
+            let string_key = self.is_string(&read) || self.type_of(&read) == Type::Str;
+            if string_key {
+                self.dict_domain("an index of a dict by a key", span)?;
+                let key = self.boxed(&read, index.span);
+                return Ok(self.compute_typed(
+                    "t",
+                    Op::DictGet { dict: value, key },
+                    Type::Dynamic,
+                    span,
+                ));
+            }
+            let at = self.int_operand(read, index.span)?;
+            let result = self.compute_typed(
+                "t",
+                Op::StrGet {
+                    string: value.clone(),
+                    index: at.clone(),
+                },
+                Type::Dynamic,
+                span,
+            );
+            self.built_strings.insert(result.clone());
+            self.note_string_service(
+                result.clone(),
+                super::string_paths::ServiceForm::Index {
+                    string: value,
+                    index: at,
+                },
+                span,
+            );
+            return Ok(result);
+        }
         // The index of a string the translation knows is `str.get`
         // (AZ-0164): admitted when proved a string box on every path,
         // refused by name otherwise (AZ-0200); a box of another kind than a

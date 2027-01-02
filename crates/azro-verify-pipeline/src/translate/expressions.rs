@@ -584,6 +584,11 @@ impl<'a> Builder<'a> {
                 && (matches!(op, BinOp::Add) || string_comparison(op).is_some())
             {
                 let other = if beside(&lhs, &rhs) { &rhs } else { &lhs };
+                let unproved = if beside(&lhs, &rhs) {
+                    super::string_paths::Unproved::Right
+                } else {
+                    super::string_paths::Unproved::Left
+                };
                 let kind = if self.lists.contains(other) {
                     Some("a list")
                 } else if self.dicts.contains(other) {
@@ -613,15 +618,32 @@ impl<'a> Builder<'a> {
                 } else {
                     rhs
                 };
-                return Ok(self.compute(
+                // AZ-0359: the box beside the string takes a kind test once
+                // the function is built, unless it proves it a string box;
+                // the other arm is `raise.type` with the operands as written.
+                let row = string_comparison(op).expect("a comparison of strings");
+                let result = self.compute(
                     "t",
                     Op::Binary {
-                        op: string_comparison(op).expect("a comparison of strings"),
-                        lhs,
-                        rhs,
+                        op: row,
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
                     },
                     span,
-                ));
+                );
+                if !self.explicit {
+                    self.note_string_service(
+                        result.clone(),
+                        super::string_paths::ServiceForm::Compare {
+                            code: super::string_paths::comparison_code(op),
+                            lhs,
+                            rhs,
+                            unproved,
+                        },
+                        span,
+                    );
+                }
+                return Ok(result);
             }
             // AZ-0099, slice 4c: an operand that is a box (an element read from
             // a list) beside a scalar operand is unboxed to the type of that

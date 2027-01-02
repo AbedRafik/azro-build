@@ -339,6 +339,24 @@ impl<'a> Builder<'a> {
                     expr.span,
                 ));
             }
+            // AZ-0359: a box (a string the function may prove, or a value of
+            // another kind) takes the string service behind a kind test or
+            // the rule of a list, decided once the function is built. Inside
+            // a `mem explicit` function the forms below refuse it by name.
+            if !self.explicit
+                && (self.type_of(&list) == Type::Str || self.is_box(&list))
+                && !self.lists.contains(&list)
+                && !self.tuples.contains(&list)
+            {
+                let string = self.string_box(&list, expr.span);
+                let length = self.string_len(&string, expr.span)?;
+                self.note_string_service(
+                    length.clone(),
+                    super::string_paths::ServiceForm::Len { string },
+                    expr.span,
+                );
+                return Ok(length);
+            }
             // A string the translation knows counts its scalar values
             // through R54 (AZ-0164): admitted when proved a string box on
             // every path, refused by name otherwise (AZ-0200).
