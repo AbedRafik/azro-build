@@ -1344,12 +1344,14 @@ fn a_unit_in_a_folder_is_spelled_with_a_slash_by_every_diagnostic_of_a_build() {
     let built = azroc(&["build", path, "-o", output.to_str().expect("a UTF-8 path")]);
     let stderr = text(&built.stderr);
     assert_eq!(built.status.code(), Some(1), "{stderr}");
+    // The unit is not the entry: the refusal ends by the consequence of the
+    // program.
     assert!(
         stderr.starts_with("util/text.az:")
             && stderr.contains("\n  in the function `show`\n")
             && stderr.contains(
                 "error: util/text.az: a construct outside the subset the native compiler builds; \
-                 no artifact is built\n",
+                 nothing is built and nothing runs\n",
             ),
         "the translation: {stderr}"
     );

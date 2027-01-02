@@ -27,7 +27,7 @@ mod graph;
 mod walk;
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use graph::{cycles, ordered};
 use walk::walk;
@@ -219,23 +219,25 @@ fn sorted(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
 }
 
 /// The path of a unit in a diagnostic, the entry included: its parts joined
-/// by `/` on every platform, with a leading `/` or `C:/` kept. The discovery
-/// writes the path of a unit under the root of its program this way, and the
+/// by `/` on every platform. The root of a path is written `/` on every
+/// platform too, once, alone or after a prefix (`C:/`); the discovery writes
+/// the path of a unit under the root of its program this way, and the
 /// translation and the commands spell a unit alike through this one function:
 /// a path built with the separator of the platform (`\` on Windows) is
 /// written `util/text.az`.
 pub fn shown(path: &Path) -> String {
     let mut text = String::new();
     for component in path.components() {
-        let part = component.as_os_str().to_string_lossy();
-        if part == "/" {
+        if component == Component::RootDir {
+            // The root of the platform is `\` on Windows: it is `/` here.
             text.push('/');
-        } else {
-            if !text.is_empty() && !text.ends_with('/') {
-                text.push('/');
-            }
-            text.push_str(&part);
+            continue;
         }
+        let part = component.as_os_str().to_string_lossy();
+        if !text.is_empty() && !text.ends_with('/') {
+            text.push('/');
+        }
+        text.push_str(&part);
     }
     text
 }
