@@ -36,7 +36,8 @@ pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
 /// string R52 to R55 (AZ-0164; the decisions (495) and (521)), 1.2 for R56 to
 /// R59 (AZ-0165) and 1.1 for the services R46 to R50 and the code 19 of the
 /// class (AZ-0158): each addition takes a minor version, and so does a
-/// retirement.
+/// retirement. The number of collections R66 takes the minor version 10; the
+/// lowering does not call it.
 pub const ABI_VERSION_1: i32 = 65547;
 
 /// R3, `print` of one value; also the print of a managed string, whose box
