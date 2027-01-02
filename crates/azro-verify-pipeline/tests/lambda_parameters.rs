@@ -109,22 +109,27 @@ fn each_use_of_an_unannotated_parameter_is_the_use_of_a_value_of_unstated_kind()
     );
     assert!(!printed.contains("unbox"), "{printed}");
     assert!(!printed.contains("iadd %a.p"), "{printed}");
-    assert_eq!(printed.matches(" = unbox ").count(), 2, "{printed}");
+    assert_eq!(printed.matches(" = unbox ").count(), 0, "{printed}");
 
     let (_, printed) = &lambdas("nums = [1]\n? nums.filter(x => x % 2 == 0)\n")[0];
-    assert_eq!(
-        printed.matches(" = unbox %x.p -> int").count(),
-        1,
+    // The modulo is dynamic on the box and the boxed `2`; the comparison
+    // of its box with `0` unboxes that box to an `int` (the slice 4b).
+    assert!(
+        printed.contains(" = dyn.binop AZOP_MOD %x.p, "),
         "{printed}"
     );
-    assert!(printed.contains(" = imod %t"), "{printed}");
+    assert!(!printed.contains("imod"), "{printed}");
     assert!(printed.contains(" = ieq %t"), "{printed}");
     assert_eq!(printed.matches(" = unbox ").count(), 1, "{printed}");
 
-    // `x + 1` beside a literal: one unbox, then the addition on ints.
+    // `x + 1` beside a literal: the addition is dynamic on the box and the
+    // boxed literal, with no unboxing.
     let (_, printed) = &lambdas("? [1].map(x => x + 1)\n")[0];
-    assert!(printed.contains(" = unbox %x.p -> int"), "{printed}");
-    assert!(printed.contains(" = iadd %t"), "{printed}");
+    assert!(
+        printed.contains(" = dyn.binop AZOP_ADD %x.p, "),
+        "{printed}"
+    );
+    assert!(!printed.contains("unbox"), "{printed}");
 
     // The list literal takes the box as it is.
     let (_, printed) = &lambdas("? [1].map(x => [x, x])\n")[0];
