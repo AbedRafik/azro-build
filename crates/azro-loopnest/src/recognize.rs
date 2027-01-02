@@ -682,7 +682,9 @@ impl<'a> Recognizer<'a> {
             | Op::StrUpper { .. }
             | Op::StrSplit { .. }
             | Op::StrFind { .. }
-            | Op::StrOrd { .. } => Err(at!(Unsupported)),
+            | Op::StrOrd { .. }
+            | Op::IntChr { .. }
+            | Op::IntHex { .. } => Err(at!(Unsupported)),
             | Op::DictKeys { .. }
             | Op::TypeName { .. }
             | Op::StrParseInt { .. }

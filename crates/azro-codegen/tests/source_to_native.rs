@@ -1285,10 +1285,12 @@ fn a_slice_of_a_list_parameter_inside_a_function_is_a_copy() {
 /// `syntax_match_wildcard_guard` joined L0 (AZ-0217: the three missing forms
 /// of a `match` — a guard on an arm, several patterns in an arm and the
 /// wildcard — against recordings written from the rule of the reference).
+/// `builtin_chr_hex` joined L1 (AZ-0342: `chr(n)` and `hex(n)` through R64 and R65,
+/// against a recording written from the contract).
 #[test]
 fn the_accepted_cases_are_the_cases_the_inventory_does_not_refuse() {
     assert_eq!(ACCEPTED.len(), 54);
-    assert_eq!(source::ACCEPTED_L1.len(), 95);
+    assert_eq!(source::ACCEPTED_L1.len(), 96);
 }
 
 macro_rules! refused {

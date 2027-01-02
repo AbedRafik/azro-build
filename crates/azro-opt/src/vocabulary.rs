@@ -148,6 +148,8 @@ pub fn instruction_family(instruction: &Instruction) -> &'static str {
         | Op::StrSplit { .. }
         | Op::StrFind { .. }
         | Op::StrOrd { .. }
+        | Op::IntChr { .. }
+        | Op::IntHex { .. }
         | Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }

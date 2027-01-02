@@ -561,6 +561,7 @@ fn operands(op: &Op) -> Vec<&ValueId> {
         StrSlice { string, start, stop, step } => vec![string, start, stop, step],
         StrLen { string } | StrUpper { string } => vec![string],
         StrOrd { string } => vec![string],
+        IntChr { operand } | IntHex { operand } => vec![operand],
         StrSplit { string, separator } | StrFind { string, needle: separator } => {
             vec![string, separator]
         }

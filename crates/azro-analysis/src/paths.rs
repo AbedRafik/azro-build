@@ -649,6 +649,9 @@ fn execute(path: &mut Path, instr: &Instruction, prover: &mut Prover, calls: &mu
         Op::StrFind { .. } => Some(Sym::Tainted("str.find".to_owned())),
         // The code point of the first scalar value (AZ-0325): opaque here too.
         Op::StrOrd { .. } => Some(Sym::Tainted("str.ord".to_owned())),
+        // The string of a code point and the hexadecimal of an int (AZ-0342): opaque here too.
+        Op::IntChr { .. } => Some(Sym::Tainted("int.chr".to_owned())),
+        Op::IntHex { .. } => Some(Sym::Tainted("int.hex".to_owned())),
         // The conversions of the built-ins (AZ-0165): boxes the analysis does not model.
         Op::DictKeys { .. } => Some(Sym::Tainted("dict.keys".to_owned())),
         Op::TypeName { .. } => Some(Sym::Tainted("type.name".to_owned())),

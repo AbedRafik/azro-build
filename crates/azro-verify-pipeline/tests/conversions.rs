@@ -153,3 +153,29 @@ fn ord_is_the_code_point_of_the_first_scalar_value() {
     assert!(refusal("? ord(1)\n").contains("`ord` of"));
     assert!(refusal("? ord(\"a\", \"b\")\n").contains("where it takes one"));
 }
+
+/// `chr(n)` and `hex(n)` are `int.chr` and `int.hex` (AZ-0342): a literal, an
+/// `int` binding, an `int` parameter and a box of the file take the services,
+/// which refuse a box of another kind at run time, and the verifier admits the
+/// forms. An operand of another kind, a wrong count of arguments and a call
+/// inside a `mem explicit` function, which would build a managed string, are
+/// refused by name.
+#[test]
+fn chr_and_hex_are_the_forms_of_an_int_box() {
+    let module = translated(
+        "? chr(65)\nn = 255\n? hex(n)\nfn f(c)\n    ? chr(c)\n    ? hex(c)\nf(233)\n\
+         xs = [65, 1]\n? chr(xs[0])\n? hex(xs[1])\n",
+    )
+    .expect("translates");
+    verify_module(&module).expect("the verifier admits it");
+    assert_eq!(count(&module, "IntChr"), 3);
+    assert_eq!(count(&module, "IntHex"), 3);
+    assert!(refusal("? chr(\"A\")\n").contains("`chr` of"));
+    assert!(refusal("? hex(1.5)\n").contains("`hex` of"));
+    assert!(refusal("? hex(true)\n").contains("`hex` of"));
+    assert!(refusal("? chr(null)\n").contains("`chr` of"));
+    assert!(refusal("? chr(65, 1)\n").contains("where it takes one"));
+    assert!(refusal("? hex()\n").contains("where it takes one"));
+    let explicit = "fn f() mem explicit -> int:\n    ? hex(255)\n    return 1\n? f()\n";
+    assert!(refusal(explicit).contains("E-MEM-MANAGED"));
+}

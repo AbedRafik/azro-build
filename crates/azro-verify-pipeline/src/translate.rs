@@ -377,8 +377,9 @@ use names::{assigned_in, bindings_of, uses_of, uses_of_expression};
 
 pub use imports::{BoundImports, Imported, imported, is_known_module};
 use imports::{
-    FILTER, FLOAT_CONVERSION, INT_CONVERSION, LEN, LIST, MAP, MATH, ORD, PI, PRINT, RANGE, RELEASE,
-    SQRT, STR_CONVERSION, SUM, TYPE_NAME, is_range, module_calls, names_of, quoted_list, verb_of,
+    CHR, FILTER, FLOAT_CONVERSION, HEX, INT_CONVERSION, LEN, LIST, MAP, MATH, ORD, PI, PRINT,
+    RANGE, RELEASE, SQRT, STR_CONVERSION, SUM, TYPE_NAME, is_range, module_calls, names_of,
+    quoted_list, verb_of,
 };
 pub use top_level::{
     EXPORT_KIND, EXPORT_OF_IMPORT, EXPORT_UNKNOWN, ExportNames, describe_export_at,

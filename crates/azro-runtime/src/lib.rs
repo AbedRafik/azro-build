@@ -69,7 +69,9 @@ pub use strings::{
     azro_str_split, azro_str_upper,
 };
 
-pub use conversions::{azro_str_parse_float, azro_str_parse_int, azro_type_name};
+pub use conversions::{
+    azro_int_chr, azro_int_hex, azro_str_parse_float, azro_str_parse_int, azro_type_name,
+};
 pub use dict_keys::azro_dict_keys;
 
 use std::ffi::c_void;
@@ -88,8 +90,10 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// to R59 (AZ-0165) are additions too: the marker takes a second one, the
 /// services R52 to R55 of a string (AZ-0164; the decisions (495) and (521)) a
 /// third, and the methods of a string R60 to R62 (AZ-0171; the decision
-/// (542)) a fourth, and the code point of a string R63 (AZ-0325) a fifth.
-pub const ABI_MINOR_VERSION: i32 = 5;
+/// (542)) a fourth, the code point of a string R63 (AZ-0325) a fifth, and the
+/// string of a code point and the hexadecimal of an int R64 and R65 (AZ-0342)
+/// a sixth.
+pub const ABI_MINOR_VERSION: i32 = 6;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -5536,10 +5540,13 @@ mod tests {
         // and (521)): the marker took the minor version 3, after 2 for R56
         // to R59 (AZ-0165): the order of the merges decided the number. The
         // methods of a string, R60 to R62, are additions (AZ-0171; the
-        // decision (542)): the marker takes the minor version 4.
-        assert_eq!(ABI_VERSION_1, 65541);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 5));
-        assert_eq!(azro_abi_version_1, 65541);
+        // decision (542)) a fourth, the code point of a string R63 (AZ-0325) a
+        // fifth, and R64 and R65 (AZ-0342) a sixth.
+        // The string of a code point and the hexadecimal of an int, R64 and
+        // R65 (AZ-0342): the marker takes the minor version 6.
+        assert_eq!(ABI_VERSION_1, 65542);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 6));
+        assert_eq!(azro_abi_version_1, 65542);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 

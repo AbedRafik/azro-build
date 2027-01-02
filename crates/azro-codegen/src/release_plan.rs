@@ -1054,6 +1054,8 @@ fn raises(op: &azro_ir::Op) -> bool {
             | Op::StrSplit { .. }
             | Op::StrFind { .. }
             | Op::StrOrd { .. }
+            | Op::IntChr { .. }
+            | Op::IntHex { .. }
             | Op::ListGet { .. }
             | Op::ListSet { .. }
             | Op::ListAppend { .. }
@@ -1320,6 +1322,7 @@ fn reads(op: &Op) -> Vec<&ValueId> {
         } => vec![string, start, stop, step],
         Op::StrLen { string } | Op::StrUpper { string } => vec![string],
         Op::StrOrd { string } => vec![string],
+        Op::IntChr { operand } | Op::IntHex { operand } => vec![operand],
         Op::StrSplit { string, separator }
         | Op::StrFind {
             string,
@@ -1622,6 +1625,9 @@ fn handle_store(
         (Op::StrUpper { .. } | Op::StrSplit { .. }, _) => Some(false),
         (Op::DictKeys { .. }, _) => Some(false),
         (Op::TypeName { .. }, _) => Some(false),
+        // The string of a code point and the hexadecimal of an int register a
+        // new handle at each of their executions (AZ-0342).
+        (Op::IntChr { .. } | Op::IntHex { .. }, _) => Some(false),
         (Op::DynCall { .. }, _) => Some(true),
         (
             Op::ListNew { .. }

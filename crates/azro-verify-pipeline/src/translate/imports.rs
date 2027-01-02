@@ -37,6 +37,12 @@ pub(super) const TYPE_NAME: &str = "type";
 /// scalar value of the string (R63).
 pub(super) const ORD: &str = "ord";
 
+/// The built-ins `chr` and `hex` (AZ-0342): `chr(n)` is the string of the
+/// UTF-8 encoding of the code point (R64) and `hex(n)` the `0x` of the
+/// lowercase hexadecimal of the magnitude (R65).
+pub(super) const CHR: &str = "chr";
+pub(super) const HEX: &str = "hex";
+
 /// The built-in `len` (AZ-0099, slice 4b): the length of a list the
 /// translation knows is the service R24; of any other value it stays a call
 /// of a built-in function, which no service answers.
@@ -59,6 +65,8 @@ const BUILTINS: &[&str] = &[
     STR_CONVERSION,
     TYPE_NAME,
     ORD,
+    CHR,
+    HEX,
     RELEASE,
     RANGE,
 ];

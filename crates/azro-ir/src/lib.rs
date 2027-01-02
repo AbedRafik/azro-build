@@ -711,6 +711,21 @@ pub enum Op {
     /// collects. Raises: the error edge of the error 17 for an empty string
     /// and of the refusal of a box of another kind.
     StrOrd { string: ValueId },
+    /// `int.chr %n -> dynamic` (AZ-0342): the string box of the UTF-8 encoding
+    /// of the code point of the `int` box `%n`, through R64, as a new managed
+    /// string box `AZVK_STR` built as `type.name` builds its result; the handle
+    /// is released on every exit of the function. Raises: the error edge of the
+    /// refusal of a box of another kind, of the error 9 for a code point outside
+    /// `0..=0x10FFFF` or a surrogate, of an exhausted heap and of a target
+    /// without a heap.
+    IntChr { operand: ValueId },
+    /// `int.hex %n -> dynamic` (AZ-0342): `0x` and the lowercase hexadecimal of
+    /// the magnitude of the `int` box `%n`, a leading `-` for a negative value,
+    /// through R65, as a new managed string box `AZVK_STR` whose handle is
+    /// released on every exit of the function. Raises: the error edge of the
+    /// refusal of a box of another kind, of an exhausted heap and of a target
+    /// without a heap.
+    IntHex { operand: ValueId },
 }
 
 impl Op {

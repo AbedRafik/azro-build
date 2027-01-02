@@ -8,8 +8,8 @@
 
 use crate::err;
 use crate::{
-    AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH, azro_str_find, azro_str_ord, azro_str_split,
-    azro_str_upper, kind,
+    AzroThread, AzroValue, DEFAULT_MAX_CALL_DEPTH, azro_int_chr, azro_int_hex, azro_str_find,
+    azro_str_ord, azro_str_split, azro_str_upper, kind,
 };
 
 fn static_box(text: &[u8]) -> AzroValue {
@@ -432,4 +432,163 @@ fn the_code_point_of_the_first_scalar_value_is_recorded() {
         unsafe { azro_str_ord(&mut ctx, &static_box(b"abc"), std::ptr::null_mut()) },
         err::INTERNAL
     );
+}
+
+/// R64 and R65 (AZ-0342) need no heap for what they refuse: a box of another
+/// kind is the type error `expected int, got <type>`, a code point outside
+/// `0..=0x10FFFF` or a surrogate is the value error of the retired interpreter
+/// with the code point as given, a null pointer, the all-zero box and a null
+/// `out` are an internal error, and nothing is written in any case.
+#[test]
+fn a_code_point_and_an_int_refuse_a_box_of_another_kind_and_a_code_point_out_of_range() {
+    let mut ctx = AzroThread::new(DEFAULT_MAX_CALL_DEPTH);
+    let mut out = out_slot();
+    let bool_ = AzroValue {
+        meta: u64::from(kind::BOOL),
+        payload: 1,
+    };
+    for service in [azro_int_chr, azro_int_hex] {
+        for (other, expected) in [
+            (static_box(b"65"), "expected int, got str"),
+            (bool_, "expected int, got bool"),
+        ] {
+            // SAFETY: `ctx` is a live thread state; the operand is a borrowed
+            // box and `out` the caller's slot.
+            assert_eq!(
+                (
+                    unsafe { service(&mut ctx, &other, &mut out) },
+                    ctx.text.as_str()
+                ),
+                (err::TYPE, format!("type error: {expected}").as_str()),
+                "{expected}"
+            );
+            assert_eq!((out.meta, out.payload), (0x1234, 0x5678));
+        }
+        // SAFETY: as above; the pointer is null, the box is the all-zero box,
+        // and `out` is null: three internal errors.
+        assert_eq!(
+            unsafe { service(&mut ctx, std::ptr::null(), &mut out) },
+            err::INTERNAL
+        );
+        let zero = AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        assert_eq!(unsafe { service(&mut ctx, &zero, &mut out) }, err::INTERNAL);
+        assert_eq!(
+            unsafe { service(&mut ctx, &int_box(1), std::ptr::null_mut()) },
+            err::INTERNAL
+        );
+        assert_eq!((out.meta, out.payload), (0x1234, 0x5678));
+    }
+    for (code_point, expected) in [
+        (-1, "chr() arg out of range: -1"),
+        (1_114_112, "chr() arg out of range: 1114112"),
+        (55_296, "chr() arg out of range: 55296"),
+        (57_343, "chr() arg out of range: 57343"),
+        (i64::MAX, "chr() arg out of range: 9223372036854775807"),
+    ] {
+        // SAFETY: `ctx` is a live thread state; the operand is a borrowed box
+        // and `out` the caller's slot.
+        assert_eq!(
+            (
+                unsafe { azro_int_chr(&mut ctx, &int_box(code_point), &mut out) },
+                ctx.text.as_str()
+            ),
+            (err::VALUE, format!("value error: {expected}").as_str()),
+            "{code_point}"
+        );
+        assert_eq!((out.meta, out.payload), (0x1234, 0x5678));
+    }
+}
+
+/// R64 and R65 on a thread bound to the managed heap: the UTF-8 encoding of
+/// an ASCII, a two-, a three- and a four-byte code point, and `0x` with the
+/// lowercase hexadecimal of the magnitude, negative with a leading `-`; each
+/// result is a managed string box rooted once, carrying its length, and the
+/// release of its handle roots nothing.
+#[cfg(all(unix, feature = "managed-heap"))]
+#[test]
+fn the_utf8_encoding_of_a_code_point_and_the_hexadecimal_of_an_int_are_built() {
+    use crate::heap;
+
+    /// A thread bound as the mutator of the heap of the process, which
+    /// starts once.
+    fn bound() -> Box<AzroThread> {
+        static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        assert!(
+            *STARTED.get_or_init(|| heap::initialize(8 * 1024 * 1024).is_ok()),
+            "the heap starts"
+        );
+        let mut ctx = Box::new(AzroThread::new(DEFAULT_MAX_CALL_DEPTH));
+        heap::bind(&mut ctx).expect("the thread binds");
+        ctx
+    }
+
+    /// The service on the box of `value`, its bytes, then the release.
+    fn built(
+        ctx: &mut AzroThread,
+        service: unsafe extern "C" fn(*mut AzroThread, *const AzroValue, *mut AzroValue) -> i32,
+        value: i64,
+    ) -> Vec<u8> {
+        let before = ctx.roots().live_slots();
+        let mut out = out_slot();
+        // SAFETY: `ctx` is live and bound; the operand is a box and `out` ours.
+        let status = unsafe { service(ctx, &int_box(value), &mut out) };
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        assert_eq!(out.kind(), kind::STR, "a managed string box");
+        assert_eq!(ctx.roots().live_slots(), before + 1, "one handle is rooted");
+        let bytes =
+            heap::with_string_handle(ctx, out.payload, <[u8]>::to_vec).expect("the string reads");
+        assert_eq!(
+            (out.meta >> 8) as usize,
+            bytes.len(),
+            "the box carries its length"
+        );
+        // SAFETY: `ctx` is live and bound; the payload names a live slot.
+        assert_eq!(
+            unsafe { crate::azro_rt_release_handle(ctx, out.payload) },
+            err::OK,
+            "{}",
+            ctx.text
+        );
+        assert_eq!(
+            ctx.roots().live_slots(),
+            before,
+            "the release roots nothing"
+        );
+        bytes
+    }
+
+    let mut ctx = bound();
+    for (code_point, expected) in [
+        (0, &b"\x00"[..]),
+        (65, b"A"),
+        (127, b"\x7F"),
+        (233, "\u{E9}".as_bytes()),
+        (0x7FF, "\u{7FF}".as_bytes()),
+        (0x20AC, "\u{20AC}".as_bytes()),
+        (65_535, "\u{FFFF}".as_bytes()),
+        (65_536, "\u{10000}".as_bytes()),
+        (0x10FFFF, "\u{10FFFF}".as_bytes()),
+    ] {
+        assert_eq!(
+            built(&mut ctx, azro_int_chr, code_point),
+            expected,
+            "{code_point}"
+        );
+    }
+    for (value, expected) in [
+        (0, &b"0x0"[..]),
+        (9, b"0x9"),
+        (10, b"0xa"),
+        (255, b"0xff"),
+        (4096, b"0x1000"),
+        (i64::MAX, b"0x7fffffffffffffff"),
+        (-1, b"-0x1"),
+        (-255, b"-0xff"),
+        (i64::MIN, b"-0x8000000000000000"),
+    ] {
+        assert_eq!(built(&mut ctx, azro_int_hex, value), expected, "{value}");
+    }
 }

@@ -49,6 +49,9 @@ pub(super) fn raises(op: &Op) -> bool {
         | Op::StrSplit { .. }
         | Op::StrFind { .. }
         | Op::StrOrd { .. }
+        // R64 and R65 return a status too (AZ-0342).
+        | Op::IntChr { .. }
+        | Op::IntHex { .. }
         | Op::ListGet { .. }
         | Op::ListSet { .. }
         | Op::ListAppend { .. } => true,
