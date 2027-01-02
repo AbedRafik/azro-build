@@ -20,8 +20,8 @@
 //! `str` (AZ-0324), and the arithmetic on two operands of known types with
 //! no row for them (`1 + "a"`, a static error of the contract).
 
-use azro_ir::Op;
 use azro_ir::verify::verify_module as verify_typed_ir;
+use azro_ir::{Op, Type};
 use azro_verify_pipeline::{
     MODULE_BODY, TranslateError, TranslatedModule, TranslationDiagnostic,
     translate_module_with_ownership, verify_module,
@@ -40,9 +40,11 @@ fn translated(source: &str) -> Result<TranslatedModule, TranslateError> {
 fn admitted(source: &str) -> TranslatedModule {
     let module =
         translated(source).unwrap_or_else(|error| panic!("{source:?}: refused: {error:?}"));
+    let verdict = verify_typed_ir(&module.module);
     assert!(
-        verify_typed_ir(&module.module).is_ok(),
-        "{source:?}: the verifier of the Typed IR refuses the module"
+        verdict.is_ok(),
+        "{source:?}: the verifier of the Typed IR refuses the module: {:?}",
+        verdict
     );
     module
 }
@@ -353,4 +355,57 @@ fn the_result_of_a_dynamic_operation_flows_as_a_box() {
         })
         .collect();
     assert_eq!(operations, ["Mul", "Add"], "{operations:?}");
+}
+
+/// (B-73) The accumulator: `let total = 0` ... `for x in [1, 2, 3]` ...
+/// `total = total + d[x]` translates and passes the verifier of the Typed
+/// IR: the result of the addition is a box, so the parameter of the header
+/// for `total` is `dynamic`, the header unboxes it once per iteration to the
+/// name the body reads, the entry edge boxes the `0`, and the back edge
+/// passes the box. A program admitted before the slice stays admitted.
+#[test]
+fn a_local_fed_by_a_dynamic_operation_in_a_loop_is_carried_as_a_box() {
+    let source = "fn run()\n    let d = {1: 10, 2: 20, 3: 30}\n    let total = 0\n    \
+                  for x in [1, 2, 3]\n        let v = d[x]\n        total = total + v\n    \
+                  return total\n? run()\n";
+    let module = admitted(source);
+    let run = module
+        .module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "run")
+        .expect("`run`");
+    let blocks = run.blocks.iter().collect::<Vec<_>>();
+    let header = blocks
+        .iter()
+        .find(|block| {
+            block
+                .params
+                .iter()
+                .any(|param| param.name.as_str().starts_with("total.") && param.ty == Type::Dynamic)
+        })
+        .unwrap_or_else(|| panic!("a `dynamic` parameter for `total`: {blocks:?}"));
+    assert!(
+        matches!(header.instrs.first().map(|i| &i.op), Some(Op::Unbox { .. })),
+        "the header unboxes the parameter: {:?}",
+        header.instrs
+    );
+    let instructions = blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .collect::<Vec<_>>();
+    assert!(
+        instructions.iter().any(|i| matches!(
+            &i.op,
+            Op::DynBinop {
+                op: azro_ir::OperatorCode::Add,
+                ..
+            }
+        )),
+        "the addition is dynamic"
+    );
+    assert!(
+        instructions.iter().any(|i| matches!(&i.op, Op::Box { .. })),
+        "the entry edge boxes the initial value"
+    );
 }

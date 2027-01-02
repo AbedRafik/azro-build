@@ -2338,6 +2338,14 @@ enum BinopFailure {
     Recorded(i32),
 }
 
+/// The all-zero box: the slot a service writes on `AZ_OK` alone.
+fn boxed_invalid() -> AzroValue {
+    AzroValue {
+        meta: 0,
+        payload: 0,
+    }
+}
+
 /// The box of an `int`, of a `float` or of a `bool` of the language.
 fn int_box(value: i64) -> AzroValue {
     AzroValue {
@@ -2628,21 +2636,37 @@ fn dynamic_binop(
             return Ok(bool_box(order_answers(op, order)));
         }
         if op == op::ADD {
-            return Err(BinopFailure::Code(
-                err::UNSUPPORTED,
-                "unsupported in slice 0: string concatenation".to_owned(),
-            ));
+            // (B-74) Two strings concatenate through R18: a managed string
+            // whose handle the caller releases through R19 (the plan of the
+            // releases). R18 allocates and may collect (M3), as it does for
+            // the concatenation the compiler proves.
+            let mut out = boxed_invalid();
+            // SAFETY: `ctx` is live; `l` and `r` are boxes borrowed for the
+            // call; `out` is a 16-byte slot of this frame.
+            let status = unsafe { azro_str_concat(ctx, l, r, &mut out) };
+            if status != err::OK {
+                return Err(BinopFailure::Recorded(status));
+            }
+            return Ok(out);
         }
         return Err(refused(thread));
     }
-    // A string beside an `int`: the repetition is the code 14, the rest the
-    // code 8.
+    // A string beside an `int`: the repetition goes through R55 (B-74), the
+    // rest is the code 8.
     if (is_str(lk) && rk == kind::INT) || (lk == kind::INT && is_str(rk)) {
         if op == op::MUL {
-            return Err(BinopFailure::Code(
-                err::UNSUPPORTED,
-                "unsupported in slice 0: string repetition".to_owned(),
-            ));
+            let (string, count) = if is_str(lk) {
+                (l, r.payload as i64)
+            } else {
+                (r, l.payload as i64)
+            };
+            let mut out = boxed_invalid();
+            // SAFETY: as above, through R55.
+            let status = unsafe { azro_str_repeat(ctx, string, count, &mut out) };
+            if status != err::OK {
+                return Err(BinopFailure::Recorded(status));
+            }
+            return Ok(out);
         }
         return Err(refused(thread));
     }
@@ -7420,8 +7444,10 @@ mod tests {
     }
 
     /// Two strings, and a string beside an `int` (6.3): the six comparisons
-    /// by the bytes, the code 14 for `+` and for `*`, and the code 8 with
-    /// the text of the table of R10 for any other operator.
+    /// by the bytes, and the code 8 with the text of the table of R10 for
+    /// any operator but `+` and `*`. The concatenation of two strings through
+    /// R18 and the repetition through R55 (B-74) need the managed heap: the
+    /// scenario `dy_binop_concatenates_repeats_and_releases` of the heap.
     #[test]
     fn dy_binop_strings() {
         let mut ctx = thread();
@@ -7444,27 +7470,6 @@ mod tests {
             assert_eq!((out.kind(), out.payload), (kind::BOOL, u64::from(expected)));
         }
         for (code, l, r, expected, text) in [
-            (
-                op::ADD,
-                &string,
-                &string,
-                err::UNSUPPORTED,
-                "unsupported in slice 0: string concatenation",
-            ),
-            (
-                op::MUL,
-                &string,
-                &three,
-                err::UNSUPPORTED,
-                "unsupported in slice 0: string repetition",
-            ),
-            (
-                op::MUL,
-                &three,
-                &string,
-                err::UNSUPPORTED,
-                "unsupported in slice 0: string repetition",
-            ),
             (
                 op::SUB,
                 &string,

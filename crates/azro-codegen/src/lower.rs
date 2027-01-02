@@ -4397,8 +4397,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// status takes the error edge, as after every service, and the result is
     /// the box R12 wrote. The result carries no handle: R12 answers an `int`,
     /// a `float` or a `bool`.
+    #[allow(clippy::too_many_arguments)]
     fn dynamic_binop(
         &mut self,
+        defined: Option<&'f ValueId>,
         op: OperatorCode,
         lhs: &ValueId,
         rhs: &ValueId,
@@ -4430,6 +4432,16 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_load(self.abi.value, out, name)
             .map_err(|error| self.llvm(position, error))?
             .into_struct_value();
+        // R12 builds a string for two string operands (B-74): the plan of the
+        // releases gives the result a slot, and the handle it carries (none
+        // for a number or a `bool`) is stored there for the exits to release.
+        if let Some(&slot) = self.handle_of.get(name) {
+            self.release_before_store(defined, slot, position)?;
+            let handle = self.carried_handle(boxed, position)?;
+            self.builder
+                .build_store(slot, handle)
+                .map_err(|error| self.llvm(position, error))?;
+        }
         Ok(Val::Box(boxed))
     }
 
@@ -4444,7 +4456,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let Val::Box(boxed) = self.dynamic_binop(op, lhs, rhs, "", position)? else {
+        let Val::Box(boxed) = self.dynamic_binop(None, op, lhs, rhs, "", position)? else {
             return Err(self.internal(position, "R12 answers a box for a membership"));
         };
         let payload = self
@@ -7534,7 +7546,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             // concatenation reaches this arm too: R12 raises the code 14 for
             // two strings.
             Op::DynBinop { op, lhs, rhs } => {
-                let value = self.dynamic_binop(*op, lhs, rhs, &name, position)?;
+                let value = self.dynamic_binop(result, *op, lhs, rhs, &name, position)?;
                 define(self, value);
             }
             // A module-level binding (AZ-0149): the module body stores it, a
