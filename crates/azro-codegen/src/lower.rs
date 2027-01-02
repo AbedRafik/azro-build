@@ -517,6 +517,10 @@ struct Abi<'ctx> {
     err_type: Option<FunctionValue<'ctx>>,
     /// R12, the dynamic binary operation (AZ-0354): declared for every module.
     dy_binop: FunctionValue<'ctx>,
+    /// R11 and R15 (AZ-0360), the dynamic unary operation and the truthiness
+    /// of a box: declared for a module that holds the row alone.
+    dy_unop: Option<FunctionValue<'ctx>>,
+    dy_truthy: Option<FunctionValue<'ctx>>,
     /// R16, the annotation check (AZ-0099, slice 4b).
     type_check: FunctionValue<'ctx>,
     /// R23 to R27, the services of the list (AZ-0099, slice 4b).
@@ -1172,6 +1176,8 @@ impl<'ctx> Abi<'ctx> {
             err_restore: None,
             err_raise_value: None,
             err_type: None,
+            dy_unop: None,
+            dy_truthy: None,
             dy_binop,
             is_same,
             value_eq,
@@ -1681,6 +1687,41 @@ pub fn lower_module_with_role<'ctx>(
                     BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
                     BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
                 ],
+                Some(BasicTypeEnum::IntType(abi.i32)),
+            ),
+            None,
+        ));
+    }
+    // R11 and R15 (AZ-0360), the dynamic unary operation and the truthiness
+    // of a box, declared for a module that holds the row alone: the LLVM
+    // module of a program without them is unchanged, and a static program
+    // declares neither.
+    let holds = |row: fn(&azro_ir::Op) -> bool| {
+        ir.functions.iter().any(|function| {
+            function
+                .blocks
+                .iter()
+                .any(|block| block.instrs.iter().any(|instruction| row(&instruction.op)))
+        })
+    };
+    let ptr = BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default()));
+    if holds(|op| matches!(op, azro_ir::Op::DynUnop { .. })) {
+        abi.dy_unop = Some(module.add_function(
+            abi::R11_DY_UNOP,
+            Abi::fn_type(
+                &abi.void,
+                &[ptr, BasicTypeEnum::IntType(abi.i32), ptr, ptr],
+                Some(BasicTypeEnum::IntType(abi.i32)),
+            ),
+            None,
+        ));
+    }
+    if holds(|op| matches!(op, azro_ir::Op::DynTruthy { .. })) {
+        abi.dy_truthy = Some(module.add_function(
+            abi::R15_DY_TRUTHY,
+            Abi::fn_type(
+                &abi.void,
+                &[ptr, ptr, ptr],
                 Some(BasicTypeEnum::IntType(abi.i32)),
             ),
             None,
@@ -4505,6 +4546,78 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_xor(answer, self.abi.i1.const_int(1, false), name)
             .map_err(|error| self.llvm(position, error))?;
         Ok(Val::Bool(negated))
+    }
+
+    /// `dyn.unop` on a box (AZ-0360): R11 with the code of the operator and
+    /// the operand box stored to a slot of the entry block; the status takes
+    /// the error edge, as after every service, and the result is the box R11
+    /// wrote: an `int`, a `float` or a `bool`, which carries no handle, so
+    /// the plan of the releases gives it no slot.
+    fn dynamic_unop(
+        &mut self,
+        op: OperatorCode,
+        operand: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let Some(service) = self.abi.dy_unop else {
+            return Err(self.internal(position, "R11 is not declared for a `dyn.unop`"));
+        };
+        let boxed = self.box_slot(self.boxed_operand(operand, position)?, "unop.v.", position)?;
+        let out = self.entry_alloca(self.abi.value, "unop.out.")?;
+        let code = self.abi.i32.const_int(abi::operator_code(op) as u64, true);
+        let call = self
+            .builder
+            .build_call(
+                service,
+                &[self.ctx().into(), code.into(), boxed.into(), out.into()],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let result = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        Ok(Val::Box(result))
+    }
+
+    /// `dyn.truthy` on a box (AZ-0360): R15 writes 1 or 0 to a byte; the
+    /// status takes the error edge, as after every service, and the byte read
+    /// as not 0 is the `bool` of the condition.
+    fn dynamic_truthy(
+        &mut self,
+        operand: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let Some(service) = self.abi.dy_truthy else {
+            return Err(self.internal(position, "R15 is not declared for a `dyn.truthy`"));
+        };
+        let boxed = self.box_slot(
+            self.boxed_operand(operand, position)?,
+            "truthy.v.",
+            position,
+        )?;
+        let out = self.entry_alloca(self.abi.i8, "truthy.out.")?;
+        let call = self
+            .builder
+            .build_call(service, &[self.ctx().into(), boxed.into(), out.into()], "")
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let byte = self
+            .builder
+            .build_load(self.abi.i8, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        let truth = self
+            .builder
+            .build_int_compare(IntPredicate::NE, byte, self.abi.i8.const_zero(), "")
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Bool(truth))
     }
 
     /// R5 or R6 on two ints, the result read only after the status is tested
@@ -7610,12 +7723,26 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let answer = self.kind_is(boxed, *kind, position)?;
                 define(self, Val::Bool(answer));
             }
-            Op::LoadLocal { .. } | Op::DynTruthy { .. } | Op::DynUnop { .. } => {
+            // A load of a slot of a local: outside the slice.
+            Op::LoadLocal { .. } => {
                 return Err(unsupported(
                     position,
                     instruction_text(instruction),
                     "slots, dynamic operations and box tests are outside the slice",
                 ));
+            }
+            // `dyn.truthy` on a box (AZ-0360): one call of R15, whose byte is
+            // the `bool` of the condition.
+            Op::DynTruthy { operand } => {
+                let truth = self.dynamic_truthy(operand, &name, position)?;
+                define(self, truth);
+            }
+            // `dyn.unop` on a box (AZ-0360): one call of R11 with the code of
+            // the operator; the result is the box R11 wrote, which carries no
+            // handle (an `int`, a `float` or a `bool`).
+            Op::DynUnop { op, operand } => {
+                let value = self.dynamic_unop(*op, operand, &name, position)?;
+                define(self, value);
             }
             // A call through a function value (AZ-0066, slice 1): R13.
             Op::DynCall {

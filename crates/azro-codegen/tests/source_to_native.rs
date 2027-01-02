@@ -2888,33 +2888,25 @@ chosen(0)
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
-/// AZ-0213: a built string (a concatenation, an interpolation with a part)
-/// and a `float` stay refused by name as a condition, and nothing is
-/// compiled.
+/// AZ-0213: a `float` stays refused by name as a condition, and nothing is
+/// compiled. A built string is a condition since AZ-0360, decided by R15
+/// (`dynamic_unop_truthy.rs`).
 #[test]
-fn a_built_string_and_a_float_stay_refused_as_a_condition() {
-    for (source, head) in [
-        ("? not \"\" + \"a\"\n", "a condition that is a boxed value"),
-        (
-            "fn f(n)\n    if $\"a $n\"\n        ? 1\nf(1)\n",
-            "a condition that is a boxed value",
-        ),
-        ("? not 1.0\n", "a condition that is a `float`"),
-    ] {
-        let error = compile_source(
-            source,
-            "str_condition_refused",
-            &source::options("str_condition_refused"),
-        )
-        .expect_err("the program is refused by the translation");
-        let azro_codegen::SourceError::Translate(diagnostics) = &error else {
-            panic!("refused by another stage: {error}");
-        };
-        assert!(
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.message.starts_with(head)),
-            "{diagnostics:?}"
-        );
-    }
+fn a_float_stays_refused_as_a_condition() {
+    let source = "? not 1.0\n";
+    let error = compile_source(
+        source,
+        "str_condition_refused",
+        &source::options("str_condition_refused"),
+    )
+    .expect_err("the program is refused by the translation");
+    let azro_codegen::SourceError::Translate(diagnostics) = &error else {
+        panic!("refused by another stage: {error}");
+    };
+    assert!(
+        diagnostics.iter().any(|diagnostic| diagnostic
+            .message
+            .starts_with("a condition that is a `float`")),
+        "{diagnostics:?}"
+    );
 }

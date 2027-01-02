@@ -97,8 +97,9 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// (542)) a fourth, the code point of a string R63 (AZ-0325) a fifth, the
 /// string of a code point and the hexadecimal of an int R64 and R65 (AZ-0342)
 /// a sixth, and the type error of two operand boxes R10 (AZ-0343) a seventh,
-/// and the dynamic binary operation R12 (AZ-0354) an eighth.
-pub const ABI_MINOR_VERSION: i32 = 8;
+/// and the dynamic binary operation R12 (AZ-0354) an eighth, and the dynamic
+/// unary operation R11 and the truthiness of a box R15 (AZ-0360) a ninth.
+pub const ABI_MINOR_VERSION: i32 = 9;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -2807,6 +2808,180 @@ pub unsafe extern "C" fn azro_dy_binop(
             Err(BinopFailure::Code(code, text)) => set_error(ctx, code, text),
             Err(BinopFailure::Recorded(code)) => code,
         }
+    })
+}
+
+/// The truthiness of the box `v`, the `truthy` of the retired interpreter
+/// (6.3, R15): a `bool` is itself; an `int` is truthy when not 0; a `float`
+/// when not 0.0, so NaN is truthy; a string, static or built, when its byte
+/// length, which the box carries above its kind byte (3.3), is not 0; the
+/// null value never; a function, a native function, a class and an instance
+/// always; a list, a tuple or a dict when not empty, its count read through
+/// the handle of the box by the service of its length (R24, R29), whose code
+/// is returned when the heap cannot read it.
+fn truthy_of(ctx: *mut AzroThread, v: &AzroValue) -> Result<bool, i32> {
+    Ok(match v.kind() {
+        kind::BOOL | kind::INT => v.payload != 0,
+        kind::FLOAT => f64::from_bits(v.payload) != 0.0,
+        kind::STR_STATIC | kind::STR => v.meta >> 8 != 0,
+        kind::NONE => false,
+        kind::FUNCTION | kind::NATIVE_FUNCTION | kind::CLASS | kind::INSTANCE => true,
+        kind::LIST | kind::TUPLE => {
+            let mut len = 0u64;
+            // SAFETY: `ctx` is a live thread state of this runtime; `v` is a
+            // box borrowed for the call; `len` is an 8-byte slot of this frame.
+            let status = unsafe { azro_list_len(ctx, std::ptr::from_ref(v), &mut len) };
+            return if status == err::OK {
+                Ok(len != 0)
+            } else {
+                Err(status)
+            };
+        }
+        kind::DICT => {
+            let mut len = 0u64;
+            // SAFETY: as above, through R29.
+            let status = unsafe { azro_dict_len(ctx, std::ptr::from_ref(v), &mut len) };
+            return if status == err::OK {
+                Ok(len != 0)
+            } else {
+                Err(status)
+            };
+        }
+        _ => unreachable!("the caller refused the kinds no value carries"),
+    })
+}
+
+/// R11: `azro_status_t azro_dy_unop(azro_thread_t* ctx, int32_t op, const azro_value_t* v, azro_value_t* out)`.
+///
+/// The dynamic unary operation (6.3; AZ-0360): the `apply_unaryop` of the
+/// retired interpreter on the box `v`, for the operator code `op` of 6.1 (23
+/// to 25). The translation emits a `dyn.unop` on an operand whose kind it
+/// does not prove, with no kind test of its own: this service decides at run
+/// time by the kind of the box. `AZOP_NEG` gives the `int` `-v`, wrapping, so
+/// that the smallest `i64` stays the smallest; the `float` `-v`; or `-1` or
+/// `0` for a `bool`. `AZOP_BITNOT` gives `!v` for an `int`, or `!0` or `!1`
+/// for a `bool`. `AZOP_NOT` gives the negation of the answer of R15
+/// ([`truthy_of`]), for any kind of value. Any other kind is `AZ_ERR_TYPE`
+/// with `bad operand for unary <Op>: <type>`, the text R10 composes
+/// ([`unop_type_error`]). On `AZ_OK` the result box goes to `*out`: an `int`,
+/// a `float` or a `bool`, which carries no handle. The all-zero box, a kind
+/// no value carries, a missing operand, a null `out` and a code outside 23
+/// to 25 are `AZ_ERR_INTERNAL`. The service allocates nothing on the managed
+/// heap and never collects (M3); `v` is borrowed for the call.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `v` points to a box borrowed
+/// for the call; `out` is a caller-owned 16-byte slot, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_dy_unop(
+    ctx: *mut AzroThread,
+    op: i32,
+    v: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_dy_unop", || {
+        let invalid = |what: &str| {
+            set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_dy_unop received {what}")),
+            )
+        };
+        if out.is_null() {
+            return invalid("a null out pointer");
+        }
+        if !(op::NEG..=op::BITNOT).contains(&op) {
+            return invalid(&format!("the operator code {op}"));
+        }
+        // SAFETY: `v` points to a box borrowed for the call.
+        let Some(value) = (unsafe { v.as_ref() }) else {
+            return invalid("no operand");
+        };
+        if !carried_kind(value.kind()) {
+            return invalid(&format!("an operand of kind {}", value.kind()));
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        let name = operator_name(op).expect("a code of 23 to 25 has a name");
+        if let Some(detail) = unop_type_error(thread, op, name, value) {
+            return set_error(
+                ctx,
+                err::TYPE,
+                RuntimeError::TypeError { msg: detail }.to_string(),
+            );
+        }
+        let result = match op {
+            op::NEG => match value.kind() {
+                kind::FLOAT => float_box(-f64::from_bits(value.payload)),
+                kind::BOOL => int_box(-i64::from(value.payload != 0)),
+                _ => int_box((value.payload as i64).wrapping_neg()),
+            },
+            // A `bool` is `!0` or `!1`: the complement of its `int`.
+            op::BITNOT => int_box(!(value.payload as i64)),
+            // `not`: the negation of the answer of R15. The service of a
+            // collection may record a code; it stands as recorded.
+            _ => match truthy_of(ctx, value) {
+                Ok(truth) => bool_box(!truth),
+                Err(code) => return code,
+            },
+        };
+        // SAFETY: `out` is the caller's 16-byte slot.
+        unsafe { *out = result };
+        err::OK
+    })
+}
+
+/// R15: `azro_status_t azro_dy_truthy(azro_thread_t* ctx, const azro_value_t* v, uint8_t* out)`.
+///
+/// The truthiness of a box (6.3; AZ-0360): the `truthy` of the retired
+/// interpreter, by the kind of the box ([`truthy_of`]). The translation emits
+/// a `dyn.truthy` for the condition of an `if`, a `while`, a `not` or an
+/// operand of `and` / `or` on a value whose kind it does not prove. On
+/// `AZ_OK` the service writes 1 or 0 to `*out`. The all-zero box, a kind no
+/// value carries and a null `out` are `AZ_ERR_INTERNAL`; a list, a tuple or
+/// a dict whose handle names no live collection answers the code its service
+/// of length records. The service allocates nothing on the managed heap and
+/// never collects (M3); `v` is borrowed for the call.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `v` points to a box borrowed
+/// for the call; `out` is a caller-owned byte, written only on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_dy_truthy(
+    ctx: *mut AzroThread,
+    v: *const AzroValue,
+    out: *mut u8,
+) -> i32 {
+    guarded(ctx, "azro_dy_truthy", || {
+        let invalid = |what: &str| {
+            set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_dy_truthy received {what}")),
+            )
+        };
+        if out.is_null() {
+            return invalid("a null out pointer");
+        }
+        // SAFETY: `v` points to a box borrowed for the call.
+        let Some(value) = (unsafe { v.as_ref() }) else {
+            return invalid("no box");
+        };
+        if value.kind() == kind::INVALID {
+            return invalid("an invalid box of kind 0");
+        }
+        if !carried_kind(value.kind()) {
+            return invalid(&format!("a box of kind {}", value.kind()));
+        }
+        let truth = match truthy_of(ctx, value) {
+            Ok(truth) => truth,
+            Err(code) => return code,
+        };
+        // SAFETY: `out` is the caller's byte.
+        unsafe { *out = u8::from(truth) };
+        err::OK
     })
 }
 
@@ -6308,7 +6483,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_1_8() {
+    fn abi_version_is_1_9() {
         // The services R46 to R50 and the code 19 are additions (AZ-0158):
         // the marker takes a minor version (the decision (456)). The services
         // R52 to R55 of a string are additions (AZ-0164; the decisions (495)
@@ -6319,10 +6494,11 @@ mod tests {
         // fifth, and R64 and R65 (AZ-0342) a sixth.
         // The type error of two operand boxes, R10 (AZ-0343): the marker
         // takes the minor version 7; the dynamic binary operation R12
-        // (AZ-0354) the minor version 8.
-        assert_eq!(ABI_VERSION_1, 65544);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 8));
-        assert_eq!(azro_abi_version_1, 65544);
+        // (AZ-0354) the minor version 8; the dynamic unary operation R11 and
+        // the truthiness of a box R15 (AZ-0360) the minor version 9.
+        assert_eq!(ABI_VERSION_1, 65545);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 9));
+        assert_eq!(azro_abi_version_1, 65545);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 
@@ -7680,6 +7856,309 @@ mod tests {
             }
         }
         assert_eq!(out.payload, 0xdead, "nothing is written on an error");
+    }
+
+    /// R11 on a box: the status, the box written to `out` and the text of the
+    /// thread; `out` is read only on `AZ_OK`.
+    fn dy_unop(ctx: &mut AzroThread, op: i32, v: &AzroValue) -> (i32, AzroValue, String) {
+        let mut out = boxed(kind::INVALID, 0, 0);
+        // SAFETY: `ctx` is live and owned by the test; the box is local and
+        // `out` is a 16-byte slot of the test.
+        let status = unsafe { azro_dy_unop(ctx, op, v, &mut out) };
+        let text = ctx.text.clone();
+        (status, out, text)
+    }
+
+    /// R15 on a box: the status and the byte written to `out`, read only on
+    /// `AZ_OK`; the text of the thread otherwise.
+    fn dy_truthy(ctx: &mut AzroThread, v: &AzroValue) -> (i32, u8, String) {
+        let mut out = 0x5a;
+        // SAFETY: `ctx` is live and owned by the test; the box is local and
+        // `out` is a byte of the test.
+        let status = unsafe { azro_dy_truthy(ctx, v, &mut out) };
+        (status, out, ctx.text.clone())
+    }
+
+    /// A static string box over `text`, as generated code builds one (3.3):
+    /// the byte length above the kind byte, the address in the payload.
+    fn a_static_string(text: &str) -> AzroValue {
+        boxed(kind::STR_STATIC, text.len() as u64, text.as_ptr() as u64)
+    }
+
+    /// A built string box (AZVK_STR) of `len` bytes: its length above the
+    /// kind byte, as R18 writes it; a truthiness reads the box alone (3.3),
+    /// never the heap, so the payload names no slot here.
+    fn a_built_string(len: u64) -> AzroValue {
+        boxed(kind::STR, len, 0)
+    }
+
+    /// R11 under `AZOP_NEG` (6.3): the `int` `-v`, wrapping, so that the
+    /// smallest `i64` stays the smallest; the `float` `-v`; `-1` or `0` for a
+    /// `bool`. Any other kind is the code 8 with the text of the retired
+    /// interpreter, `bad operand for unary Neg: <type>`.
+    #[test]
+    fn dy_unop_neg() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        for (value, expected) in [
+            (boxed(kind::INT, 0, 7), -7),
+            (boxed(kind::INT, 0, (-7i64) as u64), 7),
+            (boxed(kind::INT, 0, 0), 0),
+            (boxed(kind::INT, 0, i64::MIN as u64), i64::MIN),
+        ] {
+            let (status, out, text) = dy_unop(ctx, op::NEG, &value);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!((out.kind(), out.payload as i64), (kind::INT, expected));
+        }
+        for (value, expected) in [
+            (a_float(2.5), -2.5),
+            (a_float(-0.0), 0.0),
+            (a_float(f64::INFINITY), f64::NEG_INFINITY),
+        ] {
+            let (status, out, text) = dy_unop(ctx, op::NEG, &value);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!(out.kind(), kind::FLOAT);
+            assert_eq!(f64::from_bits(out.payload), expected);
+        }
+        // A `bool` is the `int` `-1` or `0`.
+        for (value, expected) in [(boxed(kind::BOOL, 0, 1), -1), (boxed(kind::BOOL, 0, 0), 0)] {
+            let (status, out, text) = dy_unop(ctx, op::NEG, &value);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!((out.kind(), out.payload as i64), (kind::INT, expected));
+        }
+        // The kinds the operator refuses name their type.
+        for (value, name) in [
+            (a_static_string("a"), "str"),
+            (a_built_string(1), "str"),
+            (boxed(kind::NONE, 0, 0), "NoneType"),
+            (boxed(kind::LIST, 0, 0), "list"),
+            (boxed(kind::FUNCTION, 0, 0), "function"),
+        ] {
+            let (status, out, text) = dy_unop(ctx, op::NEG, &value);
+            assert_eq!(status, err::TYPE, "{name}");
+            assert_eq!(
+                text,
+                format!("type error: bad operand for unary Neg: {name}")
+            );
+            assert_eq!(out.kind(), kind::INVALID, "nothing is written on an error");
+        }
+    }
+
+    /// R11 under `AZOP_BITNOT` (6.3): `!v` for an `int`; `!0` or `!1` for a
+    /// `bool`, an `int` (OBSERVED X12: `~true` is `-2`). A `float`, a string,
+    /// the null value, a list and a function are the code 8 with
+    /// `bad operand for unary BitNot: <type>`.
+    #[test]
+    fn dy_unop_bitnot() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        for (value, expected) in [
+            (boxed(kind::INT, 0, 0), -1),
+            (boxed(kind::INT, 0, 5), -6),
+            (boxed(kind::INT, 0, (-1i64) as u64), 0),
+            (boxed(kind::INT, 0, i64::MAX as u64), i64::MIN),
+        ] {
+            let (status, out, text) = dy_unop(ctx, op::BITNOT, &value);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!((out.kind(), out.payload as i64), (kind::INT, expected));
+        }
+        for (value, expected) in [(boxed(kind::BOOL, 0, 1), -2), (boxed(kind::BOOL, 0, 0), -1)] {
+            let (status, out, text) = dy_unop(ctx, op::BITNOT, &value);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!((out.kind(), out.payload as i64), (kind::INT, expected));
+        }
+        for (value, name) in [
+            (a_float(1.0), "float"),
+            (a_static_string("a"), "str"),
+            (boxed(kind::NONE, 0, 0), "NoneType"),
+            (boxed(kind::LIST, 0, 0), "list"),
+            (boxed(kind::NATIVE_FUNCTION, 0, 0), "builtin_function"),
+        ] {
+            let (status, out, text) = dy_unop(ctx, op::BITNOT, &value);
+            assert_eq!(status, err::TYPE, "{name}");
+            assert_eq!(
+                text,
+                format!("type error: bad operand for unary BitNot: {name}")
+            );
+            assert_eq!(out.kind(), kind::INVALID, "nothing is written on an error");
+        }
+    }
+
+    /// R11 under `AZOP_NOT` (6.3): the negation of the answer of R15, for any
+    /// kind of value; the result is a `bool` box. The service raises nothing
+    /// for a kind a value carries.
+    #[test]
+    fn dy_unop_not() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        for (value, expected) in [
+            (boxed(kind::INT, 0, 0), true),
+            (boxed(kind::INT, 0, 3), false),
+            (boxed(kind::INT, 0, (-3i64) as u64), false),
+            (boxed(kind::BOOL, 0, 1), false),
+            (boxed(kind::BOOL, 0, 0), true),
+            (a_float(0.0), true),
+            (a_float(1.5), false),
+            (a_static_string(""), true),
+            (a_static_string("a"), false),
+            (a_built_string(0), true),
+            (a_built_string(3), false),
+            (boxed(kind::NONE, 0, 0), true),
+            (boxed(kind::FUNCTION, 0, 0), false),
+            (boxed(kind::CLASS, 0, 0), false),
+        ] {
+            let (status, out, text) = dy_unop(ctx, op::NOT, &value);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!((out.kind(), out.payload), (kind::BOOL, u64::from(expected)));
+        }
+    }
+
+    /// The refusals of the call of R11: a null `out`, a missing operand, the
+    /// all-zero box, a kind no value carries and a code outside 23 to 25 are
+    /// the error 7, and nothing is written.
+    #[test]
+    fn dy_unop_refuses_the_call() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let int = boxed(kind::INT, 0, 1);
+        let mut out = boxed(kind::INVALID, 0, 0xdead);
+        // SAFETY: `ctx` is live and owned by the test; the boxes are local.
+        unsafe {
+            assert_eq!(
+                azro_dy_unop(ctx, op::NEG, &int, std::ptr::null_mut()),
+                err::INTERNAL
+            );
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_dy_unop received a null out pointer"
+            );
+            assert_eq!(
+                azro_dy_unop(ctx, op::NEG, std::ptr::null(), &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(ctx.text, "internal error: azro_dy_unop received no operand");
+            assert_eq!(
+                azro_dy_unop(ctx, op::NEG, &boxed(kind::INVALID, 0, 0), &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_dy_unop received an operand of kind 0"
+            );
+            assert_eq!(
+                azro_dy_unop(ctx, op::NEG, &boxed(13, 0, 0), &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(
+                azro_dy_unop(ctx, op::NEG, &boxed(kind::REF, 0, 0), &mut out),
+                err::INTERNAL
+            );
+            for code in [0, 1, 22, 26, -1] {
+                assert_eq!(
+                    azro_dy_unop(ctx, code, &int, &mut out),
+                    err::INTERNAL,
+                    "{code}"
+                );
+                assert_eq!(
+                    ctx.text,
+                    format!("internal error: azro_dy_unop received the operator code {code}")
+                );
+            }
+        }
+        assert_eq!(out.payload, 0xdead, "nothing is written on an error");
+    }
+
+    /// R15 answers the truthiness of the retired interpreter for every kind a
+    /// value carries (6.3; BOOL-1): a `bool` is itself; an `int` is truthy
+    /// when not 0; a `float` when not 0.0, so NaN is truthy; a string, static
+    /// or built, when not empty; the null value never; a function, a native
+    /// function, a class and an instance always. The answer is 1 or 0.
+    #[test]
+    fn dy_truthy_per_kind() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        for (value, expected) in [
+            (boxed(kind::BOOL, 0, 1), 1),
+            (boxed(kind::BOOL, 0, 0), 0),
+            (boxed(kind::INT, 0, 1), 1),
+            (boxed(kind::INT, 0, 0), 0),
+            (boxed(kind::INT, 0, (-1i64) as u64), 1),
+            (a_float(1.5), 1),
+            (a_float(-2.0), 1),
+            (a_float(0.0), 0),
+            (a_float(-0.0), 0),
+            (a_float(f64::NAN), 1),
+            (a_static_string("a"), 1),
+            (a_static_string(""), 0),
+            (a_built_string(3), 1),
+            (a_built_string(0), 0),
+            (boxed(kind::NONE, 0, 0), 0),
+            (boxed(kind::FUNCTION, 0, 0), 1),
+            (boxed(kind::NATIVE_FUNCTION, 0, 0), 1),
+            (boxed(kind::CLASS, 0, 0), 1),
+            (boxed(kind::INSTANCE, 0, 0), 1),
+        ] {
+            let (status, byte, text) = dy_truthy(ctx, &value);
+            assert_eq!(status, err::OK, "kind {}: {text}", value.kind());
+            assert_eq!(byte, expected, "kind {}", value.kind());
+        }
+        assert_eq!(
+            ctx.pending_error,
+            err::OK,
+            "R15 raises nothing for a kind a value carries"
+        );
+    }
+
+    /// The refusals of the call of R15: a null `out`, a missing box, the
+    /// all-zero box, a kind no value carries and a kind of the heap are the
+    /// error 7, and nothing is written.
+    #[test]
+    fn dy_truthy_refuses_the_call() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let int = boxed(kind::INT, 0, 1);
+        let mut out = 0x5a;
+        // SAFETY: `ctx` is live and owned by the test; the boxes are local.
+        unsafe {
+            assert_eq!(
+                azro_dy_truthy(ctx, &int, std::ptr::null_mut()),
+                err::INTERNAL
+            );
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_dy_truthy received a null out pointer"
+            );
+            assert_eq!(
+                azro_dy_truthy(ctx, std::ptr::null(), &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(ctx.text, "internal error: azro_dy_truthy received no box");
+            assert_eq!(
+                azro_dy_truthy(ctx, &boxed(kind::INVALID, 0, 0), &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_dy_truthy received an invalid box of kind 0"
+            );
+            assert_eq!(
+                azro_dy_truthy(ctx, &boxed(13, 0, 0), &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_dy_truthy received a box of kind 13"
+            );
+            assert_eq!(
+                azro_dy_truthy(ctx, &boxed(kind::REF, 0, 0), &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(
+                azro_dy_truthy(ctx, &boxed(kind::LIST_STORAGE, 0, 0), &mut out),
+                err::INTERNAL
+            );
+        }
+        assert_eq!(out, 0x5a, "nothing is written on an error");
     }
 
     /// R8 prints the line of an error of run time as the retired interpreter

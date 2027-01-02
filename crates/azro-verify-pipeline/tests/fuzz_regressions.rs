@@ -48,12 +48,19 @@ fn the_unary_minus_of_a_value_of_another_type_is_refused_by_name() {
             "{source:?}"
         );
     }
-    // A box is refused by name as well, where `ineg` on it was built
-    // before; the null value is refused by the operator by name (AZ-0170);
+    // A box takes the dynamic form since AZ-0360 (`dyn.unop`, decided by R11
+    // at run time), where `ineg` on it was built before the base refused it
+    // by name; the null value is refused by the operator by name (AZ-0170);
     // an `int` and a `float` keep their instruction.
-    assert_eq!(
-        refused("z = -[1][0]\n").message,
-        "the unary operator `-` on a boxed value"
+    let negated = translated("z = -[1][0]\n");
+    assert!(
+        negated
+            .functions
+            .iter()
+            .flat_map(|function| function.blocks.iter())
+            .flat_map(|block| block.instrs.iter())
+            .any(|instruction| matches!(&instruction.op, azro_ir::Op::DynUnop { .. })),
+        "the negation of a box is `dyn.unop`"
     );
     assert_eq!(
         refused("x = -null\n").message,
