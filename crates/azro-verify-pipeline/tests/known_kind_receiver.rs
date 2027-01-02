@@ -1,10 +1,12 @@
 //! AZ-0353 (the decision (B-63); the slice 3 of `DYNAMIC_VALUES_PLAN.md`): a
 //! method call on a receiver of a kind the translation knows to hold no
 //! instance is boxed and compiled as `instance.call`: the receiver, then the
-//! arguments, then the call; R50 raises the error 19 at run time. The
-//! refusals that stay: a keyword argument, a call in a `mem explicit`
-//! function, a call in a verified file, and a receiver the IR states to be of
-//! another managed kind (the rule V16 e of the verifier).
+//! arguments, then the call; R50 raises the error 19 at run time. A receiver
+//! the IR states to be of another managed kind — a list, a dict, a tuple, a
+//! class box, a built string — is called the same way (AZ-0358, the decision
+//! (B-69)): its box as it is, the rule V16 e of the verifier admitting the
+//! call alone on it. The refusals that stay: a keyword argument, a call in a
+//! `mem explicit` function and a call in a verified file.
 
 use azro_ir::{Module, verify::verify_module};
 use azro_verify_pipeline::TranslationDiagnostic;
@@ -135,16 +137,63 @@ fn the_keyword_argument_the_explicit_function_and_the_verified_file_stay_refused
     assert!(translated(source).is_err());
 }
 
-/// A receiver the IR states to be of another managed kind keeps the refusal:
-/// the verifier admits an instance form on no such box (V16 e).
+/// A receiver the IR states to be of another managed kind is called through
+/// R50 the same way (AZ-0358, the decision (B-69)): the box of the receiver
+/// as it is — no `box` for a list, a dict, a class box or a built string —
+/// then the arguments boxed, then `instance.call`; the verifier admits the
+/// call alone on such a box, and R50 raises the error 19 at run time with the
+/// name of the kind.
 #[test]
-fn a_receiver_of_a_stated_managed_kind_stays_refused() {
-    for source in [
-        "xs = [1]\n? xs.push(2)\n",
-        "d = {\"a\": 1}\n? d.upper()\n",
-        "? \"a\".upper().lower()\n",
-        "class K\n    pass\n? K.foo()\n",
-    ] {
-        refused(source, "a call whose callee is not a name");
-    }
+fn a_receiver_of_a_stated_managed_kind_is_called_through_r50() {
+    // A dict box is its box already: the call follows it directly.
+    assert_eq!(ops("d = {}\n? d.upper()\n"), ["dict.new", "instance.call"]);
+    // The arguments are evaluated and boxed after the receiver, before the call.
+    assert_eq!(
+        ops("d = {}\n? d.upper(1, \"b\")\n"),
+        [
+            "dict.new",
+            "const.int",
+            "box",
+            "const.str",
+            "box",
+            "instance.call"
+        ]
+    );
+    // A list box.
+    assert_eq!(
+        ops("? [1].foo()\n"),
+        ["const.int", "box", "list.new", "instance.call"]
+    );
+    assert_eq!(
+        ops("xs = [1]\n? xs.push(2)\n"),
+        [
+            "const.int",
+            "box",
+            "list.new",
+            "const.int",
+            "box",
+            "instance.call"
+        ]
+    );
+    // A built string: the result of `str.upper` is the receiver, unboxed again.
+    assert_eq!(
+        ops("? \"a\".upper().lower()\n"),
+        ["const.str", "box", "str.upper", "instance.call"]
+    );
+    // A class box.
+    assert_eq!(
+        ops("class K\n    pass\n? K.foo()\n"),
+        ["class.new", "instance.call"]
+    );
+    // The call carries the name of the method, the receiver and its argument,
+    // at the position of the call.
+    let text = text("d = {}\n? d.upper(1)\n");
+    let call = text
+        .lines()
+        .find(|line| line.contains("= instance.call "))
+        .expect("the call");
+    assert!(
+        call.contains("\"upper\", [") && call.ends_with("-> dynamic @2:3"),
+        "{text}"
+    );
 }

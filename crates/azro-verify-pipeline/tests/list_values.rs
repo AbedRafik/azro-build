@@ -150,20 +150,17 @@ fn an_index_that_is_not_an_int_is_boxed() {
 }
 
 /// The refusals by name: an index of a `str` or of a scalar, `append` on a
-/// value that is not a known list, a method other than `append`, `len` of
-/// another value, a slice of a value that is not a known list, and a list literal inside a `mem
-/// explicit` function. The five methods of a string translate since
-/// AZ-0171; a sixth is a call through R50 since AZ-0353.
+/// value that is not a known list, `len` of another value, a slice of a value
+/// that is not a known list, and a list literal inside a `mem explicit`
+/// function. The five methods of a string translate since AZ-0171; a method
+/// of a list other than `append`, `map` and `filter` is a call through R50
+/// since AZ-0358 (the decision (B-69)): the list is its box already.
 #[test]
 fn the_constructs_outside_the_subset_are_refused_by_name() {
     for (source, construct) in [
         // The index, `len` and the slice of a `str` translate since AZ-0164.
         ("x = 1\n? x[0]\n", "an index of an `int`"),
         ("x = 1\nx.append(2)\n", "a call of `append` on a value"),
-        (
-            "xs = [1]\n? xs.push(2)\n",
-            "a call whose callee is not a name",
-        ),
         ("? len([1, 2], 3)\n", "which is not a function of the file"),
         (
             "fn probe() mem explicit
@@ -180,6 +177,17 @@ fn the_constructs_outside_the_subset_are_refused_by_name() {
             diagnostic.message
         );
     }
+    // `push` is no method of a list in the subset: the call reaches R50, which
+    // raises the error 19 at run time.
+    let text = text("xs = [1]\n? xs.push(2)\n");
+    let call = text
+        .lines()
+        .find(|line| line.contains("= instance.call "))
+        .expect("the call reaches R50");
+    assert!(
+        call.contains("\"push\", [") && !text.contains("list.append"),
+        "{text}"
+    );
 }
 
 /// The identifier of the refusal of a managed object inside a `mem explicit`

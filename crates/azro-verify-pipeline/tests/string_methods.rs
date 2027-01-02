@@ -136,8 +136,9 @@ fn refused(source: &str, construct: &str, line: u32, column: u32) {
 /// A receiver of another kind that holds no managed object (AZ-0353, the
 /// decision (B-63)): one of the five methods on it is boxed and called
 /// through R50, which raises the error 19 at run time. A receiver the IR
-/// states to be a list or a dict keeps the refusal of a call whose callee is
-/// not a name (the rule V16 e of the verifier).
+/// states to be a list or a dict is called the same way, its box as it is
+/// (AZ-0358, the decision (B-69)): the rule V16 e of the verifier admits the
+/// call alone on such a box.
 #[test]
 fn a_receiver_of_another_kind_is_boxed_and_called_through_r50() {
     for (source, method, line) in [
@@ -172,13 +173,36 @@ fn a_receiver_of_another_kind_is_boxed_and_called_through_r50() {
         ["const.int", "box", "const.str", "box", "instance.call"],
         "{text}"
     );
-    for (source, line) in [
-        ("? [1, 2].find(1)\n", 1),
-        ("? {\"a\": 1}.repeat(2)\n", 1),
-        ("xs = [1]\n? xs.upper()\n", 2),
-        ("d = {\"k\": 1}\n? d.upper()\n", 2),
+}
+
+/// A receiver the IR states to be a list or a dict is called through R50 the
+/// same way (AZ-0358, the decision (B-69)): its box as it is, then the boxed
+/// arguments, then `instance.call` naming the method at the line of the call;
+/// no string form is built, as the rule V16 e of the verifier admits the call
+/// alone on such a box.
+#[test]
+fn a_receiver_of_a_stated_list_or_dict_is_called_through_r50() {
+    for (source, method, line) in [
+        ("? [1, 2].find(1)\n", "find", 1),
+        ("? {\"a\": 1}.repeat(2)\n", "repeat", 1),
+        ("xs = [1]\n? xs.upper()\n", "upper", 2),
+        ("d = {\"k\": 1}\n? d.upper()\n", "upper", 2),
     ] {
-        refused(source, "a call whose callee is not a name", line, 3);
+        let text = text(source);
+        let call = results(&text, "instance.call");
+        assert_eq!(call.len(), 1, "{source:?}: {text}");
+        assert!(
+            call[0].contains(&format!("\"{method}\"")) && call[0].ends_with(&format!("@{line}:3")),
+            "{}",
+            call[0]
+        );
+        assert!(
+            text.contains("= list.new ") || text.contains("= dict.new "),
+            "{text}"
+        );
+        for form in ["str.upper", "str.split", "str.find", "str.repeat"] {
+            assert!(results(&text, form).is_empty(), "{form}: {text}");
+        }
     }
 }
 
