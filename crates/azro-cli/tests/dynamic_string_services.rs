@@ -120,3 +120,44 @@ fn a_comparison_with_the_other_kind_raises_the_interpreters_text() {
         1,
     );
 }
+
+/// The five methods of a string on a receiver the analysis does not prove a
+/// string: a kind test on the box; the string
+/// arm answers the method, the other arm answers the error 19 through R50.
+/// Before, a string read from a dict met the error 19 on both kinds.
+#[test]
+fn the_five_methods_on_an_unproved_receiver_run() {
+    admitted(
+        "methods_string",
+        "d = {\"k\": \"ab\"}\nfn f()\n    print(d[\"k\"].upper())\n    print(d[\"k\"].split(\"b\"))\n    \
+         print(d[\"k\"].contains(\"a\"))\n    print(d[\"k\"].find(\"b\"))\n    print(d[\"k\"].repeat(2))\nf()\n",
+        "AB\n['a', '']\ntrue\n1\nabab\n",
+        false,
+        0,
+    );
+    admitted(
+        "methods_int",
+        "d = {\"k\": 1}\nfn f()\n    print(\"start\")\n    print(d[\"k\"].upper())\nf()\n",
+        "error: attribute `upper` not found on `int`\n",
+        true,
+        1,
+    );
+    // A local merged from a list and a string, holding the list: before, the
+    // service ran on the unchecked box and R16 answered `expected str, got
+    // list`.
+    admitted(
+        "methods_list",
+        "fn f()\n    x = [1, 2]\n    if 0\n        x = \"ab\"\n    print(x.upper())\nf()\n",
+        "error: attribute `upper` not found on `list`\n",
+        true,
+        1,
+    );
+    // A call of a wrong shape on such a receiver keeps the error 19.
+    admitted(
+        "methods_shape",
+        "d = {\"k\": \"ab\"}\nfn f()\n    print(d[\"k\"].upper(1))\nf()\n",
+        "error: attribute `upper` not found on `str`\n",
+        true,
+        1,
+    );
+}

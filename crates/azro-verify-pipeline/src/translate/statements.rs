@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use azro_ast::{AssignTarget, Expr, ExprKind, MatchArm, Span, Stmt, StmtKind};
-use azro_ir::{Edge, Label, Param, Terminator, Type, ValueId};
+use azro_ir::{Edge, Label, Op, Param, Terminator, Type, ValueId};
 
 use super::{
     Builder, CLASS_IN_A_BLOCK, Outside, Pending, Script, describe_explicit_expr, describe_stmt,
@@ -772,27 +772,54 @@ impl<'a> Builder<'a> {
                 value = Some(self.boxed_as(returned, declared, span));
             }
         }
-        // In a method, the annotation `-> int` is a checked contract for a box
-        // (AZ-0366): a `return` of a box the translation does not state the
-        // kind of — the arithmetic of AZ-0354 on two fields the class does not
-        // state to hold an `int` — is refused by name: a box does not cross
-        // the annotation without a kind test. A function of the top level
-        // keeps its rule (a declared `int` is not checked). A value whose type
-        // is open waits for the pass that settles it.
+        // In a function annotated `-> int`, the annotation is a checked
+        // contract for a box, in a method as in a function of the top level:
+        // a `return` of a box gives an `int`
+        // through one `unbox -> int`, whose kind test R16 raises at run time
+        // on a box of another kind (`type error: expected int, got <kind>`);
+        // the dynamic arithmetic on two fields the class does not state
+        // to hold an `int` crosses the annotation that way. A box that never
+        // gives an `int` — a union with no `int` member, a function value —
+        // is refused by name. Inside a `mem explicit` function the kind test
+        // is a service call, which the domain refuses: the box is refused by
+        // name there too. A value whose type is open waits for the pass that
+        // settles it.
         if self.int_result
-            && self.method_of.is_some()
             && let Some(returned) = value.as_ref()
             && !self.unknown.contains(returned)
             && self.is_box(returned)
         {
-            return Err(Outside::new(
-                &format!(
-                    "`return` of {} in `{}`, a function annotated `-> int`: every `return` of the \
-                     function gives an `int`; the annotation is a checked contract, and a box the \
-                     translation does not prove an `int` does not cross it without a kind test",
-                    describe_type(&self.type_of(returned)),
-                    self.function
-                ),
+            let ty = self.type_of(returned);
+            let no_int_member =
+                matches!(&ty, Type::Union(members) if !members.contains(&Type::Int));
+            let gives_an_int =
+                matches!(ty, Type::Dynamic) || matches!(&ty, Type::Union(_)) && !no_int_member;
+            if !gives_an_int || self.explicit {
+                let cause = if self.explicit {
+                    "a box does not cross it inside a `mem explicit` function, where the kind \
+                     test is a call of a service"
+                } else if no_int_member {
+                    "no member of the union is an `int`, so a box of it never gives an `int`"
+                } else {
+                    "a value of this type is never an `int`"
+                };
+                return Err(Outside::new(
+                    &format!(
+                        "`return` of {} in `{}`, a function annotated `-> int`: every `return` of \
+                         the function gives an `int`; the annotation is a checked contract, and \
+                         {cause}",
+                        describe_type(&ty),
+                        self.function
+                    ),
+                    span,
+                ));
+            }
+            value = Some(self.compute_typed(
+                "unbox.",
+                Op::Unbox {
+                    operand: returned.clone(),
+                },
+                Type::Int,
                 span,
             ));
         }

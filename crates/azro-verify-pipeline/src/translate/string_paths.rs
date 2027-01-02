@@ -224,18 +224,64 @@ pub(super) enum ServiceForm {
         rhs: ValueId,
         unproved: Unproved,
     },
+    /// A method of a string on `string`, a box the function may not prove a
+    /// string box: the method's service on the
+    /// string arm, `instance.call` with `name` and the boxed `args` on the
+    /// other arm, which R50 answers with the error 19 on a box of another
+    /// kind. `args` are the boxes R50 receives and `operands` the operands of
+    /// the service beside the receiver, in the order the method takes them;
+    /// they differ for `repeat` alone, whose count the service takes as an
+    /// `int`.
+    Method {
+        string: ValueId,
+        name: &'static str,
+        args: Vec<ValueId>,
+        operands: Vec<ValueId>,
+    },
 }
 
 impl ServiceForm {
     /// The box the kind test reads.
     fn operand(&self) -> &ValueId {
         match self {
-            Self::Len { string } | Self::Index { string, .. } | Self::Repeat { string, .. } => {
-                string
-            }
+            Self::Len { string }
+            | Self::Index { string, .. }
+            | Self::Repeat { string, .. }
+            | Self::Method { string, .. } => string,
             Self::Compare {
                 lhs, rhs, unproved, ..
             } => unproved.split(lhs, rhs).0,
+        }
+    }
+
+    /// The service of a method of a string on `string` ([`Self::Method`]):
+    /// the row the string arm holds, on its parameter.
+    fn method_service(&self, string: &ValueId) -> Op {
+        let Self::Method { name, operands, .. } = self else {
+            unreachable!("the service of a method of a string")
+        };
+        match *name {
+            "upper" => Op::StrUpper {
+                string: string.clone(),
+            },
+            "split" => Op::StrSplit {
+                string: string.clone(),
+                separator: operands[0].clone(),
+            },
+            "contains" => Op::DynBinop {
+                op: OperatorCode::In,
+                lhs: operands[0].clone(),
+                rhs: string.clone(),
+            },
+            "find" => Op::StrFind {
+                string: string.clone(),
+                needle: operands[0].clone(),
+            },
+            "repeat" => Op::StrRepeat {
+                string: string.clone(),
+                count: operands[0].clone(),
+            },
+            _ => unreachable!("one of the five methods of a string"),
         }
     }
 }
@@ -915,7 +961,10 @@ impl Builder<'_> {
     /// the string arm holds the row on the parameter and the rest of the
     /// block, the other arm is `raise.type` with the operands in the order of
     /// the source. The repetition: the `str.repeat` is replaced, where it
-    /// stands, by `dyn.binop AZOP_MUL` on the two boxes.
+    /// stands, by `dyn.binop AZOP_MUL` on the two boxes. A method of a string
+    /// on a box the function does not prove: the string arm holds the method's
+    /// service on the parameter, the other arm `instance.call` on the box,
+    /// which R50 answers with the error 19 on a box of another kind.
     fn dynamic_service(&mut self, r#use: &ServiceUse) -> Result<(), Outside> {
         let internal = |what: &str| Outside::new(what, r#use.span);
         let Some((index, at)) = self.blocks.iter().enumerate().find_map(|(index, block)| {
@@ -1024,7 +1073,7 @@ impl Builder<'_> {
                 });
                 return Ok(());
             }
-            ServiceForm::Len { .. } | ServiceForm::Index { .. } => {}
+            ServiceForm::Len { .. } | ServiceForm::Index { .. } | ServiceForm::Method { .. } => {}
         }
         let ty = self.type_of(&r#use.result);
         let rest = self.blocks[index].instrs.split_off(at);
@@ -1072,37 +1121,111 @@ impl Builder<'_> {
                 },
             });
         };
-        let (string, index_value) = match &r#use.form {
-            ServiceForm::Len { string } => (string.clone(), None),
-            ServiceForm::Index { string, index } => (string.clone(), Some(index.clone())),
+        match &r#use.form {
+            // A method of a string: the string
+            // arm holds the method's service on the parameter; the other arm
+            // holds `instance.call` on the box with the name of the method
+            // and its arguments, which R50 answers with the error 19 on a
+            // box of another kind. A result the translation types `int` or
+            // `bool` (`find`, `contains`) is unboxed from the box the method
+            // of an instance answered: R16 tests its kind.
+            ServiceForm::Method { name, args, .. } => {
+                let on_parameter = r#use.form.method_service(&parameter);
+                arm(
+                    self,
+                    string_arm,
+                    vec![Param {
+                        name: parameter,
+                        ty: Type::Dynamic,
+                    }],
+                    on_parameter,
+                );
+                let called = self.fresh_value("t");
+                self.types.insert(called.clone(), Type::Dynamic);
+                let on_box = Op::InstanceCall {
+                    instance: tested.clone(),
+                    name: (*name).to_owned(),
+                    args: args.clone(),
+                };
+                if matches!(ty, Type::Int | Type::Bool) {
+                    let value = self.fresh_value("t");
+                    self.types.insert(value.clone(), ty.clone());
+                    let jumped = value.clone();
+                    self.blocks.push(Block {
+                        label: other_arm,
+                        params: Vec::new(),
+                        instrs: vec![
+                            Instruction {
+                                result: Some(called.clone()),
+                                ty: Some(Type::Dynamic),
+                                op: on_box,
+                                loc,
+                            },
+                            Instruction {
+                                result: Some(value),
+                                ty: Some(ty.clone()),
+                                op: Op::Unbox { operand: called },
+                                loc,
+                            },
+                        ],
+                        term: Terminator::Jump {
+                            target: join.clone(),
+                            args: vec![jumped],
+                            loc,
+                        },
+                    });
+                } else {
+                    arm(self, other_arm, Vec::new(), on_box);
+                }
+            }
+            ServiceForm::Len { string } => {
+                let on_parameter = Op::StrLen {
+                    string: parameter.clone(),
+                };
+                arm(
+                    self,
+                    string_arm,
+                    vec![Param {
+                        name: parameter,
+                        ty: Type::Dynamic,
+                    }],
+                    on_parameter,
+                );
+                arm(
+                    self,
+                    other_arm,
+                    Vec::new(),
+                    Op::ListLen {
+                        list: string.clone(),
+                    },
+                );
+            }
+            ServiceForm::Index { string, index } => {
+                let on_parameter = Op::StrGet {
+                    string: parameter.clone(),
+                    index: index.clone(),
+                };
+                arm(
+                    self,
+                    string_arm,
+                    vec![Param {
+                        name: parameter,
+                        ty: Type::Dynamic,
+                    }],
+                    on_parameter,
+                );
+                arm(
+                    self,
+                    other_arm,
+                    Vec::new(),
+                    Op::ListGet {
+                        list: string.clone(),
+                        index: index.clone(),
+                    },
+                );
+            }
             _ => unreachable!("the other forms returned"),
-        };
-        let on_parameter = match &r#use.form {
-            ServiceForm::Len { .. } => Op::StrLen {
-                string: parameter.clone(),
-            },
-            _ => Op::StrGet {
-                string: parameter.clone(),
-                index: index_value.clone().expect("the index"),
-            },
-        };
-        arm(
-            self,
-            string_arm,
-            vec![Param {
-                name: parameter,
-                ty: Type::Dynamic,
-            }],
-            on_parameter,
-        );
-        let on_box = match &r#use.form {
-            ServiceForm::Len { .. } => Op::ListLen { list: string },
-            _ => Op::ListGet {
-                list: string,
-                index: index_value.expect("the index"),
-            },
-        };
-        arm(self, other_arm, Vec::new(), on_box);
+        }
         // The join: its parameter keeps the name of the result, so the rest
         // of the former block reads it. The `ret` the former block held, and
         // the final values of the parameters at that return (`at_return`),
@@ -1121,8 +1244,11 @@ impl Builder<'_> {
             instrs: rest.into_iter().skip(1).collect(),
             term: terminator,
         });
-        // The result is a string box on the string arm alone.
+        // The result is a string box on the string arm alone, and a list on
+        // it alone (`split`): the other arm may answer the method of an
+        // instance.
         self.built_strings.remove(&r#use.result);
+        self.lists.remove(&r#use.result);
         Ok(())
     }
 }

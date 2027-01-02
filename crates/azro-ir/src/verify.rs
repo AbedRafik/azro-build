@@ -2241,8 +2241,12 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                     "bool, int, float, str or none",
                     is_scalar,
                 )?,
-                Op::DynTruthy { operand: value } => takes(operand(value, 1), "dynamic", |ty| {
+                // A value of a union is a box every kind of whose members
+                // R15 tests: admitted as a `dynamic` box is.
+                Op::DynTruthy { operand: value } => takes(operand(value, 1), A_BOX, |ty| {
                     matches!(ty, Type::Dynamic)
+                        || matches!(ty, Type::Union(members)
+                            if members.iter().all(|member| is_scalar(member) || *member == Type::Function))
                 })?,
                 Op::KindTest { operand: value, .. }
                 | Op::Print { operand: value }

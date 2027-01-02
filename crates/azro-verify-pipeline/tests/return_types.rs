@@ -218,3 +218,106 @@ fn a_repeat_is_returned_by_a_str_function() {
         Computed::Repeat,
     );
 }
+
+/// The annotation `-> int` is a checked contract: a `return` of a box in a
+/// function of the top level gives an
+/// `int` through one `unbox -> int`, whose kind test R16 raises at run time
+/// on a box of another kind. The result of the function is `int`, so a caller
+/// reads an `int`: the addition beside the call is the static row, where the
+/// base gave a box and the dynamic operation.
+#[test]
+fn a_box_at_the_return_of_an_int_function_is_unboxed_through_r16() {
+    let module = module("d = {\"k\": 7}\nfn f() -> int\n    return d[\"k\"]\n? f() + 1\n");
+    let f = function(&module, "f");
+    assert_eq!(f.result, Type::Int);
+    assert_eq!(ops(&module, "f", |op| matches!(op, Op::Unbox { .. })), 1);
+    assert_eq!(
+        ops(&module, "f", |op| matches!(op, Op::DictGet { .. })),
+        1,
+        "the box is the read of the dict"
+    );
+    let printed = print_module(&module);
+    let unboxed = printed
+        .lines()
+        .find(|line| line.contains("unbox"))
+        .expect("the `unbox` of the return");
+    assert!(unboxed.contains("-> int"), "{unboxed}");
+    // The `ret` carries the `int` the `unbox` gave.
+    let returned = f
+        .blocks
+        .iter()
+        .find_map(|block| match &block.term {
+            Terminator::Ret {
+                value: Some(value), ..
+            } => Some(value.clone()),
+            _ => None,
+        })
+        .expect("a `return` with a value");
+    let defined_by = f
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .find(|instruction| instruction.result.as_ref() == Some(&returned))
+        .expect("the value of the `ret` is defined in the function");
+    assert!(matches!(defined_by.op, Op::Unbox { .. }), "{defined_by:?}");
+    assert_eq!(
+        ops(&module, "module", |op| matches!(
+            op,
+            Op::Binary {
+                op: azro_ir::BinaryOp::IAdd,
+                ..
+            }
+        )),
+        1,
+        "the caller adds an `int` to an `int`: {}",
+        print_module(&module)
+    );
+}
+
+/// A box that never gives an `int` — a function value — is refused by name
+/// at the `return`, as the contract of a method refused every box before. A
+/// merged value the translation types `dynamic` takes the kind test instead:
+/// the function is admitted, and R16 raises at run time on a box of another
+/// kind.
+#[test]
+fn a_box_that_never_gives_an_int_is_refused_at_the_return_of_an_int_function() {
+    let diagnostic = refused("fn g()\n    return 1\nfn f() -> int\n    return g\n? f()\n");
+    assert!(
+        diagnostic.message.ends_with(
+            "the annotation is a checked contract, and a value of this type is never an `int`"
+        ),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        diagnostic
+            .message
+            .starts_with("`return` of a function in `f`"),
+        "{}",
+        diagnostic.message
+    );
+    assert_eq!((diagnostic.line, diagnostic.function.as_str()), (4, "f"));
+    let module = module("c = 0\nfn f() -> int\n    return 1.0 if c else \"a\"\n? f()\n");
+    let f = function(&module, "f");
+    assert_eq!(f.result, Type::Int);
+    let returned = f
+        .blocks
+        .iter()
+        .find_map(|block| match &block.term {
+            Terminator::Ret {
+                value: Some(value), ..
+            } => Some(value.clone()),
+            _ => None,
+        })
+        .expect("a `return` with a value");
+    assert!(
+        f.blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .any(|instruction| instruction.result.as_ref() == Some(&returned)
+                && matches!(instruction.op, Op::Unbox { .. })
+                && instruction.ty == Some(Type::Int)),
+        "the `ret` carries the `int` of an `unbox`: {}",
+        print_module(&module)
+    );
+}

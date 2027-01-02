@@ -1173,8 +1173,9 @@ struct Builder<'a> {
     /// The function is annotated `-> str`: every `return` gives a `str`, a
     /// string box the caller owns (AZ-0191; the decision (544)).
     str_result: bool,
-    /// Whether the function is annotated `-> int` (AZ-0366): a `return` of a
-    /// box is refused by name, the annotation being a checked contract.
+    /// Whether the function is annotated `-> int`: the annotation is a
+    /// checked contract; a `return` of a box gives an `int`
+    /// through one `unbox -> int`, whose kind test raises at run time.
     int_result: bool,
     /// The name of the function, for a refusal that names it.
     function: String,

@@ -343,3 +343,110 @@ fn a_loop_that_keeps_a_string_tests_nothing() {
     assert_eq!(count(function, kind_tests), 0);
     assert_eq!(count(function, str_len), 1);
 }
+
+fn str_upper(op: &Op) -> bool {
+    matches!(op, Op::StrUpper { .. })
+}
+
+fn str_split(op: &Op) -> bool {
+    matches!(op, Op::StrSplit { .. })
+}
+
+fn str_find(op: &Op) -> bool {
+    matches!(op, Op::StrFind { .. })
+}
+
+fn dyn_in(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::DynBinop {
+            op: OperatorCode::In,
+            ..
+        }
+    )
+}
+
+fn instance_call(op: &Op) -> bool {
+    matches!(op, Op::InstanceCall { .. })
+}
+
+/// The five methods of a string on a box the function does not prove a string:
+/// a kind test on the box; the string arm
+/// holds the method's service on its parameter, the other arm `instance.call`
+/// on the box, which R50 answers with the error 19 on a box of another kind.
+/// A receiver read from a dict, and a local merged from a string and a list
+/// (the service ran on the unchecked box before, and R16 answered with its
+/// text on the other kind).
+#[test]
+fn the_five_methods_on_an_unproved_box_are_a_kind_test() {
+    /// A predicate on an instruction, as `two_arms` takes the arms' rows.
+    type Row = fn(&Op) -> bool;
+    let methods: [(&str, Row); 5] = [
+        ("upper()", str_upper),
+        ("split(\"b\")", str_split),
+        ("contains(\"a\")", dyn_in),
+        ("find(\"b\")", str_find),
+        ("repeat(2)", str_repeat),
+    ];
+    for (call, service) in methods {
+        let module = translated(&format!(
+            "d = {{\"k\": \"ab\"}}\nfn f()\n    ? d[\"k\"].{call}\nf()\n"
+        ));
+        two_arms(&module, "f", service, instance_call);
+        let module = translated(&format!(
+            "fn f()\n    x = [1]\n    if 0\n        x = \"ab\"\n    ? x.{call}\nf()\n"
+        ));
+        two_arms(&module, "f", service, instance_call);
+    }
+}
+
+/// The result of the method keeps its type across the join: `find` gives an
+/// `int` a caller adds an `int` to, and the other arm gives it through one
+/// `unbox -> int`, the kind test of a box the method of an instance returned.
+#[test]
+fn the_result_of_a_method_on_an_unproved_box_keeps_its_type() {
+    let module = translated("d = {\"k\": \"ab\"}\nfn f()\n    ? d[\"k\"].find(\"b\") + 1\nf()\n");
+    let function = the_function(&module, "f");
+    assert_eq!(count(function, str_find), 1);
+    assert_eq!(count(function, instance_call), 1);
+    assert_eq!(
+        instructions(function)
+            .iter()
+            .filter(|instruction| matches!(&instruction.op, Op::Unbox { .. }))
+            .count(),
+        1,
+        "the other arm unboxes the answer of R50 to an `int`"
+    );
+    assert_eq!(count(function, |op| is(op, BinaryOp::IAdd)), 1);
+}
+
+/// A receiver of a kind the translation states keeps its path: an instance
+/// calls the method of its class, a list or a dict answers the error 19
+/// through R50 with no kind test, and a proved string keeps the direct
+/// service. A call of the five methods with a wrong shape on an unproved
+/// receiver keeps the path of R50 too: the receiver may be an instance whose
+/// method takes that shape.
+#[test]
+fn the_other_receivers_keep_their_paths() {
+    let module = translated(
+        "d = {\"k\": \"ab\"}\nfn cat(a: str, b: str) -> str\n    return a + b\nfn f()\n    ? cat(\"a\", \"b\").upper()\n    ? cat(\"a\", \"b\").split(\"a\")\nf()\n",
+    );
+    let function = the_function(&module, "f");
+    assert_eq!(count(function, kind_tests), 0, "a `str` value is proved");
+    assert_eq!(count(function, str_upper), 1);
+    assert_eq!(count(function, instance_call), 0);
+    let module = translated("xs = [1]\nfn f()\n    ? xs.upper()\nf()\n");
+    let function = the_function(&module, "f");
+    assert_eq!(count(function, kind_tests), 0, "a list is a stated kind");
+    assert_eq!(count(function, instance_call), 1);
+    let module = translated(
+        "d = {\"k\": 1}\nfn f()\n    ? d[\"k\"].upper(1)\n    ? d[\"k\"].split()\nf()\n",
+    );
+    let function = the_function(&module, "f");
+    assert_eq!(count(function, kind_tests), 0, "a wrong shape keeps R50");
+    assert_eq!(count(function, instance_call), 2);
+    let module = translated("d = {\"k\": 1}\nfn f()\n    ? d[\"k\"].foo()\nf()\n");
+    let function = the_function(&module, "f");
+    assert_eq!(count(function, kind_tests), 0, "another method keeps R50");
+    assert_eq!(count(function, instance_call), 1);
+}

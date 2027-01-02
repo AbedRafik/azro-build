@@ -3,12 +3,15 @@
 //! a string with an unproved box, the arithmetic and `in` through the
 //! service R12, a method call on a receiver the compiler states to hold a
 //! list, the string services on a value of two kinds, the unary operators,
-//! the truth value of a box, and a local merged from arms of different
-//! scalar kinds — each in its own function, with a checksum the program
-//! computes itself. The file carries its expected output as a comment at its
-//! top; the test builds it with `azroc build`, runs the executable and
-//! compares the output with the comment, line by line. With the feature
-//! `llvm23-1` the program runs; without it nothing runs.
+//! the truth value of a box, a local merged from arms of different
+//! scalar kinds, a method of a string on a receiver the compiler does not
+//! prove a string, the contract of a function annotated `-> int`, and a
+//! condition on a value of a union type — each in its own function, with a
+//! checksum the program computes itself. The file carries its expected
+//! output as a comment at its top; the test builds it with `azroc build`,
+//! runs the executable and compares the output with the comment, line by
+//! line. With the feature `llvm23-1` the program runs; without it nothing
+//! runs.
 #![cfg(feature = "llvm23-1")]
 
 use std::path::PathBuf;

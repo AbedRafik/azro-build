@@ -15,7 +15,11 @@
 # -2
 # truthy
 # 2.5
-# 25.0
+# AB
+# caught
+# 8
+# falsy
+# 46.0
 
 # The string services on a value one path gives a string and another path a
 # list: the string arm answers the length. (First in the file, so that a
@@ -97,6 +101,43 @@ fn merge()
     print(x)
     return x
 
+# A method of a string on a receiver the compiler does not prove a string:
+# a kind test decides at run time. The string arm answers the method; the
+# other arm raises the error 19, which a `try` catches.
+fn methods()
+    d = {"k": "ab", "n": 7}
+    print(d["k"].upper())
+    n = d["n"]
+    try
+        print(n.upper())
+    catch e
+        print("caught")
+    return len(d["k"].split("b")) + d["k"].find("b")
+
+# The annotation `-> int` is a checked contract: the function returns the
+# box of a dict read through a kind test, and the caller adds an `int` to it.
+fn box_of_a_dict() -> int
+    d = {"k": 7}
+    return d["k"]
+
+fn contract()
+    print(box_of_a_dict() + 1)
+    return box_of_a_dict()
+
+# A condition on a value of a union type: the value of `or` is an `int` or a
+# `str`, and its truth is decided at run time like the truth of any box.
+fn either(x)
+    y = x or ""
+    if y
+        return "truthy"
+    return "falsy"
+
+fn unioned()
+    a = either(0)
+    b = either(1)
+    print(a)
+    return len(a) + len(b)
+
 # The families in turn, each printing its line; then the checksum.
 total = concat()
 total = total + arithmetic()
@@ -109,4 +150,7 @@ b = truthy()
 print(b)
 total = total + len(a) + len(b)
 total = total + merge()
+total = total + methods()
+total = total + contract()
+total = total + unioned()
 print(total)

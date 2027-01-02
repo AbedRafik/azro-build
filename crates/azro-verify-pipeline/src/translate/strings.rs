@@ -25,6 +25,11 @@
 //! predicate, [`Builder::string_service_operand`] (`translate/string_paths.rs`,
 //! AZ-0200): the translation proves the value a string box on every path
 //! reaching the use, or refuses it by name with the cause and the form.
+//!
+//! The five methods on a box of a kind the translation does not state
+//! take their dynamic form: a kind test whose
+//! string arm holds the method's service and whose other arm is
+//! `instance.call`, the error 19 of R50 on a box of another kind.
 
 use azro_ast::{Expr, Span};
 use azro_ir::{BinaryOp, Op, OperatorCode, Type, ValueId};
@@ -267,24 +272,36 @@ impl Builder<'_> {
     }
 
     /// The argument `expr` of the method `method` of a string as a box: a
-    /// string the translation knows; an argument of another type is refused by
-    /// name at the call.
+    /// string the translation knows; an argument of another type is refused
+    /// by name at the call when the receiver is a string the translation
+    /// knows (`strict`). On a receiver of a kind the translation does not
+    /// state the argument crosses as its box, and the service of
+    /// the string arm refuses it by its kind at run time: the receiver may be
+    /// an instance whose method takes an argument of that type.
     fn string_argument(
         &mut self,
         expr: &Expr,
         method: &str,
         span: Span,
         script: &mut Script,
+        strict: bool,
     ) -> Result<ValueId, Outside> {
         let value = self.expr(expr, script)?;
         if !self.is_string(&value) {
-            return Err(Outside::new(
-                &format!(
-                    "argument 1 of `{method}` of a string: expected str, got {}",
-                    self.type_name_of(&value)
-                ),
-                span,
-            ));
+            if strict {
+                return Err(Outside::new(
+                    &format!(
+                        "argument 1 of `{method}` of a string: expected str, got {}",
+                        self.type_name_of(&value)
+                    ),
+                    span,
+                ));
+            }
+            return Ok(if self.is_box(&value) {
+                value
+            } else {
+                self.boxed(&value, expr.span)
+            });
         }
         Ok(self.string_box(&value, expr.span))
     }
@@ -315,14 +332,58 @@ impl Builder<'_> {
         )
     }
 
+    /// Whether the five methods of a string take `receiver` in their dynamic
+    /// form: a box that is no value of a kind
+    /// the translation states — not an instance, a class box, a list, a dict,
+    /// a tuple or a function value, which keep the path of the method call on
+    /// a receiver of a known kind. A string the translation proves is a box
+    /// too: the string plan decides then, and the service stays as it is.
+    fn string_method_receiver(&self, receiver: &ValueId) -> bool {
+        self.is_box(receiver)
+            && !self.instances.contains_key(receiver)
+            && !self.class_boxes.contains_key(receiver)
+            && !self.is_list(receiver)
+            && !self.is_dict(receiver)
+            && !self.tuples.contains(receiver)
+            && self.type_of(receiver) != Type::Function
+    }
+
+    /// A service of a method of a string built on the box `string`: when
+    /// `dynamic`, whether the function proves the box is
+    /// decided once it is built, and the service takes the kind test of
+    /// [`Builder::dynamic_service`] otherwise. `args` are the boxes R50
+    /// receives on the other arm and `operands` the operands of the service.
+    #[allow(clippy::too_many_arguments)]
+    fn note_method(
+        &mut self,
+        string: ValueId,
+        name: &'static str,
+        args: Vec<ValueId>,
+        operands: Vec<ValueId>,
+        result: ValueId,
+        dynamic: bool,
+        span: Span,
+    ) {
+        if dynamic {
+            self.note_string_service(
+                result,
+                super::string_paths::ServiceForm::Method {
+                    string,
+                    name,
+                    args,
+                    operands,
+                },
+                span,
+            );
+        }
+    }
+
     /// The methods of a string value (AZ-0171; the decision (542)), on a
     /// receiver the translation types `str`: `upper()` builds `str.upper`
     /// (R60), `split(sep)` on a non-empty separator `str.split` (R61), and
     /// `find(part)` `str.find` (R62); `contains(part)` is the membership
     /// `dyn.binop AZOP_IN` of `part in s`, which the backend lowers through
-    /// R36, the substring membership of the retired interpreter, or, on a
-    /// receiver the string plan proves nothing of, the answer of `find`
-    /// ([`Self::string_membership`], the decision (556)); and
+    /// R36, the substring membership of the retired interpreter; and
     /// `repeat(n)` is the `str.repeat` of `s * n` (R55). The receiver is
     /// boxed once, before the argument is evaluated. A method a string does
     /// not have, a wrong count of arguments, a keyword argument, an argument
@@ -330,10 +391,23 @@ impl Builder<'_> {
     /// call, as every form is inside a `mem explicit` function, which creates
     /// a managed object (E-MEM-MANAGED).
     ///
-    /// A receiver that is no string, and a method a string does not have,
-    /// answer `Ok(None)`: the call follows the path of the method call on a
-    /// receiver of a known kind (AZ-0353), which boxes the receiver and lets
-    /// R50 raise the error 19 at run time.
+    /// On a box of a kind the translation does not state the five methods
+    /// take their dynamic form: the service
+    /// is built on the box as on a proved string and noted
+    /// ([`Self::note_method`]); once the function is built the string plan
+    /// decides — the box a string box on every path keeps the service, any
+    /// other takes a kind test whose string arm holds the service and whose
+    /// other arm is `instance.call`, the error 19 of R50 on a box of another
+    /// kind. A call of a wrong shape on such a receiver keeps the path of the
+    /// method call on a receiver of a known kind, since the box may
+    /// be an instance whose method takes that shape; an argument of another
+    /// type than `str` crosses as its box, and the service of the string arm
+    /// refuses it by its kind at run time.
+    ///
+    /// A receiver that is no string and no such box answers `Ok(None)`: the
+    /// call follows the path of the method call on a receiver of a known
+    /// kind, which boxes the receiver and lets R50 raise the error 19 at run
+    /// time.
     pub(super) fn string_method(
         &mut self,
         receiver: &ValueId,
@@ -343,19 +417,24 @@ impl Builder<'_> {
         span: Span,
         script: &mut Script,
     ) -> Result<Option<ValueId>, Outside> {
-        if !self.is_string(receiver) {
+        let dynamic = self.string_method_receiver(receiver);
+        let known = self.is_string(receiver);
+        if !known && !dynamic {
             // A receiver of another kind follows the path of the method call
             // on a receiver of a known kind (AZ-0353, the decision (B-63)):
             // `instance_call` boxes it and R50 answers at run time.
             return Ok(None);
         }
         let positional = args.len() == 1 && kwargs.is_empty();
-        let arity = |method: &str, takes: &str| {
-            if kwargs.is_empty() {
+        let arity = |method: &str, takes: &str| -> Result<Option<ValueId>, Outside> {
+            if !known {
+                return Ok(None);
+            }
+            Err(if kwargs.is_empty() {
                 Self::wrong_count(method, takes, args, span)
             } else {
                 Self::keyword_argument(method, span)
-            }
+            })
         };
         match method {
             "upper" if args.is_empty() && kwargs.is_empty() => {
@@ -363,78 +442,134 @@ impl Builder<'_> {
                     return Err(mem_managed("`upper` of a string", span));
                 }
                 let string = self.string_box(receiver, span);
-                let result = self.compute_typed("t", Op::StrUpper { string }, Type::Dynamic, span);
+                let result = self.compute_typed(
+                    "t",
+                    Op::StrUpper {
+                        string: string.clone(),
+                    },
+                    Type::Dynamic,
+                    span,
+                );
                 self.built_strings.insert(result.clone());
+                self.note_method(
+                    string,
+                    "upper",
+                    Vec::new(),
+                    Vec::new(),
+                    result.clone(),
+                    dynamic,
+                    span,
+                );
                 Ok(Some(result))
             }
-            "upper" => Err(arity("upper", "none")),
+            "upper" => arity("upper", "none"),
             "split" if positional => {
-                if super::str_literal(&args[0]) == Some("") {
+                if super::str_literal(&args[0]) == Some("") && known {
                     return Err(Outside::new(EMPTY_SEPARATOR, span));
                 }
                 if self.explicit {
                     return Err(mem_managed("`split` of a string", span));
                 }
                 let string = self.string_box(receiver, span);
-                let separator = self.string_argument(&args[0], "split", span, script)?;
+                let separator = self.string_argument(&args[0], "split", span, script, known)?;
                 let result = self.compute_typed(
                     "t",
-                    Op::StrSplit { string, separator },
+                    Op::StrSplit {
+                        string: string.clone(),
+                        separator: separator.clone(),
+                    },
                     Type::Dynamic,
                     span,
                 );
                 self.lists.insert(result.clone());
+                self.note_method(
+                    string,
+                    "split",
+                    vec![separator.clone()],
+                    vec![separator],
+                    result.clone(),
+                    dynamic,
+                    span,
+                );
                 Ok(Some(result))
             }
             "split" if args.is_empty() && kwargs.is_empty() => {
-                Err(Outside::new(SPLIT_WITHOUT_ARGUMENT, span))
+                if known {
+                    Err(Outside::new(SPLIT_WITHOUT_ARGUMENT, span))
+                } else {
+                    Ok(None)
+                }
             }
-            "split" => Err(arity("split", "one separator")),
+            "split" => arity("split", "one separator"),
             "contains" if positional => {
                 if self.explicit {
                     return Err(mem_managed("`contains` of a string", span));
                 }
                 let string = self.string_box(receiver, span);
-                let part = self.string_argument(&args[0], "contains", span, script)?;
-                // A string box the string plan proves: the membership
-                // `dyn.binop AZOP_IN`, which the backend lowers through R36. A
-                // box the plan proves nothing of, the read of a module-level
-                // slot typed `str` (the decision (556)), would be read as a
-                // list there: `str.find` answers the membership.
-                if !self.is_proven_string(receiver) {
+                let part = self.string_argument(&args[0], "contains", span, script, known)?;
+                // The membership `dyn.binop AZOP_IN`, which the backend lowers
+                // through R36. A box the plan proves nothing of, the read of a
+                // module-level slot typed `str`, would be
+                // read as a list there: `str.find` answers the membership —
+                // unless the box is a receiver of the dynamic form, whose
+                // string arm receives a parameter the plan proves.
+                if !self.is_proven_string(receiver) && !dynamic {
                     return self
                         .string_membership(&string, &part, false, span)
                         .map(Some);
                 }
-                Ok(Some(self.compute_typed(
+                let result = self.compute_typed(
                     "t",
                     Op::DynBinop {
                         op: OperatorCode::In,
-                        lhs: part,
-                        rhs: string,
+                        lhs: part.clone(),
+                        rhs: string.clone(),
                     },
                     Type::Bool,
                     span,
-                )))
+                );
+                self.note_method(
+                    string,
+                    "contains",
+                    vec![part.clone()],
+                    vec![part],
+                    result.clone(),
+                    dynamic,
+                    span,
+                );
+                Ok(Some(result))
             }
-            "contains" => Err(arity("contains", "one")),
+            "contains" => arity("contains", "one"),
             "find" if positional => {
                 if self.explicit {
                     return Err(mem_managed("`find` of a string", span));
                 }
                 let string = self.string_box(receiver, span);
-                let needle = self.string_argument(&args[0], "find", span, script)?;
-                Ok(Some(self.compute_typed(
+                let needle = self.string_argument(&args[0], "find", span, script, known)?;
+                let result = self.compute_typed(
                     "t",
-                    Op::StrFind { string, needle },
+                    Op::StrFind {
+                        string: string.clone(),
+                        needle: needle.clone(),
+                    },
                     Type::Int,
                     span,
-                )))
+                );
+                self.note_method(
+                    string,
+                    "find",
+                    vec![needle.clone()],
+                    vec![needle],
+                    result.clone(),
+                    dynamic,
+                    span,
+                );
+                Ok(Some(result))
             }
-            "find" => Err(arity("find", "one")),
+            "find" => arity("find", "one"),
             "repeat" if positional => {
                 let count = self.expr(&args[0], script)?;
-                if self.type_of(&count) != Type::Int {
+                if self.type_of(&count) != Type::Int && known {
                     return Err(Outside::new(
                         &format!(
                             "argument 1 of `repeat` of a string: expected int, got {}",
@@ -446,10 +581,57 @@ impl Builder<'_> {
                 if self.explicit {
                     return Err(mem_managed("`repeat` of a string", span));
                 }
-                self.string_repetition(receiver, &count, false, span)
-                    .map(Some)
+                if !dynamic {
+                    return self
+                        .string_repetition(receiver, &count, false, span)
+                        .map(Some);
+                }
+                // A count the translation does not state an `int` (a box of a
+                // kind the service may refuse) is tested through R16 on the
+                // string arm, as the index of a list is. R50 receives the
+                // count as a box.
+                let string = self.string_box(receiver, span);
+                let (boxed_count, count) = if self.type_of(&count) == Type::Int {
+                    let boxed = self.boxed(&count, span);
+                    (boxed, count)
+                } else {
+                    let boxed = if self.is_box(&count) {
+                        count
+                    } else {
+                        self.boxed(&count, args[0].span)
+                    };
+                    let int = self.compute_typed(
+                        "unbox.",
+                        Op::Unbox {
+                            operand: boxed.clone(),
+                        },
+                        Type::Int,
+                        span,
+                    );
+                    (boxed, int)
+                };
+                let result = self.compute_typed(
+                    "t",
+                    Op::StrRepeat {
+                        string: string.clone(),
+                        count: count.clone(),
+                    },
+                    Type::Dynamic,
+                    span,
+                );
+                self.built_strings.insert(result.clone());
+                self.note_method(
+                    string,
+                    "repeat",
+                    vec![boxed_count],
+                    vec![count],
+                    result.clone(),
+                    true,
+                    span,
+                );
+                Ok(Some(result))
             }
-            "repeat" => Err(arity("repeat", "one")),
+            "repeat" => arity("repeat", "one"),
             // A method a string does not have follows the same path
             // (AZ-0353): `instance.call` on the boxed string, and R50 raises
             // the error 19 at run time.

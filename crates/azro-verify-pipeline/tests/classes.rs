@@ -543,30 +543,44 @@ fn a_field_the_class_states_to_hold_an_int_is_read_as_an_int_and_the_sum_is_stat
 
 /// A field the class does not state to hold an `int` — assigned from a
 /// parameter, a box of any kind — is a box the translation does not prove,
-/// and the arithmetic on two such reads stays the dynamic operation of
-/// AZ-0354. Its box is refused at the `return` of a method annotated `-> int`
-/// (AZ-0366): the annotation is a checked contract, and a box does not cross
-/// it without a kind test. The text names the function and the cause.
+/// and the arithmetic on two such reads stays the dynamic operation.
+/// At the `return` of a method annotated `-> int` its box gives an
+/// `int` through one `unbox -> int`: the kind
+/// test R16 raises at run time on a box of another kind, where the base
+/// refused the method by name. The result of the method is `int`.
 #[test]
-fn a_method_annotated_int_returning_a_box_is_refused_by_name() {
+fn a_box_at_the_return_of_a_method_annotated_int_is_unboxed_through_r16() {
     const UNSTATED: &str = "class Point\n    fn __init__(self, a, b)\n        self.a = a\n        \
                             self.b = b\n    fn ";
-    const TAIL: &str = "`return` of a boxed value in `<class Point>.sum`, a function annotated \
-                        `-> int`: every `return` of the function gives an `int`; the annotation \
-                        is a checked contract, and a box the translation does not prove an \
-                        `int` does not cross it without a kind test";
-    for (body, line) in [
-        ("sum(self) -> int\n        return self.a + self.b\n", 6),
-        ("sum(self) -> int\n        return self.a\n", 6),
+    for (body, expected) in [
+        (
+            "sum(self) -> int\n        return self.a + self.b\n",
+            vec!["instance.get", "instance.get", "dyn.binop", "unbox"],
+        ),
+        (
+            "sum(self) -> int\n        return self.a\n",
+            vec!["instance.get", "unbox"],
+        ),
     ] {
         let source = format!("{UNSTATED}{body}let p = Point(1, 2)\n? p.sum()\n");
-        let diagnostic = refusal(&source);
-        assert_eq!(
-            (diagnostic.line, diagnostic.function.as_str()),
-            (line, "<class Point>.sum"),
-            "{source}"
-        );
-        assert_eq!(diagnostic.message, TAIL, "{source}");
+        let module = module_of(&source);
+        let sum = function(&module, "<class Point>.sum");
+        assert_eq!(sum.result, Type::Int, "{source}");
+        let printed = azro_ir::printer::print_function(sum);
+        let lines: Vec<&str> = printed
+            .lines()
+            .filter(|line| line.contains(" = "))
+            .collect();
+        let names: Vec<&str> = lines
+            .iter()
+            .map(|line| line.trim_start().split(' ').nth(2).unwrap_or(""))
+            .collect();
+        assert!(names.ends_with(&expected), "{source}:\n{printed}");
+        let unboxed = printed
+            .lines()
+            .find(|line| line.contains("unbox"))
+            .expect("the `unbox` of the return");
+        assert!(unboxed.contains("-> int"), "{unboxed}");
     }
     // Without the annotation the method is the one AZ-0354 admits.
     module_of(&format!(

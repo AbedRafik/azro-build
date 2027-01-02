@@ -5110,6 +5110,29 @@ mod scenarios {
         (status, same)
     }
 
+    /// R12 under `is` and under `is not` on the boxes `a` and `b` (the row
+    /// of `is` of 6.3): the status, and on `AZ_OK` the `bool` the box carries.
+    fn dy_is(
+        ctx: &mut AzroThread,
+        code: i32,
+        a: &crate::AzroValue,
+        b: &crate::AzroValue,
+    ) -> (i32, bool) {
+        let mut out = crate::AzroValue {
+            meta: 0,
+            payload: 0,
+        };
+        // SAFETY: `ctx` is live and owned by the scenario; the boxes are live
+        // and `out` is a 16-byte slot of the caller.
+        let status = unsafe { crate::azro_dy_binop(ctx, code, a, b, &mut out) };
+        assert_eq!(
+            out.kind(),
+            crate::kind::BOOL,
+            "the answer of `is` is a `bool`"
+        );
+        (status, out.payload != 0)
+    }
+
     /// R35 on the boxes `a` and `b`: the status and the byte it wrote.
     fn value_eq(ctx: &mut AzroThread, a: &crate::AzroValue, b: &crate::AzroValue) -> (i32, u8) {
         let mut equal = 5;
@@ -5229,6 +5252,77 @@ mod scenarios {
         );
         assert_eq!(ctx.pending_error, err::OK);
         for handle in [a.payload, b.payload, first.payload, second.payload] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// The `is` of R12 on a handle box answers as R34 does: a list is the
+    /// same object through the two boxes that
+    /// carry its handle, another list of equal content is another object, and
+    /// a list beside a scalar is never the same. Before, the row answered
+    /// false for every pair its table did not name.
+    fn the_dynamic_identity_of_a_handle_box_answers_as_r34() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, xs) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let (status, ys) = list_new(&mut ctx, &[int_box(1)]);
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let one = int_box(1);
+        for (a, b) in [(&xs, &xs), (&xs, &ys), (&ys, &xs), (&xs, &one), (&one, &xs)] {
+            let (status, same) = is_same(&mut ctx, a, b);
+            assert_eq!(status, err::OK, "{}", ctx.text);
+            for (code, expected) in [(crate::op::IS, same == 1), (crate::op::IS_NOT, same == 0)] {
+                let (status, found) = dy_is(&mut ctx, code, a, b);
+                assert_eq!(status, err::OK, "{}", ctx.text);
+                assert_eq!(
+                    found, expected,
+                    "{a:?} under the code {code} beside {b:?}: R12 does not answer as R34 does"
+                );
+            }
+        }
+        assert_eq!(ctx.pending_error, err::OK);
+        for handle in [xs.payload, ys.payload] {
+            assert_eq!(release(&mut ctx, handle), err::OK);
+        }
+        assert_eq!(ctx.roots().live_slots(), 0);
+    }
+
+    /// The `is` of R12 on a built string answers as R34 does: a
+    /// built string is the same object through the two boxes that carry its
+    /// handle, another built string of equal bytes is another object, and a
+    /// built string beside a static one of equal bytes is never the same. Two
+    /// static strings keep the row of the table: the same value. Before, the
+    /// row compared the bytes of two strings, so the second and the third
+    /// pair answered true.
+    fn the_dynamic_identity_of_a_built_string_answers_as_r34() {
+        let mut ctx = bound(HEAP_BYTES);
+        let (status, first) = concat_boxes(&mut ctx, &static_box_of(b"a"), &static_box_of(b""));
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let (status, second) = concat_boxes(&mut ctx, &static_box_of(b"a"), &static_box_of(b""));
+        assert_eq!(status, err::OK, "{}", ctx.text);
+        let text = static_box_of(b"a");
+        for (a, b) in [
+            (&first, &first),
+            (&first, &second),
+            (&second, &first),
+            (&first, &text),
+            (&text, &first),
+            (&text, &text),
+        ] {
+            let (status, same) = is_same(&mut ctx, a, b);
+            assert_eq!(status, err::OK, "{}", ctx.text);
+            for (code, expected) in [(crate::op::IS, same == 1), (crate::op::IS_NOT, same == 0)] {
+                let (status, found) = dy_is(&mut ctx, code, a, b);
+                assert_eq!(status, err::OK, "{}", ctx.text);
+                assert_eq!(
+                    found, expected,
+                    "{a:?} under the code {code} beside {b:?}: R12 does not answer as R34 does"
+                );
+            }
+        }
+        assert_eq!(ctx.pending_error, err::OK);
+        for handle in [first.payload, second.payload] {
             assert_eq!(release(&mut ctx, handle), err::OK);
         }
         assert_eq!(ctx.roots().live_slots(), 0);
@@ -5762,6 +5856,8 @@ mod scenarios {
         the_print_service_formats_a_dict_like_the_interpreter => the_print_service_formats_a_dict_under_the_hook,
         the_membership_service_answers => the_membership_service_answers_the_equality_of_the_language_under_the_hook,
         the_identity_service_answers => the_identity_service_names_one_object_through_two_handles_under_the_hook,
+        the_dynamic_identity_of_a_handle_box_answers_as_r34 => the_dynamic_identity_of_a_handle_box_answers_as_r34_under_the_hook,
+        the_dynamic_identity_of_a_built_string_answers_as_r34 => the_dynamic_identity_of_a_built_string_answers_as_r34_under_the_hook,
         the_equality_service_answers => the_equality_service_compares_lists_dicts_strings_and_numbers_under_the_hook,
         the_comparison_services_refuse => the_comparison_services_refuse_by_kind_and_for_a_dead_handle_under_the_hook,
         the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_under_the_hook,
@@ -5822,6 +5918,8 @@ mod scenarios {
         the_print_service_formats_a_dict_like_the_interpreter => the_print_service_formats_a_dict_without_the_hook,
         the_membership_service_answers => the_membership_service_answers_the_equality_of_the_language_without_the_hook,
         the_identity_service_answers => the_identity_service_names_one_object_through_two_handles_without_the_hook,
+        the_dynamic_identity_of_a_handle_box_answers_as_r34 => the_dynamic_identity_of_a_handle_box_answers_as_r34_without_the_hook,
+        the_dynamic_identity_of_a_built_string_answers_as_r34 => the_dynamic_identity_of_a_built_string_answers_as_r34_without_the_hook,
         the_equality_service_answers => the_equality_service_compares_lists_dicts_strings_and_numbers_without_the_hook,
         the_comparison_services_refuse => the_comparison_services_refuse_by_kind_and_for_a_dead_handle_without_the_hook,
         the_string_membership_service_answers => the_string_membership_service_finds_a_part_in_a_text_without_the_hook,

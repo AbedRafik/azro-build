@@ -189,10 +189,12 @@ fn a_string_binding_of_the_module_is_a_string_to_a_function() {
 
 /// The five methods of a string value (AZ-0171) and the repetition on the
 /// box of the binding: `split`, `find` and `repeat` their forms; `contains`
-/// and `in` the answer of `str.find` compared with zero, since the lowering
-/// would read the membership of an unproved box as that of a list; a slice of
-/// negative bounds and of a negative step its `str.slice`. A lambda of a
-/// function reads the binding the same way.
+/// the membership `dyn.binop AZOP_IN`, which R36 lowers since the string plan
+/// of the module proves the slot of the binding (its rule 9; before, the
+/// answer of `str.find` compared with zero); `in` and `not in` keep the
+/// answer of `str.find` compared with zero, the operator taking no dynamic
+/// form; a slice of negative bounds and of a negative step its `str.slice`. A
+/// lambda of a function reads the binding the same way.
 #[test]
 fn the_methods_and_the_repetition_of_a_module_string_in_a_function() {
     let source = "fn g()\n    ? t.split(\"l\")\n    ? t.contains(\"el\")\n    ? \"h\" in t\n    ? \"z\" not in t\n    ? t.find(\"l\")\n    ? t.repeat(2)\n    ? t * 2\n    ? t[-1]\n    ? t[::-1]\n";
@@ -201,7 +203,7 @@ fn the_methods_and_the_repetition_of_a_module_string_in_a_function() {
         forms(&module, "g"),
         [
             "str.split",
-            "str.find",
+            "dyn.binop AZOP_IN",
             "str.find",
             "str.find",
             "str.find",
@@ -215,8 +217,8 @@ fn the_methods_and_the_repetition_of_a_module_string_in_a_function() {
         azro_ir::printer::print_function(function(&module, "g"))
     );
     on_the_loaded_box(&module, "g", "global.t");
-    // The three memberships: `find` at or past zero is `in` (`contains`,
-    // `in`) and `find` under zero is `not in`; each compares the answer of
+    // The two memberships of the operator: `find` at or past zero is `in`
+    // and `find` under zero is `not in`; each compares the answer of
     // `str.find` with zero and is a `bool`, as the `dyn.binop` form is. The
     // `isub` of the slice of the negative step is no membership.
     let mut memberships = 0;
@@ -230,7 +232,7 @@ fn the_methods_and_the_repetition_of_a_module_string_in_a_function() {
         memberships += 1;
         assert_eq!(
             *op,
-            if memberships == 3 {
+            if memberships == 2 {
                 azro_ir::BinaryOp::ILt
             } else {
                 azro_ir::BinaryOp::IGe
@@ -240,7 +242,7 @@ fn the_methods_and_the_repetition_of_a_module_string_in_a_function() {
         assert!(matches!(defining(&module, "g", rhs).op, Op::ConstInt(0)));
         assert_eq!(instr.ty, Some(azro_ir::Type::Bool), "{instr:?}");
     }
-    assert_eq!(memberships, 3);
+    assert_eq!(memberships, 2);
 
     // A lambda reads the binding as its enclosing function does.
     let module = accepted(&format!(

@@ -218,6 +218,16 @@ impl<'a> Builder<'a> {
             Type::Dynamic if !self.explicit => {
                 Ok(self.compute_typed("t", Op::DynTruthy { operand: value }, Type::Bool, span))
             }
+            // A value of a union type is a box every kind of whose members
+            // R15 tests: the same service. A
+            // nullable union that no test narrowed keeps the refusal of the
+            // nullables.
+            Type::Union(_) if !self.explicit => {
+                if let Some(outside) = nullable::refusal(self, &value, span) {
+                    return Err(outside);
+                }
+                Ok(self.compute_typed("t", Op::DynTruthy { operand: value }, Type::Bool, span))
+            }
             ty => Err(Outside::new(
                 &format!(
                     "a condition that is {}, where a condition is an `int`, a `bool` or a `str`",

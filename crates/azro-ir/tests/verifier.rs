@@ -1129,19 +1129,6 @@ fn failing_cases() -> Vec<(&'static str, Module, &'static str, &'static str)> {
             "operand kinds",
         ),
         (
-            "R5: dyn.truthy of a union",
-            with_err(
-                vec![
-                    ci("a", 1),
-                    boxed("u", "a", union(&[Type::Int, Type::Float])),
-                    ins(Some("t"), None, Op::DynTruthy { operand: v("u") }),
-                ],
-                ret(Some("a")),
-            ),
-            "R5",
-            "operand kinds",
-        ),
-        (
             "R5: kind.test of an int",
             no_err(
                 vec![
@@ -1536,6 +1523,22 @@ fn passing_cases() -> Vec<(&'static str, Module)> {
     vec![
         ("listing 6.2", listing_6_2_module()),
         ("listing 6.3", module_of(vec![listing_6_3_function()])),
+        // A value of a union is a box every kind of which R15 tests: the
+        // condition goes through `dyn.truthy` as on a `dynamic` box; the
+        // base refused it.
+        (
+            "dyn.truthy of a union value",
+            module_of(vec![simple(
+                "f",
+                Type::Bool,
+                vec![
+                    ci("a", 1),
+                    boxed("u", "a", union(&[Type::Int, Type::Str])),
+                    ins(Some("t"), None, Op::DynTruthy { operand: v("u") }),
+                ],
+                ret(Some("t")),
+            )]),
+        ),
         (
             "an if: a br and a join block with a parameter",
             module_of(vec![function(

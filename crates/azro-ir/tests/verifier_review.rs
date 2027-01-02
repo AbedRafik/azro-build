@@ -3639,7 +3639,7 @@ fn r5_operand_kinds() {
                 "R5",
                 "operand kinds",
                 "@f/entry/1",
-                "dyn.truthy takes dynamic for operand 1 and got int"
+                "dyn.truthy takes a box, union(...) or dynamic for operand 1 and got int"
             )
         ),
         probe!(

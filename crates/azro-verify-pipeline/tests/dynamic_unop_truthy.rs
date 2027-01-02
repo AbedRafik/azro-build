@@ -226,6 +226,64 @@ fn a_condition_on_a_two_kind_binding_is_dyn_truthy() {
     );
 }
 
+/// A value of a union type is a box every kind of which R15 tests: the
+/// value of `x or ""`, `union(int, str)`, is a
+/// condition through `dyn.truthy` on its box, where the base refused the
+/// condition by name ("a condition that is a value of several possible
+/// types"). The verifier of the Typed IR admits the row on the union operand.
+#[test]
+fn a_condition_on_a_union_value_is_dyn_truthy() {
+    let module =
+        admitted("fn f(x)\n    y = x or \"\"\n    if y\n        ? 1\n    return 0\n? f(0)\n");
+    let lines = lines_of(&module, "f");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("dyn.truthy"))
+            .count(),
+        1,
+        "{}",
+        lines.join("\n")
+    );
+    let f = module
+        .module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "f")
+        .expect("`f`");
+    let tested = f
+        .blocks
+        .iter()
+        .flat_map(|block| block.instrs.iter())
+        .find_map(|instruction| match &instruction.op {
+            Op::DynTruthy { operand } => Some(operand.clone()),
+            _ => None,
+        })
+        .expect("the `dyn.truthy` of the condition");
+    let union = f
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block
+                .params
+                .iter()
+                .find(|param| param.name == tested)
+                .map(|param| param.ty.clone())
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "the operand of `dyn.truthy` is a parameter of a block:\n{}",
+                lines.join("\n")
+            )
+        });
+    assert_eq!(
+        union,
+        Type::Union(vec![Type::Int, Type::Str]),
+        "{}",
+        lines.join("\n")
+    );
+}
+
 /// The principal outcome of the card translates: `x = "a"` at the top level,
 /// a function reading `if x` prints `yes`; the module passes the verifier of
 /// the Typed IR, and the function holds one `dyn.truthy` and its `err` block

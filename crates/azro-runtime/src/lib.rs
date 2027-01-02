@@ -2620,16 +2620,36 @@ fn dynamic_binop(
         };
         return Ok(bool_box(found != (op == op::NOT_IN)));
     }
-    // `is` and `is not` (X17).
+    // `is` and `is not` (X17). A box that carries a handle — a built string,
+    // a list, a tuple, a dict, a class, an instance — is compared as R34
+    // compares two boxes: the same object
+    // through two handles that name one, another object otherwise, and never
+    // the same as a box that carries no handle. The pairs without a handle
+    // keep the rows of the table: two static strings by their bytes.
     if matches!(op, op::IS | op::IS_NOT) {
-        let same = match (lk, rk) {
-            (kind::NONE, kind::NONE) => true,
-            (kind::INT, kind::INT) | (kind::BOOL, kind::BOOL) => l.payload == r.payload,
-            (kind::FUNCTION, kind::FUNCTION) => l.payload == r.payload,
-            _ if is_str(lk) && is_str(rk) => {
-                with_string_bytes(thread, l, r, order_of_bytes).map_err(unreadable)? == 0
+        let carries_handle = |value: &AzroValue| {
+            matches!(
+                value.kind(),
+                kind::STR | kind::LIST | kind::TUPLE | kind::DICT | kind::CLASS | kind::INSTANCE
+            )
+        };
+        let same = if carries_handle(l) || carries_handle(r) {
+            let (a, b) = (element_of(ctx, l), element_of(ctx, r));
+            match (a, b) {
+                (Ok(a), Ok(b)) => heap::same_object(&a, &b)
+                    .map_err(|error| BinopFailure::Recorded(record(ctx, error)))?,
+                (Err(code), _) | (_, Err(code)) => return Err(BinopFailure::Recorded(code)),
             }
-            _ => false,
+        } else {
+            match (lk, rk) {
+                (kind::NONE, kind::NONE) => true,
+                (kind::INT, kind::INT) | (kind::BOOL, kind::BOOL) => l.payload == r.payload,
+                (kind::FUNCTION, kind::FUNCTION) => l.payload == r.payload,
+                _ if is_str(lk) && is_str(rk) => {
+                    with_string_bytes(thread, l, r, order_of_bytes).map_err(unreadable)? == 0
+                }
+                _ => false,
+            }
         };
         return Ok(bool_box(same != (op == op::IS_NOT)));
     }
@@ -2745,8 +2765,12 @@ fn dynamic_binop(
 /// other operator; a string beside an `int`: the code 14 for `*`, the code
 /// 8 otherwise. `in` and `not in`: a string in a string is the membership of
 /// R36. `is` and `is not`: true for two nulls, for two `int`, `bool` or
-/// `str` values of equal value and for two function boxes of the same
-/// payload, false for every other pair (X17). Every other pair is the code
+/// static `str` values of equal value and for two function boxes of the same
+/// payload, false for every other pair (X17); a box that carries a handle
+/// (a built string, a list, a tuple, a dict, a class, an instance) is
+/// compared as R34 compares it: the same object through two handles that
+/// name one, another object otherwise, never the same as a box that carries
+/// none. Every other pair is the code
 /// 8 with the detail of the table of R10 ([`binop_type_error`]): the one
 /// spelling of the type errors of an operator.
 ///

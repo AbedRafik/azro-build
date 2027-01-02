@@ -101,6 +101,22 @@ fn dynamic_truthy_two_kind_binding() {
     assert_eq!(out, "falsy\ntruthy\n");
 }
 
+/// A condition on a value of a union type: the value of `x or ""`,
+/// an `int` or a `str`, is tested through R15 like a `dynamic` box; the
+/// translation refused the condition before ("a condition that is a value of
+/// several possible types").
+#[cfg(feature = "llvm23-1")]
+#[test]
+fn dynamic_truthy_union_value() {
+    let (out, err, code) = run(
+        "union",
+        "fn f(x)\n    y = x or \"\"\n    if y\n        ? \"truthy\"\n    else\n        ? \"falsy\"\nf(0)\nf(1)\n",
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(out, "falsy\ntruthy\n");
+}
+
 /// `-x` and `~x` on a box the translation does not prove go through R11: the
 /// negation of an `int` box of 2 prints `-2` and its complement `-3`; a
 /// `str` under `-` raises the type error of the retired interpreter with its
