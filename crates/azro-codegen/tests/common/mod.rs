@@ -355,8 +355,8 @@ impl FnBuilder {
 
     /// `%r = dyn.binop O %a, %b -> dynamic` (4.11): the function raises
     /// (V6). On two string boxes with `AZOP_ADD` it is the concatenation the
-    /// lowering builds through R18 (AZ-0099, slice 3); any other form stays
-    /// outside the slice.
+    /// lowering builds through R18 (AZ-0099, slice 3); any other arithmetic
+    /// code is one call of R12 (AZ-0354).
     pub fn dyn_binop(&mut self, op: OperatorCode, lhs: &ValueId, rhs: &ValueId) -> ValueId {
         self.raising = true;
         self.instruction(
@@ -367,6 +367,22 @@ impl FnBuilder {
             },
             None,
             Some(Type::Dynamic),
+        )
+    }
+
+    /// `%r = dyn.binop O %a, %b -> bool` with a comparison code (AZ-0343):
+    /// the function raises (V6). An order of two boxes is outside the slice:
+    /// the lowering refuses it by name.
+    pub fn dyn_compare(&mut self, op: OperatorCode, lhs: &ValueId, rhs: &ValueId) -> ValueId {
+        self.raising = true;
+        self.instruction(
+            Op::DynBinop {
+                op,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+            },
+            None,
+            Some(Type::Bool),
         )
     }
 

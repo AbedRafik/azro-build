@@ -1082,6 +1082,14 @@ fn unproved_call_result<'f>(
                 lhs,
                 rhs,
             } => {
+                // The dynamic concatenation has one operand the string
+                // analysis proves (AZ-0343); an addition of two operands
+                // neither of which it proves is the arithmetic of R12
+                // (AZ-0354), not a concatenation: a call result is a box
+                // there, as any box is.
+                if !(plan.is_string_box(lhs) || plan.is_string_box(rhs)) {
+                    continue;
+                }
                 for (side, operand) in [("left", lhs), ("right", rhs)] {
                     if let Some(call) = unproved(operand) {
                         let message = UNPROVEN_OPERAND

@@ -170,7 +170,9 @@ fn a_nested_function_that_reads_nothing_of_its_enclosing_function_is_fn_ref() {
         printed.contains(" = dyn.call %f1, [%t2] -> dynamic @4:12"),
         "{printed}"
     );
-    assert!(printed.contains(" = unbox %t3 -> int @4:12"), "{printed}");
+    // The arithmetic on the box the call returns is dynamic (AZ-0354).
+    assert!(printed.contains(" = dyn.binop AZOP_"), "{printed}");
+    assert!(!printed.contains("unbox"), "{printed}");
     assert!(!printed.contains("fn.closure"), "{printed}");
     // A parameter without annotation of a named function is `int` (D0025);
     // the annotations `str`, `list` and `dict` and a result `list` are
@@ -303,11 +305,17 @@ fn a_name_the_nested_function_binds_is_its_own_local_and_never_a_capture() {
     // `s` is a local of the lifted function, carried by the loop.
     assert!(printed.contains("b1("), "{printed}");
     assert!(printed.contains(" = list.get %xs.p"), "{printed}");
-    assert!(printed.contains(" = iadd %s."), "{printed}");
-    assert_eq!(total.result, Type::Int);
+    assert!(printed.contains(" = dyn.binop AZOP_ADD "), "{printed}");
+    assert!(!printed.contains("iadd %s."), "{printed}");
     // The enclosing function still holds its own `s` after the call.
     let (_, printed) = function(source, "outer");
-    assert!(printed.contains(" = iadd %t10, %s.p @7:12"), "{printed}");
+    // The result of the call is a box and `s` an `int` parameter: the box of
+    // `s` beside it, then the dynamic addition (AZ-0354).
+    assert!(
+        printed.contains(" = box %s.p -> dynamic @7:12")
+            && printed.contains(" = dyn.binop AZOP_ADD %t9, %t10 -> dynamic @7:12"),
+        "{printed}"
+    );
     assert!(
         printed.contains(" = fn.ref @<fn total 2:5> -> function @2:5"),
         "{printed}"

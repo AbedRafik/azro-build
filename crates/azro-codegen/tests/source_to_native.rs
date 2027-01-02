@@ -1545,11 +1545,14 @@ fn a_lambda_parameter_without_annotation_receives_a_value_of_any_kind() {
         assert_eq!(stderr_of(&output), "", "{tag}");
         assert_eq!(output.status.code(), Some(0), "{tag}");
     }
+    // A `str` element beside an `int` under `%` is one call of R12 since
+    // AZ-0354: the text is the one R10 composes for the operator, where the
+    // unboxing of the base through R16 answered `expected int, got str`.
     let output = native_source("? [1, \"a\"].map(x => x % 2)\n", "lambda_mod_str");
     assert_eq!(stdout_of(&output), "", "{output:?}");
     assert_eq!(
         stderr_of(&output),
-        "error: type error: expected int, got str\n"
+        "error: type error: unsupported operator on str and int: Mod\n"
     );
     assert_eq!(output.status.code(), Some(1));
 }
@@ -1558,8 +1561,8 @@ fn a_lambda_parameter_without_annotation_receives_a_value_of_any_kind() {
 /// scalar parameter of a function of the file at a direct call is unboxed
 /// through R16 at the call site, as the dynamic entry of the callee binds a
 /// scalar parameter: `[1, 2].map(x => double(x))` prints the doubled ints,
-/// and a str element stops the program with the type error the corpus
-/// records for R16 (`list_element_type_error`). A parameter of a lambda
+/// and a str element stops the program with the type error of R16 at the
+/// call site (`expected int, got str`). A parameter of a lambda
 /// that the body calls is `function`: `[double].map(f => f(1))` calls each
 /// function value of the list.
 #[test]

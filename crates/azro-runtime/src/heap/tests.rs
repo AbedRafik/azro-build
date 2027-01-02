@@ -780,6 +780,57 @@ mod scenarios {
         });
     }
 
+    /// R12 concatenates two string boxes through R18 and repeats a string
+    /// through R55 (AZ-0354; B-74): the result is a managed string whose
+    /// handle the caller releases through R19; 1,000 calls leave the root
+    /// structure of the thread at its count before the calls.
+    #[test]
+    fn dy_binop_concatenates_repeats_and_releases() {
+        in_child_process("dy_binop_concatenates_repeats_and_releases", || {
+            let mut ctx = bound(HEAP_BYTES);
+            let before = ctx.roots().live_slots();
+            let left = static_box(b"ab");
+            let right = static_box(b"cd");
+            let three = crate::AzroValue {
+                meta: u64::from(crate::kind::INT),
+                payload: 3,
+            };
+            let zero = || crate::AzroValue {
+                meta: 0,
+                payload: 0,
+            };
+            for _ in 0..1000 {
+                // SAFETY: `ctx` is live and owned by this scenario; the boxes
+                // are local and the slots are 16 bytes of this frame.
+                unsafe {
+                    let mut out = zero();
+                    assert_eq!(
+                        crate::azro_dy_binop(&mut *ctx, crate::op::ADD, &left, &right, &mut out),
+                        err::OK
+                    );
+                    assert_eq!(out.kind(), crate::kind::STR);
+                    assert_eq!(bytes_of_box(&mut ctx, &out), b"abcd");
+                    assert_eq!(ctx.roots().live_slots(), before + 1, "the result is rooted");
+                    assert_eq!(
+                        crate::azro_rt_release_handle(&mut *ctx, out.payload),
+                        err::OK
+                    );
+                    let mut out = zero();
+                    assert_eq!(
+                        crate::azro_dy_binop(&mut *ctx, crate::op::MUL, &left, &three, &mut out),
+                        err::OK
+                    );
+                    assert_eq!(bytes_of_box(&mut ctx, &out), b"ababab");
+                    assert_eq!(
+                        crate::azro_rt_release_handle(&mut *ctx, out.payload),
+                        err::OK
+                    );
+                }
+            }
+            assert_eq!(ctx.roots().live_slots(), before);
+        });
+    }
+
     /// The dynamic concatenation (AZ-0343; D4 of the plan of the dynamic
     /// values): a function called 1,000 times tests the kind byte of its
     /// unproved operand, concatenates through R18 on the string arm and

@@ -96,8 +96,9 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// third, and the methods of a string R60 to R62 (AZ-0171; the decision
 /// (542)) a fourth, the code point of a string R63 (AZ-0325) a fifth, the
 /// string of a code point and the hexadecimal of an int R64 and R65 (AZ-0342)
-/// a sixth, and the type error of two operand boxes R10 (AZ-0343) a seventh.
-pub const ABI_MINOR_VERSION: i32 = 7;
+/// a sixth, and the type error of two operand boxes R10 (AZ-0343) a seventh,
+/// and the dynamic binary operation R12 (AZ-0354) an eighth.
+pub const ABI_MINOR_VERSION: i32 = 8;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -2095,6 +2096,28 @@ pub unsafe extern "C" fn azro_err_type_check(
     })
 }
 
+/// Whether a value of the language carries the kind `kind` (3.3): the kinds
+/// R10 and R12 serve. The all-zero box, a reference of the explicit domain
+/// and a kind of the heap no box carries are not.
+fn carried_kind(kind: u8) -> bool {
+    matches!(
+        kind,
+        kind::INT
+            | kind::FLOAT
+            | kind::BOOL
+            | kind::STR_STATIC
+            | kind::STR
+            | kind::NONE
+            | kind::LIST
+            | kind::DICT
+            | kind::TUPLE
+            | kind::FUNCTION
+            | kind::NATIVE_FUNCTION
+            | kind::CLASS
+            | kind::INSTANCE
+    )
+}
+
 /// The name of the operator code `op` of 6.1, as the error texts of the
 /// retired interpreter print it (`{:?}` of the variant: `Add`, `FloorDiv`,
 /// `NotIn`, `Neg`); `None` for a code outside 1 to 25.
@@ -2267,31 +2290,11 @@ pub unsafe extern "C" fn azro_err_type(
         let Some(name) = operator_name(op) else {
             return invalid(&format!("the operator code {op}"));
         };
-        // The kinds a value of the language carries (3.3): the all-zero box
-        // and the reserved kinds are an internal error.
-        let carried = |k: u8| {
-            matches!(
-                k,
-                kind::INT
-                    | kind::FLOAT
-                    | kind::BOOL
-                    | kind::STR_STATIC
-                    | kind::STR
-                    | kind::NONE
-                    | kind::LIST
-                    | kind::DICT
-                    | kind::TUPLE
-                    | kind::FUNCTION
-                    | kind::NATIVE_FUNCTION
-                    | kind::CLASS
-                    | kind::INSTANCE
-            )
-        };
         // SAFETY: `l` points to a box borrowed for the call.
         let Some(left) = (unsafe { l.as_ref() }) else {
             return invalid("no left operand");
         };
-        if !carried(left.kind()) {
+        if !carried_kind(left.kind()) {
             return invalid(&format!("an operand of kind {}", left.kind()));
         }
         // SAFETY: `ctx` is a live thread state of this runtime.
@@ -2310,7 +2313,7 @@ pub unsafe extern "C" fn azro_err_type(
         let Some(right) = (unsafe { r.as_ref() }) else {
             return invalid("no right operand");
         };
-        if !carried(right.kind()) {
+        if !carried_kind(right.kind()) {
             return invalid(&format!("an operand of kind {}", right.kind()));
         }
         match binop_type_error(thread, op, name, left, right) {
@@ -2320,6 +2323,489 @@ pub unsafe extern "C" fn azro_err_type(
                 RuntimeError::TypeError { msg: detail }.to_string(),
             ),
             None => invalid(&format!("a {name} the language accepts")),
+        }
+    })
+}
+
+/// Why R12 answered no value: the code 8 with the detail of the table of
+/// R10, a code with its text, or a code another service recorded.
+enum BinopFailure {
+    /// `AZ_ERR_TYPE` with the detail of the table of R10.
+    Type(String),
+    /// A code and the text R8 prints for it.
+    Code(i32, String),
+    /// A code a service R12 called recorded: it stands as recorded.
+    Recorded(i32),
+}
+
+/// The all-zero box: the slot a service writes on `AZ_OK` alone.
+fn boxed_invalid() -> AzroValue {
+    AzroValue {
+        meta: 0,
+        payload: 0,
+    }
+}
+
+/// The box of an `int`, of a `float` or of a `bool` of the language.
+fn int_box(value: i64) -> AzroValue {
+    AzroValue {
+        meta: u64::from(kind::INT),
+        payload: value as u64,
+    }
+}
+
+/// The box of a `float`.
+fn float_box(value: f64) -> AzroValue {
+    AzroValue {
+        meta: u64::from(kind::FLOAT),
+        payload: value.to_bits(),
+    }
+}
+
+/// The box of a `bool`.
+fn bool_box(value: bool) -> AzroValue {
+    AzroValue {
+        meta: u64::from(kind::BOOL),
+        payload: u64::from(value),
+    }
+}
+
+/// The power of an `int` base by an exponent of at least 0, by squaring,
+/// every product wrapping: the `wrapping_pow_i64` of the interpreter.
+fn wrapping_pow(base: i64, mut exponent: u64) -> i64 {
+    let mut factor = base;
+    let mut result = 1i64;
+    while exponent != 0 {
+        if exponent & 1 == 1 {
+            result = result.wrapping_mul(factor);
+        }
+        exponent >>= 1;
+        if exponent != 0 {
+            factor = factor.wrapping_mul(factor);
+        }
+    }
+    result
+}
+
+/// Reads the bytes of the two string boxes `a` and `b` (a static or a managed
+/// one each) together for the call only (M2): the error of the heap when a
+/// handle names no live string.
+fn with_string_bytes<R>(
+    ctx: &mut AzroThread,
+    a: &AzroValue,
+    b: &AzroValue,
+    read: impl FnOnce(&[u8], &[u8]) -> R,
+) -> Result<R, heap::HeapError> {
+    // SAFETY: the caller checked that both boxes are of a kind of a string.
+    let (Some(a), Some(b)) = (unsafe { string_operand(std::ptr::from_ref(a)) }, unsafe {
+        string_operand(std::ptr::from_ref(b))
+    }) else {
+        unreachable!("a box of a kind of a string decodes");
+    };
+    match (a, b) {
+        (heap::StringOperand::Static(x), heap::StringOperand::Static(y)) => Ok(read(x, y)),
+        (heap::StringOperand::Handle(x), heap::StringOperand::Static(y)) => {
+            heap::with_string_handle(ctx, x, |x| read(x, y))
+        }
+        (heap::StringOperand::Static(x), heap::StringOperand::Handle(y)) => {
+            heap::with_string_handle(ctx, y, |y| read(x, y))
+        }
+        (heap::StringOperand::Handle(x), heap::StringOperand::Handle(y)) => {
+            heap::with_two_string_handles(ctx, x, y, read)
+        }
+    }
+}
+
+/// Whether the comparison `op` holds for the order `order` of two values.
+fn order_answers(op: i32, order: i64) -> bool {
+    match op {
+        op::EQ => order == 0,
+        op::NE => order != 0,
+        op::LT => order < 0,
+        op::LE => order <= 0,
+        op::GT => order > 0,
+        _ => order >= 0,
+    }
+}
+
+/// R12 on two `int`: the first row of its table (6.3). The caller routes the
+/// five operators a `float` does not take and the membership elsewhere.
+fn int_binop(op: i32, a: i64, b: i64) -> Result<AzroValue, BinopFailure> {
+    let arithmetic_error = |code: i32| BinopFailure::Code(code, arithmetic(code));
+    Ok(match op {
+        op::ADD => int_box(a.wrapping_add(b)),
+        op::SUB => int_box(a.wrapping_sub(b)),
+        op::MUL => int_box(a.wrapping_mul(b)),
+        // `/`: both operands become `f64` and the quotient is a `float`.
+        op::DIV => {
+            if b == 0 {
+                return Err(arithmetic_error(err::DIV_BY_ZERO));
+            }
+            float_box(a as f64 / b as f64)
+        }
+        // `//` and `%`: as R5 and R6.
+        op::FLOORDIV => match floor_div_rem_i64(a, b) {
+            Some((quotient, _)) => int_box(quotient),
+            None => {
+                return Err(arithmetic_error(if b == 0 {
+                    err::DIV_BY_ZERO
+                } else {
+                    err::INT_DIV_OVERFLOW
+                }));
+            }
+        },
+        op::MOD => match floor_div_rem_i64(a, b) {
+            Some((_, remainder)) => int_box(remainder),
+            None => {
+                return Err(arithmetic_error(if b == 0 {
+                    err::MOD_BY_ZERO
+                } else {
+                    err::INT_MOD_OVERFLOW
+                }));
+            }
+        },
+        // `**`: the wrapping power for an exponent of 0 or more.
+        op::POW => {
+            if b >= 0 {
+                int_box(wrapping_pow(a, b as u64))
+            } else {
+                float_box((a as f64).powf(b as f64))
+            }
+        }
+        op::BITAND => int_box(a & b),
+        op::BITOR => int_box(a | b),
+        op::BITXOR => int_box(a ^ b),
+        // The shifts: a count outside 0 to 63 is the code 9 (3.4).
+        op::SHL | op::SHR => {
+            if !(0..=63).contains(&b) {
+                return Err(BinopFailure::Code(
+                    err::VALUE,
+                    RuntimeError::ValueError {
+                        msg: format!("shift count must be in 0..64, got {b}"),
+                    }
+                    .to_string(),
+                ));
+            }
+            if op == op::SHL {
+                int_box(a.wrapping_shl(b as u32))
+            } else {
+                int_box(a.wrapping_shr(b as u32))
+            }
+        }
+        op::EQ => bool_box(a == b),
+        op::NE => bool_box(a != b),
+        op::LT => bool_box(a < b),
+        op::LE => bool_box(a <= b),
+        op::GT => bool_box(a > b),
+        op::GE => bool_box(a >= b),
+        _ => unreachable!("the caller routes the other operators"),
+    })
+}
+
+/// R12 on two `f64`: a `float` beside a `float` or an `int` (6.3, the second
+/// row; AR-8 to AR-10). The caller refuses the five operators a `float` does
+/// not take.
+fn float_binop(op: i32, a: f64, b: f64) -> Result<AzroValue, BinopFailure> {
+    let arithmetic_error = |code: i32| BinopFailure::Code(code, arithmetic(code));
+    Ok(match op {
+        op::ADD => float_box(a + b),
+        op::SUB => float_box(a - b),
+        op::MUL => float_box(a * b),
+        op::DIV => {
+            if b == 0.0 {
+                return Err(arithmetic_error(err::DIV_BY_ZERO));
+            }
+            float_box(a / b)
+        }
+        op::FLOORDIV => {
+            if b == 0.0 {
+                return Err(arithmetic_error(err::DIV_BY_ZERO));
+            }
+            float_box((a / b).floor())
+        }
+        // The modulo of the interpreter: `a - b * floor(a / b)`.
+        op::MOD => {
+            if b == 0.0 {
+                return Err(arithmetic_error(err::MOD_BY_ZERO));
+            }
+            float_box(a - b * (a / b).floor())
+        }
+        op::POW => float_box(a.powf(b)),
+        op::EQ => bool_box(a == b),
+        op::NE => bool_box(a != b),
+        op::LT => bool_box(a < b),
+        op::LE => bool_box(a <= b),
+        op::GT => bool_box(a > b),
+        op::GE => bool_box(a >= b),
+        _ => unreachable!("the caller refuses the other operators"),
+    })
+}
+
+/// R12 on two boxes whose kinds a value of the language carries: the table
+/// of 6.3, then the detail of the table of R10 for every other pair. `l`
+/// and `r` are borrowed for the call; nothing here allocates (M3).
+fn dynamic_binop(
+    ctx: *mut AzroThread,
+    op: i32,
+    name: &str,
+    l: &AzroValue,
+    r: &AzroValue,
+) -> Result<AzroValue, BinopFailure> {
+    let type_error = |detail: String| BinopFailure::Type(detail);
+    let unreadable = |error: heap::HeapError| {
+        BinopFailure::Code(
+            err::INTERNAL,
+            internal(format_args!(
+                "azro_dy_binop received a box of kind {} it cannot read: {}",
+                kind::STR,
+                error.text()
+            )),
+        )
+    };
+    // The detail of the table of R10 for a pair the interpreter refused.
+    let refused = |thread: &mut AzroThread| match binop_type_error(thread, op, name, l, r) {
+        Some(detail) => BinopFailure::Type(detail),
+        None => BinopFailure::Code(
+            err::INTERNAL,
+            internal(format_args!(
+                "azro_dy_binop received a {name} the language accepts"
+            )),
+        ),
+    };
+    // SAFETY: `ctx` is a live thread state of this runtime.
+    let thread = unsafe { &mut *ctx };
+    let (lk, rk) = (l.kind(), r.kind());
+    let is_str = |k: u8| matches!(k, kind::STR_STATIC | kind::STR);
+    let is_number = |k: u8| matches!(k, kind::INT | kind::FLOAT);
+    let comparisons = matches!(op, op::EQ | op::NE | op::LT | op::LE | op::GT | op::GE);
+    // `in` and `not in`: a string in a string; a list, a tuple or a dict on
+    // the right is read by the service of its membership; any other right
+    // operand and a left operand that is no string are refused.
+    if matches!(op, op::IN | op::NOT_IN) {
+        let found = if is_str(rk) {
+            if !is_str(lk) {
+                return Err(type_error("'in <str>' requires str operand".to_owned()));
+            }
+            with_string_bytes(thread, r, l, |text, part| {
+                part.is_empty() || text.windows(part.len()).any(|window| window == part)
+            })
+            .map_err(unreadable)?
+        } else if matches!(rk, kind::LIST | kind::TUPLE) {
+            let mut byte = 0u8;
+            // SAFETY: `ctx` is live; `r` and `l` are boxes borrowed for the
+            // call; `byte` is a byte of this frame.
+            let status = unsafe { azro_list_has(ctx, r, l, &mut byte) };
+            if status != err::OK {
+                return Err(BinopFailure::Recorded(status));
+            }
+            byte != 0
+        } else if rk == kind::DICT {
+            let mut byte = 0u8;
+            // SAFETY: as above, through R32.
+            let status = unsafe { azro_dict_has(ctx, r, l, &mut byte) };
+            if status != err::OK {
+                return Err(BinopFailure::Recorded(status));
+            }
+            byte != 0
+        } else {
+            return Err(type_error(format!(
+                "cannot use 'in' on {}",
+                type_name_of(thread, r)
+            )));
+        };
+        return Ok(bool_box(found != (op == op::NOT_IN)));
+    }
+    // `is` and `is not` (X17).
+    if matches!(op, op::IS | op::IS_NOT) {
+        let same = match (lk, rk) {
+            (kind::NONE, kind::NONE) => true,
+            (kind::INT, kind::INT) | (kind::BOOL, kind::BOOL) => l.payload == r.payload,
+            (kind::FUNCTION, kind::FUNCTION) => l.payload == r.payload,
+            _ if is_str(lk) && is_str(rk) => {
+                with_string_bytes(thread, l, r, order_of_bytes).map_err(unreadable)? == 0
+            }
+            _ => false,
+        };
+        return Ok(bool_box(same != (op == op::IS_NOT)));
+    }
+    // Two strings: the comparisons by their bytes; `+` and `*` are the code
+    // 14; any other operator names the string.
+    if is_str(lk) && is_str(rk) {
+        if comparisons {
+            let order = with_string_bytes(thread, l, r, order_of_bytes).map_err(unreadable)?;
+            return Ok(bool_box(order_answers(op, order)));
+        }
+        if op == op::ADD {
+            // (B-74) Two strings concatenate through R18: a managed string
+            // whose handle the caller releases through R19 (the plan of the
+            // releases). R18 allocates and may collect (M3), as it does for
+            // the concatenation the compiler proves.
+            let mut out = boxed_invalid();
+            // SAFETY: `ctx` is live; `l` and `r` are boxes borrowed for the
+            // call; `out` is a 16-byte slot of this frame.
+            let status = unsafe { azro_str_concat(ctx, l, r, &mut out) };
+            if status != err::OK {
+                return Err(BinopFailure::Recorded(status));
+            }
+            return Ok(out);
+        }
+        return Err(refused(thread));
+    }
+    // A string beside an `int`: the repetition goes through R55 (B-74), the
+    // rest is the code 8.
+    if (is_str(lk) && rk == kind::INT) || (lk == kind::INT && is_str(rk)) {
+        if op == op::MUL {
+            let (string, count) = if is_str(lk) {
+                (l, r.payload as i64)
+            } else {
+                (r, l.payload as i64)
+            };
+            let mut out = boxed_invalid();
+            // SAFETY: as above, through R55.
+            let status = unsafe { azro_str_repeat(ctx, string, count, &mut out) };
+            if status != err::OK {
+                return Err(BinopFailure::Recorded(status));
+            }
+            return Ok(out);
+        }
+        return Err(refused(thread));
+    }
+    // Two `bool`: the equality and the three bitwise operators answer a
+    // `bool`; every other operator takes them as the `int`s 0 and 1.
+    if lk == kind::BOOL && rk == kind::BOOL {
+        let (a, b) = (l.payload != 0, r.payload != 0);
+        return Ok(match op {
+            op::EQ => bool_box(a == b),
+            op::NE => bool_box(a != b),
+            op::BITAND => bool_box(a && b),
+            op::BITOR => bool_box(a || b),
+            op::BITXOR => bool_box(a ^ b),
+            _ => {
+                return dynamic_binop(
+                    ctx,
+                    op,
+                    name,
+                    &int_box(l.payload as i64),
+                    &int_box(r.payload as i64),
+                );
+            }
+        });
+    }
+    // Two numbers: two `int` keep their kind; a `float` beside either makes
+    // the arithmetic one on `f64`, and the five operators a `float` does not
+    // take are refused.
+    if is_number(lk) && is_number(rk) {
+        if lk == kind::INT && rk == kind::INT {
+            return int_binop(op, l.payload as i64, r.payload as i64);
+        }
+        if matches!(op, op::BITAND | op::BITOR | op::BITXOR | op::SHL | op::SHR) {
+            return Err(refused(thread));
+        }
+        let number = |value: &AzroValue| {
+            if value.kind() == kind::INT {
+                value.payload as i64 as f64
+            } else {
+                f64::from_bits(value.payload)
+            }
+        };
+        return float_binop(op, number(l), number(r));
+    }
+    // Every other pair: the detail of the table of R10.
+    Err(refused(thread))
+}
+
+/// R12: `azro_status_t azro_dy_binop(azro_thread_t* ctx, int32_t op, const azro_value_t* l, const azro_value_t* r, azro_value_t* out)`.
+///
+/// The dynamic binary operation (6.3; AZ-0354): the `apply_binop` of the
+/// retired interpreter on the two boxes, for the operator code `op` of 6.1
+/// (1 to 22). The translation emits a `dyn.binop` of an arithmetic code, of
+/// `in` or of `not in` on two operands whose kinds it does not prove, with
+/// no kind test of its own: this service decides at run time by the kinds
+/// of the boxes. On `AZ_OK` the result box goes to `*out`: an `int`, a
+/// `float` or a `bool`. The service allocates nothing on the managed heap
+/// and never collects (M3); `l` and `r` are borrowed for the call.
+///
+/// The table of 6.3 row by row. Two `int`: `+`, `-` and `*` wrap; `/` is
+/// the `float` of the true division and raises the code 1 for a zero
+/// divisor; `//` and `%` are R5 and R6 (the codes 1 to 4); `**` gives the
+/// wrapping `int` for an exponent of 0 or more and a `float` otherwise;
+/// `&`, `|` and `^` are the integer operators; `<<` and `>>` raise the code
+/// 9 outside 0 to 63. A `float` beside a `float` or an `int`: the arithmetic
+/// on `f64` (AR-8 to AR-10: the code 1 for `/` and `//` and the code 3 for
+/// `%` when the divisor is 0.0 or -0.0), the comparisons with the `int`
+/// converted, and the code 8 for the five operators a `float` does not
+/// take. Two `bool`: `==`, `!=`, `&`, `|` and `^` answer a `bool`, every
+/// other operator takes them as the `int`s 0 and 1. Two strings: the six
+/// comparisons by their bytes, the code 14 for `+`, the code 8 for any
+/// other operator; a string beside an `int`: the code 14 for `*`, the code
+/// 8 otherwise. `in` and `not in`: a string in a string is the membership of
+/// R36. `is` and `is not`: true for two nulls, for two `int`, `bool` or
+/// `str` values of equal value and for two function boxes of the same
+/// payload, false for every other pair (X17). Every other pair is the code
+/// 8 with the detail of the table of R10 ([`binop_type_error`]): the one
+/// spelling of the type errors of an operator.
+///
+/// The kinds the table does not name. A built string (`AZVK_STR`) is a
+/// `str`. A list or a tuple on the right of `in` is read by R33 and a dict
+/// by R32, the services the lowering calls directly when the translation
+/// knows the kind: the `apply_binop` of the interpreter once the collections
+/// existed. A class box or an instance, and the three collections under any
+/// other operator, take the last row. The all-zero box, a kind no value
+/// carries, a missing operand, a null `out` and a code outside 1 to 22 are
+/// the error 7.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `l` and `r` point to boxes
+/// borrowed for the call; `out` is a caller-owned 16-byte slot, written only
+/// on `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_dy_binop(
+    ctx: *mut AzroThread,
+    op: i32,
+    l: *const AzroValue,
+    r: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_dy_binop", || {
+        let invalid = |what: &str| {
+            set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_dy_binop received {what}")),
+            )
+        };
+        if out.is_null() {
+            return invalid("a null out pointer");
+        }
+        let Some(name) = operator_name(op) else {
+            return invalid(&format!("the operator code {op}"));
+        };
+        if op > op::IS_NOT {
+            return invalid(&format!("the unary operator code {op}"));
+        }
+        // SAFETY: `l` and `r` point to boxes borrowed for the call.
+        let (Some(left), Some(right)) = (unsafe { l.as_ref() }, unsafe { r.as_ref() }) else {
+            return invalid("no operand");
+        };
+        for operand in [left, right] {
+            if !carried_kind(operand.kind()) {
+                return invalid(&format!("an operand of kind {}", operand.kind()));
+            }
+        }
+        match dynamic_binop(ctx, op, name, left, right) {
+            Ok(value) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = value };
+                err::OK
+            }
+            Err(BinopFailure::Type(detail)) => set_error(
+                ctx,
+                err::TYPE,
+                RuntimeError::TypeError { msg: detail }.to_string(),
+            ),
+            Err(BinopFailure::Code(code, text)) => set_error(ctx, code, text),
+            Err(BinopFailure::Recorded(code)) => code,
         }
     })
 }
@@ -5822,7 +6308,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_1_7() {
+    fn abi_version_is_1_8() {
         // The services R46 to R50 and the code 19 are additions (AZ-0158):
         // the marker takes a minor version (the decision (456)). The services
         // R52 to R55 of a string are additions (AZ-0164; the decisions (495)
@@ -5832,10 +6318,11 @@ mod tests {
         // decision (542)) a fourth, the code point of a string R63 (AZ-0325) a
         // fifth, and R64 and R65 (AZ-0342) a sixth.
         // The type error of two operand boxes, R10 (AZ-0343): the marker
-        // takes the minor version 7.
-        assert_eq!(ABI_VERSION_1, 65543);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 7));
-        assert_eq!(azro_abi_version_1, 65543);
+        // takes the minor version 7; the dynamic binary operation R12
+        // (AZ-0354) the minor version 8.
+        assert_eq!(ABI_VERSION_1, 65544);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 8));
+        assert_eq!(azro_abi_version_1, 65544);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 
@@ -6653,6 +7140,546 @@ mod tests {
             assert_eq!(azro_err_type(ctx, 26, &string, &int), err::INTERNAL);
             assert_eq!(azro_err_type(ctx, 0, &string, &int), err::INTERNAL);
         }
+    }
+
+    /// R12 on two boxes: the status, the box written to `out` and the text
+    /// of the thread; `out` is read only on `AZ_OK`.
+    fn dy_binop(
+        ctx: &mut AzroThread,
+        op: i32,
+        l: &AzroValue,
+        r: &AzroValue,
+    ) -> (i32, AzroValue, String) {
+        let mut out = boxed(kind::INVALID, 0, 0);
+        // SAFETY: `ctx` is live and owned by the test; the boxes are local
+        // and `out` is a 16-byte slot of the test.
+        let status = unsafe { azro_dy_binop(ctx, op, l, r, &mut out) };
+        let text = ctx.text.clone();
+        (status, out, text)
+    }
+
+    /// The two `int` boxes of `a` and `b`.
+    fn two_ints(a: i64, b: i64) -> (AzroValue, AzroValue) {
+        (boxed(kind::INT, 0, a as u64), boxed(kind::INT, 0, b as u64))
+    }
+
+    /// The box of a `float`.
+    fn a_float(value: f64) -> AzroValue {
+        boxed(kind::FLOAT, 0, value.to_bits())
+    }
+
+    /// R12 answers the arithmetic of two `int` as the interpreter does
+    /// (6.3, the first row): `+`, `-` and `*` wrap; `/` is the `float` of
+    /// the true division; `//` and `%` floor; `**` is the wrapping power for
+    /// an exponent of 0 or more and a `float` otherwise; `&`, `|`, `^`, `<<`
+    /// and `>>` are the integer operators; the six comparisons give a `bool`.
+    #[test]
+    fn dy_binop_int_arithmetic() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let (status, out, _) = dy_binop(
+            ctx,
+            op::ADD,
+            &boxed(kind::INT, 0, i64::MAX as u64),
+            &boxed(kind::INT, 0, 1),
+        );
+        assert_eq!(status, err::OK);
+        assert_eq!((out.kind(), out.payload as i64), (kind::INT, i64::MIN));
+        for (code, a, b, expected) in [
+            (op::ADD, 7, 5, 12),
+            (op::SUB, 7, 5, 2),
+            (op::MUL, 7, 5, 35),
+            (op::FLOORDIV, 7, 2, 3),
+            (op::FLOORDIV, -7, 2, -4),
+            (op::MOD, 7, 2, 1),
+            (op::MOD, -7, 2, 1),
+            (op::POW, 2, 10, 1024),
+            (op::POW, 5, 0, 1),
+            (op::BITAND, 6, 3, 2),
+            (op::BITOR, 6, 3, 7),
+            (op::BITXOR, 6, 3, 5),
+            (op::SHL, 1, 63, i64::MIN),
+            (op::SHR, -1, 1, -1),
+        ] {
+            let (l, r) = two_ints(a, b);
+            let (status, out, text) = dy_binop(ctx, code, &l, &r);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!(
+                (out.kind(), out.payload as i64),
+                (kind::INT, expected),
+                "{code}"
+            );
+        }
+        // `/`: both operands become `f64` and the quotient is a `float`.
+        let (l, r) = two_ints(7, 2);
+        let (status, out, _) = dy_binop(ctx, op::DIV, &l, &r);
+        assert_eq!(status, err::OK);
+        assert_eq!(out.kind(), kind::FLOAT);
+        assert_eq!(f64::from_bits(out.payload), 3.5);
+        // `**` with a negative exponent: the `float` power.
+        let (l, r) = two_ints(2, -1);
+        let (status, out, _) = dy_binop(ctx, op::POW, &l, &r);
+        assert_eq!(status, err::OK);
+        assert_eq!(out.kind(), kind::FLOAT);
+        assert_eq!(f64::from_bits(out.payload), 0.5);
+        // The six comparisons.
+        for (code, expected) in [
+            (op::EQ, false),
+            (op::NE, true),
+            (op::LT, true),
+            (op::LE, true),
+            (op::GT, false),
+            (op::GE, false),
+        ] {
+            let (l, r) = two_ints(1, 2);
+            let (status, out, _) = dy_binop(ctx, code, &l, &r);
+            assert_eq!(status, err::OK);
+            assert_eq!((out.kind(), out.payload), (kind::BOOL, u64::from(expected)));
+        }
+    }
+
+    /// The errors of two `int` under R12: the codes 1 to 4 of R5 and R6 with
+    /// the arithmetic texts, and the code 9 of a shift count outside 0 to 63
+    /// with its text.
+    #[test]
+    fn dy_binop_int_errors() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let zero = boxed(kind::INT, 0, 0);
+        let minus_one = boxed(kind::INT, 0, (-1i64) as u64);
+        let smallest = boxed(kind::INT, 0, i64::MIN as u64);
+        let seven = boxed(kind::INT, 0, 7);
+        for (code, l, r, expected, text) in [
+            (
+                op::DIV,
+                &seven,
+                &zero,
+                err::DIV_BY_ZERO,
+                "arithmetic error: division by zero",
+            ),
+            (
+                op::FLOORDIV,
+                &seven,
+                &zero,
+                err::DIV_BY_ZERO,
+                "arithmetic error: division by zero",
+            ),
+            (
+                op::FLOORDIV,
+                &smallest,
+                &minus_one,
+                err::INT_DIV_OVERFLOW,
+                "arithmetic error: integer division overflow",
+            ),
+            (
+                op::MOD,
+                &seven,
+                &zero,
+                err::MOD_BY_ZERO,
+                "arithmetic error: modulo by zero",
+            ),
+            (
+                op::MOD,
+                &smallest,
+                &minus_one,
+                err::INT_MOD_OVERFLOW,
+                "arithmetic error: integer modulo overflow",
+            ),
+        ] {
+            let (status, out, found) = dy_binop(ctx, code, l, r);
+            assert_eq!(status, expected, "{text}");
+            assert_eq!(found, text);
+            assert_eq!(out.kind(), kind::INVALID, "nothing is written on an error");
+        }
+        for (code, count) in [(op::SHL, 64), (op::SHR, -1)] {
+            let (l, r) = two_ints(1, count);
+            let (status, _, text) = dy_binop(ctx, code, &l, &r);
+            assert_eq!(status, err::VALUE);
+            assert_eq!(
+                text,
+                format!("value error: shift count must be in 0..64, got {count}")
+            );
+        }
+        // The counts at the two ends of the range are accepted.
+        for count in [0, 63] {
+            let (l, r) = two_ints(1, count);
+            let (status, _, text) = dy_binop(ctx, op::SHL, &l, &r);
+            assert_eq!(status, err::OK, "{text}");
+        }
+    }
+
+    /// A `float` beside a `float` or an `int` (6.3, the second row): the
+    /// arithmetic on `f64`, the comparisons with the `int` converted, and the
+    /// code 8 for the five operators a `float` does not take, with the three
+    /// texts of the table of R10. `/` and `//` raise the code 1 and `%` the
+    /// code 3 for a divisor of 0.0 or -0.0.
+    #[test]
+    fn dy_binop_float_arithmetic_and_errors() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let two = boxed(kind::INT, 0, 2);
+        let seven = a_float(7.0);
+        for (code, l, r, expected) in [
+            (op::ADD, &seven, &two, 9.0),
+            (op::SUB, &seven, &two, 5.0),
+            (op::MUL, &seven, &two, 14.0),
+            (op::DIV, &seven, &two, 3.5),
+            (op::FLOORDIV, &seven, &two, 3.0),
+            (op::FLOORDIV, &a_float(-7.5), &two, -4.0),
+            (op::MOD, &a_float(-7.5), &two, 0.5),
+            (op::POW, &two, &seven, 128.0),
+        ] {
+            let (status, out, text) = dy_binop(ctx, code, l, r);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!(out.kind(), kind::FLOAT, "{code}");
+            assert_eq!(f64::from_bits(out.payload), expected, "{code}");
+        }
+        // The `int` on either side.
+        let (status, out, _) = dy_binop(ctx, op::DIV, &two, &a_float(4.0));
+        assert_eq!(status, err::OK);
+        assert_eq!(f64::from_bits(out.payload), 0.5);
+        // `1 == 1.0`: the `int` is converted before the comparison.
+        let (l, r) = two_ints(1, 1);
+        let one_float = a_float(1.0);
+        for (code, a, b, expected) in [
+            (op::EQ, &l, &one_float, true),
+            (op::NE, &l, &one_float, false),
+            (op::LT, &l, &one_float, false),
+            (op::LE, &l, &one_float, true),
+            (op::GT, &one_float, &r, false),
+            (op::GE, &one_float, &r, true),
+        ] {
+            let (status, out, text) = dy_binop(ctx, code, a, b);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!((out.kind(), out.payload), (kind::BOOL, u64::from(expected)));
+        }
+        // The five operators a `float` does not take.
+        for (l, r, detail) in [
+            (
+                &seven,
+                &a_float(2.0),
+                "unsupported operator on float: BitAnd",
+            ),
+            (&two, &seven, "unsupported operator on int/float: Shl"),
+            (&seven, &two, "unsupported operator on float/int: Shr"),
+        ] {
+            let code = match detail.rsplit(' ').next() {
+                Some("BitAnd") => op::BITAND,
+                Some("Shl") => op::SHL,
+                _ => op::SHR,
+            };
+            let (status, _, text) = dy_binop(ctx, code, l, r);
+            assert_eq!(status, err::TYPE);
+            assert_eq!(text, format!("type error: {detail}"));
+        }
+        // A divisor of 0.0 or -0.0.
+        for (code, divisor, expected, text) in [
+            (
+                op::DIV,
+                0.0,
+                err::DIV_BY_ZERO,
+                "arithmetic error: division by zero",
+            ),
+            (
+                op::DIV,
+                -0.0,
+                err::DIV_BY_ZERO,
+                "arithmetic error: division by zero",
+            ),
+            (
+                op::FLOORDIV,
+                0.0,
+                err::DIV_BY_ZERO,
+                "arithmetic error: division by zero",
+            ),
+            (
+                op::MOD,
+                -0.0,
+                err::MOD_BY_ZERO,
+                "arithmetic error: modulo by zero",
+            ),
+        ] {
+            let (status, _, found) = dy_binop(ctx, code, &seven, &a_float(divisor));
+            assert_eq!(status, expected);
+            assert_eq!(found, text);
+        }
+    }
+
+    /// Two `bool` (6.3, the third row): `==`, `!=`, `&`, `|` and `^` answer a
+    /// `bool`; every other operator takes the operands as the `int`s 0 and 1.
+    #[test]
+    fn dy_binop_bool() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let (yes, no) = (boxed(kind::BOOL, 0, 1), boxed(kind::BOOL, 0, 0));
+        for (code, l, r, expected) in [
+            (op::EQ, &yes, &yes, true),
+            (op::NE, &yes, &no, true),
+            (op::BITAND, &yes, &no, false),
+            (op::BITOR, &yes, &no, true),
+            (op::BITXOR, &yes, &yes, false),
+        ] {
+            let (status, out, text) = dy_binop(ctx, code, l, r);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!((out.kind(), out.payload), (kind::BOOL, u64::from(expected)));
+        }
+        for (code, l, r, expected) in [
+            (op::ADD, &yes, &yes, 2),
+            (op::MUL, &yes, &no, 0),
+            (op::SUB, &no, &yes, -1),
+        ] {
+            let (status, out, text) = dy_binop(ctx, code, l, r);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!(
+                (out.kind(), out.payload as i64),
+                (kind::INT, expected),
+                "{code}"
+            );
+        }
+        // A comparison of two `bool`s that is not `==` or `!=` compares the
+        // `int`s: `false < true`.
+        let (status, out, text) = dy_binop(ctx, op::LT, &no, &yes);
+        assert_eq!(status, err::OK, "{text}");
+        assert_eq!((out.kind(), out.payload), (kind::BOOL, 1));
+    }
+
+    /// Two strings, and a string beside an `int` (6.3): the six comparisons
+    /// by the bytes, and the code 8 with the text of the table of R10 for
+    /// any operator but `+` and `*`. The concatenation of two strings through
+    /// R18 and the repetition through R55 (B-74) need the managed heap: the
+    /// scenario `dy_binop_concatenates_repeats_and_releases` of the heap.
+    #[test]
+    fn dy_binop_strings() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let abc = b"abc";
+        let ab = b"ab";
+        let string = boxed(kind::STR_STATIC, 3, abc.as_ptr() as u64);
+        let shorter = boxed(kind::STR_STATIC, 2, ab.as_ptr() as u64);
+        let three = boxed(kind::INT, 0, 3);
+        for (code, l, r, expected) in [
+            (op::EQ, &string, &string, true),
+            (op::NE, &string, &shorter, true),
+            (op::LT, &shorter, &string, true),
+            (op::LE, &shorter, &string, true),
+            (op::GT, &string, &shorter, true),
+            (op::GE, &string, &shorter, true),
+        ] {
+            let (status, out, text) = dy_binop(ctx, code, l, r);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!((out.kind(), out.payload), (kind::BOOL, u64::from(expected)));
+        }
+        for (code, l, r, expected, text) in [
+            (
+                op::SUB,
+                &string,
+                &string,
+                err::TYPE,
+                "type error: unsupported operator on str: Sub",
+            ),
+            (
+                op::ADD,
+                &string,
+                &three,
+                err::TYPE,
+                "type error: unsupported operator on str and int: Add",
+            ),
+            (
+                op::ADD,
+                &three,
+                &string,
+                err::TYPE,
+                "type error: unsupported operator on int and str: Add",
+            ),
+        ] {
+            let (status, _, found) = dy_binop(ctx, code, l, r);
+            assert_eq!(status, expected, "{text}");
+            assert_eq!(found, text);
+        }
+    }
+
+    /// `in` and `not in` (6.3): a string in a string answers the membership
+    /// of R36; a string on the right wants one on the left, and another right
+    /// operand is named by its kind, with the texts of the table of R10.
+    #[test]
+    fn dy_binop_membership() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let abc = b"abc";
+        let text = boxed(kind::STR_STATIC, 3, abc.as_ptr() as u64);
+        let b = b"b";
+        let part = boxed(kind::STR_STATIC, 1, b.as_ptr() as u64);
+        let z = b"z";
+        let absent = boxed(kind::STR_STATIC, 1, z.as_ptr() as u64);
+        let int = boxed(kind::INT, 0, 1);
+        let none = boxed(kind::NONE, 0, 0);
+        for (code, l, expected) in [
+            (op::IN, &part, true),
+            (op::NOT_IN, &part, false),
+            (op::IN, &absent, false),
+            (op::NOT_IN, &absent, true),
+        ] {
+            let (status, out, found) = dy_binop(ctx, code, l, &text);
+            assert_eq!(status, err::OK, "{found}");
+            assert_eq!((out.kind(), out.payload), (kind::BOOL, u64::from(expected)));
+        }
+        for (code, l, r, detail) in [
+            (op::IN, &int, &text, "'in <str>' requires str operand"),
+            (op::NOT_IN, &none, &text, "'in <str>' requires str operand"),
+            (op::IN, &part, &int, "cannot use 'in' on int"),
+            (op::NOT_IN, &int, &none, "cannot use 'in' on NoneType"),
+        ] {
+            let (status, _, found) = dy_binop(ctx, code, l, r);
+            assert_eq!(status, err::TYPE, "{detail}");
+            assert_eq!(found, format!("type error: {detail}"));
+        }
+    }
+
+    /// `is` and `is not` (6.3; X17): true for two nulls, for two `int`,
+    /// `bool` or `str` values of equal value and for two function boxes of
+    /// the same payload; false for every other pair, for two equal floats
+    /// and for a native function compared with itself.
+    #[test]
+    fn dy_binop_identity() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let abc = b"a";
+        let one = boxed(kind::INT, 0, 1);
+        let two = boxed(kind::INT, 0, 2);
+        let none = boxed(kind::NONE, 0, 0);
+        let yes = boxed(kind::BOOL, 0, 1);
+        let string = boxed(kind::STR_STATIC, 1, abc.as_ptr() as u64);
+        let function = boxed(kind::FUNCTION, 0, 0x1000);
+        let other_function = boxed(kind::FUNCTION, 0, 0x2000);
+        let native = boxed(kind::NATIVE_FUNCTION, 0, 0x3000);
+        for (l, r, expected) in [
+            (&none, &none, true),
+            (&one, &one, true),
+            (&one, &two, false),
+            (&yes, &yes, true),
+            (&string, &string, true),
+            (&function, &function, true),
+            (&function, &other_function, false),
+            (&a_float(1.0), &a_float(1.0), false),
+            (&native, &native, false),
+            (&one, &a_float(1.0), false),
+            (&none, &one, false),
+        ] {
+            let (status, out, text) = dy_binop(ctx, op::IS, l, r);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!(
+                (out.kind(), out.payload),
+                (kind::BOOL, u64::from(expected)),
+                "{l:?} is {r:?}"
+            );
+            let (status, out, text) = dy_binop(ctx, op::IS_NOT, l, r);
+            assert_eq!(status, err::OK, "{text}");
+            assert_eq!(out.payload, u64::from(!expected), "{l:?} is not {r:?}");
+        }
+    }
+
+    /// Every other pair of the kinds of the table (6.3, the last row): the
+    /// code 8 with the detail of the table of R10, the kinds named as the
+    /// `type_name` of the interpreter spelled them.
+    #[test]
+    fn dy_binop_other_pairs() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let int = boxed(kind::INT, 0, 1);
+        let none = boxed(kind::NONE, 0, 0);
+        let yes = boxed(kind::BOOL, 0, 1);
+        let function = boxed(kind::FUNCTION, 0, 0);
+        for (code, l, r, detail) in [
+            (
+                op::ADD,
+                &int,
+                &none,
+                "unsupported operand types for Add: int and NoneType",
+            ),
+            (
+                op::EQ,
+                &int,
+                &yes,
+                "unsupported operand types for Eq: int and bool",
+            ),
+            (
+                op::EQ,
+                &none,
+                &none,
+                "unsupported operand types for Eq: NoneType and NoneType",
+            ),
+            (
+                op::ADD,
+                &function,
+                &int,
+                "unsupported operand types for Add: function and int",
+            ),
+            (
+                op::MUL,
+                &int,
+                &function,
+                "unsupported operand types for Mul: int and function",
+            ),
+        ] {
+            let (status, _, text) = dy_binop(ctx, code, l, r);
+            assert_eq!(status, err::TYPE, "{detail}");
+            assert_eq!(text, format!("type error: {detail}"));
+        }
+    }
+
+    /// The refusal by kind and the refusals of the call: a null `out`, a
+    /// missing operand, the all-zero box, a kind no value carries and a code
+    /// outside 1 to 22 are the error 7, and nothing is written.
+    #[test]
+    fn dy_binop_refuses_the_call() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let int = boxed(kind::INT, 0, 1);
+        let invalid = boxed(kind::INVALID, 0, 0);
+        let mut out = boxed(kind::INVALID, 0, 0xdead);
+        // SAFETY: `ctx` is live and owned by the test; the boxes are local.
+        unsafe {
+            assert_eq!(
+                azro_dy_binop(ctx, op::ADD, &int, &int, std::ptr::null_mut()),
+                err::INTERNAL
+            );
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_dy_binop received a null out pointer"
+            );
+            assert_eq!(
+                azro_dy_binop(ctx, op::ADD, std::ptr::null(), &int, &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(
+                azro_dy_binop(ctx, op::ADD, &int, std::ptr::null(), &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(
+                azro_dy_binop(ctx, op::ADD, &invalid, &int, &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(
+                ctx.text,
+                "internal error: azro_dy_binop received an operand of kind 0"
+            );
+            assert_eq!(
+                azro_dy_binop(ctx, op::ADD, &int, &boxed(13, 0, 0), &mut out),
+                err::INTERNAL
+            );
+            assert_eq!(
+                azro_dy_binop(ctx, op::ADD, &int, &boxed(kind::REF, 0, 0), &mut out),
+                err::INTERNAL
+            );
+            for code in [0, 23, 24, 25, 26, -1] {
+                assert_eq!(
+                    azro_dy_binop(ctx, code, &int, &int, &mut out),
+                    err::INTERNAL,
+                    "{code}"
+                );
+            }
+        }
+        assert_eq!(out.payload, 0xdead, "nothing is written on an error");
     }
 
     /// R8 prints the line of an error of run time as the retired interpreter

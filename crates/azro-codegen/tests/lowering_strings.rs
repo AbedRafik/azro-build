@@ -34,7 +34,7 @@ use azro_codegen::abi::R64_INT_CHR;
 use azro_codegen::abi::R65_INT_HEX;
 use azro_codegen::compile_source;
 use azro_codegen::link::{c_compiler, link_executable, locate_runtime_staticlib};
-use azro_codegen::{CodegenError, CompileOptions, LoweringError, Optimization, compile_slice};
+use azro_codegen::{CompileOptions, Optimization, compile_slice};
 use azro_ir::{Module, OperatorCode, Type, ValueId};
 use common::source;
 use common::{FnBuilder, PROGRAM_LIMIT_SECONDS, module, run_program, run_program_with_env};
@@ -571,12 +571,28 @@ fn a_built_string_crosses_a_function_boundary_and_runs_natively() {
     let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
-/// A `dyn.binop Add` on an operand that is not a string box is the dynamic
-/// operation the lowering refused before: still refused, with its rule.
+/// A `dyn.binop` the plan proves no concatenation is the dynamic operation of
+/// AZ-0354: one call of R12, which decides by the kinds at run time — the
+/// addition of a box of an `int` and a string box, the addition of a box a
+/// callee returns on an edge the analysis does not prove and a literal, and
+/// a subtraction of two string boxes. The lowering refused the three forms
+/// before the slice (AZ-0140, AZ-0343); R18 builds none of them.
 #[test]
-fn a_dynamic_addition_that_is_not_a_concatenation_stays_refused() {
+fn a_dynamic_addition_that_is_not_a_concatenation_lowers_through_r12() {
     let _guard = lock();
     let options = options("concat_other", Optimization::None);
+    let one_call_of_r12 = |text: &str| {
+        assert_eq!(
+            count_text(text, &format!("call i32 @{}", abi::R12_DY_BINOP)),
+            1,
+            "one call of R12:\n{text}"
+        );
+        // No concatenation is built: the ABI declares R18 for every module,
+        // so the name of the service appears in its declaration alone.
+        for line in text.lines().filter(|line| line.contains("azro_str_concat")) {
+            assert!(line.starts_with(abi::R18_DECLARE), "{line}");
+        }
+    };
     let mut f = FnBuilder::new("module", &[], Type::None);
     let one = f.cint(1);
     let boxed_one = f.boxed(&one, Type::Dynamic);
@@ -585,15 +601,13 @@ fn a_dynamic_addition_that_is_not_a_concatenation_stays_refused() {
     let c = f.dyn_binop(OperatorCode::Add, &boxed_one, &boxed_a);
     f.print(&c);
     f.ret(None);
-    let error = compile_slice(&module("concat_other", vec![f.finish()]), &options)
-        .expect_err("the dynamic addition is refused");
-    let CodegenError::Lowering(LoweringError::Unsupported { reason, .. }) = error else {
-        panic!("the lowering must refuse the dynamic addition: {error:?}");
-    };
-    assert!(reason.contains("dynamic operations"), "{reason}");
+    let compiled = compile_slice(&module("concat_other", vec![f.finish()]), &options)
+        .expect("the dynamic addition compiles");
+    one_call_of_r12(&compiled.ir_before);
+    let _ = std::fs::remove_dir_all(&options.out_dir);
     // The addition of the result of a call that returns no string box on
-    // every edge and a literal (AZ-0140): refused by the rule of the strings,
-    // naming the operand the analysis does not prove.
+    // every edge and a literal (AZ-0140): the analysis proves no
+    // concatenation, so R12 decides at run time.
     let mut g = FnBuilder::new("g", &[], Type::Dynamic);
     let one = g.cint(1);
     let boxed_one = g.boxed(&one, Type::Dynamic);
@@ -605,26 +619,15 @@ fn a_dynamic_addition_that_is_not_a_concatenation_stays_refused() {
     let c = f.str_add(&back, &boxed_a);
     f.print(&c);
     f.ret(None);
-    let error = compile_slice(
+    let compiled = compile_slice(
         &module("concat_call_result", vec![f.finish(), g.finish()]),
         &options,
     )
-    .expect_err("the addition of a box of an integer is refused");
-    let CodegenError::Lowering(LoweringError::Unsupported {
-        reason,
-        instruction,
-        position: _,
-    }) = error
-    else {
-        panic!("the lowering must refuse the addition: {error:?}");
-    };
-    assert!(
-        reason.contains("string boxes on every edge")
-            && instruction.contains(&format!("{back} is not proved")),
-        "{instruction}: {reason}"
-    );
+    .expect("the addition of a box a callee returns compiles");
+    one_call_of_r12(&compiled.ir_before);
+    let _ = std::fs::remove_dir_all(&options.out_dir);
 
-    // Any other operator on two string boxes is refused the same way.
+    // Any other operator on two string boxes takes the same call.
     let mut f = FnBuilder::new("module", &[], Type::None);
     let a = f.cstr("a");
     let b = f.cstr("b");
@@ -633,10 +636,10 @@ fn a_dynamic_addition_that_is_not_a_concatenation_stays_refused() {
     let c = f.dyn_binop(OperatorCode::Sub, &boxed_a, &boxed_b);
     f.print(&c);
     f.ret(None);
-    assert!(
-        compile_slice(&module("concat_sub", vec![f.finish()]), &options).is_err(),
-        "a subtraction of two strings is not a concatenation"
-    );
+    let compiled = compile_slice(&module("concat_sub", vec![f.finish()]), &options)
+        .expect("a subtraction of two strings compiles through R12");
+    one_call_of_r12(&compiled.ir_before);
+    let _ = std::fs::remove_dir_all(&options.out_dir);
 }
 
 /// The principal outcome from source: `? "a" + "b"` compiles through the
@@ -2410,8 +2413,8 @@ fn the_string_of_a_code_point_and_of_an_int_are_the_calls_of_r64_and_r65() {
     assert!(full >= 2, "the return and the error edge:\n{f}");
     assert_eq!(exits.len(), early + full, "never one alone:\n{f}");
     let _ = std::fs::remove_dir_all(&options.out_dir);
-    // R10 (AZ-0343) took the marker to 1.7.
-    assert_eq!(abi::ABI_VERSION_1, 65_543);
+    // R10 (AZ-0343) took the marker to 1.7 and R12 (AZ-0354) to 1.8.
+    assert_eq!(abi::ABI_VERSION_1, 65_544);
 }
 
 /// The releases among the blocks of `text` that do not return and empty a

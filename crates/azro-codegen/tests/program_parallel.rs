@@ -3,12 +3,12 @@
 //! refuses through the library, not the commands. The program of three
 //! files is translated by [`translate_program`], then the Typed IR of a unit
 //! that is not the entry is replaced by a module built by hand
-//! ([`refusing`]) that the lowering refuses: a `dyn.binop AZOP_ADD` whose
-//! right operand is the result of a `list.get`, a box the string plan does
-//! not prove a string box on every edge (`lower.rs`, `NOT_A_CONCATENATION`).
-//! The translation of an ordinary file no longer writes that shape
-//! (AZ-0324), so the module is built at the level of the Typed IR, with the
-//! fixture builder of `azro-ir`'s structures. [`compile_program_with_jobs`]
+//! ([`refusing`]) that the lowering refuses: a `dyn.binop AZOP_LT` on two
+//! boxes, an order of two boxes outside the slice (`lower.rs`, the arm of
+//! the comparison codes of `dyn.binop`). The translation of an ordinary
+//! file no longer writes a shape the lowering refuses (AZ-0324, AZ-0354),
+//! so the module is built at the level of the Typed IR, with the fixture
+//! builder of `azro-ir`'s structures. [`compile_program_with_jobs`]
 //! with three jobs names the unit and returns the refusal of the lowest
 //! index; no executable is written, since nothing is linked once a unit is
 //! refused, whatever the objects of the units lowered at the same time.
@@ -23,7 +23,7 @@ use azro_codegen::program::{
     ProgramCodegenError, TranslatedProgram, compile_program_with_jobs, translate_program,
 };
 use azro_codegen::{CodegenError, CompileOptions, LoweringError};
-use azro_ir::{Type, verify::verify_module};
+use azro_ir::{OperatorCode, Type, verify::verify_module};
 use common::FnBuilder;
 
 use azro_verify_pipeline::MODULE_BODY;
@@ -55,12 +55,13 @@ fn three_files(tag: &str) -> PathBuf {
     entry
 }
 
-/// The module of a unit the lowering refuses: `joined` concatenates the box
-/// of a string literal with an element read from a list, the shape of
-/// `"x" + xs[0]`, in the Typed IR the translation wrote before AZ-0324. The
-/// element is the result of a `list.get`, which the string plan never proves
-/// a string box, so the lowering refuses the addition. The shape passes the
-/// structural verifier of the Typed IR.
+/// The module of a unit the lowering refuses: `joined` orders the box of a
+/// string literal and an element read from a list (`<`), two boxes the
+/// structural verifier admits and the lowering refuses by name: an order of
+/// two boxes is outside the slice. The shape passes the structural verifier
+/// of the Typed IR. (Before AZ-0354 the module held an addition of the two
+/// boxes, which the string plan proved no concatenation; the slice admits
+/// it through R12.)
 fn refusing() -> azro_ir::Module {
     let mut f = FnBuilder::new("joined", &[], Type::Int);
     let a = f.cstr("a");
@@ -70,7 +71,7 @@ fn refusing() -> azro_ir::Module {
     let read = f.list_get(&list, &zero);
     let x = f.cstr("x");
     let literal = f.boxed(&x, Type::Dynamic);
-    let _joined = f.str_add(&literal, &read);
+    let _ordered = f.dyn_compare(OperatorCode::Lt, &literal, &read);
     let one = f.cint(1);
     f.ret(Some(&one));
     let module = common::module("util", vec![f.finish()]);
@@ -79,7 +80,7 @@ fn refusing() -> azro_ir::Module {
 }
 
 /// The module of an entry the lowering refuses: its body holds the same
-/// addition, under the name of the module body.
+/// order of two boxes, under the name of the module body.
 fn refusing_entry() -> azro_ir::Module {
     let mut f = FnBuilder::new(MODULE_BODY, &[], Type::None);
     let a = f.cstr("a");
@@ -89,7 +90,7 @@ fn refusing_entry() -> azro_ir::Module {
     let read = f.list_get(&list, &zero);
     let x = f.cstr("x");
     let literal = f.boxed(&x, Type::Dynamic);
-    let _joined = f.str_add(&literal, &read);
+    let _ordered = f.dyn_compare(OperatorCode::Lt, &literal, &read);
     f.ret(None);
     common::module("main", vec![f.finish()])
 }
@@ -128,9 +129,9 @@ fn runtime() -> PathBuf {
 }
 
 /// A unit the lowering refuses is named with several jobs as with one: the
-/// program of three files whose second unit, `util.az`, holds the addition
-/// the lowering refuses, compiled with three jobs, answers the refusal of
-/// that unit, which names the operation and the operand not proved. No
+/// program of three files whose second unit, `util.az`, holds the order of
+/// two boxes the lowering refuses, compiled with three jobs, answers the
+/// refusal of that unit, which names the operation. No
 /// executable is written: nothing is linked once a unit is refused.
 #[test]
 fn a_unit_the_lowering_refuses_is_named_with_several_jobs() {
@@ -148,13 +149,12 @@ fn a_unit_the_lowering_refuses_is_named_with_several_jobs() {
         panic!("a unit is refused, got {error:?}");
     };
     assert_eq!(unit, Path::new("util.az"), "the unit is named");
-    let CodegenError::Lowering(LoweringError::Unsupported { instruction, .. }) = error else {
-        panic!("the lowering refuses the concatenation, got {error:?}");
+    let CodegenError::Lowering(LoweringError::Unsupported { reason, .. }) = error else {
+        panic!("the lowering refuses the order of two boxes, got {error:?}");
     };
     assert!(
-        instruction.starts_with("dyn.binop AZOP_ADD on ")
-            && instruction.ends_with(" is not proved a string box on every edge"),
-        "{instruction}"
+        reason.contains("an order of two boxes"),
+        "the refusal names the order: {reason}"
     );
     assert!(!output.exists(), "no executable is written");
     let _ = std::fs::remove_dir_all(&dir);
@@ -187,13 +187,12 @@ fn with_several_jobs_the_refusal_of_the_lowest_index_is_returned() {
             Path::new("util.az"),
             "{jobs} jobs: the unit of the lowest index"
         );
-        let CodegenError::Lowering(LoweringError::Unsupported { instruction, .. }) = error else {
-            panic!("{jobs} jobs: the lowering refuses the concatenation, got {error:?}");
+        let CodegenError::Lowering(LoweringError::Unsupported { reason, .. }) = error else {
+            panic!("{jobs} jobs: the lowering refuses the order of two boxes, got {error:?}");
         };
         assert!(
-            instruction.starts_with("dyn.binop AZOP_ADD on ")
-                && instruction.ends_with(" is not proved a string box on every edge"),
-            "{jobs} jobs: {instruction}"
+            reason.contains("an order of two boxes"),
+            "{jobs} jobs: the refusal names the order: {reason}"
         );
         assert!(!output.exists(), "{jobs} jobs: no executable is written");
         let _ = std::fs::remove_dir_all(&dir);
