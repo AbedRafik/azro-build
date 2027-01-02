@@ -1084,7 +1084,7 @@ fn a_parameter_of_a_lambda_takes_the_dynamic_form_as_an_operand() {
 /// the admitted form: each result is a string box, so the `+` that reads one
 /// is a concatenation R18 lowers with no kind test of its own.
 #[test]
-fn unproven_both_stays_refused() {
+fn unproven_both_is_the_dynamic_arithmetic() {
     let module = admitted("xs = [\"a\"]\n? xs[0] + xs[1]\n");
     assert!(
         dynamic_concatenations(&module).is_empty(),
