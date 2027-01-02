@@ -507,6 +507,14 @@ impl<'a> Builder<'a> {
         if self.executable() && !self.unknown.contains(&lhs) && !self.unknown.contains(&rhs) {
             let lty = self.type_of(&lhs);
             let rty = self.type_of(&rhs);
+            // The left operand is the box of a module-level binding of two
+            // kinds, an `int` and a `str` (AZ-0361, T5): the member dispatch,
+            // for the operations the first pass covers.
+            if self.union_loads.contains(&lhs)
+                && let Some(result) = self.member_dispatch(op, &lhs, &rhs, span)?
+            {
+                return Ok(result);
+            }
             let numeric = |ty: &Type| matches!(ty, Type::Int | Type::Float);
             // Slice 3 (AZ-0099): `+` on two strings the translation knows
             // builds a string at run time on the managed heap: a `str`
@@ -871,6 +879,131 @@ impl<'a> Builder<'a> {
             }
         }
         Ok(self.compute("t", Op::Binary { op, lhs, rhs }, span))
+    }
+    /// The member dispatch of the binary operation `op` whose left operand
+    /// `lhs` is the box of a module-level binding of two kinds, an `int` and
+    /// a `str` (AZ-0361; T5 of `TYPE_MODEL.md`; the decision (B-70)): `None`
+    /// when the first pass does not cover the operation, which keeps the path
+    /// it has. The right operand is evaluated; its box is made for the arm
+    /// that raises. The open block tests the kind byte of the box — for
+    /// `AZVK_INT` when the `int` member admits the pair (`+` and `-` beside an
+    /// `int` or a `float`), for `AZVK_STR_STATIC` and `AZVK_STR`, joined by
+    /// `bor`, when the `str` member admits it (`+` beside a string) — and
+    /// branches: the edge of that kind reaches the arm of the kind, which
+    /// receives the box as its parameter and holds the static form of the
+    /// kind (the operation on an `int`, the concatenation of two string
+    /// boxes); the other edge reaches a block ending with `raise.type` on the
+    /// two boxes, which R10 lowers with the text of the retired interpreter.
+    /// The other edge is right for the member that rejects the pair and for
+    /// any other kind the box may hold. Inside a `mem explicit` function the
+    /// dispatch is not built: its arm that raises calls a service.
+    fn member_dispatch(
+        &mut self,
+        op: BinOp,
+        lhs: &ValueId,
+        rhs: &ValueId,
+        span: Span,
+    ) -> Result<Option<ValueId>, Outside> {
+        if self.explicit {
+            return Ok(None);
+        }
+        let numeric = matches!(self.type_of(rhs), Type::Int | Type::Float);
+        // The member that admits the pair: the `int` beside a number, the
+        // `str` beside a string under `+`. Every other operation stays on
+        // its path (`*` beside a number is a repetition on the `str` member,
+        // a service the slice does not name).
+        let int_arm = match op {
+            BinOp::Add | BinOp::Sub if numeric => true,
+            BinOp::Add if self.is_proven_string(rhs) => false,
+            _ => return Ok(None),
+        };
+        let code = if op == BinOp::Add {
+            OperatorCode::Add
+        } else {
+            OperatorCode::Sub
+        };
+        let boxed_right = if self.is_box(rhs) {
+            rhs.clone()
+        } else {
+            self.boxed(rhs, span)
+        };
+        let tested = lhs.clone();
+        let kind_test = |builder: &mut Self, kind: azro_ir::Kind| {
+            builder.compute_typed(
+                "t",
+                Op::KindTest {
+                    operand: tested.clone(),
+                    kind,
+                },
+                Type::Bool,
+                span,
+            )
+        };
+        let condition = if int_arm {
+            kind_test(self, azro_ir::Kind::Int)
+        } else {
+            let static_test = kind_test(self, azro_ir::Kind::StrStatic);
+            let built_test = kind_test(self, azro_ir::Kind::Str);
+            self.compute(
+                "t",
+                Op::Binary {
+                    op: BinaryOp::BOr,
+                    lhs: static_test,
+                    rhs: built_test,
+                },
+                span,
+            )
+        };
+        let loc = self.lines.loc(span.start);
+        let arm = self.fresh_label();
+        let raise = self.fresh_label();
+        let parameter = self.fresh_value("t");
+        self.types.insert(parameter.clone(), Type::Dynamic);
+        let pending = self.take(arm.clone());
+        self.close(
+            pending,
+            Terminator::Br {
+                cond: condition,
+                then_edge: Edge {
+                    target: arm.clone(),
+                    args: vec![tested.clone()],
+                },
+                else_edge: Edge {
+                    target: raise.clone(),
+                    args: Vec::new(),
+                },
+                loc,
+            },
+        );
+        self.current.params = vec![Param {
+            name: parameter.clone(),
+            ty: Type::Dynamic,
+        }];
+        // The arm that raises: the function is raising, its `err` block ends
+        // the error return the lowering takes after R10.
+        self.raising = true;
+        self.blocks.push(azro_ir::Block {
+            label: raise,
+            params: Vec::new(),
+            instrs: Vec::new(),
+            term: Terminator::RaiseType {
+                op: code,
+                lhs: tested.clone(),
+                rhs: Some(boxed_right.clone()),
+                loc,
+            },
+        });
+        if int_arm {
+            let unboxed =
+                self.compute_typed("unbox.", Op::Unbox { operand: parameter }, Type::Int, span);
+            Ok(Some(self.binary(op, unboxed, rhs.clone(), span)?))
+        } else {
+            Ok(Some(self.string_concatenation(
+                parameter,
+                boxed_right,
+                span,
+            )?))
+        }
     }
     /// `a is b` and `a is not b`: `dyn.binop` with the code `AZOP_IS` or
     /// `AZOP_ISNOT` on the two boxes (AZ-0099, slice 4e), which the backend

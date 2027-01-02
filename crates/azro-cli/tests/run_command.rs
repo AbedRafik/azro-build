@@ -120,8 +120,11 @@ mod with_llvm {
     }
 
     /// A construct on a tuple the translation knows is refused by name at
-    /// compile time (AZ-0159): an item assignment, a slice, a method call and
-    /// a tuple as a key of a dict. Nothing runs, from either binary.
+    /// compile time (AZ-0159): an item assignment, a slice, the method
+    /// `append` of a list on a tuple (refused as on any receiver that is no
+    /// list; a method call alone raises the error 19 at run time since
+    /// AZ-0362) and a tuple as a key of a dict. Nothing runs, from either
+    /// binary.
     #[test]
     fn a_construct_on_a_tuple_is_refused_by_name() {
         for (name, source, expected) in [
@@ -136,9 +139,9 @@ mod with_llvm {
                 "a slice of a tuple",
             ),
             (
-                "tuple_method",
+                "tuple_append",
                 "t = (1, 2)\nt.append(3)\n",
-                "a method call on a tuple",
+                "a call of `append` on a value the translation does not know to be a list",
             ),
             (
                 "tuple_key",

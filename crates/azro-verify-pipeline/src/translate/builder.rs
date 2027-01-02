@@ -220,8 +220,27 @@ impl<'a> Builder<'a> {
     pub(super) fn locals(&self) -> BTreeMap<String, Type> {
         self.env
             .iter()
-            .map(|(name, value)| (name.clone(), nullable::published(self, name, value)))
+            .map(|(name, value)| {
+                let ty = self
+                    .published_union(name)
+                    .unwrap_or_else(|| nullable::published(self, name, value));
+                (name.clone(), ty)
+            })
             .collect()
+    }
+    /// The union `int | str` a module-level binding the body bound to an
+    /// `int` and to a `str` alone is published as (AZ-0361; T5 of
+    /// `TYPE_MODEL.md`): a function reads it as a box and dispatches on its
+    /// kind. A binding of one kind, of three or more, or declared `T?` keeps
+    /// the type of its last value.
+    fn published_union(&self, name: &str) -> Option<Type> {
+        if !self.module_body || self.declared.contains_key(name) {
+            return None;
+        }
+        self.binding_kinds.get(name).and_then(|kinds| {
+            (kinds.len() == 2 && kinds.contains(&Type::Int) && kinds.contains(&Type::Str))
+                .then(|| Type::Union(vec![Type::Int, Type::Str]))
+        })
     }
     /// The names whose value where the body ends is a built string: the one
     /// place the module body publishes the strings it built, beside the

@@ -5,8 +5,11 @@
 //! the IR states to be of another managed kind — a list, a dict, a tuple, a
 //! class box, a built string — is called the same way (AZ-0358, the decision
 //! (B-69)): its box as it is, the rule V16 e of the verifier admitting the
-//! call alone on it. The refusals that stay: a keyword argument, a call in a
-//! `mem explicit` function and a call in a verified file.
+//! call alone on it. A tuple receiver follows the path too (AZ-0362, the
+//! decision (B-72)): the refusal by name of AZ-0159 gives way to the call. The
+//! refusals that stay: a keyword argument, a call in a `mem explicit`
+//! function, a call in a verified file, and the list forms on a tuple, as on
+//! any receiver that is no list.
 
 use azro_ir::{Module, verify::verify_module};
 use azro_verify_pipeline::TranslationDiagnostic;
@@ -195,5 +198,88 @@ fn a_receiver_of_a_stated_managed_kind_is_called_through_r50() {
     assert!(
         call.contains("\"upper\", [") && call.ends_with("-> dynamic @2:3"),
         "{text}"
+    );
+}
+
+/// A tuple receiver follows the path too (AZ-0362, the decision (B-72)): the
+/// refusal by name of AZ-0159 gives way to `instance_call`. The tuple is its
+/// box already — no `box` of the receiver — then the arguments boxed, then
+/// `instance.call`, on a name bound to a tuple and on a literal alike; inside
+/// a function the binding of the module body is loaded first. The verifier
+/// admits the call alone on a tuple box (V16 e), and R50 raises the error 19
+/// at run time with the name of the kind, `tuple`.
+#[test]
+fn a_method_call_on_a_tuple_receiver_is_called_through_r50() {
+    // The tuple of the body: its two elements boxed, then `tuple.new`.
+    let tuple = ["const.int", "box", "const.int", "box", "tuple.new"];
+    // A tuple bound at the top level: the box as it is, then the call.
+    assert_eq!(
+        ops("t = (1, 2)\n? t.foo()\n"),
+        [tuple.as_slice(), &["instance.call"]].concat()
+    );
+    // The arguments are evaluated and boxed after the receiver, before the call.
+    assert_eq!(
+        ops("t = (1, 2)\n? t.foo(1, \"b\")\n"),
+        [
+            tuple.as_slice(),
+            &["const.int", "box", "const.str", "box", "instance.call"],
+        ]
+        .concat()
+    );
+    // A literal receiver.
+    assert_eq!(
+        ops("? (1, 2).foo()\n"),
+        [tuple.as_slice(), &["instance.call"]].concat()
+    );
+    // Inside a function: the binding of the module body is loaded through its
+    // slot, then the argument, then the call; the body builds the tuple.
+    let function = ops("t = (1, 2)\nfn f()\n    return t.foo(1)\nf()\n");
+    let call = function
+        .iter()
+        .position(|op| op == "instance.call")
+        .expect("the call");
+    assert_eq!(
+        function[call - 3..=call],
+        ["load.global", "const.int", "box", "instance.call"],
+        "{function:?}"
+    );
+    assert_eq!(
+        function[call + 1..],
+        [tuple.as_slice(), &["call"]].concat(),
+        "{function:?}"
+    );
+    // The call carries the name of the method, its receiver and no argument,
+    // at the position of the call.
+    let text = text("t = (1, 2)\n? t.foo()\n");
+    let call = text
+        .lines()
+        .find(|line| line.contains(" = instance.call "))
+        .expect("the call");
+    assert!(
+        call.contains("\"foo\", [") && call.ends_with("-> dynamic @2:3"),
+        "{text}"
+    );
+}
+
+/// The refusals that stay on a tuple receiver, each by name: the list forms
+/// decide before the call, as on any receiver the translation does not know
+/// to be a list, and a keyword argument keeps the refusal of a call whose
+/// callee is not a name.
+#[test]
+fn the_list_forms_and_a_keyword_argument_stay_refused_on_a_tuple() {
+    for (source, form) in [
+        ("t = (1, 2)\n? t.append(3)\n", "append"),
+        ("? (1, 2).append(3)\n", "append"),
+        ("t = (1, 2)\n? t.map(f)\n", "map"),
+        ("t = (1, 2)\n? t.filter(f)\n", "filter"),
+    ] {
+        refused(
+            source,
+            &format!("a call of `{form}` on a value the translation does not know to be a list"),
+        );
+    }
+    refused(
+        "t = (1, 2)\n? t.foo(x = 1)\n",
+        "a call whose callee is not a name",
     );
 }
