@@ -125,7 +125,21 @@ impl<'a> Builder<'a> {
             ));
         }
         if self.instances.contains_key(&value) || self.unstated_box(&value) {
-            return self.instance_get(&value, field, span);
+            let read = self.instance_get(&value, field, span)?;
+            // A field the class of the instance states to hold an `int`
+            // (AZ-0366) is read as an `int`: the box is unboxed through R16,
+            // whose kind test keeps the read sound, and the arithmetic on
+            // such reads takes the static rows. Any other field stays a box
+            // the translation does not prove (AZ-0354).
+            let stated = self.instances.get(&value).is_some_and(|class| {
+                self.classes
+                    .is_some_and(|classes| classes.states_int(class, field))
+            });
+            return Ok(if stated {
+                self.compute_typed("t", Op::Unbox { operand: read }, Type::Int, span)
+            } else {
+                read
+            });
         }
         Err(Outside::new("a field access", span))
     }

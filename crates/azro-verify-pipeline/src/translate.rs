@@ -1173,6 +1173,9 @@ struct Builder<'a> {
     /// The function is annotated `-> str`: every `return` gives a `str`, a
     /// string box the caller owns (AZ-0191; the decision (544)).
     str_result: bool,
+    /// Whether the function is annotated `-> int` (AZ-0366): a `return` of a
+    /// box is refused by name, the annotation being a checked contract.
+    int_result: bool,
     /// The name of the function, for a refusal that names it.
     function: String,
     /// The annotation of that result, `list` or `dict`: the kind the
@@ -1367,6 +1370,7 @@ impl<'a> Builder<'a> {
             last_exit: None,
             list_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "list" || name == "dict"),
             str_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "str"),
+            int_result: matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "int"),
             function: def.name.clone(),
             result_kind: if matches!(&def.return_ty, Some(TypeExpr::Name(name)) if name == "dict") {
                 "dict"

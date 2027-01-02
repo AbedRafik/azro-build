@@ -457,3 +457,153 @@ fn a_store_outside_the_shape_is_refused_by_the_name_of_the_class() {
          attributes its methods assign through `self`"
     );
 }
+
+/// A class whose methods assign `int` literals to its fields (AZ-0366).
+const INT_FIELDS: &str = "class Point\n    fn __init__(self)\n        self.a = 1\n        self.b = \
+                          2\n    fn sum(self) -> int\n        return self.a + self.b\n    fn \
+                          twice_a(self) -> int\n        return self.a * 2\n    fn get(self) -> \
+                          int\n        return self.a\nlet p = Point()\n? p.sum()\n";
+
+/// A field the class states to hold an `int` — every assignment through
+/// `self.f = ...` in the methods of the class is an `int` literal — is read
+/// as an `int` (AZ-0366): `instance.get` then `unbox` to `int` through R16,
+/// whose kind test keeps the read sound. The arithmetic on such reads is the
+/// static row, so a method annotated `-> int` whose `return` is an arithmetic
+/// on two fields keeps its result `int` (since AZ-0354 the arithmetic was a
+/// `dyn.binop`, a box, and the annotation labelled a `dynamic` result).
+#[test]
+fn a_field_the_class_states_to_hold_an_int_is_read_as_an_int_and_the_sum_is_static() {
+    let module = module_of(INT_FIELDS);
+    let sum = function(&module, "<class Point>.sum");
+    assert_eq!(sum.result, Type::Int);
+    assert!(
+        matches!(
+            ops(sum).as_slice(),
+            [
+                Op::InstanceGet { name, .. },
+                Op::Unbox { .. },
+                Op::InstanceGet { name: second, .. },
+                Op::Unbox { .. },
+                Op::Binary {
+                    op: azro_ir::BinaryOp::IAdd,
+                    ..
+                }
+            ] if name == "a" && second == "b"
+        ),
+        "{sum:?}"
+    );
+    // A stated field beside a scalar, and a stated field returned alone.
+    let twice = ops(function(&module, "<class Point>.twice_a"));
+    assert_eq!(
+        (
+            twice
+                .iter()
+                .filter(|op| matches!(op, Op::Unbox { .. }))
+                .count(),
+            twice
+                .iter()
+                .filter(|op| matches!(
+                    op,
+                    Op::Binary {
+                        op: azro_ir::BinaryOp::IMul,
+                        ..
+                    }
+                ))
+                .count(),
+            twice
+                .iter()
+                .filter(|op| matches!(op, Op::DynBinop { .. }))
+                .count()
+        ),
+        (1, 1, 0),
+        "{twice:?}"
+    );
+    let get = function(&module, "<class Point>.get");
+    assert_eq!(get.result, Type::Int);
+    assert!(
+        matches!(
+            ops(get).as_slice(),
+            [Op::InstanceGet { .. }, Op::Unbox { .. }]
+        ),
+        "{get:?}"
+    );
+    // The same read on an instance the module body knows.
+    let module = module_of(
+        "class Point\n    fn __init__(self)\n        self.a = 1\n        self.b = 2\nlet p = \
+         Point()\n? p.a + p.b\n",
+    );
+    let lines: Vec<String> = azro_ir::printer::print_module(&module)
+        .lines()
+        .filter(|line| line.contains("dyn.binop") || line.contains("iadd"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("iadd"), "{lines:?}");
+}
+
+/// A field the class does not state to hold an `int` — assigned from a
+/// parameter, a box of any kind — is a box the translation does not prove,
+/// and the arithmetic on two such reads stays the dynamic operation of
+/// AZ-0354. Its box is refused at the `return` of a method annotated `-> int`
+/// (AZ-0366): the annotation is a checked contract, and a box does not cross
+/// it without a kind test. The text names the function and the cause.
+#[test]
+fn a_method_annotated_int_returning_a_box_is_refused_by_name() {
+    const UNSTATED: &str = "class Point\n    fn __init__(self, a, b)\n        self.a = a\n        \
+                            self.b = b\n    fn ";
+    const TAIL: &str = "`return` of a boxed value in `<class Point>.sum`, a function annotated \
+                        `-> int`: every `return` of the function gives an `int`; the annotation \
+                        is a checked contract, and a box the translation does not prove an \
+                        `int` does not cross it without a kind test";
+    for (body, line) in [
+        ("sum(self) -> int\n        return self.a + self.b\n", 6),
+        ("sum(self) -> int\n        return self.a\n", 6),
+    ] {
+        let source = format!("{UNSTATED}{body}let p = Point(1, 2)\n? p.sum()\n");
+        let diagnostic = refusal(&source);
+        assert_eq!(
+            (diagnostic.line, diagnostic.function.as_str()),
+            (line, "<class Point>.sum"),
+            "{source}"
+        );
+        assert_eq!(diagnostic.message, TAIL, "{source}");
+    }
+    // Without the annotation the method is the one AZ-0354 admits.
+    module_of(&format!(
+        "{UNSTATED}sum(self)\n        return self.a + self.b\nlet p = Point(1, 2)\n? p.sum()\n"
+    ));
+}
+
+/// A subclass that assigns another kind to a field withdraws the statement
+/// of its base (AZ-0366): the method of the base runs on the instances of the
+/// subclass, so its read of the field is a box again and its arithmetic takes
+/// the dynamic operation of AZ-0354. A subclass that assigns `int` literals
+/// keeps the statement of its base.
+#[test]
+fn a_subclass_that_assigns_another_kind_withdraws_the_statement_of_its_base() {
+    const BASE: &str = "class Base\n    fn __init__(self)\n        self.a = 1\n        self.b = \
+                        2\n    fn sum(self)\n        return self.a + self.b\n";
+    let module = module_of(&format!(
+        "{BASE}class Derived(Base)\n    fn __init__(self)\n        self.a = \"x\"\n        \
+         self.b = 2\nlet d = Derived()\n? d.sum()\n"
+    ));
+    let sum = function(&module, "<class Base>.sum");
+    assert_eq!(sum.result, Type::Dynamic);
+    let ops = ops(sum);
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, Op::DynBinop { .. }))
+            .count(),
+        1,
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter().all(|op| !matches!(op, Op::Binary { .. })),
+        "{ops:?}"
+    );
+    let module = module_of(&format!(
+        "{BASE}class Derived(Base)\n    fn __init__(self)\n        self.a = 3\n        \
+         self.b = 4\nlet d = Derived()\n? d.sum()\n"
+    ));
+    assert_eq!(function(&module, "<class Base>.sum").result, Type::Int);
+}
