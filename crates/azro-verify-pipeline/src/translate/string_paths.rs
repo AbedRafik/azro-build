@@ -120,16 +120,6 @@ const UNPROVEN_OPERAND: &str = "the concatenation with `+` of a string and of a 
     string, or a value every path into its block gives a string, or a call of a function that returns \
     a string on every exit)";
 
-/// The refusal of the concatenation of two boxes the string analysis decides
-/// unproved on every edge of the function (AZ-0343; D5 of the plan of the
-/// dynamic values): `{left}` and `{right}` name the operands of `+` with what
-/// defines each and where. The dynamic concatenation decides one unknown
-/// kind beside a string the analysis proves.
-const UNPROVEN_BOTH: &str = "the concatenation with `+` of two values the string analysis proves no \
-    string box on every edge of the function: the left operand of `+`, {left}, and the right operand, \
-    {right}; concatenate a string the analysis proves with one value it does not, which the program \
-    decides at run time";
-
 /// The refusal of a `dynamic` argument of a parameter annotated `str` that
 /// the string analysis does not prove a string box on every edge of the
 /// function (AZ-0324): `{what}` names the call, `{number}` the argument and
@@ -211,17 +201,13 @@ struct Argument {
 /// the box is a string box on every path is decided once the function is
 /// built. A box the function proves keeps the service as it is; any other
 /// takes a kind test on the box ([`Builder::dynamic_service`]).
+#[derive(Clone)]
 pub(super) enum ServiceForm {
     /// `str.len` on `string`: R54 behind the test, `list.len` on the other arm.
-    Len {
-        string: ValueId,
-    },
+    Len { string: ValueId },
     /// `str.get` on `string` at `index`: R52 behind the test, `list.get` on
     /// the other arm.
-    Index {
-        string: ValueId,
-        index: ValueId,
-    },
+    Index { string: ValueId, index: ValueId },
     /// `str.repeat` on `string` with the `int` count: replaced by the dynamic
     /// arithmetic `dyn.binop AZOP_MUL` (R12), which decides by both kinds.
     Repeat {
@@ -244,15 +230,18 @@ impl ServiceForm {
     /// The box the kind test reads.
     fn operand(&self) -> &ValueId {
         match self {
-            Self::Len { string }
-            | Self::Index { string, .. }
-            | Self::Repeat { string, .. } => string,
-            Self::Compare { lhs, rhs, unproved, .. } => unproved.split(lhs, rhs).0,
+            Self::Len { string } | Self::Index { string, .. } | Self::Repeat { string, .. } => {
+                string
+            }
+            Self::Compare {
+                lhs, rhs, unproved, ..
+            } => unproved.split(lhs, rhs).0,
         }
     }
 }
 
 /// A use of a string service on a box, with the result of the service.
+#[derive(Clone)]
 struct ServiceUse {
     result: ValueId,
     form: ServiceForm,
@@ -456,7 +445,9 @@ impl Builder<'_> {
     /// the service `form` names on the box; whether the box is a string box
     /// on every path is decided when the function is built.
     pub(super) fn note_string_service(&mut self, result: ValueId, form: ServiceForm, span: Span) {
-        self.string_paths.services.push(ServiceUse { result, form, span });
+        self.string_paths
+            .services
+            .push(ServiceUse { result, form, span });
     }
 
     /// The concatenation of a string with a box ([`Builder::string_concatenation`]),
@@ -515,11 +506,11 @@ impl Builder<'_> {
 
 impl StringPaths {
     fn resolve(&mut self, builder: &mut Builder<'_>) -> Result<(), Outside> {
-        let settled = self.resolve_loops(builder)?;
+        let _settled = self.resolve_loops(builder)?;
         // The string services on a box take their kind test before the
         // concatenations are decided, since the result of a dynamic index is
         // a string box no longer (AZ-0359).
-        self.dynamic_services(builder, &settled)?;
+        self.dynamic_services(builder)?;
         self.refuse_unproven_boxes(builder)
     }
 
@@ -569,26 +560,74 @@ impl StringPaths {
     }
 
     /// The string services on a box, once the function is built (AZ-0359):
-    /// a box the rules prove a string box on every path, and that no
-    /// two-kind binding loads, keeps its service; every other takes the
-    /// dynamic form of its service ([`Builder::dynamic_service`]). The uses
-    /// are answered in the order of the source, so a use of the result of an
-    /// earlier one is decided on the form that one took.
-    fn dynamic_services(
-        &mut self,
-        builder: &mut Builder<'_>,
-        settled: &HashMap<ValueId, bool>,
-    ) -> Result<(), Outside> {
-        let uses = std::mem::take(&mut self.services);
-        for r#use in &uses {
-            let operand = r#use.form.operand();
-            let proved = !builder.union_loads.contains(operand)
-                && self.proof(builder, operand, Some(settled)) == Proof::Yes;
-            if !proved {
-                builder.dynamic_service(r#use)?;
-            }
+    /// a box the string plan of the Typed IR proves a string box on every
+    /// path, and that no two-kind binding loads, keeps its service; every
+    /// other takes the dynamic form of its service
+    /// ([`Builder::dynamic_service`]). The plan alone decides: a merged value
+    /// the translation marks built because one arm is a string is not proved
+    /// when another arm gives another kind.
+    fn dynamic_services(&mut self, builder: &mut Builder<'_>) -> Result<(), Outside> {
+        let dynamic = self.unproved_services(builder);
+        for r#use in &dynamic {
+            builder.dynamic_service(r#use)?;
         }
         Ok(())
+    }
+
+    /// The uses of a string service whose box the string plan of the
+    /// function, computed on the blocks as they are, does not prove a string
+    /// box. The blocks are lent to the analysis and given back.
+    fn unproved_services(&self, builder: &mut Builder<'_>) -> Vec<ServiceUse> {
+        if self.services.is_empty() {
+            return Vec::new();
+        }
+        // The parameters of the function: every typed value its blocks do
+        // not define (as `refuse_unproven_boxes` reads them).
+        let defined: HashSet<&ValueId> = builder
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block.params.iter().map(|param| &param.name).chain(
+                    block
+                        .instrs
+                        .iter()
+                        .filter_map(|instruction| instruction.result.as_ref()),
+                )
+            })
+            .collect();
+        let params: Vec<Param> = builder
+            .types
+            .iter()
+            .filter(|(value, _)| !defined.contains(value))
+            .map(|(name, ty)| Param {
+                name: name.clone(),
+                ty: ty.clone(),
+            })
+            .collect();
+        let blocks = std::mem::take(&mut builder.blocks);
+        let mut function = Function {
+            name: FnName::new(builder.function.clone()),
+            params,
+            result: Type::None,
+            loc: None,
+            slots: Vec::new(),
+            blocks,
+        };
+        let plan = string_plan(&function);
+        let dynamic = {
+            let boxes = Boxes::of(builder, &function, &plan, &self.concatenations);
+            self.services
+                .iter()
+                .filter(|r#use| {
+                    let operand = r#use.form.operand();
+                    builder.union_loads.contains(operand)
+                        || boxes.proof(operand, &mut HashSet::new()) != Proof::Yes
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        builder.blocks = std::mem::take(&mut function.blocks);
+        dynamic
     }
 
     /// The concatenations with a box and the box arguments of parameters
@@ -641,41 +680,24 @@ impl StringPaths {
             blocks,
         };
         let plan = string_plan(&function);
-        let boxes = Boxes {
-            builder,
-            function: &function,
-            plan: &plan,
-            calls: function
-                .blocks
-                .iter()
-                .flat_map(|block| &block.instrs)
-                .filter_map(|instruction| match &instruction.op {
-                    Op::Call { .. }
-                        if matches!(instruction.ty, Some(Type::Dynamic | Type::Union(_))) =>
-                    {
-                        instruction.result.as_ref()
-                    }
-                    _ => None,
-                })
-                .collect(),
-            noted: self
-                .concatenations
-                .iter()
-                .filter_map(|concatenation| {
-                    function
-                        .blocks
-                        .iter()
-                        .flat_map(|block| &block.instrs)
-                        .find(|instruction| {
-                            instruction.result.as_ref() == Some(&concatenation.result)
-                        })
-                        .and_then(|instruction| instruction.result.as_ref())
-                })
-                .collect(),
-        };
+        let boxes = Boxes::of(builder, &function, &plan, &self.concatenations);
         let result = boxes.decide(&self.concatenations, &self.arguments);
+        // A concatenation whose operands the plan does not both prove is the
+        // arithmetic of R12 (AZ-0359): its result is a string box on no path.
+        let unproved: Vec<ValueId> = self
+            .concatenations
+            .iter()
+            .filter(|concatenation| {
+                !(boxes.proof(&concatenation.lhs, &mut HashSet::new()) == Proof::Yes
+                    && boxes.proof(&concatenation.rhs, &mut HashSet::new()) == Proof::Yes)
+            })
+            .map(|concatenation| concatenation.result.clone())
+            .collect();
         builder.blocks = function.blocks;
         let dynamic = result?;
+        for result in unproved {
+            builder.built_strings.remove(&result);
+        }
         // The dynamic form of each concatenation with an unproved operand
         // (AZ-0343), on the blocks the analysis read.
         for (concatenation, unproved) in &dynamic {
@@ -936,7 +958,12 @@ impl Builder<'_> {
                 self.built_strings.remove(&r#use.result);
                 return Ok(());
             }
-            ServiceForm::Compare { code, lhs, rhs, unproved } => {
+            ServiceForm::Compare {
+                code,
+                lhs,
+                rhs,
+                unproved,
+            } => {
                 let mut row = former;
                 let Op::Binary { lhs: l, rhs: r, .. } = &mut row.op else {
                     return Err(internal("a comparison the translation built is not a row"));
@@ -1119,6 +1146,47 @@ struct Boxes<'f, 'b, 'a> {
 }
 
 impl<'f, 'b, 'a> Boxes<'f, 'b, 'a> {
+    /// The plan `plan` of `function` under construction, with the call
+    /// results and the noted concatenations of its blocks.
+    fn of(
+        builder: &'b Builder<'a>,
+        function: &'f Function,
+        plan: &'f StringPlan<'f>,
+        concatenations: &[Concatenation],
+    ) -> Self {
+        Self {
+            builder,
+            function,
+            plan,
+            calls: function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instrs)
+                .filter_map(|instruction| match &instruction.op {
+                    Op::Call { .. }
+                        if matches!(instruction.ty, Some(Type::Dynamic | Type::Union(_))) =>
+                    {
+                        instruction.result.as_ref()
+                    }
+                    _ => None,
+                })
+                .collect(),
+            noted: concatenations
+                .iter()
+                .filter_map(|concatenation| {
+                    function
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.instrs)
+                        .find(|instruction| {
+                            instruction.result.as_ref() == Some(&concatenation.result)
+                        })
+                        .and_then(|instruction| instruction.result.as_ref())
+                })
+                .collect(),
+        }
+    }
+
     /// Decides each concatenation and refuses the first argument that is
     /// decided unproved (AZ-0324). A concatenation with one operand proved
     /// and one decided unproved is returned with the side of the unproved
@@ -1139,14 +1207,12 @@ impl<'f, 'b, 'a> Boxes<'f, 'b, 'a> {
             match (left, right) {
                 (Proof::Yes, Proof::No) => dynamic.push((concatenation, Unproved::Right)),
                 (Proof::No, Proof::Yes) => dynamic.push((concatenation, Unproved::Left)),
-                (Proof::No, Proof::No) => {
-                    return Err(Outside::new(
-                        &UNPROVEN_BOTH
-                            .replace("{left}", &self.defined(&concatenation.lhs))
-                            .replace("{right}", &self.defined(&concatenation.rhs)),
-                        concatenation.span,
-                    ));
-                }
+                // Two operands the plan proves no string box (`x + x` on a
+                // two-kind binding since AZ-0359) are the arithmetic of R12:
+                // the addition stays on the two boxes and its result is a
+                // string box on no path (`refuse_unproven_boxes` withdraws it
+                // from the built strings).
+                (Proof::No, Proof::No) => continue,
                 (Proof::No, _) => {
                     return Err(Outside::new(
                         &UNPROVEN_OPERAND

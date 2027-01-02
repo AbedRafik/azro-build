@@ -551,7 +551,7 @@ impl<'a> Builder<'a> {
         // Decided once the function is built. Inside a `mem explicit`
         // function the forms below refuse it by name.
         if !self.explicit
-            && self.is_box(&value)
+            && self.is_string(&value)
             && !self.lists.contains(&value)
             && !self.tuples.contains(&value)
         {
@@ -568,6 +568,7 @@ impl<'a> Builder<'a> {
                 ));
             }
             let at = self.int_operand(read, index.span)?;
+            let value = self.string_box(&value, span);
             let result = self.compute_typed(
                 "t",
                 Op::StrGet {

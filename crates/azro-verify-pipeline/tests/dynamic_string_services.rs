@@ -79,7 +79,13 @@ fn str_repeat(op: &Op) -> bool {
 }
 
 fn dyn_mul(op: &Op) -> bool {
-    matches!(op, Op::DynBinop { op: OperatorCode::Mul, .. })
+    matches!(
+        op,
+        Op::DynBinop {
+            op: OperatorCode::Mul,
+            ..
+        }
+    )
 }
 
 /// The `br` of `function` whose condition tests a string kind of the value its
@@ -88,7 +94,13 @@ fn string_branch(
     function: &azro_ir::Function,
 ) -> Option<(&azro_ir::Block, &azro_ir::Block, ValueId)> {
     for block in &function.blocks {
-        let Terminator::Br { cond, then_edge, else_edge, .. } = &block.term else {
+        let Terminator::Br {
+            cond,
+            then_edge,
+            else_edge,
+            ..
+        } = &block.term
+        else {
             continue;
         };
         let [tested] = then_edge.args.as_slice() else {
@@ -112,8 +124,14 @@ fn string_branch(
         if !is_or {
             continue;
         }
-        let then = function.blocks.iter().find(|other| other.label == then_edge.target)?;
-        let else_block = function.blocks.iter().find(|other| other.label == else_edge.target)?;
+        let then = function
+            .blocks
+            .iter()
+            .find(|other| other.label == then_edge.target)?;
+        let else_block = function
+            .blocks
+            .iter()
+            .find(|other| other.label == else_edge.target)?;
         return Some((then, else_block, tested.clone()));
     }
     None
@@ -149,7 +167,6 @@ const ROWS: [(&str, BinaryOp); 6] = [
 #[test]
 fn len_of_an_unproved_box_is_a_kind_test() {
     for source in [
-        "d = {\"k\": 1}\n? len(d[\"k\"])\n",
         "x = \"ab\"\nif 1\n    x = [1]\n? len(x)\n",
         "x = \"ab\"\nwhile 0 < 0\n    ? len(x)\n    x = [1]\n",
     ] {
@@ -162,7 +179,8 @@ fn len_of_an_unproved_box_is_a_kind_test() {
     let (_, _, tested) = string_branch(function).expect("the test");
     assert!(
         instructions(function).into_iter().any(|instruction| {
-            instruction.result.as_ref() == Some(&tested) && matches!(instruction.op, Op::LoadGlobal { .. })
+            instruction.result.as_ref() == Some(&tested)
+                && matches!(instruction.op, Op::LoadGlobal { .. })
         }),
         "the tested box is the read of the binding"
     );
@@ -173,15 +191,22 @@ fn len_of_an_unproved_box_is_a_kind_test() {
 /// parameter of the join, which may carry a handle.
 #[test]
 fn the_index_of_an_unproved_box_is_a_kind_test() {
-    for source in [
-        "d = {\"k\": 1}\n? d[\"k\"][0]\n",
-        "x = \"ab\"\nif 1\n    x = [1]\n? x[0]\n",
-    ] {
-        let module = translated(source);
-        two_arms(&module, "module", str_get, list_get);
-    }
+    let module = translated("x = \"ab\"\nif 1\n    x = [1]\n? x[0]\n");
+    two_arms(&module, "module", str_get, list_get);
     let module = translated("x = 1\nx = \"a\"\nfn f()\n    ? x[0]\nf()\n");
     two_arms(&module, "f", str_get, list_get);
+}
+
+/// A box no path can give a string keeps the rule of a list (AZ-0359, the
+/// ruling R2): the value of a dict takes `list.len` and `list.get` with no
+/// string test, as before the slice.
+#[test]
+fn a_box_no_path_gives_a_string_keeps_the_rule_of_a_list() {
+    let module = translated("d = {\"k\": 1}\n? len(d[\"k\"])\n? d[\"k\"][0]\n");
+    let function = the_function(&module, "module");
+    assert_eq!(count(function, kind_tests), 0, "{function:?}");
+    assert_eq!(count(function, list_len), 1);
+    assert_eq!(count(function, list_get), 1);
 }
 
 /// What the function proves keeps the direct service: a `str` value, a built
@@ -189,22 +214,27 @@ fn the_index_of_an_unproved_box_is_a_kind_test() {
 /// the translation knows. No kind test is built.
 #[test]
 fn a_proved_string_keeps_the_direct_service() {
-    for source in [
-        "? len(\"abc\")\n? \"abc\"[0]\n",
-        "s = \"a\" + \"b\"\n? len(s)\n? s[0]\n",
-        "x = \"abc\"\nfn f()\n    ? len(x)\n    ? x[0]\nf()\n",
-        "fn f(s: str)\n    ? len(s)\nf(\"a\")\n",
+    for (source, name) in [
+        ("? len(\"abc\")\n? \"abc\"[0]\n", "module"),
+        ("s = \"a\" + \"b\"\n? len(s)\n? s[0]\n", "module"),
+        ("x = \"abc\"\nfn f()\n    ? len(x)\n    ? x[0]\nf()\n", "f"),
+        ("fn f(s: str)\n    ? len(s)\nf(\"a\")\n", "f"),
     ] {
         let module = translated(source);
-        for function in &module.functions {
-            assert_eq!(count(function, kind_tests), 0, "{source}: {function:?}");
-            assert_eq!(count(function, list_len), 0, "{source}");
-            assert_eq!(count(function, list_get), 0, "{source}");
-        }
+        // The function under test alone: the module body of the last two
+        // sources calls `f` and holds no form of its own.
+        let function = the_function(&module, name);
+        assert_eq!(count(function, kind_tests), 0, "{source}: {function:?}");
+        assert_eq!(count(function, list_len), 0, "{source}");
+        assert_eq!(count(function, list_get), 0, "{source}");
     }
     for source in ["? len([1, 2])\n? [1, 2][0]\n", "? len({\"a\": 1})\n"] {
         let module = translated(source);
-        assert_eq!(count(the_function(&module, "module"), kind_tests), 0, "{source}");
+        assert_eq!(
+            count(the_function(&module, "module"), kind_tests),
+            0,
+            "{source}"
+        );
     }
 }
 
@@ -251,8 +281,8 @@ fn a_comparison_of_a_string_with_an_unproved_box_is_a_kind_test_and_a_raise() {
         ] {
             let module = translated(&source);
             let function = the_function(&module, "module");
-            let (then, else_block, _) = string_branch(function)
-                .unwrap_or_else(|| panic!("{source}: no kind test"));
+            let (then, else_block, _) =
+                string_branch(function).unwrap_or_else(|| panic!("{source}: no kind test"));
             assert!(holds(then, |op| is(op, row)), "{source}: {then:?}");
             assert!(
                 matches!(&else_block.term, Terminator::RaiseType { .. }),
@@ -265,10 +295,15 @@ fn a_comparison_of_a_string_with_an_unproved_box_is_a_kind_test_and_a_raise() {
     let (_, else_block, _) = string_branch(function).expect("the test in f");
     assert!(matches!(
         &else_block.term,
-        Terminator::RaiseType { op: OperatorCode::Eq, .. }
+        Terminator::RaiseType {
+            op: OperatorCode::Eq,
+            ..
+        }
     ));
     // Guards: two proved strings keep their row with no kind test.
-    let module = translated("s = \"a\" + \"b\"\n? s == \"ab\"\nx = \"abc\"\nfn f()\n    ? x == \"a\"\nf()\n");
+    let module = translated(
+        "s = \"a\" + \"b\"\n? s == \"ab\"\nx = \"abc\"\nfn f()\n    ? x == \"a\"\nf()\n",
+    );
     for function in &module.functions {
         assert_eq!(count(function, kind_tests), 0, "{function:?}");
     }
@@ -282,7 +317,10 @@ fn two_unproved_boxes_under_plus_stay_the_dynamic_arithmetic() {
     let function = the_function(&module, "module");
     assert_eq!(count(function, kind_tests), 0);
     assert!(
-        function.blocks.iter().all(|block| !matches!(block.term, Terminator::RaiseType { .. }))
+        function
+            .blocks
+            .iter()
+            .all(|block| !matches!(block.term, Terminator::RaiseType { .. }))
     );
 }
 
@@ -303,5 +341,5 @@ fn a_loop_that_keeps_a_string_tests_nothing() {
     let module = translated("x = \"ab\"\nwhile 0 < 0\n    ? len(x)\n    x = x + \"!\"\n");
     let function = the_function(&module, "module");
     assert_eq!(count(function, kind_tests), 0);
-    assert_eq!(count(function, str_len), 2);
+    assert_eq!(count(function, str_len), 1);
 }

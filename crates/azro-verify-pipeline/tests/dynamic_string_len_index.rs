@@ -1,19 +1,15 @@
 //! `len(x)` and `x[i]` on a value typed `dynamic` that holds a string at run
 //! time (AZ-0200, the decision (559)): admitted to the string forms, `str.len`
 //! and `str.get`, when the translation proves the value a string box on every
-//! path reaching the use; refused by name with the cause and the form
-//! otherwise. No default to a service of a list for a value the translation
-//! takes for a string, no test at run time.
+//! path reaching the use. Since AZ-0359 (the decision (B-78)) a value a path
+//! gives a string and another path another kind is admitted too: a string
+//! kind test on the box, `str.len` or `str.get` on the string arm, the rule of
+//! a list (`list.len`, `list.get`) on the other arm. A box no path can give a
+//! string keeps the rule of a list alone.
 
-use azro_ir::{Module, Op, verify::verify_module};
+use azro_ir::verify::verify_module;
+use azro_ir::{Module, Op};
 use azro_verify_pipeline::TranslationDiagnostic;
-
-/// The first diagnostic of the refusal of `source`, which must be refused.
-fn refusal(source: &str) -> TranslationDiagnostic {
-    translated(source)
-        .expect_err("the program is refused")
-        .remove(0)
-}
 
 fn translated(source: &str) -> Result<Module, Vec<TranslationDiagnostic>> {
     let ast = azro_parser::parse(source).expect("the program parses");
@@ -53,6 +49,18 @@ fn is_str_get(op: &Op) -> bool {
     matches!(op, Op::StrGet { .. })
 }
 
+fn is_list_len(op: &Op) -> bool {
+    matches!(op, Op::ListLen { .. })
+}
+
+fn is_list_get(op: &Op) -> bool {
+    matches!(op, Op::ListGet { .. })
+}
+
+fn is_kind_test(op: &Op) -> bool {
+    matches!(op, Op::KindTest { .. })
+}
+
 fn no_list_form(ops: &[Op]) {
     assert!(
         !ops.iter().any(|op| {
@@ -86,13 +94,25 @@ fn len_and_index_of_a_string(module: &Module) {
     no_list_form(&ops);
 }
 
-/// The refusal of a `len` of `x` and of an index of `x` whose value is not
-/// proved: the cause, and what binds it as a string.
-const LEN_OF_X: &str = "a `len` of `x`, whose value the compiler cannot prove a string on every \
-                        path: bind it as a string (a parameter or a local typed `str`, a call \
-                        of a `-> str` function)";
-const INDEX_OF_X: &str = "an index of `x`, whose value the compiler cannot prove a string on every path: bind it as a \
-     string (a parameter or a local typed `str`, a call of a `-> str` function)";
+/// The dynamic form of `len` on a box a path gives a string and another
+/// path another kind (AZ-0359): the module is admitted and passes the
+/// verifier; a string kind test is built, `str.len` sits on its string arm
+/// and `list.len` on the other arm.
+fn dynamic_len(source: &str) {
+    let ops = ops(&accepted(source));
+    assert!(count(&ops, is_kind_test) > 0, "a string kind test: {ops:?}");
+    assert_eq!(count(&ops, is_str_len), 1, "{ops:?}");
+    assert_eq!(count(&ops, is_list_len), 1, "{ops:?}");
+}
+
+/// The dynamic form of an index on such a box (AZ-0359): a string kind test,
+/// `str.get` on its string arm and `list.get` on the other arm.
+fn dynamic_index(source: &str) {
+    let ops = ops(&accepted(source));
+    assert!(count(&ops, is_kind_test) > 0, "a string kind test: {ops:?}");
+    assert_eq!(count(&ops, is_str_get), 1, "{ops:?}");
+    assert_eq!(count(&ops, is_list_get), 1, "{ops:?}");
+}
 
 /// A `str` parameter captured by a lambda: `len(s)` and `s[0]` inside the
 /// lambda read its environment, a `dynamic` the string plan proves nothing
@@ -121,7 +141,7 @@ fn a_str_parameter_captured_by_a_nested_function_is_a_string_for_len_and_the_ind
 #[test]
 fn a_join_of_two_string_literals_captured_by_a_lambda_is_a_string_for_len() {
     let module = accepted(
-        "fn outer(c)\n    if c\n        s = \"ab\"\n    else\n        s = \"cd\"\n    size = () \
+        "fn outer(c)\n    if c\n        s = \"ab\"\n    else:\n        s = \"cd\"\n    size = () \
          => len(s)\n    ? size()\nouter(1)\n",
     );
     let ops = ops(&module);
@@ -146,7 +166,7 @@ fn the_result_of_a_str_call_captured_by_a_lambda_is_a_string_for_the_index() {
 #[test]
 fn a_join_of_two_string_boxes_is_proved() {
     len_and_index_of_a_string(&accepted(
-        "fn f(c)\n    if c\n        x = \"a\" + \"b\"\n    else\n        x = \"ab\"\n    ? \
+        "fn f(c)\n    if c\n        x = \"a\" + \"b\"\n    else:\n        x = \"ab\"\n    ? \
          len(x)\n    ? x[0]\nf(1)\n",
     ));
 }
@@ -159,92 +179,77 @@ fn a_string_a_loop_carries_and_keeps_is_proved() {
     len_and_index_of_a_string(&module);
 }
 
-/// A `dynamic` that is a list on one path: refused by name with the cause,
-/// at the `len`.
+/// A `dynamic` that is a list on one path (AZ-0359): the dynamic form of
+/// `len`; before the slice the translation refused it by name.
 #[test]
-fn a_dynamic_that_is_a_list_on_one_path_is_refused_by_name_for_len() {
-    let diagnostic = refusal(
+fn a_dynamic_that_is_a_list_on_one_path_is_dynamic_for_len() {
+    dynamic_len(
         "fn f(c)\n    if c\n        x = \"ab\"\n    else\n        x = [1, 2]\n    ? len(x)\n\
-         f(1)\n",
+                 f(1)\n",
     );
-    assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (6, 7));
 }
 
-/// The same at an index.
+/// The same at an index: the dynamic form.
 #[test]
-fn a_dynamic_that_is_a_list_on_one_path_is_refused_by_name_for_an_index() {
-    let diagnostic = refusal(
-        "fn f(c)\n    if c\n        x = \"ab\"\n    else\n        x = [1, 2]\n    ? x[0]\nf(1)\n",
+fn a_dynamic_that_is_a_list_on_one_path_is_dynamic_for_an_index() {
+    dynamic_index(
+        "fn f(c)\n    if c\n        x = \"ab\"\n    else\n        x = [1, 2]\n    ? x[0]\n\
+                   f(1)\n",
     );
-    assert_eq!(diagnostic.message, INDEX_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (6, 7));
 }
 
-/// A `dynamic` a call of another kind returned on the other path: refused by
-/// name, as a list is.
+/// A `dynamic` a call of another kind returned on the other path: the
+/// dynamic form, as a list on the other path is.
 #[test]
-fn a_dynamic_a_call_of_another_kind_returned_on_one_path_is_refused_by_name() {
-    let diagnostic = refusal(
+fn a_dynamic_a_call_of_another_kind_returned_on_one_path_is_dynamic() {
+    dynamic_len(
         "fn other() -> list\n    return [1, 2]\nfn f(c)\n    if c\n        x = \"ab\"\n    \
-         else\n        x = other()\n    ? len(x)\nf(1)\n",
+                 else\n        x = other()\n    ? len(x)\nf(1)\n",
     );
-    assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (8, 7));
 }
 
-/// A string a loop carries that the body turns into a list: the back edge
-/// refuses the uses inside the loop, at each of them.
+/// A string a loop carries that the body turns into a list (AZ-0359): the
+/// uses inside the loop take the dynamic form, each of them.
 #[test]
-fn a_string_a_loop_carries_and_its_body_turns_into_a_list_is_refused_by_name() {
-    let diagnostic = refusal("x = \"ab\"\nwhile 0 < 0\n    ? len(x)\n    x = [1]\n");
-    assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (3, 7));
-    let diagnostic = refusal("x = \"ab\"\nwhile 0 < 0\n    ? x[0]\n    x = [1]\n");
-    assert_eq!(diagnostic.message, INDEX_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (3, 7));
+fn a_string_a_loop_carries_and_its_body_turns_into_a_list_is_dynamic() {
+    dynamic_len("x = \"ab\"\nwhile 0 < 0\n    ? len(x)\n    x = [1]\n");
+    dynamic_index("x = \"ab\"\nwhile 0 < 0\n    ? x[0]\n    x = [1]\n");
 }
 
-/// The exit parameter of such a loop: refused after the loop too.
+/// The exit parameter of such a loop: the dynamic form after the loop too.
 #[test]
-fn a_string_a_loop_turns_into_a_list_is_refused_by_name_after_the_loop() {
-    let diagnostic = refusal("x = \"ab\"\nwhile 0 < 0\n    ? x\n    x = [1]\n? len(x)\n");
-    assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (5, 3));
+fn a_string_a_loop_turns_into_a_list_is_dynamic_after_the_loop() {
+    dynamic_len("x = \"ab\"\nwhile 0 < 0\n    ? x\n    x = [1]\n? len(x)\n");
 }
 
-/// The back edge of a `continue` counts: it passes the parameter itself, and
-/// the edge of the end of the body passes a list.
+/// The back edge of a `continue` counts (AZ-0359): the index inside the loop
+/// takes the dynamic form.
 #[test]
 fn the_back_edge_of_a_continue_is_read_with_the_one_of_the_end_of_the_body() {
-    let diagnostic = refusal(
+    dynamic_index(
         "x = \"ab\"\nwhile 0 < 0\n    ? x[0]\n    if 1 < 2\n        continue\n    x = [1]\n",
     );
-    assert_eq!(diagnostic.message, INDEX_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (3, 7));
 }
 
-/// A `break` passes its value to the exit parameter: a list there refuses
-/// the use after the loop.
+/// A `break` passes its value to the exit parameter: a list there gives the
+/// dynamic form to the use after the loop (AZ-0359).
 #[test]
 fn the_value_a_break_passes_decides_the_exit_parameter() {
-    let diagnostic = refusal(
+    dynamic_len(
         "x = \"ab\"\nwhile 0 < 0\n    if 1 < 2\n        x = [1]\n        break\n    x = \
          \"cd\"\n? len(x)\n",
     );
-    assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (7, 3));
 }
 
-/// The conditional expression joins two paths as an `if` does.
+/// The conditional expression joins two paths as an `if` does: the dynamic
+/// form.
 #[test]
-fn a_conditional_expression_that_joins_a_string_and_a_list_is_refused_by_name() {
-    let diagnostic = refusal("fn f(c)\n    x = \"ab\" if c else [1, 2]\n    ? len(x)\nf(1)\n");
-    assert_eq!(diagnostic.message, LEN_OF_X);
-    assert_eq!((diagnostic.line, diagnostic.column), (3, 7));
+fn a_conditional_expression_that_joins_a_string_and_a_list_is_dynamic() {
+    dynamic_len("fn f(c)\n    x = \"ab\" if c else [1, 2]\n    ? len(x)\nf(1)\n");
 }
 
-/// A box of unstated kind keeps the rule of a list (AZ-0099): the element of
+/// A box of unstated kind keeps the rule of a list (AZ-0099): no path can
+/// give it a string, so no string test is built (AZ-0359); the element of
 /// a list, a list an index reads, are served by R25 and R24 at run time.
 #[test]
 fn a_box_of_unstated_kind_keeps_the_rule_of_a_list() {
@@ -255,11 +260,8 @@ fn a_box_of_unstated_kind_keeps_the_rule_of_a_list() {
         3,
         "{ops:?}"
     );
-    assert_eq!(
-        count(&ops, |op| matches!(op, Op::ListLen { .. })),
-        1,
-        "{ops:?}"
-    );
+    assert_eq!(count(&ops, is_list_len), 1, "{ops:?}");
+    assert_eq!(count(&ops, is_kind_test), 0, "{ops:?}");
     no_string_form(&ops);
 }
 
@@ -269,16 +271,13 @@ fn a_join_of_two_lists_is_a_list() {
     let ops = ops(&accepted(
         "if 1 < 2\n    xs = [1]\nelse\n    xs = [2]\n? len(xs)\n? xs[0]\n",
     ));
-    assert_eq!(
-        count(&ops, |op| matches!(op, Op::ListLen { .. })),
-        1,
-        "{ops:?}"
-    );
+    assert_eq!(count(&ops, is_list_len), 1, "{ops:?}");
     assert_eq!(
         count(&ops, |op| matches!(op, Op::ListGet { .. })),
         1,
         "{ops:?}"
     );
+    assert_eq!(count(&ops, is_kind_test), 0, "{ops:?}");
     no_string_form(&ops);
 }
 
@@ -286,9 +285,10 @@ fn a_join_of_two_lists_is_a_list() {
 /// answers.
 #[test]
 fn len_of_a_scalar_keeps_its_refusal() {
-    let diagnostic = refusal("fn other()\n    return 3\nx = other()\n? len(x)\n");
+    let diagnostics = translated("fn other()\n    return 3\nx = other()\n? len(x)\n")
+        .expect_err("the program is refused");
     assert_eq!(
-        diagnostic.message,
+        diagnostics[0].message,
         "a call of `len`, which is not a function of the file"
     );
 }

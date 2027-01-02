@@ -556,6 +556,13 @@ impl<'a> Builder<'a> {
                 && self.is_proven_string(&lhs)
                 && self.is_proven_string(&rhs)
             {
+                // The side of the box the function may not prove, read before
+                // the proved operand takes its box.
+                let unproved = if self.type_of(&lhs) != Type::Str {
+                    super::string_paths::Unproved::Left
+                } else {
+                    super::string_paths::Unproved::Right
+                };
                 let lhs = if self.type_of(&lhs) == Type::Str {
                     self.boxed_as(&lhs, Type::Dynamic, span)
                 } else {
@@ -566,7 +573,32 @@ impl<'a> Builder<'a> {
                 } else {
                     rhs
                 };
-                return Ok(self.compute("t", Op::Binary { op: row, lhs, rhs }, span));
+                let result = self.compute(
+                    "t",
+                    Op::Binary {
+                        op: row,
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
+                    },
+                    span,
+                );
+                // AZ-0359: a box the function may not prove a string box (a
+                // merged value the translation marks built because one arm
+                // is a string) takes a kind test once the function is built;
+                // the other arm is `raise.type`.
+                if !self.explicit {
+                    self.note_string_service(
+                        result.clone(),
+                        super::string_paths::ServiceForm::Compare {
+                            code: super::string_paths::comparison_code(op),
+                            lhs,
+                            rhs,
+                            unproved,
+                        },
+                        span,
+                    );
+                }
+                return Ok(result);
             }
             // AZ-0140, the contract of a built string across a function
             // boundary: a string the translation knows beside a `dynamic`

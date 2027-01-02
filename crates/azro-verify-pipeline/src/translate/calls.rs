@@ -344,7 +344,7 @@ impl<'a> Builder<'a> {
             // the rule of a list, decided once the function is built. Inside
             // a `mem explicit` function the forms below refuse it by name.
             if !self.explicit
-                && (self.type_of(&list) == Type::Str || self.is_box(&list))
+                && (self.type_of(&list) == Type::Str || self.is_string(&list))
                 && !self.lists.contains(&list)
                 && !self.tuples.contains(&list)
             {
