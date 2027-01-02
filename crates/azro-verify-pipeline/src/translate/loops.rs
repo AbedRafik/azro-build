@@ -116,6 +116,16 @@ impl<'a> Builder<'a> {
             // it crosses.
             let literal = param.ty == Type::Dynamic && self.type_of(&value) == Type::Str;
             if !literal && !self.unknown.contains(&value) && self.type_of(&value) != param.ty {
+                // (B-73) A carried local that the body assigns a value of
+                // `dynamic` type becomes a box for the loop.
+                if self.type_of(&value) == Type::Dynamic
+                    && matches!(param.ty, Type::Int | Type::Float | Type::Bool)
+                    && self.widen_carried(name, param)?
+                {
+                    // The back edge passes the box the body built.
+                    args.push(value.clone());
+                    continue;
+                }
                 return Err(Outside::new(
                     &format!(
                         "the local `{name}`, which the body of the `{keyword}` assigns a value of another type"
@@ -147,6 +157,115 @@ impl<'a> Builder<'a> {
         self.note_string_back_edge(args[skip..].to_vec());
         Ok(args)
     }
+    /// (B-73) The carried local `name`, whose parameter of the header is
+    /// `param`: the body of the loop assigns it a value of `dynamic` type
+    /// (the result of a dynamic operation, AZ-0354), so it becomes a box for
+    /// the loop. The parameter takes a new name and the type `dynamic`; the
+    /// header unboxes it, once per iteration through R16, to the name the
+    /// body reads; the entry edge boxes the value the local held before the
+    /// loop; the back edge passes the box the body built. A program admitted
+    /// before keeps its result. `Ok(false)` when `param` is not a parameter
+    /// of the header (an exit parameter: the refusal stands).
+    fn widen_carried(&mut self, name: &str, param: &Param) -> Result<bool, Outside> {
+        let Some(loopy) = self.loops.last() else {
+            unreachable!("a loop is being translated");
+        };
+        if !loopy.head_params.iter().any(|head| head.name == param.name) {
+            return Ok(false);
+        }
+        let head = loopy.head.clone();
+        let index = loopy
+            .head_params
+            .iter()
+            .position(|head| head.name == param.name)
+            .expect("the parameter is one of the header");
+        let old = param.ty.clone();
+        let boxed = self.fresh_value(&format!("{name}.d"));
+        self.types.insert(boxed.clone(), Type::Dynamic);
+        let loc = self.lines.loc(0);
+        let header = self
+            .blocks
+            .iter()
+            .position(|block| block.label == head)
+            .ok_or_else(|| Outside::new("the header of a loop is not in the function: an internal error of the translation", Span::new(0, 0)))?;
+        {
+            let block = &mut self.blocks[header];
+            let position = block
+                .params
+                .iter()
+                .position(|candidate| candidate.name == param.name)
+                .expect("the header holds the parameter");
+            block.params[position].name = boxed.clone();
+            block.params[position].ty = Type::Dynamic;
+            block.instrs.insert(
+                0,
+                azro_ir::Instruction {
+                    result: Some(param.name.clone()),
+                    ty: Some(old),
+                    op: Op::Unbox {
+                        operand: boxed.clone(),
+                    },
+                    loc,
+                },
+            );
+        }
+        // The entry edge: the block before the header that jumps to it boxes
+        // the value the local held before the loop.
+        let entry = self.blocks[..header]
+            .iter()
+            .rposition(|block| match &block.term {
+                Terminator::Jump { target, .. } => *target == head,
+                Terminator::Br {
+                    then_edge,
+                    else_edge,
+                    ..
+                } => then_edge.target == head || else_edge.target == head,
+                _ => false,
+            })
+            .ok_or_else(|| {
+                Outside::new(
+                    "no edge enters the header of a loop: an internal error of the translation",
+                    Span::new(0, 0),
+                )
+            })?;
+        let entry_box = self.fresh_value(&format!("{name}.b"));
+        self.types.insert(entry_box.clone(), Type::Dynamic);
+        let block = &mut self.blocks[entry];
+        let edges: Vec<&mut Vec<ValueId>> = match &mut block.term {
+            Terminator::Jump { args, .. } => vec![args],
+            Terminator::Br {
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                let mut edges = Vec::new();
+                if then_edge.target == head {
+                    edges.push(&mut then_edge.args);
+                }
+                if else_edge.target == head {
+                    edges.push(&mut else_edge.args);
+                }
+                edges
+            }
+            _ => unreachable!("the block enters the header"),
+        };
+        let arg = edges[0][index].clone();
+        block.instrs.push(azro_ir::Instruction {
+            result: Some(entry_box.clone()),
+            ty: Some(Type::Dynamic),
+            op: Op::Box { operand: arg },
+            loc,
+        });
+        for edge in edges {
+            edge[index] = entry_box.clone();
+        }
+        self.raising |= true;
+        if let Some(loopy) = self.loops.last_mut() {
+            loopy.head_params[index].name = boxed;
+        }
+        Ok(true)
+    }
+
     /// The count of a `repeat`, evaluated once before the loop: an `int`. The
     /// interpreter refuses another type (`repeat count must be int`).
     fn repeat_count(&mut self, count: &Expr, script: &mut Script) -> Result<ValueId, Outside> {

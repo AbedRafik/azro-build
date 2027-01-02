@@ -120,7 +120,10 @@ fn the_lowered_text_of_the_membership_case_names_the_services_as_counted() {
         "membership_text",
     );
     for (service, calls) in [
-        (R33_LIST_HAS, 2),
+        // The membership in a list goes through R12 since AZ-0354: R33 is
+        // declared and never called by the lowering.
+        (R33_LIST_HAS, 0),
+        (abi::R12_DY_BINOP, 2),
         (R36_STR_CONTAINS, 1),
         (abi::R32_DICT_HAS, 1),
         (R34_IS_SAME, 3),

@@ -1641,7 +1641,13 @@ fn handle_store(
             | Op::ClosureGet { .. },
             _,
         ) => Some(false),
-        (Op::DynBinop { .. }, _) if concatenations.contains(result) => Some(false),
+        // A concatenation the plan proves, and any arithmetic `dyn.binop`
+        // (AZ-0354, B-74): R12 builds a string for two string operands, so
+        // the result gets a slot; the lowering stores the handle it carries,
+        // none for an `int`, a `float` or a `bool`.
+        (Op::DynBinop { op, .. }, _) if concatenations.contains(result) || !op.is_comparison() => {
+            Some(false)
+        }
         _ => None,
     }
 }

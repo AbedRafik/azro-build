@@ -275,9 +275,14 @@ fn the_lowered_text_of_tuples_names_r45_and_the_list_services() {
 }
 
 /// The lowered text of `for_list` (AZ-0099, slice 4c): R24 once, before the
-/// header of the loop, R25 once, at the start of its body, and R16 once, for
-/// the element unboxed to an `int` by the addition; the two handles of the
-/// body (the list and the element) are released on each exit.
+/// header of the loop, R25 once, at the start of its body, and R16 once. The
+/// addition `total += n` takes an element the analysis does not prove beside
+/// a scalar: since AZ-0354 it is one call of R12 on the two boxes, whose
+/// result the loop carries (B-73), and R16 reads that carried box as the
+/// `int` of the next iteration. Three handles are released on each exit:
+/// the list, the element, and the result of R12, which may be a built string
+/// (B-74) and has a slot like every maker; the loop rule releases that slot
+/// before the store of the next iteration.
 #[test]
 fn the_lowered_text_of_for_list_names_r24_once_and_r25_once() {
     let _guard = lock();
@@ -294,7 +299,12 @@ fn the_lowered_text_of_for_list_names_r24_once_and_r25_once() {
             "{service} in:\n{text}"
         );
     }
-    every_exit_releases(&text, 2, 2);
+    assert_eq!(
+        count_text(&text, &format!("call i32 @{}", abi::R12_DY_BINOP)),
+        1,
+        "the addition of the loop goes through R12 once:\n{text}"
+    );
+    every_exit_releases(&text, 3, 2);
 }
 
 /// A program of the corpus compiled from source, linked with the runtime
@@ -825,9 +835,12 @@ fn a_scalar_returned_where_the_function_declares_a_box_is_boxed_at_the_ret() {
     }
 }
 
-/// An element of another kind beside a scalar is refused by R16 before its
-/// payload is read (VERIFY-48, C5 of AZ-0099): the program stops with the
-/// type error the recorded status of the corpus case pins.
+/// An element of another kind beside a scalar stops the program with a type
+/// error (VERIFY-48, C5 of AZ-0099). Since AZ-0354 the addition of the
+/// scalar and the unproved element is one call of R12, which answers the
+/// text of the table of R10 for an `int` and a `str` — the text of the
+/// corpus case `int_add_type_error` — where the unboxing of the base through
+/// R16 answered `expected int, got str`.
 #[test]
 fn an_element_of_another_kind_beside_a_scalar_stops_with_the_type_error() {
     let _guard = lock();
@@ -835,7 +848,7 @@ fn an_element_of_another_kind_beside_a_scalar_stops_with_the_type_error() {
         let output = native_source("list_element_type_error", "list_element_type_error", env);
         assert_eq!(
             stderr_of(&output),
-            "error: type error: expected int, got str\n",
+            "error: type error: unsupported operator on int and str: Add\n",
             "stdout: {}",
             stdout_of(&output)
         );

@@ -35,7 +35,7 @@
 use std::collections::BTreeMap;
 
 use azro_ir::verify::verify_module;
-use azro_ir::{Op, Terminator, Type, ValueId};
+use azro_ir::{Op, OperatorCode, Terminator, Type, ValueId};
 use azro_verify_pipeline::{
     Entry, Imports, Interface, MODULE_BODY, TranslateError, TranslatedModule,
     TranslationDiagnostic, translate_module_with_ownership, translate_unit,
@@ -1077,14 +1077,14 @@ fn a_parameter_of_a_lambda_takes_the_dynamic_form_as_an_operand() {
 /// Two boxes neither of which the analysis proves a string box make no
 /// dynamic concatenation (D5 of the plan of the dynamic values): `+` on two
 /// boxes the translation does not know to be strings is the arithmetic on two
-/// boxes (AZ-0099, slice 4d), which unboxes each through R16 and refuses a
-/// string at run time, and no kind test and no `raise.type` is built for it.
+/// boxes, a `dyn.binop AZOP_ADD` through R12 since AZ-0354 (before, two
+/// unboxes through R16), and no kind test and no `raise.type` is built for it.
 /// The translation refuses by name a concatenation it noted with two unproved
 /// operands, a form no source reaches today; a chain of dynamic results is
 /// the admitted form: each result is a string box, so the `+` that reads one
 /// is a concatenation R18 lowers with no kind test of its own.
 #[test]
-fn unproven_both_stays_refused() {
+fn unproven_both_is_the_dynamic_arithmetic() {
     let module = admitted("xs = [\"a\"]\n? xs[0] + xs[1]\n");
     assert!(
         dynamic_concatenations(&module).is_empty(),
@@ -1098,10 +1098,18 @@ fn unproven_both_stays_refused() {
             .iter()
             .flat_map(|function| &function.blocks)
             .flat_map(|block| &block.instrs)
-            .filter(|instruction| matches!(instruction.op, Op::Unbox { .. }))
+            .filter(|instruction| {
+                matches!(
+                    &instruction.op,
+                    Op::DynBinop {
+                        op: OperatorCode::Add,
+                        ..
+                    }
+                )
+            })
             .count()
-            >= 2,
-        "each box is unboxed to an int: {:?}",
+            == 1,
+        "one dynamic addition through R12: {:?}",
         module.module
     );
     assert!(

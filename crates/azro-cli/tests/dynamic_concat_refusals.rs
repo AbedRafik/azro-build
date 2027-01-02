@@ -3,8 +3,9 @@
 //! parameter annotated `str` the string analysis does not prove and the
 //! concatenation inside a `mem explicit` function are refused by name, at
 //! the construct; `+` on two boxes neither of which the analysis proves a
-//! string makes no dynamic concatenation. Every test runs the binary, with
-//! or without LLVM.
+//! string makes no dynamic concatenation: it is the arithmetic of R12
+//! (AZ-0354), admitted by `check` and decided by the kinds at run time.
+//! Every test runs the binary, with or without LLVM.
 
 use std::fs;
 use std::path::PathBuf;
@@ -85,31 +86,54 @@ fn unproven_argument_stays_refused() {
 
 /// Two boxes neither of which the analysis proves a string box make no
 /// dynamic concatenation (D5 of the plan of the dynamic values): `+` on two
-/// boxes the translation does not know to be strings is the arithmetic on two
-/// boxes (AZ-0099, slice 4d), admitted by `check` in both builds, which
-/// unboxes each through R16. Natively the program ends with the text of R16
-/// on the first string, never with the concatenation.
+/// boxes the translation does not know to be strings is the arithmetic on
+/// two boxes, one `dyn.binop AZOP_ADD` through R12 since AZ-0354 (before the
+/// slice, two unboxes through R16 ended with the text of R16 on a string).
+/// Admitted by `check` in both builds. Natively R12 decides by the kinds the
+/// boxes hold: two ints give their sum, two strings their concatenation
+/// (B-74), an `int` and a `str` the type error of R10 with the status 1.
 #[test]
-fn unproven_both_stays_refused() {
-    let path = program("both", "xs = [\"a\", \"b\"]\nprint(xs[0] + xs[1])\n");
-    let (ok, stdout, stderr) = azroc(&["check", &path]);
-    assert!(ok, "{stdout}{stderr}");
-    #[cfg(feature = "llvm23-1")]
-    {
-        let output = Command::new(env!("CARGO_BIN_EXE_azroc"))
-            .arg("run")
-            .arg(&path)
-            .output()
-            .expect("`azroc` runs");
-        assert_eq!(output.status.code(), Some(1));
-        assert!(
-            String::from_utf8_lossy(&output.stdout).is_empty(),
-            "nothing is concatenated"
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr).replace('\r', ""),
-            "error: type error: expected int, got str\n"
-        );
+fn unproven_both_is_the_dynamic_arithmetic() {
+    for (source, expected) in [
+        ("xs = [2, 3]\nprint(xs[0] + xs[1])\n", ("5\n", "", 0)),
+        (
+            "xs = [\"a\", \"b\"]\nprint(xs[0] + xs[1])\n",
+            ("ab\n", "", 0),
+        ),
+        (
+            "xs = [1, \"a\"]\nprint(xs[0] + xs[1])\n",
+            (
+                "",
+                "error: type error: unsupported operator on int and str: Add\n",
+                1,
+            ),
+        ),
+    ] {
+        let path = program("both", source);
+        let (ok, stdout, stderr) = azroc(&["check", &path]);
+        assert!(ok, "{stdout}{stderr}");
+        #[cfg(not(feature = "llvm23-1"))]
+        let _ = expected;
+        #[cfg(feature = "llvm23-1")]
+        {
+            let output = Command::new(env!("CARGO_BIN_EXE_azroc"))
+                .arg("run")
+                .arg(&path)
+                .output()
+                .expect("`azroc` runs");
+            let (out, err, status) = expected;
+            assert_eq!(output.status.code(), Some(status), "{source}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).replace('\r', ""),
+                out,
+                "{source}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).replace('\r', ""),
+                err,
+                "{source}"
+            );
+        }
     }
 }
 

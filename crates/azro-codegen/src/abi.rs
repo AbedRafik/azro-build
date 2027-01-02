@@ -23,15 +23,16 @@ pub const PROGRAM_ENTRY: &str = "azro_program_main";
 /// module references it ([`ABI_VERSION_1`]), so a generated object does not
 /// link against a runtime of another major version.
 pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
-/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.7 since
-/// the type error of two operand boxes R10 (AZ-0343), after 1.6 for the string
+/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.8 since
+/// the dynamic binary operation R12 (AZ-0354), 1.7 for the type error of two
+/// operand boxes R10 (AZ-0343), after 1.6 for the string
 /// of a code point and the hexadecimal of an int R64 and R65 (AZ-0342), 1.5
 /// for the code point of a string R63 (AZ-0325), 1.4 for the methods of a
 /// string R60 to R62 (AZ-0171; the decision (542)), 1.3 for the services of a
 /// string R52 to R55 (AZ-0164; the decisions (495) and (521)), 1.2 for R56 to
 /// R59 (AZ-0165) and 1.1 for the services R46 to R50 and the code 19 of the
 /// class (AZ-0158): each addition takes a minor version.
-pub const ABI_VERSION_1: i32 = 65543;
+pub const ABI_VERSION_1: i32 = 65544;
 
 /// R3, `print` of one value; also the print of a managed string, whose box
 /// of kind `AZVK_STR` the service reads through its handle (rule M7).
@@ -54,6 +55,15 @@ pub const R7_RAISE: &str = "azro_err_raise";
 pub const R10_ERR_TYPE: &str = "azro_err_type";
 /// The LLVM declaration of R10, as the lowering emits it (6.2).
 pub const R10_DECLARE: &str = "declare i32 @azro_err_type(ptr, i32, ptr, ptr)";
+/// R12, the dynamic binary operation (6.3; AZ-0354): `azro_status_t
+/// azro_dy_binop(azro_thread_t* ctx, int32_t op, const azro_value_t* l,
+/// const azro_value_t* r, azro_value_t* out)`. The `apply_binop` of the
+/// retired interpreter on two boxes: the translation emits a `dyn.binop` of
+/// an arithmetic code, or of `in` / `not in` on an operand it does not prove,
+/// with no kind test, and this service decides at run time.
+pub const R12_DY_BINOP: &str = "azro_dy_binop";
+/// The LLVM declaration of R12, as the lowering emits it (6.2).
+pub const R12_DECLARE: &str = "declare i32 @azro_dy_binop(ptr, i32, ptr, ptr, ptr)";
 /// R17, the lexicographic comparison of two static strings by their borrowed
 /// pair of address and byte length: `-1`, 0 or 1 in an `i64`. The design of
 /// the ABI lists its prototype in 6.2 and describes it in 6.3.
@@ -735,8 +745,8 @@ mod tests {
         assert_eq!(R64_DECLARE, "declare i32 @azro_int_chr(ptr, ptr, ptr)");
         assert_eq!(R65_INT_HEX, "azro_int_hex");
         assert_eq!(R65_DECLARE, "declare i32 @azro_int_hex(ptr, ptr, ptr)");
-        // R10 (AZ-0343): the marker 1.7.
-        assert_eq!(ABI_VERSION_1, 65543);
+        // R10 (AZ-0343): the marker 1.7; R12 (AZ-0354): the marker 1.8.
+        assert_eq!(ABI_VERSION_1, 65544);
         assert_eq!(R10_ERR_TYPE, "azro_err_type");
         assert_eq!(
             R10_DECLARE,

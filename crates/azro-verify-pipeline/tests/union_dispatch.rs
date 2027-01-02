@@ -497,17 +497,17 @@ fn a_binding_of_three_kinds_keeps_its_path() {
 /// repetition (`x * 2`), whose `str` member is admitted through R55, a
 /// service the slice does not name, keeps the repetition of a string the
 /// translation knows; a comparison (`x == 1`) unboxes the box beside the
-/// `int` through R16 as a box beside a scalar does; a box on the right
-/// (`x + x`) keeps the concatenation of two boxes it has; the binding alone
-/// on the right (`1 + x`) keeps its path. None builds a kind test or an arm
-/// that raises.
+/// `int` through R16 as a box beside a scalar does; an addition on the box
+/// (`x + x`, and `1 + x` since AZ-0354: the arithmetic on an operand the
+/// analysis does not prove is one `dyn.binop` on two boxes, decided by R12
+/// at run time). None builds a kind test or an arm that raises.
 #[test]
 fn an_operation_the_first_pass_does_not_cover_keeps_its_path() {
     for (source, expected) in [
         ("? x * 2\n", "str.repeat"),
         ("? x == 1\n", "ieq"),
         ("? x + x\n", "dyn.binop"),
-        ("? 1 + x\n", "iadd"),
+        ("? 1 + x\n", "dyn.binop"),
     ] {
         let module = translated(&format!("{TWO_KINDS}fn f()\n    {source}f()\n"));
         let f = function(&module, "f");
