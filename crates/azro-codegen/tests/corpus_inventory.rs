@@ -1016,14 +1016,14 @@ fn the_case_of_chr_and_hex_is_a_case_of_l1_recorded_from_the_contract() {
     assert_eq!(
         read(".out"),
         "A\n0xff\n\u{E9}\n\u{20AC}\n\u{10FFFF}\n0x0\n0x10\n0x7fffffffffffffff\n-0x1\n-0xff\nd\n\
-         0x64\n66\n1\n"
+         0x64\n"
     );
     let source = read(".az");
     for written in [
         "print(chr(65))\n",
         "print(hex(255))\n",
         "? hex(-255)\n",
-        "? ord(chr(66))\n",
+        "? hex(n)\n",
     ] {
         assert!(source.contains(written), "{written:?} in {source}");
     }
