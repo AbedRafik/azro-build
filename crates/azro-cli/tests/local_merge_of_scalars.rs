@@ -11,7 +11,7 @@
 #![cfg(feature = "llvm23-1")]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn text(bytes: &[u8]) -> String {
