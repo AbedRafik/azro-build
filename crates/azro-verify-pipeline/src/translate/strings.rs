@@ -504,10 +504,14 @@ impl<'a> Builder<'a> {
     /// before anything is emitted for it.
     ///
     /// An operand that is a box, not a `str` value, is proved a string box on
-    /// every edge by the string analysis of the Typed IR or the lowering
-    /// refuses the concatenation: the translation decides it by the same
-    /// analysis when the function is built (AZ-0324;
-    /// [`Builder::note_string_concatenation`]).
+    /// every edge by the string analysis of the Typed IR, or the concatenation
+    /// takes its dynamic form: the translation decides it by the same
+    /// analysis when the function is built (AZ-0324, AZ-0343;
+    /// [`Builder::note_string_concatenation`]). On the dynamic form the block
+    /// of the `+` tests the kind byte of the unproved box, the string arm
+    /// holds this addition and the other arm raises the type error of the
+    /// retired interpreter through R10 ([`Builder::dynamic_concatenation`]);
+    /// this addition is what both forms share.
     pub(super) fn string_concatenation(
         &mut self,
         lhs: ValueId,
@@ -543,7 +547,7 @@ impl<'a> Builder<'a> {
         );
         self.built_strings.insert(result.clone());
         if !two_values {
-            self.note_string_concatenation(lhs, rhs, span);
+            self.note_string_concatenation(lhs, rhs, result.clone(), span);
         }
         Ok(result)
     }

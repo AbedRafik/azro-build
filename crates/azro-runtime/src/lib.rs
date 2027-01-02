@@ -4,9 +4,13 @@
 //! (AZ-0017) for the slice-0 subset the backend lowers: the thread state of
 //! 5.2, the box of 3.3, the lifecycle services R1 and R2, the output services
 //! R3 and R4, the integer services R5 and R6, the error path R7, R8 and R9,
-//! and the process entry of 6.5. R10 to R15 are not implemented: the lowering
-//! of this slice emits no call to them, and a generated object that references
-//! one fails to link with an undefined symbol. R16, the annotation check,
+//! and the process entry of 6.5. R10, the type error of an operation on two
+//! operand boxes, is implemented since the dynamic concatenation (AZ-0343):
+//! the string arm of its kind test concatenates through R18 and the other
+//! arm raises the text of the retired interpreter through R10. R11 to R15
+//! are not implemented: the lowering of this slice emits no call to them,
+//! and a generated object that references one fails to link with an
+//! undefined symbol. R16, the annotation check,
 //! is implemented with the list (AZ-0099, slice 4b): the lowering calls it
 //! before a read of a list by an index it cannot prove an `int`, so that the
 //! recorded text `type error: expected int, got float` comes from the one
@@ -90,10 +94,10 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// to R59 (AZ-0165) are additions too: the marker takes a second one, the
 /// services R52 to R55 of a string (AZ-0164; the decisions (495) and (521)) a
 /// third, and the methods of a string R60 to R62 (AZ-0171; the decision
-/// (542)) a fourth, the code point of a string R63 (AZ-0325) a fifth, and the
+/// (542)) a fourth, the code point of a string R63 (AZ-0325) a fifth, the
 /// string of a code point and the hexadecimal of an int R64 and R65 (AZ-0342)
-/// a sixth.
-pub const ABI_MINOR_VERSION: i32 = 6;
+/// a sixth, and the type error of two operand boxes R10 (AZ-0343) a seventh.
+pub const ABI_MINOR_VERSION: i32 = 7;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -191,6 +195,62 @@ pub mod kind {
 }
 
 /// Error codes of 6.1.
+/// The operator codes of 6.1, `AZOP_*`: the `op` of R10 to R12, in the
+/// numbering of the ABI's table (the variants of `BinOp` and `UnaryOp` of the
+/// language, the comparisons after the arithmetic).
+pub mod op {
+    /// 1: `+`.
+    pub const ADD: i32 = 1;
+    /// 2: `-`.
+    pub const SUB: i32 = 2;
+    /// 3: `*`.
+    pub const MUL: i32 = 3;
+    /// 4: `/`.
+    pub const DIV: i32 = 4;
+    /// 5: `//`.
+    pub const FLOORDIV: i32 = 5;
+    /// 6: `%`.
+    pub const MOD: i32 = 6;
+    /// 7: `**`.
+    pub const POW: i32 = 7;
+    /// 8: `==`.
+    pub const EQ: i32 = 8;
+    /// 9: `!=`.
+    pub const NE: i32 = 9;
+    /// 10: `<`.
+    pub const LT: i32 = 10;
+    /// 11: `<=`.
+    pub const LE: i32 = 11;
+    /// 12: `>`.
+    pub const GT: i32 = 12;
+    /// 13: `>=`.
+    pub const GE: i32 = 13;
+    /// 14: `&`.
+    pub const BITAND: i32 = 14;
+    /// 15: `|`.
+    pub const BITOR: i32 = 15;
+    /// 16: `^`.
+    pub const BITXOR: i32 = 16;
+    /// 17: `<<`.
+    pub const SHL: i32 = 17;
+    /// 18: `>>`.
+    pub const SHR: i32 = 18;
+    /// 19: `in`.
+    pub const IN: i32 = 19;
+    /// 20: `not in`.
+    pub const NOT_IN: i32 = 20;
+    /// 21: `is`.
+    pub const IS: i32 = 21;
+    /// 22: `is not`.
+    pub const IS_NOT: i32 = 22;
+    /// 23: unary `-`.
+    pub const NEG: i32 = 23;
+    /// 24: `not`.
+    pub const NOT: i32 = 24;
+    /// 25: `~`.
+    pub const BITNOT: i32 = 25;
+}
+
 pub mod err {
     /// `AZ_OK`: the status of a successful service.
     pub const OK: i32 = 0;
@@ -2032,6 +2092,235 @@ pub unsafe extern "C" fn azro_err_type_check(
             }
             .to_string(),
         )
+    })
+}
+
+/// The name of the operator code `op` of 6.1, as the error texts of the
+/// retired interpreter print it (`{:?}` of the variant: `Add`, `FloorDiv`,
+/// `NotIn`, `Neg`); `None` for a code outside 1 to 25.
+fn operator_name(op: i32) -> Option<&'static str> {
+    Some(match op {
+        op::ADD => "Add",
+        op::SUB => "Sub",
+        op::MUL => "Mul",
+        op::DIV => "Div",
+        op::FLOORDIV => "FloorDiv",
+        op::MOD => "Mod",
+        op::POW => "Pow",
+        op::EQ => "Eq",
+        op::NE => "Ne",
+        op::LT => "Lt",
+        op::LE => "Le",
+        op::GT => "Gt",
+        op::GE => "Ge",
+        op::BITAND => "BitAnd",
+        op::BITOR => "BitOr",
+        op::BITXOR => "BitXor",
+        op::SHL => "Shl",
+        op::SHR => "Shr",
+        op::IN => "In",
+        op::NOT_IN => "NotIn",
+        op::IS => "Is",
+        op::IS_NOT => "IsNot",
+        op::NEG => "Neg",
+        op::NOT => "Not",
+        op::BITNOT => "BitNot",
+        _ => return None,
+    })
+}
+
+/// The detail R10 composes for the binary operator `name` on the boxes `l`
+/// and `r` (6.3, the table of R10): `None` when the retired interpreter
+/// accepted the combination, which the compiler then lowers through another
+/// service. The texts are those of its `apply_binop`.
+fn binop_type_error(
+    ctx: &mut AzroThread,
+    op: i32,
+    name: &str,
+    l: &AzroValue,
+    r: &AzroValue,
+) -> Option<String> {
+    let (lk, rk) = (l.kind(), r.kind());
+    let is_str = |k: u8| matches!(k, kind::STR_STATIC | kind::STR);
+    match op {
+        op::IN | op::NOT_IN => {
+            if is_str(rk) {
+                // `'in <str>'` wants a string on the left.
+                (!is_str(lk)).then(|| "'in <str>' requires str operand".to_owned())
+            } else {
+                Some(format!("cannot use 'in' on {}", type_name_of(ctx, r)))
+            }
+        }
+        // `is` and `is not` compare every pair of values.
+        op::IS | op::IS_NOT => None,
+        _ => match (lk, rk) {
+            (kind::STR_STATIC | kind::STR, kind::STR_STATIC | kind::STR) => {
+                if op == op::ADD {
+                    None
+                } else {
+                    Some(format!("unsupported operator on str: {name}"))
+                }
+            }
+            // A string with a number: the repetition alone is accepted, with
+            // an `int` count; the text is the row of `str` and `int` for a
+            // `float` or a `bool` too.
+            (kind::STR_STATIC | kind::STR, kind::INT | kind::FLOAT | kind::BOOL) => {
+                if op == op::MUL && rk == kind::INT {
+                    None
+                } else {
+                    Some(format!(
+                        "unsupported operator on str and {}: {name}",
+                        kind_name(rk)
+                    ))
+                }
+            }
+            (kind::INT | kind::FLOAT | kind::BOOL, kind::STR_STATIC | kind::STR) => {
+                if op == op::MUL && lk == kind::INT {
+                    None
+                } else {
+                    Some(format!(
+                        "unsupported operator on {} and str: {name}",
+                        kind_name(lk)
+                    ))
+                }
+            }
+            // Two numbers: the arithmetic and the comparisons are accepted;
+            // the five operators a `float` does not take name the operands.
+            (kind::INT | kind::FLOAT, kind::INT | kind::FLOAT) => {
+                if matches!(op, op::BITAND | op::BITOR | op::BITXOR | op::SHL | op::SHR) {
+                    let operands = match (lk, rk) {
+                        (kind::FLOAT, kind::FLOAT) => "float",
+                        (kind::INT, kind::FLOAT) => "int/float",
+                        _ => "float/int",
+                    };
+                    Some(format!("unsupported operator on {operands}: {name}"))
+                } else {
+                    None
+                }
+            }
+            // Two booleans compare and combine as booleans and take every
+            // other operator as the integers 0 and 1.
+            (kind::BOOL, kind::BOOL) => None,
+            _ => Some(format!(
+                "unsupported operand types for {name}: {} and {}",
+                type_name_of(ctx, l),
+                type_name_of(ctx, r)
+            )),
+        },
+    }
+}
+
+/// The detail R10 composes for the unary operator `name` on the box `v`
+/// (6.3): `None` when the retired interpreter accepted the combination.
+fn unop_type_error(ctx: &mut AzroThread, op: i32, name: &str, v: &AzroValue) -> Option<String> {
+    let accepted = match op {
+        // `-`: an `int`, a `float` or a `bool` (`-1` or `0`).
+        op::NEG => matches!(v.kind(), kind::INT | kind::FLOAT | kind::BOOL),
+        // `~`: an `int`, or a `bool` as `!0` or `!1`.
+        op::BITNOT => matches!(v.kind(), kind::INT | kind::BOOL),
+        // `not` is the negation of the truth value, for any kind.
+        op::NOT => true,
+        _ => false,
+    };
+    (!accepted).then(|| format!("bad operand for unary {name}: {}", type_name_of(ctx, v)))
+}
+
+/// R10: `azro_status_t azro_err_type(azro_thread_t* ctx, int32_t op, const azro_value_t* l, const azro_value_t* r)`.
+///
+/// The type error of an operation the compiler proved invalid for the kinds
+/// of its operands (6.3): generated code has evaluated both operands and
+/// calls R10 instead of R11 or R12. The dynamic concatenation (AZ-0343)
+/// calls it with `AZOP_ADD` on the arm of its kind test where the unproved
+/// operand is not a string. The service stores the code 8 with the detail
+/// the `apply_binop` or `apply_unaryop` of the retired interpreter composed
+/// for the two values and the operator, and returns the code: it never
+/// returns `AZ_OK`, so the caller takes its error return after the call
+/// (5.4). The detail is the text after `type error: `, from the table of
+/// R10: the kinds are named as the interpreter's `type_name` spelled them
+/// (`int`, `float`, `bool`, `str`, `NoneType`, `function <name>`,
+/// `builtin_function <name>`, the name of a class). For a unary operator
+/// (23 to 25) `r` is a null pointer. A combination the interpreter accepted,
+/// the all-zero box, a kind no value carries, a missing operand and a code
+/// outside 1 to 25 are the error 7: the compiler called the wrong service.
+/// The service allocates nothing and never collects (M3); `l` and `r` are
+/// borrowed for the call.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `l` and `r` point to boxes
+/// borrowed for the call, `r` being null for a unary operator.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_err_type(
+    ctx: *mut AzroThread,
+    op: i32,
+    l: *const AzroValue,
+    r: *const AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_err_type", || {
+        let invalid = |what: &str| {
+            set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_err_type received {what}")),
+            )
+        };
+        let Some(name) = operator_name(op) else {
+            return invalid(&format!("the operator code {op}"));
+        };
+        // The kinds a value of the language carries (3.3): the all-zero box
+        // and the reserved kinds are an internal error.
+        let carried = |k: u8| {
+            matches!(
+                k,
+                kind::INT
+                    | kind::FLOAT
+                    | kind::BOOL
+                    | kind::STR_STATIC
+                    | kind::STR
+                    | kind::NONE
+                    | kind::LIST
+                    | kind::DICT
+                    | kind::TUPLE
+                    | kind::FUNCTION
+                    | kind::NATIVE_FUNCTION
+                    | kind::CLASS
+                    | kind::INSTANCE
+            )
+        };
+        // SAFETY: `l` points to a box borrowed for the call.
+        let Some(left) = (unsafe { l.as_ref() }) else {
+            return invalid("no left operand");
+        };
+        if !carried(left.kind()) {
+            return invalid(&format!("an operand of kind {}", left.kind()));
+        }
+        // SAFETY: `ctx` is a live thread state of this runtime.
+        let thread = unsafe { &mut *ctx };
+        if (op::NEG..=op::BITNOT).contains(&op) {
+            return match unop_type_error(thread, op, name, left) {
+                Some(detail) => set_error(
+                    ctx,
+                    err::TYPE,
+                    RuntimeError::TypeError { msg: detail }.to_string(),
+                ),
+                None => invalid(&format!("a {name} the language accepts")),
+            };
+        }
+        // SAFETY: `r` points to a box borrowed for the call.
+        let Some(right) = (unsafe { r.as_ref() }) else {
+            return invalid("no right operand");
+        };
+        if !carried(right.kind()) {
+            return invalid(&format!("an operand of kind {}", right.kind()));
+        }
+        match binop_type_error(thread, op, name, left, right) {
+            Some(detail) => set_error(
+                ctx,
+                err::TYPE,
+                RuntimeError::TypeError { msg: detail }.to_string(),
+            ),
+            None => invalid(&format!("a {name} the language accepts")),
+        }
     })
 }
 
@@ -5533,7 +5822,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_1_4() {
+    fn abi_version_is_1_7() {
         // The services R46 to R50 and the code 19 are additions (AZ-0158):
         // the marker takes a minor version (the decision (456)). The services
         // R52 to R55 of a string are additions (AZ-0164; the decisions (495)
@@ -5542,11 +5831,11 @@ mod tests {
         // methods of a string, R60 to R62, are additions (AZ-0171; the
         // decision (542)) a fourth, the code point of a string R63 (AZ-0325) a
         // fifth, and R64 and R65 (AZ-0342) a sixth.
-        // The string of a code point and the hexadecimal of an int, R64 and
-        // R65 (AZ-0342): the marker takes the minor version 6.
-        assert_eq!(ABI_VERSION_1, 65542);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 6));
-        assert_eq!(azro_abi_version_1, 65542);
+        // The type error of two operand boxes, R10 (AZ-0343): the marker
+        // takes the minor version 7.
+        assert_eq!(ABI_VERSION_1, 65543);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 7));
+        assert_eq!(azro_abi_version_1, 65543);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 
@@ -6249,6 +6538,121 @@ mod tests {
         }
         assert_eq!(ctx.pending_error, err::TYPE);
         assert_eq!(ctx.text, "type error: expected int, got float");
+    }
+
+    /// R10 composes the detail of its table for the pairs with a `str`
+    /// operand (AZ-0343; D3 of the plan of the dynamic values): the text of
+    /// the retired interpreter under the code 8, as the dynamic concatenation
+    /// raises it when the kind test refuses its other operand. A combination
+    /// the interpreter accepts, the all-zero box and a code outside 1 to 25
+    /// are the error 7: the compiler called the wrong service.
+    #[test]
+    fn err_type_text() {
+        let mut ctx = thread();
+        let ctx = &mut *ctx;
+        let text = b"abc";
+        let string = boxed(kind::STR_STATIC, text.len() as u64, text.as_ptr() as u64);
+        let managed = boxed(kind::STR, 3, 0);
+        let int = boxed(kind::INT, 0, 1);
+        let float = boxed(kind::FLOAT, 0, 1.0f64.to_bits());
+        let boolean = boxed(kind::BOOL, 0, 1);
+        let none = boxed(kind::NONE, 0, 0);
+        let list = boxed(kind::LIST, 0, 0);
+        let dict = boxed(kind::DICT, 0, 0);
+        let function = boxed(kind::FUNCTION, 0, 0);
+        let native = boxed(kind::NATIVE_FUNCTION, 0, 0);
+        let invalid = boxed(kind::INVALID, 0, 0);
+        // SAFETY: `ctx` is live and owned by this test; the boxes are local
+        // and the bytes of `text` outlive the calls.
+        unsafe {
+            // `str` with `int`, `float` or `bool`: one row of the table,
+            // both orders for an `int`; a managed string is a `str` too.
+            for (l, r, detail) in [
+                (&string, &int, "unsupported operator on str and int: Add"),
+                (
+                    &string,
+                    &float,
+                    "unsupported operator on str and float: Add",
+                ),
+                (
+                    &string,
+                    &boolean,
+                    "unsupported operator on str and bool: Add",
+                ),
+                (&int, &string, "unsupported operator on int and str: Add"),
+                (&managed, &int, "unsupported operator on str and int: Add"),
+            ] {
+                assert_eq!(azro_err_type(ctx, op::ADD, l, r), err::TYPE);
+                assert_eq!(ctx.pending_error, err::TYPE);
+                assert_eq!(ctx.text, format!("type error: {detail}"));
+            }
+            // `str` with the null value, a function, a list or a dict: the
+            // row of any other pair, with the name of the kind as the
+            // interpreter's `type_name` spelled it.
+            for (r, ty) in [
+                (&none, "NoneType"),
+                (&function, "function"),
+                (&native, "builtin_function"),
+                (&list, "list"),
+                (&dict, "dict"),
+            ] {
+                assert_eq!(azro_err_type(ctx, op::ADD, &string, r), err::TYPE);
+                assert_eq!(
+                    ctx.text,
+                    format!("type error: unsupported operand types for Add: str and {ty}")
+                );
+            }
+            // The five operators a `float` does not take, and a `str` with a
+            // `str` under another operator than `+`: their own rows.
+            assert_eq!(azro_err_type(ctx, op::SHL, &float, &int), err::TYPE);
+            assert_eq!(
+                ctx.text,
+                "type error: unsupported operator on float/int: Shl"
+            );
+            assert_eq!(azro_err_type(ctx, op::SUB, &string, &string), err::TYPE);
+            assert_eq!(ctx.text, "type error: unsupported operator on str: Sub");
+            // The membership: a string on the right wants one on the left,
+            // and another right operand names its kind.
+            assert_eq!(azro_err_type(ctx, op::IN, &int, &string), err::TYPE);
+            assert_eq!(ctx.text, "type error: 'in <str>' requires str operand");
+            assert_eq!(azro_err_type(ctx, op::NOT_IN, &string, &list), err::TYPE);
+            assert_eq!(ctx.text, "type error: cannot use 'in' on list");
+            // A unary operator takes `l` alone, `r` absent.
+            assert_eq!(
+                azro_err_type(ctx, op::NEG, &string, std::ptr::null()),
+                err::TYPE
+            );
+            assert_eq!(ctx.text, "type error: bad operand for unary Neg: str");
+            // A combination the interpreter accepts: the error 7.
+            for (code, l, r) in [
+                (op::ADD, &string, &string),
+                (op::MUL, &string, &int),
+                (op::ADD, &int, &int),
+                (op::IS, &none, &int),
+            ] {
+                assert_eq!(azro_err_type(ctx, code, l, r), err::INTERNAL, "{code}");
+            }
+            assert_eq!(
+                azro_err_type(ctx, op::NEG, &int, std::ptr::null()),
+                err::INTERNAL
+            );
+            // The all-zero box, a box that is absent and a code outside the
+            // table: the error 7.
+            assert_eq!(
+                azro_err_type(ctx, op::ADD, &invalid, &string),
+                err::INTERNAL
+            );
+            assert_eq!(
+                azro_err_type(ctx, op::ADD, std::ptr::null(), &string),
+                err::INTERNAL
+            );
+            assert_eq!(
+                azro_err_type(ctx, op::ADD, &string, std::ptr::null()),
+                err::INTERNAL
+            );
+            assert_eq!(azro_err_type(ctx, 26, &string, &int), err::INTERNAL);
+            assert_eq!(azro_err_type(ctx, 0, &string, &int), err::INTERNAL);
+        }
     }
 
     /// R8 prints the line of an error of run time as the retired interpreter

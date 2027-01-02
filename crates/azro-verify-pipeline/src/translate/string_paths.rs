@@ -40,15 +40,14 @@
 //! refused by name: no default to a service of a list, no test at run time.
 //!
 //! # The concatenation with a box and the argument of a `str` parameter
-//! (AZ-0324)
+//! (AZ-0324, AZ-0343)
 //!
-//! The verifier and the lowering admit the concatenation with `+` of a
-//! string and of a box, and a `dynamic` argument of a parameter annotated
-//! `str`, only when the string analysis of the Typed IR proves the box a
-//! string box on every edge (`azro_ir::strings`). The lowering refuses the two
-//! forms otherwise, and on an ordinary file no gate runs before it: the
+//! The verifier and the lowering admit a `dynamic` argument of a parameter
+//! annotated `str` only when the string analysis of the Typed IR proves the
+//! box a string box on every edge (`azro_ir::strings`). The lowering refuses
+//! the form otherwise, and on an ordinary file no gate runs before it: the
 //! refusal came from the lowering alone, without a position. The translation
-//! decides the two forms here, by the same analysis on the Typed IR of the
+//! decides the form here, by the same analysis on the Typed IR of the
 //! function once it is built. Each form is recorded where it is built
 //! ([`Builder::note_string_concatenation`], [`Builder::note_string_argument`])
 //! and answered with the loop parameters at the end of the function, by the
@@ -60,6 +59,27 @@
 //! of a block give its parameter is decided edge by edge, as rule 3 does. A
 //! value decided unproved is refused by name, with the operand and what
 //! defines it.
+//!
+//! The concatenation with `+` of a string and of a box is the dynamic
+//! concatenation since AZ-0343 (the plan of the dynamic values, D1 to D8):
+//! the translation refuses it no longer. A concatenation the analysis proves
+//! keeps its form, the direct call of R18 through `dyn.binop AZOP_ADD` with
+//! no kind test (D2). A concatenation with one operand the analysis proves
+//! and one it decides unproved takes its dynamic form when the function is
+//! built ([`Builder::dynamic_concatenation`]): the block of the `+` tests the
+//! kind byte of the unproved box for `AZVK_STR_STATIC` and for `AZVK_STR` and
+//! branches; the string arm receives the box as the parameter of a new block
+//! and holds the concatenation and the rest of the block; the other arm is a
+//! block that ends with `raise.type AZOP_ADD`, which the lowering raises
+//! through R10 with the text of the retired interpreter (D3). Both operands
+//! are evaluated before the test, each once. The string analysis proves the
+//! parameter of the string arm on its guarded edge (its rule 3), so the
+//! result is a concatenation whose handle the plan of the releases frees on
+//! every exit (D4), as the result of a proved concatenation is. Two operands
+//! the analysis decides unproved are refused by name: the dynamic form
+//! decides one unknown kind, beside a string the analysis proves. A call
+//! result is left to the second pass, which reads the module and refuses it
+//! by name when the callee returns another value on an exit.
 //!
 //! # The result of a call (AZ-0336)
 //!
@@ -79,8 +99,8 @@ use std::collections::{HashMap, HashSet};
 use azro_ast::{Expr, ExprKind, Span};
 use azro_ir::strings::{ModuleStrings, StringPlan, string_plan};
 use azro_ir::{
-    FnName, Function, Instruction, Label, Module, Op, OperatorCode, Param, Terminator, Type,
-    ValueId,
+    BinaryOp, Block, Edge, FnName, Function, Instruction, Kind, Label, Module, Op, OperatorCode,
+    Param, Terminator, Type, ValueId,
 };
 
 use crate::lines::Lines;
@@ -91,12 +111,24 @@ use super::Builder;
 /// The refusal of the concatenation of a string with a box the string
 /// analysis does not prove a string box on every edge of the function
 /// (AZ-0324): `{side}` names the operand of `+` and `{defined}` what defines
-/// it and where.
+/// it and where. Since AZ-0343 the form is the dynamic concatenation when the
+/// function alone decides the operand; the refusal stays for the result of a
+/// call, which the second pass decides on the module.
 const UNPROVEN_OPERAND: &str = "the concatenation with `+` of a string and of a value the string analysis \
     does not prove a string box on every edge of the function: the {side} operand of `+`, {defined}, is \
     not a string on every path; concatenate two strings the analysis proves (a `str` value, a built \
     string, or a value every path into its block gives a string, or a call of a function that returns \
     a string on every exit)";
+
+/// The refusal of the concatenation of two boxes the string analysis decides
+/// unproved on every edge of the function (AZ-0343; D5 of the plan of the
+/// dynamic values): `{left}` and `{right}` name the operands of `+` with what
+/// defines each and where. The dynamic concatenation decides one unknown
+/// kind beside a string the analysis proves.
+const UNPROVEN_BOTH: &str = "the concatenation with `+` of two values the string analysis proves no \
+    string box on every edge of the function: the left operand of `+`, {left}, and the right operand, \
+    {right}; concatenate a string the analysis proves with one value it does not, which the program \
+    decides at run time";
 
 /// The refusal of a `dynamic` argument of a parameter annotated `str` that
 /// the string analysis does not prove a string box on every edge of the
@@ -151,7 +183,17 @@ struct StringUse {
 struct Concatenation {
     lhs: ValueId,
     rhs: ValueId,
+    /// The result of the `dyn.binop AZOP_ADD`: the instruction the dynamic
+    /// form replaces (AZ-0343).
+    result: ValueId,
     span: Span,
+}
+
+/// The operand of a concatenation the string analysis decides unproved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unproved {
+    Left,
+    Right,
 }
 
 /// The argument of a parameter annotated `str` that is a box: the value, the
@@ -346,10 +388,19 @@ impl Builder<'_> {
     /// its two operand boxes and the span of the `+`: whether the string
     /// analysis proves each box a string box on every edge of the function is
     /// decided when the function is built (AZ-0324).
-    pub(super) fn note_string_concatenation(&mut self, lhs: ValueId, rhs: ValueId, span: Span) {
-        self.string_paths
-            .concatenations
-            .push(Concatenation { lhs, rhs, span });
+    pub(super) fn note_string_concatenation(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+        span: Span,
+    ) {
+        self.string_paths.concatenations.push(Concatenation {
+            lhs,
+            rhs,
+            result,
+            span,
+        });
     }
 
     /// The argument `value` of the call `what`, a box the parameter `number`
@@ -439,13 +490,17 @@ impl StringPaths {
     }
 
     /// The concatenations with a box and the box arguments of parameters
-    /// annotated `str`, once the function is built (AZ-0324): the string plan
-    /// of the Typed IR of the function decides each box, the analysis the
-    /// verifier and the lowering run ([`azro_ir::strings::string_plan`]). A
-    /// box the plan does not prove, that the facts of the module the
-    /// translation holds do not prove either, refuses the function by name,
-    /// at the construct and naming the box. The blocks of the function are
-    /// lent to the analysis and given back.
+    /// annotated `str`, once the function is built (AZ-0324, AZ-0343): the
+    /// string plan of the Typed IR of the function decides each box, the
+    /// analysis the verifier and the lowering run
+    /// ([`azro_ir::strings::string_plan`]). A concatenation with one operand
+    /// the plan proves and one it decides unproved takes its dynamic form
+    /// ([`Builder::dynamic_concatenation`]); with two unproved operands it is
+    /// refused by name. A box argument the plan does not prove, that the
+    /// facts of the module the translation holds do not prove either, refuses
+    /// the function by name, at the construct and naming the box. The blocks
+    /// of the function are lent to the analysis and given back before the
+    /// dynamic forms are built.
     fn refuse_unproven_boxes(&self, builder: &mut Builder<'_>) -> Result<(), Outside> {
         if self.concatenations.is_empty() && self.arguments.is_empty() {
             return Ok(());
@@ -501,10 +556,188 @@ impl StringPaths {
                     _ => None,
                 })
                 .collect(),
+            noted: self
+                .concatenations
+                .iter()
+                .filter_map(|concatenation| {
+                    function
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.instrs)
+                        .find(|instruction| {
+                            instruction.result.as_ref() == Some(&concatenation.result)
+                        })
+                        .and_then(|instruction| instruction.result.as_ref())
+                })
+                .collect(),
         };
-        let result = boxes.refuse(&self.concatenations, &self.arguments);
+        let result = boxes.decide(&self.concatenations, &self.arguments);
         builder.blocks = function.blocks;
-        result
+        let dynamic = result?;
+        // The dynamic form of each concatenation with an unproved operand
+        // (AZ-0343), on the blocks the analysis read.
+        for (concatenation, unproved) in &dynamic {
+            builder.dynamic_concatenation(concatenation, *unproved)?;
+        }
+        Ok(())
+    }
+}
+
+/// The side of the operand of a concatenation.
+impl Unproved {
+    /// The operand on this side of the two, the other one beside it.
+    fn split<'v>(self, lhs: &'v ValueId, rhs: &'v ValueId) -> (&'v ValueId, &'v ValueId) {
+        match self {
+            Self::Left => (lhs, rhs),
+            Self::Right => (rhs, lhs),
+        }
+    }
+}
+
+impl Builder<'_> {
+    /// The dynamic form of the concatenation `concatenation` (AZ-0343; the
+    /// plan of the dynamic values, D2 and D3), whose unproved operand is on
+    /// the side `unproved`: the function is built and the string analysis has
+    /// decided that operand. The block that holds the `dyn.binop AZOP_ADD`
+    /// keeps its instructions before the addition, then tests the kind byte
+    /// of the unproved box for `AZVK_STR_STATIC` and for `AZVK_STR` and ends
+    /// with a `br` on the `bor` of the two tests: its string edge reaches a
+    /// new block whose one parameter receives the box and which holds the
+    /// addition, on that parameter, and the rest of the former block; its
+    /// other edge reaches a new block that ends with `raise.type AZOP_ADD`
+    /// on the two operands. The operands were evaluated before, each once.
+    /// The string analysis proves the parameter of the string arm on that
+    /// edge (its rule 3), so the addition is a concatenation R18 lowers and
+    /// whose handle the plan of the releases frees on every exit; the result
+    /// keeps its value and its type, so nothing after it changes. The two
+    /// new blocks are appended: the `ret` the former block held is in the
+    /// string arm, and the final values of the parameters at that return
+    /// (`at_return`) follow it.
+    fn dynamic_concatenation(
+        &mut self,
+        concatenation: &Concatenation,
+        unproved: Unproved,
+    ) -> Result<(), Outside> {
+        let is_the_addition = |instruction: &Instruction| {
+            instruction.result.as_ref() == Some(&concatenation.result)
+                && matches!(instruction.op, Op::DynBinop { .. })
+        };
+        let Some(index) = self
+            .blocks
+            .iter()
+            .position(|block| block.instrs.iter().any(is_the_addition))
+        else {
+            return Err(Outside::new(
+                "a concatenation the translation built is not in the function: an internal error \
+                 of the translation",
+                concatenation.span,
+            ));
+        };
+        let block = &mut self.blocks[index];
+        let at = block
+            .instrs
+            .iter()
+            .position(is_the_addition)
+            .expect("the block holds the addition");
+        let mut addition = block.instrs[at].clone();
+        let loc = addition.loc;
+        let rest = block.instrs.split_off(at);
+        debug_assert!(rest.first().is_some_and(is_the_addition));
+        let Op::DynBinop { lhs, rhs, .. } = &mut addition.op else {
+            return Err(Outside::new(
+                "a concatenation the translation built is not a `dyn.binop`: an internal error of \
+                 the translation",
+                concatenation.span,
+            ));
+        };
+        let (tested, _) = unproved.split(lhs, rhs);
+        let tested = tested.clone();
+        let (left, right) = (lhs.clone(), rhs.clone());
+        // The string arm reads the tested box through its parameter.
+        let parameter = self.fresh_value("t");
+        self.types.insert(parameter.clone(), Type::Dynamic);
+        match unproved {
+            Unproved::Left => *lhs = parameter.clone(),
+            Unproved::Right => *rhs = parameter.clone(),
+        }
+        let string_arm = self.fresh_label();
+        let raise_arm = self.fresh_label();
+        let mut tests = Vec::with_capacity(3);
+        for kind in [Kind::StrStatic, Kind::Str] {
+            let test = self.fresh_value("t");
+            self.types.insert(test.clone(), Type::Bool);
+            tests.push(Instruction {
+                result: Some(test.clone()),
+                ty: Some(Type::Bool),
+                op: Op::KindTest {
+                    operand: tested.clone(),
+                    kind,
+                },
+                loc,
+            });
+            if kind == Kind::Str {
+                let either = self.fresh_value("t");
+                self.types.insert(either.clone(), Type::Bool);
+                let condition = Instruction {
+                    result: Some(either.clone()),
+                    ty: Some(Type::Bool),
+                    op: Op::Binary {
+                        op: BinaryOp::BOr,
+                        lhs: tests[0].result.clone().expect("the first test"),
+                        rhs: test,
+                    },
+                    loc,
+                };
+                tests.push(condition);
+            }
+        }
+        let block = &mut self.blocks[index];
+        let former = std::mem::replace(
+            &mut block.term,
+            Terminator::Br {
+                cond: tests[2].result.clone().expect("the condition"),
+                then_edge: Edge {
+                    target: string_arm.clone(),
+                    args: vec![tested.clone()],
+                },
+                else_edge: Edge {
+                    target: raise_arm.clone(),
+                    args: Vec::new(),
+                },
+                loc,
+            },
+        );
+        block.instrs.extend(tests);
+        // The former terminator, a `ret` perhaps, ends the string arm now.
+        if matches!(former, Terminator::Ret { .. })
+            && let Some(values) = self.at_return.remove(&index)
+        {
+            self.at_return.insert(self.blocks.len(), values);
+        }
+        let mut instrs = Vec::with_capacity(rest.len());
+        instrs.push(addition);
+        instrs.extend(rest.into_iter().skip(1));
+        self.blocks.push(Block {
+            label: string_arm,
+            params: vec![Param {
+                name: parameter,
+                ty: Type::Dynamic,
+            }],
+            instrs,
+            term: former,
+        });
+        self.blocks.push(Block {
+            label: raise_arm,
+            params: Vec::new(),
+            instrs: Vec::new(),
+            term: Terminator::RaiseType {
+                op: OperatorCode::Add,
+                lhs: left,
+                rhs: Some(right),
+                loc,
+            },
+        });
+        Ok(())
     }
 }
 
@@ -520,27 +753,58 @@ struct Boxes<'f, 'b, 'a> {
     /// them undecided ([`Boxes::proof`]); the second pass
     /// ([`refuse_unproven_call_results`]) decides them.
     calls: HashSet<&'f ValueId>,
+    /// The results of the concatenations the translation noted: each is a
+    /// string box once built, proved or dynamic (AZ-0343), so a concatenation
+    /// of it with another string needs no kind test of its own.
+    noted: HashSet<&'f ValueId>,
 }
 
 impl<'f, 'b, 'a> Boxes<'f, 'b, 'a> {
-    /// Refuses the first concatenation whose operand, or the first argument,
-    /// that is decided unproved.
-    fn refuse(
+    /// Decides each concatenation and refuses the first argument that is
+    /// decided unproved (AZ-0324). A concatenation with one operand proved
+    /// and one decided unproved is returned with the side of the unproved
+    /// operand, for its dynamic form (AZ-0343); one with two unproved
+    /// operands is refused by name; one with an operand the function alone
+    /// cannot decide (the result of a call, or a value that depends on one)
+    /// is left as it is, for the second pass to decide on the module.
+    fn decide<'c>(
         &self,
-        concatenations: &[Concatenation],
+        concatenations: &'c [Concatenation],
         arguments: &[Argument],
-    ) -> Result<(), Outside> {
+    ) -> Result<Vec<(&'c Concatenation, Unproved)>, Outside> {
         let mut assumed = HashSet::new();
+        let mut dynamic = Vec::new();
         for concatenation in concatenations {
-            for (side, operand) in [("left", &concatenation.lhs), ("right", &concatenation.rhs)] {
-                if self.proof(operand, &mut assumed) == Proof::No {
+            let left = self.proof(&concatenation.lhs, &mut assumed);
+            let right = self.proof(&concatenation.rhs, &mut assumed);
+            match (left, right) {
+                (Proof::Yes, Proof::No) => dynamic.push((concatenation, Unproved::Right)),
+                (Proof::No, Proof::Yes) => dynamic.push((concatenation, Unproved::Left)),
+                (Proof::No, Proof::No) => {
                     return Err(Outside::new(
-                        &UNPROVEN_OPERAND
-                            .replace("{side}", side)
-                            .replace("{defined}", &self.defined(operand)),
+                        &UNPROVEN_BOTH
+                            .replace("{left}", &self.defined(&concatenation.lhs))
+                            .replace("{right}", &self.defined(&concatenation.rhs)),
                         concatenation.span,
                     ));
                 }
+                (Proof::No, _) => {
+                    return Err(Outside::new(
+                        &UNPROVEN_OPERAND
+                            .replace("{side}", "left")
+                            .replace("{defined}", &self.defined(&concatenation.lhs)),
+                        concatenation.span,
+                    ));
+                }
+                (_, Proof::No) => {
+                    return Err(Outside::new(
+                        &UNPROVEN_OPERAND
+                            .replace("{side}", "right")
+                            .replace("{defined}", &self.defined(&concatenation.rhs)),
+                        concatenation.span,
+                    ));
+                }
+                _ => {}
             }
         }
         for argument in arguments {
@@ -554,7 +818,7 @@ impl<'f, 'b, 'a> Boxes<'f, 'b, 'a> {
                 ));
             }
         }
-        Ok(())
+        Ok(dynamic)
     }
 
     /// Whether the string analysis proves the box `value` a string box on
@@ -594,7 +858,21 @@ impl<'f, 'b, 'a> Boxes<'f, 'b, 'a> {
                 continue;
             };
             if instruction.result.as_ref() == Some(value) {
-                return conjunction(self.proof(lhs, assumed), self.proof(rhs, assumed));
+                let (left, right) = (self.proof(lhs, assumed), self.proof(rhs, assumed));
+                // A concatenation the translation noted with a string the
+                // analysis proves beside one other operand is a string box
+                // once built: proved, or dynamic on its string arm (AZ-0343).
+                if self.noted.contains(value)
+                    && matches!(
+                        (left, right),
+                        (Proof::Yes, Proof::Yes)
+                            | (Proof::Yes, Proof::No)
+                            | (Proof::No, Proof::Yes)
+                    )
+                {
+                    return Proof::Yes;
+                }
+                return conjunction(left, right);
             }
         }
         let Some((block, position)) =
