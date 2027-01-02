@@ -1022,9 +1022,10 @@ fn the_backend_emits_the_abi_numbers() {
     // The marker of ABI 1: the minor version 1 since the class (AZ-0158),
     // 2 since R56 to R59 (AZ-0165), 3 since the services of a string (AZ-0164),
     // 4 since the methods of a string (AZ-0171), 5 since the code point of a
-    // string R63 (AZ-0325) and 6 since the string of a code point and the
-    // hexadecimal of an int R64 and R65 (AZ-0342).
-    assert_eq!(abi::ABI_VERSION_1, 65_542);
+    // string R63 (AZ-0325), 6 since the string of a code point and the
+    // hexadecimal of an int R64 and R65 (AZ-0342) and 7 since the type error of
+    // two operand boxes R10 (AZ-0343).
+    assert_eq!(abi::ABI_VERSION_1, 65_543);
     assert_eq!(abi::kind_code(azro_ir::Kind::Int), 1);
     assert_eq!(abi::kind_code(azro_ir::Kind::Bool), 3);
     assert_eq!(abi::AZ_OK, 0);

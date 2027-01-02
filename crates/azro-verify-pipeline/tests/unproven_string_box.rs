@@ -1,7 +1,5 @@
-//! The two constructs the lowering alone refused on an ordinary file are
-//! refused by the translation, by name and at the construct (AZ-0324): the
-//! concatenation with `+` of a string and of a box the string analysis of the
-//! Typed IR does not prove a string box on every edge of the function
+//! The concatenation with `+` of a string and of a box the string analysis of
+//! the Typed IR does not prove a string box on every edge of the function
 //! (`"x" + xs[0]`, an element read from a list), and a `dynamic` argument of a
 //! parameter annotated `str` that the analysis does not prove (`f(xs[0])`).
 //! No gate runs on an ordinary file, so the refusal of the lowering named no
@@ -10,22 +8,34 @@
 //! (`translate/string_paths.rs`), and the two guards of the lowering stay
 //! (`NOT_A_CONCATENATION` and `UNPROVED_STRING_ARGUMENT`).
 //!
-//! What the analysis proves stays translated and passes the verifier of the
-//! Typed IR: two `str` values, a `str` a callee returns, a built string, a
-//! value every path into a block gives a string, and the box of a module-level
-//! binding that holds a string. The result of a call is decided by a second
-//! pass, over the module once every function of it is translated (AZ-0336):
-//! whether the callee returns a string box on every exit is a fact of the
-//! module (the rule 6 of `azro_ir::strings`), which the pass over a function
-//! alone does not hold. A callee that returns a string box on every exit is
-//! admitted; one that returns a box of another kind on an exit is refused by
-//! name, at the call. A call result that reaches its use through a merge or a
-//! loop parameter stays with the verifier and the lowering.
+//! The concatenation is the dynamic concatenation since AZ-0343 (the plan of
+//! the dynamic values, D1 to D8): the translation no longer refuses it, it
+//! emits a kind test on the unproved operand, the concatenation on the string
+//! arm and `raise.type` on the other arm, and the program decides at run
+//! time. The argument stays refused: the callee reads the parameter as a
+//! string box without a test. Around the dynamic concatenation stay refused,
+//! by name: two operands neither of which the analysis proves, and the
+//! concatenation inside a `mem explicit` function (D5).
+//!
+//! What the analysis proves stays translated as before, with no kind test,
+//! and passes the verifier of the Typed IR: two `str` values, a `str` a
+//! callee returns, a built string, a value every path into a block gives a
+//! string, and the box of a module-level binding that holds a string. The
+//! result of a call is decided by a second pass, over the module once every
+//! function of it is translated (AZ-0336): whether the callee returns a
+//! string box on every exit is a fact of the module (the rule 6 of
+//! `azro_ir::strings`), which the pass over a function alone does not hold. A
+//! callee that returns a string box on every exit is admitted; one that
+//! returns a box of another kind on an exit is refused by name, at the call:
+//! the second pass reads the module and cannot rewrite the function, so the
+//! dynamic form is built by the pass over the function alone. A call result
+//! that reaches its use through a merge or a loop parameter stays with the
+//! verifier and the lowering.
 
 use std::collections::BTreeMap;
 
 use azro_ir::verify::verify_module;
-use azro_ir::{Op, Type};
+use azro_ir::{Op, Terminator, Type, ValueId};
 use azro_verify_pipeline::{
     Entry, Imports, Interface, MODULE_BODY, TranslateError, TranslatedModule,
     TranslationDiagnostic, translate_module_with_ownership, translate_unit,
@@ -254,88 +264,218 @@ fn is_call(op: &Op) -> bool {
     matches!(op, Op::Call { .. })
 }
 
-/// The concatenation of a string literal with an element read from a list is
-/// refused by the translation, in the function that holds it, at the `+`:
-/// the text names the operand (the right one) and what defines it, with the
-/// position of the read. The module body holds the same form at its own
-/// position. Before AZ-0324 the translation admitted both and the lowering
-/// alone refused them, without a position.
-#[test]
-fn a_concatenation_with_an_element_read_from_a_list_is_refused_by_name_at_the_operator() {
-    let source = "import mathx\n\nfn joined() -> int:\n    xs = [\"a\"]\n    ? \"x\" + xs[0]\n    \
-                  1\n\nexport joined\n";
-    let diagnostic = refused_in(source, "joined");
-    assert_eq!(
-        (diagnostic.line, diagnostic.column),
-        (5, 7),
-        "{diagnostic:?}"
-    );
-    assert!(
-        diagnostic.message.starts_with(
-            "the concatenation with `+` of a string and of a value the string analysis does not \
-             prove a string box on every edge of the function: the right operand of `+`, defined \
-             by `list.get` at 5:13, is not a string on every path"
-        ),
-        "{}",
-        diagnostic.message
-    );
+/// A dynamic concatenation of a module (AZ-0343): the box the kind test reads
+/// and the result of the concatenation of the string arm.
+#[derive(Debug)]
+struct DynamicConcatenation {
+    tested: ValueId,
+    result: ValueId,
+}
 
-    let diagnostic = refused_in("xs = [\"a\"]\n? \"x\" + xs[0]\n", "module");
-    assert_eq!(
-        (diagnostic.line, diagnostic.column),
-        (2, 3),
-        "{diagnostic:?}"
+/// The dynamic concatenations of `module`: each `br` whose other edge reaches
+/// a block ending with `raise.type AZOP_ADD` and whose string edge reaches a
+/// block holding the `dyn.binop AZOP_ADD` on the parameter the edge passes.
+fn dynamic_concatenations(module: &TranslatedModule) -> Vec<DynamicConcatenation> {
+    let mut found = Vec::new();
+    for function in &module.module.functions {
+        for block in &function.blocks {
+            let Terminator::Br {
+                cond,
+                then_edge,
+                else_edge,
+                ..
+            } = &block.term
+            else {
+                continue;
+            };
+            let arm = function
+                .blocks
+                .iter()
+                .find(|other| other.label == then_edge.target)
+                .expect("the string arm is a block of the function");
+            let raises = function
+                .blocks
+                .iter()
+                .find(|other| other.label == else_edge.target)
+                .is_some_and(|other| {
+                    matches!(
+                        &other.term,
+                        Terminator::RaiseType {
+                            op: azro_ir::OperatorCode::Add,
+                            ..
+                        }
+                    )
+                });
+            if !raises {
+                continue;
+            }
+            let [param] = arm.params.as_slice() else {
+                panic!("the string arm takes the tested box alone: {arm:?}");
+            };
+            assert_eq!(then_edge.args.len(), 1, "{then_edge:?}");
+            let result = arm
+                .instrs
+                .iter()
+                .find_map(|instruction| match &instruction.op {
+                    Op::DynBinop {
+                        op: azro_ir::OperatorCode::Add,
+                        lhs,
+                        rhs,
+                    } if lhs == &param.name || rhs == &param.name => instruction.result.clone(),
+                    _ => None,
+                })
+                .expect("the concatenation of the string arm");
+            // The condition reads the kind byte of the tested box twice:
+            // `AZVK_STR_STATIC` and `AZVK_STR`, joined by `bor`.
+            let or = function
+                .blocks
+                .iter()
+                .flat_map(|other| &other.instrs)
+                .find(|instruction| instruction.result.as_ref() == Some(cond))
+                .expect("the condition is defined");
+            let Op::Binary {
+                op: azro_ir::BinaryOp::BOr,
+                lhs,
+                rhs,
+            } = &or.op
+            else {
+                panic!("the condition is a `bor`: {or:?}");
+            };
+            let kinds: Vec<azro_ir::Kind> = [lhs, rhs]
+                .into_iter()
+                .map(|side| {
+                    let test = function
+                        .blocks
+                        .iter()
+                        .flat_map(|other| &other.instrs)
+                        .find(|instruction| instruction.result.as_ref() == Some(side))
+                        .expect("a kind test");
+                    let Op::KindTest { operand, kind } = &test.op else {
+                        panic!("a side of the condition is a kind test: {test:?}");
+                    };
+                    assert_eq!(operand, &then_edge.args[0], "{test:?}");
+                    *kind
+                })
+                .collect();
+            assert!(
+                kinds.contains(&azro_ir::Kind::StrStatic)
+                    && kinds.contains(&azro_ir::Kind::Str)
+                    && kinds.len() == 2,
+                "{or:?}"
+            );
+            found.push(DynamicConcatenation {
+                tested: then_edge.args[0].clone(),
+                result,
+            });
+        }
+    }
+    found
+}
+
+/// The program `source` translates, holds exactly one dynamic concatenation,
+/// passes the verifier of the Typed IR, and the plan of the module makes the
+/// result of the concatenation a concatenation that may carry a handle (D4).
+fn one_dynamic_concatenation(source: &str) -> TranslatedModule {
+    let module = admitted(source);
+    let found = dynamic_concatenations(&module);
+    assert_eq!(found.len(), 1, "{source:?}: {found:?}");
+    verify_module(&module.module)
+        .unwrap_or_else(|error| panic!("{source:?}: the verifier refuses it: {error}"));
+    let plans = azro_ir::strings::ModuleStrings::new(&module.module);
+    let (function, result) = module
+        .module
+        .functions
+        .iter()
+        .find_map(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instrs)
+                .any(|instruction| instruction.result.as_ref() == Some(&found[0].result))
+                .then(|| (function, found[0].result.clone()))
+        })
+        .expect("the function of the concatenation");
+    let plan = plans.plan(function);
+    assert!(plan.concatenations.contains(result.as_str()), "{plan:?}");
+    assert!(plan.managed.contains(result.as_str()), "{plan:?}");
+    assert!(plan.is_string_box(&result), "{plan:?}");
+    module
+}
+
+/// The concatenation of a string literal with an element read from a list is
+/// the dynamic concatenation (AZ-0343): the translation admits it, in the
+/// function that holds it and in the module body, the block of the `+` tests
+/// the kind byte of the element, the string arm concatenates and the other
+/// arm raises. Before AZ-0343 the translation refused it by name at the `+`
+/// (AZ-0324), and before AZ-0324 the lowering alone refused it.
+#[test]
+fn a_concatenation_with_an_element_read_from_a_list_is_dynamic() {
+    let module = one_dynamic_concatenation(
+        "fn joined() -> int:\n    xs = [\"a\"]\n    ? \"x\" + xs[0]\n    return 1
+? joined()
+",
     );
     assert!(
-        diagnostic
-            .message
-            .contains("the right operand of `+`, defined by `list.get` at 2:9"),
-        "{}",
-        diagnostic.message
+        module
+            .module
+            .functions
+            .iter()
+            .any(|function| function.name.as_str() == "joined"),
+        "{:?}",
+        module.module
+    );
+    let module = one_dynamic_concatenation("xs = [\"a\"]\n? \"x\" + xs[0]\n");
+    let tested = &dynamic_concatenations(&module)[0].tested;
+    assert!(
+        module
+            .module
+            .functions
+            .iter()
+            .flat_map(|function| &function.blocks)
+            .flat_map(|block| &block.instrs)
+            .any(|instruction| {
+                instruction.result.as_ref() == Some(tested)
+                    && matches!(instruction.op, Op::ListGet { .. })
+            }),
+        "the tested box is the element read"
     );
 }
 
-/// The operand on the other side is named as the left one, and a value read
-/// from a dict, an element of a destructuring and a tuple are refused the
-/// same way, each by the row that defines it.
+/// The operand on the other side takes the dynamic form as the right one,
+/// and a value read from a dict, an element of a destructuring and a tuple as
+/// well: each is the box the kind test reads.
 #[test]
-fn the_left_operand_and_every_other_unproved_box_are_named_by_their_row() {
-    let diagnostic = refused_in("xs = [\"a\"]\n? xs[0] + \"x\"\n", "module");
-    assert_eq!(
-        (diagnostic.line, diagnostic.column),
-        (2, 3),
-        "{diagnostic:?}"
-    );
+fn the_left_operand_and_every_other_unproved_box_take_the_dynamic_form() {
+    let module = one_dynamic_concatenation("xs = [\"a\"]\n? xs[0] + \"x\"\n");
+    let tested = &dynamic_concatenations(&module)[0].tested;
+    let defined_by = |module: &TranslatedModule, tested: &ValueId, row: fn(&Op) -> bool| {
+        module
+            .module
+            .functions
+            .iter()
+            .flat_map(|function| &function.blocks)
+            .flat_map(|block| &block.instrs)
+            .any(|instruction| instruction.result.as_ref() == Some(tested) && row(&instruction.op))
+    };
+    assert!(defined_by(&module, tested, is_list_get));
+    for source in [
+        "d = {\"k\": 1}\n? \"x\" + d[\"k\"]\n",
+        "d = {\"k\": 1}\n? d[\"k\"] + \"x\"\n",
+    ] {
+        let module = one_dynamic_concatenation(source);
+        let tested = &dynamic_concatenations(&module)[0].tested;
+        assert!(
+            defined_by(&module, tested, |op| matches!(op, Op::DictGet { .. })),
+            "{source:?}"
+        );
+    }
+    one_dynamic_concatenation("xs = [1]\nlet [a] = xs\n? \"x\" + a\n");
+    let module = one_dynamic_concatenation("p = (1, 2)\n? \"x\" + p\n");
+    let tested = &dynamic_concatenations(&module)[0].tested;
     assert!(
-        diagnostic
-            .message
-            .contains("the left operand of `+`, defined by `list.get` at 2:3"),
-        "{}",
-        diagnostic.message
-    );
-    let diagnostic = refused_in("d = {\"k\": 1}\n? \"x\" + d[\"k\"]\n", "module");
-    assert!(
-        diagnostic
-            .message
-            .contains("the right operand of `+`, defined by `dict.get` at 2:9"),
-        "{}",
-        diagnostic.message
-    );
-    let diagnostic = refused_in("xs = [1]\nlet [a] = xs\n? \"x\" + a\n", "module");
-    assert!(
-        diagnostic
-            .message
-            .contains("the right operand of `+`, defined by `list.get` at 2:1"),
-        "{}",
-        diagnostic.message
-    );
-    let diagnostic = refused_in("p = (1, 2)\n? \"x\" + p\n", "module");
-    assert!(
-        diagnostic
-            .message
-            .contains("the right operand of `+`, defined by `tuple.new` at 1:5"),
-        "{}",
-        diagnostic.message
+        defined_by(&module, tested, |op| matches!(op, Op::TupleNew { .. })),
+        "{:?}",
+        module.module
     );
 }
 
@@ -449,52 +589,18 @@ fn an_unproved_argument_of_a_function_of_another_unit_is_refused_as_well() {
     );
 }
 
-/// A value two paths merge is refused when a path gives it an unproved box,
-/// although another gives it a built string: the text names the block whose
-/// parameter it is and the block whose edge reaches it with the value that is
-/// not a string box. A value a loop carries is refused the same way when a
-/// back edge gives it an unproved box.
+/// A value two paths merge takes the dynamic form when a path gives it an
+/// unproved box, although another gives it a built string: the kind test
+/// decides at run time. A value a loop carries takes it the same way when a
+/// back edge gives it an unproved box. The same value as an argument of a
+/// parameter annotated `str` stays refused, with the text naming the block
+/// whose parameter it is and the block whose edge reaches it with a value
+/// that is not a string box.
 #[test]
-fn a_merged_value_a_path_gives_an_unproved_box_is_refused_naming_that_path() {
-    let diagnostic = refused_in(
-        "s = \"a\" + \"b\"\nxs = [1]\nif 1:\n    s = xs[0]\n? \"x\" + s\n",
-        "module",
-    );
-    assert_eq!(
-        (diagnostic.line, diagnostic.column),
-        (5, 3),
-        "{diagnostic:?}"
-    );
-    assert!(
-        diagnostic
-            .message
-            .contains("the right operand of `+`, defined by the parameter of block"),
-        "{}",
-        diagnostic.message
-    );
-    assert!(
-        diagnostic
-            .message
-            .contains("reaches with a value that is not a string box"),
-        "{}",
-        diagnostic.message
-    );
-    let diagnostic = refused_in(
+fn a_merged_value_a_path_gives_an_unproved_box_is_dynamic_and_stays_refused_as_an_argument() {
+    one_dynamic_concatenation("s = \"a\" + \"b\"\nxs = [1]\nif 1:\n    s = xs[0]\n? \"x\" + s\n");
+    one_dynamic_concatenation(
         "s = \"a\"\nxs = [1]\nn = 0\nwhile n < 2:\n    n = n + 1\n    s = xs[0]\n? s + \"c\"\n",
-        "module",
-    );
-    assert_eq!(
-        (diagnostic.line, diagnostic.column),
-        (7, 3),
-        "{diagnostic:?}"
-    );
-    assert!(
-        diagnostic.message.contains(
-            "the left operand of `+`, defined by the parameter of block b3, which an edge from \
-             block b1 reaches with a value that is not a string box"
-        ),
-        "{}",
-        diagnostic.message
     );
     let diagnostic = refused_in(
         "fn f(s: str):\n    ? s\ns = \"a\" + \"b\"\nxs = [1]\nif 1:\n    s = xs[0]\n? f(s)\n",
@@ -895,8 +1001,9 @@ fn a_call_result_inside_a_lifted_function_is_refused_at_the_call() {
 /// its use alone: the translation admits it and the verifier of the Typed IR,
 /// which holds the whole fact, refuses the forms it decides (an argument, a
 /// comparison); the lowering refuses the others. A value a loop carries from
-/// an element read on a back edge is refused by the pass over the function, as
-/// before.
+/// an element read on a back edge takes the dynamic form for the `+` inside
+/// the loop (AZ-0343), and the comparison after the loop is refused by the
+/// verifier, which admits a box only when the analysis proves it.
 #[test]
 fn a_call_result_through_a_merge_or_a_loop_parameter_stays_with_the_verifier() {
     let call = "fn f(n):\n    if n:\n        return 1\n    return \"x\"\n\
@@ -920,58 +1027,191 @@ fn a_call_result_through_a_merge_or_a_loop_parameter_stays_with_the_verifier() {
 
     let element = "s = \"a\" + \"b\"\nxs = [1]\nn = 0\nwhile n < 2:\n    n = n + 1\n    \
                    if n > 1:\n        s = xs[0]\n    else:\n        s = s + \"c\"\n? s == \"ab\"\n";
-    let diagnostic = refused_in(element, "module");
+    let module = admitted(element);
+    assert_eq!(
+        dynamic_concatenations(&module).len(),
+        1,
+        "the `+` inside the loop takes the dynamic form: {:?}",
+        module.module
+    );
+    let report = verify_module(&module.module).expect_err("the verifier refuses the comparison");
+    assert!(
+        report
+            .to_string()
+            .contains("must be a string box on every edge"),
+        "{report}"
+    );
+}
+
+/// The parameter of a function is never a string box for the analysis: a box
+/// parameter of a lambda concatenated with a string takes the dynamic form,
+/// inside the lifted function; the concatenation of two such parameters is
+/// refused, since the analysis proves neither operand.
+#[test]
+fn a_parameter_of_a_lambda_takes_the_dynamic_form_as_an_operand() {
+    let source = "g = (x) => x + \"!\"\n? g(\"a\")\n";
+    let module = admitted(source);
+    let found = dynamic_concatenations(&module);
+    assert_eq!(found.len(), 1, "{found:?}");
+    verify_module(&module.module).expect("the verifier admits the lifted function");
+    let lifted = module
+        .module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str().starts_with("<lambda"))
+        .expect("the lifted function");
+    assert!(
+        lifted.blocks.iter().any(|block| {
+            matches!(
+                &block.term,
+                Terminator::RaiseType {
+                    op: azro_ir::OperatorCode::Add,
+                    ..
+                }
+            )
+        }),
+        "{lifted:?}"
+    );
+}
+
+/// Two boxes neither of which the analysis proves a string box make no
+/// dynamic concatenation (D5 of the plan of the dynamic values): `+` on two
+/// boxes the translation does not know to be strings is the arithmetic on two
+/// boxes (AZ-0099, slice 4d), which unboxes each through R16 and refuses a
+/// string at run time, and no kind test and no `raise.type` is built for it.
+/// The translation refuses by name a concatenation it noted with two unproved
+/// operands, a form no source reaches today; a chain of dynamic results is
+/// the admitted form: each result is a string box, so the `+` that reads one
+/// is a concatenation R18 lowers with no kind test of its own.
+#[test]
+fn unproven_both_stays_refused() {
+    let module = admitted("xs = [\"a\"]\n? xs[0] + xs[1]\n");
+    assert!(
+        dynamic_concatenations(&module).is_empty(),
+        "{:?}",
+        module.module
+    );
+    assert!(
+        module
+            .module
+            .functions
+            .iter()
+            .flat_map(|function| &function.blocks)
+            .flat_map(|block| &block.instrs)
+            .filter(|instruction| matches!(instruction.op, Op::Unbox { .. }))
+            .count()
+            >= 2,
+        "each box is unboxed to an int: {:?}",
+        module.module
+    );
+    assert!(
+        module
+            .module
+            .functions
+            .iter()
+            .flat_map(|function| &function.blocks)
+            .all(|block| !matches!(block.term, Terminator::RaiseType { .. })),
+        "{:?}",
+        module.module
+    );
+    // A chain: one kind test on the unproved leaf, then the concatenations
+    // of its result with the literals.
+    let module = one_dynamic_concatenation("d = {\"k\": 1}\n? \"a\" + d[\"k\"] + \"b\"\n");
+    let additions = module
+        .module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instrs)
+        .filter(|instruction| {
+            matches!(
+                &instruction.op,
+                Op::DynBinop {
+                    op: azro_ir::OperatorCode::Add,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        additions, 2,
+        "two concatenations, the first one alone dynamic"
+    );
+}
+
+/// The argument of a parameter annotated `str` that the analysis does not
+/// prove stays refused (D5; AZ-0324): the callee reads the parameter as a
+/// string box without a test, so the dynamic concatenation admits nothing
+/// for it.
+#[test]
+fn unproven_argument_stays_refused() {
+    let source = format!(
+        "{STR_CALLEE}fn g():\n    d = {{\"k\": 1}}\n    f(d[\"k\"])\n    \
+                         ? \"x\" + d[\"k\"]\n    return 1\n? g()\n"
+    );
+    let diagnostic = refused_in(&source, "g");
     assert_eq!(
         (diagnostic.line, diagnostic.column),
-        (9, 13),
+        (5, 7),
         "{diagnostic:?}"
     );
     assert!(
-        diagnostic.message.contains(
-            "the left operand of `+`, defined by the parameter of block b1, which an edge from \
-             block b8 reaches with a value that is not a string box"
+        diagnostic.message.starts_with(
+            "argument 1 of `f`, a `dynamic` value for a parameter annotated `str`: defined by \
+             `dict.get` at 5:7, which is not a string on every path of the function"
         ),
         "{}",
         diagnostic.message
     );
-}
-
-/// The parameter of the function is never a string box for the analysis: a
-/// box parameter of a lambda concatenated with a string is refused, the text
-/// naming a parameter of the function.
-#[test]
-fn a_parameter_of_a_lambda_is_refused_as_an_operand_of_a_concatenation() {
-    let source = "g = (x) => x + \"!\"\n";
-    let diagnostics = refusals(source);
-    assert!(
-        diagnostics.iter().any(|diagnostic| diagnostic
-            .message
-            .contains("defined by a parameter of the function")),
-        "{diagnostics:?}"
+    // Without the argument, the same function translates: the concatenation
+    // is dynamic.
+    one_dynamic_concatenation(
+        "fn g():\n    d = {\"k\": 1}\n    ? \"x\" + d[\"k\"]\n    return 1\n? g()\n",
     );
 }
 
-/// The refusal of the translation replaces the one of the lowering on an
-/// ordinary file: the Typed IR the lowering refuses is never built, so no
-/// `dyn.binop AZOP_ADD` of the refused programs reaches it.
+/// The concatenation inside a `mem explicit` function stays refused with
+/// E-MEM-MANAGED (D5): it creates a managed object, which the call path of
+/// such a function holds none of, so no kind test and no service of the
+/// concatenation enters it. A box operand is refused there before the `+` (a
+/// managed read, or a parameter annotated `str`), so the rule is read on two
+/// literals.
 #[test]
-fn no_refused_program_builds_its_addition_of_two_boxes() {
-    for source in [
-        "xs = [\"a\"]\n? \"x\" + xs[0]\n",
-        "d = {\"k\": 1}\n? d[\"k\"] + \"x\"\n",
+fn unproven_explicit_stays_refused() {
+    let source = "fn f() mem explicit:\n    ? \"a\" + \"b\"\n";
+    let diagnostic = refused_in(source, "f");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (2, 7),
+        "{diagnostic:?}"
+    );
+    for part in [
+        "the concatenation of two strings with `+` or `+=`, which creates a managed object",
+        "a `mem explicit` function creates no managed object",
+        "E-MEM-MANAGED",
     ] {
         assert!(
-            translated(source).is_err(),
-            "{source:?}: the translation refuses the concatenation"
+            diagnostic.message.contains(part),
+            "{:?} does not name {part:?}",
+            diagnostic.message
         );
     }
+}
+
+/// A refused program builds no `dyn.binop AZOP_ADD` for the form the refusal
+/// names: the Typed IR the lowering refuses is never built. The argument is
+/// refused; the concatenation with one unproved box builds its addition on
+/// the string arm of its kind test.
+#[test]
+fn no_refused_program_builds_its_addition_of_two_boxes() {
     let source = format!("{STR_CALLEE}? f([1])\n");
     assert!(
         translated(&source).is_err(),
         "the translation refuses the argument"
     );
+    one_dynamic_concatenation("xs = [\"a\"]\n? \"x\" + xs[0]\n");
+    one_dynamic_concatenation("d = {\"k\": 1}\n? d[\"k\"] + \"x\"\n");
 }
-
 /// The type of the `str` parameter is what decides the argument: a box given
 /// to a parameter of another type stays admitted, as `list.get` defines it.
 #[test]

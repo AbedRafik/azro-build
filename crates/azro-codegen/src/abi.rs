@@ -23,15 +23,15 @@ pub const PROGRAM_ENTRY: &str = "azro_program_main";
 /// module references it ([`ABI_VERSION_1`]), so a generated object does not
 /// link against a runtime of another major version.
 pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
-/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.6 since
-/// the string of a code point and the hexadecimal of an int R64 and R65
-/// (AZ-0342), after 1.5 for the code point of a string R63 (AZ-0325), after
-/// 1.4 for the methods of
-/// a string R60 to R62 (AZ-0171; the decision (542)), after 1.3 for the services of a string R52 to R55 (AZ-0164; the decisions
-/// (495) and (521)), 1.2 for R56 to R59 (AZ-0165) and 1.1 for the services
-/// R46 to R50 and the code 19 of the class (AZ-0158): each addition takes a
-/// minor version.
-pub const ABI_VERSION_1: i32 = 65542;
+/// `(major << 16) | minor`, the value of `azro_abi_version_1` (7): 1.7 since
+/// the type error of two operand boxes R10 (AZ-0343), after 1.6 for the string
+/// of a code point and the hexadecimal of an int R64 and R65 (AZ-0342), 1.5
+/// for the code point of a string R63 (AZ-0325), 1.4 for the methods of a
+/// string R60 to R62 (AZ-0171; the decision (542)), 1.3 for the services of a
+/// string R52 to R55 (AZ-0164; the decisions (495) and (521)), 1.2 for R56 to
+/// R59 (AZ-0165) and 1.1 for the services R46 to R50 and the code 19 of the
+/// class (AZ-0158): each addition takes a minor version.
+pub const ABI_VERSION_1: i32 = 65543;
 
 /// R3, `print` of one value; also the print of a managed string, whose box
 /// of kind `AZVK_STR` the service reads through its handle (rule M7).
@@ -42,6 +42,18 @@ pub const R5_FLOOR_DIV_I64: &str = "azro_num_floor_div_i64";
 pub const R6_REM_I64: &str = "azro_num_rem_i64";
 /// R7, raise an error the lowering detects itself.
 pub const R7_RAISE: &str = "azro_err_raise";
+/// R10, the type error of an operation on two operand boxes (6.3):
+/// `azro_status_t azro_err_type(azro_thread_t* ctx, int32_t op, const
+/// azro_value_t* l, const azro_value_t* r)`. The compiler proved the
+/// operator `op` invalid for the kinds of `l` and `r`; generated code has
+/// evaluated both operands and calls R10, which stores the code 8 with the
+/// detail the retired interpreter composed and returns the code: it never
+/// returns `AZ_OK`. For a unary operator `r` is null. The dynamic
+/// concatenation (AZ-0343) calls it on the arm of its kind test that is not
+/// a string.
+pub const R10_ERR_TYPE: &str = "azro_err_type";
+/// The LLVM declaration of R10, as the lowering emits it (6.2).
+pub const R10_DECLARE: &str = "declare i32 @azro_err_type(ptr, i32, ptr, ptr)";
 /// R17, the lexicographic comparison of two static strings by their borrowed
 /// pair of address and byte length: `-1`, 0 or 1 in an `i64`. The design of
 /// the ABI lists its prototype in 6.2 and describes it in 6.3.
@@ -483,6 +495,41 @@ pub const fn kind_code(kind: Kind) -> u64 {
     }
 }
 
+/// The number of an operator code of 6.1, in the ABI's numbering (the table
+/// of `AZOP_*`: the arithmetic, then the comparisons, `in` and `is`, then the
+/// three unary operators).
+#[must_use]
+pub const fn operator_code(code: azro_ir::OperatorCode) -> i32 {
+    use azro_ir::OperatorCode;
+    match code {
+        OperatorCode::Add => 1,
+        OperatorCode::Sub => 2,
+        OperatorCode::Mul => 3,
+        OperatorCode::Div => 4,
+        OperatorCode::FloorDiv => 5,
+        OperatorCode::Mod => 6,
+        OperatorCode::Pow => 7,
+        OperatorCode::Eq => 8,
+        OperatorCode::Ne => 9,
+        OperatorCode::Lt => 10,
+        OperatorCode::Le => 11,
+        OperatorCode::Gt => 12,
+        OperatorCode::Ge => 13,
+        OperatorCode::BitAnd => 14,
+        OperatorCode::BitOr => 15,
+        OperatorCode::BitXor => 16,
+        OperatorCode::Shl => 17,
+        OperatorCode::Shr => 18,
+        OperatorCode::In => 19,
+        OperatorCode::NotIn => 20,
+        OperatorCode::Is => 21,
+        OperatorCode::IsNot => 22,
+        OperatorCode::Neg => 23,
+        OperatorCode::Not => 24,
+        OperatorCode::BitNot => 25,
+    }
+}
+
 /// The number of an error code of 6.1, in the ABI's numbering.
 #[must_use]
 pub const fn error_code(code: ErrorCode) -> i32 {
@@ -688,7 +735,45 @@ mod tests {
         assert_eq!(R64_DECLARE, "declare i32 @azro_int_chr(ptr, ptr, ptr)");
         assert_eq!(R65_INT_HEX, "azro_int_hex");
         assert_eq!(R65_DECLARE, "declare i32 @azro_int_hex(ptr, ptr, ptr)");
-        assert_eq!(ABI_VERSION_1, 65542);
+        // R10 (AZ-0343): the marker 1.7.
+        assert_eq!(ABI_VERSION_1, 65543);
+        assert_eq!(R10_ERR_TYPE, "azro_err_type");
+        assert_eq!(
+            R10_DECLARE,
+            "declare i32 @azro_err_type(ptr, i32, ptr, ptr)"
+        );
+        // The operator codes follow the table of 6.1.
+        let codes: Vec<i32> = [
+            azro_ir::OperatorCode::Add,
+            azro_ir::OperatorCode::Sub,
+            azro_ir::OperatorCode::Mul,
+            azro_ir::OperatorCode::Div,
+            azro_ir::OperatorCode::FloorDiv,
+            azro_ir::OperatorCode::Mod,
+            azro_ir::OperatorCode::Pow,
+            azro_ir::OperatorCode::Eq,
+            azro_ir::OperatorCode::Ne,
+            azro_ir::OperatorCode::Lt,
+            azro_ir::OperatorCode::Le,
+            azro_ir::OperatorCode::Gt,
+            azro_ir::OperatorCode::Ge,
+            azro_ir::OperatorCode::BitAnd,
+            azro_ir::OperatorCode::BitOr,
+            azro_ir::OperatorCode::BitXor,
+            azro_ir::OperatorCode::Shl,
+            azro_ir::OperatorCode::Shr,
+            azro_ir::OperatorCode::In,
+            azro_ir::OperatorCode::NotIn,
+            azro_ir::OperatorCode::Is,
+            azro_ir::OperatorCode::IsNot,
+            azro_ir::OperatorCode::Neg,
+            azro_ir::OperatorCode::Not,
+            azro_ir::OperatorCode::BitNot,
+        ]
+        .into_iter()
+        .map(operator_code)
+        .collect();
+        assert_eq!(codes, (1..=25).collect::<Vec<i32>>());
         // The conversions of the built-ins (AZ-0165): R56 to R59.
         assert_eq!(R56_DICT_KEYS, "azro_dict_keys");
         assert_eq!(R56_DECLARE, "declare i32 @azro_dict_keys(ptr, ptr, ptr)");

@@ -517,6 +517,9 @@ struct Abi<'ctx> {
     str_parse_float: Option<FunctionValue<'ctx>>,
     err_restore: Option<FunctionValue<'ctx>>,
     err_raise_value: Option<FunctionValue<'ctx>>,
+    /// R10, the type error of two operand boxes (AZ-0343): declared for every
+    /// module, since a `raise.type` is lowered through it.
+    err_type: Option<FunctionValue<'ctx>>,
     /// R16, the annotation check (AZ-0099, slice 4b).
     type_check: FunctionValue<'ctx>,
     /// R23 to R27, the services of the list (AZ-0099, slice 4b).
@@ -1160,6 +1163,7 @@ impl<'ctx> Abi<'ctx> {
             str_parse_float: None,
             err_restore: None,
             err_raise_value: None,
+            err_type: None,
             list_has,
             is_same,
             value_eq,
@@ -1649,6 +1653,22 @@ pub fn lower_module_with_role<'ctx>(
             None,
         ));
     }
+    // R10 (AZ-0343), the type error of two operand boxes, declared for every
+    // module: the lowering of a `raise.type` names it.
+    abi.err_type = Some(module.add_function(
+        abi::R10_ERR_TYPE,
+        Abi::fn_type(
+            &abi.void,
+            &[
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+                BasicTypeEnum::IntType(abi.i32),
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+                BasicTypeEnum::PointerType(context.ptr_type(inkwell::AddressSpace::default())),
+            ],
+            Some(BasicTypeEnum::IntType(abi.i32)),
+        ),
+        None,
+    ));
     // R42 to R44 (AZ-0157), declared for every module.
     abi.err_take = Some(module.add_function(
         ERR_TAKE,
@@ -8763,11 +8783,55 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                     .map_err(|error| self.llvm(position, error))?;
                 self.raising_terminator_return(position, "raise.value", label)?
             }
-            Terminator::RaiseType { .. } | Terminator::RaiseUndefined { .. } => {
+            // `raise.type O %l, %r` calls R10 (AZ-0343): the type error of an
+            // operation the compiler proved invalid for the kinds of its two
+            // operand boxes, with the text of the retired interpreter. Both
+            // boxes are stored to slots of the entry block so that their
+            // addresses can be passed (4.3), as the concatenation stores its
+            // operands; the operator travels as its code of 6.1. R10 never
+            // returns `AZ_OK` (6.3: it always raises), so the status needs no
+            // test against `AZ_OK`: the error return follows the call, as it
+            // follows the `raise` of a code, and releases every handle the
+            // function registered (rule M5). A unary operator passes no
+            // right operand: a null pointer.
+            Terminator::RaiseType { op, lhs, rhs, .. } => {
+                let Val::Box(left) = self.value(lhs)? else {
+                    return Err(self.internal(position, "raise.type takes a box"));
+                };
+                let right = match rhs {
+                    Some(rhs) => {
+                        let Val::Box(right) = self.value(rhs)? else {
+                            return Err(self.internal(position, "raise.type takes two boxes"));
+                        };
+                        Some(right)
+                    }
+                    None => None,
+                };
+                let left_slot = self.box_slot(left, "raise.type.l.", position)?;
+                let code = self.abi.i32.const_int(abi::operator_code(*op) as u64, true);
+                let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                    vec![self.ctx().into(), code.into(), left_slot.into()];
+                match right {
+                    Some(right) => {
+                        let right_slot = self.box_slot(right, "raise.type.r.", position)?;
+                        arguments.push(right_slot.into());
+                    }
+                    None => arguments.push(self.abi.ptr.const_null().into()),
+                }
+                let service = self
+                    .abi
+                    .err_type
+                    .ok_or_else(|| self.internal(position, "R10 is not declared"))?;
+                self.builder
+                    .build_call(service, &arguments, "")
+                    .map_err(|error| self.llvm(position, error))?;
+                self.raising_terminator_return(position, "raise.type", label)?
+            }
+            Terminator::RaiseUndefined { .. } => {
                 return Err(unsupported(
                     position,
                     terminator_text(terminator),
-                    "R10 and R14 are not part of the minimal runtime of this slice",
+                    "R14 is not part of the minimal runtime of this slice",
                 ));
             }
         }

@@ -780,6 +780,69 @@ mod scenarios {
         });
     }
 
+    /// The dynamic concatenation (AZ-0343; D4 of the plan of the dynamic
+    /// values): a function called 1,000 times tests the kind byte of its
+    /// unproved operand, concatenates through R18 on the string arm and
+    /// releases the handle of the result through R19 at its exit, as the plan
+    /// of the releases makes every exit do; on another kind it raises through
+    /// R10, which roots nothing. The root structure of the thread ends at its
+    /// count before the calls: no handle of a result stays rooted and none is
+    /// released twice (the error 7 of R19).
+    #[test]
+    fn dynamic_concat_releases() {
+        in_child_process("dynamic_concat_releases", || {
+            let mut ctx = bound(HEAP_BYTES);
+            let before = ctx.roots().live_slots();
+            let left = static_box(b"x");
+            let string = static_box(b"ab");
+            let int = crate::AzroValue {
+                meta: u64::from(crate::kind::INT),
+                payload: 1,
+            };
+            for n in 0..1000 {
+                let operand = if n % 2 == 0 { &string } else { &int };
+                // The kind test of the string arm: `AZVK_STR_STATIC` or
+                // `AZVK_STR` (3.3 of the ABI; the lowering reads the kind byte
+                // alone).
+                if matches!(operand.kind(), crate::kind::STR_STATIC | crate::kind::STR) {
+                    let (status, out) = concat_boxes(&mut ctx, &left, operand);
+                    assert_eq!(status, err::OK, "the string arm concatenates");
+                    assert_eq!(bytes_of_box(&mut ctx, &out), b"xab");
+                    assert_eq!(ctx.roots().live_slots(), before + 1, "the result is rooted");
+                    // The exit of the function releases the handle once.
+                    // SAFETY: `ctx` is live and owned by this scenario.
+                    unsafe {
+                        assert_eq!(
+                            crate::azro_rt_release_handle(&mut *ctx, out.payload),
+                            err::OK
+                        );
+                    }
+                } else {
+                    // The other arm: R10 raises the type error, and the exit
+                    // releases the slot of the concatenation, which ran not
+                    // and holds no handle.
+                    // SAFETY: `ctx` is live and owned by this scenario; the
+                    // boxes are local.
+                    let status =
+                        unsafe { crate::azro_err_type(&mut *ctx, crate::op::ADD, &left, operand) };
+                    assert_eq!(status, err::TYPE);
+                    assert_eq!(
+                        ctx.text,
+                        "type error: unsupported operator on str and int: Add"
+                    );
+                    // SAFETY: `ctx` is live and owned by this scenario.
+                    unsafe {
+                        assert_eq!(crate::azro_rt_release_handle(&mut *ctx, 0), err::OK);
+                    }
+                    // A program would end with the error; the scenario goes on.
+                    ctx.pending_error = err::OK;
+                }
+                assert_eq!(ctx.roots().live_slots(), before, "iteration {n}");
+            }
+            assert_eq!(ctx.pending_error, err::OK);
+        });
+    }
+
     /// R18 on a static and a managed string, in both orders: the managed
     /// operand is read through its handle, also after a forced collection has
     /// moved it, and the operand itself is unchanged.
