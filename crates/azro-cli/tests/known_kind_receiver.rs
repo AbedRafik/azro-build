@@ -2,8 +2,10 @@
 //! translation knows to hold no instance is compiled as `instance.call`
 //! (R50): the program builds, the lines before the call print, and the call
 //! raises the error 19 at run time with the text the runtime uses for a
-//! method a kind does not have. With the feature `llvm23-1` the programs run
-//! natively; without it nothing runs.
+//! method a kind does not have. A receiver the IR states to be of another
+//! managed kind — a list, a dict, a class box, a built string — follows the
+//! same path since AZ-0358 (the decision (B-69)). With the feature `llvm23-1`
+//! the programs run natively; without it nothing runs.
 #![cfg(feature = "llvm23-1")]
 
 use std::fs;
@@ -71,5 +73,36 @@ fn the_arguments_are_evaluated_before_the_call_raises() {
         "fn side()\n    ? \"argument\"\n    return 1\nn = 2\n? n.foo(side(), side())\n",
         "argument\nargument\n",
         "attribute `foo` not found on `int`",
+    );
+}
+
+/// A receiver the IR states to be of another managed kind is called through
+/// R50 the same way (AZ-0358, the decision (B-69)): the box is its receiver
+/// already, and the error 19 names the kind — the class, for a class box.
+#[test]
+fn a_method_call_on_a_receiver_of_a_stated_managed_kind_raises_the_error_19() {
+    raises_error_19(
+        "dict",
+        "d = {}\n? \"start\"\n? d.upper()\n",
+        "start\n",
+        "attribute `upper` not found on `dict`",
+    );
+    raises_error_19(
+        "list",
+        "xs = [1]\n? xs.push(2)\n",
+        "",
+        "attribute `push` not found on `list`",
+    );
+    raises_error_19(
+        "built-string",
+        "? (\"a\" + \"b\").lower()\n",
+        "",
+        "attribute `lower` not found on `str`",
+    );
+    raises_error_19(
+        "class",
+        "class K\n    pass\n? K.foo()\n",
+        "",
+        "attribute `foo` not found on `K`",
     );
 }
