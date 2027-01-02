@@ -295,7 +295,8 @@ fn what_stays_refused_is_refused_by_name() {
             "the operator `>` on a boxed value",
         ),
         // The membership on a box of a kind the translation does not know.
-        ("d = {\"a\": 1}\n? 1 in d[\"a\"]\n", "`in`"),
+        // `1 in d["a"]`, a box on the right, is admitted since AZ-0354:
+        // `dyn.binop AZOP_IN` decides at run time through R12.
     ] {
         let diagnostic = refused(source);
         assert!(

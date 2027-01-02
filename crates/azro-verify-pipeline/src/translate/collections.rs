@@ -851,13 +851,7 @@ impl<'a> Builder<'a> {
                 // knows to be none of a dict, a list, a tuple or a string is
                 // read by R12 at run time, with no kind test; a scalar on
                 // the right keeps the refusal of the operator.
-                if self.is_box(&rhs) {
-                    if self.explicit {
-                        return Err(Outside::new(
-                            &managed_refusal("`in` on a box", "value of the managed heap"),
-                            span,
-                        ));
-                    }
+                if !self.explicit && self.is_box(&rhs) {
                     let element = self.element_box(left, script)?;
                     let code = if op == BinOp::In {
                         OperatorCode::In

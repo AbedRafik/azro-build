@@ -714,13 +714,11 @@ impl<'a> Builder<'a> {
             // unboxed through R16, and R12 decides at run time by the kinds.
             // The comparisons keep their form (the slice 4b of the plan).
             if let Some(code) = dynamic_code(op) {
-                if self.explicit {
-                    return Err(Outside::new(
-                        &managed_refusal("the arithmetic on a box", "value of the managed heap"),
-                        span,
-                    ));
-                }
-                if self.is_box(&lhs) || self.is_box(&rhs) {
+                // Inside a `mem explicit` function the arithmetic keeps its
+                // unboxing (the path of the base): a dynamic operation is a
+                // call of a service of the runtime, which the call path of
+                // such a function holds none of.
+                if !self.explicit && (self.is_box(&lhs) || self.is_box(&rhs)) {
                     let lhs = if self.is_box(&lhs) {
                         lhs
                     } else {

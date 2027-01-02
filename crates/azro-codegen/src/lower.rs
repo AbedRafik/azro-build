@@ -3394,6 +3394,25 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             self.handle_slots.push(slot);
             self.handle_of.insert(id, slot);
         }
+        // The result of an arithmetic `dyn.binop` (AZ-0354, B-74): R12 builds
+        // a string for two string operands, so the plan gives it a slot; an
+        // `int`, a `float` or a `bool` stores no handle there.
+        let operations: Vec<&'f str> = function
+            .blocks
+            .iter()
+            .flat_map(|block| block.instrs.iter())
+            .filter(|instruction| {
+                matches!(&instruction.op, Op::DynBinop { op, .. } if !op.is_comparison())
+            })
+            .filter_map(|instruction| instruction.result.as_ref())
+            .map(ValueId::as_str)
+            .filter(|id| !concatenations.contains(id))
+            .collect();
+        for id in operations {
+            let slot = self.entry_handle_slot("binop.handle.")?;
+            self.handle_slots.push(slot);
+            self.handle_of.insert(id, slot);
+        }
         // The slot of the handle of every `list.new` and `list.get` (AZ-0099,
         // slice 4b), created before any block lowers: the creation roots the
         // list, a read roots a reference element, and every exit releases
@@ -4435,7 +4454,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         // R12 builds a string for two string operands (B-74): the plan of the
         // releases gives the result a slot, and the handle it carries (none
         // for a number or a `bool`) is stored there for the exits to release.
-        if let Some(&slot) = self.handle_of.get(name) {
+        let key = defined.map_or("", ValueId::as_str);
+        if let Some(&slot) = self.handle_of.get(key) {
             self.release_before_store(defined, slot, position)?;
             let handle = self.carried_handle(boxed, position)?;
             self.builder
@@ -7545,7 +7565,11 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             // lowering tests no kind. A `+` the plan does not prove a
             // concatenation reaches this arm too: R12 raises the code 14 for
             // two strings.
-            Op::DynBinop { op, lhs, rhs } => {
+            Op::DynBinop { op, lhs, rhs }
+                if !(matches!(op, OperatorCode::Add)
+                    && self.plan.strings.contains(lhs.as_str())
+                    && self.plan.strings.contains(rhs.as_str())) =>
+            {
                 let value = self.dynamic_binop(result, *op, lhs, rhs, &name, position)?;
                 define(self, value);
             }

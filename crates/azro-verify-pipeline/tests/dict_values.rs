@@ -233,26 +233,27 @@ fn a_callee_annotated_dict_gives_a_dict_the_translation_knows() {
     assert!(ops.contains(&"list.len".to_owned()), "{ops:?}");
 }
 
-/// Two values read from a dict add as ints: each is unboxed to `int` and the
-/// lowering checks its kind through R16 (the corpus case
+/// Two values read from a dict add through R12 (AZ-0354): the addition is a
+/// `dyn.binop` on the two boxes, with no unboxing through R16; the service
+/// decides at run time that two `int` boxes add (the corpus case
 /// `dict_multi_key_lookups` sums three reads).
 #[test]
-fn two_values_read_from_a_dict_add_through_two_unboxes() {
+fn two_values_read_from_a_dict_add_through_r12() {
     let module = translated("d = {\"a\": 1, \"b\": 2}\n? d[\"a\"] + d[\"b\"]\n");
     let unboxes = module.functions[0].blocks[0]
         .instrs
         .iter()
         .filter(|instruction| matches!(instruction.op, Op::Unbox { .. }))
         .count();
-    assert_eq!(unboxes, 2);
+    assert_eq!(unboxes, 0);
     let adds = module.functions[0].blocks[0]
         .instrs
         .iter()
         .filter(|instruction| {
             matches!(
                 instruction.op,
-                Op::Binary {
-                    op: BinaryOp::IAdd,
+                Op::DynBinop {
+                    op: OperatorCode::Add,
                     ..
                 }
             )
