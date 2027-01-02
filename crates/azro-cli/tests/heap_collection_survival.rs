@@ -31,9 +31,16 @@ fn checksum() -> (u64, u64) {
 }
 
 /// The program built and run with `heap` and the report of the collections:
-/// its status, its output and its error.
+/// its status, its output and its error. Each run builds in a folder of its
+/// own: the tests of this file run in parallel, and a run removes its folder
+/// when it ends.
 fn run(heap: &str) -> (Option<i32>, String, String) {
-    let dir = std::env::temp_dir().join(format!("azroc-heap-collection-{}", std::process::id()));
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "azroc-heap-collection-{run}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("the temporary directory");
     let source = std::fs::read_to_string(program()).expect("the program");
