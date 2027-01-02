@@ -82,8 +82,21 @@ fn a_shift_whose_count_is_not_a_constant_in_the_range_is_refused_by_name() {
     refused_count("? 1 >> -1\n", 1, 3);
     refused_count("? 1 << (2 + 3)\n", 1, 3);
     refused_count("? 1 << (64 - 1)\n", 1, 3);
-    refused_count("xs = [3]\n? 1 << xs[0]\n", 2, 3);
-    refused_count("xs = [3]\n? xs[0] << 1\n? 1 << xs[0]\n", 3, 3);
+    // A count that is a box the analysis does not prove is a dynamic shift
+    // since AZ-0354: R12 raises the code 9 at run time for a count outside
+    // 0 to 63 (the rule 3.4 of the ABI), with no refusal by name.
+    assert_eq!(
+        rows(&text("xs = [3]\n? 1 << xs[0]\n"), "dyn.binop AZOP_SHL").len(),
+        1
+    );
+    assert_eq!(
+        rows(
+            &text("xs = [3]\n? xs[0] << 1\n? 1 << xs[0]\n"),
+            "dyn.binop AZOP_SHL"
+        )
+        .len(),
+        2
+    );
     refused_count("fn two() -> int:\n    2\n\n? 1 << two()\n", 4, 3);
     refused_count("fn two() -> int:\n    2\n\n? 1 >> two()\n", 4, 3);
     refused_count(
