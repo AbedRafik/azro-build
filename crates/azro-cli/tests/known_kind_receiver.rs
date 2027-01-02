@@ -4,8 +4,9 @@
 //! raises the error 19 at run time with the text the runtime uses for a
 //! method a kind does not have. A receiver the IR states to be of another
 //! managed kind — a list, a dict, a class box, a built string — follows the
-//! same path since AZ-0358 (the decision (B-69)). With the feature `llvm23-1`
-//! the programs run natively; without it nothing runs.
+//! same path since AZ-0358 (the decision (B-69)), and a tuple since AZ-0362
+//! (the decision (B-72)). With the feature `llvm23-1` the programs run
+//! natively; without it nothing runs.
 #![cfg(feature = "llvm23-1")]
 
 use std::fs;
@@ -104,5 +105,32 @@ fn a_method_call_on_a_receiver_of_a_stated_managed_kind_raises_the_error_19() {
         "class K\n    pass\n? K.foo()\n",
         "",
         "attribute `foo` not found on `K`",
+    );
+}
+
+/// A tuple receiver follows the path too (AZ-0362, the decision (B-72)): the
+/// refusal by name of the translation gives way to `instance.call`, so the
+/// program builds, the lines before the call print, and the call raises the
+/// error 19 with the name of the kind — on a name bound to a tuple, on a
+/// literal, and after its arguments were evaluated.
+#[test]
+fn a_method_call_on_a_tuple_raises_the_error_19_at_run_time() {
+    raises_error_19(
+        "tuple",
+        "t = (1, 2)\n? \"start\"\n? t.foo()\n",
+        "start\n",
+        "attribute `foo` not found on `tuple`",
+    );
+    raises_error_19(
+        "tuple-literal",
+        "? (1, 2).foo(1)\n",
+        "",
+        "attribute `foo` not found on `tuple`",
+    );
+    raises_error_19(
+        "tuple-arguments",
+        "fn side()\n    ? \"argument\"\n    return 1\nt = (1, 2)\n? t.foo(side())\n",
+        "argument\n",
+        "attribute `foo` not found on `tuple`",
     );
 }

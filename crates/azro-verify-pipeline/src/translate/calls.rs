@@ -73,13 +73,11 @@ impl<'a> Builder<'a> {
         // list the translation knows; `xs.map(f)` and `xs.filter(f)` (AZ-0066,
         // slice 1): the service R38 on a list the translation knows, once per
         // element; any other call whose callee is not a name stays outside the
-        // subset.
+        // subset. A tuple receiver is no longer refused by name here
+        // (AZ-0362, the decision (B-72)): the list forms refuse it as any
+        // receiver that is no list, and any other method reaches
+        // `instance_call`, where R50 raises the error 19 at run time.
         if let ExprKind::Attr { object, field } = &callee.node {
-            // A tuple has no method in the subset (AZ-0159): refused by name
-            // before the object is evaluated.
-            if self.executable() && self.is_tuple(object) {
-                return Err(Outside::new("a method call on a tuple", object.span));
-            }
             if self.executable() && field == "append" && kwargs.is_empty() && args.len() == 1 {
                 return self.list_append(object, &args[0], expr.span, script);
             }
