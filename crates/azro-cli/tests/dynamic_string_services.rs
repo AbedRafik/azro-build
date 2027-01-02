@@ -100,21 +100,21 @@ fn the_repetition_of_a_two_kind_binding_runs() {
     );
 }
 
-/// A comparison of a string with the other kind ends the program with the
-/// text of the retired interpreter and the status 1, after the output produced
-/// before it; the operands are named as the source writes them.
+/// A comparison of a string with the other kind of a two-kind binding ends the
+/// program with the text of the retired interpreter and the status 1, after the
+/// output produced before it; the operands are named as the source writes them.
 #[test]
 fn a_comparison_with_the_other_kind_raises_the_interpreters_text() {
     admitted(
         "compare_right",
-        "x = \"ab\"\nif 1\n    x = 1\nprint(\"start\")\nprint(x == \"ab\")\n",
+        "x = 1\nx = \"a\"\nfn f()\n    print(\"start\")\n    print(x == \"ab\")\nf()\n",
         "error: type error: unsupported operator on int and str: Eq\n",
         true,
         1,
     );
     admitted(
         "compare_left",
-        "x = \"ab\"\nif 1\n    x = 1\nprint(\"ab\" == x)\n",
+        "x = 1\nx = \"a\"\nfn f()\n    print(\"ab\" == x)\nf()\n",
         "error: type error: unsupported operator on str and int: Eq\n",
         true,
         1,

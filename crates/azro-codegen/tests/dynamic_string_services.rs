@@ -182,7 +182,7 @@ fn dynamic_string_services_run() {
     assert_eq!(out, "1\n");
     let (out, err, code) = run_source(
         "dynamic_string_services_compare",
-        "x = \"ab\"\nif 1\n    x = 1\nprint(\"start\")\nprint(x == \"ab\")\n",
+        "x = 1\nx = \"a\"\nfn f()\n    print(\"start\")\n    print(x == \"ab\")\nf()\n",
     );
     assert_eq!(code, Some(1), "{out}{err}");
     assert_eq!(out, "start\n");
