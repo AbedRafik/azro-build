@@ -1254,6 +1254,8 @@ fn raises(op: &Op) -> bool {
             | Op::StrParseFloat { .. }
             | Op::DynCall { .. }
             | Op::Print { .. }
+            // R12 returns a status (AZ-0354): a type error takes the error edge.
+            | Op::DynBinop { .. }
             | Op::DynUnop { .. }
             // R20 returns a status: a failed allocation takes the error edge.
             | Op::MemBlockAlloc { .. }
@@ -4415,8 +4417,12 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
     /// An arithmetic `dyn.binop` on two boxes (AZ-0354): R12 with the code of
     /// the operator and the two boxes stored to slots of the entry block; the
     /// status takes the error edge, as after every service, and the result is
-    /// the box R12 wrote. The result carries no handle: R12 answers an `int`,
-    /// a `float` or a `bool`.
+    /// the box R12 wrote. The result may carry a handle: R12 concatenates two
+    /// strings through R18 (B-74), and answers an `int`, a `float` or a
+    /// `bool` otherwise, boxes without a handle. The handle goes to the slot
+    /// of the result, after the release of the handle the slot holds (the
+    /// loop rule, AZ-0154): the release is followed by its store at once, as
+    /// for every maker.
     #[allow(clippy::too_many_arguments)]
     fn dynamic_binop(
         &mut self,
@@ -4457,8 +4463,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         // for a number or a `bool`) is stored there for the exits to release.
         let key = defined.map_or("", ValueId::as_str);
         if let Some(&slot) = self.handle_of.get(key) {
-            self.release_before_store(defined, slot, position)?;
             let handle = self.carried_handle(boxed, position)?;
+            self.release_before_store(defined, slot, position)?;
             self.builder
                 .build_store(slot, handle)
                 .map_err(|error| self.llvm(position, error))?;
@@ -4468,7 +4474,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
 
     /// `dyn.binop` of `in` or `not in` on a right operand the plan proves no
     /// string (AZ-0354): R12 answers a `bool` box, whose payload is the byte
-    /// the condition reads. A `not in` is negated there, by its code.
+    /// the condition reads. A `not in` asks R12 for `in` and negates the
+    /// answer by one `xor`, as the services R33 and R36 do (AZ-0343).
     fn membership_through_r12(
         &mut self,
         op: OperatorCode,
@@ -4477,7 +4484,8 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
-        let Val::Box(boxed) = self.dynamic_binop(None, op, lhs, rhs, "", position)? else {
+        let Val::Box(boxed) = self.dynamic_binop(None, OperatorCode::In, lhs, rhs, "", position)?
+        else {
             return Err(self.internal(position, "R12 answers a box for a membership"));
         };
         let payload = self
@@ -4485,11 +4493,18 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             .build_extract_value(boxed, 1, name)
             .map_err(|error| self.llvm(position, error))?
             .into_int_value();
-        Ok(Val::Bool(
-            self.builder
-                .build_int_compare(IntPredicate::NE, payload, self.abi.i64.const_zero(), name)
-                .map_err(|error| self.llvm(position, error))?,
-        ))
+        let answer = self
+            .builder
+            .build_int_compare(IntPredicate::NE, payload, self.abi.i64.const_zero(), name)
+            .map_err(|error| self.llvm(position, error))?;
+        if op == OperatorCode::In {
+            return Ok(Val::Bool(answer));
+        }
+        let negated = self
+            .builder
+            .build_xor(answer, self.abi.i1.const_int(1, false), name)
+            .map_err(|error| self.llvm(position, error))?;
+        Ok(Val::Bool(negated))
     }
 
     /// R5 or R6 on two ints, the result read only after the status is tested
@@ -7563,12 +7578,10 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
             }
             // The arithmetic codes of `dyn.binop` on two boxes (AZ-0354): one
             // call of R12, which decides by the kinds at run time; the
-            // lowering tests no kind. A `+` the plan does not prove a
-            // concatenation reaches this arm too: R12 raises the code 14 for
-            // two strings.
-            // A `+` on two boxes the plan proves string boxes is the
-            // concatenation R18 (D2 of the plan of the dynamic values); any
-            // other code on two boxes is one call of R12.
+            // lowering tests no kind. A `+` on two boxes the plan proves
+            // string boxes is the concatenation R18 (D2 of the plan of the
+            // dynamic values, B-77); any other code on two boxes is one call
+            // of R12, which concatenates two strings through R18 (B-74).
             Op::DynBinop { op, lhs, rhs } => {
                 let concatenation = matches!(op, OperatorCode::Add)
                     && self.plan.strings.contains(lhs.as_str())
