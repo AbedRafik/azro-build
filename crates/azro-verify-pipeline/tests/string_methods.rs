@@ -133,51 +133,76 @@ fn refused(source: &str, construct: &str, line: u32, column: u32) {
     );
 }
 
-/// A receiver of another kind is refused by name: the text names the method
-/// and the five, at the call.
+/// A receiver of another kind that holds no managed object (AZ-0353, the
+/// decision (B-63)): one of the five methods on it is boxed and called
+/// through R50, which raises the error 19 at run time. A receiver the IR
+/// states to be a list or a dict keeps the refusal of a call whose callee is
+/// not a name (the rule V16 e of the verifier).
 #[test]
-fn a_receiver_of_another_kind_is_refused_by_name() {
-    for (source, method, kind, line, column) in [
-        ("? 1.upper()\n", "upper", "an `int`", 1, 3),
-        ("? 1.5.split(\",\")\n", "split", "a `float`", 1, 3),
-        ("? true.contains(\"a\")\n", "contains", "a `bool`", 1, 3),
-        ("? [1, 2].find(1)\n", "find", "a list", 1, 3),
-        ("? {\"a\": 1}.repeat(2)\n", "repeat", "a dict", 1, 3),
-        ("xs = [1]\n? xs.upper()\n", "upper", "a list", 2, 3),
+fn a_receiver_of_another_kind_is_boxed_and_called_through_r50() {
+    for (source, method, line) in [
+        ("? 1.upper()\n", "upper", 1),
+        ("? 1.5.split(\",\")\n", "split", 1),
+        ("? true.contains(\"a\")\n", "contains", 1),
+        ("n = 2\n? n.foo()\n", "foo", 2),
+        ("x = null\n? x.foo()\n", "foo", 2),
     ] {
-        refused(
-            source,
-            &format!(
-                "the method `{method}` of a string on {kind}: the native subset answers `upper`, \
-                 `split`, `contains`, `find` and `repeat` on a receiver typed `str` alone"
-            ),
-            line,
-            column,
+        let text = text(source);
+        let call = results(&text, "instance.call");
+        assert_eq!(call.len(), 1, "{source:?}: {text}");
+        assert!(
+            call[0].contains(&format!("\"{method}\"")) && call[0].ends_with(&format!("@{line}:3")),
+            "{}",
+            call[0]
         );
+        assert!(text.contains("= box "), "{text}");
+        for form in ["str.upper", "str.split", "str.find"] {
+            assert!(results(&text, form).is_empty(), "{form}: {text}");
+        }
+    }
+    // The receiver is boxed before its arguments, and the call follows them.
+    let text = text("n = 2\n? n.split(\",\")\n");
+    let ops: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(" = "))
+        .map(|line| line.trim_start().split(' ').nth(2).unwrap_or(""))
+        .collect();
+    assert_eq!(
+        ops,
+        ["const.int", "box", "const.str", "box", "instance.call"],
+        "{text}"
+    );
+    for (source, line) in [
+        ("? [1, 2].find(1)\n", 1),
+        ("? {\"a\": 1}.repeat(2)\n", 1),
+        ("xs = [1]\n? xs.upper()\n", 2),
+        ("d = {\"k\": 1}\n? d.upper()\n", 2),
+    ] {
+        refused(source, "a call whose callee is not a name", line, 3);
     }
 }
 
-/// A method a string does not have is refused by name: the text names the
-/// method and the five.
+/// A method a string does not have follows the same path (AZ-0353): the
+/// string is boxed and R50 raises the error 19 at run time; no string form
+/// is built.
 #[test]
-fn a_method_a_string_does_not_have_is_refused_by_name() {
-    for (method, source) in [
-        ("lower", "? \"abc\".lower()\n"),
-        ("strip", "? \"abc\".strip()\n"),
-        ("replace", "? \"abc\".replace(\"a\", \"b\")\n"),
-        ("starts_with", "? \"abc\".starts_with(\"a\")\n"),
-        ("reverse", "? \"abc\".reverse()\n"),
-        ("push", "? \"abc\".push(\"a\")\n"),
+fn a_method_a_string_does_not_have_is_called_through_r50() {
+    for source in [
+        "? \"abc\".lower()\n",
+        "? \"abc\".strip()\n",
+        "? \"abc\".replace(\"a\", \"b\")\n",
+        "s = \"ab\"\n? s.reverse()\n",
     ] {
-        refused(
-            source,
-            &format!(
-                "the method `{method}` of a string: the native subset answers `upper`, `split`, \
-                 `contains`, `find` and `repeat` alone"
-            ),
-            1,
-            3,
+        let text = text(source);
+        let call = results(&text, "instance.call");
+        assert_eq!(call.len(), 1, "{source:?}: {text}");
+        assert!(
+            call[0].contains("= instance.call %t") && text.contains("= box "),
+            "{text}"
         );
+        for form in ["str.upper", "str.split", "str.find", "str.repeat"] {
+            assert!(results(&text, form).is_empty(), "{form}: {text}");
+        }
     }
 }
 

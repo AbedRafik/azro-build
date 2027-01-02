@@ -317,10 +317,17 @@ impl<'a> Builder<'a> {
     /// not state — R50 raises the error 19 for a kind that holds no such
     /// method. The class of `self` is unknown at compile time, an instance of
     /// the class or of a subclass, so no method call is resolved statically.
-    /// A receiver the translation knows to hold no instance keeps the refusal
-    /// of a call whose callee is not a name. `receiver` is the object of the
-    /// call, when the call evaluated it already (AZ-0171): it is never
-    /// evaluated twice.
+    /// A receiver of another kind the translation knows to hold no instance
+    /// (AZ-0353, the decision (B-63)) — an `int`, a `float`, a `bool`, a
+    /// static `str`, the null value, a function value — is boxed (`Op::Box`)
+    /// and the call reaches R50 the same way: the arguments are evaluated,
+    /// then the service raises the error 19 at run time with the text the
+    /// runtime uses for a method a kind does not have. A box the IR states to
+    /// be of another managed kind (a list, a dict, a tuple, a class box, a
+    /// built string) keeps the refusal of a call whose callee is not a name:
+    /// the rule V16 e of the verifier admits an instance form on no such box.
+    /// `receiver` is the object of the call, when the call evaluated it
+    /// already (AZ-0171): it is never evaluated twice.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn instance_call(
         &mut self,
@@ -335,11 +342,14 @@ impl<'a> Builder<'a> {
         if !self.executable() {
             return Err(Outside::new("a call whose callee is not a name", span));
         }
-        let instance = match receiver {
+        let receiver = match receiver {
             Some(instance) => instance,
             None => self.expr(object, script)?,
         };
-        if !self.instances.contains_key(&instance) && !self.unstated_box(&instance) {
+        if !self.instances.contains_key(&receiver)
+            && !self.unstated_box(&receiver)
+            && self.stated_other_kind(&receiver)
+        {
             return Err(Outside::new("a call whose callee is not a name", span));
         }
         if self.explicit {
@@ -351,6 +361,13 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
+        // A receiver that is no box (a scalar, a static `str`) is boxed
+        // once, before its arguments are evaluated; a box is taken as it is.
+        let instance = if self.is_box(&receiver) {
+            receiver
+        } else {
+            self.boxed(&receiver, span)
+        };
         // The class of the instance is known and is not that of `self`, which
         // may be a subclass: the method the class names binds the arguments by
         // its signature (AZ-0167), and R50 receives the full positional list.
@@ -394,7 +411,8 @@ impl<'a> Builder<'a> {
         }
         // A keyword argument is bound by the signature of a method alone: a
         // receiver whose method the translation does not know keeps the
-        // refusal of a call whose callee is not a name.
+        // refusal of a call whose callee is not a name (R50 takes the
+        // positional arguments alone).
         if !kwargs.is_empty() {
             return Err(Outside::new("a call whose callee is not a name", span));
         }
@@ -410,6 +428,17 @@ impl<'a> Builder<'a> {
             Type::Dynamic,
             span,
         ))
+    }
+    /// Whether `value` is a box the IR states to be of a managed kind other
+    /// than an instance (AZ-0353): a list, a dict, a tuple, a class box or a
+    /// built string. The rule V16 e of the verifier refuses an instance form
+    /// on such a box, so the translation keeps its refusal there.
+    fn stated_other_kind(&self, value: &ValueId) -> bool {
+        self.is_list(value)
+            || self.is_dict(value)
+            || self.tuples.contains(value)
+            || self.class_boxes.contains_key(value)
+            || self.built_strings.contains(value)
     }
     /// A class declared at the top level of the file (AZ-0158):
     /// `%c = class.new @K, [%b]`, the base read as the local of the body,

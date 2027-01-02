@@ -179,3 +179,40 @@ fn chr_and_hex_are_the_forms_of_an_int_box() {
     let explicit = "fn f() mem explicit -> int:\n    ? hex(255)\n    return 1\n? f()\n";
     assert!(refusal(explicit).contains("E-MEM-MANAGED"));
 }
+
+/// The result of `chr(n)` and of `hex(n)` is a built string (AZ-0350, the
+/// decision (B-60)): `ord` and `len` of it, the concatenation with it, its
+/// interpolation, its comparison with a string and its passage to a parameter
+/// annotated `str` are admitted by the translation and pass the verifier of
+/// the Typed IR, at the top level and inside a function. Before, the
+/// translation took the result for a box of no kind: `ord` of it was refused
+/// as the `ord` of a boxed value, and the string analysis refused the other
+/// forms.
+#[test]
+fn the_results_of_chr_and_hex_are_built_strings() {
+    for source in [
+        "? ord(chr(66))\n",
+        "? len(chr(233))\n",
+        "? ord(hex(65))\n",
+        "? len(hex(255))\n",
+        "? \"a\" + chr(65)\n",
+        "? hex(255) + \"a\"\n",
+        "? $\"{chr(65)}\"\n",
+        "? $\"n={hex(255)}\"\n",
+        "? chr(65) == \"A\"\n",
+        "? \"A\" != hex(65)\n",
+        "fn f(s: str)\n    ? s\nf(chr(65))\nf(hex(255))\n",
+        "fn g()\n    ? ord(chr(66))\n    ? len(hex(255))\n    ? \"a\" + chr(65)\n    \
+         ? $\"{hex(255)}\"\n    ? chr(65) == \"A\"\n    return 0\ng()\n",
+    ] {
+        let module = translated(source)
+            .unwrap_or_else(|diagnostics| panic!("{source:?}: refused: {diagnostics:?}"));
+        verify_module(&module).unwrap_or_else(|error| panic!("{source:?}: {error}"));
+    }
+    // The two services are called once per form, on the box of the argument.
+    let module = translated("? ord(chr(66))\n? len(hex(255))\n").expect("translates");
+    assert_eq!(count(&module, "IntChr"), 1);
+    assert_eq!(count(&module, "IntHex"), 1);
+    assert_eq!(count(&module, "StrOrd"), 1);
+    assert_eq!(count(&module, "StrLen"), 1);
+}
