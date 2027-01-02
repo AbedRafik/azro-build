@@ -108,7 +108,8 @@ impl<'a> Builder<'a> {
                 return Ok(());
             }
             let at = self.point();
-            self.one_statement(stmt, script)?;
+            let refused = self.one_statement(stmt, script);
+            self.refused_outside_it(stmt, refused)?;
             // A1: the two points of the statement, for the correspondence
             // with the positions of the ownership tables.
             if self.explicit {
@@ -125,6 +126,33 @@ impl<'a> Builder<'a> {
             }
         }
         Ok(())
+    }
+    /// The result `refused` of the translation of the statement `stmt` of the
+    /// module body: a refusal that stands outside the statement stands at
+    /// the statement, its text kept (AZ-0363; the decision (B-57)). The
+    /// helper of a default of a lambda written inside a function of the file
+    /// is translated where a call needs the default, and its refusal carries
+    /// the span of the default: inside the definition of the function, which
+    /// is no statement of the module body. The pass that settles the bindings
+    /// leaves the statement it refused out of the body it translates by that
+    /// span ([`crate::skip_statement_at`]): holding no statement, the span
+    /// kept the call in the body, the pass was refused again and published
+    /// no binding. At the statement the pass leaves the call out alone and
+    /// the other statements state their bindings; a default that reads a
+    /// name no binding defines stays refused by its cause, at the statement
+    /// of the module body that needs it. A refusal the statement holds, and
+    /// every refusal inside a function, keeps its span.
+    fn refused_outside_it(&self, stmt: &Stmt, refused: Result<(), Outside>) -> Result<(), Outside> {
+        match refused {
+            Err(outside)
+                if self.module_body
+                    && !(stmt.span.start <= outside.span.start
+                        && outside.span.end <= stmt.span.end) =>
+            {
+                Err(Outside::new(&outside.construct, stmt.span))
+            }
+            other => other,
+        }
     }
     /// The statements of a body that no path has to run: an arm of an `if`,
     /// the body of a loop. Every construct that translates such a body goes
