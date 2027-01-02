@@ -30,6 +30,8 @@ use azro_codegen::abi::R55_STR_REPEAT;
 use azro_codegen::abi::R60_STR_UPPER;
 use azro_codegen::abi::R61_STR_SPLIT;
 use azro_codegen::abi::R62_STR_FIND;
+use azro_codegen::abi::R64_INT_CHR;
+use azro_codegen::abi::R65_INT_HEX;
 use azro_codegen::compile_source;
 use azro_codegen::link::{c_compiler, link_executable, locate_runtime_staticlib};
 use azro_codegen::{CodegenError, CompileOptions, LoweringError, Optimization, compile_slice};
@@ -2377,6 +2379,38 @@ fn the_code_point_of_a_string_is_the_call_of_r63() {
     let text = &compiled.ir_before;
     assert!(text.contains("@azro_str_ord("), "{text}");
     let _ = std::fs::remove_dir_all(&options.out_dir);
+}
+
+/// AZ-0342: `int.chr` and `int.hex` are the calls of R64 and R65; each result
+/// is a managed string box whose handle the function releases at each of its
+/// exits, as `str.upper` is. The two services take the marker of the ABI to
+/// 1.6.
+#[test]
+fn the_string_of_a_code_point_and_of_an_int_are_the_calls_of_r64_and_r65() {
+    let _guard = lock();
+    let options = source::options("builtin_chr_hex_handles");
+    let compiled = compile_source(
+        "fn f(n)\n    ? chr(n)\n    ? hex(n)\nf(65)\n",
+        "builtin_chr_hex_handles",
+        &options,
+    )
+    .expect("the source compiles");
+    let text = &compiled.ir_before;
+    assert!(text.contains(&format!("@{R64_INT_CHR}(")), "{text}");
+    assert!(text.contains(&format!("@{R65_INT_HEX}(")), "{text}");
+    let f = function_text(text, "f");
+    // Two handle slots, one for each result: the return and the error edge
+    // release both; the exit of the check of the depth of the call at the
+    // entry, before a slot holds a handle, releases none; no exit releases
+    // one alone.
+    let exits = exits_of(f);
+    let early = exits.iter().filter(|(releases, ..)| *releases == 0).count();
+    let full = exits.iter().filter(|(releases, ..)| *releases == 2).count();
+    assert_eq!(early, 1, "one exit releases none:\n{f}");
+    assert!(full >= 2, "the return and the error edge:\n{f}");
+    assert_eq!(exits.len(), early + full, "never one alone:\n{f}");
+    let _ = std::fs::remove_dir_all(&options.out_dir);
+    assert_eq!(abi::ABI_VERSION_1, 65_542);
 }
 
 /// The releases among the blocks of `text` that do not return and empty a

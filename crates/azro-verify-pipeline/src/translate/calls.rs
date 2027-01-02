@@ -11,10 +11,10 @@ use azro_ir::{
 };
 
 use super::{
-    Builder, Collection, FILTER, FLOAT_CONVERSION, INT_CONVERSION, Imported, LEN, LIST, MAP, MATH,
-    MEM_MANAGED, ORD, Outside, PI, PRINT, RANGE, SQRT, STR_CONVERSION, SUM, Script, TYPE_NAME,
-    defaults, describe_expr, describe_type, file_imports, managed_boxed_call, managed_refusal,
-    names_of, quoted_list, verb_of,
+    Builder, CHR, Collection, FILTER, FLOAT_CONVERSION, HEX, INT_CONVERSION, Imported, LEN, LIST,
+    MAP, MATH, MEM_MANAGED, ORD, Outside, PI, PRINT, RANGE, SQRT, STR_CONVERSION, SUM, Script,
+    TYPE_NAME, defaults, describe_expr, describe_type, file_imports, managed_boxed_call,
+    managed_refusal, names_of, quoted_list, verb_of,
 };
 
 /// The constant of a literal the print service accepts and the fragment
@@ -303,6 +303,8 @@ impl<'a> Builder<'a> {
                 STR_CONVERSION => return self.str_conversion(args, expr.span, script),
                 TYPE_NAME => return self.type_conversion(args, expr.span, script),
                 ORD => return self.ord_conversion(args, expr.span, script),
+                CHR => return self.chr_conversion(args, expr.span, script),
+                HEX => return self.hex_conversion(args, expr.span, script),
                 _ => {}
             }
         }

@@ -350,6 +350,8 @@ fn op_uses(op: &Op) -> Vec<Use<'_>> {
         | Op::TypeName { operand }
         | Op::StrParseInt { operand }
         | Op::StrParseFloat { operand }
+        | Op::IntChr { operand }
+        | Op::IntHex { operand }
         | Op::MemBlockAlloc { value: operand, .. }
         | Op::MemBlockBorrow { owner: operand }
         | Op::MemBlockRead { pointer: operand }
@@ -584,6 +586,8 @@ fn op_name(op: &Op) -> String {
         Op::StrSplit { .. } => "str.split",
         Op::StrFind { .. } => "str.find",
         Op::StrOrd { .. } => "str.ord",
+        Op::IntChr { .. } => "int.chr",
+        Op::IntHex { .. } => "int.hex",
         Op::DictKeys { .. } => "dict.keys",
         Op::TypeName { .. } => "type.name",
         Op::StrParseInt { .. } => "str.parse_int",
@@ -735,6 +739,9 @@ fn row_result(op: &Op) -> Option<Type> {
         Op::StrUpper { .. } | Op::StrSplit { .. } => Some(Type::Dynamic),
         Op::StrFind { .. } => Some(Type::Int),
         Op::StrOrd { .. } => Some(Type::Int),
+        // The string of a code point and the hexadecimal of an int (AZ-0342)
+        // are string boxes.
+        Op::IntChr { .. } | Op::IntHex { .. } => Some(Type::Dynamic),
         // The conversions of the built-ins (AZ-0165): the keys of a dict, the
         // name of a kind, an `int` box and a `float` box are boxes.
         Op::DictKeys { .. }
@@ -1469,6 +1476,8 @@ fn raises(op: &Op) -> bool {
         | Op::StrSplit { .. }
         | Op::StrFind { .. }
         | Op::StrOrd { .. }
+        | Op::IntChr { .. }
+        | Op::IntHex { .. }
         | Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
@@ -2241,6 +2250,10 @@ fn operand_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                 | Op::TypeName { operand: value }
                 | Op::StrParseInt { operand: value }
                 | Op::StrParseFloat { operand: value }
+                // The string of a code point and the hexadecimal of an int
+                // (AZ-0342) take a box the service refuses by kind at run time.
+                | Op::IntChr { operand: value }
+                | Op::IntHex { operand: value }
                 | Op::DynUnop { operand: value, .. } => takes(operand(value, 1), A_BOX, is_box)?,
                 // The services of a string (AZ-0164) take a box for the
                 // string; a stated kind of another managed kind is V14.
@@ -2888,6 +2901,11 @@ fn list_forms(facts: &FnFacts) -> Result<(), VerifierError> {
                 }
                 Op::StrOrd { string } => {
                     takes_box(facts, Use::new(string, "the string"), &name, &position)?;
+                }
+                // The string of a code point and the hexadecimal of an int
+                // (AZ-0342) take a box of any kind the IR states.
+                Op::IntChr { operand } | Op::IntHex { operand } => {
+                    takes_box(facts, Use::new(operand, "the operand"), &name, &position)?;
                 }
                 Op::StrFind { string, needle } => {
                     takes_box(facts, Use::new(string, "the string"), &name, &position)?;

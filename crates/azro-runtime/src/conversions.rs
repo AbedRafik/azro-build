@@ -1,6 +1,8 @@
 //! R57 to R59, the conversions of the built-ins `type`, `int` and `float`
 //! (AZ-0165; the decision (497)): the name of the kind of a box, and the
-//! conversion of a string box to an `int` or a `float`.
+//! conversion of a string box to an `int` or a `float`; R64 and R65, the
+//! built-ins `chr` and `hex` (AZ-0342), the string box of the UTF-8 encoding
+//! of a code point and of the hexadecimal of an `int` box.
 
 use azro_diagnostics::RuntimeError;
 
@@ -256,5 +258,166 @@ fn float_box(value: f64) -> AzroValue {
     AzroValue {
         meta: u64::from(kind::FLOAT),
         payload: value.to_bits(),
+    }
+}
+
+/// R64: `azro_status_t azro_int_chr(azro_thread_t* ctx, const azro_value_t* n, azro_value_t* out)`
+/// (AZ-0342).
+///
+/// Writes to `*out`, on `AZ_OK` alone, the box `AZVK_STR` of a new managed
+/// string holding the UTF-8 encoding of the code point of the `int` box `*n`,
+/// built as R57 builds its result; the handle is the caller's, released through
+/// R19 on every exit. A code point outside `0..=0x10FFFF` or a surrogate is
+/// `AZ_ERR_VALUE` (9) with ``chr() arg out of range: <n>``; a box of another
+/// kind is `AZ_ERR_TYPE` (8) with ``expected int, got <type>``. A null `n` or
+/// `out` is `AZ_ERR_INTERNAL` (7). The service allocates on the managed heap
+/// and may collect (M3).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `n` points to a box borrowed
+/// for the call; `out` is a caller-owned 16-byte slot, written only on
+/// `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_int_chr(
+    ctx: *mut AzroThread,
+    n: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_int_chr", || {
+        let code_point = match int_of_box(ctx, "azro_int_chr", n) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_int_chr received a null out pointer")),
+            );
+        }
+        // A negative value, a surrogate and a value over `0x10FFFF` name no
+        // scalar value.
+        let scalar = u32::try_from(code_point).ok().and_then(char::from_u32);
+        let Some(scalar) = scalar else {
+            return set_error(
+                ctx,
+                err::VALUE,
+                RuntimeError::ValueError {
+                    msg: format!("chr() arg out of range: {code_point}"),
+                }
+                .to_string(),
+            );
+        };
+        match string_of(ctx, &scalar.to_string()) {
+            Ok(box_) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = box_ };
+                err::OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// R65: `azro_status_t azro_int_hex(azro_thread_t* ctx, const azro_value_t* n, azro_value_t* out)`
+/// (AZ-0342).
+///
+/// Writes to `*out`, on `AZ_OK` alone, the box `AZVK_STR` of a new managed
+/// string holding `0x` and the lowercase hexadecimal of the magnitude of the
+/// `int` box `*n`, a leading `-` for a negative value (`-0xff` for -255), built
+/// as R57 builds its result; the handle is the caller's, released through R19
+/// on every exit. A box of another kind is `AZ_ERR_TYPE` (8) with ``expected
+/// int, got <type>``. A null `n` or `out` is `AZ_ERR_INTERNAL` (7). The service
+/// allocates on the managed heap and may collect (M3).
+///
+/// # Safety
+///
+/// `ctx` is a live thread state of this runtime; `n` points to a box borrowed
+/// for the call; `out` is a caller-owned 16-byte slot, written only on
+/// `AZ_OK`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_int_hex(
+    ctx: *mut AzroThread,
+    n: *const AzroValue,
+    out: *mut AzroValue,
+) -> i32 {
+    guarded(ctx, "azro_int_hex", || {
+        let value = match int_of_box(ctx, "azro_int_hex", n) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!("azro_int_hex received a null out pointer")),
+            );
+        }
+        let text = if value < 0 {
+            format!("-0x{:x}", value.unsigned_abs())
+        } else {
+            format!("0x{:x}", value)
+        };
+        match string_of(ctx, &text) {
+            Ok(box_) => {
+                // SAFETY: `out` is the caller's 16-byte slot.
+                unsafe { *out = box_ };
+                err::OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// The `int` of the box `*n` for R64 and R65, or the code of the refusal it
+/// recorded: a null pointer, the all-zero box and a kind of the heap no box
+/// carries are an internal error; a box of another kind is the type error
+/// ``expected int, got <type>``, as R63 refuses a box of another kind.
+fn int_of_box(ctx: *mut AzroThread, service: &str, n: *const AzroValue) -> Result<i64, i32> {
+    // SAFETY: `n` is null or points to a box borrowed for the call.
+    let Some(value) = (unsafe { n.as_ref() }) else {
+        return Err(set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!("{service} received no box")),
+        ));
+    };
+    let kind = value.kind();
+    match kind {
+        kind::INT => Ok(value.payload as i64),
+        kind if kind == kind::INVALID || kind >= kind::LIST_STORAGE => Err(set_error(
+            ctx,
+            err::INTERNAL,
+            internal(format_args!(
+                "{service} received an invalid box of kind {kind}"
+            )),
+        )),
+        _ => {
+            // SAFETY: `ctx` is a live thread state of this runtime.
+            let ty = type_name_of(unsafe { &mut *ctx }, value);
+            Err(set_error(
+                ctx,
+                err::TYPE,
+                RuntimeError::TypeError {
+                    msg: format!("expected int, got {ty}"),
+                }
+                .to_string(),
+            ))
+        }
+    }
+}
+
+/// The managed string box of `text`, as R57 builds the name of a kind: built
+/// on the managed heap and rooted in a new handle of the calling thread.
+fn string_of(ctx: *mut AzroThread, text: &str) -> Result<AzroValue, i32> {
+    // SAFETY: `ctx` is a live thread state of this runtime.
+    let thread = unsafe { &mut *ctx };
+    match heap::new_string(thread, text.as_bytes()) {
+        Ok(string) => Ok(AzroValue {
+            meta: u64::from(kind::STR) | ((text.len() as u64) << 8),
+            payload: string.handle().bits(),
+        }),
+        Err(error) => Err(error.code()),
     }
 }

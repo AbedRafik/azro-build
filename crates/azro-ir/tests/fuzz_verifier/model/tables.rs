@@ -176,7 +176,9 @@ pub fn row_result(op: &Op) -> Option<Type> {
         Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
-        | Op::StrParseFloat { .. } => Some(Type::Dynamic),
+        | Op::StrParseFloat { .. }
+        | Op::IntChr { .. }
+        | Op::IntHex { .. } => Some(Type::Dynamic),
         Op::ErrCode => Some(Type::Int),
         Op::ListMap { .. } | Op::ListFilter { .. } => Some(Type::Dynamic),
         Op::ListLen { .. } | Op::StrLen { .. } | Op::StrFind { .. } | Op::StrOrd { .. } => {
@@ -229,6 +231,8 @@ pub fn raises(op: &Op) -> bool {
         | Op::StrSplit { .. }
         | Op::StrFind { .. }
         | Op::StrOrd { .. }
+        | Op::IntChr { .. }
+        | Op::IntHex { .. }
         | Op::DictKeys { .. }
         | Op::TypeName { .. }
         | Op::StrParseInt { .. }
@@ -303,7 +307,9 @@ pub fn produced_kind(op: &Op) -> Option<Kind> {
         | Op::StrSlice { .. }
         | Op::StrRepeat { .. }
         | Op::StrUpper { .. }
-        | Op::TypeName { .. } => Some(Kind::Str),
+        | Op::TypeName { .. }
+        | Op::IntChr { .. }
+        | Op::IntHex { .. } => Some(Kind::Str),
         _ => None,
     }
 }
@@ -390,7 +396,9 @@ pub fn operands(op: &Op) -> Vec<&ValueId> {
         Op::DictKeys { dict: operand }
         | Op::TypeName { operand }
         | Op::StrParseInt { operand }
-        | Op::StrParseFloat { operand } => vec![operand],
+        | Op::StrParseFloat { operand }
+        | Op::IntChr { operand }
+        | Op::IntHex { operand } => vec![operand],
         Op::DictGet { dict, key } | Op::DictHas { dict, key } => vec![dict, key],
         Op::ClassNew { base, .. } => base.iter().collect(),
         Op::InstanceNew { class, args } => std::iter::once(class).chain(args.iter()).collect(),

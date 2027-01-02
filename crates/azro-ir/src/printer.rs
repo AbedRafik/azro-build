@@ -274,6 +274,8 @@ fn op_text(op: &Op) -> String {
         }
         Op::StrFind { string, needle } => format!("str.find {string}, {needle}"),
         Op::StrOrd { string } => format!("str.ord {string}"),
+        Op::IntChr { operand } => format!("int.chr {operand}"),
+        Op::IntHex { operand } => format!("int.hex {operand}"),
         Op::DictKeys { dict } => format!("dict.keys {dict}"),
         Op::TypeName { operand } => format!("type.name {operand}"),
         Op::StrParseInt { operand } => format!("str.parse_int {operand}"),
