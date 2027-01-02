@@ -15,21 +15,22 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-/// `source` written as `dynamic_concat.az` in a temporary folder.
-fn program(source: &str) -> PathBuf {
-    let dir: PathBuf = std::env::temp_dir().join("azroc-dynamic-concat");
+/// `source` written as `name.az` in a temporary folder of its own (the tests run
+/// concurrently); its path.
+fn program(name: &str, source: &str) -> PathBuf {
+    let dir: PathBuf = std::env::temp_dir().join(format!("azroc-dynamic-concat-{name}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("the temporary folder is created");
-    let path = dir.join("dynamic_concat.az");
+    let path = dir.join(format!("{name}.az"));
     fs::write(&path, source).expect("the file is written");
     path
 }
 
 /// `azroc run` of `source`: its output, its error and its status.
-fn run(source: &str) -> (String, String, Option<i32>) {
+fn run(name: &str, source: &str) -> (String, String, Option<i32>) {
     let output = Command::new(env!("CARGO_BIN_EXE_azroc"))
         .arg("run")
-        .arg(program(source))
+        .arg(program(name, source))
         .stdin(Stdio::null())
         .output()
         .expect("`azroc` runs");
@@ -48,7 +49,10 @@ mod without_llvm {
     /// and the refusal of the build with its next step.
     #[test]
     fn nothing_runs_without_llvm_support() {
-        let (out, err, code) = run("d = {\"k\": \"b\"}\nprint(\"a\" + d[\"k\"])\n");
+        let (out, err, code) = run(
+            "without_llvm",
+            "d = {\"k\": \"b\"}\nprint(\"a\" + d[\"k\"])\n",
+        );
         assert_eq!(code, Some(1), "{err}");
         assert!(out.is_empty(), "{out}");
         assert!(err.starts_with(&common::llvm()), "{err}");
@@ -62,8 +66,10 @@ mod without_llvm {
 #[cfg(feature = "llvm23-1")]
 #[test]
 fn dynamic_concat_string() {
-    let (out, err, code) =
-        run("d = {\"k\": \"b\"}\nprint(\"a\" + d[\"k\"])\nprint(d[\"k\"] + \"c\")\n");
+    let (out, err, code) = run(
+        "string",
+        "d = {\"k\": \"b\"}\nprint(\"a\" + d[\"k\"])\nprint(d[\"k\"] + \"c\")\n",
+    );
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(err.is_empty(), "{err}");
     assert_eq!(out, "ab\nbc\n");
@@ -76,7 +82,10 @@ fn dynamic_concat_string() {
 #[cfg(feature = "llvm23-1")]
 #[test]
 fn dynamic_concat_int() {
-    let (out, err, code) = run("d = {\"k\": 1}\nprint(\"start\")\nprint(\"a\" + d[\"k\"])\n");
+    let (out, err, code) = run(
+        "int",
+        "d = {\"k\": 1}\nprint(\"start\")\nprint(\"a\" + d[\"k\"])\n",
+    );
     assert_eq!(code, Some(1), "{out}{err}");
     assert_eq!(out, "start\n");
     assert_eq!(
@@ -95,7 +104,7 @@ fn dynamic_concat_order() {
                   fn left() -> str:\n    print(\"left\")\n    return \"a\"\n\
                   fn right():\n    print(\"right\")\n    return \"k\"\n\
                   print(left() + d[right()])\n";
-    let (out, err, code) = run(source);
+    let (out, err, code) = run("order", source);
     assert_eq!(code, Some(1), "{out}{err}");
     assert_eq!(out, "left\nright\n");
     assert_eq!(

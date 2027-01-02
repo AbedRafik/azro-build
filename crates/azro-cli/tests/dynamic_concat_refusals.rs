@@ -91,7 +91,7 @@ fn unproven_argument_stays_refused() {
 /// on the first string, never with the concatenation.
 #[test]
 fn unproven_both_stays_refused() {
-    let path = program("both", "xs = [\"a\"]\nprint(xs[0] + xs[1])\n");
+    let path = program("both", "xs = [\"a\", \"b\"]\nprint(xs[0] + xs[1])\n");
     let (ok, stdout, stderr) = azroc(&["check", &path]);
     assert!(ok, "{stdout}{stderr}");
     #[cfg(feature = "llvm23-1")]
