@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use azro_codegen::units::{
     Diagnostic, E_ENTRY, E_IMPORT_UNRESOLVED, ImportKind, Program, W_IMPORT_CANDIDATES, discover,
+    shown,
 };
 
 /// A program under test: a folder of `.az` files, removed at the end.
@@ -68,24 +69,6 @@ impl Drop for Project {
     }
 }
 
-/// A path as the diagnostics write it: `/` between its parts, a leading
-/// `/` kept once.
-fn shown(path: &Path) -> String {
-    let mut text = String::new();
-    for component in path.components() {
-        let part = component.as_os_str().to_string_lossy();
-        if part == "/" {
-            text.push('/');
-        } else {
-            if !text.is_empty() && !text.ends_with('/') {
-                text.push('/');
-            }
-            text.push_str(&part);
-        }
-    }
-    text
-}
-
 /// The module names of the units, in the order of the program.
 fn names(program: &Program) -> Vec<&str> {
     program
@@ -95,7 +78,8 @@ fn names(program: &Program) -> Vec<&str> {
         .collect()
 }
 
-/// The code and the position of a diagnostic: `[E-…] at file:line:column`.
+/// The code and the position of a diagnostic: `[E-…] at file:line:column`,
+/// the file spelled as a diagnostic writes it ([`shown`]).
 fn described(diagnostic: &Diagnostic) -> String {
     format!(
         "[{}] at {}:{}:{}",
@@ -287,6 +271,38 @@ fn a_dotted_path_reads_folders_and_a_file() {
     assert_eq!(names(&program), ["a/b/c", "main"]);
     assert_eq!(program.units[0].path, Path::new("a/b/c.az"));
     assert_eq!(program.units[1].imports[0].segments, ["a", "b", "c"]);
+}
+
+/// One spelling of the path of a unit in every diagnostic of a build on
+/// every platform (AZ-0349): `/` between its folders, as the discovery
+/// writes it. The path is built with the separator of the platform, `\` on
+/// Windows, and a leading `/` is kept once.
+#[test]
+fn a_path_is_spelled_with_a_slash_between_its_folders_on_every_platform() {
+    let unit = Path::new("util").join("text.az");
+    assert_eq!(unit.components().count(), 2, "a folder and a file");
+    assert_eq!(shown(&unit), "util/text.az");
+
+    let deep = Path::new("a").join("b").join("c.az");
+    assert_eq!(shown(&deep), "a/b/c.az");
+
+    let absolute = Path::new("/").join(&deep);
+    assert_eq!(shown(&absolute), "/a/b/c.az");
+    assert_eq!(shown(Path::new("")), "");
+    assert_eq!(shown(Path::new("main.az")), "main.az");
+}
+
+/// On Windows the separator of the platform is `\`: a path written with it,
+/// as the discovery builds the path of a unit under the root, is spelled
+/// with `/`, and a drive prefix is kept as `C:/`.
+#[cfg(windows)]
+#[test]
+fn a_path_of_the_platform_is_spelled_with_a_slash_on_windows() {
+    assert_eq!(shown(Path::new(r"util\text.az")), "util/text.az");
+    assert_eq!(
+        shown(Path::new(r"C:\proj\util\text.az")),
+        "C:/proj/util/text.az"
+    );
 }
 
 #[test]
