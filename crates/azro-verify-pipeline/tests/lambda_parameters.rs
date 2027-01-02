@@ -94,18 +94,20 @@ fn a_lambda_parameter_without_annotation_is_dynamic() {
 }
 
 /// Each use of the parameter is translated as a use of a value of unstated
-/// kind: an arithmetic operation unboxes the box to the type of the other
-/// operand (R16 checks its kind at run time), a comparison likewise, a
+/// kind: an arithmetic operation on two boxes is a dynamic operation (R12,
+/// AZ-0354), a comparison unboxes the box to the type of the other operand, a
 /// print and a list literal take the box, and an index goes to the service
 /// of the lists, which refuses a box of another kind at run time.
 #[test]
 fn each_use_of_an_unannotated_parameter_is_the_use_of_a_value_of_unstated_kind() {
+    // The arithmetic on two boxes is a dynamic operation through R12 since
+    // AZ-0354: no unboxing, the service decides by the kinds at run time.
     let (_, printed) = &lambdas("let f = (a, b) => a + b\n? f(1, 2)\n")[0];
     assert!(
-        printed.contains(" = unbox %a.p -> int") && printed.contains(" = unbox %b.p -> int"),
+        printed.contains(" = dyn.binop AZOP_ADD %a.p, %b.p -> dynamic"),
         "{printed}"
     );
-    assert!(printed.contains(" = iadd %t"), "{printed}");
+    assert!(!printed.contains("unbox"), "{printed}");
     assert!(!printed.contains("iadd %a.p"), "{printed}");
     assert_eq!(printed.matches(" = unbox ").count(), 2, "{printed}");
 
