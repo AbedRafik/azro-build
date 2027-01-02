@@ -847,6 +847,34 @@ impl<'a> Builder<'a> {
                 None
             };
             let Some(collection) = collection else {
+                // AZ-0354: a right operand that is a box the translation
+                // knows to be none of a dict, a list, a tuple or a string is
+                // read by R12 at run time, with no kind test; a scalar on
+                // the right keeps the refusal of the operator.
+                if self.is_box(&rhs) {
+                    if self.explicit {
+                        return Err(Outside::new(
+                            &managed_refusal("`in` on a box", "value of the managed heap"),
+                            span,
+                        ));
+                    }
+                    let element = self.element_box(left, script)?;
+                    let code = if op == BinOp::In {
+                        OperatorCode::In
+                    } else {
+                        OperatorCode::NotIn
+                    };
+                    return Ok(self.compute_typed(
+                        "t",
+                        Op::DynBinop {
+                            op: code,
+                            lhs: element,
+                            rhs,
+                        },
+                        Type::Bool,
+                        span,
+                    ));
+                }
                 let lhs = self.expr(left, script)?;
                 return self.binary(op, lhs, rhs, span);
             };

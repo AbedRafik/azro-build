@@ -301,11 +301,6 @@ const UNPROVED_STRING_ARGUMENT: &str = "a dynamic argument of a parameter annota
                                         (the concatenation R18 and the comparison R22 refuse a box of another \
                                         kind), and the string analysis of the caller does not prove this one";
 
-/// Why a `dyn.binop Add` on two boxes is not built as the concatenation.
-const NOT_A_CONCATENATION: &str = "dynamic operations on boxes are outside the slice, and the addition of two \
-                                   boxes is the concatenation R18 only when the string analysis proves both \
-                                   operands string boxes on every edge (the rule of the strings)";
-
 /// Why a shift of another count than a constant in `0..=63` is refused.
 const SHIFT_COUNT: &str = "a shift whose count is not a constant in 0..=63: its error edge goes through R12, which the runtime does not implement";
 
@@ -520,6 +515,8 @@ struct Abi<'ctx> {
     /// R10, the type error of two operand boxes (AZ-0343): declared for every
     /// module, since a `raise.type` is lowered through it.
     err_type: Option<FunctionValue<'ctx>>,
+    /// R12, the dynamic binary operation (AZ-0354): declared for every module.
+    dy_binop: FunctionValue<'ctx>,
     /// R16, the annotation check (AZ-0099, slice 4b).
     type_check: FunctionValue<'ctx>,
     /// R23 to R27, the services of the list (AZ-0099, slice 4b).
@@ -565,7 +562,6 @@ struct Abi<'ctx> {
     /// R33 to R36, the comparison of two boxes (AZ-0099, slice 4e): the
     /// membership in a list, the identity, the equality and the membership
     /// in a string.
-    list_has: FunctionValue<'ctx>,
     is_same: FunctionValue<'ctx>,
     value_eq: FunctionValue<'ctx>,
     str_contains: FunctionValue<'ctx>,
@@ -961,6 +957,16 @@ impl<'ctx> Abi<'ctx> {
             ),
             None,
         );
+        // R12: `azro_status_t azro_dy_binop(azro_thread_t* ctx, int32_t op, const azro_value_t* l, const azro_value_t* r, azro_value_t* out)` (AZ-0354).
+        let dy_binop = module.add_function(
+            abi::R12_DY_BINOP,
+            Self::fn_type(
+                &void,
+                &[ptr.into(), i32.into(), ptr.into(), ptr.into(), ptr.into()],
+                Some(i32.into()),
+            ),
+            None,
+        );
         // R38: `azro_status_t azro_list_map(azro_thread_t* ctx, const azro_value_t* list, const azro_value_t* callback, uint8_t filter, azro_value_t* out)` (AZ-0066).
         let list_map = module.add_function(
             R38_LIST_MAP,
@@ -1057,7 +1063,9 @@ impl<'ctx> Abi<'ctx> {
                 Some(i32.into()),
             )
         };
-        let list_has = module.add_function(abi::R33_LIST_HAS, compared(), None);
+        // Declared for every module; R12 calls R33 for a list or a tuple on
+        // the right of `in` since AZ-0354, so the lowering reads no field.
+        let _list_has = module.add_function(abi::R33_LIST_HAS, compared(), None);
         let is_same = module.add_function(abi::R34_IS_SAME, compared(), None);
         let value_eq = module.add_function(abi::R35_VALUE_EQ, compared(), None);
         let str_contains = module.add_function(abi::R36_STR_CONTAINS, compared(), None);
@@ -1164,7 +1172,7 @@ impl<'ctx> Abi<'ctx> {
             err_restore: None,
             err_raise_value: None,
             err_type: None,
-            list_has,
+            dy_binop,
             is_same,
             value_eq,
             str_contains,
@@ -1246,7 +1254,6 @@ fn raises(op: &Op) -> bool {
             | Op::StrParseFloat { .. }
             | Op::DynCall { .. }
             | Op::Print { .. }
-            | Op::DynBinop { .. }
             | Op::DynUnop { .. }
             // R20 returns a status: a failed allocation takes the error edge.
             | Op::MemBlockAlloc { .. }
@@ -4385,6 +4392,73 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         Ok(Val::Box(boxed))
     }
 
+    /// An arithmetic `dyn.binop` on two boxes (AZ-0354): R12 with the code of
+    /// the operator and the two boxes stored to slots of the entry block; the
+    /// status takes the error edge, as after every service, and the result is
+    /// the box R12 wrote. The result carries no handle: R12 answers an `int`,
+    /// a `float` or a `bool`.
+    fn dynamic_binop(
+        &mut self,
+        op: OperatorCode,
+        lhs: &ValueId,
+        rhs: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let left = self.box_slot(self.boxed_operand(lhs, position)?, "binop.l.", position)?;
+        let right = self.box_slot(self.boxed_operand(rhs, position)?, "binop.r.", position)?;
+        let out = self.entry_alloca(self.abi.value, "binop.out.")?;
+        let code = self.abi.i32.const_int(abi::operator_code(op) as u64, true);
+        let call = self
+            .builder
+            .build_call(
+                self.abi.dy_binop,
+                &[
+                    self.ctx().into(),
+                    code.into(),
+                    left.into(),
+                    right.into(),
+                    out.into(),
+                ],
+                "",
+            )
+            .map_err(|error| self.llvm(position, error))?;
+        let status = self.status(call, position)?;
+        self.branch_on_error(status, position)?;
+        let boxed = self
+            .builder
+            .build_load(self.abi.value, out, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_struct_value();
+        Ok(Val::Box(boxed))
+    }
+
+    /// `dyn.binop` of `in` or `not in` on a right operand the plan proves no
+    /// string (AZ-0354): R12 answers a `bool` box, whose payload is the byte
+    /// the condition reads. A `not in` is negated there, by its code.
+    fn membership_through_r12(
+        &mut self,
+        op: OperatorCode,
+        lhs: &ValueId,
+        rhs: &ValueId,
+        name: &str,
+        position: &str,
+    ) -> Result<Val<'ctx>, LoweringError> {
+        let Val::Box(boxed) = self.dynamic_binop(op, lhs, rhs, "", position)? else {
+            return Err(self.internal(position, "R12 answers a box for a membership"));
+        };
+        let payload = self
+            .builder
+            .build_extract_value(boxed, 1, name)
+            .map_err(|error| self.llvm(position, error))?
+            .into_int_value();
+        Ok(Val::Bool(
+            self.builder
+                .build_int_compare(IntPredicate::NE, payload, self.abi.i64.const_zero(), name)
+                .map_err(|error| self.llvm(position, error))?,
+        ))
+    }
+
     /// R5 or R6 on two ints, the result read only after the status is tested
     /// (4.5).
     fn integer_service(
@@ -5343,14 +5417,17 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         name: &str,
         position: &str,
     ) -> Result<Val<'ctx>, LoweringError> {
+        // A membership whose right operand the plan proves no string goes to
+        // R12 (AZ-0354), which reads a list, a tuple or a dict through the
+        // service of its membership and decides by the kind at run time.
+        if matches!(op, OperatorCode::In | OperatorCode::NotIn)
+            && !self.plan.strings.contains(rhs.as_str())
+        {
+            return self.membership_through_r12(op, lhs, rhs, name, position);
+        }
         let (service, negated, (first, second)) = match op {
             OperatorCode::In | OperatorCode::NotIn => {
-                let service = if self.plan.strings.contains(rhs.as_str()) {
-                    self.abi.str_contains
-                } else {
-                    self.abi.list_has
-                };
-                (service, op == OperatorCode::NotIn, (rhs, lhs))
+                (self.abi.str_contains, op == OperatorCode::NotIn, (rhs, lhs))
             }
             OperatorCode::Is | OperatorCode::IsNot => {
                 (self.abi.is_same, op == OperatorCode::IsNot, (lhs, rhs))
@@ -7451,29 +7528,14 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let value = self.box_comparison(*op, lhs, rhs, &name, position)?;
                 define(self, value);
             }
-            // The addition of two boxes the analysis does not prove string
-            // boxes on every edge is not the concatenation (AZ-0140): refused
-            // by the rule of the strings, naming the operand not proved.
-            Op::DynBinop {
-                op: OperatorCode::Add,
-                lhs,
-                rhs,
-            } => {
-                let unproved = [lhs, rhs]
-                    .into_iter()
-                    .find(|operand| !self.plan.is_string_box(operand));
-                return Err(unsupported(
-                    position,
-                    match unproved {
-                        Some(operand) => {
-                            format!(
-                                "dyn.binop AZOP_ADD on {lhs} and {rhs}: {operand} is not proved a string box on every edge"
-                            )
-                        }
-                        None => instruction_text(instruction),
-                    },
-                    NOT_A_CONCATENATION,
-                ));
+            // The arithmetic codes of `dyn.binop` on two boxes (AZ-0354): one
+            // call of R12, which decides by the kinds at run time; the
+            // lowering tests no kind. A `+` the plan does not prove a
+            // concatenation reaches this arm too: R12 raises the code 14 for
+            // two strings.
+            Op::DynBinop { op, lhs, rhs } => {
+                let value = self.dynamic_binop(*op, lhs, rhs, &name, position)?;
+                define(self, value);
             }
             // A module-level binding (AZ-0149): the module body stores it, a
             // function reads it.
@@ -7492,10 +7554,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 let answer = self.kind_is(boxed, *kind, position)?;
                 define(self, Val::Bool(answer));
             }
-            Op::LoadLocal { .. }
-            | Op::DynTruthy { .. }
-            | Op::DynBinop { .. }
-            | Op::DynUnop { .. } => {
+            Op::LoadLocal { .. } | Op::DynTruthy { .. } | Op::DynUnop { .. } => {
                 return Err(unsupported(
                     position,
                     instruction_text(instruction),

@@ -177,6 +177,26 @@ fn string_comparison(op: BinOp) -> Option<BinaryOp> {
 /// The bitwise operators and the shifts of the native entry, on `int`
 /// operands only: `&`, `|`, `^`, `<<` and `>>`. The verification keeps to
 /// the arithmetic fragment above.
+/// The code of R12 of an arithmetic operator (AZ-0354): `None` for the
+/// comparisons, the membership and the identity, which have their own forms.
+fn dynamic_code(op: BinOp) -> Option<OperatorCode> {
+    Some(match op {
+        BinOp::Add => OperatorCode::Add,
+        BinOp::Sub => OperatorCode::Sub,
+        BinOp::Mul => OperatorCode::Mul,
+        BinOp::Div => OperatorCode::Div,
+        BinOp::FloorDiv => OperatorCode::FloorDiv,
+        BinOp::Mod => OperatorCode::Mod,
+        BinOp::Pow => OperatorCode::Pow,
+        BinOp::BitAnd => OperatorCode::BitAnd,
+        BinOp::BitOr => OperatorCode::BitOr,
+        BinOp::BitXor => OperatorCode::BitXor,
+        BinOp::Shl => OperatorCode::Shl,
+        BinOp::Shr => OperatorCode::Shr,
+        _ => return None,
+    })
+}
+
 fn bitwise_op(op: BinOp) -> Option<BinaryOp> {
     match op {
         BinOp::BitAnd => Some(BinaryOp::BAnd),
@@ -683,6 +703,38 @@ impl<'a> Builder<'a> {
                             crate::op_name(op),
                             describe_type(&Type::Function)
                         ),
+                        span,
+                    ));
+                }
+            }
+            // AZ-0354: an arithmetic operator on an operand that is a box the
+            // translation does not prove (a value read from a collection, the
+            // result of a call, a merged value) is `dyn.binop` on two boxes:
+            // the other operand is boxed when it is a scalar, nothing is
+            // unboxed through R16, and R12 decides at run time by the kinds.
+            // The comparisons keep their form (the slice 4b of the plan).
+            if let Some(code) = dynamic_code(op) {
+                if self.explicit {
+                    return Err(Outside::new(
+                        &managed_refusal("the arithmetic on a box", "value of the managed heap"),
+                        span,
+                    ));
+                }
+                if self.is_box(&lhs) || self.is_box(&rhs) {
+                    let lhs = if self.is_box(&lhs) {
+                        lhs
+                    } else {
+                        self.boxed(&lhs, span)
+                    };
+                    let rhs = if self.is_box(&rhs) {
+                        rhs
+                    } else {
+                        self.boxed(&rhs, span)
+                    };
+                    return Ok(self.compute_typed(
+                        "t",
+                        Op::DynBinop { op: code, lhs, rhs },
+                        Type::Dynamic,
                         span,
                     ));
                 }
