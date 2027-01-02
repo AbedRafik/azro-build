@@ -2413,9 +2413,10 @@ fn the_string_of_a_code_point_and_of_an_int_are_the_calls_of_r64_and_r65() {
     assert!(full >= 2, "the return and the error edge:\n{f}");
     assert_eq!(exits.len(), early + full, "never one alone:\n{f}");
     let _ = std::fs::remove_dir_all(&options.out_dir);
-    // R10 (AZ-0343) took the marker to 1.7, R12 (AZ-0354) to 1.8 and R11
-    // and R15 (AZ-0360) to 1.9.
-    assert_eq!(abi::ABI_VERSION_1, 65_545);
+    // R10 (AZ-0343) took the marker to 1.7, R12 (AZ-0354) to 1.8, R11
+    // and R15 (AZ-0360) to 1.9, R66 (AZ-0372) to 1.10 and the retirement of
+    // R4 and R9 to 1.11.
+    assert_eq!(abi::ABI_VERSION_1, 65_547);
 }
 
 /// The releases among the blocks of `text` that do not return and empty a

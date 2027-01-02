@@ -99,8 +99,12 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// string of a code point and the hexadecimal of an int R64 and R65 (AZ-0342)
 /// a sixth, and the type error of two operand boxes R10 (AZ-0343) a seventh,
 /// and the dynamic binary operation R12 (AZ-0354) an eighth, and the dynamic
-/// unary operation R11 and the truthiness of a box R15 (AZ-0360) a ninth.
-pub const ABI_MINOR_VERSION: i32 = 9;
+/// unary operation R11 and the truthiness of a box R15 (AZ-0360) a ninth,
+/// and the collection count R66 (AZ-0372) a tenth. The write of bytes R4 and
+/// the exit with a status R9 are retired: no construct reached either, so
+/// their exports leave the ABI, and the marker takes the minor version 11 —
+/// a retirement moves it as an addition does, and never lowers it.
+pub const ABI_MINOR_VERSION: i32 = 11;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -1390,27 +1394,6 @@ fn write_repr_string(bytes: &[u8], out: &mut Vec<u8>) {
         }
     }
     out.push(b'\'');
-}
-
-/// R4: `azro_status_t azro_io_write(azro_thread_t* ctx, const uint8_t* data, uint64_t len)`.
-///
-/// # Safety
-///
-/// `data` must stay valid for `len` bytes for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn azro_io_write(ctx: *mut AzroThread, data: *const u8, len: u64) -> i32 {
-    guarded(ctx, "azro_io_write", || {
-        if data.is_null() {
-            return set_error(
-                ctx,
-                err::INTERNAL,
-                internal(format_args!("azro_io_write received a null pointer")),
-            );
-        }
-        // SAFETY: `data` is borrowed for `len` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
-        write_stdout(ctx, bytes)
-    })
 }
 
 /// R5: `azro_status_t azro_num_floor_div_i64(azro_thread_t* ctx, int64_t dividend, int64_t divisor, int64_t* out)`.
@@ -6070,19 +6053,6 @@ pub unsafe extern "C" fn azro_rt_fail(ctx: *mut AzroThread) {
     std::process::exit(1);
 }
 
-/// R9: `void azro_rt_exit(azro_thread_t* ctx, int32_t code)`; never returns.
-///
-/// # Safety
-///
-/// `ctx` is a live thread state; the process ends before it returns.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn azro_rt_exit(ctx: *mut AzroThread, code: i32) {
-    let _ = std::io::stdout().flush();
-    // SAFETY: `ctx` is a live thread state; the process ends before it returns.
-    unsafe { azro_rt_shutdown(ctx) };
-    std::process::exit(code);
-}
-
 /// The body of the program thread (6.5): R1, the generated entry, R8 or R2.
 fn program_thread() -> i32 {
     start_trace::mark("program thread entry");
@@ -6505,10 +6475,13 @@ mod tests {
         // The type error of two operand boxes, R10 (AZ-0343): the marker
         // takes the minor version 7; the dynamic binary operation R12
         // (AZ-0354) the minor version 8; the dynamic unary operation R11 and
-        // the truthiness of a box R15 (AZ-0360) the minor version 9.
-        assert_eq!(ABI_VERSION_1, 65545);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 9));
-        assert_eq!(azro_abi_version_1, 65545);
+        // the truthiness of a box R15 (AZ-0360) the minor version 9; the
+        // collection count R66 (AZ-0372) the minor version 10; the retirement
+        // of the write of bytes R4 and of the exit with a status R9 the minor
+        // version 11.
+        assert_eq!(ABI_VERSION_1, 65547);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 11));
+        assert_eq!(azro_abi_version_1, 65547);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 
@@ -6810,21 +6783,6 @@ mod tests {
             // SAFETY: `ctx` is live and owned by this test; the box is local.
             assert_eq!(unsafe { azro_io_print_value(&mut *ctx, &value) }, err::OK);
             assert_eq!(ctx.pending_error, 0);
-        }
-    }
-
-    #[test]
-    fn write_bytes_reports_output_errors_and_writes_the_text() {
-        let mut ctx = thread();
-        // SAFETY: `ctx` is live; the bytes are static.
-        unsafe {
-            assert_eq!(azro_io_write(&mut *ctx, b"ab".as_ptr(), 2), err::OK);
-            assert_eq!(azro_io_write(&mut *ctx, b"ab".as_ptr(), 0), err::OK);
-            assert_eq!(azro_io_write(&mut *ctx, std::ptr::null(), 1), err::INTERNAL);
-            assert_eq!(
-                ctx.text,
-                "internal error: azro_io_write received a null pointer"
-            );
         }
     }
 
