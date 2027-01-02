@@ -423,15 +423,13 @@ fn a_bound_name_as_a_value_is_refused_by_name() {
 /// hides `print`, `len` and `float`.
 #[test]
 fn a_local_that_carries_a_bound_name_hides_the_import() {
-    for (source, function_name, message) in [(
-        "from math import sqrt\nsqrt = 5\n? sqrt(4)\n",
-        "module",
-        "a call of `sqrt`, which is a local of the function",
-    )] {
-        let diagnostic = refusal(source);
-        assert_eq!(diagnostic.function, function_name, "{source:?}");
-        assert_eq!(diagnostic.message, message, "{source:?}");
-    }
+    let source = "from math import sqrt\nsqrt = 5\n? sqrt(4)\n";
+    let diagnostic = refusal(source);
+    assert_eq!(diagnostic.function, "module", "{source:?}");
+    assert_eq!(
+        diagnostic.message, "a call of `sqrt`, which is a local of the function",
+        "{source:?}"
+    );
 }
 
 /// The local hides the import (AZ-0353): `math.sqrt(16)` on a local that
