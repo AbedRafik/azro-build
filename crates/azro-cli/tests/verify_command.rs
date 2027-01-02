@@ -1218,7 +1218,7 @@ fn the_three_messages_of_a_clause_without_the_directive_carry_their_code_in_brac
         let azro_verify_pipeline::TranslateError::Outside(diagnostics) = error else {
             panic!("a construct outside the subset, not an ownership refusal");
         };
-        let lines = azro_cli::native::translation_lines(Path::new(&file), &diagnostics);
+        let lines = azro_cli::native::translation_lines(&file, &diagnostics);
         let first = lines
             .iter()
             .find(|line| line.contains("a contract clause without the directive"))

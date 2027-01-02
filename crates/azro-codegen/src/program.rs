@@ -165,7 +165,9 @@ impl fmt::Display for ProgramError {
     /// The diagnostics of the discovery as the discovery writes them; a
     /// diagnostic of the translation the same way, through the `Display` of
     /// the diagnostic, after the file of its unit; the lines of the gate
-    /// after that file, indented by two spaces.
+    /// after that file, indented by two spaces. A unit is spelled as the
+    /// discovery spells it, `/` between its folders on every platform
+    /// ([`units::shown`]).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Discovery(diagnostics) => {
@@ -180,17 +182,17 @@ impl fmt::Display for ProgramError {
             Self::Source { file, message } => write!(
                 f,
                 "`{}`: the unit cannot be read or parsed: {message}",
-                file.display()
+                units::shown(file)
             ),
             Self::Gate { file, report } => {
                 write!(
                     f,
                     "`{}`: a verified file that the verification refuses ({})",
-                    file.display(),
+                    units::shown(file),
                     reason(report)
                 )?;
                 for line in report.describe() {
-                    write!(f, "\n  {file}: {line}", file = file.display())?;
+                    write!(f, "\n  {file}: {line}", file = units::shown(file))?;
                 }
                 Ok(())
             }
@@ -202,18 +204,18 @@ impl fmt::Display for ProgramError {
                     if index > 0 {
                         writeln!(f)?;
                     }
-                    write!(f, "{}:{diagnostic}", file.display())?;
+                    write!(f, "{}:{diagnostic}", units::shown(file))?;
                 }
                 Ok(())
             }
             Self::Translate {
                 file,
                 error: TranslateError::Ownership(refusal),
-            } => write!(f, "{}", refusal.render(&file.display().to_string())),
+            } => write!(f, "{}", refusal.render(&units::shown(file))),
             Self::Interface { file, message } => write!(
                 f,
                 "`{}`: the interface of the unit cannot be read: {message}",
-                file.display()
+                units::shown(file)
             ),
         }
     }
@@ -366,7 +368,7 @@ fn translate_discovered(
         let (source, module) = match given {
             Some(Given { source, module, .. }) => (Cow::Borrowed(*source), Cow::Borrowed(*module)),
             None => {
-                let (source, module) = read_unit(&file)?;
+                let (source, module) = read_unit(&file, &named)?;
                 (Cow::Owned(source), Cow::Owned(module))
             }
         };
@@ -459,19 +461,21 @@ fn hidden_module_diagnostics(
 
 /// Reads the file of a unit as UTF-8 text and parses it: what the driver
 /// holds of a unit it reads, as the caller of [`translate_program_admitted`]
-/// holds the entry it gives.
+/// holds the entry it gives. `file` is read; `named` is the path of the unit
+/// under the root of the program, which an error names it by, as every error
+/// of the driver does.
 ///
 /// # Errors
 ///
 /// [`ProgramError::Source`] when the file cannot be read as UTF-8 text or
 /// cannot be parsed.
-fn read_unit(file: &Path) -> Result<(String, Ast), ProgramError> {
+fn read_unit(file: &Path, named: &Path) -> Result<(String, Ast), ProgramError> {
     let source = std::fs::read_to_string(file).map_err(|error| ProgramError::Source {
-        file: file.to_path_buf(),
+        file: named.to_path_buf(),
         message: format!("the unit cannot be read as UTF-8 text: {error}"),
     })?;
     let module = azro_parser::parse(&source).map_err(|error| ProgramError::Source {
-        file: file.to_path_buf(),
+        file: named.to_path_buf(),
         message: error.to_string(),
     })?;
     Ok((source, module))
@@ -597,10 +601,12 @@ pub enum ProgramCodegenError {
 
 #[cfg(feature = "llvm23-1")]
 impl fmt::Display for ProgramCodegenError {
+    /// The unit spelled as the discovery spells it, `/` between its folders
+    /// on every platform ([`units::shown`]), then the refusal.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Codegen { unit, error } => {
-                write!(f, "the unit `{}`: {error}", unit.display())
+                write!(f, "the unit `{}`: {error}", units::shown(unit))
             }
             Self::Link(error) => write!(f, "{error}"),
         }

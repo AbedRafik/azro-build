@@ -129,38 +129,48 @@ pub fn refused(report: &FileReport) -> bool {
 
 /// The error of `run`, `check` and `build` on a verified file that the
 /// verification refuses. `consequence` ends the message: what the command
-/// refuses. The report of the pipeline is printed before it.
-pub fn refusal(path: &Path, report: &FileReport, consequence: &str) -> Failure {
-    report::verification_refused(path, reason(report), consequence)
+/// refuses. The report of the pipeline is printed before it. `path` is the
+/// file as a diagnostic names it ([`under_root`] for the entry,
+/// `azro_codegen::units::shown` for a unit): the report writes a `Path` as
+/// it stands, so it is handed the name already spelled.
+pub fn refusal(path: &str, report: &FileReport, consequence: &str) -> Failure {
+    report::verification_refused(Path::new(path), reason(report), consequence)
 }
 
 /// The file of the entry `entry` as a diagnostic of a command names it: its
 /// path under the root of its program, which is the folder of the entry, so
 /// its name alone; a diagnostic of the discovery names the entry the same
-/// way. An entry without a name is named as it was given.
-pub fn under_root(entry: &Path) -> PathBuf {
-    entry
-        .file_name()
-        .map_or_else(|| entry.to_path_buf(), PathBuf::from)
+/// way. A file name holds no folder separator on any platform, so the name
+/// is the spelling of the discovery (`azro_codegen::units::shown`) as it
+/// stands. An entry without a name is named as it was given.
+pub fn under_root(entry: &Path) -> String {
+    entry.file_name().map_or_else(
+        || entry.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
-/// A diagnostic of the translation of `file`, as a command prints it: the
-/// file, then what `azro_verify_pipeline::TranslationDiagnostic` writes,
-/// the form of the discovery of the units of a program, `line:column:
-/// error[CODE]: message` and its notes. The one place a diagnostic of the
-/// translation is written for a command.
+/// A diagnostic of the translation of the unit `file`, as a command prints
+/// it: the file, then what `azro_verify_pipeline::TranslationDiagnostic`
+/// writes, the form of the discovery of the units of a program,
+/// `line:column: error[CODE]: message` and its notes. `file` is the path of
+/// the unit under the root of its program as a diagnostic spells it
+/// (`azro_codegen::units::shown`), the entry by its name alone
+/// ([`under_root`]). The one place a diagnostic of the translation is
+/// written for a command.
 pub fn translation_diagnostic(
-    file: &Path,
+    file: &str,
     diagnostic: &azro_verify_pipeline::TranslationDiagnostic,
 ) -> String {
-    format!("{}:{diagnostic}", file.display())
+    format!("{file}:{diagnostic}")
 }
 
-/// The diagnostics of the translation of `file`, one element per line
-/// printed: [`translation_diagnostic`] splits them, so that a note never
-/// shares a line with a message.
+/// The diagnostics of the translation of the unit `file`, one element per
+/// line printed: [`translation_diagnostic`] splits them, so that a note never
+/// shares a line with a message. `file` is spelled as [`translation_diagnostic`]
+/// spells it.
 pub fn translation_lines(
-    file: &Path,
+    file: &str,
     diagnostics: &[azro_verify_pipeline::TranslationDiagnostic],
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -188,12 +198,13 @@ fn print_lines(lines: &[String], on_stdout: bool) {
     }
 }
 
-/// The report of the verification of `file` on the output stream (`check`,
-/// `verify`) or on the error stream (`run`, `build`): its diagnostics of the
-/// translation in the form of the discovery, each at its file, then one
-/// line per finding of the analysis, as `FileReport::describe` writes the
-/// findings.
-pub fn print_report(file: &Path, report: &FileReport, on_stdout: bool) {
+/// The report of the verification of the unit `file` on the output stream
+/// (`check`, `verify`) or on the error stream (`run`, `build`): its
+/// diagnostics of the translation in the form of the discovery, each at its
+/// file, then one line per finding of the analysis, as `FileReport::describe`
+/// writes the findings. `file` is spelled as [`translation_diagnostic`]
+/// spells it.
+pub fn print_report(file: &str, report: &FileReport, on_stdout: bool) {
     let mut lines = translation_lines(file, &report.diagnostics);
     // `describe` writes its translation diagnostics first, one element
     // each; the elements that follow are its findings.
@@ -247,9 +258,10 @@ const NOTHING_BUILT_NOTHING_RUNS: &str = "nothing is built and nothing runs";
 /// ended by `consequence`, what the command refuses. The diagnostics
 /// themselves are printed before it ([`translation_lines`]): one per
 /// construct, in the form of the discovery, with the function that holds it
-/// and its position.
+/// and its position. `input` is the file as a diagnostic names it
+/// ([`under_root`] for the entry, `azro_codegen::units::shown` for a unit).
 pub fn outside(
-    input: &Path,
+    input: &str,
     diagnostics: &[azro_verify_pipeline::TranslationDiagnostic],
     consequence: &str,
 ) -> Failure {
@@ -259,8 +271,7 @@ pub fn outside(
         count => format!("{count} constructs"),
     };
     Failure::new(format!(
-        "{}: {constructs} outside the subset the native compiler builds; {consequence}",
-        input.display()
+        "{input}: {constructs} outside the subset the native compiler builds; {consequence}"
     ))
     .with_next_step("remove the construct, then rerun the command")
 }
@@ -269,9 +280,11 @@ pub fn outside(
 /// refused (AZ-0145, A3), on the error stream: every diagnostic in the form
 /// of the proposal (its section 7), `error <code> at <file>:<line>:<column>:
 /// <message>`, then one line per label that names a second position, as the
-/// release that explains a use after it. The output stream is the program's.
-pub fn print_ownership_refusal(input: &Path, refusal: &OwnershipRefusal) {
-    for line in refusal.render(&input.display().to_string()).lines() {
+/// release that explains a use after it. `input` is the file as a diagnostic
+/// names it ([`under_root`] for the entry, `azro_codegen::units::shown` for a
+/// unit). The output stream is the program's.
+pub fn print_ownership_refusal(input: &str, refusal: &OwnershipRefusal) {
+    for line in refusal.render(input).lines() {
         let line = azro_pkg::sanitize_terminal_text(line, 4096);
         eprintln!("{line}");
     }
@@ -281,8 +294,9 @@ pub fn print_ownership_refusal(input: &Path, refusal: &OwnershipRefusal) {
 /// refused a `mem explicit` function (AZ-0145, A3): its diagnostics are
 /// printed on the error stream before it ([`print_ownership_refusal`]), and
 /// the failure names the function, their number and the position of the
-/// first, ended by `consequence`: what the command refuses.
-pub fn ownership(input: &Path, refusal: &OwnershipRefusal, consequence: &str) -> Failure {
+/// first, ended by `consequence`: what the command refuses. `input` is the
+/// file as a diagnostic names it.
+pub fn ownership(input: &str, refusal: &OwnershipRefusal, consequence: &str) -> Failure {
     print_ownership_refusal(input, refusal);
     let count = refusal.diagnostics.len();
     let mut failure = Failure::new(format!(
@@ -297,7 +311,7 @@ pub fn ownership(input: &Path, refusal: &OwnershipRefusal, consequence: &str) ->
         refusal.function
     ));
     if let Some(first) = refusal.diagnostics.first() {
-        failure = failure.at(format!("{}:{}", input.display(), first.position));
+        failure = failure.at(format!("{input}:{}", first.position));
     }
     failure
 }
@@ -550,7 +564,7 @@ pub fn static_answer(
     let translated =
         translated.map_err(|error| Box::new(StaticRefusal::of_translation(input, error)))?;
     // The entry as a diagnostic names it.
-    let named = under_root(input).display().to_string();
+    let named = under_root(input);
     azro_verify_pipeline::verify_translated(&translated).map_err(|report| {
         Box::new(StaticRefusal {
             lines: vec![report.to_string()],
@@ -580,7 +594,12 @@ pub fn static_answer(
 #[cfg(feature = "llvm23-1")]
 fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &str) -> Failure {
     use azro_codegen::ProgramError;
+    use azro_codegen::units::shown;
     let consequence = NOTHING_BUILT_NOTHING_RUNS;
+    // The entry as every unit is named in an error of the driver: by its path
+    // under the root of the program, which a unit is spelled by
+    // (`shown`), `/` between its folders on every platform.
+    let entry = under_root(entry);
     match error {
         ProgramError::Discovery(diagnostics) => {
             for diagnostic in diagnostics {
@@ -599,41 +618,38 @@ fn program_refusal(error: &azro_codegen::ProgramError, entry: &Path, on_entry: &
         }
         ProgramError::Source { file, message } => Failure::new(format!(
             "the unit {} cannot be read or parsed: {message}; {consequence}",
-            file.display()
+            shown(file)
         ))
         .with_next_step("check the file, then rerun the command".to_owned()),
         ProgramError::Gate { file, report } => {
-            print_report(file, report, false);
-            // The entry is named as every unit is, by its path under the
-            // root of the program: the refusal of the command; any other
-            // unit: the refusal of the program.
-            if file.as_path() == under_root(entry) {
-                refusal(file, report, on_entry)
+            let file = shown(file);
+            print_report(&file, report, false);
+            // The entry: the refusal of the command; any other unit: the
+            // refusal of the program.
+            if file == entry {
+                refusal(&file, report, on_entry)
             } else {
-                refusal(file, report, consequence)
+                refusal(&file, report, consequence)
             }
         }
         ProgramError::Translate {
             file,
             error: TranslateError::Outside(diagnostics),
         } => {
-            print_lines(&translation_lines(file, diagnostics), false);
-            // The entry as the command was given it: the consequence of the
-            // command; any other unit: the consequence of the program.
-            let on_file = if file.as_path() == under_root(entry) {
-                on_entry
-            } else {
-                consequence
-            };
-            outside(file, diagnostics, on_file)
+            let file = shown(file);
+            print_lines(&translation_lines(&file, diagnostics), false);
+            // The entry: the consequence of the command; any other unit: the
+            // consequence of the program.
+            let on_file = if file == entry { on_entry } else { consequence };
+            outside(&file, diagnostics, on_file)
         }
         ProgramError::Translate {
             file,
             error: TranslateError::Ownership(refusal),
-        } => ownership(file, refusal, consequence),
+        } => ownership(&shown(file), refusal, consequence),
         ProgramError::Interface { file, message } => Failure::new(format!(
             "the interface of the unit {} cannot be read: {message}; {consequence}",
-            file.display()
+            shown(file)
         ))
         .with_next_step(
             "an error of the compiler: report it with the file and the program".to_owned(),
@@ -723,21 +739,19 @@ fn compile(
             )
             .map_err(|error| match error {
                 azro_codegen::program::ProgramCodegenError::Codegen { unit, error } => {
-                    // The entry as the command was given it; a unit the discovery
-                    // found, under the root of the program.
-                    let file = if translated
+                    // The entry as every unit is named in a diagnostic of a build:
+                    // by its path under the root of the program, `/` between its
+                    // folders on every platform.
+                    let named = if translated
                         .units
                         .last()
                         .is_some_and(|last| last.path == unit)
                     {
-                        input.to_path_buf()
+                        under_root(input)
                     } else {
-                        translated.root.join(unit)
+                        azro_codegen::units::shown(&unit)
                     };
-                    Failure::new(format!(
-                        "the native compiler refused {}: {error}",
-                        file.display()
-                    ))
+                    Failure::new(format!("the native compiler refused {named}: {error}"))
                 }
                 azro_codegen::program::ProgramCodegenError::Link(error) => {
                     Failure::new(format!("cannot link {}: {error:?}", output.display()))
