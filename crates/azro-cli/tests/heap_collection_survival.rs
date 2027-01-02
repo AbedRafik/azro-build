@@ -8,11 +8,9 @@
 //! asserts the checksum, computed here from the rule of the program, and that
 //! at least one collection happened. With the feature `llvm23-1` alone.
 
-#[allow(dead_code)]
-mod common;
-
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
+#[cfg(feature = "llvm23-1")]
+use std::{path::Path, process::Command};
 
 fn program() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/heap_collection_survival.az")
@@ -34,6 +32,7 @@ fn checksum() -> (u64, u64) {
 /// its status, its output and its error. Each run builds in a folder of its
 /// own: the tests of this file run in parallel, and a run removes its folder
 /// when it ends.
+#[cfg(feature = "llvm23-1")]
 fn run(heap: &str) -> (Option<i32>, String, String) {
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -42,7 +41,7 @@ fn run(heap: &str) -> (Option<i32>, String, String) {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("the temporary directory");
+    std::fs::create_dir_all(&dir).expect("the temporary folder");
     let source = std::fs::read_to_string(program()).expect("the program");
     let executable = azro_cli::native::build(
         Path::new("heap_collection_survival.az"),
@@ -112,4 +111,32 @@ fn a_heap_the_loop_never_fills_reports_no_collection() {
         "{stdout}"
     );
     assert_eq!(collections_of(&stdout), [0], "{stdout}");
+}
+
+/// Without LLVM nothing builds: the refusal of the build names the feature,
+/// the checksum the test expects is the one of the rule of the program, and
+/// the report is read by its line.
+#[cfg(not(feature = "llvm23-1"))]
+mod without_llvm {
+    use super::*;
+
+    #[test]
+    fn nothing_builds_without_llvm_support_and_the_checksum_is_the_rule() {
+        let source = std::fs::read_to_string(program()).expect("the program");
+        let failure = azro_cli::native::build(
+            std::path::Path::new("heap_collection_survival.az"),
+            &source,
+            None,
+        )
+        .expect_err("the build is refused");
+        assert!(
+            failure
+                .what
+                .contains(azro_cli::native::LLVM_NOT_COMPILED_IN),
+            "{}",
+            failure.what
+        );
+        assert_eq!(checksum(), (2_572_284, 429));
+        assert_eq!(collections_of("checksum 1\ncollections: 3\n"), [3]);
+    }
 }
