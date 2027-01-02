@@ -73,8 +73,9 @@ const V15: (&str, &str) = ("V15", "closure forms");
 /// field name is unique in a class. A `class.new` names a class of the
 /// module and takes a box or nothing for its base; the four instance forms
 /// take a box for the object, for every argument and for the stored value,
-/// and a name that is not empty. With V14: the instance forms take no box
-/// the IR states to be of another managed kind, and the collection forms
+/// and a name that is not empty. With V14: `instance.new`, `instance.get`
+/// and `instance.set` take no box the IR states to be of another managed
+/// kind (a call alone takes any box, AZ-0358), and the collection forms
 /// take no stated class or instance box.
 const V16: (&str, &str) = ("V16", "class forms");
 /// V17 (AZ-0303): a function without blocks is a declaration. It names a
@@ -2999,10 +3000,10 @@ fn takes_index(
 /// whose kind the instruction that defines it may state
 /// (`kinds::produced_kind`). A list form refuses a `dict.new` result and a
 /// dict form refuses a `list.new` result; no collection form takes a stated
-/// class or instance box (AZ-0158); an instance form takes no stated list or
-/// dict box, `instance.new` takes no instance and the other three take no
-/// class (V16 e). A value defined by any other instruction, or a parameter,
-/// states no kind and is admitted.
+/// class or instance box (AZ-0158); `instance.new`, `instance.get` and
+/// `instance.set` take no box of another stated managed kind (V16 e) and a
+/// call alone takes any box (AZ-0358). A value defined by any other
+/// instruction, or a parameter, states no kind and is admitted.
 fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
     for block in &facts.function.blocks {
         for (index, instr) in block.instrs.iter().enumerate() {
@@ -3044,12 +3045,12 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                 }
                 Op::DictSet { dict, .. } => vec![(dict, &[Kind::Dict][..], "the dict")],
                 // The class forms (V16 e, AZ-0158): the object must be a class
-                // for a creation and an instance for the other three; a box of
-                // another stated managed kind is refused.
+                // for a creation and an instance for a get and a set; a box of
+                // another stated managed kind is refused. A call alone takes
+                // any box (AZ-0358): its result is dynamic and R50 raises the
+                // error 19 at run time for a kind that holds no such method.
                 Op::InstanceNew { class, .. } => vec![(class, &[Kind::Class][..], "the class")],
-                Op::InstanceGet { instance, .. }
-                | Op::InstanceSet { instance, .. }
-                | Op::InstanceCall { instance, .. } => {
+                Op::InstanceGet { instance, .. } | Op::InstanceSet { instance, .. } => {
                     vec![(instance, &[Kind::Instance][..], "the instance")]
                 }
                 _ => continue,
@@ -3069,8 +3070,9 @@ fn managed_kinds(facts: &FnFacts) -> Result<(), VerifierError> {
                 };
                 // A stated kind is admitted by a form of that kind alone (a list
                 // form admits a tuple box where the tuple slice says so): a
-                // collection form takes no class or instance box, and an instance
-                // form takes no box of another stated managed kind.
+                // collection form takes no class or instance box, and an
+                // instance form other than a call takes no box of another
+                // stated managed kind.
                 if !wants.contains(&kind) {
                     let article = |of: Kind| if of == Kind::Instance { "an" } else { "a" };
                     return Err(failure(
