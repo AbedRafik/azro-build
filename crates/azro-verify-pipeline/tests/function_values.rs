@@ -1177,3 +1177,163 @@ fn the_programs_of_the_native_signature_of_a_call_result_test_translate_and_veri
         "{ops:?}"
     );
 }
+
+/// AZ-0363 (F1 of LANG-B24; the decision (B-57)): the module body calls,
+/// through a value naming it, a lambda defined inside a function whose
+/// default reads a module-level binding — `let h = g()` then `? h(1)`. The
+/// call through `h` binds the default by the signature of the lambda
+/// (AZ-0357), and the helper of the default is a function of the module that
+/// reads the slot of the binding at its call, as the helper of a lambda of
+/// the module body does. Before, the pass that settles the bindings was
+/// refused with the span of the default, inside the definition of `g`: no
+/// statement of the body holds that span, so no binding was published and
+/// the body was refused with "`n`, which is neither a parameter nor a local
+/// of the function". Now a refusal of a statement of the module body that
+/// stands outside the statement stands at the statement, the pass leaves the
+/// call out alone, and the other statements state their bindings. A function
+/// of the file that reads the binding keeps it.
+#[test]
+fn the_body_calls_through_a_value_a_lambda_a_function_returns_whose_default_reads_a_binding() {
+    let definition = "fn g()\n    return (a, b = n) => a + b\n";
+    let through_value = format!("n = 2\n{definition}let h = g()\n? h(1)\n");
+    for source in [
+        through_value.as_str(),
+        // The one-step form.
+        &format!("n = 2\n{definition}? g()(1)\n"),
+        // The call inside a block of the module body: the statement of the
+        // block is left out alone.
+        &format!("n = 2\n{definition}let h = g()\nif n > 0\n    ? h(1)\n"),
+        // A function of the file reads the binding beside the call.
+        &format!("{through_value}fn k()\n    return n * 10\n? k()\n"),
+    ] {
+        let module = translated(source);
+        let slots: Vec<String> = module
+            .slots
+            .iter()
+            .map(|slot| slot.name.to_string())
+            .collect();
+        assert_eq!(slots, ["$global.n"], "{source}");
+        let names: Vec<&str> = module
+            .functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect();
+        for name in [
+            "g",
+            "<lambda 3:12>",
+            "<default of b in <lambda 3:12>>",
+            "module",
+        ] {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+        let helper = module
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == "<default of b in <lambda 3:12>>")
+            .expect("the helper of the default is a function of the module");
+        assert_eq!(helper.result, Type::Int, "{helper:?}");
+        let text = print_function(helper);
+        assert!(
+            text.contains(" = load.global $global.n -> dynamic") && text.contains(" = unbox "),
+            "{text}"
+        );
+        // The call that omits the argument evaluates the default through its
+        // helper, and receives the full positional list: the lines of every
+        // block of the module body, since the call may stand in a block.
+        let printed = print_function(
+            module
+                .functions
+                .iter()
+                .find(|function| function.name.as_str() == "module")
+                .expect("the module body"),
+        );
+        let ops: Vec<String> = printed
+            .lines()
+            .filter(|line| {
+                line.trim_start().starts_with('%') || line.trim_start().starts_with("store.")
+            })
+            .map(|line| {
+                line.trim_end()
+                    .rsplit_once(' ')
+                    .map_or_else(String::new, |(head, _)| head.trim().to_owned())
+            })
+            .collect();
+        let calls_bound = ops
+            .iter()
+            .filter(|line| dyn_call_args(line) == Some(2))
+            .count();
+        assert_eq!(calls_bound, 1, "{source}\n{ops:?}");
+        assert!(
+            ops.iter()
+                .any(|line| line.ends_with(" = call @<default of b in <lambda 3:12>>() -> int")),
+            "{source}\n{ops:?}"
+        );
+        // The module body stores the binding the helper reads.
+        assert!(
+            ops.iter()
+                .any(|line| line.starts_with("store.box $global.n")),
+            "{source}\n{ops:?}"
+        );
+    }
+    // The function of the file reads the binding through its slot.
+    let module = translated(&format!(
+        "n = 2\n{definition}let h = g()\n? h(1)\nfn k()\n    return n * 10\n? k()\n"
+    ));
+    let k = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "k")
+        .expect("the function reads the binding");
+    assert!(
+        print_function(k).contains(" = load.global $global.n -> dynamic"),
+        "{k:?}"
+    );
+    // A named function whose default reads the binding, called from the
+    // module body: its helper is translated at the call the same way, and
+    // the module body keeps its bindings.
+    let module = translated("n = 2\nfn f(a, b = n)\n    return a + b\n? f(1)\n? n\n");
+    let slots: Vec<String> = module
+        .slots
+        .iter()
+        .map(|slot| slot.name.to_string())
+        .collect();
+    assert_eq!(slots, ["$global.n"], "{module:?}");
+    let helper = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<default of b in f>")
+        .expect("the helper of the default is a function of the module");
+    assert!(
+        print_function(helper).contains(" = load.global $global.n -> dynamic"),
+        "{helper:?}"
+    );
+}
+
+/// AZ-0363: a default that reads a name that is neither a parameter nor a
+/// module-level binding stays refused, with the text that names the cause,
+/// at the statement of the module body that needs it (the call `? h(1)`),
+/// where a default of another type is refused. Before, the refusal of the
+/// module body stood at the default, inside the definition of the function
+/// the lambda was written in.
+#[test]
+fn a_default_of_a_lambda_returned_that_reads_an_unknown_name_is_refused_by_name_at_the_call() {
+    let source = "n = 2\nfn g()\n    return (a, b = q) => a + b\nlet h = g()\n? h(1)\n";
+    let diagnostics = translate_module(
+        &azro_parser::parse(source).expect("the source parses"),
+        "program",
+        source,
+    )
+    .expect_err("the body is refused");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.function, "module", "{diagnostic:?}");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (5, 1),
+        "{diagnostic:?}"
+    );
+    assert_eq!(
+        diagnostic.message, "`q`, which is neither a parameter nor a local of the function",
+        "{diagnostic:?}"
+    );
+}
