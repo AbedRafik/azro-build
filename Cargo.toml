@@ -33,12 +33,25 @@ clap = { version = "4", features = ["derive"] }
 unicode-ident = "1"
 libc = "0.2"
 
-# The debug assertions of the collector are off in every debug build. In a
-# debug build of mmtk-core at the pinned revision, the sweeper of dead cycles
-# of LXR writes `0xdead` over the header word of a dead object before it asks
-# the binding for the size of that object, and the size of an Azro object is
-# decoded from that word: the assertion of the binding then stops a GC worker.
-# The release builds never write there, and with this line a debug build does
-# not either. The `test` profile inherits the line from `dev`.
+# The collector is built with its optimization on in every debug build, and
+# its debug assertions off. The `test` profile inherits both lines from `dev`.
+#
+# The optimization: the initialization of MMTk runs at the start of every
+# generated program, and the library of the runtime is built by `cargo build
+# -p azro-runtime --locked` (the dev profile) by the CI and by a user of
+# `azroc build`. Unoptimized, that phase costs about 215 ms of user CPU for a
+# program that does nothing; with this line the start of the same program
+# costs about 6 ms (about five seconds more to compile, once per clean
+# target). The rest of the debug build (the workspace crates and the
+# dependencies of MMTk) keeps the level of the profile: the debug info, the
+# checks and the assertions of the runtime are unchanged.
+#
+# The debug assertions: in a debug build of mmtk-core at the pinned revision,
+# the sweeper of dead cycles of LXR writes `0xdead` over the header word of a
+# dead object before it asks the binding for the size of that object, and the
+# size of an Azro object is decoded from that word: the assertion of the
+# binding then stops a GC worker. The release builds never write there, and
+# with the line below a debug build does not either.
 [profile.dev.package.mmtk]
+opt-level = 3
 debug-assertions = false
