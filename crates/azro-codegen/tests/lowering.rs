@@ -542,8 +542,10 @@ fn a_string_constant_is_a_private_constant_boxed_and_printed() {
         "one print, one call:\n{text}"
     );
     assert!(
-        !text.contains("azro_io_write("),
-        "the bytes and the line go through R3 alone:\n{text}"
+        !text.contains("azro_io_write"),
+        "the lowered module names the retired write service nowhere, neither \
+         in a declaration nor in a call: the bytes and the line go through R3 \
+         alone:\n{text}"
     );
 }
 
@@ -648,7 +650,7 @@ fn a_float_constant_is_a_double_boxed_with_its_bit_pattern_and_printed() {
         "the status of each call is tested:\n{text}"
     );
     assert!(
-        !text.contains("azro_io_write(")
+        !text.contains("azro_io_write")
             && !text.contains("fpext")
             && !text.contains("fptrunc")
             && !text.contains("fptoui")
@@ -1026,9 +1028,10 @@ fn the_backend_emits_the_abi_numbers() {
     // hexadecimal of an int R64 and R65 (AZ-0342) and 7 since the type error of
     // two operand boxes R10 (AZ-0343), 8 since the dynamic binary
     // operation R12 (AZ-0354), 9 since the dynamic unary operation R11
-    // and the truthiness of a box R15 (AZ-0360) and 10 since the number of
-    // collections R66.
-    assert_eq!(abi::ABI_VERSION_1, 65_546);
+    // and the truthiness of a box R15 (AZ-0360), 10 since the number of
+    // collections R66 (AZ-0372) and 11 since the retirement of the write of
+    // bytes R4 and of the exit with a status R9.
+    assert_eq!(abi::ABI_VERSION_1, 65_547);
     assert_eq!(abi::kind_code(azro_ir::Kind::Int), 1);
     assert_eq!(abi::kind_code(azro_ir::Kind::Bool), 3);
     assert_eq!(abi::AZ_OK, 0);
