@@ -133,6 +133,11 @@ pub use fallback::{collection_count, report_collections};
 /// initialisation; nothing is ever written).
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use state::COLLECT_BEFORE_ALLOC_ENV;
+/// The environment variable of the report of the collections (R66): when it
+/// is set, the runtime prints the number of collections after the output of
+/// the program (read once, at the first initialisation; nothing is ever
+/// written). A target without a heap has no report.
+#[cfg(all(unix, feature = "managed-heap"))]
 pub use state::REPORT_COLLECTIONS_ENV;
 /// Whether the test hook of the heap is on. Off on a target without a heap.
 #[cfg(all(unix, feature = "managed-heap"))]
