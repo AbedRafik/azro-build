@@ -253,7 +253,7 @@ fn two_values_read_from_a_dict_add_through_r12() {
             matches!(
                 instruction.op,
                 Op::DynBinop {
-                    op: OperatorCode::Add,
+                    op: azro_ir::OperatorCode::Add,
                     ..
                 }
             )
