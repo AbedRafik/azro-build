@@ -612,3 +612,192 @@ fn an_argument_that_is_a_box_already_crosses_a_call_through_a_value_as_it_is() {
         "{printed}"
     );
 }
+
+/// AZ-0348 (F2 of LANG-B16; the decision (B-57)): the module body calls
+/// through a value the lambda a function returns, and that lambda reads a
+/// module-level binding — `let h = g()` then `? h()`. The pass that settles
+/// the bindings translates the body before the result of `g` is stated, so
+/// `h()` is refused there; the refusal used to refuse the whole body, and
+/// every function of the file lost the bindings. Now the pass publishes the
+/// bindings the statements that translate state (`n`, `h`), `g` states its
+/// result, and the body translates on the next pass: `h` holds the function
+/// value of the lifted lambda, which reads the slot of `n` at its call.
+#[test]
+fn the_body_calls_through_a_value_a_lambda_a_function_returns_that_reads_a_binding() {
+    let module = translated("n = 1\nfn g()\n    return () => n\nlet h = g()\n? h()\n");
+    let slots: Vec<String> = module
+        .slots
+        .iter()
+        .map(|slot| slot.name.to_string())
+        .collect();
+    assert_eq!(
+        slots,
+        ["$global.n"],
+        "the slot of the binding the lambda reads"
+    );
+    let names: Vec<&str> = module
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect();
+    assert_eq!(names, ["g", "<lambda 3:12>", "module"], "{names:?}");
+    let lambda = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<lambda 3:12>")
+        .expect("the lifted lambda");
+    let text = print_function(lambda);
+    assert!(
+        text.contains(" = load.global $global.n -> dynamic") && text.contains(" = unbox "),
+        "{text}"
+    );
+    assert!(!text.contains("closure.get"), "{text}");
+    let g = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "g")
+        .expect("the function returns the lambda");
+    assert_eq!(g.result, Type::Function, "{g:?}");
+    // The body calls the function value `h` holds, as the value of `g()`.
+    let ops = body(&module);
+    assert!(
+        ops.iter()
+            .any(|line| line.ends_with(" = call @g() -> function")),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|line| line.contains(" = dyn.call ") && line.ends_with(", [] -> dynamic")),
+        "{ops:?}"
+    );
+}
+
+/// AZ-0348: the default value of a parameter of a lambda of the module body
+/// reads a module-level binding. The helper of the default is a function of
+/// the module, like the lifted lambda: it reads the slot of the binding at
+/// its call, as a read in the body of the lambda does, and is not refused
+/// while the pass that settles the bindings translates the body.
+#[test]
+fn a_lambda_of_the_module_body_whose_default_reads_a_binding_translates() {
+    let module = translated("n = 1\nlet f = (a, b = n) => a + b\n? f(1)\n");
+    let slots: Vec<String> = module
+        .slots
+        .iter()
+        .map(|slot| slot.name.to_string())
+        .collect();
+    assert_eq!(
+        slots,
+        ["$global.n"],
+        "the slot of the binding the default reads"
+    );
+    let helper = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<default of b in <lambda 2:9>>")
+        .expect("the helper of the default is a function of the module");
+    assert_eq!(helper.result, Type::Int, "{helper:?}");
+    let text = print_function(helper);
+    assert!(
+        text.contains(" = load.global $global.n -> dynamic") && text.contains(" = unbox "),
+        "{text}"
+    );
+    // The call that omits the argument evaluates the default through its
+    // helper; the lambda is lifted, and the call goes through its value.
+    let ops = body(&module);
+    assert!(
+        ops.iter()
+            .any(|line| line.ends_with(" = call @<default of b in <lambda 2:9>>() -> int")),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|line| line.contains(" = dyn.call ") && line.contains(", [%")),
+        "{ops:?}"
+    );
+}
+
+/// The binding that settles the mechanism (B-57): the type of a binding is
+/// the one the module body states, never a `dynamic` typed before the body
+/// states it — with `s` typed `dynamic` the string analysis refuses
+/// `s + "c"` inside a top-level lambda. The lambda reads the slot of `s` as
+/// the string box it holds, and the concatenation translates.
+#[test]
+fn a_concatenation_in_a_lambda_of_the_module_body_translates_with_the_binding_typed_str() {
+    let module = translated("s = \"ab\"\nlet f = () => s + \"c\"\n? f()\n");
+    let lambda = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "<lambda 2:9>")
+        .expect("the lifted lambda");
+    let text = print_function(lambda);
+    assert!(
+        text.contains(" = load.global $global.s -> dynamic") && !text.contains(" = unbox "),
+        "{text}"
+    );
+    assert!(
+        print_module(&module).contains(" = dyn.binop "),
+        "{module:?}"
+    );
+}
+
+/// AZ-0348 (B-57): a body refused for its own sake keeps its diagnostic,
+/// alone, and the functions of the file keep the bindings the statements
+/// that translate state — before the refused statement and after it. Before,
+/// the refusal of the body in the pass that settles the bindings published
+/// no binding, and `f` was refused too for the two names it reads.
+#[test]
+fn a_body_refused_for_its_own_sake_keeps_its_diagnostic_and_the_functions_keep_their_bindings() {
+    let source = "n = 1\n? g()()\nm = 2\nfn f()\n    return n + m\n";
+    let diagnostics = translate_module(
+        &azro_parser::parse(source).expect("the source parses"),
+        "program",
+        source,
+    )
+    .expect_err("the body is refused");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.function, "module", "{diagnostic:?}");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (2, 3),
+        "{diagnostic:?}"
+    );
+    assert_eq!(
+        diagnostic.message, "a call whose callee is not a name",
+        "{diagnostic:?}"
+    );
+}
+
+/// The statement the settling pass leaves out is the one it refused, where
+/// it stands (AZ-0348): a call through the local inside an `if` is refused
+/// while the result of `g` is open, left out of the block alone, and
+/// translated on the next pass; a statement refused for good inside a block
+/// leaves the diagnostic of the body alone, and the function reads the
+/// bindings stated around the block.
+#[test]
+fn the_statement_left_out_of_the_settling_pass_is_the_one_refused_inside_its_block() {
+    let module =
+        translated("n = 1\nfn g()\n    return () => n\nlet h = g()\nif n > 0\n    ? h()\n");
+    let slots: Vec<String> = module
+        .slots
+        .iter()
+        .map(|slot| slot.name.to_string())
+        .collect();
+    assert_eq!(slots, ["$global.n"], "{module:?}");
+    assert!(print_module(&module).contains(" = dyn.call "), "{module:?}");
+
+    let source = "n = 1\nif n > 0\n    ? g()()\nm = 2\nfn f()\n    return n + m\n";
+    let diagnostics = translate_module(
+        &azro_parser::parse(source).expect("the source parses"),
+        "program",
+        source,
+    )
+    .expect_err("the body is refused");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].function, "module", "{diagnostics:?}");
+    assert_eq!(
+        (diagnostics[0].line, diagnostics[0].column),
+        (3, 7),
+        "{diagnostics:?}"
+    );
+}
