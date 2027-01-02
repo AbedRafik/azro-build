@@ -55,7 +55,7 @@ mod without_llvm {
     fn nothing_runs_without_llvm_support() {
         let (out, err, code) = run(
             "without_llvm",
-            "x = \"a\"\nfn f()\n    if x\n        ? \"yes\"\n    return 0\n? f()\n",
+            "x = \"a\"\nfn f()\n    if x\n        ? \"yes\"\nf()\n",
         );
         assert_eq!(code, Some(1), "{err}");
         assert!(out.is_empty(), "{out}");
@@ -72,7 +72,7 @@ mod without_llvm {
 fn dynamic_truthy_string_binding() {
     let (out, err, code) = run(
         "string",
-        "x = \"a\"\nfn f()\n    if x\n        ? \"yes\"\n    return 0\n? f()\n",
+        "x = \"a\"\nfn f()\n    if x\n        ? \"yes\"\nf()\n",
     );
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(err.is_empty(), "{err}");
@@ -80,7 +80,7 @@ fn dynamic_truthy_string_binding() {
 
     let (out, err, code) = run(
         "empty",
-        "x = \"\"\nfn f()\n    if x\n        ? \"yes\"\n    else\n        ? \"no\"\n    return 0\n? f()\n? not x\n",
+        "x = \"\"\nfn f()\n    if x\n        ? \"yes\"\n    else\n        ? \"no\"\nf()\n? not x\n",
     );
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(err.is_empty(), "{err}");
@@ -94,7 +94,7 @@ fn dynamic_truthy_string_binding() {
 fn dynamic_truthy_two_kind_binding() {
     let (out, err, code) = run(
         "two_kinds",
-        "x = \"a\"\nfn f()\n    if x\n        ? \"truthy\"\n    else\n        ? \"falsy\"\n    return 0\nx = 0\n? f()\nx = 1\n? f()\n",
+        "x = \"a\"\nfn f()\n    if x\n        ? \"truthy\"\n    else\n        ? \"falsy\"\nx = 0\nf()\nx = 1\nf()\n",
     );
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(err.is_empty(), "{err}");

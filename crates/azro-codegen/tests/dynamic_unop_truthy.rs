@@ -109,7 +109,7 @@ fn dynamic_truthy_lowers_to_r15() {
     let _lock = lock();
     let options = source::options("dynamic_truthy_text");
     let compiled = compile_source(
-        "x = \"a\"\nfn f()\n    if x\n        ? \"yes\"\n    return 0\n? f()\n",
+        "x = \"a\"\nfn f()\n    if x\n        ? \"yes\"\nf()\n",
         "dynamic_truthy_text",
         &options,
     )
@@ -175,7 +175,7 @@ fn dynamic_unop_and_truthy_run() {
 
     let (out, err, code) = run_source(
         "dynamic_truthy_string",
-        "x = \"a\"\nfn f()\n    if x\n        ? \"yes\"\n    return 0\n? f()\n",
+        "x = \"a\"\nfn f()\n    if x\n        ? \"yes\"\nf()\n",
     );
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(err.is_empty(), "{err}");
