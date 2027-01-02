@@ -99,8 +99,9 @@ pub const ABI_MAJOR_VERSION: i32 = 1;
 /// string of a code point and the hexadecimal of an int R64 and R65 (AZ-0342)
 /// a sixth, and the type error of two operand boxes R10 (AZ-0343) a seventh,
 /// and the dynamic binary operation R12 (AZ-0354) an eighth, and the dynamic
-/// unary operation R11 and the truthiness of a box R15 (AZ-0360) a ninth.
-pub const ABI_MINOR_VERSION: i32 = 9;
+/// unary operation R11 and the truthiness of a box R15 (AZ-0360) a ninth, and
+/// the number of collections R66 a tenth.
+pub const ABI_MINOR_VERSION: i32 = 10;
 /// `(major << 16) | minor`: the value of `azro_abi_version_1` and the
 /// argument of R1.
 pub const ABI_VERSION_1: i32 = (ABI_MAJOR_VERSION << 16) | ABI_MINOR_VERSION;
@@ -6083,7 +6084,37 @@ pub unsafe extern "C" fn azro_rt_exit(ctx: *mut AzroThread, code: i32) {
     std::process::exit(code);
 }
 
+/// R66: `azro_status_t azro_rt_collection_count(azro_thread_t* ctx, int64_t* out)`.
+///
+/// Writes to `*out` the number of collections the managed heap of the process
+/// has run: one per pause that ended. The service allocates nothing, collects
+/// nothing and never fails; a null `out` is the error 7.
+///
+/// # Safety
+///
+/// `ctx` is a live thread state; `out` is a writable `int64_t` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn azro_rt_collection_count(ctx: *mut AzroThread, out: *mut i64) -> i32 {
+    guarded(ctx, "azro_rt_collection_count", || {
+        if out.is_null() {
+            return set_error(
+                ctx,
+                err::INTERNAL,
+                internal(format_args!(
+                    "azro_rt_collection_count called without a slot"
+                )),
+            );
+        }
+        // SAFETY: the caller warrants that `out` is a writable `int64_t`.
+        unsafe { out.write(heap::collection_count() as i64) };
+        err::OK
+    })
+}
+
 /// The body of the program thread (6.5): R1, the generated entry, R8 or R2.
+/// When the program asked for the report of the collections
+/// ([`heap::REPORT_COLLECTIONS_ENV`]), one line `collections: <n>` follows
+/// the output of the program, before R2 flushes the stream.
 fn program_thread() -> i32 {
     start_trace::mark("program thread entry");
     // SAFETY: R1 is called once on this thread and R2 ends it on the same
@@ -6109,6 +6140,11 @@ fn program_thread() -> i32 {
         }
         if (*ctx).pending_error != 0 {
             azro_rt_fail(ctx);
+        }
+        if heap::report_collections() {
+            let mut count = 0i64;
+            let _ = azro_rt_collection_count(ctx, &mut count);
+            let _ = writeln!(std::io::stdout(), "collections: {count}");
         }
         azro_rt_shutdown(ctx);
     }
@@ -6493,7 +6529,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_1_9() {
+    fn abi_version_is_1_10() {
         // The services R46 to R50 and the code 19 are additions (AZ-0158):
         // the marker takes a minor version (the decision (456)). The services
         // R52 to R55 of a string are additions (AZ-0164; the decisions (495)
@@ -6505,10 +6541,11 @@ mod tests {
         // The type error of two operand boxes, R10 (AZ-0343): the marker
         // takes the minor version 7; the dynamic binary operation R12
         // (AZ-0354) the minor version 8; the dynamic unary operation R11 and
-        // the truthiness of a box R15 (AZ-0360) the minor version 9.
-        assert_eq!(ABI_VERSION_1, 65545);
-        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 9));
-        assert_eq!(azro_abi_version_1, 65545);
+        // the truthiness of a box R15 (AZ-0360) the minor version 9; the
+        // number of collections R66 the minor version 10.
+        assert_eq!(ABI_VERSION_1, 65546);
+        assert_eq!((ABI_VERSION_1 >> 16, ABI_VERSION_1 & 0xffff), (1, 10));
+        assert_eq!(azro_abi_version_1, 65546);
         assert_eq!(DEFAULT_MAX_CALL_DEPTH, 1000);
     }
 
