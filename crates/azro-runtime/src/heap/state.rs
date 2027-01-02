@@ -300,6 +300,7 @@ pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
             .gc_trigger
             .set(GCTriggerSelector::FixedHeapSize(heap_bytes));
         let mmtk = Box::leak(memory_manager::mmtk_init::<AzroVM>(&builder));
+        crate::start_trace::mark("mmtk_init done");
         STATE
             .mmtk
             .set(mmtk)
@@ -309,6 +310,7 @@ pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
         // a second `initialize_collection` would panic in MMTk, and this
         // closure never runs again.
         memory_manager::initialize_collection(mmtk, VMThread::UNINITIALIZED);
+        crate::start_trace::mark("initialize_collection done");
         match lock(&STATE.failure).clone() {
             Some(message) => Err(message),
             None => Ok(heap_bytes),
@@ -338,6 +340,7 @@ pub(crate) fn bind(ctx: &mut AzroThread) -> Result<(), HeapError> {
         serial: STATE.bindings.fetch_add(1, Ordering::Relaxed),
     };
     let mutator = memory_manager::bind_mutator(mmtk, tls);
+    crate::start_trace::mark("bind_mutator done");
     ctx.set_mutator(mutator);
     lock(&STATE.mutators).threads.push(Bound {
         address: key.address,

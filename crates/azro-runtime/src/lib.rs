@@ -67,6 +67,7 @@ mod conversions;
 mod dict_keys;
 pub mod explicit;
 pub mod heap;
+mod start_trace;
 mod strings;
 pub use strings::{
     azro_str_find, azro_str_get, azro_str_len, azro_str_ord, azro_str_repeat, azro_str_slice,
@@ -840,6 +841,7 @@ pub unsafe extern "C" fn azro_rt_init(abi_version: i32) -> *mut AzroThread {
             }
         }
     };
+    start_trace::mark("env parsed");
     // The state is boxed before the heap binds the thread: the collector
     // knows a mutator thread by the address of its state, which must not
     // move until R2.
@@ -892,12 +894,14 @@ pub unsafe extern "C" fn azro_rt_shutdown(ctx: *mut AzroThread) {
     // by the two calls below.
     unsafe {
         heap::unbind(&mut *ctx);
+        start_trace::mark("unbound");
         if let Err(error) = heap::shutdown() {
             runtime_fatal(format_args!(
                 "cannot stop the managed heap: {}",
                 error.text()
             ));
         }
+        start_trace::mark("heap shutdown done");
         drop(Box::from_raw(ctx));
     }
 }
@@ -6081,14 +6085,18 @@ pub unsafe extern "C" fn azro_rt_exit(ctx: *mut AzroThread, code: i32) {
 
 /// The body of the program thread (6.5): R1, the generated entry, R8 or R2.
 fn program_thread() -> i32 {
+    start_trace::mark("program thread entry");
     // SAFETY: R1 is called once on this thread and R2 ends it on the same
     // thread.
     let ctx = unsafe { azro_rt_init(ABI_VERSION_1) };
+    start_trace::mark("R1 returned");
     // Nothing unwinds through the generated frame (4.2); the catch is the
     // guard of the Rust frames that surround the call.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        start_trace::mark("program entry");
         // SAFETY: `ctx` is live; the generated entry borrows it.
         unsafe { azro_program_main(ctx.cast()) };
+        start_trace::mark("program returned");
     }));
     // SAFETY: `ctx` stays valid until R2 below, on this thread.
     unsafe {
@@ -6116,6 +6124,7 @@ pub extern "C" fn main(
     _argc: std::ffi::c_int,
     _argv: *const *const std::ffi::c_char,
 ) -> std::ffi::c_int {
+    start_trace::mark("main entry");
     // The runtime prints nothing of a panic (4.2): stderr holds only the
     // line of R8 or of R1.
     std::panic::set_hook(Box::new(|_| {}));
@@ -6133,6 +6142,7 @@ pub extern "C" fn main(
             runtime_fatal(format_args!("cannot start the program thread: {error}"));
         }
     };
+    start_trace::mark("main end");
     std::process::exit(status)
 }
 
