@@ -496,7 +496,8 @@ fn a_binding_of_three_kinds_keeps_its_path() {
 /// An operation the first pass does not cover keeps the path it has: the
 /// repetition (`x * 2`), whose `str` member is admitted through R55, a
 /// service the slice does not name, keeps the repetition of a string the
-/// translation knows; a comparison (`x == 1`) unboxes the box beside the
+/// translation knows (`*` since AZ-0359 too: the dynamic arithmetic of R12); a
+/// comparison (`x == 1`) unboxes the box beside the
 /// `int` through R16 as a box beside a scalar does; an addition on the box
 /// (`x + x`, and `1 + x` since AZ-0354: the arithmetic on an operand the
 /// analysis does not prove is one `dyn.binop` on two boxes, decided by R12
@@ -504,7 +505,9 @@ fn a_binding_of_three_kinds_keeps_its_path() {
 #[test]
 fn an_operation_the_first_pass_does_not_cover_keeps_its_path() {
     for (source, expected) in [
-        ("? x * 2\n", "str.repeat"),
+        // Since AZ-0359 the repetition with a string operand the plan does
+        // not prove is the dynamic arithmetic of R12, no unchecked R55.
+        ("? x * 2\n", "dyn.binop"),
         ("? x == 1\n", "ieq"),
         ("? x + x\n", "dyn.binop"),
         ("? 1 + x\n", "dyn.binop"),
