@@ -34,7 +34,7 @@ pub(super) fn raises(op: &Op) -> bool {
         // The concatenation (AZ-0140, slice (c)): R18 returns a status, its
         // lowering takes the error edge, and the verifier counts `dyn.binop`
         // as raising (V6); a function that holds one has its `err` block.
-        Op::DynBinop { .. } | Op::DynUnop { .. } => true,
+        Op::DynBinop { .. } | Op::DynUnop { .. } | Op::DynTruthy { .. } => true,
         // The list services return a status (R23 to R27; AZ-0099, slice 4b),
         // and R45 returns one for a tuple (AZ-0159).
         Op::ListNew { .. }

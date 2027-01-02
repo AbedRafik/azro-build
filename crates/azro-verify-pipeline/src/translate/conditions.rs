@@ -212,6 +212,12 @@ impl<'a> Builder<'a> {
                 // Open in a provisional pass; the final pass decides.
                 Ok(self.compute_typed("t", Op::Truthy { operand: value }, Type::Bool, span))
             }
+            // A box the translation does not prove (AZ-0360; R15): the
+            // service decides at run time by the kind of the box, in an
+            // ordinary function alone (the decision (B-77)).
+            Type::Dynamic if !self.explicit => {
+                Ok(self.compute_typed("t", Op::DynTruthy { operand: value }, Type::Bool, span))
+            }
             ty => Err(Outside::new(
                 &format!(
                     "a condition that is {}, where a condition is an `int`, a `bool` or a `str`",

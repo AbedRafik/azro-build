@@ -1079,6 +1079,23 @@ impl<'a> Builder<'a> {
             } if self.executable() => {
                 let value = self.expr(operand, script)?;
                 let ty = self.type_of(&value);
+                // A box the translation does not prove (AZ-0360): `dyn.unop`
+                // with the code of `~`, decided by R11 at run time, in an
+                // ordinary function alone (the decision (B-77)).
+                if !self.explicit
+                    && matches!(ty, Type::Dynamic | Type::Union(_))
+                    && !self.unknown.contains(&value)
+                {
+                    return Ok(self.compute_typed(
+                        "t",
+                        Op::DynUnop {
+                            op: OperatorCode::BitNot,
+                            operand: value,
+                        },
+                        Type::Dynamic,
+                        span,
+                    ));
+                }
                 if ty != Type::Int && !self.unknown.contains(&value) {
                     return Err(Outside::new(
                         &format!("the operator `~` on {}", describe_type(&ty)),
@@ -1121,6 +1138,23 @@ impl<'a> Builder<'a> {
                 // the Typed IR once the instruction is built (AZ-0163: the
                 // reduced case `-true` of the fuzz target of the front end).
                 let ty = self.type_of(&operand);
+                // A box the translation does not prove (AZ-0360): `dyn.unop`
+                // with the code of `-`, decided by R11 at run time, in an
+                // ordinary function alone (the decision (B-77)).
+                if !self.explicit
+                    && matches!(ty, Type::Dynamic | Type::Union(_))
+                    && !self.unknown.contains(&operand)
+                {
+                    return Ok(self.compute_typed(
+                        "t",
+                        Op::DynUnop {
+                            op: OperatorCode::Neg,
+                            operand,
+                        },
+                        Type::Dynamic,
+                        span,
+                    ));
+                }
                 if !matches!(ty, Type::Int | Type::Float) && !self.unknown.contains(&operand) {
                     return Err(Outside::new(
                         &format!("the unary operator `-` on {}", describe_type(&ty)),
