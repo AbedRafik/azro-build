@@ -99,12 +99,13 @@ fn every_method_is_a_function_of_the_module_whose_first_parameter_is_a_box() {
             ("y.p", Type::Dynamic)
         ]
     );
-    // The constructor returns nothing; `sum` returns the int of its sum.
+    // The constructor returns nothing; `sum` returns the box of its sum (the
+    // arithmetic on two fields is a dynamic operation since AZ-0354).
     assert_eq!(init.result, Type::None);
     let sum = function(&module, "<class Point>.sum");
     assert_eq!(sum.params[0].name.as_str(), "self.p");
     assert_eq!(sum.params[0].ty, Type::Dynamic);
-    assert_eq!(sum.result, Type::Int);
+    assert_eq!(sum.result, Type::Dynamic);
     // No function of the file carries the bare name of a method.
     assert!(module.functions.iter().all(|f| f.name.as_str() != "sum"));
 }
@@ -123,7 +124,8 @@ fn the_methods_read_assign_and_call_through_the_instance_forms() {
         ),
         "{init:?}"
     );
-    // `self.x + self.y`: two reads, two unboxes to `int`, one addition.
+    // `self.x + self.y`: two reads and one dynamic addition on the two
+    // boxes (AZ-0354: no unboxing, R12 decides at run time).
     let sum = ops(function(&module, "<class Point>.sum"));
     assert!(
         matches!(
@@ -131,9 +133,7 @@ fn the_methods_read_assign_and_call_through_the_instance_forms() {
             [
                 Op::InstanceGet { name, .. },
                 Op::InstanceGet { name: second, .. },
-                Op::Unbox { .. },
-                Op::Unbox { .. },
-                Op::Binary { .. }
+                Op::DynBinop { op: azro_ir::OperatorCode::Add, .. }
             ] if name == "x" && second == "y"
         ),
         "{sum:?}"
