@@ -1025,9 +1025,10 @@ fn the_backend_emits_the_abi_numbers() {
     // string R63 (AZ-0325), 6 since the string of a code point and the
     // hexadecimal of an int R64 and R65 (AZ-0342) and 7 since the type error of
     // two operand boxes R10 (AZ-0343), 8 since the dynamic binary
-    // operation R12 (AZ-0354) and 9 since the dynamic unary operation R11
-    // and the truthiness of a box R15 (AZ-0360).
-    assert_eq!(abi::ABI_VERSION_1, 65_545);
+    // operation R12 (AZ-0354), 9 since the dynamic unary operation R11
+    // and the truthiness of a box R15 (AZ-0360) and 10 since the number of
+    // collections R66.
+    assert_eq!(abi::ABI_VERSION_1, 65_546);
     assert_eq!(abi::kind_code(azro_ir::Kind::Int), 1);
     assert_eq!(abi::kind_code(azro_ir::Kind::Bool), 3);
     assert_eq!(abi::AZ_OK, 0);
