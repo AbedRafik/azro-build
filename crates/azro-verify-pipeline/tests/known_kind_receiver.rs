@@ -80,10 +80,8 @@ fn a_method_call_on_a_known_kind_receiver_is_boxed_then_called_through_r50() {
         ops("fn f(x: int)\n    return x.foo()\nf(1)\n")[..2],
         ["box", "instance.call"]
     );
-    assert_eq!(
-        ops("fn g()\n    return 1\n? g.foo()\n")[1..],
-        ["instance.call"]
-    );
+    let function = ops("fn g()\n    return 1\n? g.foo()\n");
+    assert_eq!(&function[function.len() - 2..], ["fn.ref", "instance.call"]);
     let instance = ops("class K\n    fn m(self)\n        return 1\nk = K()\n? k.m()\n");
     let call = instance
         .iter()
