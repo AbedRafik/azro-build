@@ -1307,6 +1307,45 @@ fn the_body_calls_through_a_value_a_lambda_a_function_returns_whose_default_read
         print_function(helper).contains(" = load.global $global.n -> dynamic"),
         "{helper:?}"
     );
+    // The program of the native test `default_of_a_lambda_returned.rs`
+    // that rebinds the binding: each call that omits the argument evaluates
+    // the default, and the rebinding is stored into the slot.
+    let module = translated(
+        "n = 2\nfn g()\n    return (a, b = n) => a + b\nlet h = g()\n? h(1)\nn = 5\n? h(1)\n? \
+         h(1, 10)\n",
+    );
+    let printed = print_function(
+        module
+            .functions
+            .iter()
+            .find(|function| function.name.as_str() == "module")
+            .expect("the module body"),
+    );
+    let lines: Vec<&str> = printed.lines().map(str::trim).collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("store.box $global.n"))
+            .count(),
+        2,
+        "{printed}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains(" = call @<default of b in <lambda 3:12>>()"))
+            .count(),
+        2,
+        "{printed}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| dyn_call_args(line) == Some(2))
+            .count(),
+        3,
+        "{printed}"
+    );
 }
 
 /// AZ-0363: a default that reads a name that is neither a parameter nor a
