@@ -465,3 +465,13 @@ fn fail(ctx: &mut AzroThread) -> HeapError {
     crate::set_error(ctx, error.code(), error.text());
     error
 }
+
+/// The number of collections of a target without a managed heap: none.
+pub fn collection_count() -> u64 {
+    0
+}
+
+/// Whether the report of the collections was asked: never answered here.
+pub fn report_collections() -> bool {
+    false
+}

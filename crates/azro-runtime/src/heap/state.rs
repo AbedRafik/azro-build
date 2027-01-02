@@ -158,6 +158,31 @@ pub const COLLECT_BEFORE_ALLOC_ENV: &str = "AZRO_HEAP_COLLECT_BEFORE_ALLOC";
 /// Whether the test hook is on: a collection before every allocation.
 static COLLECT_BEFORE_ALLOC: AtomicBool = AtomicBool::new(false);
 
+/// The environment variable of the report of the collections: when it is set
+/// to a value other than `0`, the runtime prints one line with the number of
+/// collections of the process after the output of the program (R66). Read
+/// once, at the first initialisation, like the test hook.
+pub const REPORT_COLLECTIONS_ENV: &str = "AZRO_HEAP_REPORT_COLLECTIONS";
+
+/// Whether the report of the collections was asked.
+static REPORT_COLLECTIONS: AtomicBool = AtomicBool::new(false);
+
+/// The number of collections the process has run: one unit per pause that
+/// ended ([`unpark_all_mutators`]), which the coordinator of MMTk calls once
+/// per collection.
+static COLLECTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of collections the managed heap of the process has run.
+pub fn collection_count() -> u64 {
+    COLLECTIONS.load(Ordering::Relaxed)
+}
+
+/// Whether the runtime reports the collections of the process at its end
+/// (see [`REPORT_COLLECTIONS_ENV`]).
+pub fn report_collections() -> bool {
+    REPORT_COLLECTIONS.load(Ordering::Relaxed)
+}
+
 /// Whether an allocation ever succeeded in the Immix space of the plan, which
 /// is so from the first allocation of the process on (`imp::prime_immix_chunk_map`).
 /// MMTk cannot schedule a pause over an empty chunk map: it iterates the map
@@ -291,6 +316,10 @@ pub(crate) fn initialize(heap_bytes: usize) -> Result<(), HeapError> {
     let outcome = STATE.initialised.get_or_init(|| {
         COLLECT_BEFORE_ALLOC.store(
             std::env::var_os(COLLECT_BEFORE_ALLOC_ENV).is_some_and(|value| value != "0"),
+            Ordering::Relaxed,
+        );
+        REPORT_COLLECTIONS.store(
+            std::env::var_os(REPORT_COLLECTIONS_ENV).is_some_and(|value| value != "0"),
             Ordering::Relaxed,
         );
         let mut builder = MMTKBuilder::new_no_env_vars();
@@ -624,6 +653,7 @@ pub(crate) fn unpark_all_mutators() {
         entry.parked = false;
     }
     mutators.pausing = false;
+    COLLECTIONS.fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
     lock(&RESUMES).push(Instant::now());
     STATE.parked.notify_all();

@@ -32,8 +32,9 @@ pub const ABI_VERSION_SYMBOL: &str = "azro_abi_version_1";
 /// string R60 to R62 (AZ-0171; the decision (542)), 1.3 for the services of a
 /// string R52 to R55 (AZ-0164; the decisions (495) and (521)), 1.2 for R56 to
 /// R59 (AZ-0165) and 1.1 for the services R46 to R50 and the code 19 of the
-/// class (AZ-0158): each addition takes a minor version.
-pub const ABI_VERSION_1: i32 = 65545;
+/// class (AZ-0158): each addition takes a minor version. The number of
+/// collections R66 takes the minor version 10; the lowering does not call it.
+pub const ABI_VERSION_1: i32 = 65546;
 
 /// R3, `print` of one value; also the print of a managed string, whose box
 /// of kind `AZVK_STR` the service reads through its handle (rule M7).
@@ -764,8 +765,8 @@ mod tests {
         assert_eq!(R65_INT_HEX, "azro_int_hex");
         assert_eq!(R65_DECLARE, "declare i32 @azro_int_hex(ptr, ptr, ptr)");
         // R10 (AZ-0343): the marker 1.7; R12 (AZ-0354): the marker 1.8; R11
-        // and R15 (AZ-0360): the marker 1.9.
-        assert_eq!(ABI_VERSION_1, 65545);
+        // and R15 (AZ-0360): the marker 1.9; R66: the marker 1.10.
+        assert_eq!(ABI_VERSION_1, 65546);
         assert_eq!(R11_DY_UNOP, "azro_dy_unop");
         assert_eq!(R11_DECLARE, "declare i32 @azro_dy_unop(ptr, i32, ptr, ptr)");
         assert_eq!(R15_DY_TRUTHY, "azro_dy_truthy");

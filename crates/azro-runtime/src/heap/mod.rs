@@ -126,11 +126,14 @@ pub const HEAP_SUPPORTED: bool = heap_supported();
 /// decision for a kind of error (the tests of condition C1).
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use binding::{OutOfMemory, abort_critical_out_of_memory, out_of_memory_decision};
+#[cfg(not(all(unix, feature = "managed-heap")))]
+pub use fallback::{collection_count, report_collections};
 /// The environment variable of the test hook of the heap: when set, every
 /// allocation is preceded by a forced collection (read once, at the first
 /// initialisation; nothing is ever written).
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use state::COLLECT_BEFORE_ALLOC_ENV;
+pub use state::REPORT_COLLECTIONS_ENV;
 /// Whether the test hook of the heap is on. Off on a target without a heap.
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use state::collect_before_alloc;
@@ -138,6 +141,10 @@ pub use state::collect_before_alloc;
 /// condition C2).
 #[cfg(all(unix, feature = "managed-heap"))]
 pub use state::number_of_mutators;
+/// The number of collections the managed heap of the process has run, and
+/// whether their report was asked (R66). Zero and false without a heap.
+#[cfg(all(unix, feature = "managed-heap"))]
+pub use state::{collection_count, report_collections};
 
 /// The mutator context of a thread bound to the heap: the allocator state and
 /// the barrier of that thread, as MMTk defines them.
