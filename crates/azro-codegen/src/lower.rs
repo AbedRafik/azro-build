@@ -4014,17 +4014,32 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         ])
     }
 
-    /// The value an edge carries to a block parameter: a `str` takes its box
-    /// `AZVK_STR_STATIC` where it crosses (ABI 3.3).
+    /// The value an edge carries to a block parameter of type `parameter`: a
+    /// scalar takes its box where it crosses when the parameter is a box,
+    /// whatever its kind — an `int`, a `float` or a `bool` in the kind of its
+    /// value, a `str` as the box `AZVK_STR_STATIC` (ABI 3.3). The Typed IR
+    /// admits a scalar for a `dynamic` or a `union` parameter (T3), so a
+    /// local merged from arms of different kinds reaches its block parameter
+    /// as a box on every edge, as a `ret` and a call carry a scalar to a box
+    /// result and a box parameter ([`Self::result_value`],
+    /// [`Self::argument_value`]). A scalar parameter receives the scalar.
     fn edge_value(
         &mut self,
         value: Val<'ctx>,
+        parameter: &Type,
         position: &str,
     ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
         match value {
             Val::Str { .. } => Ok(BasicValueEnum::StructValue(
                 self.box_value(value, position)?,
             )),
+            Val::Int(_) | Val::Float(_) | Val::Bool(_)
+                if matches!(parameter, Type::Dynamic | Type::Union(_)) =>
+            {
+                Ok(BasicValueEnum::StructValue(
+                    self.box_value(value, position)?,
+                ))
+            }
             other => Ok(other.basic()),
         }
     }
@@ -4037,7 +4052,7 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
         position: &str,
     ) -> Result<BasicValueEnum<'ctx>, LoweringError> {
         match value {
-            Val::Str { .. } => self.edge_value(value, position),
+            Val::Str { .. } => self.edge_value(value, &Type::Str, position),
             Val::Bool(byte) => Ok(BasicValueEnum::IntValue(
                 self.builder
                     .build_int_z_extend(byte, self.abi.i8, "")
@@ -4206,8 +4221,18 @@ impl<'f: 'ctx, 'ctx> FunctionLowerer<'f, 'ctx> {
                 ),
             ));
         }
+        // The type of each parameter of the target block decides what an
+        // edge carries to it ([`Self::edge_value`]).
+        let ir = self.ir;
+        let parameters: Vec<&Type> = ir
+            .blocks
+            .iter()
+            .find(|block| block.label.as_str() == target.as_str())
+            .map(|block| block.params.iter().map(|param| &param.ty).collect())
+            .unwrap_or_default();
         for (index, arg) in args.iter().enumerate() {
-            let value = self.edge_value(self.value(arg)?, position)?;
+            let parameter = parameters.get(index).copied().unwrap_or(&Type::Dynamic);
+            let value = self.edge_value(self.value(arg)?, parameter, position)?;
             self.phis[target.as_str()][index].add_incoming(&[(&value, predecessor)]);
         }
         Ok(())

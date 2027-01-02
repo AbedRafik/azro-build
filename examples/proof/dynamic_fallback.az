@@ -1,0 +1,112 @@
+# The proof of the dynamic fallback.
+#
+# One function per family of the fallback; each prints one line and returns a
+# number. The last line is the checksum: the sum of what the families return,
+# computed by the program itself. The native test builds this file with
+# `azroc build`, runs the executable and compares its output with the
+# expected output below, line by line.
+#
+# Expected output:
+# ab
+# 3.5
+# 3
+# caught
+# 2
+# -2
+# truthy
+# 2.5
+# 25.0
+
+# The string services on a value one path gives a string and another path a
+# list: the string arm answers the length. (First in the file, so that a
+# lowering of the string services removed makes the build fail here.)
+fn services()
+    x = "ab"
+    if 0
+        x = [1, 2]
+    print(len(x))
+    return len(x)
+
+# The concatenation of a string with a box the analysis does not prove a
+# string: decided at run time, the string arm concatenates, and the result
+# compares equal to the expected string. The checksum also counts a
+# concatenation of two proved strings (`cat`).
+fn cat(a: str, b: str) -> str
+    return a + b
+
+fn concat()
+    d = {"k": "b"}
+    s = "a" + d["k"]
+    print(s)
+    same = s == "ab"
+    t = 1 if same else 0
+    u = cat("a", "b")
+    return len(u) + t
+
+# The arithmetic and `in` on operands the analysis does not prove: an `int`
+# beside a `float` adds through the service, an `int` multiplies, and a
+# string answers the membership.
+fn arithmetic()
+    d = {"k": 1, "j": 2.5, "m": "b"}
+    s = d["k"] + d["j"]
+    print(s)
+    n = d["k"] * 2
+    member = d["m"] in "abc"
+    t = 1 if member else 0
+    return s + n + t
+
+# A method call on a receiver the compiler states to hold a list succeeds,
+# one on a built string answers the string method, and one on a receiver
+# whose kind has no such method raises the error 19, which a `try` catches.
+fn method()
+    xs = [1, 2]
+    xs.append(3)
+    print(len(xs))
+    s = cat("a", "b").upper()
+    n = 2
+    try
+        print(n.foo())
+    catch e
+        print("caught")
+    return len(xs) + len(s)
+
+# The unary operators on a box the analysis does not prove: the negation of
+# an `int` box, and its complement for the checksum.
+fn unop()
+    d = {"k": 2}
+    a = -d["k"]
+    print(a)
+    b = ~d["k"]
+    return a + b
+
+# The truth value of a box: a module-level binding of two kinds read by a
+# function; an empty string is falsy and "a" is truthy.
+x = ""
+
+fn truthy()
+    if x
+        return "truthy"
+    return "falsy"
+
+# A local merged from arms of different scalar kinds: the value is a box on
+# every path, whatever the kind of each arm.
+fn merge()
+    x = 1
+    if 1
+        x = 2.5
+    print(x)
+    return x
+
+# The families in turn, each printing its line; then the checksum.
+total = concat()
+total = total + arithmetic()
+total = total + method()
+total = total + services()
+total = total + unop()
+a = truthy()
+x = "a"
+b = truthy()
+print(b)
+total = total + len(a) + len(b)
+total = total + merge()
+print(total)
