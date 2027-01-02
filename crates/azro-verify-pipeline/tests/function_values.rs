@@ -762,8 +762,10 @@ fn a_body_refused_for_its_own_sake_keeps_its_diagnostic_and_the_functions_keep_t
         (2, 3),
         "{diagnostic:?}"
     );
+    // Since AZ-0351 the inner call `g()` is translated first, and its own
+    // refusal is the cause: no function of the file is named `g`.
     assert_eq!(
-        diagnostic.message, "a call whose callee is not a name",
+        diagnostic.message, "a call of `g`, which is not a function of the file",
         "{diagnostic:?}"
     );
 }
@@ -799,5 +801,78 @@ fn the_statement_left_out_of_the_settling_pass_is_the_one_refused_inside_its_blo
         (diagnostics[0].line, diagnostics[0].column),
         (3, 7),
         "{diagnostics:?}"
+    );
+}
+
+/// AZ-0351 (B-61): a call through the result of a call is the two-step form
+/// `let h = g()` then `? h()` without its binding. The inner call translates
+/// as the `let` translates its value (`call @g -> function`), and the
+/// function value it gives is called through a `dyn.call` on that value
+/// alone: no slot and no binding; the lifted lambda reads the slot of `n` at
+/// its call. Inside a function the same two instructions translate.
+#[test]
+fn a_call_through_the_result_of_a_call_is_the_two_step_form_without_its_binding() {
+    let module = translated("n = 1\nfn g()\n    return () => n\nn = 2\n? g()()\n");
+    let slots: Vec<String> = module
+        .slots
+        .iter()
+        .map(|slot| slot.name.to_string())
+        .collect();
+    assert_eq!(
+        slots,
+        ["$global.n"],
+        "the slot of the binding the lambda reads, and no other"
+    );
+    let ops = body(&module);
+    let value = ops
+        .iter()
+        .find(|line| line.ends_with(" = call @g() -> function"))
+        .and_then(|line| line.split_whitespace().next())
+        .expect("the inner call gives the function value");
+    assert!(
+        ops.iter()
+            .any(|line| line.ends_with(&format!(" = dyn.call {value}, [] -> dynamic"))),
+        "{ops:?}"
+    );
+    // The stores of the body are those of the binding `n` alone: the
+    // function value `g()` gives is never bound.
+    assert!(
+        ops.iter()
+            .all(|line| !line.starts_with("store.box") || line.starts_with("store.box $global.n,")),
+        "{ops:?}"
+    );
+
+    let module = translated("n = 1\nfn g()\n    return () => n\nfn f()\n    return g()()\n? f()\n");
+    let f = module
+        .functions
+        .iter()
+        .find(|function| function.name.as_str() == "f")
+        .expect("the function calls through the result of `g()`");
+    let text = print_function(f);
+    let value = text
+        .lines()
+        .find(|line| line.contains(" = call @g() -> function"))
+        .and_then(|line| line.split_whitespace().next())
+        .expect("the inner call inside the function");
+    assert!(
+        text.contains(&format!(" = dyn.call {value}, [] -> dynamic")),
+        "{text}"
+    );
+}
+
+/// AZ-0351 (B-61): a call through the result of a call that gives no
+/// function value stays refused by name, with the type the inner call gives.
+#[test]
+fn a_call_through_the_result_of_a_call_that_is_no_function_is_refused_by_name() {
+    let diagnostic = refused("fn f()\n    return 1\n? f()()\n");
+    assert_eq!(diagnostic.function, "module", "{diagnostic:?}");
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (3, 3),
+        "{diagnostic:?}"
+    );
+    assert_eq!(
+        diagnostic.message, "a call through the result of `f()`, which is an `int`",
+        "{diagnostic:?}"
     );
 }

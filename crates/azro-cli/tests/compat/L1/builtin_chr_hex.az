@@ -15,3 +15,5 @@ print(hex(255))
 n = 100
 ? chr(n)
 ? hex(n)
+? ord(chr(66))
+? len(chr(233))
